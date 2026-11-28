@@ -2767,7 +2767,9 @@ The call is idempotent. When a project already has `directory` as its root,
 the call returns that project unchanged with `created: false`, also for a
 repository root registered by the TUI. Otherwise it creates one project and
 returns `created: true`. The result is
-`{data: {project_id, name, root, created}}`.
+`{data: {project_id, name, root, created}}`. `created` is true only when this
+call wrote the project. `root` is the stored path: on a case-insensitive disk,
+`/x/proj` after `/x/Proj` returns the `Proj` project with `created: false`.
 
 Refusals return `-32602` with `data.code` `invalid_params` and one
 `data.reason`; nothing is written:
@@ -2776,8 +2778,10 @@ Refusals return `-32602` with `data.code` `invalid_params` and one
 | --- | --- |
 | `relative_path` | `directory` is not absolute |
 | `not_a_directory` | `directory` does not exist or is not a directory |
-| `home_directory` | `directory` is the serve user's `$HOME` |
+| `home_directory` | `directory` is the account's home from the password database (a changed `$HOME` does not move it) |
 | `filesystem_root` | `directory` is `/` |
+| `contains_home_directory` | `directory` is a parent of the account home, such as `/Users`; it would take in every non-Git directory of every user. A parent of other projects is allowed: the most specific project wins |
+| `inside_zeta_home` | `directory` is serve's `ZETA_HOME` or below it |
 | `inside_project` | `directory` is below another project's root; `data.detail` is that project's id |
 | `inside_git_repository` | `directory` is in a Git checkout; a session started there creates the project at the primary checkout root |
 | `git_unavailable` | Git could not be run or timed out, so serve cannot tell whether `directory` is in a checkout |
@@ -2786,7 +2790,8 @@ Refusals return `-32602` with `data.code` `invalid_params` and one
 Other errors: `-32602 invalid_params` (no `data.reason`) for unknown fields or
 a bad `directory` type; `-32008 observer_read_only` for an observer, before
 params are read; `-32004 operation_busy` when another process holds the
-registry lock (retry); `-32005 state_unavailable` when serve has no project
+registry lock (retry the same call; no project is written and no other name
+is tried); `-32005 state_unavailable` when serve has no project
 registry; `-32000` when project storage is invalid or unavailable or the
 project limit is reached. An unnegotiated method returns `-32601`. Registry
 I/O and the Git check run off the event loop.

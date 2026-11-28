@@ -2,18 +2,31 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from ....core.project_context import discover_project
+from ....core.user_home import account_home
 from ....project_errors import ProjectRegistryBusyError, ProjectRegistryError
 from ....project_schema import validate_project_name
+from ....tools._shared.sandbox import _path_from_fd
 from ...resource_protocol import Access, ResourceMethod, require_params
 from .project_writes import _projects
 
 FEATURE = "project_init_v1"
 
 
-def _init(registry, directory: Path, name: str | None) -> dict:
+def _canonical(directory: str) -> Path:
+    """Resolve links and, on a case-insensitive disk, the stored letter case."""
+
+    descriptor = os.open(Path(directory).resolve(), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        return Path(_path_from_fd(descriptor))
+    finally:
+        os.close(descriptor)
+
+
+def _init(registry, zeta_home: Path, raw_directory: str, name: str | None) -> dict:
     from ...protocol import (
         ErrorDescriptor,
         ProtocolError,
@@ -22,33 +35,47 @@ def _init(registry, directory: Path, name: str | None) -> dict:
     )
 
     try:
-        if not directory.is_dir():
-            raise invalid_resource_params(reason="not_a_directory")
-        # Discovery owns the `$HOME`, filesystem-root, and Git rules that sessions use.
-        discovery = discover_project(directory)
-        if directory == discovery.user_home:
+        try:
+            directory = _canonical(raw_directory)
+        except OSError:
+            raise invalid_resource_params(reason="not_a_directory") from None
+        home = account_home()
+        if directory == home:
             raise invalid_resource_params(reason="home_directory")
-        if directory == discovery.filesystem_root:
+        if directory == Path(directory.anchor):
             raise invalid_resource_params(reason="filesystem_root")
+        if directory in home.parents:
+            # Every non-Git directory of every user would join this project.
+            raise invalid_resource_params(reason="contains_home_directory")
+        if directory == zeta_home or zeta_home in directory.parents:
+            raise invalid_resource_params(reason="inside_zeta_home")
         enclosing = registry.find_for_directory(directory)
-        created = enclosing is None
-        if enclosing is not None and Path(enclosing.canonical_integration_root) != directory:
-            raise invalid_resource_params(reason="inside_project", detail=enclosing.project_id)
-        if created and discovery.common_dir is not None:
+        if enclosing is not None:
+            return _result(enclosing, directory, created=False)
+        # Discovery owns the Git rules that sessions use.
+        discovery = discover_project(directory, user_home=home)
+        if discovery.common_dir is not None:
             # A Git checkout gets its project at its primary root when a session starts there.
             raise invalid_resource_params(reason="inside_git_repository")
-        if created and discovery.git_unavailable:
+        if discovery.git_unavailable:
             raise invalid_resource_params(reason="git_unavailable")
-        project = enclosing or registry.find_or_create_for_directory(directory, name=name, scope="directory")
+        project, created = registry.ensure_project_for_directory(directory, name=name, scope="directory")
+        return _result(project, directory, created=created)
     except ProjectRegistryBusyError:
         raise resource_error(ErrorDescriptor.RESOURCE_BUSY) from None
     except ProjectRegistryError:
         raise ProtocolError(ErrorDescriptor.INTERNAL_ERROR, "project storage is invalid or unavailable") from None
+
+
+def _result(project, directory: Path, *, created: bool) -> dict:
+    from ...protocol import invalid_resource_params
+
+    if Path(project.canonical_integration_root) != directory:
+        raise invalid_resource_params(reason="inside_project", detail=project.project_id)
     return {"data": {
         "project_id": project.project_id,
         "name": project.name,
         "root": project.canonical_integration_root,
-        # shortcut: two racing first calls both report created; the registry still keeps one project.
         "created": created,
     }}
 
@@ -68,7 +95,8 @@ async def project_init(client, request_id, params, controller):
     if not Path(directory).is_absolute():
         raise invalid_resource_params(reason="relative_path")
     registry = _projects(client).registry
-    return await client.connections.run_blocking(lambda: _init(registry, Path(directory).resolve(), name))
+    home = client.server.home
+    return await client.connections.run_blocking(lambda: _init(registry, home, directory, name))
 
 
 METHODS = (ResourceMethod("project_init", Access.CONTROLLER_WRITE, project_init),)

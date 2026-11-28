@@ -38,6 +38,7 @@ from .project_context.projection import (
 )
 from .project_errors import (
     ProjectNotFoundError,
+    ProjectRegistryBusyError,
     ProjectRegistryError,
 )
 from .project_locking import ProjectLockingMixin
@@ -632,22 +633,31 @@ class ProjectRegistry(
     def find_or_create_for_directory(
         self, directory: str | Path, *, name: str | None = None, scope: str = "git"
     ) -> Project:
-        """Find the project for a repository root, creating it safely if absent.
+        """Find the project for a repository root, creating it safely if absent."""
+        return self.ensure_project_for_directory(directory, name=name, scope=scope)[0]
+
+    def ensure_project_for_directory(
+        self, directory: str | Path, *, name: str | None = None, scope: str = "git"
+    ) -> tuple[Project, bool]:
+        """Return the project containing directory and whether this call created it.
 
         Creation races are resolved by re-reading the registry after another
-        process publishes the same canonical root.
+        process publishes the same canonical root. A busy registry lock raises
+        ``ProjectRegistryBusyError`` instead of trying another name.
         """
         path = Path(directory).expanduser().resolve()
         existing = self.find_for_directory(path)
         if existing is not None:
-            return existing
+            return existing, False
         base_name = name or path.name
         try:
-            return self.create_project(base_name, scope, path, memory_profile="zeta")
+            return self.create_project(base_name, scope, path, memory_profile="zeta"), True
+        except ProjectRegistryBusyError:
+            raise
         except ProjectRegistryError:
             existing = self.find_for_directory(path)
             if existing is not None:
-                return existing
+                return existing, False
             # Name allocation is retried under create_project's registry lock;
             # the canonical root check still makes concurrent callers converge.
             parent_name = path.parent.name or "repo"
@@ -659,11 +669,13 @@ class ProjectRegistry(
                 try:
                     return self.create_project(
                         candidate, scope, path, memory_profile="zeta"
-                    )
+                    ), True
+                except ProjectRegistryBusyError:
+                    raise
                 except ProjectRegistryError:
                     existing = self.find_for_directory(path)
                     if existing is not None:
-                        return existing
+                        return existing, False
             raise
 
     def find_for_directory(self, directory: str | Path) -> Project | None:

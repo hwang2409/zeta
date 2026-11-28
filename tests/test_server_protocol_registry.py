@@ -233,7 +233,7 @@ _OWNER_FAILURE_CASES = {
     "agent_profile_delete": (
         "zeta.skills.resource_store.delete", {"name": "test", "scope": "project", "revision": _REVISION},
     ),
-    "project_init": ("zeta.server.handlers.resources.project_init.discover_project", {"directory": "/"}),
+    "project_init": ("zeta.project_registry.ProjectRegistry.find_for_directory", {"directory": "/tmp"}),
     "session_history_read": ("zeta.server.handlers.resources.session_read._read", {"session_id": "other-session"}),
     "mcp_server_list": (f"{_MCP_OWNER}.read_disk", {}),
     "mcp_server_add": (f"{_MCP_OWNER}.add", {
