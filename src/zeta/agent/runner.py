@@ -886,9 +886,7 @@ async def _run_child(
     except BaseException:
         await release_setup_store()
         raise
-    selected_accounts = (
-        child_account_pins.snapshot() if child_account_pins is not None else {}
-    )
+    selected_accounts = child_account_pins.snapshot() if child_account_pins is not None else {}
     resume = None
     if background and loop.store.child_recovery_enabled:
         provider = getattr(child_backend, "provider", None)
