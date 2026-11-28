@@ -808,6 +808,11 @@ class AsyncDurableWritesMixin:
                 self._record_client_delivery_entries(entries)
         return entries
 
+    def _install_patch_fields(self: ConversationStore, delta: CommittedDelta[Any]) -> None:
+        for field, value in delta._resident_patch.values.items():
+            if getattr(self, field) == delta._resident_patch.expected[field]:
+                setattr(self, field, _copy_patch_value(field, value))
+
     def _install_committed_delta(
         self: ConversationStore, delta: CommittedDelta[Any]
     ) -> tuple[ConversationEntry, ...] | str:
@@ -816,11 +821,11 @@ class AsyncDurableWritesMixin:
             return ()
         entries_to_install = self._rebase_committed_entries(delta)
         if entries_to_install is None:
+            # The rows are resident and the owner's cursor is newer; the state fields still install.
+            self._install_patch_fields(delta)
             return ()
         entries = self._install_delta_entries(entries_to_install, delta)
-        for field, value in delta._resident_patch.values.items():
-            if getattr(self, field) == delta._resident_patch.expected[field]:
-                setattr(self, field, _copy_patch_value(field, value))
+        self._install_patch_fields(delta)
         cursor = delta.log_cursor
         self._entry_prefix_digest = cursor.entry_prefix_digest
         self._log_identity = cursor.identity
