@@ -379,6 +379,33 @@ async def test_idle_history_read_rejects_an_unsafe_registry_root(tmp_path: Path)
 
 
 @pytest.mark.asyncio
+async def test_idle_history_read_rejects_an_unreadable_registry_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=False, registry=False)
+    try:
+        target = await asyncio.to_thread(harness.session, None, 1)
+        projects = harness.server.home / "projects"
+        real_lstat = Path.lstat
+
+        def unreadable_root(path: Path):
+            if path == projects:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_lstat(path)
+
+        monkeypatch.setattr(Path, "lstat", unreadable_root)
+        await harness.server.start()
+
+        observer = await harness.client()
+        reply = await read(observer, "unreadable", session_id=target)
+        assert "error" in reply, reply
+        assert (reply["error"]["code"], reply["error"]["data"]["code"]) == (-32005, "state_unavailable")
+    finally:
+        monkeypatch.undo()
+        await close_serve(harness.server, *harness.writers)
+
+
+@pytest.mark.asyncio
 async def test_idle_history_read_rejects_malformed_launch_project(tmp_path: Path) -> None:
     harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
     try:
