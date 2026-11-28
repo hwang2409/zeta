@@ -22,6 +22,10 @@ def _canonical(directory: str) -> Path:
     descriptor = os.open(Path(directory).resolve(), os.O_RDONLY | os.O_DIRECTORY)
     try:
         return Path(_path_from_fd(descriptor))
+    except OSError:
+        # shortcut: a host with neither F_GETPATH nor /proc keeps the given letter case, so on a
+        # case-insensitive disk two spellings can register twice; add its fd-path API if zeta ships there.
+        return Path(directory).resolve()
     finally:
         os.close(descriptor)
 
@@ -40,6 +44,7 @@ def _init(registry, zeta_home: Path, raw_directory: str, name: str | None) -> di
         except OSError:
             raise invalid_resource_params(reason="not_a_directory") from None
         home = login_home()
+        zeta_home = _canonical(str(zeta_home))
         if directory == home:
             raise invalid_resource_params(reason="home_directory")
         if directory == Path(directory.anchor):

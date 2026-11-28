@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
 from tests.support.serve_contract import ServeClient, ServeContract
@@ -18,6 +19,7 @@ from tests.test_server_project_writes import _in_process, _off_loop, _registry_w
 from tests.test_server_projects import _server
 from zeta.project_errors import ProjectRegistryBusyError
 from zeta.project_registry import ProjectRegistry
+from zeta.server import ZetaServer
 from zeta.server.handlers.resources import project_init
 
 FEATURES = ["projects", "project_init_v1"]
@@ -281,3 +283,77 @@ async def test_project_init_busy_registry_is_retryable_and_never_suffixes(
     assert blocked["error"]["data"]["code"] == "operation_busy"
     assert names == ["pages"]
     assert retried["result"]["data"]["name"] == "pages" and retried["result"]["data"]["created"] is True
+
+
+@pytest.mark.asyncio
+async def test_project_init_refuses_zeta_home_spelled_in_another_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not _case_insensitive(tmp_path):
+        pytest.skip("filesystem is case-sensitive")
+    (tmp_path / "ZetaHome" / "sub").mkdir(parents=True)
+    (tmp_path / "launch").mkdir()
+    # test-contract: seam the account home comes from the password database, not the environment
+    monkeypatch.setattr(project_init, "login_home", lambda: tmp_path / "me", raising=False)
+    server = ZetaServer(
+        home=tmp_path / "zetahome",  # ZETA_HOME set with letter case the disk does not store
+        cwd=tmp_path / "launch",
+        provider="codex",
+        port=0,
+        backend_factory=lambda provider, model, home: (FakeBackend([]), model or "offline"),
+    )
+    (server.home / "settings.toml").write_text("[retention]\ndays = 0\n")
+    reader, writer = await _in_process(server, FEATURES)
+    try:
+        inside = await _call(reader, writer, "inside", tmp_path / "ZetaHome" / "sub")
+    finally:
+        await close_serve(server, writer)
+    assert inside["error"]["data"]["reason"] == "inside_zeta_home", inside
+
+
+@pytest.mark.asyncio
+async def test_project_init_reports_not_created_when_another_creator_wins_the_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "pages").mkdir()
+    server, reader, writer = await _in_process_server(tmp_path, monkeypatch, tmp_path / "me")
+    real_create = ProjectRegistry.create_project
+    published: list[str] = []
+
+    def lose_race(self, name, scope, root, **kwargs):
+        if not published:
+            # Another process publishes the exact root after our find and before our create.
+            published.append(real_create(self, name, scope, root, **kwargs).project_id)
+        return real_create(self, name, scope, root, **kwargs)
+
+    try:
+        with monkeypatch.context() as patch:
+            # test-contract: seam another creator registers the same root between find and create
+            patch.setattr(ProjectRegistry, "create_project", lose_race)
+            raced = await _call(reader, writer, "race", tmp_path / "pages")
+        projects = (await _request(reader, writer, "list", "list_projects", {}))[-1]["result"]["projects"]
+    finally:
+        await close_serve(server, writer)
+    assert raced["result"]["data"]["created"] is False, raced
+    assert raced["result"]["data"]["project_id"] == published[0]
+    assert len(projects) == 1
+
+
+@pytest.mark.asyncio
+async def test_project_init_without_an_fd_path_api_falls_back_to_the_resolved_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "pages").mkdir()
+
+    def no_fd_path_api(descriptor: int) -> str:
+        raise OSError("no supported file-descriptor path API on this platform")
+
+    # test-contract: seam a host with neither F_GETPATH nor /proc
+    monkeypatch.setattr(project_init, "_path_from_fd", no_fd_path_api)
+    server, reader, writer = await _in_process_server(tmp_path, monkeypatch, tmp_path / "me")
+    try:
+        made = await _call(reader, writer, "made", tmp_path / "pages")
+    finally:
+        await close_serve(server, writer)
+    assert made["result"]["data"]["created"] is True, made
+    assert made["result"]["data"]["root"] == str((tmp_path / "pages").resolve())
