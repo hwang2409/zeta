@@ -667,24 +667,30 @@ def resolve_project_context_from_projects(
 
     if not discovery.eligible:
         return None
-    roots = (
-        (discovery.cwd,)
-        if discovery.primary_root is None
-        else (discovery.primary_root,)
-    )
-    for root in roots:
-        project = next(
-            (
-                candidate
-                for candidate in projects
-                if candidate.canonical_integration_root is not None
-                and Path(candidate.canonical_integration_root) == root
-                and _valid_registry_candidate(candidate, discovery) is not None
-            ),
-            None,
+    if discovery.primary_root is None:
+        # A directory project: the most-specific root that contains cwd, as find_for_directory picks.
+        containing = [
+            candidate
+            for candidate in projects
+            if candidate.canonical_integration_root is not None
+            and discovery.cwd.is_relative_to(candidate.canonical_integration_root)
+        ]
+        return _valid_registry_candidate(
+            max(containing, key=lambda item: len(item.canonical_integration_root), default=None),
+            discovery,
         )
-        if project is not None:
-            return project
+    project = next(
+        (
+            candidate
+            for candidate in projects
+            if candidate.canonical_integration_root is not None
+            and Path(candidate.canonical_integration_root) == discovery.primary_root
+            and _valid_registry_candidate(candidate, discovery) is not None
+        ),
+        None,
+    )
+    if project is not None:
+        return project
     if discovery.common_dir is None:
         return None
     return next(
@@ -879,6 +885,11 @@ def load_project_context(
         stop_at = Path(repo_root).expanduser().resolve()
     else:
         stop_at = _default_stop_at(working_dir, Path.home().expanduser().resolve())
+    if cwd_project is not None and cwd_project.canonical_integration_root is not None:
+        # A directory project's root bounds the walk when it sits above the given root.
+        project_root = Path(cwd_project.canonical_integration_root)
+        if working_dir.is_relative_to(stop_at) and stop_at.is_relative_to(project_root):
+            stop_at = project_root
 
     if system_override is None:
         system_override = _read_optional(home / SYSTEM_FILENAME)
