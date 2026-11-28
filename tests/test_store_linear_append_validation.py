@@ -400,3 +400,89 @@ def test_non_linear_append_keeps_the_full_validator(
         assert len(store.branch_refs()) == 2
     finally:
         store.close()
+
+
+def test_fork_batch_relation_is_checked_against_its_own_branch(
+    tmp_path: Path,
+) -> None:
+    store = ConversationStore(tmp_path, session_id="fork-relation")
+    try:
+        first = store.append_message(_user("one"))
+        notice = store.append_agent_notification(
+            "child-a",
+            child_session_path="/c/a",
+            description="a",
+            status="completed",
+            text="done",
+        )
+        before = store.path.read_bytes()
+        # the notification is active on the tip branch but not on first's branch
+        row = ConversationRow(
+            "notification_ack", {"notification_id": notice.id}, first.id
+        )
+        error = _error(
+            lambda: store.commit(
+                AppendConversationRows((row,)), store.conversation_generation
+            )
+        )
+        assert error == (
+            "ConversationIntegrityError: notification acknowledgement is not "
+            f"linked: {notice.id}"
+        )
+        assert store.path.read_bytes() == before, "a rejected fork must not write"
+    finally:
+        store.close()
+
+
+def test_writable_reload_of_unterminated_row_matches_a_fresh_reopen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _deterministic(monkeypatch)
+    owner = ConversationStore(tmp_path, session_id="unterminated")
+    external = ConversationStore(tmp_path, session_id="unterminated")
+    try:
+        owner.append_message(_user("one"))
+        external.refresh()
+        external.append_message(_assistant("external"))
+        # an external writer left its final row without the line terminator
+        data = owner.path.read_bytes()
+        owner.path.write_bytes(data.removesuffix(b"\n"))
+        reloads = owner._full_reload_count
+        owner.refresh()
+        assert owner._full_reload_count == reloads, "the tail must load incrementally"
+        assert owner.path.read_bytes() == data
+        owner.append_message(_user("after"))
+        fresh = ConversationStore(tmp_path, session_id="unterminated")
+        try:
+            assert _spans(owner) == _spans(fresh)
+        finally:
+            fresh.close()
+    finally:
+        owner.close()
+        external.close()
+
+
+def test_in_batch_id_collision_is_rejected_before_the_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ConversationStore(tmp_path, session_id="collision")
+    try:
+        store.append_message(_user("one"))
+        before = store.path.read_bytes()
+        # test-contract: seam a constant random source makes two batch rows share one id
+        monkeypatch.setattr(os, "urandom", lambda size: b"\x01" * size)
+        error = _error(
+            lambda: store.append_many(
+                [
+                    ("message", {"message": _assistant("a").to_dict()}),
+                    ("message", {"message": _assistant("b").to_dict()}),
+                ]
+            )
+        )
+        assert (
+            error
+            == f"ConversationIntegrityError: duplicate conversation id: {'01' * 16}"
+        )
+        assert store.path.read_bytes() == before
+    finally:
+        store.close()
