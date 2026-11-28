@@ -7,7 +7,7 @@ import math
 import os
 import time
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -332,8 +332,78 @@ def drop_invalid_killed_task_metadata(
     return lifecycle
 
 
-def _parse_agent_state(value: dict[str, Any], state_path: Path) -> dict[str, Any]:
-    """Validate and return the agent-lifecycle fields of a session state dict."""
+def _same_json(left: object, right: object) -> bool:
+    """Return whether two parsed JSON values are equal with the same JSON types.
+
+    Plain ``==`` treats ``true``, ``1`` and ``1.0`` as equal, which would let an
+    external type change skip marker validation.
+    """
+
+    if type(left) is not type(right):
+        return False
+    if type(left) is dict:
+        return left.keys() == right.keys() and all(
+            _same_json(value, right[key]) for key, value in left.items()
+        )
+    if type(left) is list:
+        return len(left) == len(right) and all(
+            _same_json(a, b) for a, b in zip(left, right, strict=True)
+        )
+    return left == right
+
+
+def _validate_child_marker(call_id: object, marker: object, state_path: Path) -> None:
+    if (
+        type(call_id) is not str
+        or not call_id
+        or type(marker) is not dict
+        or type(marker.get("tool_call")) is not dict
+        or type(marker.get("child_session_path")) is not str
+        or not marker["child_session_path"]
+        or type(marker.get("description")) is not str
+        or not marker["description"]
+        or (
+            "agent_type" in marker
+            and (type(marker["agent_type"]) is not str or not marker["agent_type"])
+        )
+        or (
+            "turns_used" in marker
+            and (type(marker["turns_used"]) is not int or marker["turns_used"] < 0)
+        )
+        or ("background" in marker and type(marker["background"]) is not bool)
+        or (
+            "child_instance_id" in marker
+            and (
+                type(marker["child_instance_id"]) is not str
+                or not marker["child_instance_id"]
+            )
+        )
+    ):
+        raise ConversationIntegrityError(
+            f"session state child marker is invalid: {state_path}"
+        )
+    try:
+        ToolCall.from_dict(marker["tool_call"])
+        if "resume" in marker:
+            validate_child_resume(marker["resume"])
+    except ValueError as exc:
+        raise ConversationIntegrityError(
+            f"session state child tool call is invalid: {state_path}"
+        ) from exc
+
+
+def _parse_agent_state(
+    value: dict[str, Any],
+    state_path: Path,
+    known_markers: Mapping[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Validate and return the agent-lifecycle fields of a session state dict.
+
+    Child markers are never mutated in place, so the returned map shares them with
+    ``value``. A marker equal (with the same JSON types) to the one in
+    ``known_markers`` (already validated) is not validated again; the known object
+    is reused.
+    """
 
     agent_counter = value.get("agent_counter", 0)
     if type(agent_counter) is not int or agent_counter < 0:
@@ -345,44 +415,14 @@ def _parse_agent_state(value: dict[str, Any], state_path: Path) -> dict[str, Any
         raise ConversationIntegrityError(
             f"session state child markers are invalid: {state_path}"
         )
+    children: dict[str, dict[str, Any]] = {}
     for call_id, marker in agent_children.items():
-        if (
-            type(call_id) is not str
-            or not call_id
-            or type(marker) is not dict
-            or type(marker.get("tool_call")) is not dict
-            or type(marker.get("child_session_path")) is not str
-            or not marker["child_session_path"]
-            or type(marker.get("description")) is not str
-            or not marker["description"]
-            or (
-                "agent_type" in marker
-                and (type(marker["agent_type"]) is not str or not marker["agent_type"])
-            )
-            or (
-                "turns_used" in marker
-                and (type(marker["turns_used"]) is not int or marker["turns_used"] < 0)
-            )
-            or ("background" in marker and type(marker["background"]) is not bool)
-            or (
-                "child_instance_id" in marker
-                and (
-                    type(marker["child_instance_id"]) is not str
-                    or not marker["child_instance_id"]
-                )
-            )
-        ):
-            raise ConversationIntegrityError(
-                f"session state child marker is invalid: {state_path}"
-            )
-        try:
-            ToolCall.from_dict(marker["tool_call"])
-            if "resume" in marker:
-                validate_child_resume(marker["resume"])
-        except ValueError as exc:
-            raise ConversationIntegrityError(
-                f"session state child tool call is invalid: {state_path}"
-            ) from exc
+        known = None if known_markers is None else known_markers.get(call_id)
+        if known is not None and _same_json(known, marker):
+            children[call_id] = known
+            continue
+        _validate_child_marker(call_id, marker, state_path)
+        children[call_id] = marker
     agent_parent = value.get("agent_parent")
     if agent_parent is not None and (
         type(agent_parent) is not dict
@@ -419,7 +459,7 @@ def _parse_agent_state(value: dict[str, Any], state_path: Path) -> dict[str, Any
         )
     return {
         "agent_counter": agent_counter,
-        "agent_children": copy.deepcopy(agent_children),
+        "agent_children": children,
         "agent_parent": copy.deepcopy(agent_parent),
         "agent_canceled": copy.deepcopy(agent_canceled),
     }
@@ -433,12 +473,15 @@ def _apply_agent_state(
     agent_parent: dict[str, Any] | None,
     agent_canceled: dict[str, Any] | None,
 ) -> None:
-    """Add the nonempty agent-lifecycle fields into a session state dict."""
+    """Add the nonempty agent-lifecycle fields into a session state dict.
+
+    ``agent_children`` holds only the markers to publish; the writer copies values.
+    """
 
     if agent_counter:
         state["agent_counter"] = agent_counter
     if agent_children:
-        state["agent_children"] = copy.deepcopy(agent_children)
+        state["agent_children"] = agent_children
     if agent_parent is not None:
         state["agent_parent"] = copy.deepcopy(agent_parent)
     if agent_canceled is not None:
@@ -516,6 +559,7 @@ class AgentStateMixin:
             marker.update(_agent_type_metadata(agent_type))
             marker_key = child_instance_id or tool_call.id
             self._agent_children[marker_key] = marker
+            self._dirty_agent_children.add(marker_key)
             self._write_session_state(self.bash_cwd, self._todo_items)
 
     @property
@@ -533,18 +577,20 @@ class AgentStateMixin:
     def select_child_accounts(self, marker_key: str, pins: dict[str, str]) -> None:
         with self._append_lock():
             self._load_session_state()
-            descriptor = self._agent_children[marker_key]["resume"]
+            marker = self._agent_children[marker_key]
+            descriptor = marker["resume"]
             if descriptor["account_pins"] == "selected":
                 if descriptor["selected_accounts"] != pins:
                     raise ValueError("child accounts are already pinned")
                 return
             candidate = {**descriptor, "account_pins": "selected", "selected_accounts": pins}
             validate_child_resume(candidate)
-            self._agent_children[marker_key]["resume"] = candidate
+            self._agent_children[marker_key] = {**marker, "resume": candidate}
+            self._dirty_agent_children.add(marker_key)
             self._write_session_state(self.bash_cwd, self._todo_items)
 
     def agent_children(self) -> dict[str, dict[str, Any]]:
-        """Return durable markers for children that did not finish."""
+        """Return a detached copy of the markers for children that did not finish."""
 
         return copy.deepcopy(self._agent_children)
 
@@ -554,8 +600,10 @@ class AgentStateMixin:
         if type(turns_used) is not int or turns_used < 0:
             raise ValueError("child turns must be a nonnegative integer")
         marker = self._agent_children.get(marker_key)
-        if marker is not None:
-            marker["turns_used"] = turns_used
+        if marker is not None and marker.get("turns_used") != turns_used:
+            # Markers are shared with snapshots and the state cache: replace, never mutate.
+            self._agent_children[marker_key] = {**marker, "turns_used": turns_used}
+            self._dirty_agent_children.add(marker_key)
 
     def persist_agent_child_turns(self, marker_key: str, turns: int) -> None:
         with self._append_lock():
