@@ -2118,7 +2118,7 @@ async def test_async_publish_matches_fresh_load_after_each_owner_worker_race(
 
 
 @pytest.mark.asyncio
-async def test_typed_mutation_snapshots_one_nested_resident_field(
+async def test_typed_mutation_snapshots_resident_fields_without_deep_copies(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2141,7 +2141,8 @@ async def test_typed_mutation_snapshots_one_nested_resident_field(
         # test-contract: seam measures snapshot work through a real typed mutation
         monkeypatch.setattr(_async_writes.copy, "deepcopy", counted_deepcopy)
         await store.append_message_async(message(MessageRole.ASSISTANT, "worker"))
-        assert resident_deepcopies == 1
+        # Child markers are replaced, never mutated, so no snapshot field needs a deep copy.
+        assert resident_deepcopies == 0
     finally:
         store.close()
 

@@ -21,6 +21,8 @@ if TYPE_CHECKING:
 
 # the closed set read_usage accepts has no "unreadable"; a new string is a format change
 _UNREADABLE_ERROR = "internal refresh error; retry or restart zeta"
+_AUTH_ERROR = "authentication failed; log in again"
+_NETWORK_ERROR = "network error; check your connection and retry"
 FRESH_FOR = timedelta(minutes=15)
 REFRESH_COOLDOWN = timedelta(seconds=60)
 REQUEST_TIMEOUT_SECONDS = 15.0
@@ -181,10 +183,10 @@ def read_usage(store: AccountStore, account: AccountId, *, now: datetime | None 
             raise ValueError
         error = value.get("last_error")
         if error is not None and error not in {
-            "authentication failed; log in again",
+            _AUTH_ERROR,
             "rate limited; retry later",
             "invalid usage response; retry later",
-            "network error; check your connection and retry",
+            _NETWORK_ERROR,
             "provider error; retry later",
             "refresh canceled; retry",
             "internal refresh error; retry or restart zeta",
@@ -197,7 +199,7 @@ def read_usage(store: AccountStore, account: AccountId, *, now: datetime | None 
                 seconds=REQUEST_TIMEOUT_SECONDS + IN_FLIGHT_GRACE_SECONDS
             )
         ):
-            error = "network error; check your connection and retry"
+            error = _NETWORK_ERROR
         return UsageState(snapshot, usage_freshness(snapshot, now), error, attempt)
     except (OSError, TypeError, ValueError, json.JSONDecodeError):
         return UsageState(None, "usage unknown", "invalid usage response")
@@ -286,7 +288,7 @@ class AccountUsage:
                     self._request(account, client), REQUEST_TIMEOUT_SECONDS
                 )
                 if response.status_code in {401, 403}:
-                    error = "authentication failed; log in again"
+                    error = _AUTH_ERROR
                 elif response.status_code == 429:
                     error = "rate limited; retry later"
                 elif response.status_code != 200:
@@ -299,7 +301,7 @@ class AccountUsage:
                 self._write_failed(account, state, now, "refresh canceled; retry")
                 raise
             except (httpx.HTTPError, TimeoutError):
-                error = "network error; check your connection and retry"
+                error = _NETWORK_ERROR
             except AccountCredentialLockTimeoutError:
                 raise
             except CredentialReadError as exc:
@@ -307,14 +309,7 @@ class AccountUsage:
                     raise  # nothing was read; the next account would fail the same way
                 error = _UNREADABLE_ERROR
             except RuntimeError as exc:
-                from ..codex import CodexAuthError
-                from ..providers.anthropic_errors import AnthropicAuthError
-
-                error = (
-                    "authentication failed; log in again"
-                    if isinstance(exc, (CodexAuthError, AnthropicAuthError))
-                    else "internal refresh error; retry or restart zeta"
-                )
+                error = _token_failure_label(exc)
             except (TypeError, ValueError, json.JSONDecodeError):
                 error = "invalid usage response; retry later"
             self._write_failed(account, state, now, error)
@@ -385,6 +380,44 @@ class AccountUsage:
             value.update(_snapshot_json(snapshot))
         data = (json.dumps(value, separators=(",", ":"), sort_keys=True) + "\n").encode()
         self.store._write_usage_bytes(account, data)
+
+
+def _token_failure_label(exc: RuntimeError) -> str:
+    """Name a failed access-token step; only a rejected login says log in again."""
+    from ..codex import CodexAuthError, CodexHTTPError
+    from ..providers.anthropic_errors import AnthropicAuthError, AnthropicHTTPError
+
+    if isinstance(exc, (CodexHTTPError, AnthropicHTTPError)):
+        # the token endpoint was unreachable or answered 429/5xx/another 4xx;
+        # 401 and 400 invalid_grant raise the login-required auth errors instead
+        if exc.status_code is None:
+            return _NETWORK_ERROR
+        return "rate limited; retry later" if exc.status_code == 429 else "provider error; retry later"
+    if isinstance(exc, (CodexAuthError, AnthropicAuthError)):
+        return _AUTH_ERROR
+    return "internal refresh error; retry or restart zeta"
+
+
+def clear_auth_error(store: AccountStore, account: AccountId) -> None:
+    """Drop a rejected-login label once a new login is saved; keep other failures.
+
+    Network, rate-limit, and provider failures do not depend on the login, so a
+    new login does not fix them and their labels stay until the next refresh.
+    """
+
+    with store.usage_guard(account):
+        raw = store._read_usage_bytes(account)
+        if raw is None:
+            return
+        try:
+            value = json.loads(raw)
+        except ValueError:  # includes bad UTF-8; read_usage already shows it as invalid
+            return
+        if not isinstance(value, dict) or value.get("last_error") != _AUTH_ERROR:
+            return
+        value["last_error"] = None
+        data = (json.dumps(value, separators=(",", ":"), sort_keys=True) + "\n").encode()
+        store._write_usage_bytes(account, data)
 
 
 def record_usage_snapshot(

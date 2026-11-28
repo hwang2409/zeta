@@ -791,8 +791,16 @@ class AccountCredentials:
         cancel_event: threading.Event | None = None,
     ) -> None:
         with self.store.credential_guard(self.account, timeout=lock_timeout) as home_fd:
-            if cancel_event is None or not cancel_event.is_set():
-                self._publish(home_fd, tokens)
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            self._publish(home_fd, tokens)
+        from .usage import clear_auth_error
+
+        # after the credential locks: a usage refresh takes usage.lock, then them
+        try:
+            clear_auth_error(self.store, self.account)
+        except OSError:
+            pass  # the login is saved; the next usage refresh rewrites the label
 
     def bootstrap(self) -> OAuthTokens | None:
         with self.store.credential_guard(
