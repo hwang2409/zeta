@@ -196,10 +196,12 @@ async def test_per_spawn_cost_does_not_grow_with_live_children(tmp_path, monkeyp
     early_ms = statistics.median(batch["ms"] for batch in per_spawn[4:9])
     late_ms = statistics.median(batch["ms"] for batch in per_spawn[35:40])
     if late_ms > 2 * early_ms:
-        # Row decodes per spawn still grow with the parent's rows (about 100 at 40 children, 2,900
-        # at 390): the full-branch validation on each append and the full row rebuild on each
-        # writer reload. The append-path slice removes them; then this becomes a plain assert.
+        # Still O(parent rows) per spawn after the append-path slice: an append on the event loop
+        # marks the history index unavailable (core/store/_history_index.py:1336), so the next
+        # off-loop append rebuilds it from every row (_history_index.py:1339 -> sync_validated ->
+        # _rebuild :391). Also the one whole-file session_state.json write and its marker compare
+        # (core/agent_state.py:335 _same_json). The ratio measured 1.7x-2.9x; it is not yet 3/3.
         pytest.xfail(
             f"per-spawn {early_ms:.1f} ms at 40-89 vs {late_ms:.1f} ms at 350-399; "
-            f"row decodes per spawn {early['decodes']} -> {late['decodes']} until the append-path slice"
+            f"row decodes per spawn {early['decodes']} -> {late['decodes']}; history index rebuilds"
         )
