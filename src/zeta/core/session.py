@@ -8,6 +8,7 @@ import fcntl
 import json
 import logging
 import os
+import pwd
 import uuid
 import weakref
 from collections.abc import Callable
@@ -101,6 +102,12 @@ def env_home() -> Path:
     """Return zeta's home, honoring the test and local override."""
 
     return Path(os.environ.get("ZETA_HOME", Path.home() / ".zeta"))
+
+
+def login_home() -> Path:
+    """Return the login home from the password database; `$HOME` and `ZETA_HOME` do not move it."""
+
+    return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
 
 
 def account_home(home: str | Path | None = None) -> Path:
