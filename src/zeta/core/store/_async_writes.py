@@ -331,6 +331,12 @@ class _MarkAgentCanceledCommand(_StoreMutationCommand):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class _AllocateAgentIndexCommand(_StoreMutationCommand):
+    def apply(self, store: Any) -> int:
+        return store.allocate_agent_index()
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class _RegisterAgentChildCommand(_StoreMutationCommand):
     tool_call: Any
     child_session_path: str

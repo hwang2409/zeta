@@ -18,8 +18,8 @@ from ..core.agent_state import _lifecycle_elapsed
 from ..core.checkpoints.mutation import AppendConversationRows, ConversationRow
 from ..core.store import MAX_AGENT_NOTIFICATION_TEXT, ConversationStore
 from ..core.store._async_writes import (
+    _AllocateAgentIndexCommand,
     _RegisterAgentChildCommand,
-    _SelectChildAccountsCommand,
 )
 from ..media.image_policy import image_policy_for_provider
 from ..path_identity import same_physical_path
@@ -792,7 +792,7 @@ async def _run_child(
         if preset.source == "packaged" and preset.name == GENERAL_PRESET.name
         else preset.name
     )
-    child_number = loop.store.allocate_agent_index()
+    child_number = await loop.store._commit_storage_command(_AllocateAgentIndexCommand())
     parent_identity = loop.agent_instance_id or loop.store.session_id
     child_instance_id = f"{parent_identity}:{child_number}"
     agents_root = loop.store.session_dir / "agents"
@@ -874,6 +874,21 @@ async def _run_child(
     assert setup_task is not None
     store_bound = False
 
+    # Pin the child's accounts before its marker, so the one marker write holds them.
+    try:
+        child_account_pins = (
+            await await_joined_offload(
+                account_context.child_snapshot, getattr(child_backend, "provider", None)
+            )
+            if account_context is not None
+            else None
+        )
+    except BaseException:
+        await release_setup_store()
+        raise
+    selected_accounts = (
+        child_account_pins.snapshot() if child_account_pins is not None else {}
+    )
     resume = None
     if background and loop.store.child_recovery_enabled:
         provider = getattr(child_backend, "provider", None)
@@ -885,7 +900,8 @@ async def _run_child(
             "effective_max_turns": requested_max_turns, "depth": child_depth,
             "cwd": child_cwd, "description": description, "background": background,
             "follow_up": follow_up_loop, "explicit_finish": explicit_finish,
-            "account_pins": "pending", "selected_accounts": {},
+            "account_pins": "selected",
+            "selected_accounts": {name: str(account) for name, account in selected_accounts.items()},
         }
 
     async def register_run() -> ChildRunTransitionOwner:
@@ -936,20 +952,6 @@ async def _run_child(
             description,
             accepts_follow_ups=follow_up_loop,
         )
-        child_account_pins = (
-            await await_joined_offload(
-                account_context.child_snapshot, getattr(child_backend, "provider", None)
-            )
-            if account_context is not None
-            else None
-        )
-        selected_accounts = (
-            child_account_pins.snapshot() if child_account_pins is not None else {}
-        )
-        if resume is not None:
-            await loop.store._commit_storage_command(_SelectChildAccountsCommand(
-                run_id=child_instance_id, pins={provider: str(account) for provider, account in selected_accounts.items()},
-            ))
         child_turn_control = turn_control_for(requested_max_turns, child_path)
         await run_owner.start(lambda: start_lifecycle(selected_accounts))
         child_store.bind_owner_thread()

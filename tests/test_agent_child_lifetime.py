@@ -17,10 +17,13 @@ from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 
 SETUP_POINTS = (
-    "lineage", "append_child_start", "child_snapshot", "start_lifecycle",
+    "lineage", "append_child_start", "start_lifecycle",
     "build_child_loop", "base_system_prompt", "refresh_live_config", "step_delivery",
 )
-BEFORE_MARKER = ("resolve_cwd", "resolve_child_backend", "ensure_mcp", "open_child_store", "activate_runtime_lease")
+BEFORE_MARKER = (
+    "resolve_cwd", "resolve_child_backend", "ensure_mcp", "open_child_store", "activate_runtime_lease",
+    "child_snapshot",
+)
 
 
 @pytest.mark.asyncio
@@ -29,6 +32,8 @@ BEFORE_MARKER = ("resolve_cwd", "resolve_child_backend", "ensure_mcp", "open_chi
     *(("close", point) for point in (*BEFORE_MARKER, *SETUP_POINTS, "serve_receipt", "cleanup_cancel")),
     *(("cancel", point) for point in ("cleanup_cancel", "cancel_read", "cancel_confirmation", "cancel_reread", "success")),
     *(("tool_close", point) for point in SETUP_POINTS),
+    # The account snapshot precedes the marker, so it is also canceled and tool-closed before it.
+    ("cancel", "child_snapshot"), ("tool_close", "child_snapshot"),
     ("tool_repeat_close", "build_child_loop"),
     ("repeat_close", "cleanup_cancel"),
 ])

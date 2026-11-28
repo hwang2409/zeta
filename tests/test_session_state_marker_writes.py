@@ -13,8 +13,10 @@ from zeta.core.store import ConversationStore
 from zeta.protocol.types import ToolCall
 
 # sha256 of the normalized trace below, recorded on base ad8a89068 (before markers were
-# copied on write). A different value means the stored bytes or the marker reads changed.
-_BASE_TRACE_SHA256 = "baaa90f9bedbf240c695d1abe4e36f95912434f581aef1bbc4c974fc7c315f94"
+# copied on write), then with one change: allocate_agent_index no longer writes the file, so
+# the "allocate" step lacks "agent_counter" until register writes it. A different value means
+# the stored bytes or the marker reads changed.
+_BASE_TRACE_SHA256 = "c005790a2a4094189b867900e52040a996ee4665ac0b6846be8428d43eaa0694"
 
 
 def _resume(cwd: str) -> dict[str, object]:
