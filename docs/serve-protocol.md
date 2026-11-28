@@ -2748,6 +2748,49 @@ when project storage is invalid or unavailable, as for `project_show`. Errors se
 where named) and never include paths or owner text. An unnegotiated method
 returns `-32601`.
 
+### project init (`project_init_v1` feature)
+
+| method | version | feature | access |
+| --- | --- | --- | --- |
+| `project_init` | `1.0` | `project_init_v1` | `controller_write` |
+
+`project_init {directory, name?}` registers a directory that is not in a Git
+repository as a project, as `zeta project init` does from a terminal. Sessions
+then started at that directory belong to it. `directory` is an absolute path;
+serve resolves links before it compares paths. `name` defaults to the
+directory's name. If that name is taken by another project, the registry adds
+the parent directory's name (`site` becomes `site-b`), then a short hash, the
+same rule the TUI uses for repository projects. The registry's `scope` label is
+not a param: it has no behavior, and serve stores `directory`.
+
+The call is idempotent. When a project already has `directory` as its root,
+the call returns that project unchanged with `created: false`, also for a
+repository root registered by the TUI. Otherwise it creates one project and
+returns `created: true`. The result is
+`{data: {project_id, name, root, created}}`.
+
+Refusals return `-32602` with `data.code` `invalid_params` and one
+`data.reason`; nothing is written:
+
+| `data.reason` | when |
+| --- | --- |
+| `relative_path` | `directory` is not absolute |
+| `not_a_directory` | `directory` does not exist or is not a directory |
+| `home_directory` | `directory` is the serve user's `$HOME` |
+| `filesystem_root` | `directory` is `/` |
+| `inside_project` | `directory` is below another project's root; `data.detail` is that project's id |
+| `inside_git_repository` | `directory` is in a Git checkout; a session started there creates the project at the primary checkout root |
+| `git_unavailable` | Git could not be run or timed out, so serve cannot tell whether `directory` is in a checkout |
+| `invalid_name` | `name` is empty, too long, has control characters, or looks like a project id |
+
+Other errors: `-32602 invalid_params` (no `data.reason`) for unknown fields or
+a bad `directory` type; `-32008 observer_read_only` for an observer, before
+params are read; `-32004 operation_busy` when another process holds the
+registry lock (retry); `-32005 state_unavailable` when serve has no project
+registry; `-32000` when project storage is invalid or unavailable or the
+project limit is reached. An unnegotiated method returns `-32601`. Registry
+I/O and the Git check run off the event loop.
+
 ## errors
 
 Error responses use standard JSON-RPC codes where applicable. Each emitted variant selects one registered descriptor.
