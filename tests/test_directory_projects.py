@@ -16,7 +16,7 @@ from zeta.core.project_context import (
     discover_project,
     resolve_project_context_from_projects,
 )
-from zeta.project_registry import ProjectRegistry, most_specific_containing
+from zeta.project_registry import ProjectRegistry
 from zeta.server import ZetaServer
 
 
@@ -58,10 +58,14 @@ def _assert_directory_prompt(prompt: str, project_id: str) -> None:
     assert "DIRECTORY-MEMORY-MARK" in prompt
 
 
-async def _new_session(server: ZetaServer, cwd: Path):
+async def _new_session(server: ZetaServer, cwd: Path, init: Path | None = None):
     reader, writer = await _connect(server)
-    hello = {"protocol_version": "1.0", "client_version": "1.1", "features": ["session_cwd"]}
+    features = ["session_cwd", "projects", "project_init_v1"]
+    hello = {"protocol_version": "1.2", "client_version": "1.1", "features": features}
     assert "result" in (await _request(reader, writer, 1, "hello", hello))[-1]
+    if init is not None:
+        initialized = (await _request(reader, writer, 3, "project_init", {"directory": str(init)}))[-1]
+        assert initialized["result"]["data"]["created"] is True, initialized
     created = (await _request(reader, writer, 2, "new_session", {"cwd": str(cwd)}))[-1]
     assert "result" in created, created
     return writer, server.controllers.attached().runtime.metadata
@@ -129,13 +133,14 @@ async def test_serve_nested_directory_projects_pick_the_most_specific(tmp_path: 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("boundary", ["home", "root"])
 async def test_serve_home_and_filesystem_root_projects_stay_refused(
-    tmp_path: Path, boundary: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str
 ) -> None:
     home = tmp_path / "zeta"
     folder = tmp_path / "plain" / "x"
     folder.mkdir(parents=True)
-    # serve treats ZETA_HOME's parent as the user home
     project_root = tmp_path if boundary == "home" else Path("/")
+    # the account home comes from the password database; point it at a temp dir
+    monkeypatch.setattr("zeta.server.runtime.login_home", lambda: tmp_path.resolve(), raising=False)
     await asyncio.to_thread(
         ProjectRegistry(home / "projects").create_project, "boundary", "manual", project_root
     )
@@ -144,6 +149,41 @@ async def test_serve_home_and_filesystem_root_projects_stay_refused(
     try:
         writer, metadata = await _new_session(server, folder)
         assert metadata.project_id is None
+    finally:
+        await close_serve(server, *([writer] if writer else []))
+
+
+@pytest.mark.asyncio
+async def test_custom_zeta_home_parent_is_not_home(tmp_path: Path) -> None:
+    """custom ZETA_HOME under a temp dir must not make the temp dir's parent "home"."""
+    root, nested, project_id = await asyncio.to_thread(
+        _directory_project, tmp_path, tmp_path / "R" / "zeta"
+    )
+    server = _server(root / "zeta", tmp_path)
+    writer = None
+    try:
+        writer, metadata = await _new_session(server, nested)
+        assert metadata.project_id == project_id
+        _assert_directory_prompt(metadata.system_prompt, project_id)
+    finally:
+        await close_serve(server, *([writer] if writer else []))
+
+
+@pytest.mark.asyncio
+async def test_project_init_folder_then_new_session_below_joins_it(tmp_path: Path) -> None:
+    home = tmp_path / "zeta"
+    root = (tmp_path / "pages").resolve()
+    nested = root / "x" / "y"
+    nested.mkdir(parents=True)
+    (root / "AGENTS.md").write_text("ROOT-AGENTS-MARK", encoding="utf-8")
+    server = _server(home, tmp_path)
+    writer = None
+    try:
+        writer, metadata = await _new_session(server, nested, init=root)
+        project = await asyncio.to_thread(ProjectRegistry(home / "projects").find_for_directory, root)
+        assert project is not None and metadata.project_id == project.project_id
+        assert "ROOT-AGENTS-MARK" in metadata.system_prompt
+        assert f"{PROJECT_MEMORY_START}\nproject-id: {project.project_id}" in metadata.system_prompt
     finally:
         await close_serve(server, *([writer] if writer else []))
 
@@ -193,6 +233,8 @@ async def test_tui_startup_in_folder_joins_directory_project_without_creating_on
 
 
 def test_most_specific_containing_root_and_home_longest_match_is_refused(tmp_path: Path) -> None:
+    from zeta.project_registry import most_specific_containing  # added with this rule
+
     outer = (tmp_path / "outer").resolve()
     user_home = outer / "user"
     cwd = user_home / "work" / "x"

@@ -26,6 +26,7 @@ from ..core.session import (
     OpenedSession,
     SessionManager,
     SessionMetadata,
+    login_home,
     persist_metadata_change,
 )
 from ..core.slash import (
@@ -523,7 +524,7 @@ class ServerRuntime:
     def _new_session_project(
         self, session_cwd: Path, provider: str | None, model: str | None
     ):
-        discovery = discover_project(session_cwd, user_home=self.home.parent)
+        discovery = discover_project(session_cwd, user_home=login_home())
         repo_root = discovery.primary_root or discovery.cwd
         config = self._config(provider, model, project_root=repo_root)
         registry = self.manager.project_registry
@@ -584,7 +585,7 @@ class ServerRuntime:
     def _prepare_resumed_session(
         self, opened: OpenedSession, session_cwd: Path
     ) -> tuple[object, object, object]:
-        discovery = discover_project(session_cwd, user_home=self.home.parent)
+        discovery = discover_project(session_cwd, user_home=login_home())
         repo_root = discovery.primary_root or discovery.cwd
         config = self._config(
             opened.metadata.provider,

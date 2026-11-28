@@ -765,7 +765,9 @@ def project_instructions_path(
         return "project instructions unavailable: project registry capability is unavailable"
     try:
         registry = state.registry
-        discovery = discover_project(project_root, user_home=zeta_home.parent)
+        from .session import login_home  # session imports this module
+
+        discovery = discover_project(project_root, user_home=login_home())
         project = resolve_project_context(discovery, registry)
     except ProjectRegistryError as exc:
         return f"project instructions error: {exc}"
