@@ -332,6 +332,66 @@ def drop_invalid_killed_task_metadata(
     return lifecycle
 
 
+def _same_json(left: object, right: object) -> bool:
+    """Return whether two parsed JSON values are equal with the same JSON types.
+
+    Plain ``==`` treats ``true``, ``1`` and ``1.0`` as equal, which would let an
+    external type change skip marker validation.
+    """
+
+    if type(left) is not type(right):
+        return False
+    if type(left) is dict:
+        return left.keys() == right.keys() and all(
+            _same_json(value, right[key]) for key, value in left.items()
+        )
+    if type(left) is list:
+        return len(left) == len(right) and all(
+            _same_json(a, b) for a, b in zip(left, right, strict=True)
+        )
+    return left == right
+
+
+def _validate_child_marker(call_id: object, marker: object, state_path: Path) -> None:
+    if (
+        type(call_id) is not str
+        or not call_id
+        or type(marker) is not dict
+        or type(marker.get("tool_call")) is not dict
+        or type(marker.get("child_session_path")) is not str
+        or not marker["child_session_path"]
+        or type(marker.get("description")) is not str
+        or not marker["description"]
+        or (
+            "agent_type" in marker
+            and (type(marker["agent_type"]) is not str or not marker["agent_type"])
+        )
+        or (
+            "turns_used" in marker
+            and (type(marker["turns_used"]) is not int or marker["turns_used"] < 0)
+        )
+        or ("background" in marker and type(marker["background"]) is not bool)
+        or (
+            "child_instance_id" in marker
+            and (
+                type(marker["child_instance_id"]) is not str
+                or not marker["child_instance_id"]
+            )
+        )
+    ):
+        raise ConversationIntegrityError(
+            f"session state child marker is invalid: {state_path}"
+        )
+    try:
+        ToolCall.from_dict(marker["tool_call"])
+        if "resume" in marker:
+            validate_child_resume(marker["resume"])
+    except ValueError as exc:
+        raise ConversationIntegrityError(
+            f"session state child tool call is invalid: {state_path}"
+        ) from exc
+
+
 def _parse_agent_state(
     value: dict[str, Any],
     state_path: Path,
@@ -340,8 +400,9 @@ def _parse_agent_state(
     """Validate and return the agent-lifecycle fields of a session state dict.
 
     Child markers are never mutated in place, so the returned map shares them with
-    ``value``. A marker equal to the one in ``known_markers`` (already validated) is
-    not validated again; the known object is reused.
+    ``value``. A marker equal (with the same JSON types) to the one in
+    ``known_markers`` (already validated) is not validated again; the known object
+    is reused.
     """
 
     agent_counter = value.get("agent_counter", 0)
@@ -357,47 +418,11 @@ def _parse_agent_state(
     children: dict[str, dict[str, Any]] = {}
     for call_id, marker in agent_children.items():
         known = None if known_markers is None else known_markers.get(call_id)
-        if known is not None and known == marker:
+        if known is not None and _same_json(known, marker):
             children[call_id] = known
             continue
+        _validate_child_marker(call_id, marker, state_path)
         children[call_id] = marker
-        if (
-            type(call_id) is not str
-            or not call_id
-            or type(marker) is not dict
-            or type(marker.get("tool_call")) is not dict
-            or type(marker.get("child_session_path")) is not str
-            or not marker["child_session_path"]
-            or type(marker.get("description")) is not str
-            or not marker["description"]
-            or (
-                "agent_type" in marker
-                and (type(marker["agent_type"]) is not str or not marker["agent_type"])
-            )
-            or (
-                "turns_used" in marker
-                and (type(marker["turns_used"]) is not int or marker["turns_used"] < 0)
-            )
-            or ("background" in marker and type(marker["background"]) is not bool)
-            or (
-                "child_instance_id" in marker
-                and (
-                    type(marker["child_instance_id"]) is not str
-                    or not marker["child_instance_id"]
-                )
-            )
-        ):
-            raise ConversationIntegrityError(
-                f"session state child marker is invalid: {state_path}"
-            )
-        try:
-            ToolCall.from_dict(marker["tool_call"])
-            if "resume" in marker:
-                validate_child_resume(marker["resume"])
-        except ValueError as exc:
-            raise ConversationIntegrityError(
-                f"session state child tool call is invalid: {state_path}"
-            ) from exc
     agent_parent = value.get("agent_parent")
     if agent_parent is not None and (
         type(agent_parent) is not dict

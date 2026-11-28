@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 
+import pytest
+
+from zeta.core.checkpoints import ConversationIntegrityError
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import ToolCall
 
@@ -117,6 +121,10 @@ def test_returned_markers_do_not_alias_the_store(tmp_path) -> None:
         returned["run-1"]["description"] = "corrupted"
         returned["run-1"]["tool_call"]["arguments"]["prompt"] = "corrupted"
         returned.pop("run-1")
+        # Before any reload, which would replace memory from the file and hide aliasing.
+        live = store._agent_children["run-1"]
+        assert live["description"] == "child 1"
+        assert live["tool_call"]["arguments"] == {"prompt": "task 1"}
         _register(store, 2)
 
         marker = store.agent_children()["run-1"]
@@ -126,3 +134,59 @@ def test_returned_markers_do_not_alias_the_store(tmp_path) -> None:
         assert state["agent_children"]["run-1"]["description"] == "child 1"
     finally:
         store.close()
+
+
+def test_external_json_type_change_in_a_known_marker_is_reported(tmp_path) -> None:
+    store = ConversationStore(tmp_path / "sessions", cwd=tmp_path)
+    try:
+        _register(store, 1, turns_used=1)
+        path = store.session_dir / "session_state.json"
+        state = json.loads(path.read_text())
+        # Equal under Python ``==`` (True == 1) but not a valid turn count.
+        state["agent_children"]["call-1"]["turns_used"] = True
+        path.write_text(json.dumps(state))
+
+        with pytest.raises(ConversationIntegrityError, match="child marker is invalid"):
+            _register(store, 2)
+    finally:
+        store.close()
+
+
+def test_marker_writes_never_mutate_a_marker_in_place(tmp_path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    owner = ConversationStore(tmp_path / "sessions", cwd=project)
+    other = ConversationStore(tmp_path / "sessions", session_id=owner.session_id)
+    seen: list[tuple[dict[str, object], str]] = []
+
+    def observe(store: ConversationStore) -> None:
+        markers = list(store._agent_children.values())
+        if store._session_state_cache is not None:
+            markers += store._session_state_cache[1][3]["agent_children"].values()
+        seen.extend((marker, json.dumps(copy.deepcopy(marker), sort_keys=True)) for marker in markers)
+
+    try:
+        _register(owner, 1, background=True, child_instance_id="run-1", resume=_resume(str(project)))
+        _register(owner, 2, turns_used=1)
+        observe(owner)
+        owner.select_child_accounts("run-1", {"codex": "codex:me"})
+        observe(owner)
+        owner.update_agent_child_turns("call-2", 3)
+        observe(owner)
+        owner.persist_agent_child_turns("run-1", 2)
+        observe(owner)
+        _register(other, 3)
+        observe(other)
+        other.update_agent_child_turns("call-3", 5)
+        other.finish_agent_child("call-2")
+        observe(other)
+        owner.update_agent_child_turns("run-1", 4)
+        owner.finish_agent_child("call-3")
+        observe(owner)
+    finally:
+        other.close()
+        owner.close()
+
+    assert len(seen) > 10
+    for marker, snapshot in seen:
+        assert json.dumps(marker, sort_keys=True) == snapshot
