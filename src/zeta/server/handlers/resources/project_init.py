@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 from ....core.project_context import discover_project
-from ....core.user_home import account_home
+from ....core.session import login_home
 from ....project_errors import ProjectRegistryBusyError, ProjectRegistryError
 from ....project_schema import validate_project_name
 from ....tools._shared.sandbox import _path_from_fd
@@ -39,7 +39,7 @@ def _init(registry, zeta_home: Path, raw_directory: str, name: str | None) -> di
             directory = _canonical(raw_directory)
         except OSError:
             raise invalid_resource_params(reason="not_a_directory") from None
-        home = account_home()
+        home = login_home()
         if directory == home:
             raise invalid_resource_params(reason="home_directory")
         if directory == Path(directory.anchor):
