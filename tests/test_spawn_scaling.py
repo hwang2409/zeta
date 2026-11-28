@@ -197,8 +197,8 @@ async def test_per_spawn_cost_does_not_grow_with_live_children(tmp_path, monkeyp
     late_ms = statistics.median(batch["ms"] for batch in per_spawn[35:40])
     if late_ms > 2 * early_ms:
         # Still O(parent rows) per spawn after the append-path slice: an append on the event loop
-        # marks the history index unavailable (core/store/_history_index.py:1336), so the next
-        # off-loop append rebuilds it from every row (_history_index.py:1339 -> sync_validated ->
+        # marks the history index unavailable (core/store/_history_index.py:1337), so the next
+        # off-loop append rebuilds it from every row (_history_index.py:1340 -> sync_validated ->
         # _rebuild :391). Also the one whole-file session_state.json write and its marker compare
         # (core/agent_state.py:335 _same_json). The ratio measured 1.7x-2.9x; it is not yet 3/3.
         pytest.xfail(
