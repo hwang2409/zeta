@@ -308,7 +308,7 @@ async def test_project_init_refuses_zeta_home_spelled_in_another_case(
         inside = await _call(reader, writer, "inside", tmp_path / "ZetaHome" / "sub")
     finally:
         await close_serve(server, writer)
-    assert inside["error"]["data"]["reason"] == "inside_zeta_home", inside
+    assert inside.get("error", {}).get("data", {}).get("reason") == "inside_zeta_home", inside
 
 
 @pytest.mark.asyncio
@@ -355,5 +355,5 @@ async def test_project_init_without_an_fd_path_api_falls_back_to_the_resolved_pa
         made = await _call(reader, writer, "made", tmp_path / "pages")
     finally:
         await close_serve(server, writer)
-    assert made["result"]["data"]["created"] is True, made
+    assert made.get("result", {}).get("data", {}).get("created") is True, made
     assert made["result"]["data"]["root"] == str((tmp_path / "pages").resolve())
