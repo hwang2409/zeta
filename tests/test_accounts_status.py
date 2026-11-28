@@ -1197,3 +1197,53 @@ def test_accounts_status_filter_names_the_provider_that_has_no_accounts(
         "",
         "no anthropic accounts; run zeta login anthropic --account <name>\n",
     )
+
+
+def test_cli_login_clears_the_accounts_old_auth_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import threading
+    from dataclasses import replace
+    from urllib.parse import urlencode
+    from urllib.request import urlopen
+
+    import zeta.accounts.login as account_login
+    from zeta.providers import login as provider_login
+
+    monkeypatch.setenv("ZETA_HOME", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    _save_account(tmp_path, "anthropic", "work")
+    store = AccountStore(tmp_path)
+    rejected = AccountUsage(store, transport=httpx.MockTransport(lambda _: httpx.Response(401)))
+    asyncio.run(rejected.refresh_stale())
+
+    def usage_error() -> object:
+        assert cli_main.main(["accounts", "--json"]) == 0
+        [row] = json.loads(capsys.readouterr().out)
+        return row["usage"]["error"]
+
+    assert usage_error() == "authentication failed; log in again"
+
+    def post_callback(redirect: str, state: str) -> None:
+        with urlopen(f"{redirect}?{urlencode({'code': 'code', 'state': state})}", timeout=5):
+            pass
+
+    def build(state: str, challenge: str, redirect: str) -> str:
+        threading.Thread(target=post_callback, args=(redirect, state), daemon=True).start()
+        return "https://authorize.invalid/"
+
+    async def exchange(*_args: object) -> OAuthTokens:
+        return OAuthTokens("new-access", "new-refresh", 9_999_999_999)
+
+    real_build = account_login.build_login_provider
+    monkeypatch.setattr(
+        account_login,
+        "build_login_provider",
+        lambda *args: replace(real_build(*args), callback_port=0),
+    )
+    monkeypatch.setattr(provider_login, "build_anthropic_authorization_url", build)
+    monkeypatch.setattr(provider_login, "exchange_anthropic_authorization_code", exchange)
+
+    assert cli_main.main(["login", "anthropic", "--account", "work", "--replace"]) == 0
+    capsys.readouterr()
+    assert usage_error() is None, "zeta login must clear the old auth error"

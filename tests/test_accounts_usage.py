@@ -6,7 +6,9 @@ import json
 import math
 import multiprocessing
 import os
+import threading
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -15,7 +17,12 @@ import pytest
 
 from tests.support.credentials import named_account_credentials
 from tests.support.owned import await_or_fail
-from zeta.accounts import AccountCredentialLockTimeoutError, AccountId, AccountStore
+from zeta.accounts import (
+    AccountCredentialLockTimeoutError,
+    AccountCredentials,
+    AccountId,
+    AccountStore,
+)
 from zeta.accounts.usage import (
     AccountUsage,
     UsageSnapshot,
@@ -55,16 +62,28 @@ def _seed(store: AccountStore, *accounts: AccountId) -> None:
         named_account_credentials(store.home, account.provider, account.name).save(_tokens())
 
 
+_SAVED_DURING_REQUEST = OAuthTokens("saved-during-request", "refresh", 9_999_999_999)
+
+
 def _save_account_token(
     home: str,
     account: AccountId,
     result: multiprocessing.queues.Queue,
     ready: multiprocessing.synchronize.Event,
 ) -> None:
+    from zeta.accounts import AccountCredentials
+
+    publish = AccountCredentials._publish
+
+    def report_publish(self: AccountCredentials, *args: object) -> None:
+        publish(self, *args)
+        result.put("published")
+
+    AccountCredentials._publish = report_publish  # type: ignore[method-assign]
     ready.set()
     try:
         named_account_credentials(home, account.provider, account.name).save(
-            _tokens(), lock_timeout=0.1
+            _SAVED_DURING_REQUEST, lock_timeout=0.1
         )
         result.put("saved")
     except Exception as exc:  # noqa: BLE001 - return child failure to the parent
@@ -296,9 +315,20 @@ async def test_usage_request_does_not_hold_lifecycle_lock(
             asyncio.to_thread(saver_ready.wait, 10),
             what="token saver process to start",
         ), "token saver process did not start"
+        published = await await_or_fail(
+            asyncio.to_thread(result.get, True, 10),
+            what="token publish during usage request",
+        )
+        assert published == "published"
+        credentials = named_account_credentials(tmp_path, account.provider, account.name)
+        assert await await_or_fail(
+            asyncio.to_thread(credentials.read), what="read published token"
+        ) == _SAVED_DURING_REQUEST
+        # the save then waits on usage.lock to clear a stale login error
+        release_request.set()
         saved = await await_or_fail(
-            asyncio.to_thread(result.get, True, 5),
-            what="token save after saver process started",
+            asyncio.to_thread(result.get, True, 10),
+            what="token save after the usage request ended",
         )
         assert saved == "saved"
     finally:
@@ -498,3 +528,131 @@ def test_usage_write_is_atomic_and_display_read_is_lock_free(
     )
     display = store.list_display()[0]
     assert display.usage.snapshot is not None
+
+
+_AUTH_FAILED = "authentication failed; log in again"
+
+
+def _record_failure(store: AccountStore, account: AccountId, reply: object) -> str | None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if isinstance(reply, Exception):
+            raise reply
+        assert isinstance(reply, httpx.Response)
+        return reply
+
+    usage = AccountUsage(store, clock=lambda: NOW, transport=httpx.MockTransport(handler))
+    return asyncio.run(usage.refresh_stale())[account].error
+
+
+def _usage_record(store: AccountStore, account: AccountId) -> dict[str, object]:
+    raw = store._read_usage_bytes(account)
+    assert raw is not None
+    return json.loads(raw)
+
+
+def test_new_login_clears_only_that_accounts_auth_error(tmp_path: Path) -> None:
+    store = AccountStore(tmp_path)
+    account, other = AccountId("anthropic", "work"), AccountId("anthropic", "home")
+    _seed(store, account, other)
+    assert _record_failure(store, account, httpx.Response(401)) == _AUTH_FAILED
+    assert read_usage(store, other, now=NOW).error == _AUTH_FAILED
+    before = _usage_record(store, account)
+
+    named_account_credentials(store.home, "anthropic", "work").save(_tokens())
+
+    rows = {item.account: item.usage for item in store.list_display()}
+    assert rows[account].error is None, "a new login must clear the rejected-login label"
+    assert _usage_record(store, account) == {**before, "last_error": None}
+    assert rows[other].error == _AUTH_FAILED
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        (httpx.ConnectError("offline"), "network error; check your connection and retry"),
+        (httpx.Response(429), "rate limited; retry later"),
+        (httpx.Response(503), "provider error; retry later"),
+    ],
+)
+def test_new_login_keeps_failures_that_do_not_depend_on_the_login(
+    tmp_path: Path, reply: object, expected: str
+) -> None:
+    store = AccountStore(tmp_path)
+    account = AccountId("codex", "work")
+    _seed(store, account)
+    assert _record_failure(store, account, reply) == expected
+    before = _usage_record(store, account)
+
+    named_account_credentials(store.home, "codex", "work").save(_tokens())
+
+    assert _usage_record(store, account) == before
+    assert read_usage(store, account, now=NOW).error == expected
+
+
+@pytest.mark.asyncio
+async def test_login_during_a_usage_refresh_waits_and_clears_the_old_login_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = AccountStore(tmp_path)
+    account = AccountId("anthropic", "work")
+    _seed(store, account)
+    requested, release = asyncio.Event(), asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requested.set()
+        await await_or_fail(release.wait(), what="release gated usage request")
+        return httpx.Response(401)  # the old login's token was rejected
+
+    usage = AccountUsage(store, clock=lambda: NOW, transport=httpx.MockTransport(handler))
+    refresh = asyncio.create_task(usage.refresh_stale())
+    credentials = named_account_credentials(store.home, "anthropic", "work")
+    new_tokens = OAuthTokens("new-access", "new-refresh", 9_999_999_999)
+    published = threading.Event()
+    publish = AccountCredentials._publish
+
+    def report_publish(self: AccountCredentials, *args: object) -> None:
+        publish(self, *args)
+        published.set()
+
+    # test-contract: seam the publish step is the only signal that the login passed its credential locks
+    monkeypatch.setattr(AccountCredentials, "_publish", report_publish)
+    login: asyncio.Task[None] | None = None
+    try:
+        await await_or_fail(requested.wait(), what="usage request to start")
+        login = asyncio.create_task(asyncio.to_thread(credentials.save, new_tokens))
+        assert await await_or_fail(
+            asyncio.to_thread(published.wait, 10), what="login to publish its tokens"
+        )
+        assert not login.done(), "the login must wait for the in-flight usage refresh"
+        release.set()
+        assert (await await_or_fail(refresh, what="usage refresh"))[account].error == _AUTH_FAILED
+        await await_or_fail(login, what="login save")
+    finally:
+        release.set()
+        for task in (refresh, login):
+            if task is not None and not task.done():
+                task.cancel()
+    assert read_usage(store, account, now=NOW).error is None
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        (httpx.ConnectError("offline"), "network error; check your connection and retry"),
+        (httpx.Response(503), "provider error; retry later"),
+        (httpx.Response(429), "rate limited; retry later"),
+        (httpx.Response(401), _AUTH_FAILED),
+        (httpx.Response(400, json={"error": "invalid_grant"}), _AUTH_FAILED),
+    ],
+)
+@pytest.mark.parametrize("provider", ["anthropic", "codex"])
+def test_token_refresh_failure_says_log_in_again_only_when_the_login_is_rejected(
+    tmp_path: Path, provider: str, reply: object, expected: str
+) -> None:
+    store = AccountStore(tmp_path)
+    account = AccountId(provider, "work")
+    expired = replace(_tokens(), expires_at=1)
+    named_account_credentials(store.home, provider, "work").save(expired)
+
+    assert _record_failure(store, account, reply) == expected
+    assert read_usage(store, account, now=NOW).error == expected

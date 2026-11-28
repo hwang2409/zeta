@@ -767,3 +767,42 @@ async def test_cancel_during_success_cleanup_reports_published_login(tmp_path, m
     finally:
         release.set()
         await close_serve(server, writer)
+
+
+@pytest.mark.parametrize("provider,suffix", [("claude", "anthropic"), ("codex", "codex")])
+async def test_serve_login_clears_the_accounts_old_auth_error(tmp_path, monkeypatch, provider, suffix):
+    import httpx
+
+    from tests.support.credentials import named_account_credentials
+    from zeta.accounts import AccountId
+    from zeta.accounts.usage import AccountUsage
+    captured = {}
+    def build(state, challenge, redirect):
+        captured.update(state=state, redirect=redirect)
+        return "https://authorize.invalid/?" + urlencode({"state": state})
+    async def exchange(client, code, state, verifier, redirect):
+        return OAuthTokens("new-access", "new-refresh", 4_000_000_000)
+    monkeypatch.setattr(providers, f"build_{suffix}_authorization_url", build)
+    monkeypatch.setattr(providers, f"exchange_{suffix}_authorization_code", exchange)
+    monkeypatch.setattr(providers, "extract_account_id", lambda _: "test-account")
+    server, reader, writer, _ = await connect(tmp_path, features=["account_list_idle_v1"])
+    try:
+        named = named_account_credentials(server.home, suffix, "work")
+        await asyncio.to_thread(named.save, OAuthTokens("e30.e30.old", "old-refresh", 4_000_000_000))
+        rejected = AccountUsage(named.store, transport=httpx.MockTransport(lambda _: httpx.Response(401)))
+        await asyncio.wait_for(rejected.refresh_stale(), 10)
+
+        async def usage_error():
+            rows = (await rpc(reader, writer, "account_list"))["result"]["data"]["accounts"]
+            return next(row for row in rows if row["account"] == f"{suffix}:work")["usage"]["error"]
+
+        assert await usage_error() == "authentication failed; log in again"
+        result = (await rpc(reader, writer, "login_start", provider=provider, account=f"{suffix}:work"))["result"]
+        assert result["state"] == "pending"
+        assert await callback(captured["redirect"], {"code": "code", "state": captured["state"]}) == 200
+        await asyncio.wait_for(next(iter(server.connections.clients())).logins.tasks[provider], 10)
+        assert (await rpc(reader, writer, "login_status", provider=provider))["result"] == {"state": "succeeded"}
+        assert await usage_error() is None, "a committed login must clear the old auth error"
+        assert AccountId(suffix, "work") in await asyncio.to_thread(named.store.list)
+    finally:
+        await close_serve(server, writer)
