@@ -115,6 +115,7 @@ _EXPECTED_OWNERSHIP = {
         mcp_management_v1:mcp_server_test mcp_management_v1:mcp_auth_start
         mcp_management_v1:mcp_auth_cancel mcp_management_v1:mcp_auth_logout
         project_writes_v1:project_memory_update project_writes_v1:project_inbox_send
+        project_init_v1:project_init
     """,
     Resolve.OBSERVER_VIEW: """
         status content_read model_catalog session_settings delivery_status session_grants
@@ -232,6 +233,7 @@ _OWNER_FAILURE_CASES = {
     "agent_profile_delete": (
         "zeta.skills.resource_store.delete", {"name": "test", "scope": "project", "revision": _REVISION},
     ),
+    "project_init": ("zeta.project_registry.ProjectRegistry.find_for_directory", {"directory": "/tmp"}),
     "session_history_read": ("zeta.server.handlers.resources.session_read._read", {"session_id": "other-session"}),
     "mcp_server_list": (f"{_MCP_OWNER}.read_disk", {}),
     "mcp_server_add": (f"{_MCP_OWNER}.add", {
