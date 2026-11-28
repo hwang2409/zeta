@@ -11,8 +11,12 @@ from tests.support.fake_backend import FakeBackend
 from tests.support.serve_close import close_serve
 from tests.test_server import _connect, _request
 from zeta.cli.main import build_parser
-from zeta.core.project_context import PROJECT_MEMORY_START
-from zeta.project_registry import ProjectRegistry
+from zeta.core.project_context import (
+    PROJECT_MEMORY_START,
+    discover_project,
+    resolve_project_context_from_projects,
+)
+from zeta.project_registry import ProjectRegistry, most_specific_containing
 from zeta.server import ZetaServer
 
 
@@ -186,3 +190,24 @@ async def test_tui_startup_in_folder_joins_directory_project_without_creating_on
         assert len(await asyncio.to_thread(ProjectRegistry(home / "projects").list_projects)) == 1
     finally:
         await app.close()
+
+
+def test_most_specific_containing_root_and_home_longest_match_is_refused(tmp_path: Path) -> None:
+    outer = (tmp_path / "outer").resolve()
+    user_home = outer / "user"
+    cwd = user_home / "work" / "x"
+    cwd.mkdir(parents=True)
+    registry = ProjectRegistry(tmp_path / "zeta" / "projects")
+    outer_project = registry.create_project("outer", "manual", outer)
+    home_project = registry.create_project("home", "manual", user_home)
+    sibling = registry.create_project("sibling", "manual", outer / "userx")
+    projects = tuple(registry.list_projects())
+
+    assert most_specific_containing(projects, cwd) == home_project
+    assert most_specific_containing(projects, outer / "other") == outer_project
+    assert most_specific_containing(projects, outer / "userx" / "y") == sibling
+    assert most_specific_containing(projects, tmp_path) is None
+    # the longest match is $HOME, so it is refused; a shorter ancestor does not win instead
+    discovery = discover_project(cwd, user_home=user_home)
+    assert resolve_project_context_from_projects(discovery, projects) is None
+    assert registry.find_for_directory(cwd) == home_project

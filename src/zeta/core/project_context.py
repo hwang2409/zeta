@@ -53,7 +53,12 @@ from ..project_context.projection import (
 )
 from ..project_errors import ProjectRegistryBusyError
 from ..project_memory_history import MemoryContextEntry
-from ..project_registry import Project, ProjectRegistry, ProjectRegistryError
+from ..project_registry import (
+    Project,
+    ProjectRegistry,
+    ProjectRegistryError,
+    most_specific_containing,
+)
 from ..prompts import (
     load_identity_fragment,
     load_packaged_identity,
@@ -630,6 +635,22 @@ def _default_stop_at(cwd: Path, home: Path) -> Path:
     return home
 
 
+def _walk_bound(
+    working_dir: Path, repo_root: str | Path | None, cwd_project: Project | None
+) -> Path:
+    """Bound the AGENTS.md walk at the repo root, or the directory project root above it."""
+
+    if repo_root is not None:
+        stop_at = Path(repo_root).expanduser().resolve()
+    else:
+        stop_at = _default_stop_at(working_dir, Path.home().expanduser().resolve())
+    if cwd_project is not None and cwd_project.canonical_integration_root is not None:
+        project_root = Path(cwd_project.canonical_integration_root)
+        if working_dir.is_relative_to(stop_at) and stop_at.is_relative_to(project_root):
+            return project_root
+    return stop_at
+
+
 def _walk_up_agents_files(cwd: Path, stop_at: Path) -> list[Path]:
     """Return AGENTS.md files from the outermost bound in to cwd, nearest-last."""
 
@@ -669,15 +690,8 @@ def resolve_project_context_from_projects(
         return None
     if discovery.primary_root is None:
         # A directory project: the most-specific root that contains cwd, as find_for_directory picks.
-        containing = [
-            candidate
-            for candidate in projects
-            if candidate.canonical_integration_root is not None
-            and discovery.cwd.is_relative_to(candidate.canonical_integration_root)
-        ]
         return _valid_registry_candidate(
-            max(containing, key=lambda item: len(item.canonical_integration_root), default=None),
-            discovery,
+            most_specific_containing(projects, discovery.cwd), discovery
         )
     project = next(
         (
@@ -881,15 +895,7 @@ def load_project_context(
 
     working_dir = Path(cwd or Path.cwd()).expanduser().resolve()
     home = Path(zeta_home or Path.home() / ".zeta").expanduser().resolve()
-    if repo_root is not None:
-        stop_at = Path(repo_root).expanduser().resolve()
-    else:
-        stop_at = _default_stop_at(working_dir, Path.home().expanduser().resolve())
-    if cwd_project is not None and cwd_project.canonical_integration_root is not None:
-        # A directory project's root bounds the walk when it sits above the given root.
-        project_root = Path(cwd_project.canonical_integration_root)
-        if working_dir.is_relative_to(stop_at) and stop_at.is_relative_to(project_root):
-            stop_at = project_root
+    stop_at = _walk_bound(working_dir, repo_root, cwd_project)
 
     if system_override is None:
         system_override = _read_optional(home / SYSTEM_FILENAME)

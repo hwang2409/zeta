@@ -18,7 +18,7 @@ import secrets
 import stat
 import uuid
 import weakref
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -107,6 +107,20 @@ class Project:
             "canonical_integration_root": self.canonical_integration_root,
             "repo_agents": self.repo_agents,
         }
+
+
+def most_specific_containing(projects: Iterable[Project], path: Path) -> Project | None:
+    """Return the project with the longest canonical root that contains path."""
+    return max(
+        (
+            project
+            for project in projects
+            if project.canonical_integration_root is not None
+            and path.is_relative_to(project.canonical_integration_root)
+        ),
+        key=lambda project: len(project.canonical_integration_root or ""),
+        default=None,
+    )
 
 
 def _now() -> str:
@@ -668,20 +682,8 @@ class ProjectRegistry(
 
     def find_for_directory(self, directory: str | Path) -> Project | None:
         """Return the most-specific project whose canonical root contains directory."""
-        path = Path(directory).expanduser().resolve()
-        matches = []
-        for project in self.list_projects():
-            if project.canonical_integration_root is None:
-                continue
-            try:
-                path.relative_to(Path(project.canonical_integration_root))
-            except ValueError:
-                continue
-            matches.append(project)
-        return max(
-            matches,
-            key=lambda item: len(item.canonical_integration_root or ""),
-            default=None,
+        return most_specific_containing(
+            self.list_projects(), Path(directory).expanduser().resolve()
         )
 
     def _memory_fd(self, directory_fd: int) -> int:
