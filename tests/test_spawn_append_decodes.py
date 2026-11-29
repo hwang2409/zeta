@@ -158,3 +158,66 @@ async def test_row_decodes_per_background_spawn_stay_flat(
         f"row decodes over spawns 40-49: {early}, over spawns "
         f"{SPAWNS - 10}-{SPAWNS - 1}: {late}"
     )
+
+
+async def test_history_index_rows_per_background_spawn_stay_flat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from zeta.core.store._history_index import HistoryIndex
+
+    spawned = [0]
+    counting = [True]
+    rows: dict[int, int] = {}
+    original_tool = loop_agent.run_agent_tool
+    original_row = HistoryIndex._row
+
+    async def counted_tool(*args, **kwargs):
+        spawned[0] += 1
+        return await original_tool(*args, **kwargs)
+
+    def counted_row(entry):
+        # Child completions after the turn land in the last bucket; they are
+        # per-child work, not the per-spawn growth this pins.
+        if counting[0]:
+            rows[spawned[0]] = rows.get(spawned[0], 0) + 1
+        return original_row(entry)
+
+    monkeypatch.setattr(loop_agent, "run_agent_tool", counted_tool)
+    # test-contract: complexity rows projected into the history index per spawn are the O(n) cost this pins
+    monkeypatch.setattr(HistoryIndex, "_row", staticmethod(counted_row))
+
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    backend = _SpawningBackend()
+    store = await asyncio.to_thread(
+        ConversationStore, Path(os.environ["ZETA_HOME"]) / "sessions", cwd=project
+    )
+    loop = AgentLoop(
+        backend,
+        store,
+        skill_catalog=SkillCatalog.empty(),
+        max_turns=SPAWNS // BATCH + 5,
+    )
+    try:
+
+        async def run_turn() -> None:
+            async for _event in loop.run_turn(PARENT_PROMPT, origin=MessageOrigin.USER):
+                pass
+
+        await await_or_fail(run_turn(), timeout=600, what="parent spawn turn")
+        counting[0] = False
+    finally:
+        backend.release.set()
+        await await_or_fail(loop.close(), timeout=300, what="loop close")
+        store.close()
+
+    assert spawned[0] == SPAWNS
+    early = sum(rows.get(k, 0) for k in range(41, 51))
+    late = sum(rows.get(k, 0) for k in range(SPAWNS - 9, SPAWNS + 1))
+    # An on-loop append must not force a rebuild from every row on the next
+    # off-loop append: rows projected per spawn are bounded by a constant.
+    assert late <= early + 10 * 10, (
+        f"history index rows over spawns 40-49: {early}, over spawns "
+        f"{SPAWNS - 10}-{SPAWNS - 1}: {late}"
+    )
