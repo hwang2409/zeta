@@ -38,7 +38,6 @@ _PATCH_FIELDS = (
     "_client_deliveries",
     "_client_delivery_outcomes",
     "_agent_counter",
-    "_agent_children",
     "_agent_parent",
     "_agent_canceled",
     "_agent_lifecycle",
@@ -48,7 +47,6 @@ _PATCH_FIELDS = (
 def _snapshot_patch_fields(
     store: ConversationStore, fields: tuple[str, ...]
 ) -> dict[str, object]:
-    # Child markers are replaced, never mutated, so a shallow copy of their map is enough.
     return {field: copy.copy(getattr(store, field)) for field in fields}
 
 
@@ -683,6 +681,7 @@ class _ResidentMutationBaseline:
     generation: int
     cursor: tuple[tuple[int, int, int] | None, int, int | None, bytes | None, bytes]
     patch: Mapping[str, object]
+    child_markers: Mapping[str, Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -691,6 +690,8 @@ class _SubmittedMutationOutcome:
     delta: CommittedDelta[Any] | None
     error: BaseException | None
     receipts: Any
+    # The durable writer's child-marker changes; the owner merges them per key.
+    child_markers: Mapping[str, Any] | None = None
 
 
 class _AsyncWriteLock(asyncio.Lock):
@@ -926,6 +927,7 @@ class AsyncDurableWritesMixin:
                     None,
                     PendingPromptWriterReloadedError(),
                     writer.take_persisted_appends(),
+                    writer._child_markers.take_changes(),
                 )
             generation = (
                 writer.conversation_generation
@@ -951,10 +953,18 @@ class AsyncDurableWritesMixin:
                 if prelude is None:
                     raise
                 return _SubmittedMutationOutcome(
-                    prelude, None, error, writer.take_persisted_appends()
+                    prelude,
+                    None,
+                    error,
+                    writer.take_persisted_appends(),
+                    writer._child_markers.take_changes(),
                 )
             return _SubmittedMutationOutcome(
-                prelude, delta, None, writer.take_persisted_appends()
+                prelude,
+                delta,
+                None,
+                writer.take_persisted_appends(),
+                writer._child_markers.take_changes(),
             )
         except (ConversationGenerationConflict, PendingPromptWriterReloadedError):
             raise
@@ -1007,6 +1017,7 @@ class AsyncDurableWritesMixin:
         self: ConversationStore,
         command: ConversationMutation[Any],
         outcome: _SubmittedMutationOutcome,
+        baseline: _ResidentMutationBaseline,
     ) -> CommittedDelta[Any]:
         await self._before_committed_install()
         installed: list[tuple[ConversationEntry, ...] | str] = []
@@ -1016,6 +1027,8 @@ class AsyncDurableWritesMixin:
                     installed.append(self._install_committed_delta(outcome.prelude))
                 if outcome.delta is not None:
                     installed.append(self._install_committed_delta(outcome.delta))
+                if outcome.child_markers:
+                    self._child_markers.install(outcome.child_markers, baseline.child_markers)
             self._accept_persisted_appends(outcome.receipts)
         if "reset" in installed:
             self._publish_entries_installed("reset")
@@ -1056,13 +1069,14 @@ class AsyncDurableWritesMixin:
                 self._entry_prefix_digest,
             ),
             baseline_patch,
+            self._child_markers.baseline(),
         )
         return await _submit_durable_mutation(
             command,
             lambda cancellation: self._run_committed_mutation(
                 command, expected_generation, cancellation
             ),
-            lambda outcome: self._finish_submitted_mutation(command, outcome),
+            lambda outcome: self._finish_submitted_mutation(command, outcome, baseline),
             before_submit=self._before_mutation_submit,
             before_write=self._before_committed_mutation,
             worker_context=baseline,

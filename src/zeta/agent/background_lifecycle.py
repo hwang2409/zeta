@@ -593,7 +593,8 @@ async def finish_background_child(
             execution_error = exc
         canceled, explicit_finish_report = await run_owner.background_outcome()
         if run_owner.suspending:
-            from .resume_child import OrphanedToolProcessError, repair_interrupted_child
+            from ..tools._shared.tool_process_record import OrphanedToolProcessError
+            from .resume_child import repair_interrupted_child
 
             await close_child("child suspended")
             try:

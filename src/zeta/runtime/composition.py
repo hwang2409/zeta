@@ -35,6 +35,7 @@ from ..skills import SkillCatalog
 from ..skills.agent_catalog import AgentCatalog
 from ..storage_format import open_writer
 from ..telemetry import Telemetry
+from ..tools._shared import tool_process_record
 from ..tools._shared.user_discovery import ExternalToolDiscovery, apply_external_tools
 from ..tools.registry import ToolRegistry
 from .loop import AgentLoop
@@ -105,6 +106,10 @@ def compose_runtime(
 ) -> RuntimeComposition:
     """Build one session, policy, loop, and tool registry for any frontend."""
 
+    if opened is not None:
+        # Before anything is built for the session: a refusal stops TUI, -p, and serve resume alike.
+        tool_process_record.stop_orphaned_tool_processes(opened.store)
+        tool_process_record.sweep(opened.store.session_dir)
     with ExitStack() as cleanup:
         resuming = opened is not None
         invocation_policy = ToolPolicy.create(
