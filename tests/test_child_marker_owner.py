@@ -18,8 +18,7 @@ import pytest
 from tests.test_session_state_marker_writes import _resume
 from zeta.core.checkpoints import ConversationIntegrityError
 from zeta.core.checkpoints.mutation import ConversationGenerationConflict
-from zeta.core.store import ConversationStore
-from zeta.core.store import _session_state
+from zeta.core.store import ConversationStore, _session_state
 from zeta.core.store._async_writes import (
     _ChildTurnsCommand,
     _FinishAgentChildCommand,
@@ -110,6 +109,7 @@ def _fail_output_parse(monkeypatch: pytest.MonkeyPatch, store: ConversationStore
         return real_parse(self, value)
 
     monkeypatch.setattr(_session_state, "write_session_file", write)
+    # test-contract: seam fail the parse of the published output after the bytes are written.
     monkeypatch.setattr(ConversationStore, "_parse_session_state", parse)
 
 
@@ -223,6 +223,7 @@ async def _cancel_retry(store: ConversationStore, monkeypatch: pytest.MonkeyPatc
             raise ConversationGenerationConflict(expected, expected + 1)
         return await real(command, expected)
 
+    # test-contract: seam force one generation conflict so the command takes its retry path.
     monkeypatch.setattr(store, "_commit_async_unlocked", conflict_once)
     await _cancel_after_durable(store, _command(1))
     assert calls[0] == 2
