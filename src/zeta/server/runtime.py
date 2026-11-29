@@ -502,7 +502,7 @@ class ServerRuntime:
             except FileNotFoundError:
                 projects = ()  # no projects/ at all: no project exists, the launch is project-less
             else:
-                projects = registry.list_projects()
+                projects = registry.list_projects_read_only()
             return cwd_project(projects, self.cwd)
         except (ProjectRegistryError, OSError, ValueError, StorageFormatError):
             return _LaunchScopeState.UNAVAILABLE

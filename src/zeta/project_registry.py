@@ -336,6 +336,18 @@ class ProjectRegistry(
         finally:
             os.close(root_fd)
 
+    def list_projects_read_only(self) -> list[Project]:
+        """Validated project records without the identity lock, so a busy registry
+        does not block a read. Records are published by rename, so each is whole."""
+        try:
+            root_fd, _ = self._open_root()
+        except ProjectNotFoundError:
+            return []
+        try:
+            return self._list_locked(root_fd)
+        finally:
+            os.close(root_fd)
+
     def state_project_paths(self) -> tuple[Path, ...]:
         return tuple(path for path in sorted(self.root.glob("p_*")) if _PROJECT_ID.fullmatch(path.name))
 

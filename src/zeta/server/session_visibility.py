@@ -71,7 +71,7 @@ def require_visible(
     try:
         if registry is None:
             raise ProjectRegistryError("no project registry")
-        project_id = _session_project(registry.list_projects(), metadata.project_id, metadata.cwd)
+        project_id = _session_project(registry.list_projects_read_only(), metadata.project_id, metadata.cwd)
     except (ProjectRegistryError, OSError, ValueError):
         raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from None
     if project_id != scope.project_id:
