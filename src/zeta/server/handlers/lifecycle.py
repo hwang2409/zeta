@@ -539,15 +539,14 @@ async def _resolve_session_id(
     resolved = await _resolve_id(controller, session_id)
     scope = read_scope(controller.runtime)
     resident = self.server.controllers.resident(resolved) is not None
-    project_id = None
-    if not resident:
-        try:
-            project_id = (await asyncio.to_thread(controller.runtime.manager.read_metadata, resolved)).project_id
-        except SessionNotFoundError as exc:
-            raise ProtocolError(ErrorDescriptor.SESSION_NOT_FOUND, str(exc), {"session_id": session_id}) from exc
-        except (OSError, SessionError):
-            raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from None
-    require_visible(scope, resolved, project_id, resident=resident)
+    manager = controller.runtime.manager
+    try:
+        metadata = await asyncio.to_thread(manager.read_metadata, resolved)
+    except SessionNotFoundError as exc:
+        raise ProtocolError(ErrorDescriptor.SESSION_NOT_FOUND, str(exc), {"session_id": session_id}) from exc
+    except (OSError, SessionError):
+        raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from None
+    await asyncio.to_thread(require_visible, scope, manager.project_registry, metadata, resident=resident)
     return resolved
 
 

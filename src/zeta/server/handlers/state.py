@@ -58,7 +58,7 @@ async def _session_read(client, request_id, params, method, *, collection=None, 
     try:
         return await client.connections.run_blocking(lambda: read_session_page(
             server.home, method, params, lambda result: client.codec.response_fits(request_id, result), snapshot,
-            collection=collection, detail=detail, scope=scope, own=own,
+            collection=collection, detail=detail, scope=scope, registry=server.manager.project_registry, own=own,
         ))
     except InvalidParams:
         raise ProtocolError(ErrorDescriptor.INVALID_STATE_PARAMS, "invalid params") from None

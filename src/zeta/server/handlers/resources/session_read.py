@@ -109,8 +109,14 @@ def _read(home, manager, session_id, scope, request_id, features, start, backwar
     from ...protocol import ErrorDescriptor, resource_error
     from ...session_visibility import require_visible
 
+    checked = set()
+
     def check_project():
-        require_visible(scope, session_id, manager.read_metadata(session_id).project_id)
+        # every check rereads the metadata, so a reassociation during the read is seen
+        metadata = manager.read_metadata(session_id)
+        if (metadata.project_id, metadata.cwd) not in checked:
+            require_visible(scope, manager.project_registry, metadata)
+            checked.add((metadata.project_id, metadata.cwd))
 
     def transcript(directory_fd):
         return _identity(os.stat("conversation.jsonl", dir_fd=directory_fd, follow_symlinks=False))

@@ -146,9 +146,11 @@ def _parse(method, params, collection, detail):
     return collection, select, status, fields, start, limit
 
 
-def read_session_page(home, method, params, fits, active, *, collection=None, detail=False, scope=None, own=None):
-    """``scope`` is required for a ``session_id`` select; ``own`` is the connection's
-    attached session id, which it may read whatever its project."""
+def read_session_page(
+    home, method, params, fits, active, *, collection=None, detail=False, scope=None, registry=None, own=None,
+):
+    """``scope`` and ``registry`` are required for a ``session_id`` select; ``own`` is the
+    connection's attached session id, which it may read whatever its project."""
     sessions = collection is None and not detail
     collection, select, status, (stamp, identity), start, limit = _parse(method, params, collection, detail)
     assert sessions or select is None or scope is not None
@@ -211,7 +213,7 @@ def read_session_page(home, method, params, fits, active, *, collection=None, de
                     raise ProtocolError(ErrorDescriptor.SESSION_NOT_FOUND, "resource not found", {"id": select}) from None
                 metadata = []
             else:
-                require_visible(scope, select, metadata[0].project_id, resident=select == own)
+                require_visible(scope, registry, metadata[0], resident=select == own)
         else:
             metadata = list_session_metadata_read_only(root)
         if not metadata:

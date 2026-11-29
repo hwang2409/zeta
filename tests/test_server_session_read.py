@@ -55,9 +55,10 @@ class Harness:
         self.project = registry.create_project("alpha", "repo", str(cwd.resolve()) if launch_project else None).project_id
         self.other_project = registry.create_project("beta", "repo").project_id
 
-    def session(self, project_id: str | None, turns: int = 0, *, keep_open: bool = False):
-        opened = self.server.controllers.attached().runtime.manager.create(
-            provider="codex", model="offline", cwd=self.server.controllers.attached().runtime.cwd, project_id=project_id, auto_project=False,
+    def session(self, project_id: str | None, turns: int = 0, *, keep_open: bool = False, cwd: Path | None = None):
+        runtime = self.server.controllers.attached().runtime
+        opened = runtime.manager.create(
+            provider="codex", model="offline", cwd=cwd or runtime.cwd, project_id=project_id, auto_project=False,
         )
         for turn in range(turns):
             append_turn(opened.store, f"turn {turn}")
@@ -294,7 +295,8 @@ async def test_idle_history_reads_only_the_launch_project(tmp_path: Path) -> Non
     harness, _ = await start(tmp_path, attach=False)
     target = await asyncio.to_thread(harness.session, harness.project, 1)
     foreign = await asyncio.to_thread(harness.session, harness.other_project, 1)
-    projectless = await asyncio.to_thread(harness.session, None, 1)
+    # a project-less session counts as the project its cwd resolves into: here none
+    projectless = await asyncio.to_thread(harness.session, None, 1, cwd=tmp_path)
     try:
         observer = await harness.client()
         reply = await read(observer, "same", session_id=target)
@@ -328,12 +330,13 @@ async def test_idle_history_keeps_launch_scope_after_registry_change(tmp_path: P
         )
         foreign = await asyncio.to_thread(harness.session, replacement.project_id, 1)
         observer = await harness.client()
+        scope = None if projectless else harness.project
         reply = await read(observer, "out-of-scope", session_id=foreign)
-        assert "error" in reply, reply
-        assert (reply["error"]["code"], reply["error"]["data"]["code"]) == (-32602, "session_out_of_scope")
+        assert reply.get("error") == out_of_scope(foreign, scope), "the captured scope does not move"
+        # a stored session is judged by the registry now: with no project of its own (or a
+        # deleted one) it counts as the project its cwd resolves into, the replacement
         reply = await read(observer, "original-scope", session_id=original)
-        assert "result" in reply, reply
-        assert texts(reply["result"]) == ["turn 0 question", "turn 0 answer"]
+        assert reply.get("error") == out_of_scope(original, scope)
     finally:
         await close_serve(harness.server, *harness.writers)
 

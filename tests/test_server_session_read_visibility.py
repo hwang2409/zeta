@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 from pathlib import Path
 
 import pytest
@@ -49,6 +50,8 @@ async def call(client: ServeClient, method: str, session_id: str, request_id: st
 def outcome(reply: dict) -> str:
     if "result" in reply:
         return "allow"
+    if "data" not in reply["error"] and "working directory no longer exists" in reply["error"]["message"]:
+        return "cwd_missing"  # visible, then refused by resume itself
     return reply["error"]["data"]["code"]
 
 
@@ -61,7 +64,9 @@ async def test_one_rule_for_read_and_resume(tmp_path: Path, launch: str, method:
     harness = await asyncio.to_thread(Harness, tmp_path, launch_project=launch == "project")
     same = await asyncio.to_thread(harness.session, harness.project, 1)
     other = await asyncio.to_thread(harness.session, harness.other_project, 1)
-    none = await asyncio.to_thread(harness.session, None, 1)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    none = await asyncio.to_thread(harness.session, None, 1, cwd=elsewhere)  # its cwd is in no project
     scope = harness.project if launch == "project" else None
     # refusals first: an allowed resume attaches, which must not move the scope
     rows = [("absent", "0" * 32, "session_not_found")]
@@ -79,6 +84,49 @@ async def test_one_rule_for_read_and_resume(tmp_path: Path, launch: str, method:
                 assert replies[name].get("error") == out_of_scope(session_id, scope), name
             elif expected == "session_not_found":
                 assert replies[name]["error"]["code"] == -32602
+    finally:
+        await close_serve(harness.server, *harness.writers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["session_history_read", "state_session", "resume"])
+async def test_projectless_session_counts_as_the_project_its_cwd_resolves_into(tmp_path: Path, method: str) -> None:
+    """The resolver uses the real path: symlinks are followed and ``..`` removed, and a cwd
+    that no longer exists is matched by that path. A project_id that is no longer in the
+    registry counts as no project."""
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
+    launch = harness.server.controllers.attached().runtime.cwd
+    elsewhere = tmp_path / "elsewhere"
+    (launch / "sub").mkdir()
+    elsewhere.mkdir()
+    (tmp_path / "link-in").symlink_to(launch / "sub")
+    (launch / "link-out").symlink_to(elsewhere)
+    registry = ProjectRegistry(harness.server.home / "projects")
+    deleted = (await asyncio.to_thread(registry.create_project, "deleted", "repo")).project_id
+    await asyncio.to_thread(shutil.rmtree, harness.server.home / "projects" / deleted)
+    cases = {
+        "outside": (None, elsewhere, "session_out_of_scope"),
+        "symlink-out-of-root": (None, launch / "link-out", "session_out_of_scope"),
+        "dotdot-out-of-root": (None, Path(f"{launch}/sub/../../elsewhere"), "session_out_of_scope"),
+        "under-root": (None, launch / "sub", "allow"),
+        "symlink-into-root": (None, tmp_path / "link-in", "allow"),
+        "missing-under-root": (None, launch / "gone", "allow"),
+        "deleted-project-under-root": (deleted, launch, "allow"),
+    }
+    ids = {}
+    for name, (project_id, cwd, _) in cases.items():
+        ids[name] = await asyncio.to_thread(harness.session, project_id, 1, cwd=cwd)
+    try:
+        await harness.server.start()
+        client = await connect(harness, role="controller" if method == "resume" else "observer")
+        replies = {name: await call(client, method, ids[name], name) for name in cases}
+        expected = {name: want for name, (_, _, want) in cases.items()}
+        if method == "resume":
+            expected["missing-under-root"] = "cwd_missing"
+        assert {name: outcome(reply) for name, reply in replies.items()} == expected
+        for name, (_, _, want) in cases.items():
+            if want == "session_out_of_scope":
+                assert replies[name].get("error") == out_of_scope(ids[name], harness.project), name
     finally:
         await close_serve(harness.server, *harness.writers)
 
