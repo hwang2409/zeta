@@ -18,8 +18,10 @@ from tests.support.replay_transport import (
     negotiate,
     replay_server,
 )
+from tests.test_server_in_flight_replay import HOLD, GatedBackend
 from tests.test_server_replay_table import _backend_factory
 from tests.test_server_session_park import _until
+from zeta.protocol.types import TextContent
 from zeta.server.session_controllers import MAX_MULTI_CONTROLLERS, _MultiGrace
 
 MULTI = ("multi_controller",)
@@ -191,3 +193,87 @@ async def test_list_sessions_marks_grace_session_resident(
         for client in clients:
             await client.close()
         await await_or_fail(server.close(), what="close resident list server")
+
+
+TURN_RECONNECT = (*MULTI, "approval_reconnect", "turn_reconnect")
+
+
+@pytest.mark.parametrize("transport", ("unix", "websocket"))
+@pytest.mark.parametrize("row", ("reclaim", "expire", "expire_mid_turn"))
+@pytest.mark.asyncio
+async def test_turn_that_ends_after_its_controller_left_keeps_the_idle_grace(
+    tmp_path: Path, transport: Transport, row: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reply text reached the client, which left before the turn task ended."""
+    text = TextContent("held")
+    backend = GatedBackend([([text, HOLD], [text])])
+    server = replay_server(tmp_path, transport, lambda *_: (backend, "offline"))
+    await await_or_fail(server.start(), what="start turn grace server")
+    clients: list[ReplayClient] = []
+    expire = asyncio.Event()
+
+    async def connect() -> ReplayClient:
+        client = await await_or_fail(connect_replay(server, transport), what="turn grace socket")
+        clients.append(client)
+        return client
+
+    async def held_deadline() -> None:
+        await await_or_fail(expire.wait(), what="grace deadline", timeout=60)
+
+    try:
+        owner = await connect()
+        assert "result" in await negotiate(owner, replay=False, extra=TURN_RECONNECT)
+        session_id = (await owner.request(2, "new_session", {}))["result"]["session"]["session_id"]
+        record = server.controllers.resident(session_id)
+        assert record is not None
+        # test-contract: seam an event in place of the wall-clock grace deadline.
+        monkeypatch.setattr(record.control, "_grace_deadline", held_deadline)
+        assert "result" in await owner.request(3, "send", {"text": "hold"})
+        await await_or_fail(backend.held[0].wait(), what="reply text before the turn ends")
+        await await_or_fail(owner.close(), what="drop the controller during its turn")
+        await _until(
+            lambda: isinstance(server.controllers.owner_of(record), _MultiGrace)
+            and record.control.reconnect_grace_task is not None,
+            "turn grace",
+        )
+        turn_grace = record.control.reconnect_grace_task
+        assert turn_grace is not None
+        if row == "expire_mid_turn":
+            expire.set()
+        backend.open_all()
+        await await_or_fail(asyncio.shield(turn_grace), what="turn grace ends")
+
+        lister = await connect()
+        assert "result" in await negotiate(lister, replay=False, extra=MULTI)
+
+        async def listed(request_id: int) -> dict[str, object]:
+            sessions = (await lister.request(request_id, "list_sessions", {}))["result"]["sessions"]
+            return next(item for item in sessions if item["session_id"] == session_id)
+
+        if row != "expire_mid_turn":
+            graced = await listed(2)
+            assert (graced["in_use"], graced.get("resident")) == (True, True), (
+                "the turn's end retired the record inside its idle grace"
+            )
+        if row == "reclaim":
+            reclaimer = await connect()
+            hello = await reclaimer.request(1, "hello", {
+                "protocol_version": "1.1", "features": list(TURN_RECONNECT), "session_id": session_id,
+            })
+            assert "result" in hello, hello
+            status = await reclaimer.request(2, "status", {})
+            assert status["result"]["session"]["session_id"] == session_id, status
+            assert status["result"]["state"] == "idle", status
+            assert server.controllers.resident(session_id) is record, "reclaim must keep the record"
+            return
+        expire.set()
+        await _until(lambda: record.closing, "grace expiry starts retirement")
+        await await_or_fail(server.controllers.wait_closed(session_id), what="grace expiry closes")
+        freed = await listed(3)
+        assert (freed["in_use"], freed.get("resident")) == (False, False), "an expired grace is not resident"
+    finally:
+        expire.set()
+        backend.open_all()
+        for client in clients:
+            await client.close()
+        await await_or_fail(server.close(), what="close turn grace server")
