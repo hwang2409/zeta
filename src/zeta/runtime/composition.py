@@ -35,6 +35,7 @@ from ..skills import SkillCatalog
 from ..skills.agent_catalog import AgentCatalog
 from ..storage_format import open_writer
 from ..telemetry import Telemetry
+from ..tools._shared import tool_process_record
 from ..tools._shared.user_discovery import ExternalToolDiscovery, apply_external_tools
 from ..tools.registry import ToolRegistry
 from .loop import AgentLoop
@@ -369,6 +370,9 @@ def compose_runtime(
         loop.session_metadata = metadata
         loop.account_context = account_context
         if resuming:
+            # Before the session runs again: a refusal stops TUI, -p, and serve resume alike.
+            tool_process_record.stop_orphaned_tool_processes(opened.store)
+            tool_process_record.sweep(opened.store.session_dir)
             bootstrap_agent_children(loop, manager.observed_storage_epoch)
             opened.store._prepare_durable_writer_snapshot()
         memory_reconciler = None

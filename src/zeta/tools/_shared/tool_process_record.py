@@ -22,9 +22,13 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from ...core.session import env_home
+from ...core.session_files import SessionError
+
+if TYPE_CHECKING:
+    from ...core.store import ConversationStore
 
 _STOP_TIMEOUT_SECONDS = 5.0
 # Above the shell's own redirections (the bash tool binds fd 3).
@@ -109,6 +113,7 @@ class Outcome:
     kind: Literal["none", "exited", "stopped", "unstoppable"]
     groups: tuple[int, ...] = ()
     path: Path | None = None
+    holders: tuple[int, ...] = ()
 
 
 def _proc_holders(fd: int) -> set[int]:
@@ -183,8 +188,8 @@ def _signal_groups(groups: set[int], signum: int) -> None:
             pass
 
 
-def stop_orphan(session_dir: Path, call_id: str) -> Outcome:
-    """Stop what is left of a recorded tool call; this blocks, so run it off the event loop."""
+def _stop_orphan(session_dir: Path, call_id: str) -> Outcome:
+    """Stop what is left of a recorded tool call; only ``stop_orphaned_tool_processes`` calls this."""
     path = _record_path(session_dir, call_id)
     try:
         fd = os.open(path, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
@@ -205,7 +210,9 @@ def stop_orphan(session_dir: Path, call_id: str) -> Outcome:
             free = _try_lock(fd)
         if not groups:
             # A free lock means the tree is gone; a busy one held by nobody we may signal cannot be stopped.
-            return Outcome(("stopped" if stopping else "exited") if free else "unstoppable", (pgid,) if pgid else (), path)
+            if free:
+                return Outcome("stopped" if stopping else "exited", (pgid,) if pgid else (), path)
+            return Outcome("unstoppable", (pgid,) if pgid else (), path, tuple(_holders(fd, path)))
         shown = tuple(sorted(groups))
         _write(fd, {"call_id": call_id, "pgid": pgid, "stopping": True})
         _signal_groups(groups, signal.SIGTERM)
@@ -218,10 +225,70 @@ def stop_orphan(session_dir: Path, call_id: str) -> Outcome:
             if free and not _tree_groups(_holders(fd, path), pgid):
                 return Outcome("stopped", shown, path)
             if time.monotonic() >= deadline:
-                return Outcome("unstoppable", shown, path)
+                return Outcome("unstoppable", shown, path, tuple(_holders(fd, path)))
             time.sleep(0.05)
     finally:
         os.close(fd)
+
+
+class OrphanedToolProcessError(SessionError):
+    """A command from before the crash still runs and could not be stopped, so the session must not run."""
+
+
+_STOPPED_NOTE = (
+    "tool execution canceled: zeta crashed while this command ran. recovery stopped its leftover "
+    "processes (process group {groups}) before resuming. the command may have partly run; "
+    "check its effects before you run it again."
+)
+_ENDED_NOTE = (
+    "tool execution canceled: zeta crashed while this command ran. the command ended before "
+    "recovery, and its output and exit status were lost. it may have finished; check its "
+    "effects before you run it again."
+)
+
+
+def _command_line(pid: int) -> str:
+    try:
+        listed = subprocess.run(
+            ["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown command"
+    return listed.stdout.strip() or "unknown command"
+
+
+def _refusal(outcome: Outcome) -> str:
+    groups = ", ".join(map(str, outcome.groups)) or "unknown"
+    found = "; ".join(f"pid {pid}: {_command_line(pid)}" for pid in outcome.holders)
+    how = (
+        f"stop it (kill -9 {' '.join(map(str, outcome.holders))}), then resume again"
+        if outcome.holders else f"find what holds it (lsof {outcome.path}), stop that process, then resume again"
+    )
+    return (
+        "a command from before the crash is still running and could not be stopped "
+        f"(process group {groups}{'; ' + found if found else ''}; lock {outcome.path}). {how}"
+    )
+
+
+def stop_orphaned_tool_processes(store: ConversationStore) -> dict[str, str]:
+    """Stop the leftover processes of the session's interrupted tool calls before it runs again.
+
+    The one owner of orphan stopping: every resume path calls this first. It blocks, so run it off
+    the event loop. Returns a canceled-result note per call id; raises ``OrphanedToolProcessError``
+    when a holder cannot be stopped.
+    """
+    if not _session_records(store.session_dir).is_dir():
+        return {}
+    notes = {}
+    for call_id in store.unresolved_tool_call_ids():
+        outcome = _stop_orphan(store.session_dir, call_id)
+        if outcome.kind == "unstoppable":
+            raise OrphanedToolProcessError(_refusal(outcome))
+        if outcome.kind == "stopped":
+            notes[call_id] = _STOPPED_NOTE.format(groups=", ".join(map(str, outcome.groups)) or "unknown")
+        elif outcome.kind == "exited":
+            notes[call_id] = _ENDED_NOTE
+    return notes
 
 
 def sweep(session_dir: Path) -> None:
