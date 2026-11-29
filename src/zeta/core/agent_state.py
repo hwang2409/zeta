@@ -495,18 +495,21 @@ class AgentStateMixin:
         return drop_invalid_killed_task_metadata(lifecycle, self.agent_lifecycle_path)
 
     def allocate_agent_index(self) -> int:
-        """Allocate the next durable child-agent directory number."""
+        """Reserve the next child-agent directory number; the next state write persists it."""
 
         with self._append_lock():
-            self._load()
             self._load_session_state()
-            with child_directory(self.directory_fd, "agents", create=True) as agents_fd:
-                occupied = set(os.listdir(agents_fd))
             candidate = self._agent_counter + 1
-            while str(candidate) in occupied:
-                candidate += 1
+            with child_directory(self.directory_fd, "agents", create=True) as agents_fd:
+                # The directory is the reservation, so the counter need not be durable yet.
+                while True:
+                    try:
+                        os.mkdir(str(candidate), mode=0o700, dir_fd=agents_fd)
+                    except FileExistsError:
+                        candidate += 1
+                    else:
+                        break
             self._agent_counter = candidate
-            self._write_session_state(self.bash_cwd, self._todo_items)
             return candidate
 
     def register_agent_child(
