@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import json
@@ -13,8 +14,10 @@ from zeta.core.store import ConversationStore
 from zeta.protocol.types import ToolCall
 
 # sha256 of the normalized trace below, recorded on base ad8a89068 (before markers were
-# copied on write). A different value means the stored bytes or the marker reads changed.
-_BASE_TRACE_SHA256 = "baaa90f9bedbf240c695d1abe4e36f95912434f581aef1bbc4c974fc7c315f94"
+# copied on write), then with one change: allocate_agent_index no longer writes the file, so
+# the "allocate" step lacks "agent_counter" until register writes it. A different value means
+# the stored bytes or the marker reads changed.
+_BASE_TRACE_SHA256 = "c005790a2a4094189b867900e52040a996ee4665ac0b6846be8428d43eaa0694"
 
 
 def _resume(cwd: str) -> dict[str, object]:
@@ -190,3 +193,39 @@ def test_marker_writes_never_mutate_a_marker_in_place(tmp_path) -> None:
     assert len(seen) > 10
     for marker, snapshot in seen:
         assert json.dumps(marker, sort_keys=True) == snapshot
+
+
+@pytest.mark.asyncio
+async def test_marker_commit_installs_when_the_owner_appended_before_install(tmp_path) -> None:
+    from zeta.core.store._async_writes import _RegisterAgentChildCommand
+    from zeta.protocol.types import Message, MessageRole, TextContent
+
+    store = ConversationStore(tmp_path / "sessions", cwd=tmp_path)
+    try:
+
+        async def owner_appends() -> None:
+            # A tool result the owner appends on the loop while the marker write is durable.
+            store.append_message(Message(MessageRole.ASSISTANT, [TextContent("owner row")]))
+
+        # test-contract: seam append on the owner between the durable write and its install.
+        store._before_committed_install = owner_appends
+        await asyncio.wait_for(
+            store._commit_storage_command(
+                _RegisterAgentChildCommand(
+                    tool_call=ToolCall("call-1", "agent", {"prompt": "task"}),
+                    child_session_path="agents/1",
+                    description="child 1",
+                    agent_type=None,
+                    background=True,
+                    child_instance_id="run-1",
+                    accepts_follow_ups=False,
+                    explicit_finish=False,
+                    turns_used=0,
+                )
+            ),
+            10,
+        )
+        del store._before_committed_install
+        assert list(store.agent_children()) == ["run-1"]
+    finally:
+        store.close()
