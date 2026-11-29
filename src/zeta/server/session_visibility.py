@@ -6,8 +6,9 @@ stored session counts as its ``project_id`` when that project is in the registry
 (no project, or a deleted one) it counts as the project its stored cwd resolves into,
 through the same resolver the launch scope uses. It is visible when that equals the scope
 (None equals None). One exemption, for that one session id only: resume may continue a
-session resident in this serve right now (attached, or parked in its reconnect grace),
-and a connection may read the session it is attached to.
+session resident in this serve right now (attached, or parked in its reconnect grace).
+The attached session's own history, content, and child runs go through the resident
+methods, which this rule does not cover.
 """
 
 from __future__ import annotations

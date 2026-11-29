@@ -643,10 +643,12 @@ session keeps `-32602 session_not_found`. The error data names `session_id`
 and `scope_project_id`, never the session's own project. There is one
 exemption, for one session id at a time: `resume` may continue a session that
 is resident in this serve right now (attached, or parked in its reconnect
-grace), and a connection may read its own attached session. So a session
-created in another project stays reachable while this serve holds it, but no
-other session of that project becomes reachable through it, and after its
-grace ends it is out of scope.
+grace). The attached session's own history, content, and child runs are read
+through the resident methods (`session_history`, `content_read`,
+`child_run_*`), which this rule does not cover. So a session created in another
+project stays reachable while this serve holds it, but no other session of that
+project becomes reachable through it, and after its grace ends it is out of
+scope.
 
 Covered: `session_history_read`, `resume`, `state_session`, and `state_agents`
 or `state_background_tasks` with a `session_id`. Not covered yet: the lists
@@ -1297,8 +1299,7 @@ Session state uses the same state read errors as the catalog. A missing
 `state_session` target returns `-32602` with `data.code` `session_not_found`.
 `state_session`, and `state_agents` or `state_background_tasks` with a
 `session_id`, use the session visibility rule: a session outside the read
-scope returns `-32602 session_out_of_scope`, except the connection's own
-attached session. The lists (`state_sessions`, and the session-less
+scope returns `-32602 session_out_of_scope`. The lists (`state_sessions`, and the session-less
 `state_agents` and `state_background_tasks`) are unchanged and not scoped yet;
 whether lists hide other-project sessions is an open decision.
 

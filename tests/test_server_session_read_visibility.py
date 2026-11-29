@@ -195,15 +195,17 @@ async def test_created_in_another_project_reaches_only_itself(
         assert created["result"]["session"]["project_id"] == q_project, created
         created_id = created["result"]["session"]["session_id"]
 
-        # its own session reads; other Q sessions stay out of scope
-        assert outcome(await call(owner, "state_session", created_id, "own-state")) == "allow"
+        # its own session reads through the resident methods; by-id state reads and other
+        # Q sessions stay out of scope
         assert "result" in await owner.request("own-history", "session_history", {"session_id": created_id})
+        reply = await call(owner, "state_session", created_id, "own-state")
+        assert reply.get("error") == out_of_scope(created_id, harness.project)
         for method in ("session_history_read", "state_session", "resume"):
             reply = await call(owner, method, q_other, f"q-{method}")
             assert reply.get("error") == out_of_scope(q_other, harness.project), method
         observer = await connect(harness, role="observer")
         reply = await call(observer, "state_session", created_id, "not-own")
-        assert reply.get("error") == out_of_scope(created_id, harness.project), "the exemption is the connection's own"
+        assert reply.get("error") == out_of_scope(created_id, harness.project)
 
         # reconnect within the grace: the resident session resumes
         record = harness.server.controllers.resident(created_id)
