@@ -107,7 +107,10 @@ def env_home() -> Path:
 def login_home() -> Path:
     """Return the login home from the password database; `$HOME` and `ZETA_HOME` do not move it."""
 
-    return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    try:
+        return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    except KeyError:  # uid without a passwd entry (containers, some CI): zeta must still start
+        return Path.home().resolve()
 
 
 def account_home(home: str | Path | None = None) -> Path:
@@ -211,10 +214,9 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         self._release_storage_lease = weakref.finalize(
             self, release_later, self._storage_lease.close
         )
+        # Project rules refuse the login home on every surface, so `$HOME` does not move it.
         self.user_home = (
-            (Path(user_home) if user_home is not None else Path.home())
-            .expanduser()
-            .resolve()
+            Path(user_home).expanduser().resolve() if user_home is not None else login_home()
         )
         self.sessions_dir = self.home / "sessions"
         state = project_registry_state or available_project_registry(
