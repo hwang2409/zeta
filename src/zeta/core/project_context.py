@@ -53,7 +53,12 @@ from ..project_context.projection import (
 )
 from ..project_errors import ProjectRegistryBusyError
 from ..project_memory_history import MemoryContextEntry
-from ..project_registry import Project, ProjectRegistry, ProjectRegistryError
+from ..project_registry import (
+    Project,
+    ProjectRegistry,
+    ProjectRegistryError,
+    most_specific_containing,
+)
 from ..prompts import (
     load_identity_fragment,
     load_packaged_identity,
@@ -630,6 +635,22 @@ def _default_stop_at(cwd: Path, home: Path) -> Path:
     return home
 
 
+def _walk_bound(
+    working_dir: Path, repo_root: str | Path | None, cwd_project: Project | None
+) -> Path:
+    """Bound the AGENTS.md walk at the repo root, or the directory project root above it."""
+
+    if repo_root is not None:
+        stop_at = Path(repo_root).expanduser().resolve()
+    else:
+        stop_at = _default_stop_at(working_dir, Path.home().expanduser().resolve())
+    if cwd_project is not None and cwd_project.canonical_integration_root is not None:
+        project_root = Path(cwd_project.canonical_integration_root)
+        if working_dir.is_relative_to(stop_at) and stop_at.is_relative_to(project_root):
+            return project_root
+    return stop_at
+
+
 def _walk_up_agents_files(cwd: Path, stop_at: Path) -> list[Path]:
     """Return AGENTS.md files from the outermost bound in to cwd, nearest-last."""
 
@@ -667,24 +688,23 @@ def resolve_project_context_from_projects(
 
     if not discovery.eligible:
         return None
-    roots = (
-        (discovery.cwd,)
-        if discovery.primary_root is None
-        else (discovery.primary_root,)
-    )
-    for root in roots:
-        project = next(
-            (
-                candidate
-                for candidate in projects
-                if candidate.canonical_integration_root is not None
-                and Path(candidate.canonical_integration_root) == root
-                and _valid_registry_candidate(candidate, discovery) is not None
-            ),
-            None,
+    if discovery.primary_root is None:
+        # A directory project: the most-specific root that contains cwd, as find_for_directory picks.
+        return _valid_registry_candidate(
+            most_specific_containing(projects, discovery.cwd), discovery
         )
-        if project is not None:
-            return project
+    project = next(
+        (
+            candidate
+            for candidate in projects
+            if candidate.canonical_integration_root is not None
+            and Path(candidate.canonical_integration_root) == discovery.primary_root
+            and _valid_registry_candidate(candidate, discovery) is not None
+        ),
+        None,
+    )
+    if project is not None:
+        return project
     if discovery.common_dir is None:
         return None
     return next(
@@ -745,7 +765,9 @@ def project_instructions_path(
         return "project instructions unavailable: project registry capability is unavailable"
     try:
         registry = state.registry
-        discovery = discover_project(project_root, user_home=zeta_home.parent)
+        from .session import login_home  # session imports this module
+
+        discovery = discover_project(project_root, user_home=login_home())
         project = resolve_project_context(discovery, registry)
     except ProjectRegistryError as exc:
         return f"project instructions error: {exc}"
@@ -875,10 +897,7 @@ def load_project_context(
 
     working_dir = Path(cwd or Path.cwd()).expanduser().resolve()
     home = Path(zeta_home or Path.home() / ".zeta").expanduser().resolve()
-    if repo_root is not None:
-        stop_at = Path(repo_root).expanduser().resolve()
-    else:
-        stop_at = _default_stop_at(working_dir, Path.home().expanduser().resolve())
+    stop_at = _walk_bound(working_dir, repo_root, cwd_project)
 
     if system_override is None:
         system_override = _read_optional(home / SYSTEM_FILENAME)

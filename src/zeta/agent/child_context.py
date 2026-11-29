@@ -13,7 +13,7 @@ from ..core.project_context import (
     load_project_context,
     resolve_project_context_from_projects,
 )
-from ..core.session import env_home
+from ..core.session import env_home, login_home
 from ..core.slash import effective_budget_for_model
 from ..models.catalog import provider_for_model
 from ..path_identity import same_physical_path
@@ -141,7 +141,7 @@ def _load_child_project_context(
     )
     home_hint = loop.active_home
     zeta_home = Path(home_hint) if home_hint else env_home()
-    discovery = discover_project(child_cwd, user_home=zeta_home.parent)
+    discovery = discover_project(child_cwd, user_home=login_home())
     registry = loop.project_registry
     if projection is None and registry is not None:
         projection = registry.project_context_projection(loop.root_project_id)
