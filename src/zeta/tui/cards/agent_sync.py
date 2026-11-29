@@ -87,13 +87,25 @@ def agent_path_signature(path: Path) -> tuple[int, int, int] | None:
     return stat.st_mtime_ns, stat.st_size, stat.st_ino
 
 
+def _has_entries(path: Path) -> bool:
+    # An empty agents/<n> is a reserved index with no child store yet, not a child.
+    try:
+        with os.scandir(path) as entries:
+            return next(entries, None) is not None
+    except OSError:
+        return False
+
+
 def agent_child_paths(path: Path, candidates: set[Path] | None) -> tuple[Path, ...]:
     if candidates is None:
         try:
             candidates = set((path / "agents").iterdir())
         except OSError:
             return ()
-    children = (child for child in candidates if child.is_dir() and not child.is_symlink())
+    children = (
+        child for child in candidates
+        if child.is_dir() and not child.is_symlink() and _has_entries(child)
+    )
     return tuple(sorted(children, key=lambda child: (not child.name.isdigit(), child.name)))
 
 
