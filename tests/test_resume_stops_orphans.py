@@ -147,6 +147,7 @@ async def _resume_serve(tmp_path, session_id, backend) -> tuple[bool, str]:
         await close_serve(server, writer)
     if "error" in reply:
         assert reply["error"]["code"] == OPERATION_BUSY, reply
+        assert reply["error"]["data"] == {"session_id": session_id, "reason": "orphaned_tool_process"}, reply
         return False, reply["error"]["message"]
     return True, ""
 
@@ -190,8 +191,9 @@ async def test_unstoppable_holder_refuses_resume(path, tmp_path, monkeypatch, ca
     daemon = shlex.quote(
         f"import os, time; os.setsid(); open({str(tmp_path / 'daemon')!r}, 'w').write(str(os.getpid())); time.sleep(120)"
     )
+    secret = "SECRET" + "x" * 250  # the holder's argv carries a long secret the message must not repeat
     session_id, (leader, held) = await _crash_root(
-        tmp_path, f"{shlex.quote(sys.executable)} -c {daemon} >/dev/null 2>&1 & exec sleep 120",
+        tmp_path, f"{shlex.quote(sys.executable)} -c {daemon} --token={secret} >/dev/null 2>&1 & exec sleep 120",
         pid_files=("pid", "daemon"),
     )
     try:
@@ -200,6 +202,7 @@ async def test_unstoppable_holder_refuses_resume(path, tmp_path, monkeypatch, ca
         opened, text, backend = await _resume_root(path, tmp_path, monkeypatch, capsys, session_id, [held])
         assert not opened, f"{path} resume ran although a holder could not be stopped"
         assert "could not be stopped" in text and f"pid {held}" in text and f"kill -9 {held}" in text, text
+        assert "SECRET" not in text and len(text) < 400 + len(str(tmp_path)), text
         assert backend.calls == [], "the refused session called its model"
         assert _alive(held), "a process outside the tool tree was signalled"
         assert _records(), "the record must stay so the next resume tries again"

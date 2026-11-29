@@ -247,19 +247,20 @@ _ENDED_NOTE = (
 )
 
 
-def _command_line(pid: int) -> str:
+def _executable_name(pid: int) -> str:
+    # The name only: argv can carry expanded secrets; the pid in the message lets the user inspect the rest.
     try:
         listed = subprocess.run(
-            ["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=10, check=False,
+            ["ps", "-o", "comm=", "-p", str(pid)], capture_output=True, text=True, timeout=10, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return "unknown command"
-    return listed.stdout.strip() or "unknown command"
+    return os.path.basename(listed.stdout.strip()) or "unknown command"
 
 
 def _refusal(outcome: Outcome) -> str:
     groups = ", ".join(map(str, outcome.groups)) or "unknown"
-    found = "; ".join(f"pid {pid}: {_command_line(pid)}" for pid in outcome.holders)
+    found = "; ".join(f"pid {pid}: {_executable_name(pid)}" for pid in outcome.holders)
     how = (
         f"stop it (kill -9 {' '.join(map(str, outcome.holders))}), then resume again"
         if outcome.holders else f"find what holds it (lsof {outcome.path}), stop that process, then resume again"

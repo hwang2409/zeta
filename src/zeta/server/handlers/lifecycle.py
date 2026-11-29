@@ -427,7 +427,10 @@ async def _resume_reopen(
                 try:
                     await runtime.resume_session(session_id, force=True)
                 except OrphanedToolProcessError as exc:
-                    raise ProtocolError(ErrorDescriptor.OPERATION_BUSY, str(exc), {"session_id": session_id}) from exc
+                    raise ProtocolError(
+                        ErrorDescriptor.OPERATION_BUSY, str(exc),
+                        {"session_id": session_id, "reason": "orphaned_tool_process"},
+                    ) from exc
                 except SessionOwnedError as exc:
                     raise session_owned_protocol_error(exc) from exc
                 except SessionNotFoundError as exc:
@@ -445,7 +448,10 @@ async def _resume_reopen(
                 try:
                     await runtime.resume_session(session_id)
                 except OrphanedToolProcessError as exc:
-                    raise ProtocolError(ErrorDescriptor.OPERATION_BUSY, str(exc), {"session_id": session_id}) from exc
+                    raise ProtocolError(
+                        ErrorDescriptor.OPERATION_BUSY, str(exc),
+                        {"session_id": session_id, "reason": "orphaned_tool_process"},
+                    ) from exc
                 except SessionOwnedError as exc:
                     raise session_owned_protocol_error(exc) from exc
                 except SessionNotFoundError as exc:
