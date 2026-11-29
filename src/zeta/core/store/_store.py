@@ -57,6 +57,7 @@ from ..checkpoints.mutation import (
     ConversationRow,
     register_conversation_target,
 )
+from ..child_markers import ChildMarkers
 from ..session_files import (
     child_directory,
     open_session_file,
@@ -241,9 +242,7 @@ class ConversationStore(
             self._todo_items: list[TodoItem] = []
             self._todo_dismissed = False
             self._agent_counter = 0
-            self._agent_children: dict[str, dict[str, Any]] = {}
-            # Marker keys changed in memory since this store last published its state.
-            self._dirty_agent_children: set[str] = set()
+            self._child_markers = ChildMarkers(journal=_mutation_target)
             # The last session_state.json bytes this store read or wrote, and their
             # validated parse, so an unchanged file is not parsed or validated again.
             self._session_state_cache: (
@@ -364,7 +363,7 @@ class ConversationStore(
         self._todo_items = todo_items
         self._todo_dismissed = todo_dismissed
         self._agent_counter = agent_state["agent_counter"]
-        self._agent_children = agent_state["agent_children"]
+        self._child_markers.reconcile_stored(agent_state["agent_children"])
         self._agent_parent = agent_state["agent_parent"]
         self._agent_canceled = agent_state["agent_canceled"]
 
@@ -430,25 +429,9 @@ class ConversationStore(
         self.bash_cwd = bash_cwd
         self._todo_items = [dict(item) for item in todo_items]
         self._todo_dismissed = todo_dismissed
-        loaded_children = dict(agent_state["agent_children"])
-        for marker_key, loaded_marker in agent_state["agent_children"].items():
-            live_marker = self._agent_children.get(marker_key)
-            if (
-                live_marker is not None
-                and live_marker.get("child_session_path")
-                == loaded_marker.get("child_session_path")
-            ):
-                turns_used = max(
-                    loaded_marker.get("turns_used", 0),
-                    live_marker.get("turns_used", 0),
-                )
-                if loaded_marker.get("turns_used") != turns_used:
-                    # A process-local turn count the file does not hold yet.
-                    loaded_children[marker_key] = {**loaded_marker, "turns_used": turns_used}
-                    self._dirty_agent_children.add(marker_key)
+        self._child_markers.reconcile_stored(agent_state["agent_children"])
         # allocate_agent_index raises the counter in memory; the next state write persists it.
         self._agent_counter = max(self._agent_counter, agent_state["agent_counter"])
-        self._agent_children = loaded_children
         self._agent_parent = copy.deepcopy(agent_state["agent_parent"])
         self._agent_canceled = copy.deepcopy(agent_state["agent_canceled"])
         self._agent_lifecycle = None

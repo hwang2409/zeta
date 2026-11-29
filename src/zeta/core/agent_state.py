@@ -560,9 +560,7 @@ class AgentStateMixin:
             if child_instance_id is not None:
                 marker["child_instance_id"] = child_instance_id
             marker.update(_agent_type_metadata(agent_type))
-            marker_key = child_instance_id or tool_call.id
-            self._agent_children[marker_key] = marker
-            self._dirty_agent_children.add(marker_key)
+            self._child_markers.put(child_instance_id or tool_call.id, marker)
             self._write_session_state(self.bash_cwd, self._todo_items)
 
     @property
@@ -580,7 +578,9 @@ class AgentStateMixin:
     def select_child_accounts(self, marker_key: str, pins: dict[str, str]) -> None:
         with self._append_lock():
             self._load_session_state()
-            marker = self._agent_children[marker_key]
+            marker = self._child_markers.get(marker_key)
+            if marker is None:
+                raise KeyError(marker_key)
             descriptor = marker["resume"]
             if descriptor["account_pins"] == "selected":
                 if descriptor["selected_accounts"] != pins:
@@ -588,44 +588,34 @@ class AgentStateMixin:
                 return
             candidate = {**descriptor, "account_pins": "selected", "selected_accounts": pins}
             validate_child_resume(candidate)
-            self._agent_children[marker_key] = {**marker, "resume": candidate}
-            self._dirty_agent_children.add(marker_key)
+            self._child_markers.put(marker_key, {**marker, "resume": candidate})
             self._write_session_state(self.bash_cwd, self._todo_items)
 
     def agent_children(self) -> dict[str, dict[str, Any]]:
         """Return a detached copy of the markers for children that did not finish."""
 
-        return copy.deepcopy(self._agent_children)
+        return self._child_markers.snapshot()
 
     def update_agent_child_turns(self, marker_key: str, turns_used: int) -> None:
         """Update completed turns in the process-local child marker."""
 
         if type(turns_used) is not int or turns_used < 0:
             raise ValueError("child turns must be a nonnegative integer")
-        marker = self._agent_children.get(marker_key)
-        if marker is not None and marker.get("turns_used") != turns_used:
-            # Markers are shared with snapshots and the state cache: replace, never mutate.
-            self._agent_children[marker_key] = {**marker, "turns_used": turns_used}
-            self._dirty_agent_children.add(marker_key)
+        self._child_markers.note_turns(marker_key, turns_used)
 
     def persist_agent_child_turns(self, marker_key: str, turns: int) -> None:
         with self._append_lock():
             self._load_session_state()
-            marker = self._agent_children.get(marker_key)
+            marker = self._child_markers.get(marker_key)
             if marker is not None and "resume" in marker and turns > marker["turns_used"]:
-                self.update_agent_child_turns(marker_key, turns)
+                self._child_markers.put(marker_key, {**marker, "turns_used": turns})
                 self._write_session_state(self.bash_cwd, self._todo_items)
 
     def _finish_agent_child_unlocked(self, marker_key: str) -> bool:
         self._load_session_state()
-        if marker_key not in self._agent_children:
+        if not self._child_markers.delete(marker_key):
             return False
-        self._agent_children.pop(marker_key)
-        self._write_session_state(
-            self.bash_cwd,
-            self._todo_items,
-            deleted_agent_children=(marker_key,),
-        )
+        self._write_session_state(self.bash_cwd, self._todo_items)
         return True
 
     def finish_agent_child(self, marker_key: str) -> None:

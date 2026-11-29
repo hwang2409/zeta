@@ -42,8 +42,6 @@ class SessionStatePersistenceMixin:
         self,
         bash_cwd: str,
         todo_items: Iterable[TodoItem],
-        *,
-        deleted_agent_children: Iterable[str] = (),
     ) -> None:
         state: dict[str, Any] = {"bash_cwd": bash_cwd}
         normalized_items = [dict(item) for item in todo_items]
@@ -51,16 +49,11 @@ class SessionStatePersistenceMixin:
             state["todo_items"] = normalized_items
         if self._todo_dismissed:
             state["todo_dismissed"] = True
-        deleted = tuple(deleted_agent_children)
-        dirty, self._dirty_agent_children = self._dirty_agent_children, set()
+        dirty, children, deleted = self._child_markers.take_publish()
         _apply_agent_state(
             state,
             agent_counter=self._agent_counter,
-            agent_children={
-                key: self._agent_children[key]
-                for key in dirty
-                if key in self._agent_children and key not in deleted
-            },
+            agent_children=children,
             agent_parent=self._agent_parent,
             agent_canceled=self._agent_canceled,
         )
@@ -77,8 +70,9 @@ class SessionStatePersistenceMixin:
             )
         except BaseException:
             self._session_state_cache = None
-            self._dirty_agent_children |= dirty
+            self._child_markers.publish_failed(dirty)
             raise
+        self._child_markers.published()
         try:
             # Writes hold the session append lock, so these bytes are the file now.
             self._session_state_cache = (published[0], self._parse_session_state(output))
