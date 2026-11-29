@@ -1507,6 +1507,7 @@ async def test_resources_list_and_attach_round_trip(
     )
     loop.set_mcp_scope(home=home, project_dir=project)
     await loop.slash_mcp("add live --http https://mcp.example")
+    await loop.slash_mcp("trust live")
 
     listing = await loop.slash_mcp("resources live")
     assert "mcp://doc/1" in listing
@@ -1773,6 +1774,7 @@ async def test_slash_mcp_status_shows_oauth_state(
     loop.set_mcp_scope(home=home, project_dir=project)
 
     await loop.slash_mcp("add live --http https://mcp.example --oauth")
+    await loop.slash_mcp("trust live")
     status = await loop.slash_mcp("")
     assert "auth: oauth (authorized)" in status
     await loop.close()
@@ -1873,6 +1875,7 @@ async def test_slash_mcp_auth_reports_flow_failure(
     )
     loop.set_mcp_scope(home=home, project_dir=project)
     await loop.slash_mcp("add live --http https://mcp.example --oauth")
+    await loop.slash_mcp("trust live")
 
     output = await loop.slash_mcp("auth live")
     assert "mcp error: consent denied" in output
@@ -1911,6 +1914,7 @@ async def test_slash_mcp_auth_rejects_stdio_server(
     )
     loop.set_mcp_scope(home=home, project_dir=project)
     await loop.slash_mcp("add local --stdio command")
+    await loop.slash_mcp("trust local")
 
     output = await loop.slash_mcp("auth local")
     assert "requires an HTTP MCP server" in output

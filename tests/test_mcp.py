@@ -3862,6 +3862,8 @@ async def test_slash_mcp_add_http_writes_and_registers(
     loop.set_mcp_scope(home=home, project_dir=project)
 
     output = await loop.slash_mcp("add remote --http https://mcp.example")
+    assert "remote: pending trust" in output
+    output = await loop.slash_mcp("trust remote")
     assert "remote: mounted" in output
     entry = json.loads(project_config_path(project).read_text())["servers"]["remote"]
     assert entry == {"transport": "streamable-http", "url": "https://mcp.example"}
@@ -3917,6 +3919,7 @@ async def test_slash_mcp_remove_deletes_entry_and_unmounts(
     loop.set_mcp_scope(home=home, project_dir=project)
 
     await loop.slash_mcp("add live --http https://mcp.example")
+    await loop.slash_mcp("trust live")
     assert "live__ping" in {schema["name"] for schema in loop.tool_registry.schemas}
     output = await loop.slash_mcp("remove live")
 
@@ -3959,6 +3962,7 @@ async def test_slash_mcp_remove_project_entry_unshadows_home_entry(
     )
     loop.set_mcp_scope(home=home, project_dir=project)
 
+    await loop.slash_mcp("trust shared")
     await loop.ensure_mcp_servers()
     assert loop._mcp_mount is not None
     assert loop._mcp_mount.configs["shared"].url == "https://project"
@@ -4233,6 +4237,7 @@ async def test_mcp_remove_clears_provider_schema_after_unmount(
     loop.set_mcp_scope(home=tmp_path / "home", project_dir=project)
 
     await loop.slash_mcp("add dead --http https://mcp.example")
+    await loop.slash_mcp("trust dead")
     assert "dead__echo" in {schema["name"] for schema in loop.tool_schemas}
     await loop.slash_mcp("remove dead")
 

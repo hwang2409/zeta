@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
-from ..core.session import env_home
+from ..core.session import env_home, login_home
 from .filename import encode_mcp_filename
 
 logger = logging.getLogger(__name__)
@@ -134,6 +134,35 @@ def project_config_path(project_dir: str | Path) -> Path:
     return Path(project_dir).expanduser() / ".zeta" / "mcp.json"
 
 
+def _same_directory(left: Path, right: Path) -> bool:
+    try:
+        # samefile compares inodes, so symlinks and APFS case variants match.
+        return os.path.samefile(left, right)
+    except OSError:
+        return left.resolve() == right.resolve()
+
+
+def project_overlay_path(
+    project_dir: str | Path, *, home: str | Path | None = None
+) -> Path | None:
+    """Return the project MCP file, or None when ``.zeta`` is a zeta home.
+
+    A session in ``$HOME`` must not read ``~/.zeta/mcp.json`` as an untrusted
+    project overlay: it is the user's own config (or an unrelated home).
+    """
+
+    path = project_config_path(project_dir)
+    homes = [Path(home).expanduser() if home is not None else env_home(), env_home()]
+    for user_home in (Path.home, login_home):
+        try:
+            homes.append(user_home() / ".zeta")
+        except (KeyError, RuntimeError):
+            pass  # No `$HOME` or passwd entry (some containers); skip that candidate.
+    if any(_same_directory(path.parent, candidate) for candidate in homes):
+        return None
+    return path
+
+
 def default_config_path() -> Path:
     return home_config_path()
 
@@ -168,7 +197,9 @@ def load_mcp_config_overlay(
     override = os.environ.get("ZETA_MCP_CONFIG")
     home_path = Path(override).expanduser() if override else home_config_path(home)
     home_config = _load_single(home_path)
-    project_path = project_config_path(project_dir) if project_dir is not None else None
+    project_path = (
+        project_overlay_path(project_dir, home=home) if project_dir is not None else None
+    )
     if project_path is None or project_path.resolve() == home_path.resolve():
         return home_config
     project_config = _load_single(project_path)
@@ -579,6 +610,7 @@ __all__ = [
     "overlay_mcp_configs",
     "parse_mcp_config",
     "project_config_path",
+    "project_overlay_path",
     "read_mcp_config_file",
     "resolve_server_config",
     "server_to_json",

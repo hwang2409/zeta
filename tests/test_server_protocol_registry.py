@@ -249,7 +249,7 @@ _OWNER_FAILURE_CASES = {
         "revision": _REVISION, "mutation": {"name": "test", "trusted": True},
     }),
     "mcp_server_test": (f"{_MCP_OWNER}.test", {"name": "test"}),
-    "mcp_auth_start": ("zeta.server.handlers.resources._mcp_auth.MCPAuth.start", {"name": "test"}),
+    "mcp_auth_start": (f"{_MCP_OWNER}.connectable_target", {"name": "test"}),
     "mcp_auth_status": ("zeta.server.handlers.resources._mcp_auth.MCPAuth.status", {"name": "test"}),
     "mcp_auth_cancel": ("zeta.server.handlers.resources._mcp_auth.MCPAuth.cancel", {"name": "test"}),
     "mcp_auth_logout": (f"{_MCP_OWNER}.logout", {"name": "test"}),
