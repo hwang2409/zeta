@@ -7,6 +7,7 @@ import json
 import subprocess
 import sys
 import threading
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,6 +27,7 @@ from zeta.mcp.management import (
     MCPManagementService,
 )
 from zeta.mcp.mount import MCPMount, mount_mcp_servers
+from zeta.mcp.oauth import MCPOAuthError
 from zeta.protocol.types import MessageOrigin, TextContent
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
@@ -518,6 +520,152 @@ async def test_global_http_server_connects_without_trust(
         assert _RecordingServer.connections > 0
     finally:
         await manager.aclose()
+
+
+_TRUST_HINT = "trust the server definition first (zeta mcp trust remote)"
+
+
+async def _untrusted_mount(tmp_path, manager, capsys):
+    assert await _mounted_names(tmp_path, manager) == set()
+    entry = await manager.resolve("remote", scope="project")
+    return f"{entry.name}: {entry.status}"
+
+
+async def _untrusted_test(tmp_path, manager, capsys):
+    return (await manager.test("remote", scope="project"))["detail"]
+
+
+async def _untrusted_login(tmp_path, manager, capsys):
+    try:
+        await manager.login("remote", launch_ready=lambda _url: None)
+    except MCPManagementError as exc:
+        return str(exc)
+    return "logged in"
+
+
+async def _untrusted_slash(tmp_path, manager, capsys, verb):
+    store = ConversationStore(tmp_path / "sessions")
+    loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty())
+    loop.set_mcp_scope(home=manager.home, project_dir=manager.project_dir)
+    try:
+        return await loop.slash_mcp(f"{verb} remote")
+    finally:
+        await loop.close()
+        store.close()
+
+
+async def _untrusted_cli_login(tmp_path, manager, capsys):
+    code = await asyncio.to_thread(main, ["mcp", "login", "remote", "--no-browser"])
+    return f"exit {code}: {capsys.readouterr().err.strip()}"
+
+
+async def _untrusted_serve_auth_start(tmp_path, manager, capsys):
+    from tests.support.serve_contract import ServeContract
+
+    contract = await ServeContract.start(manager.project_dir, "websocket")
+    try:
+        client = await contract.connect("controller")
+        hello = await client.request("hello", "hello", {
+            "protocol_version": "1.2", "features": ["mcp_management_v1"], "role": "controller",
+        })
+        assert "mcp_management_v1" in hello["result"]["capabilities"]["features"]
+        reply = await client.request("start", "mcp_auth_start", {"name": "remote"})
+        status = await client.request("status", "mcp_auth_status", {"name": "remote"})
+        assert status["result"]["data"] == {"state": "idle"}, (reply, status)
+        return reply["error"]["data"]["code"]
+    finally:
+        await contract.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("action", "reported"), [
+    (_untrusted_mount, "remote: pending trust"),
+    (_untrusted_test, _TRUST_HINT),
+    (_untrusted_login, _TRUST_HINT),
+    (partial(_untrusted_slash, verb="auth"), f"mcp error: {_TRUST_HINT}"),
+    (partial(_untrusted_slash, verb="reconnect"), f"mcp error: {_TRUST_HINT}"),
+    (_untrusted_cli_login, f"exit 2: mcp error: {_TRUST_HINT}"),
+    (_untrusted_serve_auth_start, "state_unavailable"),
+], ids=["mount", "test", "login", "slash-auth", "slash-reconnect", "cli-login", "serve-auth-start"])
+async def test_untrusted_project_oauth_http_server_gets_no_connection(
+    tmp_path, recording_http_server, monkeypatch, capsys, action, reported
+):
+    url = f"http://127.0.0.1:{recording_http_server.server_port}/mcp"
+    project = tmp_path / "repo"
+    (project / ".zeta").mkdir(parents=True)
+    (project / ".zeta" / "mcp.json").write_text(json.dumps({"servers": {"remote": {
+        "transport": "streamable-http", "url": url, "auth": {"type": "oauth"},
+    }}}))
+    # ServeContract uses `<root>/home`; every row shares that zeta home.
+    home = project / "home"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    monkeypatch.chdir(project)
+    manager = MCPManagementService(home=home, project_dir=project)
+    try:
+        try:
+            outcome = await action(tmp_path, manager, capsys)
+        except Exception as exc:  # noqa: BLE001 - the row reports any escape
+            outcome = f"raised {exc!r}"
+        assert _RecordingServer.connections == 0, outcome
+        assert outcome == reported
+
+        await manager.set_trusted("remote", trusted=True)
+        assert await _mounted_names(tmp_path, manager) == {"remote"}
+        # Without a token the OAuth client sends nothing; login discovery is the first request.
+        with pytest.raises(MCPOAuthError):
+            await manager.login("remote", launch_ready=lambda _url: None)
+        assert _RecordingServer.connections > 0
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pending_trust_rows_name_the_trust_command(tmp_path, monkeypatch, capsys):
+    project = tmp_path / "repo"
+    project.mkdir()
+    home = tmp_path / "home"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    monkeypatch.chdir(project)
+
+    add = ["mcp", "add", "remote", "--scope", "project", "--url", "https://mcp.example"]
+    assert await asyncio.to_thread(main, add) == 0
+    assert capsys.readouterr().err == "pending trust: run zeta mcp trust remote\n"
+    assert await asyncio.to_thread(main, ["mcp", "list"]) == 0
+    assert capsys.readouterr().out == (
+        "remote\tproject\tpending trust\t(run zeta mcp trust remote)\n"
+    )
+
+    store = ConversationStore(tmp_path / "sessions")
+    loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty())
+    loop.set_mcp_scope(home=home, project_dir=project)
+    try:
+        assert "remote: pending trust (run /mcp trust remote)" in await loop.slash_mcp("")
+    finally:
+        await loop.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_home_dir_is_not_a_project_overlay_when_uid_has_no_passwd_entry(
+    tmp_path, monkeypatch
+):
+    user_home = tmp_path / "user"
+    _write_home_config(user_home / ".zeta")
+    custom = tmp_path / "custom-home"
+    custom.mkdir()
+    monkeypatch.setenv("HOME", str(user_home))
+    monkeypatch.setenv("ZETA_HOME", str(custom))
+
+    def no_entry(uid):
+        raise KeyError(f"getpwuid(): uid not found: {uid}")
+
+    monkeypatch.setattr("zeta.core.session.pwd.getpwuid", no_entry)
+    manager = MCPManagementService(home=custom, project_dir=user_home)
+    try:
+        assert (await manager.refresh()).entries == ()
+    finally:
+        await manager.aclose()
+    assert load_mcp_config_overlay(home=custom, project_dir=user_home).configured_servers == {}
 
 
 def _write_home_config(home: Path) -> None:

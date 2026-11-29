@@ -179,11 +179,9 @@ async def mcp_auth_start(client, request_id, params, controller):
     name, scope = _target(params)
     owner = _owner(client, controller.runtime)
     registry = _registry(controller.runtime)
-    target = None
-    if "revision" in params:
-        # Reject stale requests before creating or replacing an OAuth attempt.
-        with owner_errors(**_error_rules()), private_management_io():
-            target = await owner.action_target(name, scope=scope, revision=params["revision"])
+    # Reject stale or untrusted requests before creating or replacing an OAuth attempt.
+    with owner_errors(**_error_rules()), private_management_io():
+        target = await owner.connectable_target(name, scope=scope, revision=params.get("revision"))
     return {"data": await client.server._mcp_auth.start(client.mcp_auth_owner, name, lambda ready, commit: owner.login(
         name, scope=scope, launch_ready=ready, before_commit=commit, registry=registry, target=target,
     ))}

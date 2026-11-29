@@ -84,7 +84,8 @@ def render_mcp_status(
     effective = {item.name: item for item in configured_entries}
     for name, item in effective.items():
         if name not in mounted:
-            output.append(f"{name}: {item.status}")
+            hint = f" (run /mcp trust {name})" if item.status == "pending trust" else ""
+            output.append(f"{name}: {item.status}{hint}")
     return "\n".join(output)
 
 

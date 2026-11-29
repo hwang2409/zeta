@@ -79,8 +79,12 @@ time the manager opens (or when MCP is reconnected).
 ## Trust and credentials
 
 Project definitions of every transport (`stdio` and HTTP) are pending until
-explicitly trusted: a pending server is listed as `pending trust` and is never
-started or connected. Trust is stored in the local
+explicitly trusted: a pending server is listed as `pending trust (run /mcp
+trust <name>)` (`zeta mcp list` prints `(run zeta mcp trust <name>)`) and is
+never started or connected. Test, login (`zeta mcp login`, `/mcp auth`, manager
+`l`, serve `mcp_auth_start`), and reconnect of a pending server fail with
+`trust the server definition first (zeta mcp trust <name>)` before any network
+request. Trust is stored in the local
 user state and is keyed by both the checkout path and a fingerprint of command,
 arguments, environment references, URL, headers, auth, and client settings.
 Changing any of those fields invalidates trust. A cloned checkout therefore

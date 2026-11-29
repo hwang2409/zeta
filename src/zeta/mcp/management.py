@@ -1013,6 +1013,24 @@ class MCPManagementService:
     ) -> tuple[ManagedServer, MCPServerConfig | None]:
         return await asyncio.to_thread(self._command_target, name, scope, revision)
 
+    async def connectable_target(
+        self, name: str, *, scope: Scope, revision: str | None = None,
+        target: tuple[ManagedServer, MCPServerConfig | None] | None = None,
+    ) -> tuple[ManagedServer, MCPServerConfig | None]:
+        """Return the entry for an action that connects or sends requests to it.
+
+        This is the one trust gate for test, login, and serve OAuth; mounting
+        uses the same `_is_trusted` decision through `runtime_config`.
+        """
+        item, config = target if target is not None else await self.action_target(
+            name, scope=scope, revision=revision
+        )
+        if not item.trusted:
+            raise MCPManagementError(
+                f"trust the server definition first (zeta mcp trust {name})"
+            )
+        return item, config
+
     def _command_target(
         self, name: str, scope: Scope, revision: str | None,
     ) -> tuple[ManagedServer, MCPServerConfig | None]:
@@ -1046,13 +1064,10 @@ class MCPManagementService:
                 "status": "skipped-policy",
                 "detail": "skipped by tool policy",
             }
-        if not item.trusted:
-            return {
-                "name": name,
-                "tools": [],
-                "status": "untrusted",
-                "detail": f"trust the server definition first (zeta mcp trust {name})",
-            }
+        try:
+            await self.connectable_target(name, scope=scope, target=(item, config))
+        except MCPManagementError as exc:
+            return {"name": name, "tools": [], "status": "untrusted", "detail": str(exc)}
         if config is None:
             raise MCPManagementError("server cannot be tested")
         client = mcp_connection.build_mcp_client(
@@ -1090,7 +1105,7 @@ class MCPManagementService:
         from .oauth import authorize
 
         registry = registry if registry is not None else self._policy_registry()
-        item, config = target if target is not None else await self.action_target(name, scope=scope)
+        item, config = await self.connectable_target(name, scope=scope, target=target)
         if not mcp_connection.mcp_server_allowed(registry, name):
             raise MCPManagementError("skipped by tool policy")
         if config is None or item.config.get("transport") != "streamable-http":

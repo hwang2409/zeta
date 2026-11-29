@@ -2394,7 +2394,10 @@ closes the transport, reaps any stdio child, and returns
 `{data:{status:"failed",tool_count:0}}`.
 Only the controller can run a test. A project definition of any transport must be trusted.
 
-`mcp_auth_start` starts a headless HTTP OAuth attempt. Without
+`mcp_auth_start` starts a headless HTTP OAuth attempt. For a project server
+that is `pending trust`, it returns `-32005 state_unavailable` and starts no
+attempt and no OAuth discovery; trust it with `zeta mcp trust <name>` (or
+`mcp_server_set_trusted`) first. Without
 `multi_controller`, only one attempt can be pending per serve process.
 It returns `{data:{state:"pending",authorization_url}}` after opening the
 loopback callback listener. The `authorization_url` field is an opaque,

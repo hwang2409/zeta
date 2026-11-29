@@ -152,11 +152,12 @@ def project_overlay_path(
     """
 
     path = project_config_path(project_dir)
-    homes = (
-        Path(home).expanduser() if home is not None else env_home(),
-        env_home(),
-        login_home() / ".zeta",
-    )
+    homes = [Path(home).expanduser() if home is not None else env_home(), env_home()]
+    for user_home in (Path.home, login_home):
+        try:
+            homes.append(user_home() / ".zeta")
+        except (KeyError, RuntimeError):
+            pass  # No `$HOME` or passwd entry (some containers); skip that candidate.
     if any(_same_directory(path.parent, candidate) for candidate in homes):
         return None
     return path
