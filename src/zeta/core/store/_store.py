@@ -57,7 +57,6 @@ from ..checkpoints.mutation import (
     ConversationRow,
     register_conversation_target,
 )
-from ..child_markers import ChildMarkers
 from ..session_files import (
     child_directory,
     open_session_file,
@@ -105,7 +104,7 @@ from ._rows import (
     _message_identity_digest,
     sent_message_receipts,
 )
-from ._session_state import SessionStatePersistenceMixin
+from ._session_state import ChildMarkers, SessionStatePersistenceMixin
 from ._step_delivery import StepDeliveryStoreMixin
 from ._validation import (
     AGENT_COMPLETION_NOTIFICATION_KIND,

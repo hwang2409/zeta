@@ -11,10 +11,10 @@ import ast
 from pathlib import Path
 
 SRC = Path(__file__).parents[1] / "src" / "zeta"
-OWNER = Path("core") / "child_markers.py"
+OWNER = Path("core") / "store" / "_session_state.py"
 MAP_NAMES = {"_agent_children", "_dirty_agent_children"}
 MUTATORS = {"pop", "popitem", "update", "clear", "setdefault", "add", "discard", "remove", "__setitem__", "__delitem__"}
-FIX = "write markers through ChildMarkers (src/zeta/core/child_markers.py)"
+FIX = "write markers through ChildMarkers (src/zeta/core/store/_session_state.py)"
 
 # Every ChildMarkers method that changes the map, with how the other copy learns of it.
 OWNER_WRITERS = {
@@ -133,9 +133,13 @@ def child_marker_violations(root: Path = SRC) -> list[str]:
         tree = ast.parse(path.read_text(), str(path))
         if relative == OWNER:
             found += _owner_methods(tree, str(relative))
-        else:
-            found += _outside_owner(tree, str(relative))
-            found += _store_callers(tree, str(relative))
+            # The rest of the owner's module is store code like any other.
+            tree = ast.Module(
+                body=[node for node in tree.body if not (isinstance(node, ast.ClassDef) and node.name == "ChildMarkers")],
+                type_ignores=[],
+            )
+        found += _outside_owner(tree, str(relative))
+        found += _store_callers(tree, str(relative))
     return found
 
 
@@ -144,11 +148,13 @@ def test_only_child_markers_writes_the_child_marker_map() -> None:
 
 
 def test_the_lint_flags_each_kind_of_writer(tmp_path) -> None:
-    (tmp_path / "core").mkdir()
-    (tmp_path / "core" / "child_markers.py").write_text(
+    (tmp_path / "core" / "store").mkdir(parents=True)
+    (tmp_path / "core" / "store" / "_session_state.py").write_text(
         "class ChildMarkers:\n"
         "    def note_turns(self, key, turns):\n        self._set(key, {})\n"
         "    def bump(self, key):\n        self._agent_children[key] = {}\n"
+        "class Mixin:\n"
+        "    def leak(self):\n        self._agent_children = {}\n"
     )
     (tmp_path / "store.py").write_text(
         "FIELDS = ('_agent_counter', '_agent_children')\n"
@@ -163,7 +169,8 @@ def test_the_lint_flags_each_kind_of_writer(tmp_path) -> None:
     lines = {line.split(": ", 1)[0]: line for line in child_marker_violations(tmp_path)}
     assert sorted(lines) == sorted(
         [
-            "core/child_markers.py:4",
+            "core/store/_session_state.py:4",
+            "core/store/_session_state.py:8",
             "store.py:1",
             "store.py:4",
             "store.py:6",
@@ -174,6 +181,6 @@ def test_the_lint_flags_each_kind_of_writer(tmp_path) -> None:
             "store.py:15",
         ]
     ), lines
-    assert "bump writes the map without a rule" in lines["core/child_markers.py:4"]
+    assert "bump writes the map without a rule" in lines["core/store/_session_state.py:4"]
     assert "new memory-only writer" in lines["store.py:13"]
     assert FIX in lines["store.py:4"]
