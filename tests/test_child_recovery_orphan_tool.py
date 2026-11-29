@@ -350,13 +350,13 @@ async def test_normal_quit_with_unstoppable_record_blocks_recovery(tmp_path, mon
         ScriptedTurn([TextContent("never")], delay=300),
     ])
     monkeypatch.setattr(runner, "resolve_child_backend", lambda *a, **kw: (child, None))
-    resume_child = importlib.import_module("zeta.agent.resume_child")
+    module = importlib.import_module("zeta.tools._shared.tool_process_record")
 
-    def unstoppable(session_dir, call_ids):
-        raise resume_child.OrphanedToolProcessError("could not be stopped (process group 4242)")
+    def unstoppable(store):
+        raise module.OrphanedToolProcessError("could not be stopped (process group 4242)")
 
     # test-contract: seam a record survives the in-process cancel and its holder cannot be stopped.
-    monkeypatch.setattr(resume_child, "_stop_orphans", unstoppable)
+    monkeypatch.setattr(module, "stop_orphaned_tool_processes", unstoppable)
     with ConversationStore(tmp_path / "sessions", cwd=tmp_path) as store:
         loop = AgentLoop(_backend([]), store, skill_catalog=SkillCatalog.empty())
         pid = None
@@ -461,7 +461,7 @@ def test_holder_that_exits_between_lock_probe_and_scan_is_not_unstoppable(tmp_pa
     try:
         # test-contract: seam the last holder exits between the lock probe and the holder scan.
         monkeypatch.setattr(module, "_holders", holder_exits_then_scan)
-        outcome = module.stop_orphan(session_dir, CALL_ID)
+        outcome = module._stop_orphan(session_dir, CALL_ID)
         assert outcome.kind == "exited", outcome
     finally:
         if holder.poll() is None:

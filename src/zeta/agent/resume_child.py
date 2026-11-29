@@ -19,6 +19,7 @@ from ..protocol.types import ToolCall
 from ..runtime.approval_recovery import _end_payload
 from ..runtime.offload import await_joined_offload
 from ..tools._shared import tool_process_record
+from ..tools._shared.tool_process_record import OrphanedToolProcessError
 from .background_lifecycle import _recoverable_marker
 from .child_context import resolve_child_backend
 from .recovery_lease import acquire_recovery_subtree
@@ -39,42 +40,9 @@ def _resolve_backend(parent: AgentLoop, saved: dict[str, Any], context: Any) -> 
     return backend
 
 
-class OrphanedToolProcessError(RuntimeError):
-    """A command from before the crash still runs and could not be stopped."""
-
-
-_STOPPED_NOTE = (
-    "tool execution canceled: zeta crashed while this command ran. recovery stopped its leftover "
-    "processes (process group {groups}) before resuming. the command may have partly run; "
-    "check its effects before you run it again."
-)
-_ENDED_NOTE = (
-    "tool execution canceled: zeta crashed while this command ran. the command ended before "
-    "recovery, and its output and exit status were lost. it may have finished; check its "
-    "effects before you run it again."
-)
-
-
-def _stop_orphans(session_dir: Path, call_ids: list[str]) -> dict[str, str]:
-    notes = {}
-    for call_id in call_ids:
-        outcome = tool_process_record.stop_orphan(session_dir, call_id)
-        groups = ", ".join(map(str, outcome.groups)) or "unknown"
-        if outcome.kind == "unstoppable":
-            raise OrphanedToolProcessError(
-                "a command from before the crash is still running and could not be stopped "
-                f"(process group {groups}, lock {outcome.path})"
-            )
-        if outcome.kind == "stopped":
-            notes[call_id] = _STOPPED_NOTE.format(groups=groups)
-        elif outcome.kind == "exited":
-            notes[call_id] = _ENDED_NOTE
-    return notes
-
-
 async def repair_interrupted_child(root: ConversationStore, store: ConversationStore, run_id: str) -> None:
     # Stop leftover tool processes first, so a restart at any point here kills again or finds them gone.
-    notes = await asyncio.to_thread(lambda: _stop_orphans(store.session_dir, store.unresolved_tool_call_ids()))
+    notes = await asyncio.to_thread(tool_process_record.stop_orphaned_tool_processes, store)
     await store._commit_storage_command(_RepairChildInterruptionCommand(notes=notes))
     await asyncio.to_thread(tool_process_record.sweep, store.session_dir)
     for wire_id, tool_call in root.delegated_unmatched_requests(run_id):
