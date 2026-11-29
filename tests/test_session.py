@@ -262,8 +262,7 @@ def test_private_instructions_no_git_nested_and_symlinked_cwd(
         cwd = root / "inner"
         cwd.mkdir()
         subprocess.run(["git", "init"], cwd=cwd, check=True, capture_output=True)
-        # Nested repositories keep the containing session project, but not its private instructions.
-        should_load = False
+        # A repository inside a project belongs to it: association and private instructions agree.
         session_association = True
     elif layout == "symlinked":
         cwd = tmp_path / "project-link"
@@ -278,7 +277,7 @@ def test_private_instructions_no_git_nested_and_symlinked_cwd(
     assert ("OUTER-PROJECT-PRIVATE" in _system_prompt(app)) is should_load
 
 
-def test_submodule_does_not_load_containing_project_private_file(
+def test_submodule_loads_containing_project_private_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "zeta-home"
@@ -326,12 +325,13 @@ def test_submodule_does_not_load_containing_project_private_file(
     app = create_app(_args())
 
     assert app.loop.session_metadata.project_id == project_id
-    assert "OUTER-PRIVATE-MARKER" not in _system_prompt(app)
+    # the project the session joins is the one whose private instructions load
+    assert "OUTER-PRIVATE-MARKER" in _system_prompt(app)
     assert "NESTED-REPO-MARKER" in _system_prompt(app)
     assert not any("repository AGENTS.md" in notice for notice in app._startup_notices)
 
 
-def test_nested_linked_worktree_does_not_load_containing_project_private_file(
+def test_nested_linked_worktree_loads_containing_project_private_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "zeta-home"
@@ -365,7 +365,8 @@ def test_nested_linked_worktree_does_not_load_containing_project_private_file(
     app = create_app(_args())
 
     assert app.loop.session_metadata.project_id == project_id
-    assert "OUTER-PRIVATE-MARKER" not in _system_prompt(app)
+    # the project the session joins is the one whose private instructions load
+    assert "OUTER-PRIVATE-MARKER" in _system_prompt(app)
     assert "NESTED-WORKTREE-MARKER" in _system_prompt(app)
     assert not any("repository AGENTS.md" in notice for notice in app._startup_notices)
 

@@ -10,10 +10,12 @@ from pathlib import Path
 
 from ..core.project_context import (
     CONTEXT_BYTE_CAP,
+    REPO_AGENTS_IGNORED_NOTICE,
     ProjectContext,
     _format_section,
     budget_memory_block,
     load_project_context,
+    repo_agents_ignored_at,
 )
 from ..core.session import SessionManager, SessionMetadata
 from ..core.store import ConversationStore
@@ -337,10 +339,10 @@ def _resume_composition(
         if current.prompt_recipe is not None:
             context = _replace_context_skill_index(context, skills)
     notices = list(context.notices)
-    if cwd_project is not None and cwd_project.repo_agents == "ignore":
-        warning = "warning: repository AGENTS.md files were ignored by project settings"
-        if warning not in notices:
-            notices.append(warning)
+    if REPO_AGENTS_IGNORED_NOTICE not in notices and repo_agents_ignored_at(
+        cwd_project, Path(current.cwd).expanduser().resolve()
+    ):
+        notices.append(REPO_AGENTS_IGNORED_NOTICE)
     changed_notice = _project_instruction_notice(
         current, home=home, cwd_project=cwd_project
     )

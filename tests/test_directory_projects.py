@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import subprocess
 from pathlib import Path
 
@@ -286,6 +287,31 @@ async def test_git_checkout_inside_directory_project_gets_its_prompt_context(tmp
         assert metadata.project_id == project_id
         assert "PRIVATE-AGENTS-MARK" in metadata.system_prompt, "private project instructions are missing"
         assert "DIRECTORY-MEMORY-MARK" in metadata.system_prompt
+    finally:
+        await close_serve(server, *([writer] if writer else []))
+
+
+@pytest.mark.asyncio
+async def test_outer_ignore_drops_only_its_own_repo_agents_in_a_nested_repo(tmp_path: Path) -> None:
+    """With R set to ignore repository AGENTS.md, R/ws (a nested git repo) still loads its own."""
+    home = tmp_path / "zeta"
+    root, _, project_id = await asyncio.to_thread(_directory_project, tmp_path, home)
+    record = home / "projects" / project_id / "project.json"
+    value = json.loads(record.read_text(encoding="utf-8"))
+    value["repo_agents"] = "ignore"
+    record.write_text(json.dumps(value) + "\n", encoding="utf-8")
+    workspace = await asyncio.to_thread(_git_repo, root / "ws")
+    (workspace / "AGENTS.md").write_text("WS-AGENTS-MARK", encoding="utf-8")
+    cwd = workspace / "a"
+    cwd.mkdir()
+    server = _server(home, tmp_path)
+    writer = None
+    try:
+        writer, metadata = await _new_session(server, cwd)
+        assert metadata.project_id == project_id
+        assert "PRIVATE-AGENTS-MARK" in metadata.system_prompt, "the outer private file must load"
+        assert "WS-AGENTS-MARK" in metadata.system_prompt, "the nested repo's own AGENTS.md must load"
+        assert "ROOT-AGENTS-MARK" not in metadata.system_prompt, "the outer's own AGENTS.md stays ignored"
     finally:
         await close_serve(server, *([writer] if writer else []))
 

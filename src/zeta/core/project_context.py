@@ -270,6 +270,29 @@ def _checkout_common_dir(path: Path) -> Path | None:
     return target
 
 
+def _repository_identity(directory: Path) -> Path | None:
+    """Return the Git common dir of the checkout that holds directory, from its `.git` marker."""
+
+    for candidate in (directory, *directory.parents):
+        if _present(candidate / ".git"):
+            return _checkout_common_dir(candidate)
+    return None
+
+
+def repo_agents_ignored_at(project: Project | None, directory: Path) -> bool:
+    """True when project ignores repository AGENTS.md and directory is in the project's own repository.
+
+    A nested repository (a submodule, or a worktree of another repository) is not
+    the project's own, so its AGENTS.md files keep loading.
+    """
+
+    if project is None or project.repo_agents != "ignore" or project.canonical_integration_root is None:
+        return False
+    return _repository_identity(directory) == _repository_identity(
+        Path(project.canonical_integration_root)
+    )
+
+
 def _valid_registry_candidate(
     project: Project | None, discovery: ProjectDiscovery
 ) -> Project | None:
@@ -833,14 +856,16 @@ def project_instructions_editor_command(path: Path) -> tuple[str, ...]:
     return (*shlex.split(configured), str(path))
 
 
+REPO_AGENTS_IGNORED_NOTICE = "warning: repository AGENTS.md files were ignored by project settings"
+
+
 def _instruction_files(
     working_dir: Path,
     stop_at: Path,
     home: Path,
     private_project: Project | None,
-    *,
-    repo_agents_ignored: bool,
-) -> list[Path]:
+) -> tuple[list[Path], bool]:
+    """Return the instruction files and whether project settings dropped any."""
     candidates = _walk_up_agents_files(working_dir, stop_at)
     stop_agents = stop_at / AGENTS_FILENAME
     if _present(stop_agents):
@@ -853,19 +878,26 @@ def _instruction_files(
     seen: set[Path] = set()
     files: list[Path] = []
     home_agents = (home / AGENTS_FILENAME).resolve()
-    if not repo_agents_ignored:
-        for path in candidates:
-            resolved = path.resolve()
-            if resolved != home_agents and resolved not in seen:
-                seen.add(resolved)
-                files.append(resolved)
+    ignored: dict[Path, bool] = {}
+    dropped = False
+    for path in candidates:
+        resolved = path.resolve()
+        if resolved == home_agents or resolved in seen:
+            continue
+        if resolved.parent not in ignored:
+            ignored[resolved.parent] = repo_agents_ignored_at(private_project, resolved.parent)
+        if ignored[resolved.parent]:
+            dropped = True
+            continue
+        seen.add(resolved)
+        files.append(resolved)
     if private_project is not None:
         private_agents = (
             home / "projects" / private_project.project_id / AGENTS_FILENAME
         )
         if _present(private_agents):
             files.append(private_agents.resolve())
-    return files
+    return files, dropped
 
 
 def load_project_context(
@@ -905,13 +937,8 @@ def load_project_context(
     notices: list[str] = []
     if seed_notice is not None:
         notices.append(seed_notice)
-    repo_agents_ignored = (
-        cwd_project is not None and cwd_project.repo_agents == "ignore"
-    )
-    if repo_agents_ignored:
-        notices.append(
-            "warning: repository AGENTS.md files were ignored by project settings"
-        )
+    if repo_agents_ignored_at(cwd_project, working_dir):
+        notices.append(REPO_AGENTS_IGNORED_NOTICE)
     loaded: list[Path] = []
     memory_index: int | None = None
     memory_block: str | None = None
@@ -928,13 +955,9 @@ def load_project_context(
         sections = [identity_fragment.text, runtime_guidance]
         # A private per-project file is outside the repository and is loaded
         # after repository instructions, so it wins on conflicts.
-        deduped = _instruction_files(
-            working_dir,
-            stop_at,
-            home,
-            cwd_project,
-            repo_agents_ignored=repo_agents_ignored,
-        )
+        deduped, dropped = _instruction_files(working_dir, stop_at, home, cwd_project)
+        if dropped and REPO_AGENTS_IGNORED_NOTICE not in notices:
+            notices.append(REPO_AGENTS_IGNORED_NOTICE)
 
         # Only optional walked instructions and project memory consume this
         # budget.  The home identity and append section are mandatory and are
