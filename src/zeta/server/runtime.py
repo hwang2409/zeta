@@ -515,11 +515,6 @@ class ServerRuntime:
             raise ProjectRegistryError("cannot establish the serve launch project")
         return scope
 
-    @property
-    def launch_project_id(self) -> str | None:
-        """The current project ID, or None for a project-less scope."""
-        return self.launch_scope.project_id
-
     def _new_session_project(
         self, session_cwd: Path, provider: str | None, model: str | None
     ):

@@ -2,8 +2,9 @@
 
 Every connection's scope is the project of serve's launch cwd, captured once at startup
 (None for a confirmed project-less launch); the client cannot choose or widen it. One
-move only: a project-less scope becomes the project that is later registered around the
-launch cwd (None -> P, at most once); a P scope never moves. A
+move only: a project-less scope becomes P (None -> P, at most once) when P is registered
+with its root exactly at the launch cwd, both compared by real path; a project at an
+ancestor or a child folder does not move it, and a P scope never moves. A
 stored session counts as its ``project_id`` when that project is in the registry; else
 (no project, or a deleted one) it counts as the project its stored cwd resolves into,
 through the same resolver the launch scope uses. It is visible when that equals the scope
@@ -15,6 +16,8 @@ methods, which this rule does not cover.
 
 from __future__ import annotations
 
+import asyncio
+import os
 import threading
 from collections.abc import Sequence
 from pathlib import Path
@@ -25,7 +28,7 @@ from ..core.project_context import (
     discover_project,
     resolve_project_context_from_projects,
 )
-from ..core.session import login_home
+from ..core.session import SessionError, SessionNotFoundError, login_home
 from ..project_registry import Project, ProjectRegistry, ProjectRegistryError
 from .protocol import ErrorDescriptor, ProtocolError, resource_error
 
@@ -55,10 +58,11 @@ class ReadScope:
     def resolve(self, projects: Sequence[Project]) -> str | None:
         """The scope against the current registry: the one None -> P move happens here."""
         launch = self._launch
-        if launch is not None and (found := _resolve(projects, launch)) is not None:
+        found = None if launch is None else resolve_project_context_from_projects(launch, tuple(projects))
+        if found is not None and os.path.realpath(found.canonical_integration_root or "") == os.path.realpath(launch.cwd):
             with self._lock:
                 if self._launch is not None:
-                    self._project_id, self._launch = found, None
+                    self._project_id, self._launch = found.project_id, None
         return self._project_id
 
 
@@ -117,3 +121,25 @@ def require_visible(
             "reason": descriptor.data_code, "session_id": metadata.session_id,
             "scope_project_id": scope_id,
         })
+
+
+async def require_stored_visible(
+    runtime: ServerRuntime, session_id: str, *, resident: bool = False, corrupt_ok: bool = False,
+) -> None:
+    """The check for one stored session by full id, off the event loop: resume and the
+    writes by id (rename, delete, repair) call it before they change anything.
+    ``corrupt_ok``: a meta.json that cannot be parsed passes, so delete can still clean up
+    a corrupt session (its project cannot be known)."""
+    scope = read_scope(runtime)
+    manager = runtime.manager
+    try:
+        metadata = await asyncio.to_thread(manager.read_metadata, session_id)
+    except SessionNotFoundError as exc:
+        raise ProtocolError(ErrorDescriptor.SESSION_NOT_FOUND, str(exc), {"session_id": session_id}) from exc
+    except SessionError:
+        if corrupt_ok:
+            return
+        raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from None
+    except OSError:
+        raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from None
+    await asyncio.to_thread(require_visible, scope, manager.project_registry, metadata, resident=resident)

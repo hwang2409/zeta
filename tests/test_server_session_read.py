@@ -39,9 +39,9 @@ FEATURES = ["serve_observers", "session_history_read_v1", "session_history_backw
 
 
 class Harness:
-    def __init__(self, tmp_path: Path, *, launch_project: bool, registry: bool = True) -> None:
-        cwd = tmp_path / "launch"
-        cwd.mkdir()
+    def __init__(self, tmp_path: Path, *, launch_project: bool, registry: bool = True, cwd: Path | None = None) -> None:
+        cwd = cwd or tmp_path / "launch"
+        cwd.mkdir(parents=True, exist_ok=True)
         self.server = ZetaServer(
             home=tmp_path / "home", cwd=cwd, provider="codex", socket_path=short_socket_path(tmp_path),
             backend_factory=lambda provider, model, home: (FakeBackend([]), model or "offline"),

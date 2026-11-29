@@ -249,19 +249,36 @@ async def test_resume_with_unresolved_launch_scope_is_unavailable(tmp_path: Path
         await close_serve(harness.server, *harness.writers)
 
 
+MOVES = {  # registration -> does the None scope move to the registered project
+    "exact_root_init": True,  # achilles' first run: serve starts in the pages root, then project_init of it
+    "symlinked_launch_cwd": True,  # serve starts through a symlink; the real root is registered (realpath on both sides)
+    "ancestor_init": False,  # a folder above the launch cwd (~/me); a later exact-root registration still moves it
+    "child_folder_init": False,
+    "other_folder_init": False,
+    "unrelated_registry": False,
+}
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("registration", ["launch_cwd_init", "other_folder_init", "unrelated_registry"])
-async def test_projectless_launch_scope_moves_once_to_the_launch_cwd_project(tmp_path: Path, registration: str) -> None:
-    """rows: project_init of the launch cwd moves the scope None -> P, also for a pair made
-    before it; project_init of another folder Q, or any registration that does not contain
-    the launch cwd, leaves it None."""
-    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=False)
-    launch = harness.server.controllers.attached().runtime.cwd
+@pytest.mark.parametrize("registration", list(MOVES))
+async def test_projectless_launch_scope_moves_once_only_to_the_exact_launch_root(tmp_path: Path, registration: str) -> None:
+    """The scope moves None -> P once, and only when P's root is exactly the launch cwd
+    (both by real path); never to an ancestor's project or a child folder's. A pair made
+    before the move moves with it."""
+    me = tmp_path / "me"
+    root = me / "launch"
+    launch = root
+    if registration == "symlinked_launch_cwd":
+        root.mkdir(parents=True)
+        launch = tmp_path / "link"
+        launch.symlink_to(root)
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=False, cwd=launch)
     elsewhere = tmp_path / "elsewhere"
     q_root = tmp_path / "q"
-    for folder in (elsewhere, q_root):
+    for folder in (elsewhere, q_root, root / "child"):
         folder.mkdir()
     none = await asyncio.to_thread(harness.session, None, 1, cwd=elsewhere)  # in no project, ever
+    registry = ProjectRegistry(harness.server.home / "projects")
     try:
         await harness.server.start()
         controller = await connect(harness)
@@ -269,32 +286,93 @@ async def test_projectless_launch_scope_moves_once_to_the_launch_cwd_project(tmp
         # a second pair, made while the scope is still None
         assert "result" in await sibling.request("pair", "new_session", {}), "sibling pair"
         assert outcome(await call(controller, "state_session", none, "before")) == "allow"
-        init_features = {"protocol_version": "1.2", "features": [*FEATURES, "project_init_v1"]}
         if registration == "unrelated_registry":
             registered = (await asyncio.to_thread(
-                ProjectRegistry(harness.server.home / "projects").create_project, "gamma", "repo", str(q_root.resolve()),
+                registry.create_project, "gamma", "repo", str(q_root.resolve()),
             )).project_id
         else:
             reader, writer = await asyncio.open_unix_connection(str(harness.server.socket_path))
             harness.writers.append(writer)
             initializer = ServeClient(reader, writer)
+            init_features = {"protocol_version": "1.2", "features": [*FEATURES, "project_init_v1"]}
             assert "result" in await initializer.request("hello", "hello", init_features)
-            folder = launch if registration == "launch_cwd_init" else q_root
+            folder = {"ancestor_init": me, "child_folder_init": root / "child", "other_folder_init": q_root}.get(
+                registration, root,
+            )
             initialized = await initializer.request("init", "project_init", {"directory": str(folder)})
             assert "result" in initialized, initialized
             registered = initialized["result"]["data"]["project_id"]
         stored = await asyncio.to_thread(harness.session, registered, 1)
-        if registration == "launch_cwd_init":
+        if MOVES[registration]:
             for client, name in ((controller, "controller"), (sibling, "sibling")):
                 for method in ("state_session", "session_history_read"):
                     reply = await call(client, method, stored, f"{name}-{method}")
                     assert outcome(reply) == "allow", (name, method, reply)
             assert (await call(controller, "state_session", none, "after")).get("error") == out_of_scope(none, registered)
             assert outcome(await call(controller, "resume", stored, "resume")) == "allow"
-        else:
-            for method in ("state_session", "session_history_read", "resume"):
-                reply = await call(controller, method, stored, f"q-{method}")
-                assert reply.get("error") == out_of_scope(stored, None), (method, reply)
-            assert outcome(await call(sibling, "state_session", none, "after")) == "allow"
+            return
+        for method in ("state_session", "session_history_read", "resume"):
+            reply = await call(controller, method, stored, f"q-{method}")
+            assert reply.get("error") == out_of_scope(stored, None), (registration, method, reply)
+        assert outcome(await call(sibling, "state_session", none, "after")) == "allow"
+        if registration == "ancestor_init":
+            exact = (await asyncio.to_thread(registry.create_project, "exact", "repo", str(root.resolve()))).project_id
+            in_root = await asyncio.to_thread(harness.session, exact, 1)
+            assert outcome(await call(sibling, "state_session", in_root, "exact")) == "allow"
+            assert (await call(controller, "state_session", stored, "ancestor")).get("error") == out_of_scope(stored, exact)
+    finally:
+        await close_serve(harness.server, *harness.writers)
+
+
+def _files(home: Path, session_id: str) -> dict[str, bytes]:
+    root = home / "sessions" / session_id
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in sorted(root.rglob("*")) if path.is_file() and not path.is_symlink()
+    }
+
+
+WRITES = {
+    "rename_session": {"name": "renamed"},
+    "delete_session": {},
+    "repair_transcript": {"confirm": True},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write", list(WRITES))
+async def test_writes_by_id_are_refused_exactly_when_state_session_is(tmp_path: Path, write: str) -> None:
+    """rows: same project, other project, project-less outside the root, project-less under
+    the root, absent. A refused write changes no file and returns no session metadata."""
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
+    launch = harness.server.controllers.attached().runtime.cwd
+    (launch / "sub").mkdir()
+    (tmp_path / "elsewhere").mkdir()
+    targets = {
+        "same": (harness.project, None, False),
+        "other": (harness.other_project, None, True),
+        "projectless-outside": (None, tmp_path / "elsewhere", True),
+        "projectless-under-root": (None, launch / "sub", False),
+    }
+    ids = {name: await asyncio.to_thread(harness.session, project, 1, cwd=cwd) for name, (project, cwd, _) in targets.items()}
+    ids["absent"] = "0" * 32
+    try:
+        await harness.server.start()
+        observer = await connect(harness, role="observer")
+        controller = await connect(harness)
+        read_refused = {}
+        for name, session_id in ids.items():
+            reply = await call(observer, "state_session", session_id, f"read-{name}")
+            read_refused[name] = reply.get("error", {}).get("data", {}).get("code") == "session_out_of_scope"
+        assert read_refused == {**{name: refused for name, (_, _, refused) in targets.items()}, "absent": False}
+        for name, session_id in ids.items():
+            before = await asyncio.to_thread(_files, harness.server.home, session_id) if name != "absent" else None
+            reply = await controller.request(f"{write}-{name}", write, {"session_id": session_id, **WRITES[write]})
+            refused = reply.get("error", {}).get("data", {}).get("code") == "session_out_of_scope"
+            assert refused == read_refused[name], (name, reply)
+            if refused:
+                assert reply.get("error") == out_of_scope(session_id, harness.project), name
+                assert "result" not in reply, name
+                assert await asyncio.to_thread(_files, harness.server.home, session_id) == before, name
     finally:
         await close_serve(harness.server, *harness.writers)

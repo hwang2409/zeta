@@ -634,10 +634,12 @@ serve's launch cwd at startup, or no project when startup confirms there is no
 project. The client cannot choose or widen it: attaching, resuming, or
 creating a session in another project with `new_session {cwd}` does not change
 it. The scope moves at most once, and only from no project to a project: when
-a project is later registered that contains serve's launch cwd (for example by
-`project_init` of that folder), the scope becomes that project for every
-connection. A project scope never moves, and registering any other folder does
-not move a no-project scope.
+a project is later registered whose root is exactly serve's launch cwd (for
+example by `project_init` of that folder; both sides compared by real path, so
+a launch through a symlink matches its target), the scope becomes that project
+for every connection. A project at an ancestor folder (such as `~/me`) or at a
+child folder does not move it, a project scope never moves, and registering
+any other folder does not move a no-project scope.
 
 A session counts as its `project_id` when that project is in the registry.
 A session with no project, or whose project was deleted, counts as the project
@@ -659,8 +661,12 @@ project stays reachable while this serve holds it, but no other session of that
 project becomes reachable through it, and after its grace ends it is out of
 scope.
 
-Covered: `session_history_read`, `resume`, `state_session`, and `state_agents`
-or `state_background_tasks` with a `session_id`. Not covered yet: the lists
+Covered: `session_history_read`, `resume`, `state_session`, `state_agents`
+or `state_background_tasks` with a `session_id`, and the writes by id
+`rename_session`, `delete_session`, and `repair_transcript` (refused with the
+same error, before they change anything; no resident exemption).
+`delete_session` still deletes a session whose `meta.json` cannot be parsed,
+because its project cannot be known and cleanup must stay possible. Not covered yet: the lists
 `list_sessions` and `state_sessions` still show every session in the home
 (an open decision), and methods on resident sessions (`session_history`,
 `content_read`, `child_run_*`) are reached only through `resume`.
@@ -684,7 +690,8 @@ the connection's read scope returns `-32602` with
 The check runs before any swap, park, reservation, or lease, so a refused
 `resume` changes nothing. A session that is resident in this serve right now
 (attached, or parked in its reconnect grace) resumes whatever its project. If
-the read scope cannot be resolved, `resume` returns `-32005 state_unavailable`.
+the read scope cannot be resolved, or the session's `meta.json` cannot be read
+or has an unknown version, `resume` returns `-32005 state_unavailable`.
 
 If the prefix matches more than one session, `resume` returns `-32602` with
 `data` shaped as `{"code":"session_id_ambiguous","session_id":"<requested id>","candidates":["<short id>", ...]}`.

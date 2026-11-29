@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any
 
 from ...core.session_execution import SessionOwnedError
 from ...core.session_files import (
-    SessionError,
     SessionIdAmbiguousError,
     SessionNotFoundError,
 )
@@ -26,8 +25,8 @@ from ...protocol.types import StreamEvent, StreamEventType
 from .. import control as control_module
 from .. import model_selection
 from ..host_commands import SessionHostCommands
-from ..protocol import MAX_FRAME_BYTES, ErrorDescriptor, ProtocolError, resource_error
-from ..session_visibility import read_scope, require_visible
+from ..protocol import MAX_FRAME_BYTES, ErrorDescriptor, ProtocolError
+from ..session_visibility import require_stored_visible
 from . import validation
 from .telemetry import live_view
 
@@ -537,16 +536,8 @@ async def _resolve_session_id(
     reservation, or lease, so a refusal changes nothing."""
     session_id = validation.required_string(params, "session_id")
     resolved = await _resolve_id(controller, session_id)
-    scope = read_scope(controller.runtime)
     resident = self.server.controllers.resident(resolved) is not None
-    manager = controller.runtime.manager
-    try:
-        metadata = await asyncio.to_thread(manager.read_metadata, resolved)
-    except SessionNotFoundError as exc:
-        raise ProtocolError(ErrorDescriptor.SESSION_NOT_FOUND, str(exc), {"session_id": session_id}) from exc
-    except (OSError, SessionError):
-        raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from None
-    await asyncio.to_thread(require_visible, scope, manager.project_registry, metadata, resident=resident)
+    await require_stored_visible(controller.runtime, resolved, resident=resident)
     return resolved
 
 
