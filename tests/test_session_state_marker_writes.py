@@ -125,7 +125,11 @@ def test_returned_markers_do_not_alias_the_store(tmp_path) -> None:
         returned["run-1"]["tool_call"]["arguments"]["prompt"] = "corrupted"
         returned.pop("run-1")
         # Before any reload, which would replace memory from the file and hide aliasing.
-        live = store._agent_children["run-1"]
+        live = store._child_markers.get("run-1")
+        assert live is not None
+        live["resume"] = live["tool_call"]["arguments"]["prompt"] = "corrupted"
+        live = store._child_markers.get("run-1")
+        assert live is not None
         assert live["description"] == "child 1"
         assert live["tool_call"]["arguments"] == {"prompt": "task 1"}
         _register(store, 2)
@@ -163,7 +167,7 @@ def test_marker_writes_never_mutate_a_marker_in_place(tmp_path) -> None:
     seen: list[tuple[dict[str, object], str]] = []
 
     def observe(store: ConversationStore) -> None:
-        markers = list(store._agent_children.values())
+        markers = list(store._child_markers.baseline().values())
         if store._session_state_cache is not None:
             markers += store._session_state_cache[1][3]["agent_children"].values()
         seen.extend((marker, json.dumps(copy.deepcopy(marker), sort_keys=True)) for marker in markers)
