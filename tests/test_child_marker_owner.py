@@ -435,6 +435,19 @@ async def _external_finish(store: ConversationStore, monkeypatch: pytest.MonkeyP
     assert list(store.agent_children()) == ["run-2"]
 
 
+@row("m-c: a key this store finished in an earlier command can come back from another store")
+async def _external_register_after_finish(store: ConversationStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    await _commit(store, _command(1))
+    await _commit(store, _FinishAgentChildCommand(marker_key="run-1"))
+    other = ConversationStore(store.root_dir, session_id=store.session_id)
+    try:
+        _register(other, 1)
+    finally:
+        other.close()
+    await _commit(store, _command(2))
+    assert sorted(store.agent_children()) == sorted(_stored(store)) == ["run-1", "run-2"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", list(ROWS))
 async def test_child_markers_in_memory_match_the_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
