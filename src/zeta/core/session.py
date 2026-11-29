@@ -107,7 +107,10 @@ def env_home() -> Path:
 def login_home() -> Path:
     """Return the login home from the password database; `$HOME` and `ZETA_HOME` do not move it."""
 
-    return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    try:
+        return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    except KeyError:  # uid without a passwd entry (containers, some CI): zeta must still start
+        return Path.home().resolve()
 
 
 def account_home(home: str | Path | None = None) -> Path:

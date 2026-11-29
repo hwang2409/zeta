@@ -389,3 +389,37 @@ async def test_tui_and_serve_agree_with_home_overridden(tmp_path: Path, monkeypa
         assert app.loop.session_metadata.project_id == served.project_id == project_id
     finally:
         await app.close()
+
+
+@pytest.mark.asyncio
+async def test_uid_without_passwd_entry_falls_back_to_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A uid with no passwd entry (containers, some CI) must not stop zeta from starting."""
+    from zeta.core.session import login_home
+    from zeta.tui.app import create_app
+
+    def no_entry(uid: int) -> object:
+        raise KeyError(f"getpwuid(): uid not found: {uid}")
+
+    home = tmp_path / "zeta"
+    _, nested, project_id = await asyncio.to_thread(_directory_project, tmp_path, home)
+    user_home = tmp_path / "user"
+    user_home.mkdir()
+    monkeypatch.setattr("pwd.getpwuid", no_entry)
+    monkeypatch.setenv("HOME", str(user_home))
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    monkeypatch.chdir(nested)
+    manager = SessionManager(home)
+    assert manager.user_home == user_home.resolve()
+    assert login_home() == Path.home().resolve() == user_home.resolve()
+    server = _server(home, tmp_path)
+    writer = None
+    try:
+        writer, served = await _new_session(server, nested)
+        assert served.project_id == project_id
+    finally:
+        await close_serve(server, *([writer] if writer else []))
+    app = await asyncio.to_thread(create_app, build_parser().parse_args(["--provider", "codex"]))
+    try:
+        assert app.loop.session_metadata.project_id == project_id
+    finally:
+        await app.close()
