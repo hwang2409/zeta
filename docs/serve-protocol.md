@@ -633,10 +633,19 @@ or resume. The read scope of every connection is the project resolved for
 serve's launch cwd at startup, or no project when startup confirms there is no
 project. The client cannot choose or widen it: attaching, resuming, or
 creating a session in another project with `new_session {cwd}` does not change
-it. Later project registration or reassociation does not change it either. A
-session is visible when its `project_id` equals the scope (no project equals no
-project). If startup cannot resolve the scope, these methods return `-32005
-state_unavailable`.
+it. The scope moves at most once, and only from no project to a project: when
+a project is later registered that contains serve's launch cwd (for example by
+`project_init` of that folder), the scope becomes that project for every
+connection. A project scope never moves, and registering any other folder does
+not move a no-project scope.
+
+A session counts as its `project_id` when that project is in the registry.
+A session with no project, or whose project was deleted, counts as the project
+that its stored cwd resolves into, with the same resolver that new sessions
+use (real path: symlinks followed, `..` removed; a cwd that no longer exists is
+matched by its path). A session is visible when that project equals the scope
+(no project equals no project). If startup cannot resolve the scope, or the
+registry cannot be read, these methods return `-32005 state_unavailable`.
 
 A session outside the scope returns `-32602 session_out_of_scope`; an absent
 session keeps `-32602 session_not_found`. The error data names `session_id`
