@@ -106,6 +106,10 @@ def compose_runtime(
 ) -> RuntimeComposition:
     """Build one session, policy, loop, and tool registry for any frontend."""
 
+    if opened is not None:
+        # Before anything is built for the session: a refusal stops TUI, -p, and serve resume alike.
+        tool_process_record.stop_orphaned_tool_processes(opened.store)
+        tool_process_record.sweep(opened.store.session_dir)
     with ExitStack() as cleanup:
         resuming = opened is not None
         invocation_policy = ToolPolicy.create(
@@ -370,9 +374,6 @@ def compose_runtime(
         loop.session_metadata = metadata
         loop.account_context = account_context
         if resuming:
-            # Before the session runs again: a refusal stops TUI, -p, and serve resume alike.
-            tool_process_record.stop_orphaned_tool_processes(opened.store)
-            tool_process_record.sweep(opened.store.session_dir)
             bootstrap_agent_children(loop, manager.observed_storage_epoch)
             opened.store._prepare_durable_writer_snapshot()
         memory_reconciler = None
