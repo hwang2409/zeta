@@ -1,0 +1,199 @@
+"""One visibility rule for stored-session reads and resume over the real serve socket.
+
+The scope of every connection is serve's launch scope; see ``zeta.server.session_visibility``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from pathlib import Path
+
+import pytest
+
+from tests.support.owned import await_or_fail
+from tests.support.serve_close import close_serve
+from tests.support.serve_contract import ServeClient
+from tests.test_server_session_park import _until
+from tests.test_server_session_read import Harness, out_of_scope
+from zeta.core.session_execution import execution_owner_state
+from zeta.core.session_files import child_directory, session_root
+from zeta.project_registry import ProjectRegistry
+from zeta.server.session_controllers import _MultiGrace
+
+FEATURES = [
+    "serve_observers", "session_history_read_v1", "state_read_v1", "session_cwd",
+    "multi_controller", "resume_attach",
+]
+
+
+async def connect(harness: Harness, *, role: str = "controller") -> ServeClient:
+    reader, writer = await asyncio.open_unix_connection(str(harness.server.socket_path), limit=2 * 1024 * 1024)
+    harness.writers.append(writer)
+    client = ServeClient(reader, writer)
+    hello = {"protocol_version": "1.2", "features": FEATURES}
+    if role == "observer":
+        hello["role"] = "observer"
+    reply = await client.request("hello", "hello", hello)
+    assert "result" in reply, reply
+    return client
+
+
+async def call(client: ServeClient, method: str, session_id: str, request_id: str) -> dict:
+    params: dict = {"session_id": session_id}
+    if method == "state_session":
+        params["collection"] = "agents"
+    return await client.request(request_id, method, params)
+
+
+def outcome(reply: dict) -> str:
+    if "result" in reply:
+        return "allow"
+    return reply["error"]["data"]["code"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["session_history_read", "state_session", "resume"])
+@pytest.mark.parametrize("launch", ["project", "projectless"])
+async def test_one_rule_for_read_and_resume(tmp_path: Path, launch: str, method: str) -> None:
+    """rows: same project, other project, no project, absent; for a project launch and a
+    project-less launch (a connection without project)."""
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=launch == "project")
+    same = await asyncio.to_thread(harness.session, harness.project, 1)
+    other = await asyncio.to_thread(harness.session, harness.other_project, 1)
+    none = await asyncio.to_thread(harness.session, None, 1)
+    scope = harness.project if launch == "project" else None
+    # refusals first: an allowed resume attaches, which must not move the scope
+    rows = [("absent", "0" * 32, "session_not_found")]
+    if launch == "project":
+        rows += [("other", other, "session_out_of_scope"), ("none", none, "session_out_of_scope"), ("same", same, "allow")]
+    else:
+        rows += [("other", other, "session_out_of_scope"), ("project", same, "session_out_of_scope"), ("same", none, "allow")]
+    try:
+        await harness.server.start()
+        client = await connect(harness, role="controller" if method == "resume" else "observer")
+        replies = {name: await call(client, method, session_id, name) for name, session_id, _ in rows}
+        assert {name: outcome(reply) for name, reply in replies.items()} == {name: want for name, _, want in rows}
+        for name, session_id, expected in rows:
+            if expected == "session_out_of_scope":
+                assert replies[name].get("error") == out_of_scope(session_id, scope), name
+            elif expected == "session_not_found":
+                assert replies[name]["error"]["code"] == -32602
+    finally:
+        await close_serve(harness.server, *harness.writers)
+
+
+def _snapshot(home: Path, session_id: str) -> list[tuple[str, int, int]]:
+    root = home / "sessions" / session_id
+    entries = []
+    for directory, _, files in os.walk(root):
+        for name in files:
+            info = (Path(directory) / name).lstat()
+            entries.append((str(Path(directory, name).relative_to(root)), info.st_size, info.st_mtime_ns))
+    return sorted(entries)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attached", [False, True], ids=["idle", "attached"])
+async def test_refused_resume_has_no_side_effect(tmp_path: Path, attached: bool) -> None:
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
+    same = await asyncio.to_thread(harness.session, harness.project, 1)
+    other = await asyncio.to_thread(harness.session, harness.other_project, 1)
+    try:
+        await harness.server.start()
+        controller = await connect(harness)
+        if attached:
+            assert "result" in await controller.request("attach", "resume", {"session_id": same})
+        record = harness.server.controllers.resident(same) if attached else None
+        before = await asyncio.to_thread(_snapshot, harness.server.home, other)
+        sessions_before = sorted(os.listdir(harness.server.home / "sessions"))
+        reply = await controller.request("refused", "resume", {"session_id": other})
+        assert reply.get("error") == out_of_scope(other, harness.project)
+        assert await asyncio.to_thread(_snapshot, harness.server.home, other) == before, "nothing written"
+        assert sorted(os.listdir(harness.server.home / "sessions")) == sessions_before
+        with session_root(harness.server.home / "sessions") as root, child_directory(root, other) as fd:
+            assert execution_owner_state(fd) is None, "no lease taken"
+        assert harness.server.controllers.resident(other) is None
+        if attached:
+            assert harness.server.controllers.resident(same) is record, "the attached session stays"
+        status = (await controller.request("status", "status", {}))["result"]
+        assert (status.get("session") or {}).get("session_id") == (same if attached else None)
+    finally:
+        await close_serve(harness.server, *harness.writers)
+
+
+@pytest.mark.asyncio
+async def test_created_in_another_project_reaches_only_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A session that new_session creates in project Q does not widen the scope to Q:
+    only that session is reachable, as the connection's own session and while resident."""
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
+    q_root = tmp_path / "q"
+    q_root.mkdir()
+    q_project = (await asyncio.to_thread(
+        ProjectRegistry(harness.server.home / "projects").create_project, "gamma", "repo", str(q_root.resolve()),
+    )).project_id
+    q_other = await asyncio.to_thread(harness.session, q_project, 1)
+    expire = asyncio.Event()
+
+    async def held_deadline() -> None:
+        await await_or_fail(expire.wait(), what="grace deadline", timeout=60)
+
+    try:
+        await harness.server.start()
+        owner = await connect(harness)
+        created = await owner.request("new", "new_session", {"cwd": str(q_root)})
+        assert created["result"]["session"]["project_id"] == q_project, created
+        created_id = created["result"]["session"]["session_id"]
+
+        # its own session reads; other Q sessions stay out of scope
+        assert outcome(await call(owner, "state_session", created_id, "own-state")) == "allow"
+        assert "result" in await owner.request("own-history", "session_history", {"session_id": created_id})
+        for method in ("session_history_read", "state_session", "resume"):
+            reply = await call(owner, method, q_other, f"q-{method}")
+            assert reply.get("error") == out_of_scope(q_other, harness.project), method
+        observer = await connect(harness, role="observer")
+        reply = await call(observer, "state_session", created_id, "not-own")
+        assert reply.get("error") == out_of_scope(created_id, harness.project), "the exemption is the connection's own"
+
+        # reconnect within the grace: the resident session resumes
+        record = harness.server.controllers.resident(created_id)
+        assert record is not None
+        # test-contract: seam an event in place of the wall-clock grace deadline.
+        monkeypatch.setattr(record.control, "_grace_deadline", held_deadline)
+        await await_or_fail(owner.close(), what="drop the controller")
+        await _until(lambda: isinstance(harness.server.controllers.owner_of(record), _MultiGrace), "idle grace")
+        reclaimer = await connect(harness)
+        resumed = await reclaimer.request("reclaim", "resume", {"session_id": created_id})
+        assert outcome(resumed) == "allow", resumed
+
+        # after the grace ends the session is stored only, and out of scope
+        await await_or_fail(reclaimer.close(), what="drop the reclaimer")
+        await _until(lambda: isinstance(harness.server.controllers.owner_of(record), _MultiGrace), "second grace")
+        expire.set()
+        await _until(lambda: record.closing, "grace expiry starts retirement")
+        await await_or_fail(harness.server.controllers.wait_closed(created_id), what="grace expiry closes")
+        late = await connect(harness)
+        reply = await late.request("late", "resume", {"session_id": created_id})
+        assert reply.get("error") == out_of_scope(created_id, harness.project)
+    finally:
+        expire.set()
+        await close_serve(harness.server, *harness.writers)
+
+
+@pytest.mark.asyncio
+async def test_resume_with_unresolved_launch_scope_is_unavailable(tmp_path: Path) -> None:
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=False, registry=False)
+    try:
+        target = await asyncio.to_thread(harness.session, None, 1)
+        await asyncio.to_thread((harness.server.home / "projects").mkdir, mode=0o755)
+        await asyncio.to_thread(os.chmod, harness.server.home / "projects", 0o755)  # unsafe: scope unresolved
+        await harness.server.start()
+        controller = await connect(harness)
+        reply = await controller.request("unsafe", "resume", {"session_id": target})
+        assert reply.get("error", {}).get("data", {}).get("code") == "state_unavailable", reply
+        assert reply["error"]["code"] == -32005
+        assert harness.server.controllers.resident(target) is None
+    finally:
+        await close_serve(harness.server, *harness.writers)

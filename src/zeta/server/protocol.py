@@ -144,6 +144,11 @@ class ErrorDescriptor(Enum):
         "session_not_found",
         "the requested session does not exist",
     )
+    SESSION_OUT_OF_SCOPE = (
+        -32602,
+        "session_out_of_scope",
+        "the session belongs to a project outside this connection's read scope",
+    )
     SESSION_ID_AMBIGUOUS = (
         -32602,
         "session_id_ambiguous",

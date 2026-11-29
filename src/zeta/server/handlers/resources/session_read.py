@@ -22,7 +22,6 @@ from ....core.session_files import (
     session_root,
 )
 from ....core.store import ConversationStore, ObserverSnapshotChanged
-from ....project_registry import ProjectRegistryError
 from ....read_page import InvalidParams, Key, TooLarge, page_result, resume
 from ....storage_format import StorageFormatError, open_reader
 from ...resource_protocol import Access, ResourceMethod, require_params
@@ -106,12 +105,12 @@ def _identity(stat):
     return stat.st_dev, stat.st_ino
 
 
-def _read(home, manager, session_id, project_id, request_id, features, start, backward, limit, max_bytes):
+def _read(home, manager, session_id, scope, request_id, features, start, backward, limit, max_bytes):
     from ...protocol import ErrorDescriptor, resource_error
+    from ...session_visibility import require_visible
 
     def check_project():
-        if manager.read_metadata(session_id).project_id != project_id:
-            raise resource_error(ErrorDescriptor.SESSION_NOT_FOUND)
+        require_visible(scope, session_id, manager.read_metadata(session_id).project_id)
 
     def transcript(directory_fd):
         return _identity(os.stat("conversation.jsonl", dir_fd=directory_fd, follow_symlinks=False))
@@ -156,30 +155,24 @@ def _read(home, manager, session_id, project_id, request_id, features, start, ba
 
 def _read_scope(client, session_id, controller):
     from ...protocol import ErrorDescriptor, invalid_resource_params, resource_error
+    from ...session_visibility import read_scope
 
     runtime = controller.runtime
     opened = runtime.opened
     generation = runtime.attachment_generation
-    if opened is None:
-        try:
-            project_id = runtime.launch_project_id
-        except ProjectRegistryError:
-            raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from None
-    else:
-        if session_id == runtime.session_id:
-            raise invalid_resource_params()  # the attached session pages through session_history
-        project_id = opened.metadata.project_id
+    if opened is not None and session_id == runtime.session_id:
+        raise invalid_resource_params()  # the attached session pages through session_history
+    scope = read_scope(runtime)
 
     def validate():
         # A session can attach and detach during the read.
         if (
             not controller.is_current_binding(client) or runtime.opened is not opened
             or runtime.attachment_generation != generation
-            or (opened is not None and opened.metadata.project_id != project_id)
         ):
             raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE)
 
-    return partial(_read, client.server.home, runtime.manager, session_id, project_id), validate
+    return partial(_read, client.server.home, runtime.manager, session_id, scope), validate
 
 
 def _retrieve(future: asyncio.Future) -> None:

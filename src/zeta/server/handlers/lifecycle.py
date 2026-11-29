@@ -11,7 +11,11 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from ...core.session_execution import SessionOwnedError
-from ...core.session_files import SessionIdAmbiguousError, SessionNotFoundError
+from ...core.session_files import (
+    SessionError,
+    SessionIdAmbiguousError,
+    SessionNotFoundError,
+)
 from ...mcp.config import (
     MCPServerConfig,
     home_config_path,
@@ -22,7 +26,8 @@ from ...protocol.types import StreamEvent, StreamEventType
 from .. import control as control_module
 from .. import model_selection
 from ..host_commands import SessionHostCommands
-from ..protocol import MAX_FRAME_BYTES, ErrorDescriptor, ProtocolError
+from ..protocol import MAX_FRAME_BYTES, ErrorDescriptor, ProtocolError, resource_error
+from ..session_visibility import read_scope, require_visible
 from . import validation
 from .telemetry import live_view
 
@@ -295,13 +300,12 @@ async def _resume(
         previous_session_id = state.metadata.session_id if state is not None else None
         commands = host_commands(self, params)
         park = "session_park" in self.features
-        session_id = None
+        session_id = await _resolve_session_id(self, params, controller)
         if self.server.controllers.controller_mode == "multi":
-            session_id = await _resolve_session_id(self, params, controller)
             resident = await _multi_resident(self, params, session_id, controller)
         else:
             attached, park = await _resume_live_or_parked(
-                self, params, bindings, commands, park, controller
+                self, session_id, bindings, commands, park, controller
             )
             if attached is not None:
                 return attached
@@ -395,7 +399,7 @@ async def _resume_resident(
 async def _resume_reopen(
     self,
     params: dict[str, Any],
-    session_id: str | None,
+    session_id: str,
     bindings: tuple[dict[str, dict[str, str]], dict[str, MCPServerConfig]] | None,
     commands: SessionHostCommands,
     park: bool,
@@ -407,10 +411,9 @@ async def _resume_reopen(
     multi = self.server.controllers.controller_mode == "multi"
     try:
         async with _session_swap(self, park, controller, session_id) as (incoming, leaving):
-            if session_id is None:
-                session_id = await _resolve_session_id(self, params, controller)
+            if not multi:
                 await self.server.controllers.wait_closed(session_id)
-            if multi:
+            else:
                 acquisition = self.server.controllers.reserve_session(
                     self, session_id, incoming or controller.record
                 )
@@ -491,7 +494,7 @@ async def _resume_reopen(
 
 async def _resume_live_or_parked(
     self,
-    params: dict[str, Any],
+    session_id: str,
     bindings: tuple[dict[str, dict[str, str]], dict[str, MCPServerConfig]] | None,
     candidate: SessionHostCommands,
     park: bool,
@@ -504,7 +507,6 @@ async def _resume_live_or_parked(
         park or controller.control.state_change_busy()
     ):
         return None, park
-    session_id = await _resolve_session_id(self, params, controller)
     parking = self.server.parking
     await self.server.controllers.wait_closed(session_id)
     state = controller.runtime.state
@@ -531,7 +533,25 @@ async def _resume_live_or_parked(
 async def _resolve_session_id(
     self, params: dict[str, Any], controller: SessionUse | SessionController
 ) -> str:
+    """The full id of a session this connection may resume; checked before any swap,
+    reservation, or lease, so a refusal changes nothing."""
     session_id = validation.required_string(params, "session_id")
+    resolved = await _resolve_id(controller, session_id)
+    scope = read_scope(controller.runtime)
+    resident = self.server.controllers.resident(resolved) is not None
+    project_id = None
+    if not resident:
+        try:
+            project_id = (await asyncio.to_thread(controller.runtime.manager.read_metadata, resolved)).project_id
+        except SessionNotFoundError as exc:
+            raise ProtocolError(ErrorDescriptor.SESSION_NOT_FOUND, str(exc), {"session_id": session_id}) from exc
+        except (OSError, SessionError):
+            raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from None
+    require_visible(scope, resolved, project_id, resident=resident)
+    return resolved
+
+
+async def _resolve_id(controller: SessionUse | SessionController, session_id: str) -> str:
     try:
         return await asyncio.to_thread(
             controller.runtime.manager.resolve_id,

@@ -295,7 +295,7 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
         runtime=SimpleNamespace(
             opened=SimpleNamespace(metadata=SimpleNamespace(project_id="test-project", cwd=tmp_path)),
             project_dir=tmp_path, session_id="test-session", attachment_generation=0,
-            manager=manager,
+            manager=manager, launch_project_id="test-project",
             loop=SimpleNamespace(_mcp_project_dir_value=tmp_path, tool_registry=None),
         ),
         control=SimpleNamespace(
@@ -1384,6 +1384,12 @@ STRUCTURED_ERROR_FIXTURES = (
         "session missing",
         {"session_id": "s1"},
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"session missing","data":{"code":"session_not_found","session_id":"s1"}}}\n',
+    ),
+    (
+        ErrorDescriptor.SESSION_OUT_OF_SCOPE,
+        "out of scope",
+        {"reason": "session_out_of_scope", "session_id": "s1", "scope_project_id": None},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"out of scope","data":{"code":"session_out_of_scope","reason":"session_out_of_scope","session_id":"s1","scope_project_id":null}}}\n',
     ),
     (
         ErrorDescriptor.MCP_TOOL_REFRESH_FAILED,

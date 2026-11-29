@@ -30,6 +30,7 @@ from ..read_page import InvalidParams, Key, page_result, page_room, resume
 from ..tools._shared.process import read_background_task_records
 from .protocol import ErrorDescriptor, ProtocolError
 from .read_catalog import validated_state_read
+from .session_visibility import require_visible
 
 _SESSION_STATES = {"idle", "running", "approval", "failed", "unknown"}
 _AGENT_STATES = {"running", "idle", "waiting", "finished", "failed", "cancelled", "unknown"}
@@ -145,9 +146,12 @@ def _parse(method, params, collection, detail):
     return collection, select, status, fields, start, limit
 
 
-def read_session_page(home, method, params, fits, active, *, collection=None, detail=False):
+def read_session_page(home, method, params, fits, active, *, collection=None, detail=False, scope=None, own=None):
+    """``scope`` is required for a ``session_id`` select; ``own`` is the connection's
+    attached session id, which it may read whatever its project."""
     sessions = collection is None and not detail
     collection, select, status, (stamp, identity), start, limit = _parse(method, params, collection, detail)
+    assert sessions or select is None or scope is not None
     total = 1000 if detail else None
     room = page_room(start, limit, total)
     root = home / "sessions"
@@ -206,6 +210,8 @@ def read_session_page(home, method, params, fits, active, *, collection=None, de
                 if detail:
                     raise ProtocolError(ErrorDescriptor.SESSION_NOT_FOUND, "resource not found", {"id": select}) from None
                 metadata = []
+            else:
+                require_visible(scope, select, metadata[0].project_id, resident=select == own)
         else:
             metadata = list_session_metadata_read_only(root)
         if not metadata:

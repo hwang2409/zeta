@@ -405,7 +405,10 @@ Params: none. With the `list_sessions_paging` feature, optional `offset` and
 `limit` (see [size and pagination rules](#size-and-pagination-rules)). With the
 `projects` feature, optional `project_id` filters the result to that exact
 project and uses a read-only metadata scan. An unknown project returns `-32602`
-with `data.code: "project_not_found"`. The result contains `sessions`, an array
+with `data.code: "project_not_found"`. The list is not scoped by
+[session visibility](#session-visibility) yet, so it can show sessions that
+`resume` and `session_history_read` refuse with `session_out_of_scope`.
+The result contains `sessions`, an array
 of `SessionMetadata` objects, including `name`, `project_role`, and
 `parent_session_id` on protocol 1.1 so clients can group orchestrators and
 workers. The
@@ -620,6 +623,34 @@ and the new binding applies from the next turn.
 
 With the `session_mcp_bindings` feature, `new_session` and `resume` accept an optional `mcp_bindings` array. Each item has `server` and a `headers` object. The server name must already exist in the trusted global MCP configuration; project definitions and unknown names are rejected with `-32602`. Header names and values are single-line strings, with limits of 256 bytes and 8192 bytes, and no more than 64 headers. Duplicate server names are rejected. Values are used only for this attachment and are never persisted, returned, or included in logs, history, notifications, or errors. After disconnect, a bound session rejects turns until `resume`, or a reconnecting controller's `hello` during a live turn, supplies the binding again. With `resume_attach`, `resume` of the active session also re-supplies it during a live turn (see `resume`). During a running turn or pending approval, the reconnecting controller negotiates both `approval_reconnect` and `session_mcp_bindings` and supplies `session_id` and `mcp_bindings` on `hello`. The session id and server-name set must exactly match the active bound session. A tool call that resumes after approval uses the binding from the replacement attachment. Bound servers are not inherited by child sessions. serve-only: no TUI surface.
 
+### Session visibility
+
+One rule decides which stored top-level sessions a connection may read by id
+or resume. The read scope of every connection is the project resolved for
+serve's launch cwd at startup, or no project when startup confirms there is no
+project. The client cannot choose or widen it: attaching, resuming, or
+creating a session in another project with `new_session {cwd}` does not change
+it. Later project registration or reassociation does not change it either. A
+session is visible when its `project_id` equals the scope (no project equals no
+project). If startup cannot resolve the scope, these methods return `-32005
+state_unavailable`.
+
+A session outside the scope returns `-32602 session_out_of_scope`; an absent
+session keeps `-32602 session_not_found`. The error data names `session_id`
+and `scope_project_id`, never the session's own project. There is one
+exemption, for one session id at a time: `resume` may continue a session that
+is resident in this serve right now (attached, or parked in its reconnect
+grace), and a connection may read its own attached session. So a session
+created in another project stays reachable while this serve holds it, but no
+other session of that project becomes reachable through it, and after its
+grace ends it is out of scope.
+
+Covered: `session_history_read`, `resume`, `state_session`, and `state_agents`
+or `state_background_tasks` with a `session_id`. Not covered yet: the lists
+`list_sessions` and `state_sessions` still show every session in the home
+(an open decision), and methods on resident sessions (`session_history`,
+`content_read`, `child_run_*`) are reached only through `resume`.
+
 ### `resume`
 
 Params: required `session_id`, a non-empty string. The result has `session`
@@ -631,6 +662,15 @@ If the session does not exist, `resume` returns `-32602` with structured error
 data `{"code":"session_not_found","session_id":"<requested id>"}`. Clients
 must use `data.code`, not the human-readable message, for stale-session
 recovery. A session id prefix must contain at least 4 characters.
+
+`resume` uses the same session visibility rule as `session_history_read`
+(see "Session visibility"). A stored session whose `project_id` differs from
+the connection's read scope returns `-32602` with
+`data` `{"code":"session_out_of_scope","reason":"session_out_of_scope","session_id":"<full id>","scope_project_id":"<scope or null>"}`.
+The check runs before any swap, park, reservation, or lease, so a refused
+`resume` changes nothing. A session that is resident in this serve right now
+(attached, or parked in its reconnect grace) resumes whatever its project. If
+the read scope cannot be resolved, `resume` returns `-32005 state_unavailable`.
 
 If the prefix matches more than one session, `resume` returns `-32602` with
 `data` shaped as `{"code":"session_id_ambiguous","session_id":"<requested id>","candidates":["<short id>", ...]}`.
@@ -1252,6 +1292,12 @@ recovery owners hold the lease only while they work.
 
 Session state uses the same state read errors as the catalog. A missing
 `state_session` target returns `-32602` with `data.code` `session_not_found`.
+`state_session`, and `state_agents` or `state_background_tasks` with a
+`session_id`, use the session visibility rule: a session outside the read
+scope returns `-32602 session_out_of_scope`, except the connection's own
+attached session. The lists (`state_sessions`, and the session-less
+`state_agents` and `state_background_tasks`) are unchanged and not scoped yet;
+whether lists hide other-project sessions is an open decision.
 
 ### Home state reads
 
@@ -2623,12 +2669,8 @@ observer_read_only` for an observer. Unexpected failures return `-32000`.
 | `session_history_read` | `1.0` | `session_history_read_v1` | `read` |
 
 `session_history_read {session_id, cursor?, direction?, limit?, max_bytes?}`
-returns history rows of another top-level session in the attached session's
-project. When serve is idle, reads use the project resolved for the launch cwd
-at startup. Later project registration or reassociation does not change that
-scope. If startup cannot resolve the scope, idle reads return `-32005 state_unavailable`.
-If startup confirms there is no project, only top-level sessions with no project
-are readable. Child-agent sessions are not readable by id. It does
+returns history rows of another top-level session in the connection's read
+scope (see "Session visibility"). Child-agent sessions are not readable by id. It does
 not attach, subscribe, or take the session's execution lease, and it takes no
 lock the session's owner waits for. `direction` is `backward`
 (default, newest rows first) or `forward`. `limit` (1–128, default 50) counts
@@ -2652,11 +2694,12 @@ transcript off the event loop: a 34 MB transcript costs about 0.85 s and about
 Clients must not poll faster than every few seconds.
 
 Errors: `-32602 invalid_params` for bad params or a cursor made for other
-params; `-32602 session_not_found` for an absent session and for a session whose
-project differs from the read scope, including project versus no project in
-either direction (the same error, so other sessions are not disclosed);
-`-32005 state_unavailable` if the read scope cannot be resolved or changes
-during the read, for a newer stored format, a corrupt or changing transcript,
+params; `-32602 session_not_found` for an absent session; `-32602
+session_out_of_scope` for a session whose project differs from the read scope,
+including project versus no project in either direction (data names the
+`session_id` and `scope_project_id`, never the session's own project);
+`-32005 state_unavailable` if the read scope cannot be resolved, if the
+attachment changes during the read, for a newer stored format, a corrupt or changing transcript,
 or a read that passes its 10 s deadline; `-32007 result_too_large` when one group alone is over
 `max_bytes`. Errors set `data.code` and `data.reason` to the named reason and
 never include paths or parser text. An unnegotiated method returns `-32601`.
@@ -2839,6 +2882,7 @@ Error descriptors are:
 | `project_registry_busy` | `-32000` | `project_registry_busy` | another process holds the project registry lock |
 | `session_grant_not_found` | `-32602` | `session_grant_not_found` | the requested session grant does not exist |
 | `session_not_found` | `-32602` | `session_not_found` | the requested session does not exist |
+| `session_out_of_scope` | `-32602` | `session_out_of_scope` | the session belongs to a project outside this connection's read scope |
 | `session_id_ambiguous` | `-32602` | `session_id_ambiguous` | the session id prefix matches more than one session |
 | `session_mismatch` | `-32003` | `session_mismatch` | the requested session is not the attached session |
 | `mcp_tool_refresh_failed` | `-32005` | `mcp_tool_refresh_failed` | an MCP tools/list refresh failed |
