@@ -127,6 +127,9 @@ def test_returned_markers_do_not_alias_the_store(tmp_path) -> None:
         # Before any reload, which would replace memory from the file and hide aliasing.
         live = store._child_markers.get("run-1")
         assert live is not None
+        live["resume"] = live["tool_call"]["arguments"]["prompt"] = "corrupted"
+        live = store._child_markers.get("run-1")
+        assert live is not None
         assert live["description"] == "child 1"
         assert live["tool_call"]["arguments"] == {"prompt": "task 1"}
         _register(store, 2)

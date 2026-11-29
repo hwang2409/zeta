@@ -361,6 +361,60 @@ async def _finish_in_flight(store: ConversationStore, monkeypatch: pytest.Monkey
     assert list(store.agent_children()) == ["run-2"]
 
 
+@row("M1: an owner register and finish during a spawn stays finished")
+async def _register_finish_in_flight(store: ConversationStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    await _commit(store, _command(1))
+
+    def owner_registers() -> None:
+        _register(store, 5)
+
+    async def owner_finishes() -> None:
+        store.finish_agent_child("run-5")
+
+    # test-contract: seam register on the owner after its baseline and before the writer reloads.
+    store._before_committed_mutation = owner_registers
+    # test-contract: seam finish that marker on the owner between the durable write and its install.
+    store._before_committed_install = owner_finishes
+    try:
+        await _commit(store, _command(2))
+    finally:
+        del store._before_committed_mutation, store._before_committed_install
+    assert sorted(store.agent_children()) == sorted(_stored(store)) == ["run-1", "run-2"]
+
+
+@row("m1: a finish of the spawned child before install stays final")
+async def _finish_own_spawn_in_flight(store: ConversationStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    await _commit(store, _command(1))
+
+    async def owner_finishes() -> None:
+        store.finish_agent_child("run-2")
+
+    # test-contract: seam finish the spawned marker on the owner between the durable write and its install.
+    store._before_committed_install = owner_finishes
+    try:
+        await _commit(store, _command(2))
+    finally:
+        del store._before_committed_install
+    assert sorted(store.agent_children()) == sorted(_stored(store)) == ["run-1"]
+
+
+@row("m2: an owner account select during a spawn stays selected")
+async def _select_in_flight(store: ConversationStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    await _commit(store, _command(1, resume=_resume(store.cwd)))
+
+    async def owner_selects() -> None:
+        store.select_child_accounts("run-1", {"codex": "codex:me"})
+
+    # test-contract: seam select on the owner between the durable write and its install.
+    store._before_committed_install = owner_selects
+    try:
+        await _commit(store, _command(2))
+    finally:
+        del store._before_committed_install
+    assert store.agent_children()["run-1"]["resume"]["account_pins"] == "selected"
+    assert _stored(store)["run-1"]["resume"]["account_pins"] == "selected"
+
+
 @row("a writer turn count below memory keeps the memory count")
 async def _lower_writer_turns(store: ConversationStore, monkeypatch: pytest.MonkeyPatch) -> None:
     await _commit(store, _command(1, resume=_resume(store.cwd)))

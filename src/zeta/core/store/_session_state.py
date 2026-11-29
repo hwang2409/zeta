@@ -50,7 +50,7 @@ def _join(live: Marker, stored: Marker) -> Marker:
 class ChildMarkers:
     """Running child markers of one store, with the keys its file does not hold yet."""
 
-    __slots__ = ("_agent_children", "_dirty_agent_children", "_journal", "_undo")
+    __slots__ = ("_agent_children", "_deleted_since_baseline", "_dirty_agent_children", "_journal", "_undo")
 
     def __init__(self, *, journal: bool = False) -> None:
         self._agent_children: dict[str, Marker] = {}
@@ -60,12 +60,15 @@ class ChildMarkers:
         self._undo: dict[str, Marker | None] = {}
         # A durable writer's keys changed since its last take_changes; None on other stores.
         self._journal: set[str] | None = set() if journal else None
+        # Keys this copy deleted since its last ``baseline``; None before the first one.
+        self._deleted_since_baseline: set[str] | None = None
 
     # Reads.
 
     def get(self, key: str) -> Marker | None:
-        """Return the shared marker; callers must not mutate it."""
-        return self._agent_children.get(key)
+        """Return a detached copy of one marker."""
+        marker = self._agent_children.get(key)
+        return None if marker is None else copy.deepcopy(marker)
 
     def __contains__(self, key: object) -> bool:
         return key in self._agent_children
@@ -75,7 +78,8 @@ class ChildMarkers:
         return copy.deepcopy(self._agent_children)
 
     def baseline(self) -> dict[str, Marker]:
-        """Return the shallow map that ``install`` compares against."""
+        """Return the shallow map that ``install`` compares against, and start noting deletes."""
+        self._deleted_since_baseline = set()
         return dict(self._agent_children)
 
     # Writes. A published write is followed by ``_write_session_state`` under the same lock.
@@ -83,6 +87,8 @@ class ChildMarkers:
     def _set(self, key: str, marker: Marker | None) -> None:
         if marker is None:
             self._agent_children.pop(key, None)
+            if self._deleted_since_baseline is not None:
+                self._deleted_since_baseline.add(key)
         else:
             self._agent_children[key] = marker
         if self._journal is not None:
@@ -141,17 +147,18 @@ class ChildMarkers:
     def reconcile_stored(self, stored: Mapping[str, Marker]) -> None:
         """Reload from the file: its keys exist; a memory-only value above it stays dirty."""
         current = self._agent_children
-        merged = dict(stored)
+        merged: dict[str, Marker] = {}
+        changed = [key for key in current if key not in stored]
         for key, loaded in stored.items():
             live = current.get(key)
-            if live is not None:
-                joined = _join(live, loaded)
-                if joined is not loaded:
-                    merged[key] = joined
-                    self._dirty_agent_children.add(key)
+            marker = loaded if live is None else _join(live, loaded)
+            if marker is not loaded:
+                self._dirty_agent_children.add(key)
+            if marker is not live:
+                changed.append(key)
+            merged[key] = marker
         if self._journal is not None:
-            self._journal.update(key for key in current if key not in merged)
-            self._journal.update(key for key, marker in merged.items() if current.get(key) is not marker)
+            self._journal.update(changed)
         self._agent_children = merged
 
     def take_changes(self) -> dict[str, Marker | None]:
@@ -169,9 +176,9 @@ class ChildMarkers:
             if stored is None:
                 self._set(key, None)
             elif live is None:
-                if key not in baseline:
+                # A key this store held at the baseline or deleted since: its delete is final.
+                if key not in baseline and key not in (self._deleted_since_baseline or ()):
                     self._set(key, stored)
-                # Else this store finished the child while the command ran: the delete is final.
             else:
                 joined = _join(live, stored)
                 self._set(key, joined)

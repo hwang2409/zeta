@@ -38,13 +38,38 @@ def _map_attribute(node: ast.AST) -> bool:
     return isinstance(node, ast.Attribute) and node.attr in MAP_NAMES
 
 
+def _owner_escapes(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> bool:
+    """Whether the owner is used other than ``<x>._child_markers.<method>(...)`` or its construction."""
+
+    if isinstance(node, ast.Constant):
+        return node.value == "_child_markers"
+    if not (isinstance(node, ast.Attribute) and node.attr == "_child_markers"):
+        return False
+    parent = parents.get(node)
+    if isinstance(node.ctx, ast.Store):
+        return not (
+            isinstance(parent, ast.Assign)
+            and isinstance(parent.value, ast.Call)
+            and isinstance(parent.value.func, ast.Name)
+            and parent.value.func.id == "ChildMarkers"
+        )
+    if isinstance(parent, ast.Attribute) and parent.value is node:
+        call = parents.get(parent)
+        return not (isinstance(call, ast.Call) and call.func is parent)
+    return True
+
+
 def _outside_owner(tree: ast.AST, where: str) -> list[str]:
     found: list[str] = []
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
 
     def flag(node: ast.AST, what: str) -> None:
         found.append(f"{where}:{node.lineno}: {what}; {FIX}")
 
     for node in ast.walk(tree):
+        if _owner_escapes(node, parents):
+            flag(node, "the ChildMarkers owner escapes (alias, argument, getattr, or bound method); "
+                 "call its methods on <store>._child_markers directly so the lint sees each write")
         if isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, (ast.Store, ast.Del)):
             if _map_attribute(node) or (isinstance(node, ast.Subscript) and _map_attribute(node.value)):
                 flag(node, "direct write to the child-marker map")
@@ -165,6 +190,12 @@ def test_the_lint_flags_each_kind_of_writer(tmp_path) -> None:
         "    def register(self, key, marker):\n        self._child_markers.put(key, marker)\n"
         "    def tick(self, key):\n        self._child_markers.note_turns(key, 1)\n"
         "    def peek(self):\n        return self._child_markers._agent_children\n"
+        "    def alias(self, key):\n        m = self._child_markers\n        m.put(key, {})\n"
+        "    def helper(self, key):\n        bump(self._child_markers, key)\n"
+        "    def dynamic(self, key):\n        getattr(self, '_child_markers').note_turns(key, 1)\n"
+        "    def bound(self, key):\n        put = self._child_markers.put\n"
+        "    def build(self):\n        self._child_markers = ChildMarkers()\n"
+        "    def reads(self, key):\n        return self._child_markers.get(key)\n"
     )
     lines = {line.split(": ", 1)[0]: line for line in child_marker_violations(tmp_path)}
     assert sorted(lines) == sorted(
@@ -179,8 +210,13 @@ def test_the_lint_flags_each_kind_of_writer(tmp_path) -> None:
             "store.py:11",
             "store.py:13",
             "store.py:15",
+            "store.py:17",
+            "store.py:20",
+            "store.py:22",
+            "store.py:24",
         ]
     ), lines
     assert "bump writes the map without a rule" in lines["core/store/_session_state.py:4"]
     assert "new memory-only writer" in lines["store.py:13"]
     assert FIX in lines["store.py:4"]
+    assert all("owner escapes" in lines[f"store.py:{line}"] for line in (17, 20, 22, 24))
