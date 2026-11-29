@@ -1507,6 +1507,7 @@ async def test_resources_list_and_attach_round_trip(
     )
     loop.set_mcp_scope(home=home, project_dir=project)
     await loop.slash_mcp("add live --http https://mcp.example")
+    await loop.slash_mcp("trust live")
 
     listing = await loop.slash_mcp("resources live")
     assert "mcp://doc/1" in listing
@@ -1773,6 +1774,7 @@ async def test_slash_mcp_status_shows_oauth_state(
     loop.set_mcp_scope(home=home, project_dir=project)
 
     await loop.slash_mcp("add live --http https://mcp.example --oauth")
+    await loop.slash_mcp("trust live")
     status = await loop.slash_mcp("")
     assert "auth: oauth (authorized)" in status
     await loop.close()

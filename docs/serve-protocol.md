@@ -555,7 +555,10 @@ the wrong directory. Without `cwd`, the session uses the server launch
 directory (`zeta serve --cwd`). A per-session `cwd` gets the same treatment as
 `zeta serve --cwd`: its repository supplies the restriction-only project
 settings layer, context files, skills, agents, and project association. No
-other trust grant occurs. Project MCP servers still need `zeta mcp trust`.
+other trust grant occurs. Project MCP servers of every transport still need
+`zeta mcp trust`; until then they are listed as `pending trust` and are not
+connected. A `cwd` whose `.zeta` directory is a zeta home (for example `$HOME`)
+has no project MCP file.
 
 ```json
 {"jsonrpc":"2.0","id":3,"method":"new_session","params":{"provider":"claude","model":"claude-sonnet-4-6"}}
@@ -2389,7 +2392,7 @@ them or returning tool names, descriptions, or stdio stderr. It returns `{data:{
 One MCP call deadline covers initialization and listing. On timeout, the probe
 closes the transport, reaps any stdio child, and returns
 `{data:{status:"failed",tool_count:0}}`.
-Only the controller can run a test. A project stdio definition must be trusted.
+Only the controller can run a test. A project definition of any transport must be trusted.
 
 `mcp_auth_start` starts a headless HTTP OAuth attempt. Without
 `multi_controller`, only one attempt can be pending per serve process.

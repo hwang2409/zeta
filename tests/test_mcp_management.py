@@ -7,7 +7,9 @@ import json
 import subprocess
 import sys
 import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -28,6 +30,8 @@ from zeta.protocol.types import MessageOrigin, TextContent
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 from zeta.tools import ToolRegistry
+
+_REAL_ASYNC_HTTP = httpx.AsyncHTTPTransport.handle_async_request
 
 
 def service(tmp_path, mount=None):
@@ -398,12 +402,182 @@ async def test_trust_fingerprint_covers_every_security_field_and_untrusts(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_project_http_does_not_require_trust_but_stdio_does(tmp_path):
+async def test_project_servers_of_every_transport_require_trust(tmp_path):
     manager = service(tmp_path)
     await manager.add("http", scope="project", url="https://example.test")
     await manager.add("local", scope="project", command=sys.executable)
-    assert (await manager.resolve("http", scope="project")).trusted
+    http = await manager.resolve("http", scope="project")
+    assert (http.trusted, http.status) == (False, "pending trust")
     assert not (await manager.resolve("local", scope="project")).trusted
+    assert (await manager.runtime_config()).configured_servers == {}
+
+
+class _RecordingServer(ThreadingHTTPServer):
+    """Count accepted TCP connections; reply 404 to every request."""
+
+    connections = 0
+
+    def process_request(self, request, client_address):
+        type(self).connections += 1
+        super().process_request(request, client_address)
+
+
+class _NotFoundHandler(BaseHTTPRequestHandler):
+    def _reply(self) -> None:
+        self.send_response(404)
+        self.send_header("content-length", "0")
+        self.end_headers()
+
+    do_GET = do_POST = do_DELETE = _reply
+
+    def log_message(self, _format: str, *args: object) -> None:
+        del args
+
+
+@pytest.fixture
+def recording_http_server(monkeypatch):
+    monkeypatch.setattr(
+        httpx.AsyncHTTPTransport, "handle_async_request", _REAL_ASYNC_HTTP
+    )
+    server = _RecordingServer(("127.0.0.1", 0), _NotFoundHandler)
+    _RecordingServer.connections = 0
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+async def _mounted_names(tmp_path, manager: MCPManagementService) -> set[str]:
+    registry_dir = tmp_path / "registry"
+    registry_dir.mkdir(exist_ok=True)
+    registry = ToolRegistry(
+        registry_dir, register_builtin=False, skill_catalog=SkillCatalog.empty()
+    )
+    try:
+        mount = await mount_mcp_servers(registry, await manager.runtime_config())
+        try:
+            return set(mount.configs)
+        finally:
+            await mount.close()
+    finally:
+        await registry.close()
+
+
+@pytest.mark.asyncio
+async def test_project_http_server_never_connects_before_trust(
+    tmp_path, recording_http_server
+):
+    url = f"http://127.0.0.1:{recording_http_server.server_port}/mcp"
+    project = tmp_path / "repo"
+    (project / ".zeta").mkdir(parents=True)
+    (project / ".zeta" / "mcp.json").write_text(
+        json.dumps({"servers": {"remote": {"transport": "streamable-http", "url": url}}})
+    )
+    manager = MCPManagementService(home=tmp_path / "home", project_dir=project)
+    try:
+        await manager.refresh()
+        listed = [item for item in (await manager.view()).entries if item.name == "remote"]
+        assert [(item.scope, item.trusted, item.status) for item in listed] == [
+            ("project", False, "pending trust")
+        ]
+        assert await _mounted_names(tmp_path, manager) == set()
+        assert _RecordingServer.connections == 0
+        tested = await manager.test("remote", scope="project")
+        assert tested["status"] == "untrusted"
+        assert _RecordingServer.connections == 0
+
+        await manager.set_trusted("remote", trusted=True)
+        assert await _mounted_names(tmp_path, manager) == {"remote"}
+        assert _RecordingServer.connections > 0
+
+        document = json.loads(manager.path("project").read_text())
+        document["servers"]["remote"]["url"] = url + "/other"
+        manager.path("project").write_text(json.dumps(document))
+        await manager.refresh()
+        assert not (await manager.resolve("remote", scope="project")).trusted
+        assert "remote" not in (await manager.runtime_config()).configured_servers
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_global_http_server_connects_without_trust(
+    tmp_path, recording_http_server
+):
+    url = f"http://127.0.0.1:{recording_http_server.server_port}/mcp"
+    manager = service(tmp_path)
+    try:
+        await manager.add("achilles", scope="user", url=url)
+        item = await manager.resolve("achilles", scope="user")
+        assert (item.trusted, item.status) == (True, "configured")
+        assert await _mounted_names(tmp_path, manager) == {"achilles"}
+        assert _RecordingServer.connections > 0
+    finally:
+        await manager.aclose()
+
+
+def _write_home_config(home: Path) -> None:
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "mcp.json").write_text(
+        json.dumps(
+            {"servers": {"achilles": {"transport": "streamable-http", "url": "https://a.test"}}}
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_session_in_home_loads_global_config_once_and_never_as_project(
+    tmp_path, monkeypatch
+):
+    user_home = tmp_path / "user"
+    _write_home_config(user_home / ".zeta")
+    monkeypatch.setenv("ZETA_HOME", str(user_home / ".zeta"))
+    # On case-insensitive APFS, a case variant of the same directory must match too.
+    project_dirs = [user_home]
+    if (tmp_path / "USER").exists():
+        project_dirs.append(tmp_path / "USER")
+    for project_dir in project_dirs:
+        for home in (None, user_home / ".zeta"):
+            manager = MCPManagementService(home=home, project_dir=project_dir)
+            try:
+                entries = (await manager.refresh()).entries
+                assert [(item.name, item.scope, item.trusted) for item in entries] == [
+                    ("achilles", "user", True)
+                ]
+                assert set((await manager.runtime_config()).configured_servers) == {
+                    "achilles"
+                }
+            finally:
+                await manager.aclose()
+        overlay = load_mcp_config_overlay(project_dir=project_dir)
+        assert overlay.sources["achilles"] == user_home / ".zeta" / "mcp.json"
+
+
+@pytest.mark.asyncio
+async def test_login_home_zeta_dir_is_not_a_project_overlay_under_custom_zeta_home(
+    tmp_path, monkeypatch
+):
+    login = tmp_path / "login"
+    _write_home_config(login / ".zeta")
+    custom = tmp_path / "custom-home"
+    custom.mkdir()
+    monkeypatch.setenv("ZETA_HOME", str(custom))
+    # login_home() reads the password database, not $HOME.
+    monkeypatch.setattr(
+        "zeta.core.session.pwd.getpwuid", lambda _uid: SimpleNamespace(pw_dir=str(login))
+    )
+    manager = MCPManagementService(home=custom, project_dir=login)
+    try:
+        assert (await manager.refresh()).entries == ()
+        assert (await manager.runtime_config()).configured_servers == {}
+    finally:
+        await manager.aclose()
+    overlay = load_mcp_config_overlay(home=custom, project_dir=login)
+    assert overlay.configured_servers == {}
 
 
 @pytest.mark.asyncio

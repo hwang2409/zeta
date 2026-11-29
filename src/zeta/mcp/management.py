@@ -27,7 +27,7 @@ from .config import (
     home_config_path,
     overlay_mcp_configs,
     parse_mcp_config,
-    project_config_path,
+    project_overlay_path,
 )
 from .envelope import MCPCallLimits
 from .fs import ensure_directory_below_existing_root
@@ -158,7 +158,12 @@ class MCPManagementService:
                 return self._project_path
             if self.project_dir is None:
                 raise MCPManagementError("project scope requires a repository")
-            return project_config_path(self.project_dir)
+            path = project_overlay_path(self.project_dir, home=self.home)
+            if path is None:
+                raise MCPManagementError(
+                    "project scope is unavailable: the project .zeta directory is a zeta home"
+                )
+            return path
         if self._home_path is not None:
             return self._home_path
         override = os.environ.get("ZETA_MCP_CONFIG")
@@ -340,10 +345,13 @@ class MCPManagementService:
     def _project_root_for_path(self, path: Path) -> Path | None:
         if self.project_dir is None:
             return None
-        project_path = self._project_path or project_config_path(
-            self.project_dir
-        ).resolve()
-        return project_path.parent.parent if path == project_path else None
+        project_path = self._project_path
+        if project_path is None:
+            overlay = project_overlay_path(self.project_dir, home=self.home)
+            project_path = overlay.resolve() if overlay is not None else None
+        if project_path is None or path != project_path:
+            return None
+        return project_path.parent.parent
 
     def _atomic_json(
         self, path: Path, data: object, *, mode: int | None = None
@@ -408,11 +416,12 @@ class MCPManagementService:
             if self.project_dir is not None
             else None
         )
-        project_path = (
-            project_config_path(project_dir).resolve()
+        overlay = (
+            project_overlay_path(project_dir, home=self.home)
             if project_dir is not None
             else None
         )
+        project_path = overlay.resolve() if overlay is not None else None
         trust_path = home_path.parent / "mcp-trust.json"
         return home_path, project_path, trust_path
 
@@ -492,7 +501,7 @@ class MCPManagementService:
         trust: dict[str, object],
         project_path: Path | None,
     ) -> bool:
-        if scope != "project" or raw.get("transport") != "stdio":
+        if scope != "project":
             return True
         assert project_path is not None
         return trust.get(self._trust_key(name, project_path)) == self.trust_fingerprint(
