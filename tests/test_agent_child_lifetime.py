@@ -8,6 +8,7 @@ import pytest
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail
 from zeta.agent import child_run_owner, runner
+from zeta.accounts.registry import AccountError
 from zeta.agent.child_run_owner import ChildRunTransitionOwner
 from zeta.core.abort import AbortGenerationRegistry
 from zeta.core.child_runs import LoadedAgentLifecycle, read_child_lifecycle
@@ -274,3 +275,40 @@ async def test_child_owner_lifetime(tmp_path, monkeypatch, action, point):
             await await_or_fail(asyncio.gather(*tasks, return_exceptions=True), what="drain test tasks")
             if not closed:
                 await await_or_fail(loop.close(), what="close root after test")
+
+
+@pytest.mark.asyncio
+async def test_account_snapshot_failure_fails_spawn_before_marker(tmp_path, monkeypatch):
+    opened = []
+    original_store_offload = ConversationStore._to_thread_store
+
+    async def store_offload(self, fn):
+        result = await original_store_offload(self, fn)
+        if fn.__name__ == "open_child_store":
+            opened.append(result)
+        return result
+
+    def child_snapshot(provider):
+        raise AccountError("no codex account")
+
+    # test-contract: seam record the setup child store to prove the failed spawn releases it.
+    monkeypatch.setattr(ConversationStore, "_to_thread_store", store_offload)
+    with ConversationStore(tmp_path / "sessions", cwd=tmp_path) as store:
+        loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty())
+        loop.account_context = SimpleNamespace(
+            child_snapshot=child_snapshot, spawn_hold_refusal=lambda provider: None
+        )
+        owner = loop._background_owner
+        try:
+            with pytest.raises(AccountError, match="no codex account"):
+                await asyncio.wait_for(
+                    runner.spawn_child(loop, agent_type="general", task="test child", cwd=None), 10
+                )
+            assert not store.agent_children()
+            assert not owner.active_instance_ids
+            assert not owner._setup_tasks
+            assert not owner._stores
+            assert len(opened) == 1
+            assert opened[0].directory_fd == -1
+        finally:
+            await await_or_fail(loop.close(), what="close root after test")
