@@ -112,6 +112,8 @@ registered `bash` tool, so tool policy applies to them. Python modules in
 global `allow_external_tools = true`; project modules require explicit `/tools
 trust`. Skill and agent files are Markdown, not executable plugins.
 
-Project MCP stdio servers are host processes. They do not start until the user
-trusts the exact project definition with `zeta mcp trust`; changing its command,
-arguments, or related settings invalidates that trust. MCP HTTP definitions do not execute local programs.
+Project MCP servers of every transport need trust. Stdio servers are host
+processes and HTTP servers receive requests from the host, so neither starts or
+connects until the user trusts the exact project definition with `zeta mcp
+trust`; changing its command, arguments, URL, headers, or related settings
+invalidates that trust. User-scope servers in `~/.zeta/mcp.json` need no trust.

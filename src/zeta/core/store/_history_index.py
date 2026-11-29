@@ -1166,8 +1166,7 @@ def _rebuild_history_index(store: ConversationStore) -> dict[str, object]:
         with writer._append_lock():
             facts = store._history_index_facts()
             rows = store._resident_rows
-            if not store._history_index.catch_up_validated(
-                facts, rows.stream_rows(rows.rows)):
+            if not store._history_index.catch_up_validated(facts, rows.lazy_branch()):
                 store._sync_history_index(rows.stream_rows(rows.rows))
             return facts
     finally:
@@ -1336,10 +1335,6 @@ class HistoryPageStoreMixin:
             if not leave_stale_on_loop:
                 self._history_index._mark_unavailable()
             return
-        if not self._history_index.available and rebuild_unavailable:
-            self._sync_history_index(
-                self.entry(ref) for ref in self.branch_refs()
-            )
         digest = self._entry_prefix_digest
         for entry in entries:
             digest = self._next_entry_prefix_digest(
@@ -1353,6 +1348,11 @@ class HistoryPageStoreMixin:
             last_parent=last.parent_id,
             prefix_digest=digest.hex(),
         )
+        if not self._history_index.available and rebuild_unavailable:
+            # Append only the rows an on-loop append left out; a fork, repair, or other writer rebuilds.
+            if self._history_index.catch_up_validated(facts, self._resident_rows.lazy_branch(entries)):
+                return
+            self._sync_history_index(self.entry(ref) for ref in self.branch_refs())
         try:
             self._history_index.apply_committed(facts, entries)
         except Exception:  # noqa: BLE001 -- derived state cannot fail authority
