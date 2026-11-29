@@ -29,6 +29,7 @@ from zeta.server.protocol import (
     served_methods,
 )
 from zeta.server.resource_protocol import collect_families
+from zeta.server.session_visibility import ReadScope
 from zeta.skills import SkillCatalog
 
 ROOT = Path(__file__).parents[1]
@@ -295,7 +296,7 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
         runtime=SimpleNamespace(
             opened=SimpleNamespace(metadata=SimpleNamespace(project_id="test-project", cwd=tmp_path)),
             project_dir=tmp_path, session_id="test-session", attachment_generation=0,
-            manager=manager, launch_project_id="test-project",
+            manager=manager, launch_scope=ReadScope("test-project"),
             loop=SimpleNamespace(_mcp_project_dir_value=tmp_path, tool_registry=None),
         ),
         control=SimpleNamespace(

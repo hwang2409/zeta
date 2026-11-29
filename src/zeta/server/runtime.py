@@ -58,7 +58,7 @@ from ..telemetry import Telemetry
 from ..tools._shared.background_task_types import BackgroundTaskNotice
 from ..tools._shared.run_work import background_task_row
 from .protocol import EventDescriptor
-from .session_visibility import cwd_project
+from .session_visibility import ReadScope
 
 BackendFactory = Callable[[str, str | None, Path], tuple[CompletionBackend, str]]
 SessionEventSink = Callable[[str, StreamEvent], None]
@@ -204,7 +204,8 @@ class _LaunchScopeState(Enum):
 class ServerRuntime:
     """Own the current session and its provider-neutral agent loop."""
 
-    _launch_scope: str | None | _LaunchScopeState = _LaunchScopeState.NOT_CAPTURED
+    # one shared object: sibling() copies the reference
+    _launch_scope: ReadScope | _LaunchScopeState = _LaunchScopeState.NOT_CAPTURED
 
     def __init__(
         self,
@@ -491,7 +492,7 @@ class ServerRuntime:
         if self._launch_scope is _LaunchScopeState.NOT_CAPTURED:
             self._launch_scope = await asyncio.to_thread(self._resolve_launch_scope)
 
-    def _resolve_launch_scope(self) -> str | None | _LaunchScopeState:
+    def _resolve_launch_scope(self) -> ReadScope | _LaunchScopeState:
         """The project identity only: project memory health does not change it."""
         registry = self.manager.project_registry
         if registry is None:
@@ -503,17 +504,21 @@ class ServerRuntime:
                 projects = ()  # no projects/ at all: no project exists, the launch is project-less
             else:
                 projects = registry.list_projects_read_only()
-            return cwd_project(projects, self.cwd)
+            return ReadScope.at_launch(projects, self.cwd)
         except (ProjectRegistryError, OSError, ValueError, StorageFormatError):
             return _LaunchScopeState.UNAVAILABLE
 
     @property
-    def launch_project_id(self) -> str | None:
-        """The captured project ID, or None for a confirmed project-less launch."""
+    def launch_scope(self) -> ReadScope:
         scope = self._launch_scope
         if isinstance(scope, _LaunchScopeState):
             raise ProjectRegistryError("cannot establish the serve launch project")
         return scope
+
+    @property
+    def launch_project_id(self) -> str | None:
+        """The current project ID, or None for a project-less scope."""
+        return self.launch_scope.project_id
 
     def _new_session_project(
         self, session_cwd: Path, provider: str | None, model: str | None

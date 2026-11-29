@@ -82,8 +82,6 @@ def _seed_inbox(registry, tmp_path: Path, project_id: str, session_id: str) -> s
 async def test_project_attention_queue_matches_across_surfaces(tmp_path: Path) -> None:
     project = _seed_slash_fixtures(tmp_path)
     home = tmp_path / "home"
-    # register before serve starts: the serve's read scope is its launch project, captured at start
-    await asyncio.to_thread(ProjectRegistry(home / "projects").create_project, "local", "test", project)
     server = ZetaServer(home=home, cwd=project, port=0, provider="codex")
     reader, writer = await _connect(server)
     predecessors = []
@@ -96,6 +94,7 @@ async def test_project_attention_queue_matches_across_surfaces(tmp_path: Path) -
 
         await rpc("hello", {"protocol_version": "1.0", "client_version": "1.1", "features": ["state_read_v1"]})
         runtime = server.controllers.attached().runtime
+        await asyncio.to_thread(runtime.manager.project_registry.create_project, "local", "test", project)
         session_id = (await rpc("new_session", {"provider": "codex"}))["session"]["session_id"]
         opened = runtime.opened
         project_id = opened.metadata.project_id

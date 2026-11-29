@@ -330,13 +330,17 @@ async def test_idle_history_keeps_launch_scope_after_registry_change(tmp_path: P
         )
         foreign = await asyncio.to_thread(harness.session, replacement.project_id, 1)
         observer = await harness.client()
-        scope = None if projectless else harness.project
-        reply = await read(observer, "out-of-scope", session_id=foreign)
-        assert reply.get("error") == out_of_scope(foreign, scope), "the captured scope does not move"
+        foreign_reply = await read(observer, "foreign", session_id=foreign)
         # a stored session is judged by the registry now: with no project of its own (or a
         # deleted one) it counts as the project its cwd resolves into, the replacement
-        reply = await read(observer, "original-scope", session_id=original)
-        assert reply.get("error") == out_of_scope(original, scope)
+        original_reply = await read(observer, "original", session_id=original)
+        if projectless:
+            # registration: the one move, None -> the project now around the launch cwd
+            assert "result" in foreign_reply and "result" in original_reply, (foreign_reply, original_reply)
+        else:
+            # reassociation: a P scope never moves to Q
+            assert foreign_reply.get("error") == out_of_scope(foreign, harness.project)
+            assert original_reply.get("error") == out_of_scope(original, harness.project)
     finally:
         await close_serve(harness.server, *harness.writers)
 

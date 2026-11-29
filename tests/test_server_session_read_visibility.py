@@ -247,3 +247,54 @@ async def test_resume_with_unresolved_launch_scope_is_unavailable(tmp_path: Path
         assert harness.server.controllers.resident(target) is None
     finally:
         await close_serve(harness.server, *harness.writers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("registration", ["launch_cwd_init", "other_folder_init", "unrelated_registry"])
+async def test_projectless_launch_scope_moves_once_to_the_launch_cwd_project(tmp_path: Path, registration: str) -> None:
+    """rows: project_init of the launch cwd moves the scope None -> P, also for a pair made
+    before it; project_init of another folder Q, or any registration that does not contain
+    the launch cwd, leaves it None."""
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=False)
+    launch = harness.server.controllers.attached().runtime.cwd
+    elsewhere = tmp_path / "elsewhere"
+    q_root = tmp_path / "q"
+    for folder in (elsewhere, q_root):
+        folder.mkdir()
+    none = await asyncio.to_thread(harness.session, None, 1, cwd=elsewhere)  # in no project, ever
+    try:
+        await harness.server.start()
+        controller = await connect(harness)
+        sibling = await connect(harness)
+        # a second pair, made while the scope is still None
+        assert "result" in await sibling.request("pair", "new_session", {}), "sibling pair"
+        assert outcome(await call(controller, "state_session", none, "before")) == "allow"
+        init_features = {"protocol_version": "1.2", "features": [*FEATURES, "project_init_v1"]}
+        if registration == "unrelated_registry":
+            registered = (await asyncio.to_thread(
+                ProjectRegistry(harness.server.home / "projects").create_project, "gamma", "repo", str(q_root.resolve()),
+            )).project_id
+        else:
+            reader, writer = await asyncio.open_unix_connection(str(harness.server.socket_path))
+            harness.writers.append(writer)
+            initializer = ServeClient(reader, writer)
+            assert "result" in await initializer.request("hello", "hello", init_features)
+            folder = launch if registration == "launch_cwd_init" else q_root
+            initialized = await initializer.request("init", "project_init", {"directory": str(folder)})
+            assert "result" in initialized, initialized
+            registered = initialized["result"]["data"]["project_id"]
+        stored = await asyncio.to_thread(harness.session, registered, 1)
+        if registration == "launch_cwd_init":
+            for client, name in ((controller, "controller"), (sibling, "sibling")):
+                for method in ("state_session", "session_history_read"):
+                    reply = await call(client, method, stored, f"{name}-{method}")
+                    assert outcome(reply) == "allow", (name, method, reply)
+            assert (await call(controller, "state_session", none, "after")).get("error") == out_of_scope(none, registered)
+            assert outcome(await call(controller, "resume", stored, "resume")) == "allow"
+        else:
+            for method in ("state_session", "session_history_read", "resume"):
+                reply = await call(controller, method, stored, f"q-{method}")
+                assert reply.get("error") == out_of_scope(stored, None), (method, reply)
+            assert outcome(await call(sibling, "state_session", none, "after")) == "allow"
+    finally:
+        await close_serve(harness.server, *harness.writers)
