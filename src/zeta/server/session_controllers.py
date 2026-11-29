@@ -332,15 +332,25 @@ class SessionControllers:
         self._clear_grace(record)
         grace = _MultiGrace(record.runtime.session_id, release)
         self._multi_graces[record] = grace
-        work: asyncio.Future[None] | None = record.control.reconnect_grace_task
-        if work is None:
-            work = release
-            if record.control.server.approval_reconnect_grace != 0:
-                async def idle_deadline() -> None:
-                    await record.control._grace_deadline()
-                    await asyncio.wait((release,))
+        turn_grace = record.control.reconnect_grace_task
+        work: asyncio.Future[None] = release if turn_grace is None else turn_grace
+        if record.control.server.approval_reconnect_grace != 0:
+            # one deadline from the disconnect: a turn grace that ends early
+            # (its turn finished) leaves the record in the idle grace until then.
+            deadline = asyncio.ensure_future(record.control._grace_deadline())
 
-                work = grace.idle_deadline = asyncio.create_task(idle_deadline())
+            async def idle_deadline() -> None:
+                try:
+                    if turn_grace is not None:
+                        await asyncio.wait((turn_grace,))
+                        if turn_grace.cancelled():
+                            raise asyncio.CancelledError
+                    await deadline
+                    await asyncio.wait((release,))
+                finally:
+                    deadline.cancel()
+
+            work = grace.idle_deadline = asyncio.create_task(idle_deadline())
         work.add_done_callback(lambda done: self._expire_multi_grace(record, grace, done))
 
     def _clear_grace(self, record: SessionController) -> None:
