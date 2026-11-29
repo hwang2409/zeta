@@ -211,10 +211,9 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         self._release_storage_lease = weakref.finalize(
             self, release_later, self._storage_lease.close
         )
+        # Project rules refuse the login home on every surface, so `$HOME` does not move it.
         self.user_home = (
-            (Path(user_home) if user_home is not None else Path.home())
-            .expanduser()
-            .resolve()
+            Path(user_home).expanduser().resolve() if user_home is not None else login_home()
         )
         self.sessions_dir = self.home / "sessions"
         state = project_registry_state or available_project_registry(
