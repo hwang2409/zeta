@@ -221,8 +221,9 @@ async def test_per_spawn_cost_does_not_grow_with_live_children(tmp_path, monkeyp
     assert (early["publishes"], late["publishes"]) == (1.0, 1.0), (early, late)
     assert (early["parses"], late["parses"]) == (1.0, 1.0), (early, late)
     assert late["copies"] <= early["copies"] + 1, f"marker copies per spawn grew: {early} -> {late}"
-    # Parent store fsyncs (its dir and top-level files, not agents/) do not grow with live children.
-    assert early["parent_fsyncs"] == late["parent_fsyncs"], (early, late)
+    # Parent store fsyncs (its dir and top-level files, not agents/): 4 per spawn plus 1 per parent
+    # turn, at 40 and at 390 live children (8.1 before the one-write spawn).
+    assert (early["parent_fsyncs"], late["parent_fsyncs"]) == (4.1, 4.1), (early, late)
     # One batch is one sample; five batches (50 spawns) each side keep one slow turn from deciding.
     early_ms = statistics.median(batch["ms"] for batch in per_spawn[4:9])
     late_ms = statistics.median(batch["ms"] for batch in per_spawn[35:40])
