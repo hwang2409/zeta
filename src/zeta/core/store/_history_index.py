@@ -1142,30 +1142,6 @@ class HistoryIndex:
             self._closed = True
 
 
-class _BranchRows(Sequence[ConversationEntry]):
-    """Resident branch rows plus an unpublished tail, decoded only when indexed,
-    so a catch-up reads O(missed rows) instead of the whole branch."""
-
-    def __init__(
-        self, store: ConversationStore, tail: tuple[ConversationEntry, ...] = ()
-    ) -> None:
-        self._store = store
-        self._refs = store._resident_rows.rows
-        self._tail = tail
-
-    def __len__(self) -> int:
-        return len(self._refs) + len(self._tail)
-
-    def __getitem__(self, index):
-        if isinstance(index, slice):
-            return [self[i] for i in range(len(self))[index]]
-        if index < 0:
-            index += len(self)
-        if index < len(self._refs):
-            return self._store.entry(self._refs[index])
-        return self._tail[index - len(self._refs)]
-
-
 def _rebuild_history_index(store: ConversationStore) -> dict[str, object]:
     if store._read_only:
         observer = type(store)(
@@ -1190,7 +1166,7 @@ def _rebuild_history_index(store: ConversationStore) -> dict[str, object]:
         with writer._append_lock():
             facts = store._history_index_facts()
             rows = store._resident_rows
-            if not store._history_index.catch_up_validated(facts, _BranchRows(store)):
+            if not store._history_index.catch_up_validated(facts, rows.lazy_branch()):
                 store._sync_history_index(rows.stream_rows(rows.rows))
             return facts
     finally:
@@ -1373,16 +1349,10 @@ class HistoryPageStoreMixin:
             prefix_digest=digest.hex(),
         )
         if not self._history_index.available and rebuild_unavailable:
-            # An on-loop append left the index behind the log: append only the
-            # missed rows plus these entries; a fork, repair, or other writer
-            # fails the catch-up checks and falls back to a full rebuild.
-            if self._history_index.catch_up_validated(
-                facts, _BranchRows(self, entries)
-            ):
+            # Append only the rows an on-loop append left out; a fork, repair, or other writer rebuilds.
+            if self._history_index.catch_up_validated(facts, self._resident_rows.lazy_branch(entries)):
                 return
-            self._sync_history_index(
-                self.entry(ref) for ref in self.branch_refs()
-            )
+            self._sync_history_index(self.entry(ref) for ref in self.branch_refs())
         try:
             self._history_index.apply_committed(facts, entries)
         except Exception:  # noqa: BLE001 -- derived state cannot fail authority

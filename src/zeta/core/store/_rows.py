@@ -722,6 +722,11 @@ class ResidentRows:
             self._payload_lru.move_to_end(ref.seq)
         return entry
 
+    def lazy_branch(self, tail: Sequence[ConversationEntry] = ()) -> Sequence[ConversationEntry]:
+        """Branch rows plus an unpublished tail, decoded only when indexed, so a
+        history-index catch-up reads O(missed rows) instead of the whole branch."""
+        return _LazyBranch(self, self.rows, tail)
+
     def stream_rows(
         self, refs: Iterable[RowRef], *, batch: int = 256
     ) -> Iterator[ConversationEntry]:
@@ -801,3 +806,22 @@ class ResidentRows:
                     type=value["type"],
                     data=value["data"],
                 )
+
+
+class _LazyBranch(Sequence[ConversationEntry]):
+    def __init__(
+        self, rows: ResidentRows, refs: list[RowRef], tail: Sequence[ConversationEntry]
+    ) -> None:
+        self._rows, self._refs, self._tail = rows, refs, tail
+
+    def __len__(self) -> int:
+        return len(self._refs) + len(self._tail)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self[i] for i in range(len(self))[index]]
+        if index < 0:
+            index += len(self)
+        if index < len(self._refs):
+            return self._rows.entry(self._refs[index])
+        return self._tail[index - len(self._refs)]
