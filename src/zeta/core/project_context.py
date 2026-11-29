@@ -270,6 +270,29 @@ def _checkout_common_dir(path: Path) -> Path | None:
     return target
 
 
+def _repository_identity(directory: Path) -> Path | None:
+    """Return the Git common dir of the checkout that holds directory, from its `.git` marker."""
+
+    for candidate in (directory, *directory.parents):
+        if _present(candidate / ".git"):
+            return _checkout_common_dir(candidate)
+    return None
+
+
+def repo_agents_ignored_at(project: Project | None, directory: Path) -> bool:
+    """True when project ignores repository AGENTS.md and directory is in the project's own repository.
+
+    A nested repository (a submodule, or a worktree of another repository) is not
+    the project's own, so its AGENTS.md files keep loading.
+    """
+
+    if project is None or project.repo_agents != "ignore" or project.canonical_integration_root is None:
+        return False
+    return _repository_identity(directory) == _repository_identity(
+        Path(project.canonical_integration_root)
+    )
+
+
 def _valid_registry_candidate(
     project: Project | None, discovery: ProjectDiscovery
 ) -> Project | None:
@@ -338,26 +361,9 @@ def associate_project_discovery(
         return discovery
     for attempt in range(_PROJECT_DISCOVERY_BUSY_RETRIES):
         try:
-            project = _valid_registry_candidate(
-                registry.find_for_directory(discovery.cwd), discovery
+            project = resolve_project_context_from_projects(
+                discovery, tuple(registry.list_projects())
             )
-            if project is None and discovery.primary_root is not None:
-                project = _valid_registry_candidate(
-                    registry.find_for_directory(discovery.primary_root), discovery
-                )
-            if project is None and discovery.common_dir is not None:
-                project = next(
-                    (
-                        candidate
-                        for candidate in registry.list_projects()
-                        if _valid_registry_candidate(candidate, discovery) is not None
-                        and _checkout_common_dir(
-                            Path(candidate.canonical_integration_root)
-                        )
-                        == discovery.common_dir
-                    ),
-                    None,
-                )
             if project is None and create and discovery.primary_root is not None:
                 project = _find_or_create_valid_project(
                     registry, discovery.primary_root, discovery
@@ -379,9 +385,16 @@ def discover_project_root(cwd: str | Path | None = None) -> Path | None:
 def initialize_project_for_directory(
     registry: ProjectRegistry, cwd: str | Path
 ) -> Project:
-    """Discover a project root and create or find its registry entry."""
+    """Find cwd's project through the session resolver, creating one if absent."""
 
-    root = discover_project_root(cwd) or Path(cwd).resolve()
+    from .session import login_home  # session imports this module
+
+    discovery = associate_project_discovery(
+        discover_project(cwd, user_home=login_home()), registry
+    )
+    if discovery.project is not None:
+        return discovery.project
+    root = (discovery.primary_root if discovery.eligible else None) or Path(cwd).resolve()
     return registry.find_or_create_for_directory(root)
 
 
@@ -410,7 +423,11 @@ def project_command_view(
             except ProjectRegistryError:
                 pass
         if project is None:
-            project = registry.find_for_directory(cwd)
+            from .session import login_home  # session imports this module
+
+            project = resolve_project_context(
+                discover_project(cwd, user_home=login_home()), registry
+            )
     if project is None:
         return ProjectCommandView(
             None, "unassociated (run /project init to associate this directory)"
@@ -684,39 +701,42 @@ def _walk_up_agents_files(cwd: Path, stop_at: Path) -> list[Path]:
 def resolve_project_context_from_projects(
     discovery: ProjectDiscovery, projects: tuple[Project, ...]
 ) -> Project | None:
-    """Resolve cwd-owned private instructions from one registry snapshot."""
+    """Return the cwd's project; session association and prompt context both use this.
+
+    Order: the project at the exact Git primary root, then a project checkout that
+    shares the Git common dir, then the most-specific project containing cwd (or
+    the primary root, for a linked worktree outside it). A home or filesystem-root
+    project is refused, and a shorter ancestor does not win in its place.
+    """
 
     if not discovery.eligible:
         return None
-    if discovery.primary_root is None:
-        # A directory project: the most-specific root that contains cwd, as find_for_directory picks.
-        return _valid_registry_candidate(
-            most_specific_containing(projects, discovery.cwd), discovery
+    valid = [p for p in projects if _valid_registry_candidate(p, discovery) is not None]
+    if discovery.primary_root is not None:
+        exact = next(
+            (p for p in valid if Path(p.canonical_integration_root) == discovery.primary_root),
+            None,
         )
-    project = next(
-        (
-            candidate
-            for candidate in projects
-            if candidate.canonical_integration_root is not None
-            and Path(candidate.canonical_integration_root) == discovery.primary_root
-            and _valid_registry_candidate(candidate, discovery) is not None
-        ),
-        None,
-    )
-    if project is not None:
-        return project
-    if discovery.common_dir is None:
-        return None
-    return next(
-        (
-            candidate
-            for candidate in projects
-            if _valid_registry_candidate(candidate, discovery) is not None
-            and _checkout_common_dir(Path(candidate.canonical_integration_root))
-            == discovery.common_dir
-        ),
-        None,
-    )
+        if exact is not None:
+            return exact
+    if discovery.common_dir is not None:
+        shared = next(
+            (
+                p
+                for p in valid
+                if _checkout_common_dir(Path(p.canonical_integration_root))
+                == discovery.common_dir
+            ),
+            None,
+        )
+        if shared is not None:
+            return shared
+    for path in (discovery.cwd, discovery.primary_root):
+        if path is not None:
+            project = _valid_registry_candidate(most_specific_containing(projects, path), discovery)
+            if project is not None:
+                return project
+    return None
 
 
 def project_context_projection_for_discovery(
@@ -836,14 +856,16 @@ def project_instructions_editor_command(path: Path) -> tuple[str, ...]:
     return (*shlex.split(configured), str(path))
 
 
+REPO_AGENTS_IGNORED_NOTICE = "warning: repository AGENTS.md files were ignored by project settings"
+
+
 def _instruction_files(
     working_dir: Path,
     stop_at: Path,
     home: Path,
     private_project: Project | None,
-    *,
-    repo_agents_ignored: bool,
-) -> list[Path]:
+) -> tuple[list[Path], bool]:
+    """Return the instruction files and whether project settings dropped any."""
     candidates = _walk_up_agents_files(working_dir, stop_at)
     stop_agents = stop_at / AGENTS_FILENAME
     if _present(stop_agents):
@@ -856,19 +878,26 @@ def _instruction_files(
     seen: set[Path] = set()
     files: list[Path] = []
     home_agents = (home / AGENTS_FILENAME).resolve()
-    if not repo_agents_ignored:
-        for path in candidates:
-            resolved = path.resolve()
-            if resolved != home_agents and resolved not in seen:
-                seen.add(resolved)
-                files.append(resolved)
+    ignored: dict[Path, bool] = {}
+    dropped = False
+    for path in candidates:
+        resolved = path.resolve()
+        if resolved == home_agents or resolved in seen:
+            continue
+        if resolved.parent not in ignored:
+            ignored[resolved.parent] = repo_agents_ignored_at(private_project, resolved.parent)
+        if ignored[resolved.parent]:
+            dropped = True
+            continue
+        seen.add(resolved)
+        files.append(resolved)
     if private_project is not None:
         private_agents = (
             home / "projects" / private_project.project_id / AGENTS_FILENAME
         )
         if _present(private_agents):
             files.append(private_agents.resolve())
-    return files
+    return files, dropped
 
 
 def load_project_context(
@@ -908,13 +937,8 @@ def load_project_context(
     notices: list[str] = []
     if seed_notice is not None:
         notices.append(seed_notice)
-    repo_agents_ignored = (
-        cwd_project is not None and cwd_project.repo_agents == "ignore"
-    )
-    if repo_agents_ignored:
-        notices.append(
-            "warning: repository AGENTS.md files were ignored by project settings"
-        )
+    if repo_agents_ignored_at(cwd_project, working_dir):
+        notices.append(REPO_AGENTS_IGNORED_NOTICE)
     loaded: list[Path] = []
     memory_index: int | None = None
     memory_block: str | None = None
@@ -931,13 +955,9 @@ def load_project_context(
         sections = [identity_fragment.text, runtime_guidance]
         # A private per-project file is outside the repository and is loaded
         # after repository instructions, so it wins on conflicts.
-        deduped = _instruction_files(
-            working_dir,
-            stop_at,
-            home,
-            cwd_project,
-            repo_agents_ignored=repo_agents_ignored,
-        )
+        deduped, dropped = _instruction_files(working_dir, stop_at, home, cwd_project)
+        if dropped and REPO_AGENTS_IGNORED_NOTICE not in notices:
+            notices.append(REPO_AGENTS_IGNORED_NOTICE)
 
         # Only optional walked instructions and project memory consume this
         # budget.  The home identity and append section are mandatory and are
