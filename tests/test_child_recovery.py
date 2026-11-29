@@ -79,7 +79,8 @@ async def test_shutdown_joins_marker_registration_before_suspending(tmp_path, mo
             assert isinstance(lifecycle, LoadedAgentLifecycle)
             assert lifecycle.value["state"] == "suspended"
             assert lifecycle.value["suspension_reason"] == "normal_exit"
-            assert marker["resume"]["account_pins"] == "pending"
+            # The marker is born with its account pins; no later write selects them.
+            assert (marker["resume"]["account_pins"], marker["resume"]["selected_accounts"]) == ("selected", {})
             assert not store.agent_completion_notifications_by_child().get(run_id)
             assert not loop.backend.calls
         finally:
@@ -165,6 +166,80 @@ async def test_recovery_preserves_activated_episode_across_notice_interruption(t
             output = StringIO()
             Console(file=output, width=100).print(render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=notices[0].data)))
             assert "recovered" in output.getvalue()
+        finally:
+            await await_or_fail(loop.close(), what="close recovered runtime")
+
+
+@pytest.mark.asyncio
+async def test_spawned_marker_is_born_with_account_pins_and_recovery_restores_them(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from zeta.core.store._async_writes import (
+        _RegisterAgentChildCommand,
+        _SelectChildAccountsCommand,
+    )
+
+    pins = {"codex": "codex:saved"}
+    calls = []
+
+    class Accounts:
+        def spawn_hold_refusal(self, provider):
+            return None
+
+        def child_snapshot(self, provider):
+            calls.append(("snapshot", provider))
+            return SimpleNamespace(snapshot=lambda: dict(pins), backend_kwargs=lambda provider: {})
+
+        def restore_child_snapshot(self, provider, saved):
+            calls.append(("restore", provider, saved))
+            return SimpleNamespace(snapshot=lambda: dict(saved), backend_kwargs=lambda provider: {})
+
+    running = asyncio.Event()
+
+    async def consume(child, prompt, **kwargs):
+        running.set()
+        await await_or_fail(asyncio.Event().wait(), timeout=60, what="child runs until shutdown")
+
+    monkeypatch.setattr(runner, "consume_child", consume)
+    monkeypatch.setattr(runner, "consume_run", consume)
+    monkeypatch.setattr("zeta.agent.resume_child.resolve_child_backend", lambda loop, model, **kwargs: (loop.backend, None))
+    root = tmp_path / "sessions"
+    with ConversationStore(root, cwd=tmp_path) as store:
+        loop = _loop(store)
+        loop.account_context = Accounts()
+        session_id = store.session_id
+        commit = store._commit_storage_command
+        commands = []
+
+        async def recording_commit(command):
+            commands.append(type(command))
+            if isinstance(command, _RegisterAgentChildCommand):
+                # Pins are taken before the one marker write, not selected after it.
+                assert calls == [("snapshot", "codex")]
+            return await commit(command)
+
+        # test-contract: seam record which marker writes the real spawn commits.
+        monkeypatch.setattr(store, "_commit_storage_command", recording_commit)
+        try:
+            run_id = await await_or_fail(runner.spawn_child(loop, agent_type="general", task="work", cwd=None), what="spawn child")
+            await await_or_fail(running.wait(), what="original child executed")
+        finally:
+            await await_or_fail(loop.close(), what="suspend child")
+        assert _RegisterAgentChildCommand in commands
+        assert _SelectChildAccountsCommand not in commands
+        descriptor = store.agent_children()[run_id]["resume"]
+        assert (descriptor["account_pins"], descriptor["selected_accounts"]) == ("selected", pins)
+
+    running.clear()
+    with ConversationStore(root, session_id=session_id, cwd=tmp_path) as store:
+        loop = _loop(store)
+        loop.account_context = Accounts()
+        try:
+            await await_or_fail(activate_agent_children(loop), what="recover born-selected child")
+            await await_or_fail(running.wait(), what="recovered child executed")
+            assert calls[1:] == [("restore", "codex", pins)]
+            descriptor = store.agent_children()[run_id]["resume"]
+            assert (descriptor["account_pins"], descriptor["selected_accounts"]) == ("selected", pins)
         finally:
             await await_or_fail(loop.close(), what="close recovered runtime")
 
@@ -749,3 +824,61 @@ async def test_failed_progress_save_logs_and_next_interval_saves(tmp_path, monke
             await await_or_fail(asyncio.gather(saver, return_exceptions=True), what="join the progress saver")
         (record,) = [r for r in caplog.records if r.name == "zeta.agent.turn_limit"]
         assert record.levelname == "WARNING" and "disk full" in str(record.exc_info[1]), record
+
+
+@pytest.mark.asyncio
+async def test_crash_after_index_reservation_leaves_an_empty_slot_nothing_lists(tmp_path, monkeypatch):
+    from zeta.core.child_runs import (
+        child_run_rows,
+        read_agent_status,
+        read_child_run_metadata,
+    )
+    from zeta.tui.cards.agent_sync import agent_child_paths
+
+    running = asyncio.Event()
+
+    async def consume(child, prompt, **kwargs):
+        running.set()
+        await await_or_fail(asyncio.Event().wait(), timeout=60, what="child runs until shutdown")
+
+    monkeypatch.setattr(runner, "consume_child", consume)
+    monkeypatch.setattr(runner, "consume_run", consume)
+    monkeypatch.setattr("zeta.agent.resume_child.resolve_child_backend", lambda loop, model, **kwargs: (loop.backend, None))
+    real_store = runner.ConversationStore
+
+    def crash_once(*args, **kwargs):
+        # The index is reserved; the process dies before the child store or marker exists.
+        monkeypatch.setattr(runner, "ConversationStore", real_store)
+        raise OSError("crashed after reserving the child index")
+
+    root = tmp_path / "sessions"
+    with ConversationStore(root, cwd=tmp_path) as store:
+        loop = _loop(store)
+        session_id = store.session_id
+        monkeypatch.setattr(runner, "ConversationStore", crash_once)
+        try:
+            with pytest.raises(OSError, match="crashed after reserving"):
+                await await_or_fail(runner.spawn_child(loop, agent_type="general", task="lost", cwd=None), what="crashed spawn")
+            assert sorted(p.name for p in (store.session_dir / "agents").iterdir()) == ["1"]
+            assert list((store.session_dir / "agents" / "1").iterdir()) == []
+            run_id = await await_or_fail(runner.spawn_child(loop, agent_type="general", task="work", cwd=None), what="next spawn")
+            assert run_id == f"{session_id}:2"
+            await await_or_fail(running.wait(), what="child executed")
+        finally:
+            await await_or_fail(loop.close(), what="suspend child")
+
+    running.clear()
+    with ConversationStore(root, session_id=session_id, cwd=tmp_path) as store:
+        loop = _loop(store)
+        try:
+            await await_or_fail(activate_agent_children(loop), what="recover with an empty slot")
+            await await_or_fail(running.wait(), what="recovered child executed")
+            assert list(store.agent_children()) == [run_id]
+            assert [row["handle"] for row in read_agent_status(store)] == [run_id]
+            assert [row["run_id"] for row in child_run_rows(store)] == [run_id]
+            assert [item[0] for item in read_child_run_metadata(store.directory_fd, store.session_dir, session_id)] == [run_id]
+            assert agent_child_paths(store.session_dir, None) == (store.session_dir / "agents" / "2",)
+            assert list((store.session_dir / "agents" / "1").iterdir()) == []
+            assert store.allocate_agent_index() == 3
+        finally:
+            await await_or_fail(loop.close(), what="close recovered runtime")

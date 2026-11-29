@@ -2213,3 +2213,26 @@ def test_pin_committed_before_final_authority_blocks_quarantine(tmp_path, monkey
     assert (tmp_path / "sessions" / root).is_dir()
     assert not (tmp_path / "session-trash" / "reservations" / f"{root}.json").exists()
     assert result.reasons[0].reason == "pinned"
+
+
+@pytest.mark.parametrize("crash", [False, True])
+def test_empty_reserved_child_slot_does_not_keep_an_old_root(tmp_path, crash):
+    from zeta.core.store import ConversationStore
+
+    manager = _manager(tmp_path)
+    with ExitStack() as stack:
+        root = _create_closed(manager, stack)
+        session_dir = tmp_path / "sessions" / root
+        if crash:
+            # The parent reserved a child index, then died before the child store opened.
+            parent = ConversationStore(tmp_path / "sessions", session_id=root, cwd=tmp_path)
+            try:
+                assert parent.allocate_agent_index() == 1
+            finally:
+                parent.close()
+            assert list((session_dir / "agents" / "1").iterdir()) == []
+        _age_tree(session_dir)
+        lease = stack.enter_context(_opened_lease(tmp_path))
+        planner = _planner(stack, tmp_path, lease, now_ns=time.time_ns)
+        _, reasons = _run_sweep(planner)
+    assert reasons[root] == (True, None)
