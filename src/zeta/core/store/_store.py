@@ -446,7 +446,8 @@ class ConversationStore(
                     # A process-local turn count the file does not hold yet.
                     loaded_children[marker_key] = {**loaded_marker, "turns_used": turns_used}
                     self._dirty_agent_children.add(marker_key)
-        self._agent_counter = agent_state["agent_counter"]
+        # allocate_agent_index raises the counter in memory; the next state write persists it.
+        self._agent_counter = max(self._agent_counter, agent_state["agent_counter"])
         self._agent_children = loaded_children
         self._agent_parent = copy.deepcopy(agent_state["agent_parent"])
         self._agent_canceled = copy.deepcopy(agent_state["agent_canceled"])

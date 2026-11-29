@@ -262,10 +262,18 @@ def _authority_memory_reconciliation_reason(
     return None
 
 
+def _empty_child_slot(directory_fd, scan) -> bool:
+    """A reserved agents/<n> that a crash left before the child store opened holds nothing."""
+    with scan.iter_entries(directory_fd) as entries:
+        return next(entries, None) is None
+
+
 def _authority_store_reason(flight: _InFlight, scan: _ClosureBudget) -> str | None:
     """Store-local blockers; also folds the root header time into activity."""
     for comps in flight.store_dirs:
         with _descend(flight.root_fd, comps) as dfd:
+            if comps and _empty_child_slot(dfd, scan):
+                continue
             pending = _read_json(dfd, _PENDING_LINK_NAME, scan)
             if pending is not None:
                 if not valid_pending_link(pending):
