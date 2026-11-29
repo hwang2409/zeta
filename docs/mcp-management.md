@@ -66,7 +66,7 @@ tool count, and one of these states:
 
 Use arrow keys (or `j`/`k`) to select, Enter for redacted details, `a` to add,
 `e` to enable/disable, `t` to test, `l`/`o` to login/logout, `d` to remove, `T`
-to trust a project command, and Escape to close. Secret values in add flows are
+to trust a project server, and Escape to close. Secret values in add flows are
 environment references, for example `API_KEY ← $LINEAR_API_KEY`; the manager
 does not ask for a raw token.
 
@@ -78,12 +78,24 @@ time the manager opens (or when MCP is reconnected).
 
 ## Trust and credentials
 
-Project HTTP definitions do not execute local programs. Project `stdio`
-definitions are pending until explicitly trusted. Trust is stored in the local
+Project definitions of every transport (`stdio` and HTTP) are pending until
+explicitly trusted: a pending server is listed as `pending trust (run /mcp
+trust <name>)` (`zeta mcp list` prints `(run zeta mcp trust <name>)`) and is
+never started or connected. Test of a pending server makes no network request
+and returns status `untrusted` with `trust the server definition first (zeta
+mcp trust <name>)` as the detail (`zeta mcp test` prints that result and exits
+0). Login (`zeta mcp login`, `/mcp auth`, manager `l`, serve `mcp_auth_start`)
+and reconnect of a pending server fail with that same text before any network
+request. Trust is stored in the local
 user state and is keyed by both the checkout path and a fingerprint of command,
 arguments, environment references, URL, headers, auth, and client settings.
 Changing any of those fields invalidates trust. A cloned checkout therefore
-cannot inherit permission to execute project commands.
+cannot inherit permission to execute project commands or to send requests to
+project URLs. The trust file stores only SHA-256 digests, never header values.
+
+A `.zeta` directory that is itself a zeta home (the active home, `ZETA_HOME`,
+or `~/.zeta`) is never read as a project overlay, so a session started in
+`$HOME` loads `~/.zeta/mcp.json` once, as user scope.
 
 Management output redacts literal environment values, headers, bearer tokens,
 client secrets, and URL credentials/query values. Environment references remain

@@ -1146,6 +1146,8 @@ def _main(argv: list[str] | None = None) -> int:
                     if value.name == args.name and value.scope == args.scope
                 )
                 print(json.dumps(item.as_json(), sort_keys=True))
+                if item.status == "pending trust":
+                    print(f"pending trust: run zeta mcp trust {args.name}", file=sys.stderr)
                 return 0
             if args.mcp_action == "list":
                 view = asyncio.run(service.refresh_credentials())
@@ -1159,6 +1161,11 @@ def _main(argv: list[str] | None = None) -> int:
                     if args.json
                     else "\n".join(
                         f"{item['name']}\t{item['scope']}\t{item['status']}"
+                        + (
+                            f"\t(run zeta mcp trust {item['name']})"
+                            if item["status"] == "pending trust"
+                            else ""
+                        )
                         for item in values
                     )
                 )
