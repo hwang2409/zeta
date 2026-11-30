@@ -677,8 +677,9 @@ or `state_background_tasks` with a `session_id`, and the writes by id
 `rename_session`, `delete_session`, and `repair_transcript` (refused with the
 same error, before they change anything; no resident exemption).
 `delete_session` still deletes a session whose `meta.json` bytes are corrupt
-(not JSON, not an object, or without a string `cwd`), because its project
-cannot be known and cleanup must stay possible. A `meta.json` that is readable
+(not JSON, not an object, or without a non-empty string `cwd` and without a
+`project_id` the registry knows), because its project cannot be known and
+cleanup must stay possible. A `meta.json` that is readable
 but fails validation in another way (for example an older version or an id
 mismatch) is checked by its stored `project_id` and `cwd` like any other
 session; a missing `meta.json`, an unreadable session directory, or a newer

@@ -405,8 +405,15 @@ def _rewrite_meta(home: Path, session_id: str, change: str) -> None:
     if change == "bytes":
         path.write_bytes(b"{not json")
         return
-    if change == "no-cwd":
-        value.pop("cwd")
+    if change.startswith(("no-cwd", "empty-cwd")):  # the stored project_id stays unless named
+        if change.startswith("no-cwd"):
+            value.pop("cwd")
+        else:
+            value["cwd"] = ""
+        if change.endswith("no-project"):
+            value.pop("project_id")
+        elif change.endswith("unknown-project"):
+            value["project_id"] = "p_" + "0" * 32
     elif change == "newer":
         value["version"] = 999
     elif change == "older":
@@ -418,7 +425,12 @@ def _rewrite_meta(home: Path, session_id: str, change: str) -> None:
 
 DELETE_META = {  # (stored project, meta.json change) -> outcome of delete_session
     "corrupt-bytes-other": ("other", "bytes", "deleted"),
-    "no-cwd-other": ("other", "no-cwd", "deleted"),
+    "no-cwd-no-project": ("other", "no-cwd-no-project", "deleted"),
+    "no-cwd-unknown-project": ("other", "no-cwd-unknown-project", "deleted"),
+    "no-cwd-with-project-other": ("other", "no-cwd", "session_out_of_scope"),
+    "no-cwd-with-project-same": ("same", "no-cwd", "deleted"),
+    "empty-cwd-with-project-other": ("other", "empty-cwd", "session_out_of_scope"),
+    "empty-cwd-with-project-same": ("same", "empty-cwd", "deleted"),
     "older-other": ("other", "older", "session_out_of_scope"),
     "older-same": ("same", "older", "deleted"),
     "id-mismatch-other": ("other", "id-mismatch", "session_out_of_scope"),
@@ -434,7 +446,8 @@ DELETE_META = {  # (stored project, meta.json change) -> outcome of delete_sessi
 @pytest.mark.parametrize("case", list(DELETE_META))
 async def test_delete_exempts_only_corrupt_meta_bytes(tmp_path: Path, case: str) -> None:
     """delete_session skips the check only for meta.json bytes that hold no project (not
-    JSON, not an object, no cwd); a readable cwd is checked, and a missing meta.json, an
+    JSON, not an object, no cwd and no registered project_id); a readable cwd or a
+    registered project_id is checked, and a missing meta.json, an
     unreadable directory, or a newer version is refused and nothing is deleted."""
     stored, change, want = DELETE_META[case]
     harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
@@ -531,3 +544,4 @@ async def test_resume_rechecks_when_the_grace_ends_after_the_resident_exemption(
     finally:
         expire.set()
         await close_serve(harness.server, *harness.writers)
+

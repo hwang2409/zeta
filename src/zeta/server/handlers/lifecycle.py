@@ -430,6 +430,11 @@ async def _resume_reopen(
             )
             if incoming is None:
                 await controller.control._terminate_pending_approvals()
+            if exempt and not multi and self.server.controllers.resident(session_id) is None:
+                # defensive: the lease would not refuse this reopen (a lease held in this
+                # process is shared), so a record that left residency during the awaits
+                # above is checked as stored once more
+                await require_stored_visible(controller.runtime, session_id)
             runtime = (incoming.control if incoming is not None else controller.control).runtime
             if unhealthy_same_session:
                 try:
