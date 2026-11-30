@@ -11,10 +11,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from ...core.session_execution import SessionOwnedError
-from ...core.session_files import (
-    SessionIdAmbiguousError,
-    SessionNotFoundError,
-)
+from ...core.session_files import SessionIdAmbiguousError, SessionNotFoundError
 from ...mcp.config import (
     MCPServerConfig,
     home_config_path,
@@ -299,7 +296,7 @@ async def _resume(
         previous_session_id = state.metadata.session_id if state is not None else None
         commands = host_commands(self, params)
         park = "session_park" in self.features
-        session_id = await _resolve_session_id(self, params, controller)
+        session_id, exempt = await _resolve_session_id(self, params, controller)
         if self.server.controllers.controller_mode == "multi":
             resident = await _multi_resident(self, params, session_id, controller)
         else:
@@ -314,7 +311,8 @@ async def _resume(
     if resident is not None:
         return await _resume_resident(self, session_id, resident, bindings, commands, controller)
     return await _resume_reopen(
-        self, params, session_id, bindings, commands, park, previous_session_id, controller
+        self, params, session_id, bindings, commands, park, previous_session_id, controller,
+        exempt=exempt,
     )
 
 
@@ -404,10 +402,19 @@ async def _resume_reopen(
     park: bool,
     previous_session_id: str | None,
     controller: SessionUse | SessionController,
+    *,
+    exempt: bool = False,
 ) -> dict[str, object]:
-    """Open the session from disk, in place or in a new pair."""
+    """Open the session from disk, in place or in a new pair. ``exempt``: it passed
+    visibility only as resident; if it is no longer resident (its grace ended, or its
+    unhealthy pair was closed), it opens from disk and is checked as stored."""
     acquisition = None
     multi = self.server.controllers.controller_mode == "multi"
+    if exempt:
+        await self.server.controllers.wait_closed(session_id)
+        if self.server.controllers.resident(session_id) is None:
+            # before the swap, so a refusal still changes nothing
+            await require_stored_visible(controller.runtime, session_id)
     try:
         async with _session_swap(self, park, controller, session_id) as (incoming, leaving):
             if not multi:
@@ -531,14 +538,15 @@ async def _resume_live_or_parked(
 
 async def _resolve_session_id(
     self, params: dict[str, Any], controller: SessionUse | SessionController
-) -> str:
-    """The full id of a session this connection may resume; checked before any swap,
-    reservation, or lease, so a refusal changes nothing."""
+) -> tuple[str, bool]:
+    """The full id of a session this connection may resume, and whether it passed only
+    by the resident exemption; checked before any swap, reservation, or lease, so a
+    refusal changes nothing."""
     session_id = validation.required_string(params, "session_id")
     resolved = await _resolve_id(controller, session_id)
     resident = self.server.controllers.resident(resolved) is not None
     await require_stored_visible(controller.runtime, resolved, resident=resident)
-    return resolved
+    return resolved, resident
 
 
 async def _resolve_id(controller: SessionUse | SessionController, session_id: str) -> str:

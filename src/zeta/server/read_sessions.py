@@ -150,7 +150,8 @@ def read_session_page(home, method, params, fits, active, *, collection=None, de
     """``scope`` and ``registry`` are required for a ``session_id`` select."""
     sessions = collection is None and not detail
     collection, select, status, (stamp, identity), start, limit = _parse(method, params, collection, detail)
-    assert sessions or select is None or scope is not None
+    if not sessions and select is not None and scope is None:
+        raise ValueError("a session_id select needs the read scope")
     total = 1000 if detail else None
     room = page_room(start, limit, total)
     root = home / "sessions"

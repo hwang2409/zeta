@@ -6,6 +6,7 @@ The scope of every connection is serve's launch scope; see ``zeta.server.session
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 from pathlib import Path
@@ -20,7 +21,9 @@ from tests.test_server_session_read import Harness, out_of_scope
 from zeta.core.session_execution import execution_owner_state
 from zeta.core.session_files import child_directory, session_root
 from zeta.project_registry import ProjectRegistry
+from zeta.server.handlers import lifecycle
 from zeta.server.session_controllers import _MultiGrace
+from zeta.server.session_visibility import require_stored_visible
 
 FEATURES = [
     "serve_observers", "session_history_read_v1", "state_read_v1", "session_cwd",
@@ -28,11 +31,11 @@ FEATURES = [
 ]
 
 
-async def connect(harness: Harness, *, role: str = "controller") -> ServeClient:
+async def connect(harness: Harness, *, role: str = "controller", features: list[str] = FEATURES) -> ServeClient:
     reader, writer = await asyncio.open_unix_connection(str(harness.server.socket_path), limit=2 * 1024 * 1024)
     harness.writers.append(writer)
     client = ServeClient(reader, writer)
-    hello = {"protocol_version": "1.2", "features": FEATURES}
+    hello = {"protocol_version": "1.2", "features": features}
     if role == "observer":
         hello["role"] = "observer"
     reply = await client.request("hello", "hello", hello)
@@ -141,18 +144,30 @@ def _snapshot(home: Path, session_id: str) -> list[tuple[str, int, int]]:
     return sorted(entries)
 
 
+SINGLE = ["serve_observers", "session_history_read_v1", "state_read_v1", "session_cwd"]
+CONTROLLER_MODES = {
+    "multi": FEATURES,
+    "single-plain": SINGLE,
+    "single-resume_attach": [*SINGLE, "resume_attach"],
+    "single-resume_attach-session_park": [*SINGLE, "resume_attach", "session_park"],
+}
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", list(CONTROLLER_MODES))
 @pytest.mark.parametrize("attached", [False, True], ids=["idle", "attached"])
-async def test_refused_resume_has_no_side_effect(tmp_path: Path, attached: bool) -> None:
+async def test_refused_resume_has_no_side_effect(tmp_path: Path, attached: bool, mode: str) -> None:
     harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
     same = await asyncio.to_thread(harness.session, harness.project, 1)
     other = await asyncio.to_thread(harness.session, harness.other_project, 1)
     try:
         await harness.server.start()
-        controller = await connect(harness)
+        controller = await connect(harness, features=CONTROLLER_MODES[mode])
+        assert (harness.server.controllers.controller_mode == "multi") == (mode == "multi")
         if attached:
             assert "result" in await controller.request("attach", "resume", {"session_id": same})
         record = harness.server.controllers.resident(same) if attached else None
+        runtime = None if mode == "multi" else harness.server.controllers.attached().runtime
         before = await asyncio.to_thread(_snapshot, harness.server.home, other)
         sessions_before = sorted(os.listdir(harness.server.home / "sessions"))
         reply = await controller.request("refused", "resume", {"session_id": other})
@@ -164,6 +179,9 @@ async def test_refused_resume_has_no_side_effect(tmp_path: Path, attached: bool)
         assert harness.server.controllers.resident(other) is None
         if attached:
             assert harness.server.controllers.resident(same) is record, "the attached session stays"
+        if runtime is not None:
+            assert harness.server.controllers.attached().runtime is runtime, "no swap"
+            assert harness.server.parking.get(same) is None, "nothing parked"
         status = (await controller.request("status", "status", {}))["result"]
         assert (status.get("session") or {}).get("session_id") == (same if attached else None)
     finally:
@@ -375,4 +393,141 @@ async def test_writes_by_id_are_refused_exactly_when_state_session_is(tmp_path: 
                 assert "result" not in reply, name
                 assert await asyncio.to_thread(_files, harness.server.home, session_id) == before, name
     finally:
+        await close_serve(harness.server, *harness.writers)
+
+
+def _rewrite_meta(home: Path, session_id: str, change: str) -> None:
+    path = home / "sessions" / session_id / "meta.json"
+    value = json.loads(path.read_text())
+    if change == "missing":
+        path.unlink()
+        return
+    if change == "bytes":
+        path.write_bytes(b"{not json")
+        return
+    if change == "no-cwd":
+        value.pop("cwd")
+    elif change == "newer":
+        value["version"] = 999
+    elif change == "older":
+        value["version"] = 0
+    elif change == "id-mismatch":
+        value["session_id"] = "f" * 32
+    path.write_text(json.dumps(value))
+
+
+DELETE_META = {  # (stored project, meta.json change) -> outcome of delete_session
+    "corrupt-bytes-other": ("other", "bytes", "deleted"),
+    "no-cwd-other": ("other", "no-cwd", "deleted"),
+    "older-other": ("other", "older", "session_out_of_scope"),
+    "older-same": ("same", "older", "deleted"),
+    "id-mismatch-other": ("other", "id-mismatch", "session_out_of_scope"),
+    "id-mismatch-same": ("same", "id-mismatch", "deleted"),
+    "newer-same": ("same", "newer", "state_unavailable"),
+    "newer-other": ("other", "newer", "state_unavailable"),
+    "missing-same": ("same", "missing", "state_unavailable"),
+    "unreadable-dir-same": ("same", "unreadable", "state_unavailable"),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", list(DELETE_META))
+async def test_delete_exempts_only_corrupt_meta_bytes(tmp_path: Path, case: str) -> None:
+    """delete_session skips the check only for meta.json bytes that hold no project (not
+    JSON, not an object, no cwd); a readable cwd is checked, and a missing meta.json, an
+    unreadable directory, or a newer version is refused and nothing is deleted."""
+    stored, change, want = DELETE_META[case]
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
+    project = harness.project if stored == "same" else harness.other_project
+    target = await asyncio.to_thread(harness.session, project, 1)
+    directory = harness.server.home / "sessions" / target
+    if change == "unreadable":
+        await asyncio.to_thread(os.chmod, directory, 0)
+    else:
+        await asyncio.to_thread(_rewrite_meta, harness.server.home, target, change)
+    try:
+        await harness.server.start()
+        controller = await connect(harness)
+        if change == "newer":
+            resumed = await controller.request("resume", "resume", {"session_id": target})
+            assert resumed.get("error", {}).get("code") == -32005, resumed
+        reply = await controller.request("delete", "delete_session", {"session_id": target})
+        exists = await asyncio.to_thread(directory.exists)
+        if want == "deleted":
+            assert reply.get("result") == {"session_id": target}, reply
+            assert not exists
+        elif want == "session_out_of_scope":
+            assert reply.get("error") == out_of_scope(target, harness.project), reply
+            assert exists
+        else:
+            assert reply.get("error", {}).get("code") == -32005, reply
+            assert reply["error"]["data"]["code"] == "state_unavailable"
+            assert exists
+    finally:
+        if change == "unreadable":
+            await asyncio.to_thread(os.chmod, directory, 0o700)
+        await close_serve(harness.server, *harness.writers)
+
+
+@pytest.mark.asyncio
+async def test_repair_with_a_malformed_id_is_invalid_params(tmp_path: Path) -> None:
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
+    try:
+        await harness.server.start()
+        controller = await connect(harness)
+        reply = await controller.request("repair", "repair_transcript", {"session_id": "../x", "confirm": True})
+        assert reply.get("error", {}).get("code") == -32602, reply
+        assert reply["error"].get("data", {}).get("code") != "state_unavailable", reply
+        assert "invalid session id" in reply["error"]["message"]
+    finally:
+        await close_serve(harness.server, *harness.writers)
+
+
+@pytest.mark.asyncio
+async def test_resume_rechecks_when_the_grace_ends_after_the_resident_exemption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The resident exemption is decided before the resume waits; a grace that ends in
+    between leaves a stored session only, which is checked again before it opens."""
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
+    q_root = tmp_path / "q"
+    q_root.mkdir()
+    await asyncio.to_thread(
+        ProjectRegistry(harness.server.home / "projects").create_project, "gamma", "repo", str(q_root.resolve()),
+    )
+    expire = asyncio.Event()
+
+    async def held_deadline() -> None:
+        await await_or_fail(expire.wait(), what="grace deadline", timeout=60)
+
+    try:
+        await harness.server.start()
+        owner = await connect(harness)
+        created = await owner.request("new", "new_session", {"cwd": str(q_root)})
+        created_id = created["result"]["session"]["session_id"]
+        record = harness.server.controllers.resident(created_id)
+        assert record is not None
+        # test-contract: seam an event in place of the wall-clock grace deadline.
+        monkeypatch.setattr(record.control, "_grace_deadline", held_deadline)
+        await await_or_fail(owner.close(), what="drop the controller")
+        await _until(lambda: isinstance(harness.server.controllers.owner_of(record), _MultiGrace), "idle grace")
+        exempted = []
+
+        async def grace_ends_after_check(runtime, session_id, *, resident=False, **kwargs):
+            await require_stored_visible(runtime, session_id, resident=resident, **kwargs)
+            if resident and not exempted:
+                exempted.append(session_id)
+                expire.set()
+                await _until(lambda: record.closing, "grace expiry starts retirement")
+                await harness.server.controllers.wait_closed(session_id)
+
+        # test-contract: seam end the grace right after the resident exemption is granted.
+        monkeypatch.setattr(lifecycle, "require_stored_visible", grace_ends_after_check)
+        late = await connect(harness)
+        reply = await late.request("late", "resume", {"session_id": created_id})
+        assert exempted == [created_id], "the exemption was used"
+        assert reply.get("error") == out_of_scope(created_id, harness.project), reply
+        assert harness.server.controllers.resident(created_id) is None
+    finally:
+        expire.set()
         await close_serve(harness.server, *harness.writers)

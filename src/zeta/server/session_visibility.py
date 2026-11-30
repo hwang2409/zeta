@@ -19,16 +19,19 @@ from __future__ import annotations
 import asyncio
 import os
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..core.checkpoints import ConversationIntegrityError, load_session_json
 from ..core.project_context import (
     ProjectDiscovery,
     discover_project,
     resolve_project_context_from_projects,
 )
 from ..core.session import SessionError, SessionNotFoundError, login_home
+from ..core.session_files import child_directory, read_session_file, session_root
+from ..core.session_metadata import META_VERSION
 from ..project_registry import Project, ProjectRegistry, ProjectRegistryError
 from .protocol import ErrorDescriptor, ProtocolError, resource_error
 
@@ -59,7 +62,8 @@ class ReadScope:
         """The scope against the current registry: the one None -> P move happens here."""
         launch = self._launch
         found = None if launch is None else resolve_project_context_from_projects(launch, tuple(projects))
-        if found is not None and os.path.realpath(found.canonical_integration_root or "") == os.path.realpath(launch.cwd):
+        root = None if found is None else found.canonical_integration_root
+        if root is not None and os.path.realpath(root) == os.path.realpath(launch.cwd):
             with self._lock:
                 if self._launch is not None:
                     self._project_id, self._launch = found.project_id, None
@@ -105,22 +109,51 @@ def require_visible(
 ) -> None:
     """``resident``: the exemption above, for this session only. The error names the
     scope, never the session's project, so it does not disclose it."""
-    if resident:
-        return
+    if not resident:
+        _require_visible(scope, registry, metadata.session_id, metadata.project_id, metadata.cwd)
+
+
+def _require_visible(
+    scope: ReadScope, registry: ProjectRegistry | None, session_id: str, project_id: str | None, cwd: str,
+) -> None:
     try:
         if registry is None:
             raise ProjectRegistryError("no project registry")
         projects = registry.list_projects_read_only()
         scope_id = scope.resolve(projects)
-        project_id = _session_project(projects, metadata.project_id, metadata.cwd)
+        project_id = _session_project(projects, project_id, cwd)
     except (ProjectRegistryError, OSError, ValueError):
         raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from None
     if project_id != scope_id:
         descriptor = ErrorDescriptor.SESSION_OUT_OF_SCOPE
         raise ProtocolError(descriptor, descriptor.meaning, {
-            "reason": descriptor.data_code, "session_id": metadata.session_id,
+            "reason": descriptor.data_code, "session_id": session_id,
             "scope_project_id": scope_id,
         })
+
+
+def _unvalidated_fields(sessions_dir: Path, session_id: str) -> tuple[str | None, str] | None:
+    """The stored ``(project_id, cwd)`` of a meta.json that failed validation, or None when
+    its bytes are corrupt (not JSON, not an object, or no string cwd). Raise
+    ``state_unavailable`` when the file cannot be read or is a newer format."""
+    try:
+        with session_root(sessions_dir) as root_fd, child_directory(root_fd, session_id) as directory_fd:
+            data = read_session_file(directory_fd, "meta.json")
+    except (OSError, SessionError):  # missing meta.json included: it may still be being created
+        raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from None
+    try:
+        value = load_session_json(data)
+    except ConversationIntegrityError:
+        return None
+    if not isinstance(value, Mapping):
+        return None
+    version = value.get("version")
+    if type(version) is int and version > META_VERSION:
+        raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE)
+    cwd, project_id = value.get("cwd"), value.get("project_id")
+    if not isinstance(cwd, str) or not cwd:
+        return None
+    return (project_id if isinstance(project_id, str) else None), cwd
 
 
 async def require_stored_visible(
@@ -128,8 +161,10 @@ async def require_stored_visible(
 ) -> None:
     """The check for one stored session by full id, off the event loop: resume and the
     writes by id (rename, delete, repair) call it before they change anything.
-    ``corrupt_ok``: a meta.json that cannot be parsed passes, so delete can still clean up
-    a corrupt session (its project cannot be known)."""
+    ``corrupt_ok``: delete can still clean up a corrupt session. Only a meta.json whose
+    bytes are corrupt passes (its project cannot be known); one that fails validation but
+    still holds a cwd is checked by its stored project and cwd, and a missing meta.json,
+    an unreadable directory, or a newer metadata version is refused."""
     scope = read_scope(runtime)
     manager = runtime.manager
     try:
@@ -137,9 +172,12 @@ async def require_stored_visible(
     except SessionNotFoundError as exc:
         raise ProtocolError(ErrorDescriptor.SESSION_NOT_FOUND, str(exc), {"session_id": session_id}) from exc
     except SessionError:
-        if corrupt_ok:
-            return
-        raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from None
+        if not corrupt_ok:
+            raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from None
+        fields = await asyncio.to_thread(_unvalidated_fields, manager.sessions_dir, session_id)
+        if fields is not None:
+            await asyncio.to_thread(_require_visible, scope, manager.project_registry, session_id, *fields)
+        return
     except OSError:
         raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from None
     await asyncio.to_thread(require_visible, scope, manager.project_registry, metadata, resident=resident)

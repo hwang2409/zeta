@@ -649,6 +649,17 @@ matched by its path). A session is visible when that project equals the scope
 (no project equals no project). If startup cannot resolve the scope, or the
 registry cannot be read, these methods return `-32005 state_unavailable`.
 
+The check fails closed. While the project registry (`projects/` under the
+zeta home) cannot be read, every covered method returns `-32005
+state_unavailable` for every session, including sessions of the launch
+project; `list_sessions` and `state_sessions` are not covered and keep working.
+An operator who sees this for every session should check that `projects/` is a
+real directory (not a symlink) owned by the serve user, with no group or other
+permissions (`0700`), and that its project records are readable and valid. A
+failure during a request clears once the registry is readable again. A failure
+while serve resolved its launch scope at startup lasts for the life of that
+serve; restart serve after fixing the registry.
+
 A session outside the scope returns `-32602 session_out_of_scope`; an absent
 session keeps `-32602 session_not_found`. The error data names `session_id`
 and `scope_project_id`, never the session's own project. There is one
@@ -665,8 +676,14 @@ Covered: `session_history_read`, `resume`, `state_session`, `state_agents`
 or `state_background_tasks` with a `session_id`, and the writes by id
 `rename_session`, `delete_session`, and `repair_transcript` (refused with the
 same error, before they change anything; no resident exemption).
-`delete_session` still deletes a session whose `meta.json` cannot be parsed,
-because its project cannot be known and cleanup must stay possible. Not covered yet: the lists
+`delete_session` still deletes a session whose `meta.json` bytes are corrupt
+(not JSON, not an object, or without a string `cwd`), because its project
+cannot be known and cleanup must stay possible. A `meta.json` that is readable
+but fails validation in another way (for example an older version or an id
+mismatch) is checked by its stored `project_id` and `cwd` like any other
+session; a missing `meta.json`, an unreadable session directory, or a newer
+metadata version (which a newer zeta may still own) returns `-32005
+state_unavailable` and deletes nothing. Not covered yet: the lists
 `list_sessions` and `state_sessions` still show every session in the home
 (an open decision), and methods on resident sessions (`session_history`,
 `content_read`, `child_run_*`) are reached only through `resume`.
@@ -684,14 +701,16 @@ must use `data.code`, not the human-readable message, for stale-session
 recovery. A session id prefix must contain at least 4 characters.
 
 `resume` uses the same session visibility rule as `session_history_read`
-(see "Session visibility"). A stored session whose `project_id` differs from
-the connection's read scope returns `-32602` with
+(see "Session visibility"). A stored session whose effective project (its
+registered `project_id`, else the project its stored cwd resolves into; see
+"Session visibility") differs from the connection's read scope returns `-32602` with
 `data` `{"code":"session_out_of_scope","reason":"session_out_of_scope","session_id":"<full id>","scope_project_id":"<scope or null>"}`.
 The check runs before any swap, park, reservation, or lease, so a refused
 `resume` changes nothing. A session that is resident in this serve right now
 (attached, or parked in its reconnect grace) resumes whatever its project. If
 the read scope cannot be resolved, or the session's `meta.json` cannot be read
-or has an unknown version, `resume` returns `-32005 state_unavailable`.
+or uses an unsupported (older or newer) metadata version, `resume` returns
+`-32005 state_unavailable`.
 
 If the prefix matches more than one session, `resume` returns `-32602` with
 `data` shaped as `{"code":"session_id_ambiguous","session_id":"<requested id>","candidates":["<short id>", ...]}`.
