@@ -59,9 +59,9 @@ def _seed_secrets(home):
     }))
 
 
-def _server(home, monkeypatch):
+def _server(home, monkeypatch, cwd=None):
     monkeypatch.setenv("ZETA_ACCOUNT_HOME", str(home))
-    return ZetaServer(home=home, socket_path=short_socket_path(home), ws_port=0,
+    return ZetaServer(home=home, cwd=cwd, socket_path=short_socket_path(home), ws_port=0,
                       ws_discovery=home.parent / "ws.json", provider="codex")
 
 
@@ -71,7 +71,9 @@ async def test_state_home_websocket_secrets(tmp_path, monkeypatch, caplog):
     project, ids = await asyncio.to_thread(seed, home)
     sid = next((home / "sessions").glob("*/meta.json")).parent.name
     _seed_secrets(home)
-    server = _server(home, monkeypatch)
+    # launch in the seeded session's project, so state_session may read it (session visibility)
+    (home / "repo-0").mkdir()
+    server = _server(home, monkeypatch, cwd=home / "repo-0")
     await await_or_fail(server.start(), what="serve start")
     try:
         before = state_stat(home)

@@ -9,7 +9,7 @@ from tests.support.owned import await_or_fail
 from tests.support.replay_transport import (
     ReplayClient,
     Transport,
-    connect_replay,
+    connect_peer,
     negotiate,
     replay_server,
 )
@@ -61,9 +61,12 @@ async def test_acquisition_owner_table(
     expire = asyncio.Event()
     await await_or_fail(server.start(), what="start acquisition server")
 
+    peers = []
+
     async def connect() -> ReplayClient:
-        client = await await_or_fail(connect_replay(server, transport), what="acquisition socket")
+        client, peer = await await_or_fail(connect_peer(server, transport), what="acquisition socket")
         clients.append(client)
+        peers.append(peer)
         return client
 
     try:
@@ -83,7 +86,7 @@ async def test_acquisition_owner_table(
             record = server.controllers.resident(target)
             # test-contract: seam locate the target control to gate its next await.
             assert record is not None
-            peer = server.connections.clients()[0]
+            peer = peers[0]
             disconnected = asyncio.Event()
             unregister = server.connections.unregister
 
@@ -118,7 +121,7 @@ async def test_acquisition_owner_table(
         if interrupt is not None:
             # test-contract: seam locate the target control to gate its next await.
             assert record is not None
-            await _cancel_and_retry(server, connect, contender, record, target, interrupt, monkeypatch)
+            await _cancel_and_retry(server, connect, contender, peers[1], record, target, interrupt, monkeypatch)
             return
 
         if route == "hello":
@@ -159,8 +162,7 @@ async def test_acquisition_owner_table(
         await await_or_fail(server.close(), what="close acquisition server")
 
 
-async def _cancel_and_retry(server, connect, contender, record, target, interrupt, monkeypatch) -> None:
-    peer = server.connections.clients()[0]
+async def _cancel_and_retry(server, connect, contender, peer, record, target, interrupt, monkeypatch) -> None:
     entered, release, settled = asyncio.Event(), asyncio.Event(), asyncio.Event()
     seam = ServerRuntime if interrupt == "resume_session" else record.control
     original = getattr(seam, interrupt)

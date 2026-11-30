@@ -30,6 +30,7 @@ from ..read_page import InvalidParams, Key, page_result, page_room, resume
 from ..tools._shared.process import read_background_task_records
 from .protocol import ErrorDescriptor, ProtocolError
 from .read_catalog import validated_state_read
+from .session_visibility import ListedSessions, require_visible
 
 _SESSION_STATES = {"idle", "running", "approval", "failed", "unknown"}
 _AGENT_STATES = {"running", "idle", "waiting", "finished", "failed", "cancelled", "unknown"}
@@ -72,7 +73,8 @@ def _session_status(session_id, fd, active):
     return "unknown" if owner[0] in {"serve", "tui"} else "running"
 
 
-def _session_row(metadata, fd, status, updated_ns, root, epoch):
+def _session_row(metadata, fd, status, updated_ns, root, epoch, listed=None):
+    """``listed``: the list's ``ListedSessions`` when the row carries ``in_scope``."""
     session_id = metadata.session_id
     stored, action_required = session_attention_counts(root, metadata, epoch)
     return {
@@ -82,6 +84,7 @@ def _session_row(metadata, fd, status, updated_ns, root, epoch):
         "status": status, "child_count": len(child_run_directories(fd)),
         "background_count": len(read_background_task_records(fd)), "bytes": _size(fd),
         "attention_count": stored, "attention_open": action_required,
+        **({"in_scope": listed.in_scope(metadata)} if listed is not None else {}),
     }
 
 
@@ -145,12 +148,21 @@ def _parse(method, params, collection, detail):
     return collection, select, status, fields, start, limit
 
 
-def read_session_page(home, method, params, fits, active, *, collection=None, detail=False):
+def read_session_page(
+    home, method, params, fits, active, *, collection=None, detail=False, scope=None, registry=None, in_scope=False,
+):
+    """``scope`` and ``registry`` are required for a ``session_id`` select. ``in_scope``: the
+    session list adds that flag to each row, from ``scope`` (None: unresolved, unknown)."""
     sessions = collection is None and not detail
     collection, select, status, (stamp, identity), start, limit = _parse(method, params, collection, detail)
+    if not sessions and select is not None and scope is None:
+        raise ValueError("a session_id select needs the read scope")
     total = 1000 if detail else None
     room = page_room(start, limit, total)
     root = home / "sessions"
+    # Reuse the registry snapshot and cwd cache even if the storage read retries.
+    listed = ListedSessions.read(registry, scope) if sessions and (in_scope or select is not None) else None
+    annotated = listed if in_scope else None
 
     def generation():
         paths = [home / "storage-format.json", root]
@@ -171,7 +183,7 @@ def read_session_page(home, method, params, fits, active, *, collection=None, de
     def read_sessions(epoch):
         candidates = []
         for item in list_session_metadata_read_only(root):
-            if select is not None and item.project_id != select:
+            if listed is not None and select is not None and not listed.in_project(item, select):
                 continue
             updated = _ns(item.updated_at) or 0
             key = updated + 1, item.session_id
@@ -190,7 +202,7 @@ def read_session_page(home, method, params, fits, active, *, collection=None, de
                             continue
                         if len(rows) == room:
                             return None, rows, True
-                        rows.append(_session_row(item, fd, item_status, updated - 1, root, epoch))
+                        rows.append(_session_row(item, fd, item_status, updated - 1, root, epoch, annotated))
         return None, rows, False
 
     def detail_shape(session, items, cursor):
@@ -206,6 +218,8 @@ def read_session_page(home, method, params, fits, active, *, collection=None, de
                 if detail:
                     raise ProtocolError(ErrorDescriptor.SESSION_NOT_FOUND, "resource not found", {"id": select}) from None
                 metadata = []
+            else:
+                require_visible(scope, registry, metadata[0])
         else:
             metadata = list_session_metadata_read_only(root)
         if not metadata:

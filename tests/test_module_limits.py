@@ -22,8 +22,9 @@ MAX_FILE_LINES = 1508
 # the stored-format gate shared by every persistent writer, and on 2026-11-09
 # for the child-history observer store seam, and on 2026-11-12 to 24 for the
 # core/store delivery-fold seam (_delivery_fold.py owns the notification /
-# prompt / receipt relations as one immutable fold; p08b-2).
-MAX_FILES_PER_DIRECTORY = 24
+# prompt / receipt relations as one immutable fold; p08b-2), and to 25 for the
+# server/session_visibility.py owner (one rule for session reads and resume).
+MAX_FILES_PER_DIRECTORY = 25
 
 
 def test_module_limits() -> None:

@@ -39,9 +39,9 @@ FEATURES = ["serve_observers", "session_history_read_v1", "session_history_backw
 
 
 class Harness:
-    def __init__(self, tmp_path: Path, *, launch_project: bool, registry: bool = True) -> None:
-        cwd = tmp_path / "launch"
-        cwd.mkdir()
+    def __init__(self, tmp_path: Path, *, launch_project: bool, registry: bool = True, cwd: Path | None = None) -> None:
+        cwd = cwd or tmp_path / "launch"
+        cwd.mkdir(parents=True, exist_ok=True)
         self.server = ZetaServer(
             home=tmp_path / "home", cwd=cwd, provider="codex", socket_path=short_socket_path(tmp_path),
             backend_factory=lambda provider, model, home: (FakeBackend([]), model or "offline"),
@@ -55,9 +55,10 @@ class Harness:
         self.project = registry.create_project("alpha", "repo", str(cwd.resolve()) if launch_project else None).project_id
         self.other_project = registry.create_project("beta", "repo").project_id
 
-    def session(self, project_id: str | None, turns: int = 0, *, keep_open: bool = False):
-        opened = self.server.controllers.attached().runtime.manager.create(
-            provider="codex", model="offline", cwd=self.server.controllers.attached().runtime.cwd, project_id=project_id, auto_project=False,
+    def session(self, project_id: str | None, turns: int = 0, *, keep_open: bool = False, cwd: Path | None = None):
+        runtime = self.server.controllers.attached().runtime
+        opened = runtime.manager.create(
+            provider="codex", model="offline", cwd=cwd or runtime.cwd, project_id=project_id, auto_project=False,
         )
         for turn in range(turns):
             append_turn(opened.store, f"turn {turn}")
@@ -79,6 +80,16 @@ class Harness:
         reply = await client.request("hello", "hello", hello)
         assert "session_history_read_v1" in reply["result"]["capabilities"]["features"], reply
         return client
+
+
+def out_of_scope(session_id: str, scope_project_id: str | None) -> dict:
+    return {
+        "code": -32602, "message": "the session belongs to a project outside this connection's read scope",
+        "data": {
+            "code": "session_out_of_scope", "reason": "session_out_of_scope",
+            "session_id": session_id, "scope_project_id": scope_project_id,
+        },
+    }
 
 
 def append_turn(store, text: str) -> None:
@@ -206,7 +217,7 @@ async def test_legacy_inbox_wake_row_reads_back_neutral(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_absent_and_cross_project_sessions_share_one_not_found_and_params_are_bounded(tmp_path: Path) -> None:
+async def test_absent_is_not_found_cross_project_is_out_of_scope_and_params_are_bounded(tmp_path: Path) -> None:
     harness, attached = await start(tmp_path)
     foreign = await asyncio.to_thread(harness.session, harness.other_project, 1)
     target = await asyncio.to_thread(harness.session, harness.project, 1)
@@ -214,10 +225,11 @@ async def test_absent_and_cross_project_sessions_share_one_not_found_and_params_
         observer = await harness.client()
         absent = (await read(observer, "absent", session_id="0" * 32))["error"]
         cross = (await read(observer, "cross", session_id=foreign))["error"]
-        assert absent == cross == {
+        assert absent == {
             "code": -32602, "message": "the requested session does not exist",
             "data": {"code": "session_not_found", "reason": "session_not_found"},
         }
+        assert cross == out_of_scope(foreign, harness.project)
         cursor = (await read(observer, "c", session_id=target, limit=1))["result"]["next_cursor"]
         assert cursor is not None
         invalid = [
@@ -262,18 +274,18 @@ async def test_projectless_sessions_read_each_other_and_never_cross_the_project_
         reply = await read(observer, "same", session_id=target, direction="forward")
         assert "result" in reply, reply
         assert texts(reply["result"]) == [f"turn {n} {kind}" for n in range(2) for kind in ("question", "answer")]
-        assert (await read(observer, "cross", session_id=in_project))["error"] == not_found
+        assert (await read(observer, "cross", session_id=in_project))["error"] == out_of_scope(in_project, None)
         # child sessions are not reachable by id: by its number, its instance id, or its path
         assert (await read(observer, "child-number", session_id="1"))["error"] == not_found
         assert (await read(observer, "child-instance", session_id=f"{target}:1"))["error"] == not_found
         error = (await read(observer, "child-path", session_id=f"{target}/agents/1"))["error"]
         assert (error["code"], error["data"]) == (-32602, {"code": "invalid_params"})
 
-        # a project caller does not see project-less sessions either
-        assert "result" in await (await harness.client(role="controller")).request(
+        # the scope is serve's launch scope: resuming a session of another project is refused
+        refused = await (await harness.client(role="controller")).request(
             "attach-project", "resume", {"session_id": in_project},
         )
-        assert (await read(observer, "reverse", session_id=target))["error"] == not_found
+        assert refused["error"] == out_of_scope(in_project, None)
     finally:
         await close_serve(harness.server, *harness.writers)
 
@@ -283,7 +295,8 @@ async def test_idle_history_reads_only_the_launch_project(tmp_path: Path) -> Non
     harness, _ = await start(tmp_path, attach=False)
     target = await asyncio.to_thread(harness.session, harness.project, 1)
     foreign = await asyncio.to_thread(harness.session, harness.other_project, 1)
-    projectless = await asyncio.to_thread(harness.session, None, 1)
+    # a project-less session counts as the project its cwd resolves into: here none
+    projectless = await asyncio.to_thread(harness.session, None, 1, cwd=tmp_path)
     try:
         observer = await harness.client()
         reply = await read(observer, "same", session_id=target)
@@ -292,8 +305,8 @@ async def test_idle_history_reads_only_the_launch_project(tmp_path: Path) -> Non
         assert harness.server.controllers.attached().runtime.opened is None
         absent = (await read(observer, "absent", session_id="0" * 32))["error"]
         assert (absent["code"], absent["data"]["code"]) == (-32602, "session_not_found")
-        assert (await read(observer, "foreign", session_id=foreign))["error"] == absent
-        assert (await read(observer, "projectless", session_id=projectless))["error"] == absent
+        assert (await read(observer, "foreign", session_id=foreign))["error"] == out_of_scope(foreign, harness.project)
+        assert (await read(observer, "projectless", session_id=projectless))["error"] == out_of_scope(projectless, harness.project)
 
         controller = await harness.client(role="controller")
         created = await controller.request("new", "new_session", {})
@@ -317,12 +330,17 @@ async def test_idle_history_keeps_launch_scope_after_registry_change(tmp_path: P
         )
         foreign = await asyncio.to_thread(harness.session, replacement.project_id, 1)
         observer = await harness.client()
-        reply = await read(observer, "out-of-scope", session_id=foreign)
-        assert "error" in reply, reply
-        assert (reply["error"]["code"], reply["error"]["data"]["code"]) == (-32602, "session_not_found")
-        reply = await read(observer, "original-scope", session_id=original)
-        assert "result" in reply, reply
-        assert texts(reply["result"]) == ["turn 0 question", "turn 0 answer"]
+        foreign_reply = await read(observer, "foreign", session_id=foreign)
+        # a stored session is judged by the registry now: with no project of its own (or a
+        # deleted one) it counts as the project its cwd resolves into, the replacement
+        original_reply = await read(observer, "original", session_id=original)
+        if projectless:
+            # registration: the one move, None -> the project now around the launch cwd
+            assert "result" in foreign_reply and "result" in original_reply, (foreign_reply, original_reply)
+        else:
+            # reassociation: a P scope never moves to Q
+            assert foreign_reply.get("error") == out_of_scope(foreign, harness.project)
+            assert original_reply.get("error") == out_of_scope(original, harness.project)
     finally:
         await close_serve(harness.server, *harness.writers)
 
@@ -356,7 +374,7 @@ async def test_idle_history_reads_projectless_sessions_in_a_fresh_home(tmp_path:
         assert texts(reply["result"]) == [f"turn {n} {kind}" for n in range(2) for kind in ("question", "answer")]
         reply = await read(observer, "late-project", session_id=foreign)
         assert "error" in reply, reply
-        assert (reply["error"]["code"], reply["error"]["data"]["code"]) == (-32602, "session_not_found")
+        assert reply["error"] == out_of_scope(foreign, None)
     finally:
         await close_serve(harness.server, *harness.writers)
 
@@ -475,10 +493,9 @@ async def test_idle_history_read_discards_rows_after_target_reassociation(
     monkeypatch.setattr(session_read, "_page", reassociate_before_page_returns)
     try:
         observer = await harness.client()
-        absent = await read(observer, "absent", session_id="0" * 32)
         reply = await read(observer, "reassociated", session_id=owner.metadata.session_id)
         assert "error" in reply, reply
-        assert reply["error"] == absent["error"]
+        assert reply["error"] == out_of_scope(owner.metadata.session_id, None)
     finally:
         await asyncio.to_thread(owner.store.close)
         await close_serve(harness.server, *harness.writers)
@@ -491,7 +508,7 @@ async def test_history_read_discards_rows_when_the_attachment_changes(
 ) -> None:
     harness, _ = await start(tmp_path, attach=transition == "detach")
     target = await asyncio.to_thread(harness.session, harness.project, 1)
-    foreign = await asyncio.to_thread(harness.session, harness.other_project)
+    other = await asyncio.to_thread(harness.session, harness.project)
     gate = GatedRead(monkeypatch)
     pending = None
     try:
@@ -500,7 +517,7 @@ async def test_history_read_discards_rows_when_the_attachment_changes(
         pending = asyncio.create_task(read(observer, "held", session_id=target))
         await gate.wait_entered()
         if transition != "detach":
-            attached = await controller.request("attach", "resume", {"session_id": foreign})
+            attached = await controller.request("attach", "resume", {"session_id": other})
             assert "result" in attached, attached
         if transition != "attach":
             # Serve has no detach RPC; exercise the real runtime teardown without closing the socket.
