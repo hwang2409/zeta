@@ -165,13 +165,22 @@ class ListedSessions:
             raise ProjectRegistryError("cannot resolve the directory's project")
         return self._cwds[cwd]
 
-    def in_project(self, metadata: SessionMetadata, project_id: str) -> bool:
-        """A list's ``project_id`` filter: whether the session counts as that project under
-        the rule, or by its stored ``project_id`` when its project cannot be resolved."""
+    def require_project(self, project_id: str) -> None:
+        if self._projects is None:
+            raise ProtocolError(
+                ErrorDescriptor.STATE_READ_UNAVAILABLE, "state unavailable", {"retryable": True},
+            )
+        if not _known(self._projects, project_id):
+            raise ProtocolError(
+                ErrorDescriptor.PROJECT_NOT_FOUND, f"project not found: {project_id}", {"project_id": project_id},
+            )
+
+    def filter_project(self, metadata: SessionMetadata) -> str | None:
+        """The project used for filtering and counts, falling back to the stored id."""
         try:
-            return self.project(metadata) == project_id
+            return self.project(metadata)
         except ProjectRegistryError:
-            return metadata.project_id == project_id
+            return metadata.project_id
 
     def in_scope(self, metadata: SessionMetadata) -> bool | None:
         """Whether the rule lets this connection read the session; None when unknown."""

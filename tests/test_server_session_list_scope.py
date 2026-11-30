@@ -190,3 +190,38 @@ async def test_project_id_filter_matches_the_project_each_session_counts_as(
         assert registry_reads == 1
     finally:
         await close_serve(harness.server, *harness.writers)
+
+
+@pytest.mark.asyncio
+async def test_session_project_filters_reject_unknown_project(tmp_path: Path) -> None:
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
+    project_id = "p_" + "f" * 32
+    try:
+        await harness.server.start()
+        client = await connect(harness)
+        for method in METHODS:
+            reply = await client.request(method, method, {"project_id": project_id})
+            assert reply.get("error") == {
+                "code": -32602,
+                "message": f"project not found: {project_id}",
+                "data": {"code": "project_not_found", "project_id": project_id},
+            }, reply
+    finally:
+        await close_serve(harness.server, *harness.writers)
+
+
+@pytest.mark.asyncio
+async def test_list_projects_counts_sessions_resolved_by_cwd(tmp_path: Path) -> None:
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
+    cwd = harness.server.controllers.attached().runtime.cwd
+    session_id = await asyncio.to_thread(harness.session, None, 1, cwd=cwd)
+    try:
+        await harness.server.start()
+        client = await connect(harness)
+        filtered = await rows(client, "list_sessions", "filtered", project_id=harness.project)
+        assert set(filtered) == {session_id}
+        reply = await client.request("projects", "list_projects", {})
+        counts = {project["id"]: project["session_count"] for project in reply["result"]["projects"]}
+        assert counts[harness.project] == len(filtered)
+    finally:
+        await close_serve(harness.server, *harness.writers)
