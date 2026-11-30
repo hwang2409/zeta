@@ -1,6 +1,7 @@
 import asyncio
 import json
 from types import SimpleNamespace
+from typing import Self
 
 import pytest
 
@@ -300,14 +301,37 @@ async def test_child_history_does_not_inherit_parent_computer_state(tmp_path) ->
         Message(MessageRole.ASSISTANT, [TextContent("child-only content")])
     )
 
+    runtime = SimpleNamespace(
+        session_id=child.session_id,
+        opened=SimpleNamespace(store=child),
+    )
+
+    class Use:
+        is_view = False
+
+        def __init__(self) -> None:
+            self.runtime = runtime
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def transfer_to(self, _completion: object) -> None:
+            return None
+
+    class Controllers:
+        def selected(self, _connection: object, session_id: str) -> Use:
+            assert session_id == child.session_id
+            return Use()
+
+        def require_current(self, *_args: object) -> None:
+            return None
+
     class Connection:
         def __init__(self) -> None:
-            self.server = SimpleNamespace(
-                runtime=SimpleNamespace(
-                    session_id=child.session_id,
-                    opened=SimpleNamespace(store=child),
-                )
-            )
+            self.server = SimpleNamespace(runtime=runtime, controllers=Controllers())
 
         async def close(self) -> None:
             return None
@@ -327,6 +351,7 @@ async def test_child_history_does_not_inherit_parent_computer_state(tmp_path) ->
             connection,
             "child-history",
             {"session_id": child.session_id},
+            None,
         )
         response = json.loads(FrameCodec().response("child-history", result))
     finally:
