@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from evals.computer_macos import run as computer_eval
 from evals.computer_macos.fixture import FixtureServer, trial_state
 from evals.computer_macos.reset import reset
 from evals.computer_macos.run import (
@@ -386,18 +387,26 @@ async def test_timeout_persists_false_terminal_cleanup_evidence(tmp_path: Path, 
     adapter = provider(target["x"], target["y"])
     adapter.provider = EXPECTED_PROVIDER
     adapter.model = EXPECTED_MODEL
-    calls = 0
+    trial_timeout = asyncio.timeout(None)
+    grade_trial = computer_eval.grade_trial
 
-    def timeout_factory(_seconds):
-        nonlocal calls
-        calls += 1
-        return asyncio.timeout(5 if calls == 1 else 0.1)
+    def grade_then_expire(state):
+        grade = grade_trial(state)
+        # Make cancellation due just as trial cleanup starts.
+        trial_timeout.reschedule(asyncio.get_running_loop().time())
+        return grade
 
-    with pytest.raises((RuntimeError, asyncio.TimeoutError)):
+    # test-contract: seam controls when the trial deadline expires.
+    monkeypatch.setattr(computer_eval, "grade_trial", grade_then_expire)
+
+    def timeout_factory(seconds):
+        return trial_timeout if seconds == computer_eval.TRIAL_DEADLINE else asyncio.timeout(seconds)
+
+    with pytest.raises(TimeoutError):
         await pilot(tmp_path, provider_factory=lambda _: adapter, backend_factory=lambda _: backend, fixture_factory=lambda *_: fixture, browser_factory=ProductionBrowser, timeout_factory=timeout_factory)
     artifact = json.loads((tmp_path / "pilot.json").read_text())
     assert process.killed and process.waited and process.returncode is not None
-    assert artifact["status"] in {"failed", "timeout"}
+    assert artifact["status"] == "timeout"
     assert artifact["cleanup"]["owned_browser_state_removed"] is False
     assert artifact["cleanup"]["errors"]
 

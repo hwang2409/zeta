@@ -256,9 +256,9 @@ async def _run_zeta_loop(provider: ProviderAdapter, backend: Any, run_dir: Path)
     registry = ToolRegistry(run_dir, session_store=session, skill_catalog=SkillCatalog.empty(), computer=ComputerUseConfig(enabled=True, default_app_access="allow"), required_tool_names=("computer",))
     registry.computer_backend = backend
     loop = AgentLoop(provider, session, registry=registry, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True, max_turns=8)
-    await loop.activate()
     events: list[Any] = []
     try:
+        await loop.activate()
         async for event in loop.run_turn(TASK, origin=MessageOrigin.USER):
             events.append(event)
             if event.type is StreamEventType.ERROR:
@@ -360,8 +360,16 @@ async def run_trial(
         result = {"trial": trial, "provider": provider.provider, "model": provider.model, "metrics": metrics, "grade": {"trial": trial, "pass": grade["pass"], "clicks": grade["clicks"], "valid_clicks": grade["valid_clicks"]}, "status": "complete"}
     except BaseException as exc:  # noqa: BLE001 - cleanup must run for cancellation and timeout
         failure = exc
-    cleanup = await _cleanup_trial(backend, fixture, browser, ownership)
-    if result is not None:
+    # Trial and pilot deadlines must not cancel cleanup before its own bounds run.
+    cleanup_task = asyncio.create_task(_cleanup_trial(backend, fixture, browser, ownership))
+    while not cleanup_task.done():
+        try:
+            await asyncio.shield(cleanup_task)
+        except asyncio.CancelledError as exc:
+            if failure is None:
+                failure = exc
+    cleanup = cleanup_task.result()
+    if result is not None and failure is None:
         if not all(cleanup[key] for key in ("fixture_dead", "backend_closed", "owned_browser_state_removed")):
             failure = RuntimeError(f"trial cleanup failed: {cleanup}")
             failure.cleanup = cleanup
