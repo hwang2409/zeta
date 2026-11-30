@@ -30,7 +30,14 @@ shipped as designed:
   eligibility rule global + profile + background + `accepts_follow_ups`
   (`src/zeta/config/settings.py:95,102-112,185`,
   `src/zeta/skills/agent_catalog.py:222-226`,
-  `src/zeta/agent/explicit_finish.py:127-135`).
+  `src/zeta/agent/explicit_finish.py:127-135`). `[agents]` settings are read
+  once when a session's root loop is built, so editing `explicit_finish` or
+  `max_depth` takes effect only in a new session or after a restart; live
+  config refresh re-reads skill and agent profile files, not `settings.toml`.
+  profile files apply to the next spawn. a child keeps the eligibility it was
+  spawned with, including after it is resumed
+  (`src/zeta/runtime/composition.py:319,323`, `src/zeta/config/live.py:111-130`,
+  `src/zeta/agent/runner.py:434-443,572`, `src/zeta/agent/resume_child.py:105,148`).
 - the `finish` tool with `status`, `summary`, `head_sha`, and `verdict`, no
   approval, not parallel-safe; other tools are rejected with `child is
   finishing` after acceptance (`src/zeta/tools/finish/__init__.py:36-42,112-134`).
@@ -38,7 +45,8 @@ shipped as designed:
   eligible children (`src/zeta/agent/child_run_owner.py:503-509`,
   `src/zeta/agent/explicit_finish.py:150-168`, `src/zeta/agent/runner.py:577`).
 - `idle` lifecycle state with `idle_since`, the immediate reminder, the
-  10-minute idle nudge with a three-nudge lifetime limit, and `report_status`
+  10-minute idle nudge with a three-nudge limit (but see the per-run
+  difference below), and `report_status`
   and `idle_since` in `agent_status` (`src/zeta/agent/run_consumer.py:35-60,398-452`,
   `src/zeta/agent/explicit_finish.py:36-99`,
   `src/zeta/tools/agent/__init__.py:525-538`).
@@ -56,8 +64,8 @@ differs from the design below:
 
 - **empty summary resends a refused report.** the schema has no
   `minLength`. after a refused `finish`, a call with an empty or missing
-  `summary` resends the refused report; `head_sha` and `verdict` may be
-  overridden (`src/zeta/tools/finish/__init__.py:44-45,57-60,88-104,137-146`).
+  `summary` resends the refused report. `status` must be passed again;
+  `head_sha` and `verdict` may be overridden (`src/zeta/tools/finish/__init__.py:44-45,54-60,73,88-104,137-146`).
   any other blank summary is rejected.
 - **finish waits for pending `ask_parent` answers.** when the store supports
   durable questions, `finish` is refused while a question is pending. the
@@ -77,6 +85,12 @@ differs from the design below:
   accepts it, but `publish_idle` does not send it
   (`src/zeta/core/store/_validation.py:107-110`,
   `src/zeta/agent/conversation_channel.py:370-394`).
+- **the nudge limit is per run, not per lifetime.** the count of reminders
+  and nudges is kept in memory for one `consume_run` call and resets when a
+  recovered child resumes. while `finish` waits for a parent's answer, each
+  10 minutes of waiting also uses one, with no model turn; after three, later
+  idle nudges never fire (`src/zeta/agent/run_consumer.py:175-179,232-237`,
+  `src/zeta/agent/explicit_finish.py:55,81-98`).
 - **the immediate reminder is skipped after a recoverable error turn**
   (`src/zeta/agent/run_consumer.py:289-292,398-405`).
 - **the 3,600-second task safety deadline starts per running-task period.**
@@ -99,7 +113,8 @@ not shipped:
 
 - rollout steps 5-8: the phoebe trial and its metrics are not recorded in
   this repository. no packaged preset sets `explicit_finish`; packaged `run`
-  has not opted in (`src/zeta/agent/presets.py:34`).
+  has not opted in (`RUN_PRESET` at `src/zeta/agent/presets.py:120`
+  leaves the `explicit_finish` default of `false` from `presets.py:34`).
 - three test-plan node ids do not exist under these names. the fence test
   shipped as
   `tests/test_agent.py::test_child_run_owner_serializes_finish_idle_nudge_cancel_and_recovery`
@@ -452,7 +467,10 @@ arguments and successful tool result before entering `finishing`.
   terminal receipt, close questions and markers, and release resources. child
   conversations stay available for inspection, but `agent_send` cannot revive
   them.
-- **restart:** do not rehydrate idle loops in the first version. durable idle
+- **restart:** (superseded: with the `child_recovery` storage feature,
+  restart resumes recoverable children, including idle ones; see
+  [implementation status](#implementation-status).) do not rehydrate idle
+  loops in the first version. durable idle
   state makes the reason visible during recovery, but recovery converts it to a
   canceled terminal result. this avoids pretending process tasks, in-memory
   backends, approvals, and tool leases survived.

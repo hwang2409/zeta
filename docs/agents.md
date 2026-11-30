@@ -27,13 +27,13 @@ Frontmatter fields:
 | `name` | string, required | Profile name; one word without spaces or `/`. |
 | `description` | string, required | Shown to the parent when it chooses an agent type. |
 | `model` | string, parent model | Model for the child. An unknown model logs a warning, and the child uses the parent's model. |
-| `tools` | list or comma-separated string, all tools | Tools the child may use. Claude Code names (`Read`, `Edit`, `Write`, `Bash`, `WebFetch`, `WebSearch`, `TodoWrite`) map to zeta tools. Spawning fails if a listed tool is unavailable. |
+| `tools` | list or comma-separated string, all tools | Tools the child may use. Claude Code names (`Read`, `Edit`, `Write`, `Bash`, `WebFetch`, `WebSearch`, `TodoWrite`) map to zeta tools. Spawning fails if a listed tool is unavailable, or if the list names `agent` while `allow_delegation` is `false`, or names `inbox` or an attention tool. Zeta adds `ask_parent` for children that accept follow-ups and `finish` and `agent_handoff` for explicit-finish children automatically. |
 | `allow_delegation` | bool, `true` | `false` removes the `agent` tool from the child. |
 | `accepts_follow_ups` | bool, `false` | A background child stays available for `agent_send` and receives `ask_parent`. |
 | `explicit_finish` | bool, `false` | The child must call `finish` to complete; see below. |
 | `max_turns` | positive integer, unlimited | Default turn limit for the child. The `agent` call's `max_turns` overrides it. |
 | `max_child_depth` | integer 0-5, inherited | Caps the nesting depth for this child and its descendants. The cap is the lower of this value and the parent's limit. Depth counts from the root session at 0, and an agent can spawn children only while its depth is below the cap. The root limit comes from `[agents].max_depth`: default 3, at most 5. |
-| `requires_cwd` | bool, `false` | The `agent` call must pass `cwd`. Otherwise the child does not inherit the parent's directory, and the call fails. |
+| `requires_cwd` | bool, `false` | The `agent` call must pass `cwd`; without it the call fails instead of inheriting the parent's directory. |
 
 Sources: `src/zeta/skills/agent_catalog.py` (`build_agent`),
 `src/zeta/skills/discovery.py`, `src/zeta/agent/budget.py`, and
@@ -49,10 +49,16 @@ true:
 - the profile has `explicit_finish: true`;
 - the profile has `accepts_follow_ups: true`.
 
+`[agents]` settings are read when a session starts. Editing `explicit_finish`
+or `max_depth` in a running session has no effect until you start a new
+session or restart zeta. Profile files in `agents/` are re-read live and apply
+to the next spawn. A child keeps the eligibility it had when spawned,
+including after it is resumed.
+
 A turn that ends without calling `finish` does not complete the child. The
 child becomes `idle` and waits for follow-ups. Zeta reminds it once when a
 turn ends with text and nudges it after 10 idle minutes. It sends at most three
-reminders and nudges per child. `finish` takes `status`
+reminders and nudges per run (reset when a child is resumed after a restart). `finish` takes `status`
 (`done`/`blocked`/`failed`), `summary`, and the optional `head_sha` and
 `verdict`. The tool is refused while the child owns running tasks or child
 agents, has unread notifications, or has an unanswered `ask_parent` question.
