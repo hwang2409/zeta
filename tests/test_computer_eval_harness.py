@@ -411,6 +411,96 @@ async def test_timeout_persists_false_terminal_cleanup_evidence(tmp_path: Path, 
     assert artifact["cleanup"]["errors"]
 
 
+@pytest.mark.asyncio
+async def test_external_cancel_persists_cancelled_pilot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cleanup_started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    browser = Browser()
+
+    async def run_loop(*args):
+        return {}
+
+    async def clean_browser(ownership):
+        cleanup_started.set()
+        await asyncio.wait_for(release_cleanup.wait(), 10)
+        return await Browser.cleanup_owned(browser, ownership)
+
+    # test-contract: seam holds browser cleanup open so the caller cancels it, not a deadline.
+    monkeypatch.setattr(computer_eval, "_run_zeta_loop", run_loop)
+    monkeypatch.setattr(computer_eval, "grade_trial", lambda _: {"pass": True, "clicks": 1, "valid_clicks": 1})
+    monkeypatch.setattr(browser, "cleanup_owned", clean_browser)
+    adapter = provider()
+    adapter.provider = EXPECTED_PROVIDER
+    adapter.model = EXPECTED_MODEL
+    task = asyncio.create_task(pilot(tmp_path, provider_factory=lambda _: adapter, backend_factory=lambda _: ComputerBackend(), fixture_factory=lambda *_: None, browser_factory=lambda: browser))
+    try:
+        await asyncio.wait_for(cleanup_started.wait(), 10)
+        task.cancel("external stop")
+    finally:
+        release_cleanup.set()
+        done, _ = await asyncio.wait({task}, timeout=10)
+    assert task in done, "pilot did not finish cleanup"
+    with pytest.raises((asyncio.CancelledError, TimeoutError)) as caught:
+        task.result()
+    artifact = json.loads((tmp_path / "pilot.json").read_text())
+    assert artifact["status"] == "cancelled"
+    assert isinstance(caught.value, asyncio.CancelledError)
+    assert caught.value.args == ("external stop",)
+    assert artifact["cleanup"]["owned_browser_state_removed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked_close", ["loop", "registry"])
+async def test_cancel_during_close_propagates_within_bound(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocked_close: str) -> None:
+    from zeta.runtime.loop import AgentLoop
+    from zeta.tools import ToolRegistry
+
+    close_started = asyncio.Event()
+    release_close = asyncio.Event()
+    closed = []
+
+    async def activate(self):
+        pass
+
+    async def run_turn(self, *args, **kwargs):
+        for event in ():
+            yield event
+
+    async def close(name):
+        closed.append(name)
+        if name == blocked_close:
+            close_started.set()
+            await asyncio.wait_for(release_close.wait(), 10)
+
+    async def close_loop(self):
+        await close("loop")
+
+    async def close_registry(self):
+        await close("registry")
+
+    # test-contract: seam controls the close interleaving without a provider or a sleep.
+    monkeypatch.setattr(AgentLoop, "activate", activate)
+    monkeypatch.setattr(AgentLoop, "run_turn", run_turn)
+    monkeypatch.setattr(AgentLoop, "close", close_loop)
+    monkeypatch.setattr(ToolRegistry, "close", close_registry)
+    if hasattr(computer_eval, "CLOSE_TIMEOUT"):
+        monkeypatch.setattr(computer_eval, "CLOSE_TIMEOUT", 0.01)
+    task = asyncio.create_task(computer_eval._run_zeta_loop(provider(), ComputerBackend(), tmp_path))
+    try:
+        await asyncio.wait_for(close_started.wait(), 10)
+        task.cancel("stop during close")
+        done, _ = await asyncio.wait({task}, timeout=1)
+        assert task in done and task.cancelled(), "close must propagate cancellation within the bound"
+        with pytest.raises(asyncio.CancelledError, match="stop during close"):
+            task.result()
+        assert closed == ["loop", "registry"]
+    finally:
+        release_close.set()
+        await asyncio.wait({task}, timeout=10)
+        if task.done() and not task.cancelled():
+            task.exception()
+
+
 def test_reset_removes_only_run_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ZETA_HOME", str(tmp_path / "outer-home"))
     from evals.computer_macos.run import prepare_home
