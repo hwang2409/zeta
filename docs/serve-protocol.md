@@ -769,6 +769,11 @@ a message that asks the user to choose Claude, Codex, or Ollama. The error
 preserves the active session and leaves the rejected session's files untouched.
 Real sessions can resume across real providers.
 
+If a tool command from before a crash still runs and recovery cannot stop it,
+`resume` returns `-32004` with `data: {"session_id": "<id>", "reason": "orphaned_tool_process"}`
+and the session does not open; the message names the pid. A client must not
+retry this automatically: a human must stop that process first.
+
 ```json
 {"jsonrpc":"2.0","id":4,"method":"resume","params":{"session_id":"abc123"}}
 ```
