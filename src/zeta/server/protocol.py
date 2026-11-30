@@ -504,6 +504,7 @@ FEATURES = tuple(dict.fromkeys((
     *_LEGACY_FEATURES,
     *(item.feature for item in RESOURCE_METHODS),
     "multi_controller",
+    "session_in_scope",
 )))
 
 

@@ -24,7 +24,7 @@ from .. import control as control_module
 from .. import model_selection
 from ..host_commands import SessionHostCommands
 from ..protocol import MAX_FRAME_BYTES, ErrorDescriptor, ProtocolError
-from ..session_visibility import require_stored_visible
+from ..session_visibility import ListedSessions, list_scope, require_stored_visible
 from . import validation
 from .telemetry import live_view
 
@@ -926,12 +926,15 @@ def _list_sessions(
             validation.require_feature(self, "list_sessions_paging", name)
     offset = validation.integer(params, "offset", 0, minimum=0)
     limit = validation.integer(params, "limit", None, minimum=1)
+    annotate = "session_in_scope" in self.features
+    scope = list_scope(self.server) if annotate else None
     if "project_id" in params:
         validation.require_feature(self, "projects", "project_id")
         assert self.server.projects is not None
-        available = self.server.projects.project_sessions(params["project_id"])
+        available, listed = self.server.projects.project_sessions(params["project_id"], scope)
     else:
         available = self.server.manager.list_sessions_read_only()
+        listed = ListedSessions.read(self.server.manager.project_registry, scope) if annotate else None
     metadata = available[offset : None if limit is None else offset + limit]
     previews = {
         item.session_id: item
@@ -953,6 +956,7 @@ def _list_sessions(
                     if preview.owner_pid is not None
                     else {}
                 ),
+                **({"in_scope": listed.in_scope(item)} if annotate and listed is not None else {}),
             }
         )
     if self.protocol_version == "1.0":
