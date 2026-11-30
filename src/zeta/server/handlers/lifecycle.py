@@ -23,7 +23,7 @@ from .. import control as control_module
 from .. import model_selection
 from ..host_commands import SessionHostCommands
 from ..protocol import MAX_FRAME_BYTES, ErrorDescriptor, ProtocolError
-from ..session_visibility import require_stored_visible
+from ..session_visibility import ListedSessions, list_scope, require_stored_visible
 from . import validation
 from .telemetry import live_view
 
@@ -923,6 +923,11 @@ def _list_sessions(
             limit=len(metadata), sessions=metadata
         )
     }
+    listed = (
+        ListedSessions(self.server.manager.project_registry, list_scope(self.server))
+        if "session_in_scope" in self.features
+        else None
+    )
     sessions = []
     for item in metadata:
         preview = previews[item.session_id]
@@ -937,6 +942,7 @@ def _list_sessions(
                     if preview.owner_pid is not None
                     else {}
                 ),
+                **({"in_scope": listed.in_scope(item)} if listed is not None else {}),
             }
         )
     if self.protocol_version == "1.0":

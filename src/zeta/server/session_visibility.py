@@ -38,6 +38,7 @@ from .protocol import ErrorDescriptor, ProtocolError, resource_error
 if TYPE_CHECKING:
     from ..core.session_metadata import SessionMetadata
     from .runtime import ServerRuntime
+    from .server import ZetaServer
 
 
 class ReadScope:
@@ -78,6 +79,15 @@ def read_scope(runtime: ServerRuntime) -> ReadScope:
         raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from None
 
 
+def list_scope(server: ZetaServer) -> ReadScope | None:
+    """The scope for a list's ``in_scope`` flags, or None (every flag unknown) when it was
+    not resolved: a list does not fail on it."""
+    try:
+        return server.read_scope()
+    except ProtocolError:
+        return None
+
+
 def _discover(cwd: str | Path) -> ProjectDiscovery:
     discovery = discover_project(cwd, user_home=login_home())
     # git fails in a removed directory too; that path is still matched by containment
@@ -102,6 +112,56 @@ def _session_project(projects: Sequence[Project], project_id: str | None, cwd: s
     if project_id is not None and any(project.project_id == project_id for project in projects):
         return project_id
     return cwd_project(projects, cwd)  # project-less, or its project was deleted
+
+
+class ListedSessions:
+    """The rule above for the rows of one session list request. It reads the registry
+    once and resolves each distinct stored cwd at most once. A list never fails or hides
+    a row because of it: what cannot be resolved is unknown (``None``). The flag does not
+    apply the resident exemption, which only ``resume`` grants."""
+
+    def __init__(self, registry: ProjectRegistry | None, scope: ReadScope | None = None) -> None:
+        """``scope``: None when the launch scope is unresolved; every flag is then unknown."""
+        self._projects: tuple[Project, ...] | None = None
+        self._scope_id: str | None = None
+        self._cwds: dict[str, str | None] = {}
+        self._unresolved: set[str] = set()
+        try:
+            if registry is None:
+                raise ProjectRegistryError("no project registry")
+            self._projects = tuple(registry.list_projects_read_only())
+            if scope is not None:
+                self._scope_id = scope.resolve(self._projects)
+        except (ProjectRegistryError, OSError, ValueError):
+            self._projects = None
+        self._scope_known = scope is not None and self._projects is not None
+
+    def project(self, metadata: SessionMetadata) -> str | None:
+        """The project the session counts as. Raise ``ProjectRegistryError`` when unknown."""
+        projects = self._projects
+        if projects is None:
+            raise ProjectRegistryError("cannot read the project registry")
+        project_id = metadata.project_id
+        if project_id is not None and any(project.project_id == project_id for project in projects):
+            return project_id
+        cwd = metadata.cwd
+        if cwd not in self._cwds and cwd not in self._unresolved:
+            try:
+                self._cwds[cwd] = cwd_project(projects, cwd)
+            except (ProjectRegistryError, OSError, ValueError):
+                self._unresolved.add(cwd)
+        if cwd in self._unresolved:
+            raise ProjectRegistryError("cannot resolve the directory's project")
+        return self._cwds[cwd]
+
+    def in_scope(self, metadata: SessionMetadata) -> bool | None:
+        """Whether the rule lets this connection read the session; None when unknown."""
+        if not self._scope_known:
+            return None
+        try:
+            return self.project(metadata) == self._scope_id
+        except ProjectRegistryError:
+            return None
 
 
 def require_visible(

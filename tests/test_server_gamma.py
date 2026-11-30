@@ -1288,7 +1288,7 @@ def test_documented_session_metadata_matches_the_serializer() -> None:
     assert required == set(plain)
     assert set(layered) - set(plain) <= optional
     assert optional == (set(layered) - set(plain)) | {
-        "first_message_preview", "in_use", "owner_pid", "resident"
+        "first_message_preview", "in_use", "owner_pid", "resident", "in_scope"
     }
 
 

@@ -30,7 +30,7 @@ from ..read_page import InvalidParams, Key, page_result, page_room, resume
 from ..tools._shared.process import read_background_task_records
 from .protocol import ErrorDescriptor, ProtocolError
 from .read_catalog import validated_state_read
-from .session_visibility import require_visible
+from .session_visibility import ListedSessions, require_visible
 
 _SESSION_STATES = {"idle", "running", "approval", "failed", "unknown"}
 _AGENT_STATES = {"running", "idle", "waiting", "finished", "failed", "cancelled", "unknown"}
@@ -73,7 +73,8 @@ def _session_status(session_id, fd, active):
     return "unknown" if owner[0] in {"serve", "tui"} else "running"
 
 
-def _session_row(metadata, fd, status, updated_ns, root, epoch):
+def _session_row(metadata, fd, status, updated_ns, root, epoch, listed=None):
+    """``listed``: the list's ``ListedSessions`` when the row carries ``in_scope``."""
     session_id = metadata.session_id
     stored, action_required = session_attention_counts(root, metadata, epoch)
     return {
@@ -83,6 +84,7 @@ def _session_row(metadata, fd, status, updated_ns, root, epoch):
         "status": status, "child_count": len(child_run_directories(fd)),
         "background_count": len(read_background_task_records(fd)), "bytes": _size(fd),
         "attention_count": stored, "attention_open": action_required,
+        **({"in_scope": listed.in_scope(metadata)} if listed is not None else {}),
     }
 
 
@@ -146,8 +148,11 @@ def _parse(method, params, collection, detail):
     return collection, select, status, fields, start, limit
 
 
-def read_session_page(home, method, params, fits, active, *, collection=None, detail=False, scope=None, registry=None):
-    """``scope`` and ``registry`` are required for a ``session_id`` select."""
+def read_session_page(
+    home, method, params, fits, active, *, collection=None, detail=False, scope=None, registry=None, in_scope=False,
+):
+    """``scope`` and ``registry`` are required for a ``session_id`` select. ``in_scope``: the
+    session list adds that flag to each row, from ``scope`` (None: unresolved, unknown)."""
     sessions = collection is None and not detail
     collection, select, status, (stamp, identity), start, limit = _parse(method, params, collection, detail)
     if not sessions and select is not None and scope is None:
@@ -173,6 +178,7 @@ def read_session_page(home, method, params, fits, active, *, collection=None, de
         return result
 
     def read_sessions(epoch):
+        listed = ListedSessions(registry, scope) if in_scope else None
         candidates = []
         for item in list_session_metadata_read_only(root):
             if select is not None and item.project_id != select:
@@ -194,7 +200,7 @@ def read_session_page(home, method, params, fits, active, *, collection=None, de
                             continue
                         if len(rows) == room:
                             return None, rows, True
-                        rows.append(_session_row(item, fd, item_status, updated - 1, root, epoch))
+                        rows.append(_session_row(item, fd, item_status, updated - 1, root, epoch, listed))
         return None, rows, False
 
     def detail_shape(session, items, cursor):
