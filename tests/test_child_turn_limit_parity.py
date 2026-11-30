@@ -336,7 +336,7 @@ async def test_child_without_max_turns_matches_origin_main_snapshot(
             "tool_calls": 0,
             "turns_used": 6,
         },
-        # receipt rendering now separates the wrapped markdown answer from its header.
-        "tui_sha256": "855b16d15cd5e2ab4961d225aeef95bb0c62043265cab0ea89a62adaae9f5c99",
+        # receipt header leads with type, description and state; stats follow muted.
+        "tui_sha256": "305c931f18622c3226cd0bdef5867e3ce3b1b77851c829833bbd273a9524491d",
     }
     assert snapshot == expected
