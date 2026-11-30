@@ -63,7 +63,7 @@ shipped as designed:
 differs from the design below:
 
 - **empty summary resends a refused report.** the schema has no
-  `minLength`. after a refused `finish`, a call with an empty or missing
+  `minLength`. after a refused `finish`, a call with an empty
   `summary` resends the refused report. `status` must be passed again;
   `head_sha` and `verdict` may be overridden (`src/zeta/tools/finish/__init__.py:44-45,54-60,73,88-104,137-146`).
   any other blank summary is rejected.
