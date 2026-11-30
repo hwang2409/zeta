@@ -144,7 +144,9 @@ async def test_unreadable_registry_flags_every_row_unknown_and_the_list_still_wo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", METHODS)
-async def test_project_id_filter_matches_the_project_each_session_counts_as(tmp_path: Path, method: str) -> None:
+async def test_project_id_filter_matches_the_project_each_session_counts_as(
+    tmp_path: Path, method: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The filter uses the visibility rule's project, not the raw stored ``project_id``: a
     project-less session (or one whose project was deleted) under the project's root is in
     it; one stored with the project is in it; a session whose cwd git cannot resolve falls
@@ -171,8 +173,20 @@ async def test_project_id_filter_matches_the_project_each_session_counts_as(tmp_
         ids[name] = await asyncio.to_thread(harness.session, project_id, 1, cwd=cwd)
     try:
         await harness.server.start()
-        client = await connect(harness, BASE)
+        client = await connect(harness)
+        registry_reads = 0
+        read_projects = ProjectRegistry._list_locked
+
+        def count_registry_read(registry, root_fd):
+            nonlocal registry_reads
+            registry_reads += 1
+            return read_projects(registry, root_fd)
+
+        # test-contract: count full registry scans for the request, not startup reads.
+        monkeypatch.setattr(ProjectRegistry, "_list_locked", count_registry_read)
         listed = await rows(client, method, "filtered", project_id=harness.project)
         assert {name: ids[name] in listed for name in cases} == {name: want for name, (_, _, want) in cases.items()}
+        assert all(row["in_scope"] is True for row in listed.values())
+        assert registry_reads == 1
     finally:
         await close_serve(harness.server, *harness.writers)

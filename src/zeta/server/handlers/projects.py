@@ -21,7 +21,7 @@ from ...project_inbox_provenance import is_trusted
 from ...project_memory_history import PROJECT_MEMORY_FILES
 from ...project_registry import Project, ProjectRegistry
 from ..protocol import ErrorDescriptor
-from ..session_visibility import ListedSessions
+from ..session_visibility import ListedSessions, ReadScope
 
 if TYPE_CHECKING:
     from ...core.session import SessionManager
@@ -99,17 +99,22 @@ class ProjectRequests:
         self.inbox = ProjectInbox(registry, sessions_root=home / "sessions")
         self.entry_views = EntryProjectViews(registry=registry, manager=manager)
 
-    def project_sessions(self, project_id: object) -> list[Any]:
-        """Read provider-compatible sessions for one validated project."""
+    def project_sessions(
+        self, project_id: object, scope: ReadScope | None
+    ) -> tuple[list[Any], ListedSessions]:
+        """Read sessions for one validated project and return their shared projection."""
         if not isinstance(project_id, str) or not project_id:
             raise RequestValidationError("project_id must be a non-empty string")
-        self.require_project(project_id)
-        listed = ListedSessions(self.registry)
-        return [
+        projects = self.registry.list_projects()
+        if not any(project.project_id == project_id for project in projects):
+            raise ProjectNotFound(project_id)
+        listed = ListedSessions(projects, scope)
+        sessions = [
             item
             for item in self.manager.list_sessions_read_only()
             if listed.in_project(item, project_id)
         ]
+        return sessions, listed
 
     def show(
         self,

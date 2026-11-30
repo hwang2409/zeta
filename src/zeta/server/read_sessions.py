@@ -160,6 +160,9 @@ def read_session_page(
     total = 1000 if detail else None
     room = page_room(start, limit, total)
     root = home / "sessions"
+    # Reuse the registry snapshot and cwd cache even if the storage read retries.
+    listed = ListedSessions.read(registry, scope) if sessions and (in_scope or select is not None) else None
+    annotated = listed if in_scope else None
 
     def generation():
         paths = [home / "storage-format.json", root]
@@ -178,10 +181,9 @@ def read_session_page(
         return result
 
     def read_sessions(epoch):
-        listed = ListedSessions(registry, scope) if in_scope or select is not None else None
         candidates = []
         for item in list_session_metadata_read_only(root):
-            if select is not None and not listed.in_project(item, select):
+            if listed is not None and select is not None and not listed.in_project(item, select):
                 continue
             updated = _ns(item.updated_at) or 0
             key = updated + 1, item.session_id
@@ -200,7 +202,7 @@ def read_session_page(
                             continue
                         if len(rows) == room:
                             return None, rows, True
-                        rows.append(_session_row(item, fd, item_status, updated - 1, root, epoch, listed if in_scope else None))
+                        rows.append(_session_row(item, fd, item_status, updated - 1, root, epoch, annotated))
         return None, rows, False
 
     def detail_shape(session, items, cursor):

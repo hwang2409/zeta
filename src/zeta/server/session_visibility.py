@@ -124,21 +124,28 @@ class ListedSessions:
     a row because of it: what cannot be resolved is unknown (``None``). The flag does not
     apply the resident exemption, which only ``resume`` grants."""
 
-    def __init__(self, registry: ProjectRegistry | None, scope: ReadScope | None = None) -> None:
-        """``scope``: None when the launch scope is unresolved; every flag is then unknown."""
-        self._projects: tuple[Project, ...] | None = None
+    def __init__(self, projects: Sequence[Project] | None, scope: ReadScope | None) -> None:
+        self._projects = projects
         self._scope_id: str | None = None
+        self._scope_known = False
         self._cwds: dict[str, str | None] = {}
         self._unresolved: set[str] = set()
+        if scope is not None and projects is not None:
+            try:
+                self._scope_id = scope.resolve(projects)
+            except (ProjectRegistryError, OSError, ValueError):
+                pass  # Unknown scope does not prevent project filtering.
+            else:
+                self._scope_known = True
+
+    @classmethod
+    def read(cls, registry: ProjectRegistry | None, scope: ReadScope | None) -> ListedSessions:
+        """Read without the identity lock; an unavailable registry makes resolution unknown."""
         try:
-            if registry is None:
-                raise ProjectRegistryError("no project registry")
-            self._projects = tuple(registry.list_projects_read_only())
-            if scope is not None:
-                self._scope_id = scope.resolve(self._projects)
+            projects = registry.list_projects_read_only() if registry is not None else None
         except (ProjectRegistryError, OSError, ValueError):
-            self._projects = None
-        self._scope_known = scope is not None and self._projects is not None
+            projects = None
+        return cls(projects, scope)
 
     def project(self, metadata: SessionMetadata) -> str | None:
         """The project the session counts as. Raise ``ProjectRegistryError`` when unknown."""
