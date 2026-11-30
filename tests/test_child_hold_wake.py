@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from tests.support.credentials import named_account_credentials
 from tests.support.fake_backend import (
     FakeBackend,
     PerActorFakeBackend,
@@ -20,23 +21,31 @@ from tests.support.fake_backend import (
 from tests.support.notification_fixtures import notification_payloads
 from tests.support.owned import await_or_fail
 from tests.test_accounts_exhaustion import _account_context
+from tests.test_anthropic_exhaustion import EXTRA_USAGE_400
 from tests.test_rate_limit_hold import _collect
+from zeta.accounts import SessionAccountContext
 from zeta.accounts.exhaustion import classify_subscription_limit
-from zeta.accounts.store import AccountId
+from zeta.accounts.store import AccountId, AccountStore
+from zeta.accounts.usage import UsageSnapshot, UsageWindow, record_usage_snapshot
 from zeta.agent.conversation_channel import HoldWake
+from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
 from zeta.core.store._step_delivery import NotificationInput
+from zeta.oauth import OAuthTokens
 from zeta.protocol.types import (
     MessageOrigin,
     StreamEvent,
     StreamEventType,
     TextContent,
     ToolCall,
+    ToolResult,
 )
+from zeta.providers.anthropic_errors import http_error
 from zeta.providers.completion import owned_completion
 from zeta.runtime.loop import AgentLoop
 from zeta.server.control import NotificationPresentation, ServeControl
 from zeta.skills import SkillCatalog
+from zeta.storage_format import advance
 from zeta.tui.render import render_event
 
 pytestmark = pytest.mark.usefixtures("close_direct_test_agent_loops")
@@ -124,8 +133,10 @@ class HeldChildBackend(PerActorFakeBackend):
 class HeldTree:
     """A root loop with named codex accounts and one background child in a hold."""
 
-    def __init__(self, tmp_path: Path, backend: HeldChildBackend) -> None:
-        self.context, self.opened, _first, _second = _account_context(tmp_path)
+    def __init__(
+        self, tmp_path: Path, backend: HeldChildBackend, accounts=_account_context
+    ) -> None:
+        self.context, self.opened, _first, _second = accounts(tmp_path)
         self.backend = backend
         self.loop = AgentLoop(
             backend, self.opened.store, max_turns=1, skill_catalog=SkillCatalog.empty()
@@ -133,6 +144,7 @@ class HeldTree:
         self.loop.manager = self.context.manager
         self.loop.session_metadata = self.context.metadata
         self.loop.account_context = self.context
+        self.loop.tool_registry.account_context = self.context
         self.wakes = 0
         self.wake_published = asyncio.Event()
         self.loop._background_owner.set_wake_callback(self._woke)
@@ -208,8 +220,27 @@ async def test_long_rate_limit_hold_wakes_parent_once_across_reprobes(
         parent_turns=2,
     )
     tree = await asyncio.to_thread(HeldTree, tmp_path, backend)
+
+    def seed_usage() -> None:
+        now = datetime.now(UTC)
+        for name, percent in (("first", 85.0), ("second", 10.0)):
+            record_usage_snapshot(
+                tree.context.store,
+                AccountId("codex", name),
+                UsageSnapshot(now, "usage_endpoint", (
+                    UsageWindow("primary", percent, 300, now + timedelta(hours=1)),
+                )),
+                now,
+            )
+
     before = time.time()
     try:
+        await asyncio.to_thread(seed_usage)
+        preflight = await tree.loop.tool_registry.execute(ToolCall("preflight", "agent_status", {}))
+        assert preflight["structuredContent"].get("session_account_status") == [{
+            "account": "codex:first", "held": False, "usable_alternatives": 1,
+            "cached_used_percent": 85.0,
+        }], "status must show cached headroom before any child starts"
         await tree.start_and_hold(wait_for_wake=True)
         holds = tree.holds()
         assert len(holds) == 1, "a long hold must wake the parent once"
@@ -223,9 +254,22 @@ async def test_long_rate_limit_hold_wakes_parent_once_across_reprobes(
         assert before + LONG_RETRY_AFTER <= until <= time.time() + LONG_RETRY_AFTER
         assert hold.get("display_only") is None
 
-        child = await tree.child_state()
+        call = ToolCall("held-status", "agent_status", {})
+        result = await tree.loop.tool_registry.execute(call)
+        child = result["structuredContent"]["children"][0]
         assert child["state"] == "running", "a held child is not idle or stalled"
         assert child.get("idle_since") is None
+        assert child.get("account_status") == {
+            "account": "codex:first", "held": True, "usable_alternatives": 1,
+            "cached_used_percent": 85.0,
+        }, "holding one account must not look like provider exhaustion"
+        status_card = render_event(StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END, tool_call=call,
+            tool_result=ToolResult(call.id, result["content"][0]["text"],
+                                   structured_content=result["structuredContent"]),
+        ))
+        assert "codex:first held" in _plain(status_card)
+        assert "1 other codex account with headroom" in _plain(status_card)
         assert not [
             entry
             for entry in tree.opened.store.agent_notifications(pending_only=False)
@@ -246,6 +290,7 @@ async def test_long_rate_limit_hold_wakes_parent_once_across_reprobes(
         rendered = _plain(render_event(delivered[0]))
         assert "hold ←" in rendered and "worker" in rendered
         assert f"rate limit until {hold['until']}" in rendered
+        assert "1 other codex account with headroom" in rendered
         frames = await _serve_frames(delivered[0])
         assert [name for name, _fields in frames] == ["child_hold"]
         served = frames[0][1]["data"]
@@ -359,11 +404,61 @@ async def test_subscription_limit_days_away_wakes_parent_once(tmp_path: Path) ->
         assert hold["until"] == datetime.fromtimestamp(resets_at, UTC).isoformat()
         assert "subscription limit" in str(hold["text"])
         assert "as of " in str(hold["text"])
-        assert "a running child resumes by itself" in str(hold["text"])
-        assert (await tree.child_state())["state"] == "running"
+        assert "Switching the parent account affects new children" in str(hold["text"])
+        assert "0 other codex accounts with headroom" in str(hold["text"])
+        child = await tree.child_state()
+        assert child["state"] == "running"
+        assert child["account_status"]["usable_alternatives"] == 0
     finally:
         # the reset is days away; closing the tree cancels the held child
         await tree.close()
+
+
+class AnthropicHeldChildBackend(HeldChildBackend):
+    provider = "anthropic"
+
+
+def _anthropic_accounts(tmp_path: Path):
+    home = tmp_path / "home"
+    advance(home, expected_epoch=0)
+    first = AccountId("anthropic", "first")
+    second = AccountId("anthropic", "second")
+    for account in (first, second):
+        named_account_credentials(home, "anthropic", account.name).save(
+            OAuthTokens(f"token-{account.name}", "refresh", 4_000_000_000)
+        )
+    AccountStore(home).set_default(first)
+    manager = SessionManager(home)
+    opened = manager.create(provider="anthropic", model="claude-opus-5-5", cwd=tmp_path)
+    return SessionAccountContext.load(home, manager, opened.metadata), opened, first, second
+
+
+@pytest.mark.asyncio
+async def test_extra_usage_hold_wakes_parent_once_across_reprobes(
+    tmp_path: Path,
+) -> None:
+    # the extra-usage 400 holds only one 300 s probe, and every probe repeats it
+    status, headers, body = EXTRA_USAGE_400
+    first = AccountId("anthropic", "first")
+    backend = AnthropicHeldChildBackend(
+        [http_error(status, body, headers, account=first) for _ in range(2)],
+        parent_turns=1,
+    )
+    tree = await asyncio.to_thread(HeldTree, tmp_path, backend, _anthropic_accounts)
+    try:
+        await tree.start_and_hold()
+        holds = tree.holds()
+        assert len(holds) == 1, "a subscription hold must wake the parent, however short"
+        assert holds[0]["reason"] == "subscription_limit"
+        assert holds[0]["account"] == "anthropic:first"
+        backend.release.set()
+        assert tree.child_ended is not None
+        await await_or_fail(tree.child_ended, what="held child end")
+    finally:
+        await tree.close()
+
+    assert len(backend.waits) > 1, "the second probe must re-enter the hold"
+    assert len(tree.holds(pending_only=False)) == 1, "a re-probe is the same hold"
 
 
 @pytest.mark.asyncio

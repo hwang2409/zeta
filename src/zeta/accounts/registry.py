@@ -13,6 +13,7 @@ from enum import Enum
 from typing import Any, cast
 
 from ..core.session_files import SessionFileReplaced, child_directory
+from ..oauth import raise_if_out_of_files
 from ..storage_format import (
     CLOSED_VARIANTS,
     reject_unknown_keys,
@@ -285,10 +286,12 @@ class _AccountRegistry:
                 f"and {len(refused) - _MAX_SWEEP_WARNING_PATHS} more account directories could not be cleaned up"
             )
 
-    def _read_registry(self, home_fd: int) -> dict[str, Any]:
+    def _read_registry(self, home_fd: int, *, refuse_orphans: bool = False) -> dict[str, Any]:
         state, value = self._load_registry(home_fd)
         if state is _Registry.BROKEN:
             raise AccountRegistryBrokenError(str(self.registry.absolute()))
+        if refuse_orphans and state is _Registry.MISSING and self._has_unregistered_account_directories(home_fd, set()):
+            raise AccountRegistryMissingError
         return value
 
     def _load_registry(self, home_fd: int) -> tuple[_Registry, dict[str, Any]]:
@@ -339,5 +342,7 @@ class _AccountRegistry:
                 if key not in accounts or not key.startswith(f"{provider}:"):
                     raise ValueError
             return _Registry.LOADED, normalized
-        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            # any other failed read is BROKEN: startup warns and keeps the file
+            raise_if_out_of_files(exc, "account registry")
             return _Registry.BROKEN, empty

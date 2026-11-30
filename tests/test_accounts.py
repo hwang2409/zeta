@@ -11,10 +11,14 @@ import os
 import signal
 import socket
 import stat
+import subprocess
+import sys
 import threading
-from contextlib import contextmanager
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, contextmanager
 from io import StringIO
 from pathlib import Path
+from tempfile import TemporaryFile
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -38,8 +42,9 @@ from tests.support.account_processes import (
 )
 from tests.support.credentials import named_account_credentials
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
-from tests.support.login import reject_provider_token_exchange
+from tests.support.login import isolated_logins, reject_provider_token_exchange
 from tests.support.owned import await_or_fail
+from tests.support.processes import child_handshake, reap_process
 from tests.support.storage_homes import initialize_storage_home
 from zeta.accounts import (
     AccountCredentialLockTimeoutError,
@@ -74,7 +79,6 @@ from zeta.providers.completion import (
 )
 from zeta.providers.factory import build_backend, credential_store
 from zeta.runtime.loop import AgentLoop
-from zeta.server.login import Logins
 from zeta.skills import SkillCatalog
 from zeta.tools import websearch
 from zeta.tools.websearch import codex as websearch_codex
@@ -84,6 +88,7 @@ from zeta.tui.app import TUIApp
 from zeta.tui.render import render_event
 
 _SENTINEL = "token-text-must-not-escape"
+_TURN_LOCK_TEST_REFRESH_TIMEOUT = 0.05
 
 
 def _hold_lifecycle_lock(
@@ -97,15 +102,52 @@ def _hold_lifecycle_lock(
         release.wait()
 
 
-def _hold_registry_lock(
-    home: str,
-    ready: multiprocessing.synchronize.Event,
-    release: multiprocessing.synchronize.Event,
-) -> None:
-    store = AccountStore(home)
-    with store._home() as home_fd, store._registry_guard(home_fd):
-        ready.set()
-        release.wait()
+@asynccontextmanager
+async def _registry_lock_holder(home: Path) -> AsyncIterator[None]:
+    child = """\
+import os
+import sys
+from zeta.accounts import AccountStore
+
+store = AccountStore(sys.argv[1])
+with store._home() as home_fd, store._registry_guard(home_fd):
+    with os.fdopen(int(os.environ['ZETA_TEST_READY_FD']), 'wb') as ready:
+        ready.write(b'ZETA_TEST_READY\\n')
+    sys.stdin.buffer.read()  # EOF releases the lock, even if the parent dies.
+"""
+    with (
+        child_handshake() as handshake,
+        TemporaryFile() as stderr,
+        subprocess.Popen(  # noqa: ASYNC220 - the handshake and reap wait off-loop
+            [sys.executable, "-c", child, str(home)],
+            env={**os.environ, **handshake.child_env()},
+            pass_fds=handshake.pass_fds,
+            stdin=subprocess.PIPE,
+            stderr=stderr,
+        ) as holder,
+    ):
+        assert holder.stdin is not None
+        startup_error = None
+        try:
+            try:
+                await await_or_fail(
+                    handshake.wait(process=holder),
+                    timeout=40,
+                    what="registry lock holder ready",
+                )
+            except AssertionError as error:
+                startup_error = error
+                raise
+            yield
+        finally:
+            holder.stdin.close()
+            exitcode = await asyncio.to_thread(reap_process, holder, timeout=10)
+            if startup_error is not None:
+                stderr.seek(0)
+                startup_error.add_note(
+                    f"registry lock holder exitcode: {exitcode}; stderr:\n"
+                    f"{stderr.read().decode(errors='replace')}"
+                )
 
 
 def _refresh_account_token(
@@ -181,12 +223,14 @@ def _access_turn_credentials(
     home: str,
     account: AccountId,
     method: str,
+    ready: multiprocessing.synchronize.Event,
     result: multiprocessing.queues.Queue,
 ) -> None:
-    account_store.OAUTH_REFRESH_TIMEOUT_SECONDS = 0.05
+    account_store.OAUTH_REFRESH_TIMEOUT_SECONDS = _TURN_LOCK_TEST_REFRESH_TIMEOUT
     credential = credential_store(account.provider, home=home, account=account)
     assert credential is not None
     try:
+        ready.set()
         getattr(credential, method)()
     except AccountCredentialLockTimeoutError as exc:
         result.put((exc.code, exc.retryable, str(exc)))
@@ -482,27 +526,33 @@ def _run_virtual_clock_codex_turn(
 
 @pytest.mark.parametrize("method", ["read", "bootstrap"])
 def test_turn_credential_access_times_out_when_another_process_holds_lock(
-    tmp_path: Path, method: str
+    tmp_path: Path, method: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(
+        account_store, "OAUTH_REFRESH_TIMEOUT_SECONDS", _TURN_LOCK_TEST_REFRESH_TIMEOUT
+    )
     account = AccountId("codex", "work")
     named_account_credentials(tmp_path, account.provider, account.name).save(tokens())
     context = multiprocessing.get_context("spawn")
-    ready = context.Event()
+    holder_ready = context.Event()
+    reader_ready = context.Event()
     release = context.Event()
     result = context.Queue()
     holder = context.Process(
         target=_hold_lifecycle_lock,
-        args=(str(tmp_path), account, ready, release),
+        args=(str(tmp_path), account, holder_ready, release),
     )
     reader = context.Process(
         target=_access_turn_credentials,
-        args=(str(tmp_path), account, method, result),
+        args=(str(tmp_path), account, method, reader_ready, result),
     )
     holder.start()
     try:
-        assert ready.wait(timeout=5)
+        assert holder_ready.wait(timeout=30), "account lock holder did not start"
         reader.start()
-        reader.join(timeout=5)
+        assert reader_ready.wait(timeout=30), "credential reader did not start"
+        # Allow time to publish the result and exit, not to spawn and import.
+        reader.join(timeout=account_store.credential_wait_timeout_seconds() + 5)
         assert not reader.is_alive(), "turn credential access ignored the lock timeout"
         assert reader.exitcode == 0
         assert result.get(timeout=1) == (
@@ -511,9 +561,10 @@ def test_turn_credential_access_times_out_when_another_process_holds_lock(
             "cannot access codex:work: another process holds the account lock; retry the turn",
         )
     finally:
-        if reader.is_alive():
-            reader.kill()
-        reader.join(timeout=5)
+        if reader.pid is not None:
+            if reader.is_alive():
+                reader.kill()
+            reader.join(timeout=5)
         release.set()
         holder.join(timeout=5)
         if holder.is_alive():
@@ -728,71 +779,57 @@ async def test_access_token_times_out_when_another_process_holds_registry_lock(
     # test-contract: seam parks the worker-thread registry lock boundary until
     # the loop runs, then lets the real bounded guard time out.
     monkeypatch.setattr(account_store, "_bounded_guard", observe_lock_wait)
-    context = multiprocessing.get_context("spawn")
-    ready = context.Event()
-    release = context.Event()
-    holder = context.Process(
-        target=_hold_registry_lock,
-        args=(str(tmp_path), ready, release),
-    )
-    holder.start()
-    operation: asyncio.Task[str] | None = None
-    progress_future: asyncio.Future[None] | None = None
-    try:
-        assert await asyncio.to_thread(ready.wait, 5)
-        async with httpx.AsyncClient() as client:
-            operation = asyncio.create_task(credential.access_token(client))
-            assert await await_or_fail(
-                asyncio.to_thread(lock_waiting.wait, 10),
-                what="registry lock-wait signal",
-            )
-            loop = asyncio.get_running_loop()
-            progress_future = loop.create_future()
+    async with _registry_lock_holder(tmp_path):
+        operation: asyncio.Task[str] | None = None
+        progress_future: asyncio.Future[None] | None = None
+        try:
+            async with httpx.AsyncClient() as client:
+                operation = asyncio.create_task(credential.access_token(client))
+                assert await await_or_fail(
+                    asyncio.to_thread(lock_waiting.wait, 10),
+                    what="registry lock-wait signal",
+                )
+                loop = asyncio.get_running_loop()
+                progress_future = loop.create_future()
 
-            def mark_progress() -> None:
-                if (
-                    operation is not None
-                    and not operation.done()
-                    and not progress_future.done()
-                ):
-                    progress_future.set_result(None)
-                # release the parked worker thread even if the operation has
-                # already finished, so no thread stays blocked.
-                progress_seen.set()
+                def mark_progress() -> None:
+                    if (
+                        operation is not None
+                        and not operation.done()
+                        and not progress_future.done()
+                    ):
+                        progress_future.set_result(None)
+                    # release the parked worker thread even if the operation has
+                    # already finished, so no thread stays blocked.
+                    progress_seen.set()
 
-            loop.call_soon(mark_progress)
-            done, _ = await await_or_fail(
-                asyncio.wait(
-                    (progress_future, operation),
-                    timeout=10,
-                    return_when=asyncio.FIRST_COMPLETED,
-                ),
-                what="event-loop progress during registry lock wait",
-            )
-            assert progress_future in done, (
-                "registry lock wait completed without event-loop progress"
-            )
-            assert not operation.done()
-            with pytest.raises(AccountCredentialLockTimeoutError):
-                await await_or_fail(operation, what="access token")
-    finally:
-        # unpark the worker thread before draining, so cancel/drain cannot hang.
-        progress_seen.set()
-        if progress_future is not None and not progress_future.done():
-            progress_future.cancel()
-        if operation is not None and not operation.done():
-            operation.cancel()
-        if operation is not None:
-            await await_or_fail(
-                asyncio.gather(operation, return_exceptions=True),
-                what="access token operation",
-            )
-        release.set()
-        holder.join(timeout=5)
-        if holder.is_alive():
-            holder.kill()
-            holder.join(timeout=5)
-        holder.close()
+                loop.call_soon(mark_progress)
+                done, _ = await await_or_fail(
+                    asyncio.wait(
+                        (progress_future, operation),
+                        timeout=10,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    ),
+                    what="event-loop progress during registry lock wait",
+                )
+                assert progress_future in done, (
+                    "registry lock wait completed without event-loop progress"
+                )
+                assert not operation.done()
+                with pytest.raises(AccountCredentialLockTimeoutError):
+                    await await_or_fail(operation, what="access token")
+        finally:
+            # unpark the worker thread before draining, so cancel/drain cannot hang.
+            progress_seen.set()
+            if progress_future is not None and not progress_future.done():
+                progress_future.cancel()
+            if operation is not None and not operation.done():
+                operation.cancel()
+            if operation is not None:
+                await await_or_fail(
+                    asyncio.gather(operation, return_exceptions=True),
+                    what="access token operation",
+                )
 
 
 @pytest.mark.asyncio
@@ -830,37 +867,23 @@ async def test_registry_lock_timeout_reaches_tui_turn_error_card(
     )
     rendered: list[object] = []
     app._print = rendered.append
-    context = multiprocessing.get_context("spawn")
-    ready = context.Event()
-    release = context.Event()
-    holder = context.Process(
-        target=_hold_registry_lock,
-        args=(str(tmp_path), ready, release),
-    )
-    holder.start()
     try:
-        assert ready.wait(timeout=5)
-        await await_or_fail(
-            app._consume_turn("hello"), what="TUI account-lock timeout turn"
-        )
-        output = StringIO()
-        console = Console(file=output, force_terminal=False, width=100)
-        for item in rendered:
-            console.print(item)
-        plain = Text.from_ansi(output.getvalue()).plain
-        assert len(waits) == MAX_ACCOUNT_LOCK_ATTEMPTS - 1
-        assert plain.count("waiting for account lock") == len(waits)
-        assert plain.index("waiting for account lock") < plain.index(
-            "account busy · account_lock_timeout"
-        )
-        assert "retry: ctrl+y" in plain
+        async with _registry_lock_holder(tmp_path):
+            await await_or_fail(
+                app._consume_turn("hello"), what="TUI account-lock timeout turn"
+            )
+            output = StringIO()
+            console = Console(file=output, force_terminal=False, width=100)
+            for item in rendered:
+                console.print(item)
+            plain = Text.from_ansi(output.getvalue()).plain
+            assert len(waits) == MAX_ACCOUNT_LOCK_ATTEMPTS - 1
+            assert plain.count("waiting for account lock") == len(waits)
+            assert plain.index("waiting for account lock") < plain.index(
+                "account busy · account_lock_timeout"
+            )
+            assert "retry: ctrl+y" in plain
     finally:
-        release.set()
-        holder.join(timeout=5)
-        if holder.is_alive():
-            holder.kill()
-            holder.join(timeout=5)
-        holder.close()
         store.close()
 
 
@@ -2127,7 +2150,7 @@ def test_cli_and_serve_login_share_provider_lock(
     assert cli_entered.wait(timeout=5)
 
     async def run_serve_login() -> dict:
-        return await Logins(tmp_path)._run(
+        return await isolated_logins(tmp_path)._run(
             "claude", asyncio.get_running_loop().create_future()
         )
 

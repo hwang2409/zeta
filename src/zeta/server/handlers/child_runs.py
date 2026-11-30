@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ...agent.pending_delivery import send_to_run
+from ...agent.pending_delivery import send_rejection, send_to_run
 from ...core.child_runs import child_run_rows
 from ...protocol.types import MessageOrigin
 from ..protocol import ErrorDescriptor, ProtocolError
@@ -28,8 +28,8 @@ def _page(params: dict[str, Any]) -> tuple[int, int]:
     return offset, limit
 
 
-async def list_runs(client: Any, params: dict[str, Any]) -> dict[str, object]:
-    runtime = client.server.runtime
+async def list_runs(client: Any, params: dict[str, Any], controller) -> dict[str, object]:
+    runtime = controller.runtime
     store = validation.active(runtime, params)
     offset, limit = _page(params)
     loop = runtime.loop
@@ -45,7 +45,18 @@ async def list_runs(client: Any, params: dict[str, Any]) -> dict[str, object]:
         raise ProtocolError(
             ErrorDescriptor.STATE_UNAVAILABLE, "child run state is unavailable"
         )
-    page = rows[offset : offset + limit]
+    from ...core.child_runs import child_run_for_features
+
+    # Owner state is live and loop-bound, so read it here rather than off-loop.
+    markers = store.agent_children()
+    page = [
+        {
+            **child_run_for_features(row, child_recovery="child_recovery" in client.features),
+            "accepts_send": loop is not None
+            and send_rejection(store, row["run_id"], markers, owner=loop._background_owner) is None,
+        }
+        for row in rows[offset : offset + limit]
+    ]
     result: dict[str, object] = {"runs": page}
     next_offset = offset + len(page)
     if next_offset < len(rows):
@@ -53,8 +64,8 @@ async def list_runs(client: Any, params: dict[str, Any]) -> dict[str, object]:
     return result
 
 
-async def send(client: Any, params: dict[str, Any]) -> dict[str, object]:
-    runtime = client.server.runtime
+async def send(params: dict[str, Any], controller) -> dict[str, object]:
+    runtime = controller.runtime
     store = validation.active(runtime, params)
     run_id = params.get("run_id")
     text = params.get("text")

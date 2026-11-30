@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from ..core.checkpoints import ConversationEntry
 from ..project_inbox_sent.notifications import project_inbox_notification
 from ..protocol.types import Message, TextContent, harness_notice
+from .receipt import agent_output_pointer
 
 if TYPE_CHECKING:
     from ..core.store import ConversationStore
@@ -46,10 +47,8 @@ def _message_notification_ids(message: Message) -> frozenset[str]:
 def _bounded_text(value: object, limit: int) -> str:
     return str(value or "")[:limit]
 
-def _notification_digest(
-    entry: ConversationEntry, *, observed_epoch: int | None = None
-) -> dict[str, JSONValue]:
-    data = project_inbox_notification(entry.data, observed_epoch=observed_epoch)
+def _notification_digest(entry: ConversationEntry) -> dict[str, JSONValue]:
+    data = project_inbox_notification(entry.data)
     report = data.get("report")
     report_data = report if isinstance(report, Mapping) else {}
     canonical = json.dumps(
@@ -73,7 +72,7 @@ def _notification_digest(
         "source_sha256": hashlib.sha256(canonical).hexdigest(),
     }
     if child_id:
-        result["full_output"] = f"agent action=output handle={child_id}"
+        result["full_output"] = agent_output_pointer(child_id)
     if child_path:
         result["child_transcript"] = child_path
     pr_number = report_data.get("pr_number", data.get("pr_number"))
@@ -85,15 +84,14 @@ def _notification_message(
     entries: Sequence[ConversationEntry],
     *,
     digest: bool = False,
-    observed_epoch: int | None = None,
 ) -> Message:
     payload = [
-        _notification_digest(entry, observed_epoch=observed_epoch)
+        _notification_digest(entry)
         if digest
         else {
             "notification_id": entry.id,
             "kind": entry.data.get("kind", "agent_completion"),
-            **project_inbox_notification(entry.data, observed_epoch=observed_epoch),
+            **project_inbox_notification(entry.data),
         }
         for entry in entries
     ]
@@ -130,7 +128,6 @@ def _select_notification_delivery(
         pending,
         notification_budget,
         token_counter,
-        observed_epoch=store.observed_storage_epoch,
     )
     if persisted is not None:
         return persisted
@@ -138,7 +135,6 @@ def _select_notification_delivery(
         pending,
         notification_budget,
         token_counter,
-        observed_epoch=store.observed_storage_epoch,
     )
     return selected, message, False
 
@@ -148,8 +144,6 @@ def _reuse_persisted_notification_delivery(
     pending: Sequence[ConversationEntry],
     notification_budget: int | None,
     token_counter: Callable[[Sequence[Message]], int] | None,
-    *,
-    observed_epoch: int | None = None,
 ) -> tuple[list[ConversationEntry], Message, bool] | None:
     if persisted is None or notification_budget == 0:
         return None
@@ -159,7 +153,7 @@ def _reuse_persisted_notification_delivery(
         return None
     selected = [entry for entry in pending if entry.id in represented]
     projected = _restore_persisted_delivery_context(
-        _notification_message(selected, observed_epoch=observed_epoch), persisted
+        _notification_message(selected), persisted
     )
     if not _notification_fits(projected, notification_budget, token_counter):
         return None
@@ -199,28 +193,22 @@ def _largest_fitting_notification_delivery(
     pending: Sequence[ConversationEntry],
     notification_budget: int | None,
     token_counter: Callable[[Sequence[Message]], int] | None,
-    *,
-    observed_epoch: int | None = None,
 ) -> tuple[list[ConversationEntry], Message | None]:
     if not pending or notification_budget == 0:
         return [], None
-    for selected, message in _ordered_notification_candidates(
-        pending, observed_epoch=observed_epoch
-    ):
+    for selected, message in _ordered_notification_candidates(pending):
         if _notification_fits(message, notification_budget, token_counter):
             return selected, message
     return [], None
 
 
 def _ordered_notification_candidates(
-    pending: Sequence[ConversationEntry], *, observed_epoch: int | None = None
+    pending: Sequence[ConversationEntry],
 ) -> Iterator[tuple[list[ConversationEntry], Message]]:
-    yield list(pending), _notification_message(pending, observed_epoch=observed_epoch)
+    yield list(pending), _notification_message(pending)
     for count in range(len(pending), 0, -1):
         selected = list(pending[:count])
-        yield selected, _notification_message(
-            selected, digest=True, observed_epoch=observed_epoch
-        )
+        yield selected, _notification_message(selected, digest=True)
 
 
 def _notification_fits(

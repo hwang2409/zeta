@@ -25,6 +25,14 @@ or tool text is put in spans.
 3. Restart zeta. Telemetry is read once at startup; the serve
    `set_settings` request does not change it.
 
+   A serve client with the `home_settings_v1` feature can turn the built-in
+   endpoint on or off instead. That update changes only the endpoint line
+   (under an existing `[otel]` header, else a top-level `otel.endpoint` line;
+   it never adds or removes the header), so on then off restores the file's
+   exact bytes. It publishes `settings.toml` with mode `0600` (an existing
+   `0644` file becomes `0600` on its first write); a no-op update does not
+   rewrite it.
+
 Rules for `[otel]`:
 
 - `endpoint` is the only key. Without it, telemetry is off: no OpenTelemetry
@@ -104,6 +112,61 @@ tool name, request id, protocol version) to its `execute_tool` span; a prompt
 or resource call with no tool span gets its own `CLIENT` span. Server startup,
 refresh, and notifications carry no context.
 
+## built-in receiver
+
+Zeta has its own receiver, which stores traces for `zeta serve`'s
+`telemetry_*` reads. To use it, set the endpoint to exactly:
+
+```toml
+[otel]
+endpoint = "http://127.0.0.1:4323/v1/traces"
+```
+
+Every zeta process with this exact endpoint (the TUI, `zeta -p`, and
+`zeta serve`) starts the receiver when none is running for its home. Any
+other endpoint, even another loopback address or path, is an external
+collector, and zeta never starts anything for it.
+
+- The receiver runs as `zeta otel receiver --idle-exit` in its own process
+  session. It outlives the zeta process that started it, because the home's
+  other zeta processes export to it too. It exits by itself, and releases its
+  lock, after 15 minutes with no OTLP ingest and no `/health` request. Every
+  running zeta process with this endpoint checks `/health` every 10 seconds,
+  so the receiver stays up while one runs, and exits about 15 minutes after
+  the last one ends or turns telemetry off. Stop it sooner with `kill <pid>`;
+  the next zeta process starts it again.
+- When several processes start at the same time, the receiver's lock on
+  `$ZETA_HOME/telemetry/receiver.lock` keeps one; the others exit. The lock is
+  released when the process ends, also after a crash, so a new receiver can
+  start.
+- Each zeta process checks the receiver's `/health` every 10 seconds on a
+  background thread. If a launch does not answer within 15 seconds, it tries
+  again after 1, 2, 4, and 8 seconds. After five failed launches in a row it
+  stops trying and shows `error`; run `zeta otel receiver` by hand to see why.
+- If the `otel` extra is not installed, startup stops with
+  `OpenTelemetry support is not installed; install zeta[otel]`.
+- Each home has a random, non-secret id in `$ZETA_HOME/telemetry/home-id`,
+  which `/health` also reports. With the built-in endpoint, spans carry it as
+  the resource attribute `zeta.home.id`. The receiver stores only spans with
+  its own home id; it drops other spans (from another home, or from an older
+  zeta without the id), counts them in `/health` under
+  `dropped.foreign_home`, and reports them as OTLP `rejected_spans`. The id is
+  used only for this check and is not stored with the spans.
+- If the receiver on port 4323 belongs to another zeta home, zeta starts
+  nothing, sends no spans, and `/status` shows
+  `error (port 4323 held by another zeta home)`. It checks again every 10
+  seconds.
+- Zeta sends spans only after a `/health` check confirmed this home's
+  receiver. A flush before that (for example at shutdown) first makes one
+  `/health` check with a 1 second limit; if it does not confirm this home, the
+  spans are dropped, and `/status` shows the last export as an error.
+
+`zeta otel receiver` requires telemetry to be on. Set the endpoint in
+`~/.zeta/settings.toml` (or `$ZETA_HOME/settings.toml`) before you start it.
+You can start it by hand with either the built-in or an external endpoint.
+Without `--idle-exit`, it runs until you stop it. It exits with `already running at
+http://127.0.0.1:4323` when the home's receiver already runs.
+
 ## status
 
 The TUI `/status` card has one line:
@@ -112,6 +175,16 @@ The TUI `/status` card has one line:
 - `otel: healthy (127.0.0.1:4318)`
 - `otel: degraded (export unavailable)`
 
+With the built-in endpoint, a second line shows the receiver URL, its state
+(`starting`, `ready`, `stopped`, or `error`), and this process's latest export:
+
+- `otel receiver: http://127.0.0.1:4323/v1/traces ready, last export ok 3s ago`
+- `otel receiver: http://127.0.0.1:4323/v1/traces starting, no export yet`
+
+Serve `status` and `telemetry_status` show the same values (see
+[serve-protocol.md](serve-protocol.md)). Reading them never waits on the
+receiver.
+
 Export runs on a background thread, batched every 5 seconds. When a batch
 fails, the state becomes `degraded`; the next successful batch makes it
 `healthy` again. A failed export never changes agent results, and exporter
@@ -119,56 +192,92 @@ errors are not printed. Spans that cannot be sent are dropped (queue limit
 2048). On exit, zeta shuts the exporter down off the event loop; the SDK may
 wait for its last export.
 
-## local viewer (Jaeger)
+## local viewer (otel-gui)
 
-This is one copy-paste proof journey. It starts Jaeger and runs a short prompt
-from an explicitly selected feature worktree. It uses a disposable,
-credential-free `ZETA_HOME`, so it does not overwrite real settings or mutate a
-globally installed zeta tool.
+This is one copy-paste proof journey. It downloads the exact-version, digest-pinned, MIT-licensed
+`otel-gui` v3.1.0 macOS arm64 release into disposable space and runs it on
+literal loopback only. It uses a disposable, credential-free `ZETA_HOME`, so it
+does not overwrite real settings or mutate a globally installed zeta tool.
 
-Set `OTEL_WORKTREE` to the absolute path of the checked-out feature revision
-before starting. The revision check below is required: do not run this journey
-from another checkout.
+Set `OTEL_WORKTREE` to the absolute path of the checked-out revision before
+starting. The revision check below is required: do not run this journey from
+another checkout.
 
 ```console
-OTEL_WORKTREE=/absolute/path/to/the/zeta-feature-worktree
-OTEL_REVISION=ca8dad93ee5cfe2fb33f004ec84cfc0f8c0a2861
-ZETA_HOME="$(mktemp -d "${TMPDIR:-/tmp}/zeta-otel-home.XXXXXX")"
+(
+  set -e
+  OTEL_WORKTREE=/absolute/path/to/the/zeta-checkout
+  OTEL_REVISION=663bc41baebf0aeb7e70a7605e75641240ee9abd
+  OWNED_ZETA_HOME="$(mktemp -d "${TMPDIR:-/tmp}/zeta-otel-home.XXXXXX")"
+  OWNED_VIEWER_HOME="$(mktemp -d "${TMPDIR:-/tmp}/otel-gui.XXXXXX")"
+  VIEWER_URL=https://github.com/metafab/otel-gui/releases/download/v3.1.0/otel-gui-macos-arm64.tar.gz
+  VIEWER_SHA256=2982fd3b3c44a459dd8a8ae973c7b6a835165ddaad4b500e414272122f3a281d
 
-cd "$OTEL_WORKTREE" && uv run --extra otel python -c 'import zeta; print(zeta.__file__)'
-test "$(git -C "$OTEL_WORKTREE" rev-parse HEAD)" = "$OTEL_REVISION"
+  cleanup() {
+    status=$?
+    trap - EXIT INT TERM HUP
+    if [ -n "${VIEWER_PID:-}" ]; then
+      kill "$VIEWER_PID" 2>/dev/null || true
+      wait "$VIEWER_PID" 2>/dev/null || true
+    fi
+    rm -rf "$OWNED_ZETA_HOME" "$OWNED_VIEWER_HOME"
+    exit "$status"
+  }
+  trap cleanup EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
 
-mkdir -p "$ZETA_HOME"
-cat > "$ZETA_HOME/settings.toml" <<'EOF'
+  test "$(git -C "$OTEL_WORKTREE" rev-parse HEAD)" = "$OTEL_REVISION"
+  cd "$OTEL_WORKTREE"
+  uv run --extra otel python -c 'import zeta; print(zeta.__file__)'
+
+  mkdir -p "$OWNED_ZETA_HOME"
+  cat > "$OWNED_ZETA_HOME/settings.toml" <<'EOF'
 [otel]
-endpoint = "http://127.0.0.1:4318/v1/traces"
+endpoint = "http://127.0.0.1:4319/v1/traces"
 EOF
-
-docker run -d --rm --name zeta-jaeger \
-  -p 127.0.0.1:4318:4318 \
-  -p 127.0.0.1:16686:16686 \
-  cr.jaegertracing.io/jaegertracing/jaeger:2.23.0
-cd "$OTEL_WORKTREE" && ZETA_HOME="$ZETA_HOME" uv run --extra otel zeta \
-  --provider ollama --model qwen3:4b --no-session --yolo --max-turns 4 \
-  -p 'use the agent tool to ask one child agent to run a short check, then use the bash tool to print "otel-proof"; report only success'
-open http://127.0.0.1:16686
-# when finished:
-docker stop zeta-jaeger
-rm -rf "$ZETA_HOME"
+  curl -fsSL "$VIEWER_URL" -o "$OWNED_VIEWER_HOME/otel-gui.tar.gz"
+  printf '%s  %s\n' "$VIEWER_SHA256" "$OWNED_VIEWER_HOME/otel-gui.tar.gz" | shasum -a 256 -c -
+  tar -xzf "$OWNED_VIEWER_HOME/otel-gui.tar.gz" -C "$OWNED_VIEWER_HOME"
+  VIEWER_BIN=$(find "$OWNED_VIEWER_HOME" -type f -name otel-gui -perm -111 | head -1)
+  test -n "$VIEWER_BIN"
+  HOST=127.0.0.1 PORT=4319 "$VIEWER_BIN" &
+  VIEWER_PID=$!
+  viewer_ready=false
+  for _ in $(seq 1 30); do
+    VIEWER_STATE=$(ps -p "$VIEWER_PID" -o state= 2>/dev/null || true)
+    case "$VIEWER_STATE" in
+      ''|Z*)
+        wait "$VIEWER_PID"
+        exit 1
+        ;;
+    esac
+    if curl -fsS --max-time 1 http://127.0.0.1:4319/ >/dev/null; then
+      viewer_ready=true
+      break
+    fi
+    sleep 1
+  done
+  test "$viewer_ready" = true
+  ZETA_HOME="$OWNED_ZETA_HOME" uv run --extra otel zeta \
+    --provider ollama --model qwen3:4b --no-session --yolo --max-turns 8 \
+    -p 'you must use the agent tool now: ask exactly one child agent to run a short check. after the child returns, use the bash tool to print exactly otel-proof. do not answer until both tool calls complete. report only success.'
+  open http://127.0.0.1:4319
+  printf 'inspect the newest zeta trace in otel-gui, then press enter to finish: '
+  IFS= read -r _
+)
 ```
 
-The first `uv run` must print a `zeta` path under `OTEL_WORKTREE`, and the
-revision check must pass. The local Ollama provider does not use account
-credentials. In Jaeger, select service `zeta` and open the newest trace. The
-tree should show the agent span, a nested child-agent span, and an
-`execute_tool` span for the tool call. The JSON API in this Jaeger version is
-`/api/v3/traces?query.service_name=zeta&...`. Zeta keeps working after
-`docker stop zeta-jaeger`; `/status` shows `degraded` after the next batch.
-
-If you intentionally use a real home instead, set `ZETA_HOME="$HOME/.zeta"` and
-edit only the existing `[otel]` setting without replacing the file. Restore the
-setting and restart zeta processes after the proof. The disposable-home journey
-above is the safe default.
+The viewer readiness check waits up to about 60 seconds before failing. The
+first `uv run` must print a `zeta` path under `OTEL_WORKTREE`, and the revision
+check must pass. The local Ollama provider does not use account
+credentials. In otel-gui, open the newest `zeta` trace. The tree should show
+the parent `invoke_agent` span, its `execute_tool agent` span, the nested child
+agent, and the child work. The viewer and OTLP endpoint above bind only to
+`127.0.0.1`; do not replace it with a wildcard or public address. Zeta keeps
+working after the viewer stops; `/status` shows `degraded` after the next
+batch.
 
 ## joining traces from another program (achilles)
 

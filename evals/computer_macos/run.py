@@ -23,6 +23,7 @@ EXPECTED_PROVIDER = "codex"
 EXPECTED_MODEL = "gpt-5.6-luna"
 TRIAL_DEADLINE = 300
 PILOT_DEADLINE = 1200
+CLOSE_TIMEOUT = 10
 TASK = "Open the local zeta fixture in Safari and click the blue target exactly once."
 
 
@@ -175,10 +176,14 @@ class MacSafari:
         process = await asyncio.create_subprocess_exec("osascript", "-e", source, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         try:
             stdout, stderr = await process.communicate()
-        except BaseException:
+        except BaseException as exc:
             if process.returncode is None:
                 process.kill()
-            await process.wait()
+            try:
+                async with asyncio.timeout(CLOSE_TIMEOUT):
+                    await process.wait()
+            except TimeoutError:
+                exc.add_note("osascript did not exit after kill")
             raise
         if process.returncode:
             raise RuntimeError(stderr.decode(errors="replace").strip() or f"osascript exited {process.returncode}")
@@ -226,7 +231,7 @@ class MacSafari:
  end tell""")).strip()
             if outcome not in {"closed", "owned_window_missing", "owned_window_tabs_changed"}:
                 raise RuntimeError("Safari cleanup outcome was invalid")
-        except BaseException as exc:  # noqa: BLE001 - retain truthful partial evidence
+        except Exception as exc:  # noqa: BLE001 - retain truthful partial evidence
             result["close_failed"] = True
             result["errors"].append(str(exc) or type(exc).__name__)
         else:
@@ -256,43 +261,86 @@ async def _run_zeta_loop(provider: ProviderAdapter, backend: Any, run_dir: Path)
     registry = ToolRegistry(run_dir, session_store=session, skill_catalog=SkillCatalog.empty(), computer=ComputerUseConfig(enabled=True, default_app_access="allow"), required_tool_names=("computer",))
     registry.computer_backend = backend
     loop = AgentLoop(provider, session, registry=registry, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True, max_turns=8)
-    await loop.activate()
     events: list[Any] = []
+    cancellation = None
     try:
+        await loop.activate()
         async for event in loop.run_turn(TASK, origin=MessageOrigin.USER):
             events.append(event)
             if event.type is StreamEventType.ERROR:
                 raise RuntimeError(event.error.message if event.error else "provider failed")
+    except asyncio.CancelledError as exc:
+        cancellation = exc
     finally:
+        close_failure = None
         for close in (loop.close, registry.close):
             task = asyncio.create_task(close())
+            interrupted = await _drain(task, CLOSE_TIMEOUT)
+            cancellation = cancellation or interrupted
             try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                asyncio.current_task().uncancel()
-                await task
-        session.close()
+                _cleanup_result(task)
+            except asyncio.CancelledError as exc:
+                cancellation = cancellation or exc
+            except Exception as exc:  # noqa: BLE001 - the other close must still run
+                close_failure = close_failure or exc
+        try:
+            session.close()
+        finally:
+            if cancellation is not None:
+                raise cancellation
+        if close_failure is not None:
+            raise close_failure
     return _event_metrics(events)
 
 
-async def _bounded(awaitable: Any, timeout: float) -> Any:
-    task = asyncio.create_task(awaitable)
-    try:
-        return await asyncio.wait_for(task, timeout)
-    except BaseException:
-        if not task.done():
-            task.cancel()
+def _consume_task_exception(task: asyncio.Task[Any]) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+async def _drain(task: asyncio.Task[Any], timeout: float) -> asyncio.CancelledError | None:
+    # Wait without forwarding cancellation or renewing the budget on repeated cancels.
+    clock = asyncio.get_running_loop().time
+    deadline = clock() + timeout
+    cancellation = None
+    while not task.done() and (remaining := deadline - clock()) > 0:
         try:
-            await task
-        except (Exception, asyncio.CancelledError):  # noqa: BLE001, S110 - drain before propagating
-            pass
-        raise
+            await asyncio.wait({task}, timeout=remaining)
+        except asyncio.CancelledError as exc:
+            cancellation = cancellation or exc
+    return cancellation
+
+
+def _cleanup_result(task: asyncio.Task[Any]) -> Any:
+    if not task.done():
+        task.cancel()
+        task.add_done_callback(_consume_task_exception)
+        raise TimeoutError("cleanup exceeded its deadline")
+    return task.result()
+
+
+async def _bounded(awaitable: Any, timeout: float, *, drain_timeout: float) -> Any:
+    task = asyncio.create_task(awaitable)
+    cancellation = None
+    try:
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+    except asyncio.CancelledError as exc:
+        cancellation = exc
+    else:
+        if task in done:
+            return task.result()
+    task.cancel()
+    interrupted = await _drain(task, drain_timeout)
+    task.add_done_callback(_consume_task_exception)
+    if cancellation is not None or interrupted is not None:
+        raise cancellation or interrupted
+    raise TimeoutError("operation exceeded its deadline")
 
 
 async def _cleanup_step(name: str, action: Callable[[], Any]) -> CleanupEvidence:
     observed = action()
     if hasattr(observed, "__await__"):
-        observed = await _bounded(observed, 10)
+        observed = await _bounded(observed, CLOSE_TIMEOUT, drain_timeout=CLOSE_TIMEOUT)
     if name == "backend":
         return {"backend_closed": bool(observed)}
     if name == "fixture":
@@ -319,7 +367,7 @@ async def _cleanup_trial(
             step = await _cleanup_step(name, action)
             errors.extend(step.pop("errors", ()))
             evidence.update(step)
-        except BaseException as exc:  # noqa: BLE001 - cleanup continues after cancellation/failure
+        except Exception as exc:  # noqa: BLE001 - other cleanup steps must still run
             errors.append(str(exc) or type(exc).__name__)
     return evidence
 
@@ -353,23 +401,34 @@ async def run_trial(
             ownership = await browser.open_owned(url)
         if provider.provider != EXPECTED_PROVIDER or provider.model != EXPECTED_MODEL:
             raise RuntimeError(f"provider/model contract mismatch: {provider.provider}/{provider.model}")
-        metrics = await _bounded(_run_zeta_loop(provider, backend, run_dir), TRIAL_DEADLINE)
+        metrics = await _bounded(_run_zeta_loop(provider, backend, run_dir), TRIAL_DEADLINE, drain_timeout=2 * CLOSE_TIMEOUT + 1)
         grade = grade_trial(trial_state(run_dir / "fixture", trial))
         if not grade["pass"]:
             raise RuntimeError(f"trial {trial} grade failed")
         result = {"trial": trial, "provider": provider.provider, "model": provider.model, "metrics": metrics, "grade": {"trial": trial, "pass": grade["pass"], "clicks": grade["clicks"], "valid_clicks": grade["valid_clicks"]}, "status": "complete"}
     except BaseException as exc:  # noqa: BLE001 - cleanup must run for cancellation and timeout
         failure = exc
-    cleanup = await _cleanup_trial(backend, fixture, browser, ownership)
-    if result is not None:
+    cleanup_task = asyncio.create_task(_cleanup_trial(backend, fixture, browser, ownership))
+    # Allow all three steps their own execution and drain budgets.
+    cancellation = await _drain(cleanup_task, 6 * CLOSE_TIMEOUT + 1)
+    try:
+        cleanup = _cleanup_result(cleanup_task)
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        cleanup = _empty_cleanup()
+        cleanup["errors"].append(str(exc) or type(exc).__name__)
+        if isinstance(exc, asyncio.CancelledError):
+            cancellation = cancellation or exc
+        elif failure is None:
+            failure = exc
+    if cancellation is not None and not isinstance(failure, asyncio.CancelledError):
+        failure = cancellation
+    if result is not None and failure is None:
         if not all(cleanup[key] for key in ("fixture_dead", "backend_closed", "owned_browser_state_removed")):
             failure = RuntimeError(f"trial cleanup failed: {cleanup}")
             failure.cleanup = cleanup
             raise failure
         result["cleanup"] = cleanup
         return result
-    if isinstance(failure, asyncio.CancelledError):
-        failure = TimeoutError("trial cleanup cancelled")
     failure.cleanup = cleanup
     raise failure
 
@@ -388,7 +447,7 @@ async def _close_fixture(fixture: Any) -> bool:
             await asyncio.wait_for(process.wait(), 5)
         except TimeoutError:
             process.kill()
-            await process.wait()
+            await asyncio.wait_for(process.wait(), CLOSE_TIMEOUT)
     return process.returncode is not None
 
 
@@ -459,6 +518,9 @@ async def _pilot(
         status = "cancelled" if isinstance(exc, asyncio.CancelledError) else "timeout" if isinstance(exc, TimeoutError) else "failed"
         error = type(exc).__name__ if status != "failed" else str(exc) or type(exc).__name__
         cleanup = getattr(exc, "cleanup", None)
+        if isinstance(exc, TimeoutError) and isinstance(exc.__cause__, asyncio.CancelledError):
+            # asyncio.timeout() keeps the original cancellation as its cause.
+            cleanup = getattr(exc.__cause__, "cleanup", cleanup)
         if cleanup is not None:
             trial_cleanup.append(cleanup)
         raise

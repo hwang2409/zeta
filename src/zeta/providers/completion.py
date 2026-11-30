@@ -48,6 +48,7 @@ MAX_ACCOUNT_LOCK_ATTEMPTS = 5
 MAX_ACCOUNT_LOCK_RETRY_SECONDS = 120.0
 TRANSPORT_IDLE_SECONDS = 90.0
 MAX_STALL_RETRIES = 2
+MAX_INVALID_REQUEST_RETRIES = 1
 MODEL_PROGRESS_IDLE_SECONDS = 15 * 60.0
 _RETRYABLE_STATUS_CODES = {
     408, 409, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 529
@@ -123,9 +124,15 @@ class CompletionRetryBudget:
     max_attempts: int = MAX_PROVIDER_ATTEMPTS
     retry_wait_seconds: float = 0.0
     original_error: Any | None = None
+    first_failure_retryable: bool = False
+    first_failure_code: str = "provider_error"
+    first_failure_at: float | None = None
+    failure_elapsed: float = 0.0
     exhausted: bool = False
     max_stall_retries: int = MAX_STALL_RETRIES
     stall_retries: int = 0
+    max_invalid_request_retries: int = MAX_INVALID_REQUEST_RETRIES
+    invalid_request_retries: int = 0
     excluded_stall_seconds: float = 0.0
     records: list[dict[str, object]] = field(default_factory=list)
     attempt_records: list[dict[str, object]] = field(default_factory=list)
@@ -170,8 +177,16 @@ class CompletionRetryBudget:
         event_data: Mapping[str, Any] | None = None,
     ) -> RetryPlan | None:
         first_failure = self.original_error is None
+        retryable = retryable_provider_error(source, event_data)
         if first_failure:
             self.original_error = source
+            self.first_failure_retryable = retryable
+            self.first_failure_at = now
+            code = getattr(source, "code", None)
+            if code in ("server_error", "timeout", "transport_error", "http_error", "stream_error", "account_lock_timeout"):
+                self.first_failure_code = code
+        assert self.first_failure_at is not None
+        self.failure_elapsed = max(0.0, now - self.first_failure_at)
         limit = getattr(source, "subscription_limit", None)
         if limit is not None and not self.exhausted:
             wait = subscription_limit_wait(limit.resets_at.timestamp(), time.time())
@@ -183,7 +198,7 @@ class CompletionRetryBudget:
                 retry_after=wait,
                 subscription_limit=limit,
             )
-        if self.exhausted or not retryable_provider_error(source, event_data):
+        if self.exhausted or not retryable:
             return None
         is_account_lock = getattr(source, "code", None) == "account_lock_timeout"
         if is_account_lock:
@@ -216,6 +231,13 @@ class CompletionRetryBudget:
                 self.records.append({"decision": "budget-exhausted"})
                 return None
             self.stall_retries += 1
+        if getattr(source, "retry_reason", None) == "invalid_request_error":
+            # A provider-side pre-output stream error gets one retry, then stays terminal.
+            if self.invalid_request_retries >= self.max_invalid_request_retries:
+                self.exhausted = True
+                self.records.append({"decision": "budget-exhausted"})
+                return None
+            self.invalid_request_retries += 1
         assert self.started_at is not None
         elapsed = (
             now
@@ -983,6 +1005,8 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 data["until"] = limit.resets_at.timestamp()
                 data["account"] = str(limit.account)
                 data["text"] = f"{limit.account} {rate_limit_hold_text(data)}"
+                if limit.detail:
+                    data["text"] += f" ({limit.detail})"
                 return StreamEvent(StreamEventType.RETRY, data=data)
             data["text"] = (
                 f"{self._adapter.provider} {rate_limit_hold_text(data)} "
@@ -1241,6 +1265,8 @@ def retry_error_label(error: BaseException | object) -> str:
         return "529 overloaded"
     if getattr(error, "retry_reason", None) == "stream_error":
         return "provider error (stream_error)"
+    if getattr(error, "retry_reason", None) == "invalid_request_error":
+        return "provider error (invalid_request_error)"
     if status_code is not None:
         return f"{status_code} server error"
     if getattr(error, "retryable", False):

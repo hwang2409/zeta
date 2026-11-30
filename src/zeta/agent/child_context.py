@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -12,7 +13,7 @@ from ..core.project_context import (
     load_project_context,
     resolve_project_context_from_projects,
 )
-from ..core.session import env_home
+from ..core.session import env_home, login_home
 from ..core.slash import effective_budget_for_model
 from ..models.catalog import provider_for_model
 from ..path_identity import same_physical_path
@@ -25,13 +26,17 @@ from ..protocol.types import (
     Message,
     MessageRole,
     TextContent,
+    assistant_text,
     is_owned_completion_backend,
 )
 from ..providers.factory import build_backend, child_credential_error, credential_store
 from ..runtime.prompt import (
+    CHILD_PROFILE_BODY,
     PromptFragment,
     RuntimePrompt,
+    child_profile_contribution,
     owned_fragment,
+    owned_span,
     replace_owned_fragment,
 )
 from ..tools import ToolRegistry
@@ -70,7 +75,7 @@ async def consume_run(
 
 
 def resolve_child_backend(
-    loop: AgentLoop, model: object
+    loop: AgentLoop, model: object, *, pinned_context: Any = None
 ) -> tuple[CompletionBackend | None, str | None]:
     """Give composed child loops a distinct backend owner."""
     if model is None:
@@ -83,7 +88,7 @@ def resolve_child_backend(
         provider = provider_for_model(model)
     except ValueError as exc:
         return None, f"agent error: {exc}"
-    context = getattr(loop, "account_context", None)
+    context = pinned_context if pinned_context is not None else getattr(loop, "account_context", None)
     account_kwargs = context.backend_kwargs(provider) if context is not None else {}
     store = credential_store(provider, **account_kwargs)
     if (error := child_credential_error(store, provider)) is not None:
@@ -99,6 +104,25 @@ def resolve_child_backend(
         return None, f"agent error: could not start {provider} backend: {exc}"
     return backend, None
 
+
+async def refuse_held_child_backend(loop: AgentLoop, child_backend: object) -> str | None:
+    """Refusal text when the child's account has a long cached hold, read off-loop.
+
+    On refusal, a backend built only for this child is closed before returning.
+    """
+    accounts = getattr(loop, "account_context", None)
+    if accounts is None:
+        return None
+    refusal = await asyncio.to_thread(
+        accounts.spawn_hold_refusal, getattr(child_backend, "provider", None)
+    )
+    if (
+        refusal is not None
+        and child_backend is not loop.backend
+        and is_owned_completion_backend(child_backend)
+    ):
+        await loop.close_backend(child_backend, stage="child_construction")
+    return refusal
 
 def _load_child_project_context(
     loop: AgentLoop,
@@ -117,7 +141,7 @@ def _load_child_project_context(
     )
     home_hint = loop.active_home
     zeta_home = Path(home_hint) if home_hint else env_home()
-    discovery = discover_project(child_cwd, user_home=zeta_home.parent)
+    discovery = discover_project(child_cwd, user_home=login_home())
     registry = loop.project_registry
     if projection is None and registry is not None:
         projection = registry.project_context_projection(loop.root_project_id)
@@ -242,20 +266,27 @@ def _compose_child_project_context(
         preset,
         explicit_finish=explicit_finish,
     )
-    if not isinstance(prompt, str):
-        return replace(
-            context,
-            system_prompt=cast(str, prompt),
-            prompt_components={},
-        )
-    shift = len(preset.preamble) + 2 if preset.preamble else 0
+    shift = (
+        len(preset.preamble) + 2 if preset.preamble and isinstance(prompt, str) else 0
+    )
     components = {
         key: {**component, "offset": int(component["offset"]) + shift}
         for key, component in context.prompt_components.items()
+        if key != CHILD_PROFILE_BODY and isinstance(prompt, str)
     }
+    if preset.path is not None and preset.prompt_suffix:
+        text = prompt if isinstance(prompt, str) else assistant_text(prompt)
+        length = len(child_profile_contribution(preset.prompt_suffix))
+        finish_length = len(_EXPLICIT_FINISH_GUIDANCE) + 2 if explicit_finish else 0
+        span = owned_span(text, len(text) - finish_length - length, length)
+        components[CHILD_PROFILE_BODY] = {
+            "offset": span.offset,
+            "length": span.length,
+            "digest": span.digest,
+        }
     return replace(
         context,
-        system_prompt=prompt,
+        system_prompt=cast(str, prompt),
         memory_offset=(
             context.memory_offset + shift if context.memory_offset is not None else None
         ),
@@ -310,19 +341,17 @@ def _compose_child_system_prompt(
     """Apply the preset preamble and custom body to the child prompt."""
 
     composed = compose_system_prompt(system_prompt, preset.preamble)
-    body = preset.prompt_suffix
+    body = child_profile_contribution(preset.prompt_suffix)
     if explicit_finish:
-        body = (
-            f"{body}\n\n{_EXPLICIT_FINISH_GUIDANCE}"
-            if body
-            else _EXPLICIT_FINISH_GUIDANCE
-        )
+        body += "\n\n" + _EXPLICIT_FINISH_GUIDANCE
     if not body:
         return composed
     if isinstance(composed, Message):
+        if preset.path is None:
+            body = body.removeprefix("\n\n")
         return Message(
             MessageRole.SYSTEM,
             [*composed.content, TextContent(body)],
             metadata=dict(composed.metadata),
         )
-    return composed + "\n\n" + body
+    return composed + body

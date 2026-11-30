@@ -14,12 +14,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ...core.agent_progress import read_agent_lifecycle
+from ...core.agent_progress import live_agent_lifecycle, read_agent_lifecycle
+from ...core.agent_state import LoadedAgentLifecycle
 from ...core.checkpoints import (
     ConversationEntry,
     ConversationIntegrityError,
     load_session_json,
 )
+from ...core.child_runs import read_child_lifecycle
 from ...core.session_files import (
     SessionError,
     SessionFileReplaced,
@@ -85,13 +87,25 @@ def agent_path_signature(path: Path) -> tuple[int, int, int] | None:
     return stat.st_mtime_ns, stat.st_size, stat.st_ino
 
 
+def _has_entries(path: Path) -> bool:
+    # An empty agents/<n> is a reserved index with no child store yet, not a child.
+    try:
+        with os.scandir(path) as entries:
+            return next(entries, None) is not None
+    except OSError:
+        return False
+
+
 def agent_child_paths(path: Path, candidates: set[Path] | None) -> tuple[Path, ...]:
     if candidates is None:
         try:
             candidates = set((path / "agents").iterdir())
         except OSError:
             return ()
-    children = (child for child in candidates if child.is_dir() and not child.is_symlink())
+    children = (
+        child for child in candidates
+        if child.is_dir() and not child.is_symlink() and _has_entries(child)
+    )
     return tuple(sorted(children, key=lambda child: (not child.name.isdigit(), child.name)))
 
 
@@ -103,19 +117,31 @@ def agent_tree_signature(
 ) -> tuple[object, ...]:
     state = path_signature(path / "session_state.json")
     registration = state, path_signature(path / "agents")
-    lifecycles = tuple(
-        (child, path_signature(child / "agent_lifecycle.json")) for child in running
-    )
-    return path, selected_index, registration, lifecycles
+    lifecycles = []
+    for child in running:
+        marker = child / "agent_lifecycle.json"
+        live = live_agent_lifecycle(marker)
+        lifecycles.append((child, path_signature(marker), live.get("state") if live else None))
+    return path, selected_index, registration, tuple(lifecycles)
 
 
 def _read_agent_lifecycle(path: Path) -> dict[str, object] | None:
-    lifecycle_path = path / "agent_lifecycle.json"
     try:
-        lifecycle = read_agent_lifecycle(lifecycle_path)
+        lifecycle = read_agent_lifecycle(path / "agent_lifecycle.json")
+        if not isinstance(lifecycle, dict):
+            return None
+        root = path.absolute()
+        while root.parent.name == "agents":
+            root = root.parent.parent
+        if root != path.absolute() and lifecycle.get("state") in {"running", "idle", "finishing"}:
+            with ConversationStore(root.parent, session_id=root.name, _read_only=True, _must_exist=True) as parent:
+                durable, _ = read_child_lifecycle(parent, path.absolute())
+                if isinstance(durable, LoadedAgentLifecycle) and durable.value.get("state") == "suspended":
+                    return durable.value
+        return lifecycle
     except (ConversationIntegrityError, OSError, ValueError):
         return None
-    return lifecycle if type(lifecycle) is dict else None
+
 
 
 class TodoStateNotWritten(Exception):

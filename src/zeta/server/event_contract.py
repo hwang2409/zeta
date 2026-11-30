@@ -7,6 +7,7 @@ from ..core.checkpoints import ConversationEntry
 from ..core.retention.computer import public_tool_result
 from ..protocol.types import Message, StreamEvent, StreamEventType
 from ..tools.computer.projection import computer_state
+from .handlers.resources.account_list import FEATURE as ACCOUNT_FEATURE
 from .protocol import TOOL_OUTPUT_MAX_BYTES, EventDescriptor, bounded
 
 
@@ -62,6 +63,24 @@ def image_stub(block: Mapping[str, object]) -> dict[str, object]:
     return stub
 
 
+FeatureFields = Mapping[str, Mapping[str, object]]
+
+
+def auth_error_feature_fields(
+    event: StreamEvent, login_hint: Mapping[str, str],
+) -> FeatureFields:
+    """Replace legacy provider details only for clients that opted in."""
+    if event.auth_account is None:
+        return {}
+    public_data = {**login_hint, "auth_account": event.auth_account}
+    if "agent_instance_id" in event.data:
+        public_data["agent_instance_id"] = event.data["agent_instance_id"]
+    return {ACCOUNT_FEATURE: {
+        "error": {"code": "auth_error", "message": "Account sign-in required."},
+        "data": public_data,
+    }}
+
+
 def config_changed_wire_fields(event: StreamEvent) -> dict[str, object]:
     """Return the prepared live-config payload without rebuilding it."""
 
@@ -96,6 +115,8 @@ LEGACY_NOTIFICATION_WIRE_EVENT = EventDescriptor.SUB_AGENT_RECEIPT
 NOTIFICATION_WIRE_EVENTS = {
     "agent_completion": LEGACY_NOTIFICATION_WIRE_EVENT,
     "child_idle": EventDescriptor.CHILD_IDLE,
+    "child_recovered": EventDescriptor.CHILD_RECOVERED,
+    "child_suspended": EventDescriptor.CHILD_SUSPENDED,
     "child_hold": EventDescriptor.CHILD_HOLD,
     "task_exited": EventDescriptor.TASK_EXIT_NOTIFICATION,
     "project_inbox": EventDescriptor.PROJECT_INBOX_NOTIFICATION,
@@ -112,6 +133,8 @@ LIVE_NOTIFICATION_KINDS = frozenset({"project_inbox_health"})
 def notification_wire_event(kind: object, protocol_version: str) -> EventDescriptor:
     """Preserve the legacy notification event until protocol 1.2."""
 
+    if kind == "child_suspended":
+        return EventDescriptor.CHILD_SUSPENDED
     if protocol_version != "1.2":
         return LEGACY_NOTIFICATION_WIRE_EVENT
     return NOTIFICATION_WIRE_EVENTS.get(kind, LEGACY_NOTIFICATION_WIRE_EVENT)
@@ -232,6 +255,9 @@ def tool_start(
 
 def tool_output(event: StreamEvent, *, fidelity: bool = False) -> dict[str, object]:
     data = dict(event.data)
+    step = data.pop("step", None)
+    if isinstance(step, str):
+        data["step"] = bounded(step)
     if fidelity:
         data, _ = project_tool_value(data)
     tool_call = _tool_call(event)

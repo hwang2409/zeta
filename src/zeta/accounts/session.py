@@ -19,8 +19,9 @@ from ..oauth import OAUTH_REFRESH_TIMEOUT_SECONDS
 from ..protocol.types import is_owned_completion_backend
 from .availability import AccountDisplay
 from .exhaustion import classify_subscription_limit, recovery_alternatives
+from .status import AccountStatus, account_status, spawn_hold_refusal
 from .store import AccountError, AccountId, AccountStore
-from .usage import read_usage, record_subscription_limit
+from .usage import read_usage, record_usage_snapshot
 
 if TYPE_CHECKING:
     from ..core.session import SessionManager, SessionMetadata
@@ -213,8 +214,48 @@ class SessionAccountContext:
                 result["account"] = account
         return result
 
+    def transition_active(self) -> bool:
+        return self._switch_lock.locked()
+
     def snapshot(self) -> dict[str, AccountId]:
         return dict(self._pins)
+
+    def status_snapshot(self, *, held: bool = False) -> list[AccountStatus]:
+        """Read cached usage off-loop; never resolve new pins or refresh remotely."""
+        if self._account_state_unknown:
+            return []
+        try:
+            pins = self.snapshot()
+            if self._frozen:
+                providers = (self._active_provider,) if self._active_provider else ()
+            else:
+                providers = ("anthropic", "codex")
+            accounts = [
+                account for provider in providers
+                if not api_key_mode(provider)
+                and (account := pins.get(provider) or self.store.default(provider)) is not None
+            ]
+            if not accounts:
+                return []
+            displays = self.store.list_display()
+        except (AccountError, OSError, ValueError):
+            return []
+        return [account_status(displays, account, held=held) for account in accounts]
+
+    def spawn_hold_refusal(self, provider: str | None) -> str | None:
+        """Read cached usage off-loop; refuse a child whose account holds for long."""
+        canonical = account_provider(provider or "")
+        if canonical is None or api_key_mode(canonical) or self._account_state_unknown:
+            return None
+        try:
+            account = self._pins.get(canonical) or self.store.default(canonical)
+            if account is None:
+                return None
+            return spawn_hold_refusal(
+                read_usage(self.store, account), account, self.store.list_display
+            )
+        except (AccountError, OSError, ValueError):
+            return None
 
     async def list_snapshot(self) -> AccountListSnapshot:
         selected = self.snapshot()
@@ -253,6 +294,27 @@ class SessionAccountContext:
             _unavailable_accounts=self._unavailable_accounts,
         )
 
+    def restore_child_snapshot(self, provider: str, pins: dict[str, str]) -> SessionAccountContext:
+        canonical = account_provider(provider)
+        context = SessionAccountContext(
+            self.home, self.store, None, self.metadata,
+            _frozen=True, _active_provider=canonical,
+        )
+        if canonical is not None and canonical in pins:
+            context._pins[canonical] = AccountId(*pins[canonical].split(":", 1))
+            context._validate_pins()
+        # Auxiliary accounts are useful but must not prevent the saved model from running.
+        for name, value in pins.items():
+            if name == canonical:
+                continue
+            try:
+                account = AccountId(*value.split(":", 1))
+                if self.store.contains(account):
+                    context._pins[name] = account
+            except (AccountError, OSError, ValueError):
+                continue
+        return context
+
     async def switch_active(
         self,
         loop: Any,
@@ -261,6 +323,7 @@ class SessionAccountContext:
         boundary: int,
         provider: str,
         build_backend: Callable[[AccountId], Any],
+        authorize_commit: Callable[[], bool] | None = None,
     ) -> None:
         def prepare(metadata: SessionMetadata) -> SessionMetadata:
             if self.switching_unavailable is not None:
@@ -292,6 +355,7 @@ class SessionAccountContext:
             prepare=prepare,
             build_backend=backend_for_metadata,
             active_provider=active_provider,
+            authorize_commit=authorize_commit,
         )
 
     async def switch_model(
@@ -315,6 +379,7 @@ class SessionAccountContext:
         prepare: Callable[[SessionMetadata], SessionMetadata],
         build_backend: Callable[[SessionMetadata], Any],
         active_provider: str | None,
+        authorize_commit: Callable[[], bool] | None = None,
     ) -> SessionMetadata:
         async with self._switch_lock:
             if self._account_state_unknown:
@@ -328,6 +393,11 @@ class SessionAccountContext:
                 build_backend,
                 active_provider,
             )
+            if authorize_commit is not None and not authorize_commit():
+                backend = getattr(new.backend_state, "backend", new.backend_state)
+                if backend is not loop.backend and is_owned_completion_backend(backend):
+                    await loop.close_backend(backend, stage="replacement_failure")
+                raise asyncio.CancelledError
             return await self._commit_and_apply(loop, new, build_backend)
 
     async def _commit_and_apply(
@@ -656,7 +726,7 @@ class SessionAccountContext:
         now = datetime.now(UTC)
         state = limit.usage_state(now)
         assert state.snapshot is not None
-        record_subscription_limit(self.store, account, state.snapshot, now)
+        record_usage_snapshot(self.store, account, state.snapshot, now)
         states = {
             item: read_usage(self.store, item, now=now)
             for item in self.store.list()

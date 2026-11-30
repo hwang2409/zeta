@@ -35,6 +35,7 @@ from ..skills import SkillCatalog
 from ..skills.agent_catalog import AgentCatalog
 from ..storage_format import open_writer
 from ..telemetry import Telemetry
+from ..tools._shared import tool_process_record
 from ..tools._shared.user_discovery import ExternalToolDiscovery, apply_external_tools
 from ..tools.registry import ToolRegistry
 from .loop import AgentLoop
@@ -105,6 +106,10 @@ def compose_runtime(
 ) -> RuntimeComposition:
     """Build one session, policy, loop, and tool registry for any frontend."""
 
+    if opened is not None:
+        # Before anything is built for the session: a refusal stops TUI, -p, and serve resume alike.
+        tool_process_record.stop_orphaned_tool_processes(opened.store)
+        tool_process_record.sweep(opened.store.session_dir)
     with ExitStack() as cleanup:
         resuming = opened is not None
         invocation_policy = ToolPolicy.create(
@@ -241,6 +246,7 @@ def compose_runtime(
                 memory_account = account_context.resolve(memory_provider)
         loop_kwargs: dict[str, Any] = {
             "approval_policy": policy,
+            "configured_model": config.configured_model,
             "hooks": (
                 load_hooks_for_provider(home, provider)
                 if config.allow_hooks or not hooks_restricted
@@ -272,6 +278,7 @@ def compose_runtime(
             project_registry=project_registry,
             inbox_enabled=config.inbox_enabled and project_registry is not None,
             computer=config.computer,
+            code_mode_enabled=config.code_mode_enabled,
             command_niceness=config.command_niceness,
             tool_allow=tool_policy.allow,
             tool_deny=tool_policy.deny,

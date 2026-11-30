@@ -15,7 +15,13 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, fields
 from pathlib import Path
 
-from ..locking import RETENTION_HOME_ID, domain_authority, execution_lock, shape_lock
+from ..locking import (
+    RETENTION_HOME_ID,
+    domain_authority,
+    execution_lock,
+    open_created,
+    shape_lock,
+)
 from ..storage_format import (
     StorageFeature,
     WriterLease,
@@ -385,6 +391,20 @@ def require_off_loop_lock(
     raise error(f"{kind} lock requested on an asyncio event-loop thread")
 
 
+def flock_with_deadline(fd: int, seconds: float = 0.25, poll: float = 0.01) -> bool:
+    """Take an exclusive flock on ``fd``, polling for at most ``seconds``; False when it stays held."""
+
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(poll)
+
+
 @contextmanager
 def session_directory(
     root: Path,
@@ -397,13 +417,15 @@ def session_directory(
 
     Shared leases cover store lifetimes and metadata mutations. Deletion needs
     an exclusive lease. Closing the descriptors (including on process death)
-    releases the lease without leaving a stale lock file.
+    releases the lease without leaving a stale lock file. A lifetime lease
+    yields no root descriptor: every open store would otherwise pin its parent.
     """
     with ExitStack() as cleanup:
         cleanup.enter_context(nullcontext() if lifetime else shape_lock())
+        root_scope = cleanup.enter_context(ExitStack())
         try:
             _component(session_id)
-            root_fd = cleanup.enter_context(session_root(root))
+            root_fd = root_scope.enter_context(session_root(root))
             session_fd = cleanup.enter_context(child_directory(root_fd, session_id))
             if exclusive:
                 drain_releases()  # a store this process dropped must not refuse deletion
@@ -433,6 +455,9 @@ def session_directory(
             raise SessionError(
                 f"session {session_id} could not be accessed: {exc.strerror}"
             ) from exc
+        if lifetime:
+            root_scope.close()
+            root_fd = None
         # Translate acquisition errors only; preserve the caller's domain errors.
         yield root_fd, session_fd
 
@@ -614,7 +639,7 @@ def open_session_file(directory_fd: int, name: str, flags: int) -> int:
     """Open one regular, unshared file without following a link or blocking on a FIFO."""
     _component(name)
     for attempt in range(_READ_RETRIES):
-        fd = os.open(
+        fd = open_created(
             name,
             (flags & ~os.O_TRUNC) | os.O_NOFOLLOW | os.O_NONBLOCK,
             0o600,

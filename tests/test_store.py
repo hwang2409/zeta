@@ -438,6 +438,169 @@ async def test_loop_append_defers_sqlite_to_an_off_loop_rebuild(
         store.close()
 
 
+def _index_tables(store: ConversationStore) -> dict[str, list[tuple[object, ...]]]:
+    connection = sqlite3.connect(f"file:{store._history_index.path}?mode=ro", uri=True)
+    try:
+        names = [
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+            )
+        ]
+        return {
+            # startup_projection is written only by a full rebuild and never read.
+            name: sorted(
+                connection.execute(
+                    f"SELECT * FROM {name}"
+                    + (" WHERE key!='startup_projection'" if name == "meta" else "")
+                ).fetchall(),
+                key=repr,
+            )
+            for name in names
+        }
+    finally:
+        connection.close()
+
+
+def _index_answers(store: ConversationStore) -> tuple[object, ...]:
+    return (
+        store.history_index_page({"offset": 0}),
+        store.history_index_page({"backward": True}),
+        store.tui_history_index_page({"offset": 0}),
+        store.tui_history_search("needle"),
+        store.tui_tool_call_dependency("call-1", 10_000),
+    )
+
+
+async def _assert_matches_full_rebuild(tmp_path: Path, session_id: str) -> None:
+    def read(rebuild: bool) -> tuple[object, ...]:
+        if rebuild:
+            os.unlink(tmp_path / session_id / "history-index.sqlite3")
+        store = ConversationStore(tmp_path, session_id=session_id, _must_exist=True)
+        try:
+            assert store._history_index.available
+            return _index_tables(store), _index_answers(store)
+        finally:
+            store.close()
+
+    kept = await asyncio.wait_for(asyncio.to_thread(read, False), 10)
+    rebuilt = await asyncio.wait_for(asyncio.to_thread(read, True), 10)
+    assert kept == rebuilt
+
+
+@pytest.mark.asyncio
+async def test_off_loop_append_catches_up_on_loop_rows_like_a_full_rebuild(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_id = "history-index-catch-up"
+    store = await asyncio.wait_for(
+        asyncio.to_thread(ConversationStore, tmp_path, session_id=session_id), 10
+    )
+    index = store._history_index
+    assert index is not None and index.available
+    rebuilt_rows: list[int] = []
+    original_rebuild = type(index)._rebuild
+
+    def counting_rebuild(self, facts, refs, rows):
+        rebuilt_rows.append(len(refs))
+        return original_rebuild(self, facts, refs, rows)
+
+    # test-contract: complexity a linear catch-up must not rebuild from every row
+    monkeypatch.setattr(type(index), "_rebuild", counting_rebuild)
+    call = ToolCall("call-1", "read", {"path": "needle.txt"})
+    try:
+        store.append_message(message(MessageRole.USER, "needle first"))
+        store.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+        assert not index.available
+        await asyncio.wait_for(
+            store.append_message_async(
+                Message(
+                    MessageRole.TOOL_RESULT,
+                    [],
+                    tool_result=ToolResult("call-1", "needle body"),
+                )
+            ),
+            10,
+        )
+        assert index.available
+        store.append_many([("warning", {"message": "needle warning"})])
+        store.append_message(message(MessageRole.USER, "second"))
+        await asyncio.wait_for(
+            store.append_message_async(message(MessageRole.ASSISTANT, "reply")), 10
+        )
+        assert index.available
+        assert rebuilt_rows == []
+        await _assert_matches_full_rebuild(tmp_path, session_id)
+
+        # A fork is non-linear: the next off-loop append may rebuild, and the
+        # result must still match a full rebuild.
+        fork_parent = resident_entries(store)[1].id
+        store.append_message(
+            message(MessageRole.USER, "needle fork"), parent_id=fork_parent
+        )
+        await asyncio.wait_for(
+            store.append_message_async(message(MessageRole.ASSISTANT, "fork reply")),
+            10,
+        )
+        assert index.available
+        await _assert_matches_full_rebuild(tmp_path, session_id)
+    finally:
+        store.close()
+
+    reopened = await asyncio.wait_for(
+        asyncio.to_thread(ConversationStore, tmp_path, session_id=session_id), 10
+    )
+    try:
+        reopened.append_message(message(MessageRole.USER, "after reopen"))
+        await asyncio.wait_for(
+            reopened.append_message_async(message(MessageRole.ASSISTANT, "needle")),
+            10,
+        )
+        assert reopened._history_index.available
+    finally:
+        reopened.close()
+    await _assert_matches_full_rebuild(tmp_path, session_id)
+
+
+@pytest.mark.asyncio
+async def test_off_loop_catch_up_rebuilds_after_a_concurrent_writer(
+    tmp_path: Path,
+) -> None:
+    session_id = "history-index-concurrent"
+    store = await asyncio.wait_for(
+        asyncio.to_thread(ConversationStore, tmp_path, session_id=session_id), 10
+    )
+    try:
+        store.append_message(message(MessageRole.USER, "needle mine"))
+        other = await asyncio.wait_for(
+            asyncio.to_thread(
+                ConversationStore, tmp_path, session_id=session_id, _must_exist=True
+            ),
+            10,
+        )
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(
+                    other.append_message, message(MessageRole.USER, "needle theirs")
+                ),
+                10,
+            )
+        finally:
+            other.close()
+        await asyncio.wait_for(
+            store.append_message_async(message(MessageRole.ASSISTANT, "reply")), 10
+        )
+        texts = [
+            entry.data["message"]["content"][0]["text"]
+            for group in store.history_index_page({"offset": 0}).groups
+            for entry in group
+        ]
+        assert texts == ["needle mine", "needle theirs", "reply"]
+    finally:
+        store.close()
+    await _assert_matches_full_rebuild(tmp_path, session_id)
+
+
 def test_history_index_failure_never_turns_a_committed_append_into_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2118,7 +2281,7 @@ async def test_async_publish_matches_fresh_load_after_each_owner_worker_race(
 
 
 @pytest.mark.asyncio
-async def test_typed_mutation_snapshots_one_nested_resident_field(
+async def test_typed_mutation_snapshots_resident_fields_without_deep_copies(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2141,7 +2304,8 @@ async def test_typed_mutation_snapshots_one_nested_resident_field(
         # test-contract: seam measures snapshot work through a real typed mutation
         monkeypatch.setattr(_async_writes.copy, "deepcopy", counted_deepcopy)
         await store.append_message_async(message(MessageRole.ASSISTANT, "worker"))
-        assert resident_deepcopies == 1
+        # Child markers are replaced, never mutated, so no snapshot field needs a deep copy.
+        assert resident_deepcopies == 0
     finally:
         store.close()
 

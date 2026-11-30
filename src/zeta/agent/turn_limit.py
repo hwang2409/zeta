@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,12 +16,15 @@ if TYPE_CHECKING:
     from ..core.store import ConversationStore
     from ..runtime.loop import AgentLoop
 
-from ..core.agent_progress import publish_child_started
+from ..core.agent_progress import live_agent_lifecycle, publish_child_started
 from ..core.checkpoints import _now
 from ..core.store._async_writes import _EnsureTurnLimitHandoffCommand
+from ..project_inbox_sent.notifications import project_inbox_notification
 from ..protocol.types import Message, StreamEvent, StreamEventType, harness_notice
 from .presets import valid_max_turns
 from .receipt import _without_agent_receipt_suffix, has_agent_receipt_suffix
+
+_LOGGER = logging.getLogger(__name__)
 
 HANDOFF_NAME = "turn-limit-handoff.md"
 _MARKER_PREFIX = "[zeta:turn-limit:v1] "
@@ -43,12 +48,22 @@ class ChildTurnControl:
         self.used = 0
         self._reserved = False
         self._warned = False
+        self._settlement_ready = False
+
+    def restore_used(self, used: int) -> None:
+        self.used = used
+        self._warned = used >= math.ceil(0.9 * self.limit)
+
+    def admit_settlement(self) -> None:
+        assert self.exhausted and not self.reserved
+        self._settlement_ready = True
 
     def begin_completion(self) -> Message | None:
         if self._reserved:
             return None
-        if self.used >= self.limit:
+        if self.exhausted and not self._settlement_ready:
             return None
+        self._settlement_ready = False
         self._reserved = True
         number = self.used + 1
         if not self._warned and number == math.ceil(0.9 * self.limit):
@@ -156,7 +171,8 @@ def parse_turn_limit_result(
 
 
 def project_notification_data(data: dict[str, Any]) -> dict[str, Any]:
-    """Project a validated stored completion without changing its stored shape."""
+    """Project a validated stored notification without changing its stored shape."""
+    data = project_inbox_notification(data)
     if data.get("status") != "completed":
         return data
     projection = parse_turn_limit_result(
@@ -208,6 +224,7 @@ def project_payload(payload: dict[str, object], child_session_path: str) -> dict
 def background_turn_limit_state(
     *,
     result: object,
+    exhausted_control: ChildTurnControl | None,
     child_turns: Callable[[], int],
     child_loop: Any,
     child_instance_id: str,
@@ -218,16 +235,14 @@ def background_turn_limit_state(
     structured = (
         result.get("structuredContent", {}) if isinstance(result, dict) else {}
     )
-    control = getattr(child_loop, "child_turn_control", None)
-    turn_limited = control is not None and control.exhausted
     turns_used = max(child_turns(), int(structured.get("turns_used", 0)))
-    if not turn_limited:
+    if exhausted_control is None:
         return False, turns_used, None
     return (
         True,
         turns_used,
         background_fallback_handoff(
-            control=control,
+            control=exhausted_control,
             child_instance_id=child_instance_id,
             child_session_path=child_session_path,
             final_text=final_text,
@@ -316,31 +331,6 @@ async def finalize_exhausted_child(
     return project_payload(result, child_session_path)
 
 
-def finish_foreground_turn_limit(
-    *,
-    store: ConversationStore,
-    child_session_path: str,
-    readable_text: str,
-    turns_used: int,
-    stats: dict[str, object],
-    build_result: Callable[..., dict[str, object]],
-) -> dict[str, object]:
-    payload = build_result(
-        readable_text,
-        state="completed",
-        stats=stats,
-        persist_receipt=False,
-    )
-    receipt = payload["content"][0]["text"]
-    store.finish_agent_lifecycle(
-        "completed",
-        final_result=build_turn_limit_result(receipt, child_session_path),
-        turns_used=turns_used,
-        canonical_receipt=True,
-    )
-    return payload
-
-
 def make_publish_child_lifecycle(
     *,
     account_context: Any,
@@ -382,44 +372,59 @@ def make_publish_child_lifecycle(
     return publish_child_lifecycle
 
 
+_PROGRESS_SAVE_SECONDS = 10.0
+
+
 def make_child_progress_callbacks(
     *,
     loop: Any,
     child_store: Any,
     child_marker_key: str,
     child_tool_call_id: str,
-) -> tuple[Callable[[int], None], Callable[[], None]]:
-    def update_turns(turns: int) -> None:
+    recoverable: bool,
+) -> tuple[Callable[[int], Awaitable[None] | None], Callable[[], None], Callable[[], Awaitable[None]]]:
+    from ..core.store._async_writes import _ChildActivityCommand, _ChildTurnsCommand
+
+    async def persist_turns(turns: int) -> None:
+        await child_store._commit_storage_command(_ChildActivityCommand(turns=turns))
+        parent = loop._background_owner.parent_store(child_marker_key, loop.store)
+        await parent._commit_storage_command(_ChildTurnsCommand(run_id=child_marker_key, turns=turns))
+
+    def update_turns(turns: int) -> Awaitable[None] | None:
         loop._agent_child_turns[child_tool_call_id] = turns
+        if recoverable:
+            return persist_turns(turns)
         child_store.update_agent_lifecycle(turns_used=turns)
         loop.store.update_agent_child_turns(child_marker_key, turns)
+        return None
 
     def record_tool_call() -> None:
         child_store.update_agent_lifecycle(tool_calls=1)
 
-    return update_turns, record_tool_call
+    async def save_progress_while_running() -> None:
+        # A crash inside one long step otherwise loses its elapsed time and started tool calls.
+        live = live_agent_lifecycle(child_store.agent_lifecycle_path)
+        last_turns = live.get("turns_used") if live is not None else None
+        while True:
+            await asyncio.sleep(_PROGRESS_SAVE_SECONDS)
+            live = live_agent_lifecycle(child_store.agent_lifecycle_path)
+            if live is None or live.get("state") != "running":
+                continue
+            if live.get("turns_used") != last_turns:
+                last_turns = live.get("turns_used")
+                continue  # the turn-end write just saved progress
+            try:
+                await child_store._commit_storage_command(_ChildActivityCommand())
+            except Exception:
+                _LOGGER.warning("child progress save failed; retrying next interval", exc_info=True)
+            finally:
+                # The save publishes live progress from a worker thread; republish this loop's copy so
+                # a tool call counted while the save ran is not replaced by the older snapshot, also
+                # when the saver is canceled while the save is in flight.
+                if live_agent_lifecycle(child_store.agent_lifecycle_path) is not None:
+                    child_store.update_agent_lifecycle()
 
-
-def make_finish_limited_child_turn(
-    *,
-    store: ConversationStore,
-    child_session_path: str,
-    turns_used: Callable[[], int],
-    stats: Callable[[int], dict[str, object]],
-    build_result: Callable[..., dict[str, object]],
-) -> Callable[[str], dict[str, object]]:
-    def finish(readable_text: str) -> dict[str, object]:
-        used = turns_used()
-        return finish_foreground_turn_limit(
-            store=store,
-            child_session_path=child_session_path,
-            readable_text=readable_text,
-            turns_used=used,
-            stats=stats(used),
-            build_result=build_result,
-        )
-
-    return finish
+    return update_turns, record_tool_call, save_progress_while_running
 
 
 def fallback_handoff(

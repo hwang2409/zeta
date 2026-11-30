@@ -102,7 +102,7 @@ class Serve:
 
     @property
     def store(self) -> Any:
-        return self.server.runtime.opened.store
+        return self.server.controllers.attached().runtime.opened.store
 
     async def observer(self) -> ReplayClient:
         client = await connect_replay(self.server, self.transport)
@@ -280,6 +280,60 @@ def _receipt_entry(store: Any, route: LiveRoute, run_id: str, call_id: str) -> A
                 matches.append(entry)
     assert len(matches) == 1, matches
     return matches[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", TRANSPORTS)
+@pytest.mark.parametrize("owner_subscribed", (False, True), ids=("live-owner", "replay-owner"))
+async def test_multi_child_lifecycle_reaches_owner_and_parent_replay_once(
+    tmp_path: Path, transport: Transport, owner_subscribed: bool,
+) -> None:
+    backend = Actors({
+        "delegate": [ScriptedTurn(tool_calls=[_agent("agent-1", "child-work", False)]), _text("done")],
+        "child-work": [_text("child done")],
+    })
+    server = replay_server(tmp_path, transport, lambda *_: (backend, "offline"))
+    await server.start()
+    owner = await connect_replay(server, transport)
+    extra = (*FEATURES, "multi_controller")
+    serve = Serve(server, transport, owner, "")
+    try:
+        unrelated = await connect_replay(server, transport)
+        serve.clients.append(unrelated)
+        for client in (owner, unrelated):
+            hello = await negotiate(client, extra=extra, protocol_version="1.2")
+            assert {"multi_controller", "child_run_events"} <= set(hello["result"]["capabilities"]["features"])
+            created = await client.request(2, "new_session", {})
+            if client is owner:
+                serve.session_id = created["result"]["session"]["session_id"]
+            else:
+                assert created["result"]["session"]["session_id"] != serve.session_id
+        observer = await serve.observer()
+        await serve.join(observer, None)
+        if owner_subscribed:
+            await serve.join(owner, None)
+
+        await owner.request(serve.request_id(), "send", {"text": "delegate"})
+        owner_events = await _until(owner, "agent_end") + await serve.drain(owner)
+        observer_events = await serve.drain(observer)
+        unrelated_events = await serve.drain(unrelated)
+        run_id = f"{serve.session_id}:1"
+        for kind in ("child_started", "child_ended"):
+            observed = _lifecycle(observer_events, kind, run_id)
+            assert len(observed) == 1
+            owned = _lifecycle(owner_events, kind, run_id)
+            assert len(owned) == 1, f"owner received {len(owned)} {kind} events"
+            assert owned[0]["child"] == observed[0]["child"]
+            assert ("stream_id" in owned[0]) == owner_subscribed
+            assert _lifecycle(unrelated_events, kind, run_id) == []
+        progress = _lifecycle(observer_events, "child_progress", run_id)
+        assert progress
+        assert [row["revision"] for row in _lifecycle(owner_events, "child_progress", run_id)] == [
+            row["revision"] for row in progress
+        ]
+        assert _lifecycle(unrelated_events, "child_progress", run_id) == []
+    finally:
+        await _close(serve)
 
 
 @pytest.mark.asyncio
@@ -968,21 +1022,16 @@ async def test_parent_receipt_installs_only_after_the_canceled_lifecycle_is_fina
     try:
         if route.live:
             mark_canceled = ConversationStore.mark_agent_canceled_async
-            skipped: list[str] = []
+            commit_entered, allow_commit = asyncio.Event(), asyncio.Event()
 
-            async def cleanup_did_not_finalize(self: Any, parent_tool_call_id: str) -> None:
-                # the runner's cancel cleanup finalizes through the async storage
-                # command; refuse it once (as when its terminal fence refuses) so
-                # only the receipt owner's synchronous finalize can make the
-                # lifecycle terminal before the receipt installs. the receipt owner
-                # uses the sync mark_agent_canceled, which this seam never touches.
-                if parent_tool_call_id == "agent-1" and not skipped:
-                    skipped.append(parent_tool_call_id)
-                    return
-                await mark_canceled(self, parent_tool_call_id)
+            async def hold_cancellation(self: Any, parent_tool_call_id: str, **kwargs) -> None:
+                if parent_tool_call_id == "agent-1":
+                    commit_entered.set()
+                    await await_or_fail(allow_commit.wait(), what="allow durable cancellation")
+                await mark_canceled(self, parent_tool_call_id, **kwargs)
 
-            # test-contract: seam the runner's cancel cleanup does not finalize the lifecycle
-            monkeypatch.setattr(ConversationStore, "mark_agent_canceled_async", cleanup_did_not_finalize)
+            # test-contract: seam hold the owner's durable cancellation write
+            monkeypatch.setattr(ConversationStore, "mark_agent_canceled_async", hold_cancellation)
             backend = Actors(
                 {
                     "delegate": [ScriptedTurn(tool_calls=[_agent("agent-1", "child-work", False)]), _text("parent done")],
@@ -996,11 +1045,16 @@ async def test_parent_receipt_installs_only_after_the_canceled_lifecycle_is_fina
             await serve.join(top, None)
             await serve.controller.request(serve.request_id(), "send", {"text": "delegate"})
             await await_or_fail(backend.entered["child-work"].wait(), what="child started")
-            aborted = await serve.controller.request(serve.request_id(), "abort", {})
+            abort = asyncio.create_task(serve.controller.request(serve.request_id(), "abort", {}))
+            try:
+                await await_or_fail(commit_entered.wait(), what="owner enters terminal write")
+                assert not installed
+            finally:
+                allow_commit.set()
+                backend.release_all()
+                aborted = await await_or_fail(abort, what="abort completes after terminal write")
             assert aborted["result"]["aborted"] is True, aborted
-            backend.release_all()
             await _until(top, "turn_aborted")
-            assert skipped == ["agent-1"]
         else:
             seeded = RecoveredRoute(route.background, route.nested, "canceled")
             session_id, session_dir = await asyncio.to_thread(_seed_crashed_session, tmp_path, seeded)
@@ -1199,7 +1253,7 @@ async def test_cancel_at_each_background_transition_await_still_publishes_one_co
 
     async def gated(self: Any, *args: Any, **kwargs: Any) -> Any:
         current = asyncio.current_task()
-        if current is not None and _coro_name(current).endswith("commit_adopt_publish"):
+        if current is not None and _coro_name(current).endswith("publish_background"):
             entered.set()
             await await_or_fail(release.wait(), what=f"release {method}")
         return await original(self, *args, **kwargs)

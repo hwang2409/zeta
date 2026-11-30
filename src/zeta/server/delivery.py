@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 if TYPE_CHECKING:
     from .control import ServeControl
     from .runtime import SessionState
+    from .session_controllers import SessionUse
 
 
 class TurnOutcome(StrEnum):
@@ -55,17 +56,32 @@ class DeliveryRequests:
         # the end-of-turn decision in continue_after_turn) so only one wins.
         self._turn_guard = asyncio.Lock()
 
+    # Each request runs as one completion that owns the request's session use:
+    # the commit, its echo, and its turn start finish even after the request is
+    # cancelled, and the record cannot close before they do.
     async def send(
-        self, params: dict[str, Any], features: frozenset[str]
+        self, use: SessionUse, params: dict[str, Any], features: frozenset[str]
     ) -> dict[str, object]:
-        async with self._turn_guard:
-            return await self._send(params, features)
+        return await use.run(self._guarded(self._send, params, features))
 
     async def send_images(
-        self, params: dict[str, Any], features: frozenset[str]
+        self, use: SessionUse, params: dict[str, Any], features: frozenset[str]
+    ) -> dict[str, object]:
+        return await use.run(self._guarded(self._send_images, params, features))
+
+    async def steer(
+        self, use: SessionUse, params: dict[str, Any], features: frozenset[str]
+    ) -> dict[str, object]:
+        return await use.run(self._steer(params, features))
+
+    async def _guarded(
+        self,
+        work: Callable[[dict[str, Any], frozenset[str]], Coroutine[Any, Any, dict[str, object]]],
+        params: dict[str, Any],
+        features: frozenset[str],
     ) -> dict[str, object]:
         async with self._turn_guard:
-            return await self._send_images(params, features)
+            return await work(params, features)
 
     async def _send(
         self, params: dict[str, Any], features: frozenset[str]
@@ -241,7 +257,7 @@ class DeliveryRequests:
         )
         return outcome
 
-    async def steer(
+    async def _steer(
         self, params: dict[str, Any], features: frozenset[str]
     ) -> dict[str, object]:
         control = self._control
@@ -424,9 +440,14 @@ class DeliveryRequests:
             if steering is None:
                 control._schedule_background_wake(session_id)
                 return
+            controllers = control.server.controllers
+            registry = control.server.connections
+            shutting_down = registry is not None and registry.frozen
+            controller_present = control.controller_present()
             if (
-                not control.closing
-                and control.controller_present()
+                not shutting_down
+                and not controllers.is_closing(control)
+                and controller_present
                 and not control.client_turn_detached()
                 and control.runtime.state is state
             ):
@@ -443,9 +464,16 @@ class DeliveryRequests:
                     allow_assistant_reset=allow_assistant_reset,
                 )
                 return
-        # no client can see this turn: the server closes, the bindings left, or
-        # the controller is gone with no reconnect grace.
-        await self._drop_steering(session_id, state, "disconnect")
+            if not shutting_down and not controller_present:
+                # The finished turn's record need not still own the session.
+                resident = controllers.resident(session_id)
+                controller_present = (
+                    resident is not None and resident.control.controller_present()
+                )
+            reason: DeliveryDropReason = (
+                "turn_end" if controller_present and not shutting_down else "disconnect"
+            )
+        await self._drop_steering(session_id, state, reason)
 
     async def _drop_steering(
         self, session_id: str, state: SessionState, reason: DeliveryDropReason
@@ -464,11 +492,14 @@ class DeliveryRequests:
             )
 
     def status(
-        self, params: dict[str, Any], features: frozenset[str]
+        self, params: dict[str, Any], features: frozenset[str], *, lookup: bool
     ) -> dict[str, object]:
         control = self._control
         _require_feature(features, "delivery_id", "delivery_status")
         delivery_id = _required_delivery_id(params)
+        if not lookup:
+            # A joined observer cannot originate deliveries.
+            return {"delivery_id": delivery_id, "status": "unknown"}
         runtime = control.runtime
         if runtime.opened is None:
             raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "no active session")

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
-from ..core.session import env_home
+from ..core.session import env_home, login_home
 from .filename import encode_mcp_filename
 
 logger = logging.getLogger(__name__)
@@ -134,6 +134,35 @@ def project_config_path(project_dir: str | Path) -> Path:
     return Path(project_dir).expanduser() / ".zeta" / "mcp.json"
 
 
+def _same_directory(left: Path, right: Path) -> bool:
+    try:
+        # samefile compares inodes, so symlinks and APFS case variants match.
+        return os.path.samefile(left, right)
+    except OSError:
+        return left.resolve() == right.resolve()
+
+
+def project_overlay_path(
+    project_dir: str | Path, *, home: str | Path | None = None
+) -> Path | None:
+    """Return the project MCP file, or None when ``.zeta`` is a zeta home.
+
+    A session in ``$HOME`` must not read ``~/.zeta/mcp.json`` as an untrusted
+    project overlay: it is the user's own config (or an unrelated home).
+    """
+
+    path = project_config_path(project_dir)
+    homes = [Path(home).expanduser() if home is not None else env_home(), env_home()]
+    for user_home in (Path.home, login_home):
+        try:
+            homes.append(user_home() / ".zeta")
+        except (KeyError, RuntimeError):
+            pass  # No `$HOME` or passwd entry (some containers); skip that candidate.
+    if any(_same_directory(path.parent, candidate) for candidate in homes):
+        return None
+    return path
+
+
 def default_config_path() -> Path:
     return home_config_path()
 
@@ -168,20 +197,20 @@ def load_mcp_config_overlay(
     override = os.environ.get("ZETA_MCP_CONFIG")
     home_path = Path(override).expanduser() if override else home_config_path(home)
     home_config = _load_single(home_path)
-    project_path = project_config_path(project_dir) if project_dir is not None else None
+    project_path = (
+        project_overlay_path(project_dir, home=home) if project_dir is not None else None
+    )
     if project_path is None or project_path.resolve() == home_path.resolve():
         return home_config
     project_config = _load_single(project_path)
-    return _overlay(home_config, project_config)
+    return overlay_mcp_configs(home_config, project_config)
 
 
 def read_mcp_config_file(path: str | Path) -> dict[str, dict[str, object]]:
     """Read the raw servers mapping from one config file, or {} if absent."""
 
     target = Path(path).expanduser()
-    value = _read_mcp_document(target)
-    raw_servers = value.get("servers", {})
-    return dict(raw_servers)
+    return dict(_raw_mcp_servers(target, _read_mcp_document(target)))
 
 
 def _read_mcp_document(path: Path) -> dict[str, object]:
@@ -194,13 +223,17 @@ def _read_mcp_document(path: Path) -> dict[str, object]:
         raise MCPConfigError(f"could not read MCP config {path}: {exc}") from exc
     if type(value) is not dict:
         raise MCPConfigError(f"MCP config must be an object: {path}")
-    raw_servers = value.get("servers", {})
+    return value
+
+
+def _raw_mcp_servers(path: Path, document: dict[str, object]) -> dict:
+    raw_servers = document.get("servers", {})
     if type(raw_servers) is not dict:
         raise MCPConfigError(f"MCP config servers must be an object: {path}")
     for name in raw_servers:
         if type(name) is not str or not name:
             raise MCPConfigError(f"MCP server names must be nonempty strings: {path}")
-    return dict(value)
+    return raw_servers
 
 
 def _load_single(selected_path: Path) -> MCPConfig:
@@ -209,7 +242,15 @@ def _load_single(selected_path: Path) -> MCPConfig:
             "MCP config not found; continuing without MCP servers: %s", selected_path
         )
         return MCPConfig(selected_path)
-    raw_servers = read_mcp_config_file(selected_path)
+    return _parse_servers(selected_path, read_mcp_config_file(selected_path))
+
+
+def parse_mcp_config(selected_path: Path, document: dict[str, object]) -> MCPConfig:
+    """Build runtime config from a JSON object without reopening its file."""
+    return _parse_servers(selected_path, _raw_mcp_servers(selected_path, document))
+
+
+def _parse_servers(selected_path: Path, raw_servers: dict[str, object]) -> MCPConfig:
     servers: dict[str, MCPServerConfig] = {}
     skipped: dict[str, MCPServerConfig] = {}
     malformed: dict[str, MCPServerConfig] = {}
@@ -261,7 +302,7 @@ def _load_single(selected_path: Path) -> MCPConfig:
     return MCPConfig(selected_path, servers, skipped, malformed, sources)
 
 
-def _overlay(base: MCPConfig, top: MCPConfig) -> MCPConfig:
+def overlay_mcp_configs(base: MCPConfig, top: MCPConfig) -> MCPConfig:
     """Merge two configs so that top's entries win by name."""
 
     servers = dict(base.servers)
@@ -566,7 +607,10 @@ __all__ = [
     "load_mcp_config",
     "load_mcp_config_overlay",
     "mcp_log_path",
+    "overlay_mcp_configs",
+    "parse_mcp_config",
     "project_config_path",
+    "project_overlay_path",
     "read_mcp_config_file",
     "resolve_server_config",
     "server_to_json",

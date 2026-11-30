@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib.parse import urlsplit
@@ -24,7 +25,11 @@ from ...accounts import (
     AccountUsage,
     account_provider,
 )
-from ...accounts.login import login_failure_message, login_named_account
+from ...accounts.login import (
+    login_failure_message,
+    login_named_account,
+    no_accounts_message,
+)
 from ...accounts.store import rename_account_command
 from ...config.settings import load_settings
 from ...core.approval import ApprovalDecision
@@ -56,6 +61,7 @@ from ...session_retention import (
     retention_status,
 )
 from ...session_retention.pin import set_retention_pin
+from ...telemetry.receiver.process import OTLP_URL
 from ...tools._shared.user_discovery import trust_project_tools
 from .. import theme as _theme
 from ..models import known_models, match_models, validate_model_name
@@ -168,6 +174,7 @@ class SlashHandlerMixin:
             ),
             transcript_session_id=viewed_path.name,
             otel_status=self._otel_status(),
+            otel_receiver=self._otel_receiver(),
         )
 
     def _otel_status(self) -> str:
@@ -178,6 +185,17 @@ class SlashHandlerMixin:
         if status.reason is not None:
             return f"{status.state} ({status.reason.replace('_', ' ')})"
         return status.state
+
+    def _otel_receiver(self) -> str | None:
+        receiver = self.telemetry.receiver()
+        if receiver is None:
+            return None
+        state = receiver.state if receiver.error is None else f"{receiver.state} ({receiver.error})"
+        exported = self.telemetry.status()
+        if exported.last_export_ns is None:
+            return f"{OTLP_URL} {state}, no export yet"
+        age = max(0, (time.time_ns() - exported.last_export_ns) // 1_000_000_000)
+        return f"{OTLP_URL} {state}, last export {exported.last_export} {age}s ago"
 
     def model_choices(self) -> tuple[str, ...]:
         """Models the picker and the composer completer offer for this provider."""
@@ -372,7 +390,7 @@ class SlashHandlerMixin:
         snapshot = await context.list_snapshot()
         if not snapshot.displays:
             unavailable = self._accounts_switching_unavailable()
-            return unavailable or "no accounts; run zeta login <provider> --account <name>"
+            return unavailable or no_accounts_message()
         self._show_accounts_picker(snapshot)
         return ""
 

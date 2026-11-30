@@ -7,17 +7,22 @@ import math
 import os
 import time
 import warnings
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from ..agent.receipt import valid_killed_task_fields
+from ..agent.resume_descriptor import validate_child_resume
 from ..protocol.types import ToolCall
 from ..storage_format import (
+    CLOSED_VARIANTS,
     DeleteValue,
     Mutation,
     SetValue,
+    StorageFeature,
+    feature_enabled,
     mapping_mutations,
 )
 from .agent_progress import (
@@ -34,7 +39,13 @@ from .session_files import (
     write_session_file_if_absent,
 )
 
-_AGENT_STATES = {"running", "idle", "finishing", "completed", "canceled", "failed"}
+if TYPE_CHECKING:
+    from ..accounts.status import AccountStatus
+
+_AGENT_STATES = CLOSED_VARIANTS["child_lifecycle.state"]
+_SUSPENSION_FIELDS = (
+    "retry_state", "retry_started_at", "retry_deadline_at", "retry_probe_at", "retry_step", "next_retry_at", "suspended_at", "suspension_reason", "resume_mode", "recovery_blocked",
+)
 _TERMINAL_AGENT_STATES = {"completed", "canceled", "failed"}
 
 
@@ -59,6 +70,47 @@ class BrokenAgentLifecycle:
 AgentLifecycleRead = MissingAgentLifecycle | LoadedAgentLifecycle | BrokenAgentLifecycle
 
 
+def _validate_provider_retry(lifecycle: dict[str, Any]) -> None:
+    retrying = lifecycle.get("retry_state")
+    if lifecycle.get("suspension_reason") == "provider_unavailable" and retrying not in {"retrying", "stopped"}:
+        raise ValueError("invalid provider retry state")
+    if retrying is not None and (lifecycle["state"] != "suspended" or lifecycle.get("suspension_reason") != "provider_unavailable"):
+        raise ValueError("provider retry state outside provider suspension")
+    if ("next_retry_at" in lifecycle) != (retrying == "retrying"):
+        raise ValueError("invalid provider retry time")
+    if retrying is not None or "retry_started_at" in lifecycle or "retry_deadline_at" in lifecycle:
+        for key in ("retry_started_at", "retry_deadline_at", "retry_probe_at", *(("next_retry_at",) if retrying == "retrying" else ())):
+            timestamp = lifecycle.get(key)
+            if type(timestamp) is not str or len(timestamp) > 40 or datetime.fromisoformat(timestamp).utcoffset() != timedelta(0):
+                raise ValueError("invalid UTC provider retry timestamp")
+        step = lifecycle.get("retry_step")
+        if type(step) is not int or not 0 <= step <= 6:
+            raise ValueError("invalid provider retry step")
+
+
+def _clear_terminal_suspension(lifecycle: dict[str, Any], replacement_step: str | None) -> None:
+    if replacement_step is not None and lifecycle.get("suspension_reason") == "provider_unavailable":
+        lifecycle["current_step"] = replacement_step
+    for key in _SUSPENSION_FIELDS:
+        lifecycle.pop(key, None)
+
+
+def _apply_provider_retry(lifecycle: dict[str, Any], retry: dict[str, str | int] | None) -> None:
+    if retry is None:
+        for key in ("retry_started_at", "retry_deadline_at", "retry_probe_at", "retry_step"):
+            lifecycle.pop(key, None)
+        return
+    if "retry_started_at" not in lifecycle:
+        lifecycle["suspension_episode"] = lifecycle.get("suspension_episode", 0) + 1
+    lifecycle.update(retry)
+    lifecycle.update(state="suspended", suspended_at=_now(), suspension_reason="provider_unavailable", resume_mode="active")
+    if "next_retry_at" not in retry:
+        lifecycle.pop("next_retry_at", None)
+    lifecycle["current_step"] = "suspended: provider unavailable"
+    if lifecycle["retry_state"] == "retrying":
+        lifecycle["current_step"] += ", retrying"
+
+
 def _validate_status_lifecycle(value: object) -> dict[str, Any]:
     if type(value) is not dict:
         raise ValueError("lifecycle data is not an object")
@@ -77,6 +129,27 @@ def _validate_status_lifecycle(value: object) -> dict[str, Any]:
             datetime.fromisoformat(timestamp)
         except ValueError as exc:
             raise ValueError("invalid child timestamps") from exc
+    episode = lifecycle.get("suspension_episode")
+    if "suspension_episode" in lifecycle and (type(episode) is not int or episode < 1):
+        raise ValueError("invalid suspension episode")
+    if "last_activated_episode" in lifecycle:
+        activated = lifecycle["last_activated_episode"]
+        if type(activated) is not int or episode is None or not 1 <= activated <= episode:
+            raise ValueError("invalid activated episode")
+    if state == "suspended":
+        suspended_at = lifecycle.get("suspended_at")
+        if (
+            episode is None
+            or lifecycle.get("resume_mode") not in ("idle", "active")
+            or lifecycle.get("suspension_reason") not in ("normal_exit", "owner_lost", "provider_unavailable")
+            or type(suspended_at) is not str or len(suspended_at) > 40
+        ):
+            raise ValueError("invalid child suspension")
+        datetime.fromisoformat(suspended_at)
+    _validate_provider_retry(lifecycle)
+    blocked = lifecycle.get("recovery_blocked")
+    if "recovery_blocked" in lifecycle and (state != "suspended" or type(blocked) is not str or not 0 < len(blocked) <= 160):
+        raise ValueError("invalid child recovery reason")
     if state in _TERMINAL_AGENT_STATES and finished_at is None:
         raise ValueError("terminal state has no finished_at")
     if state not in _TERMINAL_AGENT_STATES and finished_at is not None:
@@ -223,6 +296,7 @@ def _agent_child_registration_values(
         "accepts_follow_ups": marker.get("accepts_follow_ups", False) is True,
         "explicit_finish": marker.get("explicit_finish", False) is True,
         "turns_used": turns_used if type(turns_used) is int else 0,
+        "resume": marker.get("resume"),
     }
 
 
@@ -258,8 +332,78 @@ def drop_invalid_killed_task_metadata(
     return lifecycle
 
 
-def _parse_agent_state(value: dict[str, Any], state_path: Path) -> dict[str, Any]:
-    """Validate and return the agent-lifecycle fields of a session state dict."""
+def _same_json(left: object, right: object) -> bool:
+    """Return whether two parsed JSON values are equal with the same JSON types.
+
+    Plain ``==`` treats ``true``, ``1`` and ``1.0`` as equal, which would let an
+    external type change skip marker validation.
+    """
+
+    if type(left) is not type(right):
+        return False
+    if type(left) is dict:
+        return left.keys() == right.keys() and all(
+            _same_json(value, right[key]) for key, value in left.items()
+        )
+    if type(left) is list:
+        return len(left) == len(right) and all(
+            _same_json(a, b) for a, b in zip(left, right, strict=True)
+        )
+    return left == right
+
+
+def _validate_child_marker(call_id: object, marker: object, state_path: Path) -> None:
+    if (
+        type(call_id) is not str
+        or not call_id
+        or type(marker) is not dict
+        or type(marker.get("tool_call")) is not dict
+        or type(marker.get("child_session_path")) is not str
+        or not marker["child_session_path"]
+        or type(marker.get("description")) is not str
+        or not marker["description"]
+        or (
+            "agent_type" in marker
+            and (type(marker["agent_type"]) is not str or not marker["agent_type"])
+        )
+        or (
+            "turns_used" in marker
+            and (type(marker["turns_used"]) is not int or marker["turns_used"] < 0)
+        )
+        or ("background" in marker and type(marker["background"]) is not bool)
+        or (
+            "child_instance_id" in marker
+            and (
+                type(marker["child_instance_id"]) is not str
+                or not marker["child_instance_id"]
+            )
+        )
+    ):
+        raise ConversationIntegrityError(
+            f"session state child marker is invalid: {state_path}"
+        )
+    try:
+        ToolCall.from_dict(marker["tool_call"])
+        if "resume" in marker:
+            validate_child_resume(marker["resume"])
+    except ValueError as exc:
+        raise ConversationIntegrityError(
+            f"session state child tool call is invalid: {state_path}"
+        ) from exc
+
+
+def _parse_agent_state(
+    value: dict[str, Any],
+    state_path: Path,
+    known_markers: Mapping[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Validate and return the agent-lifecycle fields of a session state dict.
+
+    Child markers are never mutated in place, so the returned map shares them with
+    ``value``. A marker equal (with the same JSON types) to the one in
+    ``known_markers`` (already validated) is not validated again; the known object
+    is reused.
+    """
 
     agent_counter = value.get("agent_counter", 0)
     if type(agent_counter) is not int or agent_counter < 0:
@@ -271,42 +415,14 @@ def _parse_agent_state(value: dict[str, Any], state_path: Path) -> dict[str, Any
         raise ConversationIntegrityError(
             f"session state child markers are invalid: {state_path}"
         )
+    children: dict[str, dict[str, Any]] = {}
     for call_id, marker in agent_children.items():
-        if (
-            type(call_id) is not str
-            or not call_id
-            or type(marker) is not dict
-            or type(marker.get("tool_call")) is not dict
-            or type(marker.get("child_session_path")) is not str
-            or not marker["child_session_path"]
-            or type(marker.get("description")) is not str
-            or not marker["description"]
-            or (
-                "agent_type" in marker
-                and (type(marker["agent_type"]) is not str or not marker["agent_type"])
-            )
-            or (
-                "turns_used" in marker
-                and (type(marker["turns_used"]) is not int or marker["turns_used"] < 0)
-            )
-            or ("background" in marker and type(marker["background"]) is not bool)
-            or (
-                "child_instance_id" in marker
-                and (
-                    type(marker["child_instance_id"]) is not str
-                    or not marker["child_instance_id"]
-                )
-            )
-        ):
-            raise ConversationIntegrityError(
-                f"session state child marker is invalid: {state_path}"
-            )
-        try:
-            ToolCall.from_dict(marker["tool_call"])
-        except ValueError as exc:
-            raise ConversationIntegrityError(
-                f"session state child tool call is invalid: {state_path}"
-            ) from exc
+        known = None if known_markers is None else known_markers.get(call_id)
+        if known is not None and _same_json(known, marker):
+            children[call_id] = known
+            continue
+        _validate_child_marker(call_id, marker, state_path)
+        children[call_id] = marker
     agent_parent = value.get("agent_parent")
     if agent_parent is not None and (
         type(agent_parent) is not dict
@@ -343,7 +459,7 @@ def _parse_agent_state(value: dict[str, Any], state_path: Path) -> dict[str, Any
         )
     return {
         "agent_counter": agent_counter,
-        "agent_children": copy.deepcopy(agent_children),
+        "agent_children": children,
         "agent_parent": copy.deepcopy(agent_parent),
         "agent_canceled": copy.deepcopy(agent_canceled),
     }
@@ -357,12 +473,15 @@ def _apply_agent_state(
     agent_parent: dict[str, Any] | None,
     agent_canceled: dict[str, Any] | None,
 ) -> None:
-    """Add the nonempty agent-lifecycle fields into a session state dict."""
+    """Add the nonempty agent-lifecycle fields into a session state dict.
+
+    ``agent_children`` holds only the markers to publish; the writer copies values.
+    """
 
     if agent_counter:
         state["agent_counter"] = agent_counter
     if agent_children:
-        state["agent_children"] = copy.deepcopy(agent_children)
+        state["agent_children"] = agent_children
     if agent_parent is not None:
         state["agent_parent"] = copy.deepcopy(agent_parent)
     if agent_canceled is not None:
@@ -376,18 +495,21 @@ class AgentStateMixin:
         return drop_invalid_killed_task_metadata(lifecycle, self.agent_lifecycle_path)
 
     def allocate_agent_index(self) -> int:
-        """Allocate the next durable child-agent directory number."""
+        """Reserve the next child-agent directory number; the next state write persists it."""
 
         with self._append_lock():
-            self._load()
             self._load_session_state()
-            with child_directory(self.directory_fd, "agents", create=True) as agents_fd:
-                occupied = set(os.listdir(agents_fd))
             candidate = self._agent_counter + 1
-            while str(candidate) in occupied:
-                candidate += 1
+            with child_directory(self.directory_fd, "agents", create=True) as agents_fd:
+                # The directory is the reservation, so the counter need not be durable yet.
+                while True:
+                    try:
+                        os.mkdir(str(candidate), mode=0o700, dir_fd=agents_fd)
+                    except FileExistsError:
+                        candidate += 1
+                    else:
+                        break
             self._agent_counter = candidate
-            self._write_session_state(self.bash_cwd, self._todo_items)
             return candidate
 
     def register_agent_child(
@@ -402,6 +524,7 @@ class AgentStateMixin:
         accepts_follow_ups: bool = False,
         explicit_finish: bool = False,
         turns_used: int = 0,
+        resume: dict[str, Any] | None = None,
     ) -> None:
         """Persist a running child marker before the child starts."""
 
@@ -413,6 +536,10 @@ class AgentStateMixin:
             or turns_used < 0
         ):
             raise ValueError("child marker fields must be valid")
+        if resume is not None:
+            if not self.child_recovery_enabled or not background:
+                raise ValueError("child recovery is unavailable for this marker")
+            validate_child_resume(resume)
         with self._append_lock():
             self._load()
             self._load_session_state()
@@ -424,6 +551,8 @@ class AgentStateMixin:
             }
             if background:
                 marker["background"] = True
+            if resume is not None:
+                marker["resume"] = copy.deepcopy(resume)
             if accepts_follow_ups:
                 marker["accepts_follow_ups"] = True
             if explicit_finish:
@@ -431,34 +560,62 @@ class AgentStateMixin:
             if child_instance_id is not None:
                 marker["child_instance_id"] = child_instance_id
             marker.update(_agent_type_metadata(agent_type))
-            marker_key = child_instance_id or tool_call.id
-            self._agent_children[marker_key] = marker
+            self._child_markers.put(child_instance_id or tool_call.id, marker)
+            self._write_session_state(self.bash_cwd, self._todo_items)
+
+    @property
+    def child_recovery_enabled(self) -> bool:
+        return feature_enabled(self._storage_lease.observed_epoch, StorageFeature.CHILD_RECOVERY)
+
+    @property
+    def child_question_hold_enabled(self) -> bool:
+        return feature_enabled(self._storage_lease.observed_epoch, StorageFeature.CHILD_QUESTION_HOLD)
+
+    @property
+    def provider_recovery_enabled(self) -> bool:
+        return feature_enabled(self._storage_lease.observed_epoch, StorageFeature.PROVIDER_RECOVERY)
+
+    def select_child_accounts(self, marker_key: str, pins: dict[str, str]) -> None:
+        with self._append_lock():
+            self._load_session_state()
+            marker = self._child_markers.get(marker_key)
+            if marker is None:
+                raise KeyError(marker_key)
+            descriptor = marker["resume"]
+            if descriptor["account_pins"] == "selected":
+                if descriptor["selected_accounts"] != pins:
+                    raise ValueError("child accounts are already pinned")
+                return
+            candidate = {**descriptor, "account_pins": "selected", "selected_accounts": pins}
+            validate_child_resume(candidate)
+            self._child_markers.put(marker_key, {**marker, "resume": candidate})
             self._write_session_state(self.bash_cwd, self._todo_items)
 
     def agent_children(self) -> dict[str, dict[str, Any]]:
-        """Return durable markers for children that did not finish."""
+        """Return a detached copy of the markers for children that did not finish."""
 
-        return copy.deepcopy(self._agent_children)
+        return self._child_markers.snapshot()
 
     def update_agent_child_turns(self, marker_key: str, turns_used: int) -> None:
         """Update completed turns in the process-local child marker."""
 
         if type(turns_used) is not int or turns_used < 0:
             raise ValueError("child turns must be a nonnegative integer")
-        marker = self._agent_children.get(marker_key)
-        if marker is not None:
-            marker["turns_used"] = turns_used
+        self._child_markers.note_turns(marker_key, turns_used)
+
+    def persist_agent_child_turns(self, marker_key: str, turns: int) -> None:
+        with self._append_lock():
+            self._load_session_state()
+            marker = self._child_markers.get(marker_key)
+            if marker is not None and "resume" in marker and turns > marker["turns_used"]:
+                self._child_markers.put(marker_key, {**marker, "turns_used": turns})
+                self._write_session_state(self.bash_cwd, self._todo_items)
 
     def _finish_agent_child_unlocked(self, marker_key: str) -> bool:
         self._load_session_state()
-        if marker_key not in self._agent_children:
+        if not self._child_markers.delete(marker_key):
             return False
-        self._agent_children.pop(marker_key)
-        self._write_session_state(
-            self.bash_cwd,
-            self._todo_items,
-            deleted_agent_children=(marker_key,),
-        )
+        self._write_session_state(self.bash_cwd, self._todo_items)
         return True
 
     def finish_agent_child(self, marker_key: str) -> None:
@@ -500,7 +657,7 @@ class AgentStateMixin:
                 self._agent_parent = None
             self._write_session_state(self.bash_cwd, self._todo_items)
 
-    def mark_agent_canceled(self, parent_tool_call_id: str) -> None:
+    def mark_agent_canceled(self, parent_tool_call_id: str, *, current_step: str | None = None) -> None:
         """Persist a child cancellation and its terminal lifecycle."""
 
         if not parent_tool_call_id:
@@ -525,6 +682,7 @@ class AgentStateMixin:
                 and self._agent_lifecycle.get("finished_at") is None
             )
             if lifecycle_was_running:
+                _clear_terminal_suspension(self._agent_lifecycle, current_step)
                 self._agent_lifecycle["state"] = "canceled"
                 self._agent_lifecycle["finished_at"] = _now()
                 self._agent_lifecycle["final_result"] = "tool execution canceled"
@@ -617,12 +775,13 @@ class AgentStateMixin:
         self,
         *,
         current_step: str | None = None,
+        account_status: AccountStatus | None = None,
         turns_used: int | None = None,
         tool_calls: int | None = None,
         state: str | None = None,
         idle_since: str | None = None,
     ) -> None:
-        """Update a live child's progress; ``tool_calls`` adds to its total."""
+        """Update live progress and the account snapshot; ``tool_calls`` adds to its total."""
 
         if current_step is not None and not current_step:
             raise ValueError("agent lifecycle step must be nonempty")
@@ -639,7 +798,10 @@ class AgentStateMixin:
         before = (
             self._agent_lifecycle.get("current_step"),
             self._agent_lifecycle.get("state"),
+            self._agent_lifecycle.get("account_status"),
         )
+        if account_status is not None:
+            self._agent_lifecycle["account_status"] = account_status
         if current_step is not None:
             self._agent_lifecycle["current_step"] = current_step
         if turns_used is not None:
@@ -652,12 +814,91 @@ class AgentStateMixin:
             self._agent_lifecycle["idle_since"] = idle_since
         self._agent_lifecycle["elapsed"] = _lifecycle_elapsed(self._agent_lifecycle)
         publish_live_agent_lifecycle(self.agent_lifecycle_path, self._agent_lifecycle)
-        # a parent-visible change: a new step or live state, not turns or elapsed
+        # Only semantic changes, not turns or elapsed, publish progress.
         if before != (
             self._agent_lifecycle.get("current_step"),
             self._agent_lifecycle.get("state"),
+            self._agent_lifecycle.get("account_status"),
         ):
             post_child_progress(self, self._agent_lifecycle)
+
+    def persist_child_activity(self, *, state: str | None, turns: int | None, current_step: str | None = None) -> None:
+        live = live_agent_lifecycle(self.agent_lifecycle_path)
+        with self._append_lock():
+            self._load_session_state()
+            if self._agent_lifecycle is None or self._agent_lifecycle["state"] not in {"running", "idle", "finishing"}:
+                return
+            if (state, turns, current_step) == (None, None, None) and (live or self._agent_lifecycle)["state"] != "running":
+                return  # a progress save queued behind a rest must not write the rested state
+            if live is not None:
+                self._agent_lifecycle.update(live)
+            self.update_agent_lifecycle(
+                state=state, turns_used=turns,
+                current_step=current_step or {"idle": "idle, waiting for follow-up", "running": "running follow-up"}.get(state),
+                idle_since=_now() if state == "idle" else None,
+            )
+            self._write_agent_lifecycle()
+
+    def transition_agent_suspension(
+        self, *, reason: str | None = None, activate: int | None = None, blocked: str | None = None,
+        provider_retry: dict[str, str | int] | None = None, retry_progress: bool = False,
+        retry_schedule: tuple[str, int] | None = None,
+        activation_stopped: Callable[[], bool] | None = None,
+    ) -> dict[str, Any] | None:
+        if not self.child_recovery_enabled:
+            raise ValueError("child recovery is unavailable at this epoch")
+        live = live_agent_lifecycle(self.agent_lifecycle_path)
+        with self._append_lock():
+            self._load_session_state()
+            lifecycle = self._agent_lifecycle
+            if lifecycle is None or lifecycle.get("finished_at") is not None:
+                return None
+            if provider_retry is not None or retry_progress:
+                if not self.provider_recovery_enabled:
+                    raise ValueError("provider recovery is unavailable at this epoch")
+                if live is not None:
+                    lifecycle.update(live)
+                _apply_provider_retry(lifecycle, None if retry_progress else provider_retry)
+            elif reason is not None and lifecycle["state"] != "suspended":
+                if live is not None:
+                    lifecycle.update(live)
+                lifecycle.update(
+                    state="suspended", current_step="suspended", suspended_at=_now(),
+                    suspension_reason=reason, suspension_episode=lifecycle.get("suspension_episode", 0) + ("retry_started_at" not in lifecycle),
+                    resume_mode="idle" if lifecycle["state"] == "idle" else "active",
+                    # Bank this episode's time; a later process cannot read this monotonic clock.
+                    elapsed=_lifecycle_elapsed(lifecycle),
+                )
+            elif activate is not None:
+                if lifecycle["state"] != "suspended" or activate != lifecycle["suspension_episode"]:
+                    return None
+                # Once admitted under the append lock, this write owns activation.
+                if activation_stopped is not None and activation_stopped():
+                    return None
+                if self.provider_recovery_enabled:
+                    lifecycle["last_activated_episode"] = activate
+                # Rebase the clock so elapsed keeps every earlier episode's banked time.
+                elapsed = _lifecycle_elapsed(lifecycle)
+                lifecycle.update(elapsed=elapsed, started_monotonic=time.monotonic() - elapsed, monotonic_pid=os.getpid())
+                lifecycle["state"] = "idle" if lifecycle["resume_mode"] == "idle" else "running"
+                lifecycle["current_step"] = "idle, waiting for follow-up" if lifecycle["state"] == "idle" else "recovering interrupted work"
+                if retry_schedule is not None:
+                    lifecycle["retry_probe_at"], lifecycle["retry_step"] = retry_schedule
+                for key in ("recovery_blocked", "suspended_at", "suspension_reason", "resume_mode", "retry_state", "next_retry_at"):
+                    lifecycle.pop(key, None)
+            elif lifecycle["state"] == "suspended" and blocked is not None:
+                lifecycle["recovery_blocked"] = blocked[:160]
+                lifecycle["current_step"] = f"recovery blocked: {blocked[:160]}"
+            else:
+                return copy.deepcopy(lifecycle)
+            _validate_status_lifecycle(lifecycle)
+            self._write_agent_lifecycle()
+            if lifecycle["state"] == "suspended":
+                remove_live_agent_lifecycle(self.agent_lifecycle_path)
+            else:
+                publish_live_agent_lifecycle(self.agent_lifecycle_path, lifecycle)
+            post_child_progress(self, lifecycle)
+            return copy.deepcopy(lifecycle)
 
     def finish_agent_lifecycle(
         self,
@@ -670,6 +911,7 @@ class AgentStateMixin:
         killed_task_count: int | None = None,
         killed_task_ids_truncated: bool | None = None,
         canonical_receipt: bool = False,
+        current_step: str | None = None,
     ) -> None:
         """Persist a terminal child state and its final result text."""
 
@@ -710,6 +952,7 @@ class AgentStateMixin:
                 raise ValueError("invalid killed task fields")
             resolved_finished_at = finished_at or _now()
             self._agent_lifecycle["state"] = state
+            _clear_terminal_suspension(self._agent_lifecycle, current_step)
             self._agent_lifecycle["finished_at"] = resolved_finished_at
             self._agent_lifecycle["final_result"] = final_result
             if canonical_receipt:
@@ -809,6 +1052,7 @@ class AgentStateMixin:
         killed_task_count: int | None,
         killed_task_ids_truncated: bool,
         canceled_tool_call_id: str | None = None,
+        current_step: str | None = None,
     ) -> tuple[str, ...]:
         """Transfer direct markers and durably publish one terminal lifecycle."""
 
@@ -823,7 +1067,7 @@ class AgentStateMixin:
         transferred: list[str] = []
         if canceled_tool_call_id is not None:
             await self._commit_storage_command(
-                _MarkAgentCanceledCommand(tool_call_id=canceled_tool_call_id)
+                _MarkAgentCanceledCommand(tool_call_id=canceled_tool_call_id, current_step=current_step)
             )
         else:
             for marker_key, marker in self.agent_children().items():
@@ -851,6 +1095,7 @@ class AgentStateMixin:
                 killed_task_count=killed_task_count,
                 killed_task_ids_truncated=killed_task_ids_truncated,
                 canonical_receipt=True,
+                current_step=current_step,
             )
         )
         return tuple(transferred)
@@ -875,6 +1120,6 @@ class AgentStateMixin:
         self._storage_lease.publish_json(
             self.directory_fd,
             "agent_lifecycle.json",
-            mapping_mutations(value),
+            mapping_mutations(value, delete=(key for key in _SUSPENSION_FIELDS if key not in value)),
             write_session_file,
         )

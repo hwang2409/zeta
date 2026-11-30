@@ -11,7 +11,13 @@ from rich.console import Group, RenderableType
 from rich.panel import Panel
 from rich.text import Text
 
-from ...agent.receipt import has_agent_receipt_suffix, terminal_state
+from ...accounts.status import account_status_text, project_account_status
+from ...agent.conversation_channel import child_note_prefix
+from ...agent.receipt import (
+    finish_report_truncation_note,
+    has_agent_receipt_suffix,
+    terminal_state,
+)
 from ...protocol.types import StreamEvent, ToolCall
 from .. import theme
 from .agent import AGENT_TOOL_NAME
@@ -325,7 +331,14 @@ def _agent_status_row(
             fields.append(value)
     row = " · ".join(fields)
     reason = child.get("reason")
-    return f"{row} — {reason}" if isinstance(reason, str) and reason else row
+    if child.get("suspension_reason") == "provider_unavailable":
+        reason = _provider_retry_text(child)
+    if isinstance(reason, str) and reason:
+        row = f"{row} — {reason}"
+    account = project_account_status(child.get("account_status"))
+    if account is not None and account["held"]:
+        row += "\n  " + account_status_text(account)
+    return row
 
 
 def _render_agent_status(
@@ -366,7 +379,13 @@ def _render_agent_status(
     finished_omitted = structured.get("finished_omitted")
     if type(finished_omitted) is int and finished_omitted > 0:
         pagination.append(f"{finished_omitted} finished omitted")
-    body_rows = ([" · ".join(pagination)] if pagination else []) + rows
+    accounts = structured.get("session_account_status")
+    account_rows = [
+        "session account: " + account_status_text(status)
+        for value in accounts
+        if (status := project_account_status(value)) is not None
+    ] if isinstance(accounts, list) else []
+    body_rows = ([" · ".join(pagination)] if pagination else []) + account_rows + rows
     body = "\n".join(body_rows) or "no children"
     return render_agent_message(header, body=body)
 
@@ -442,6 +461,19 @@ def render_agent_notification_message(
         return _render_child_question(event, identities)
     if kind == "child_question_withdrawn":
         return _render_child_question_withdrawn(event, identities)
+    if kind == "child_suspended":
+        presentation = child_suspension_presentation({
+            "status": "suspended",
+            "suspension_reason": "provider_unavailable",
+            "retry_state": "retrying",
+            "next_retry_at": event.data.get("next_retry_at"),
+        })
+        return render_child_suspension_message(event, identities, presentation)
+    if kind == "child_recovered":
+        identity = _notification_identity(event, identities)
+        if identity is None:
+            return _unavailable_notification()
+        return render_agent_message(agent_header("recovered", "←", identity, state="running"), state="running")
     if kind == "child_idle":
         return _render_child_idle(event, identities)
     if kind == "child_hold":
@@ -449,6 +481,47 @@ def render_agent_notification_message(
     if kind == "agent_completion":
         return _render_child_completion(event, identities)
     return None
+
+
+ChildSuspensionPresentation = tuple[str, str, str | None]
+
+
+def child_suspension_presentation(row: Mapping[str, object]) -> ChildSuspensionPresentation:
+    """Map the current child-run row to the original suspension card's copy."""
+    status = row.get("status")
+    if status == "suspended":
+        if row.get("suspension_reason") != "provider_unavailable":
+            return "suspended", "suspended", "suspended for restart"
+        if row.get("retry_state") == "stopped":
+            return "suspended", "suspended", "suspended: provider unavailable, retry stopped"
+        if row.get("retry_state") == "retrying":
+            return "suspended", "suspended", _provider_retry_text(row)
+        return "suspended", "suspended", "suspended: provider unavailable"
+    if status in ("completed", "failed", "canceled"):
+        return "finished", str(status), None
+    return "recovered", str(status), "provider recovered"
+
+
+def render_child_suspension_message(
+    event: StreamEvent,
+    identities: AgentIdentityIndex,
+    presentation: ChildSuspensionPresentation,
+) -> Panel | Text:
+    identity = _notification_identity(event, identities)
+    if identity is None:
+        return _unavailable_notification()
+    verb, state, text = presentation
+    return render_agent_message(
+        agent_header(verb, "←", identity, state=state), result=text, state=state
+    )
+
+
+def _provider_retry_text(data: Mapping[str, object]) -> str:
+    next_at = data.get("next_retry_at")
+    text = "suspended: provider unavailable"
+    if isinstance(next_at, str):
+        text += f", retrying (next retry: {next_at})"
+    return text
 
 
 def _notification_identity(
@@ -529,6 +602,14 @@ def _render_child_idle(
     report = event.data.get("text")
     if identity is None or not isinstance(report, str):
         return _unavailable_notification()
+    prefix = child_note_prefix(str(event.data.get("child_instance_id")))
+    if report.startswith(prefix):
+        # a note travels as child_idle (no stored-format change); the child keeps running
+        return render_agent_message(
+            agent_header("note", "←", identity, state="running"),
+            body=report.removeprefix(prefix),
+            state="running",
+        )
     return render_agent_message(
         agent_header("idle", "←", identity, state="idle"),
         body=report,
@@ -632,7 +713,14 @@ def _render_child_completion(
         if state == "turn_limit" and isinstance(handoff_path, str):
             lines.append(f"handoff: {handoff_path}")
         body = "\n".join(lines) or None
-    return render_agent_message(header, body=body, state=state)
+    note = None
+    handle = event.data.get("child_instance_id")
+    if body and isinstance(handle, str) and event.data.get("report_status"):
+        truncation = finish_report_truncation_note(handle)
+        if body.endswith(truncation):
+            body = body.removesuffix(truncation).rstrip()
+            note = truncation
+    return render_agent_message(header, body=body, result=note, state=state)
 
 
 def render_agent_message(

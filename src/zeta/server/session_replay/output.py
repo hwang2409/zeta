@@ -6,12 +6,20 @@ import logging
 from collections import deque
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .. import event_contract
 from ..handlers import lifecycle, validation
 from ..handlers.history import replay_history
-from ..protocol import EVENT_ACCESS, Access, EventDescriptor, FrameCodec, _Frame
+from ..protocol import (
+    EVENT_ACCESS,
+    Access,
+    ErrorDescriptor,
+    EventDescriptor,
+    FrameCodec,
+    ProtocolError,
+    _Frame,
+)
 from . import (
     DROP,
     EVICT,
@@ -21,6 +29,9 @@ from . import (
     history_features,
     rows,
 )
+
+if TYPE_CHECKING:
+    from ..session_controllers import SessionUse
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +48,7 @@ class _OutputFrame:
 class ReplayOutput:
     """ConnectionRegistry's replay transitions: reserve, evict, admit, discard, release."""
 
-    def _publish_observer_replay(
+    def _publish_replay_subscribers(
         self,
         event: EventDescriptor,
         session_id: str | None,
@@ -45,20 +56,29 @@ class ReplayOutput:
         fields: dict[str, object],
         covers: rows.Covers,
         replay_row: rows.RowFacts | None = None,
+        *,
+        exclude: Any = None,
+        scope: ReplayScopeId | None = None,
+        legacy_observers: bool = False,
+        feature_fields: event_contract.FeatureFields | None = None,
     ) -> None:
-        """Send an event to observers that joined its replay scope."""
-        if EVENT_ACCESS.get(event, Access.READ) is not Access.READ:
+        replay_allowed = EVENT_ACCESS.get(event, Access.READ) is Access.READ
+        if not replay_allowed and not legacy_observers:
             return
-        for observer in tuple(self._observers):
-            if not self._feature_rejected(observer, event, required_feature, fields):
-                self._publish_replay(
-                    observer,
-                    event,
-                    session_id,
-                    self._fields_for_connection(observer, event, fields),
-                    covers,
-                    replay_row=replay_row,
-                )
+        for state in tuple(self._connections.values()):
+            connection = state.connection
+            if (connection is exclude or state.paused or state.role is None
+                    or self._feature_rejected(state, event, required_feature, fields)):
+                continue
+            shaped = self._fields_for_connection(state, event, fields, feature_fields=feature_fields)
+            if self.replay.scope_for(connection) is not None and self._publish_replay(
+                state, event, session_id, shaped, covers, scope=scope, replay_row=replay_row,
+            ):
+                continue
+            if legacy_observers and state.role == "observer" and state.output is not None:
+                frame = connection.codec.notification(event, session_id, **shaped)
+                if frame is not None and state.output.phase == "ready":
+                    self._publish_local(state, state.output, frame, wait_for_write=False)
 
     def _replay_covers(
         self,
@@ -169,21 +189,9 @@ class ReplayOutput:
 
     def _admit_deferred(self, record: DeferredFrame, covers: rows.Covers) -> None:
         """Send one deferred copy to every replay stream of its scope."""
-        for state in (self._controller, *self._observers):
-            if state is None or (
-                state is self._controller and self._controller_output_paused
-            ):
-                continue
-            if not self._feature_rejected(
-                state, record.event, record.required_feature, record.fields
-            ):
-                self._publish_replay(
-                    state,
-                    record.event,
-                    record.session_id,
-                    self._fields_for_connection(state, record.event, record.fields),
-                    covers,
-                )
+        self._publish_replay_subscribers(
+            record.event, record.session_id, record.required_feature, record.fields, covers,
+        )
 
     def _replay_store(self, scope: ReplayScopeId) -> Any:
         """The scope's store while a replay stream or join needs it, else None."""
@@ -191,25 +199,35 @@ class ReplayOutput:
             return self.child_runs.live_store(scope.value)
         for connection in self._connections:
             if self.replay.scope_for(connection) == scope:
-                runtime = connection.server.runtime
+                runtime = self.replay.controller_for(connection).runtime
                 if runtime.opened is not None and runtime.session_id == scope.value:
                     return runtime.opened.store
         return None
 
-    async def begin_replay_join(self, connection: Any, scope: ReplayScopeId) -> None:
-        runtime = connection.server.runtime
+    async def begin_replay_join(
+        self, connection: Any, scope: ReplayScopeId, controller: SessionUse
+    ) -> None:
+        """Begin a join on ``controller``, the use the request selected; the
+        stream keeps its record, not the use."""
+        if self.frozen:
+            raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "session is not active")
         if scope.kind == "child":
             store = self.child_runs.live_store(scope.value)
         else:
-            store = validation.active(runtime, {"session_id": scope.value})
+            store = validation.active(controller.runtime, {"session_id": scope.value})
         self.invalidate_replay_connection(connection, reason="rejoined")
+        if connection.role == "observer" and connection.server.controllers.controller_mode == "multi":
+            self.require_observer_room(controller.runtime.session_id)
         pending = self.replay.begin_join(
             connection,
             scope,
             None if store is None else store.reset_generation(),
             {},
+            controller.record,
         )
-        pending.status = await lifecycle.live_status_baseline(connection)
+        pending.status = await lifecycle.live_status_baseline(
+            connection, controller
+        )
 
     def finish_replay_join(
         self,
@@ -238,7 +256,7 @@ class ReplayOutput:
         """
         state = self._connections[connection]
         stream_id = self.replay.pending_stream_id(connection)
-        for event, fields in self.in_flight().frames(scope.value):
+        for event, fields in self.replay.controller_for(connection).control.in_flight.frames(scope.value):
             shaped = self._fields_for_connection(state, event, fields)
             # the largest seq bounds the frame size the stream sends
             frame = connection.codec.notification(
@@ -252,7 +270,7 @@ class ReplayOutput:
                 if not self.replay.is_pending(connection):
                     return
             self.replay.hold(
-                connection, event, {**shaped, "_session_id": scope.value}, len(frame)
+                connection, event, scope.value, shaped, len(frame)
             )
 
     def _frontier_holds(
@@ -324,17 +342,14 @@ class ReplayOutput:
         Callers discard the stream's queued frames first, so the event follows every
         frame already written or in flight and precedes any later frame.
         """
-        state = self._connections.get(connection)
-        if state is None:
-            return
-        frame = connection.codec.notification(
-            EventDescriptor.REPLAY_STREAM_ENDED,
-            ended.scope.value,
-            stream_id=ended.stream_id,
-            reason=reason,
+        self.publish_connection(
+            connection, EventDescriptor.REPLAY_STREAM_ENDED, ended.scope.value,
+            stream_id=ended.stream_id, reason=reason,
         )
-        if frame is not None:
-            self._publish_observer(state, frame)
+
+    def clear_replay_scopes(self) -> None:
+        for scope in self.replay.scopes():
+            self.replay.invalidate_scope(scope, keep_deferred=False)
 
     def replay_session_replaced(self) -> None:
         for scope in self.replay.scopes():
@@ -408,6 +423,8 @@ class ReplayOutput:
             scope = self._member_scope(connection, session_id, fields, replay_row)
             if scope is None:
                 return False
+        if self.replay.scope_for(connection) != scope:
+            return False
         if event is EventDescriptor.CHILD_PROGRESS and self.replay.is_pending(connection):
             return True
         if covers is not None and not self._frontier_holds(connection, scope):
@@ -428,7 +445,7 @@ class ReplayOutput:
             prepared.seq is None
             and scope.kind == "top"
             and "in_flight_replay" in state.features
-            and self.in_flight().owns(event, fields)
+            and self.replay.controller_for(connection).control.in_flight.owns(event, fields)
         ):
             # the join's in-flight frames carry it, so holding it only costs room
             return True
@@ -447,7 +464,8 @@ class ReplayOutput:
         published = self.replay.commit(
             connection,
             event,
-            {**fields, "_session_id": session_id},
+            session_id,
+            dict(fields),
             prepared,
             len(frame),
             covers,
@@ -502,17 +520,12 @@ class ReplayOutput:
         stream_id = self.replay.pending_stream_id(connection)
         items: list[_OutputFrame] = [_OutputFrame(frame)]
         for frame_state in held:
-            public = {
-                key: value
-                for key, value in frame_state.fields.items()
-                if key != "_session_id"
-            }
             payload = connection.codec.notification(
                 frame_state.event,
-                frame_state.fields["_session_id"],
+                frame_state.session_id,
                 stream_id=stream_id,
                 seq=frame_state.seq,
-                **public,
+                **frame_state.fields,
             )
             if payload is None:
                 self.invalidate_replay_connection(connection)
@@ -553,22 +566,15 @@ class ReplayOutput:
         self.invalidate_replay_connection(state.connection)
         state.connection.writer.close()
 
-    def publish_child_lifecycle(self, event, scope, session_id, fields, covers=None):
-        for state in (self._controller, *self._observers):
-            if state is None or "child_run_events" not in state.features:
-                continue
-            if self.replay.scope_for(state.connection) != scope:
-                continue
-            self._publish_replay(state, event, session_id, fields, covers, scope=scope)
-
     async def read_replay_history(
         self,
         connection: Any,
+        controller: SessionUse,
         session_id: str,
         history_validator: object | None = None,
     ) -> tuple[dict[str, object], int, str | None]:
         """Read the newest history page and its stable frontier row off-loop."""
-        store = validation.active(connection.server.runtime, {"session_id": session_id})
+        store = validation.active(controller.runtime, {"session_id": session_id})
         pinned = SimpleNamespace(opened=SimpleNamespace(store=store))
         features = history_features(self._connections[connection].features)
         def read() -> tuple[dict[str, object], int, str | None]:
@@ -589,28 +595,37 @@ class ReplayOutput:
             )
             return history, frontier_seq, frontier_row_id
 
-        result = await self.run_read(connection, read)
+        result = await self.run_read(connection, read, controller, fence=False)
         assert isinstance(result, tuple)
         history, *rest = result
-        shaped = self._strip_restart_reason(connection, history)
+        shaped = self._shape_history_for_features(connection, history)
         if shaped is history:
             return result
         return (shaped, *rest)
 
-    def _strip_restart_reason(self, connection: Any, history: object) -> object:
-        """Strip ``server_restarted`` from projected approval rows for a legacy
-        connection (no ``approval_restart_reason`` feature). One output seam for
-        every history page; returns the same object when nothing is stripped."""
-        if "approval_restart_reason" in self._connections[connection].features:
-            return history
+    def _shape_history_for_features(self, connection: Any, history: object) -> object:
+        """Apply negotiated projections to each history page and join baseline."""
+        from ...core.child_runs import child_run_for_features
+
+        features = self._connections[connection].features
         if not isinstance(history, dict):
             return history
         rows = history.get("messages")
         if not isinstance(rows, list):
             return history
         shaped = event_contract.shape_approval_history_rows(
-            rows, include_restart_reason=False
+            rows, include_restart_reason="approval_restart_reason" in features,
         )
+        def project_child(envelope: Any) -> Any:
+            if not isinstance(envelope, dict) or not isinstance(child := envelope.get("child"), dict):
+                return envelope
+            row = child_run_for_features(child, child_recovery="child_recovery" in features)
+            return envelope if row is child else {**envelope, "child": row}
+
+        projected = [project_child(row) for row in shaped]
+        if any(a is not b for a, b in zip(shaped, projected, strict=True)):
+            shaped = projected
+        projected_history = project_child(history)
         if shaped is rows:
-            return history
-        return {**history, "messages": shaped}
+            return projected_history
+        return {**projected_history, "messages": shaped}

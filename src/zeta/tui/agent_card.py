@@ -6,7 +6,7 @@ import asyncio
 import inspect
 import time
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import replace
 from pathlib import Path
 from time import monotonic as _monotonic
@@ -21,6 +21,7 @@ from prompt_toolkit.mouse_events import MouseEvent, MouseEventType
 from rich.console import Console
 from rich.text import Text
 
+from ..core.agent_progress import live_agent_lifecycle, overlay_agent_progress
 from ..core.checkpoints import ConversationIntegrityError
 from ..core.session_files import SessionError
 from ..core.store import ConversationStore
@@ -32,6 +33,7 @@ from .agent_view_state import (
     MAX_AGENT_VIEW_LINES,
     AgentEntry,
     _agent_metadata,
+    _durable_agent_metadata,
     agent_navigation_style_rules,
     capture_inactive_view,
     read_agent_transcript,
@@ -134,6 +136,8 @@ class AgentTranscriptControl(UIControl):
         self._path: Path | None = None
         self._source: Any = None
         self._load_task: asyncio.Task[None] | None = None
+        self._finder_return_task: asyncio.Task[None] | None = None
+        self.transcript.on_mouse_scroll = self.cancel_finder_return
         self._source_revision: tuple[tuple[int, int, int, int], bool] | None = None
         self._load_tasks: set[asyncio.Task[None]] = set()
         self._closed = False
@@ -205,6 +209,7 @@ class AgentTranscriptControl(UIControl):
         self.view_path = root_path
         self._root_source = root_source
         self._root_transcript = root_transcript
+        root_transcript.on_mouse_scroll = self.cancel_finder_return
         self._prompt_history = prompt_history
         self._current_path = current_path
         self._prepare_path = prepare_path
@@ -371,7 +376,11 @@ class AgentTranscriptControl(UIControl):
         if path is None:
             return True
         transcript = self._root_transcript if path == self._root_path else self.transcript
-        anchor = transcript.durable_scroll_anchor if transcript is not None else None
+        anchor = (
+            transcript.durable_scroll_anchor
+            if transcript is not None and not transcript.follow_tail
+            else None
+        )
         state = capture_inactive_view(
             buffer=self._composer_buffer,
             prompt_history=self._prompt_history,
@@ -390,8 +399,22 @@ class AgentTranscriptControl(UIControl):
                 self._child_view_states.popitem(last=False)
         return True
 
+    def start_finder_return(self, restore: Callable[[], Coroutine[Any, Any, None]]) -> None:
+        self.cancel_finder_return()
+        if self.loading_path is None:
+            self._finder_return_task = asyncio.create_task(restore())
+
+    def cancel_finder_return(self) -> asyncio.Task[None] | None:
+        task, self._finder_return_task = self._finder_return_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            return task
+        return None
+
     def _cancel_transition_work(self) -> tuple[asyncio.Task[Any], ...]:
         tasks: list[asyncio.Task[Any]] = []
+        if restore := self.cancel_finder_return():
+            tasks.append(restore)
         if self._load_task is not None and not self._load_task.done():
             self._load_task.cancel()
             tasks.append(self._load_task)
@@ -738,6 +761,7 @@ class AgentTranscriptControl(UIControl):
                 await asyncio.to_thread(source.close)
 
     def scroll(self, amount: int) -> None:
+        self.cancel_finder_return()
         self.transcript.scroll_lines(amount)
         if amount < 0 and self.transcript.at_resident_top and self.on_history_edge:
             self.on_history_edge("older")
@@ -748,11 +772,13 @@ class AgentTranscriptControl(UIControl):
         self.scroll(amount * max(1, self.transcript._viewport_height // 2))
 
     def top(self) -> None:
+        self.cancel_finder_return()
         self.transcript.scroll_to_top()
         if self.on_history_edge:
             self.on_history_edge("older")
 
     def bottom(self) -> None:
+        self.cancel_finder_return()
         self.transcript.scroll_to_bottom()
         if self.on_history_edge:
             self.on_history_edge("newer")
@@ -953,11 +979,13 @@ class AgentNavigation:
         return self._main_transcript_widget
 
     def show_external_view(self, container: Any, transcript: Any) -> None:
+        self.transcript_control.cancel_finder_return()
         self._external_view_container = container
         self._external_view_transcript = transcript
         self._switch_transcript()
 
     def clear_external_view(self) -> None:
+        self.transcript_control.cancel_finder_return()
         self._external_view_container = None
         self._external_view_transcript = None
         self._switch_transcript()
@@ -1137,11 +1165,10 @@ class AgentNavigation:
             except OSError:
                 key = (0, 0, 0, 0)
         cached = self._metadata_cache.get(path)
-        if cached is not None and cached[0] == key:
-            return cached[1]
-        metadata = _agent_metadata(path, fallback)
-        self._metadata_cache[path] = (key, metadata)
-        return metadata
+        if cached is None or cached[0] != key:
+            cached = (key, _durable_agent_metadata(path, fallback))
+            self._metadata_cache[path] = cached
+        return overlay_agent_progress(cached[1], live_agent_lifecycle(lifecycle_path))
 
     def _root_entry(self) -> AgentEntry:
         metadata = self._cached_agent_metadata(self.root_path)

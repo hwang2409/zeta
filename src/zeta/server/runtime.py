@@ -7,6 +7,7 @@ import logging
 import os
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
+from enum import Enum, auto
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,7 @@ from ..core.session import (
     OpenedSession,
     SessionManager,
     SessionMetadata,
+    login_home,
     persist_metadata_change,
 )
 from ..core.slash import (
@@ -51,6 +53,7 @@ from ..runtime.project_registry_state import load_project_registry
 from ..runtime.prompt_resume import resume_prompt
 from ..skills import discover_session_skills
 from ..skills.agent_catalog import discover_session_agents
+from ..storage_format import StorageFormatError
 from ..telemetry import Telemetry
 from ..tools._shared.background_task_types import BackgroundTaskNotice
 from ..tools._shared.run_work import background_task_row
@@ -192,8 +195,15 @@ class SessionState:
         self.status = "idle"
 
 
+class _LaunchScopeState(Enum):
+    NOT_CAPTURED = auto()
+    UNAVAILABLE = auto()
+
+
 class ServerRuntime:
     """Own the current session and its provider-neutral agent loop."""
+
+    _launch_scope: str | None | _LaunchScopeState = _LaunchScopeState.NOT_CAPTURED
 
     def __init__(
         self,
@@ -228,6 +238,7 @@ class ServerRuntime:
         self.manager = SessionManager(self.home, owner_surface="serve")
         self._project_registry_probed = False
         self._state: SessionState | None = None
+        self.attachment_generation = 0
         self._init_sinks()
 
     def _init_sinks(self) -> None:
@@ -238,6 +249,7 @@ class ServerRuntime:
         self._memory_notice_sink: MemoryNoticeSink | None = None
         self._run_work_event_sink: RunWorkEventSink | None = None
         self._work_changed_sink: Callable[[], None] | None = None
+        self._session_changed_sink: Callable[[], None] | None = None
         self._setup_reapers: set[asyncio.Task[None]] = set()
         # process telemetry is owned elsewhere (ZetaServer or the borrowed loop);
         # the runtime only reads it through this getter
@@ -312,6 +324,7 @@ class ServerRuntime:
         runtime._project_registry_probed = True
         runtime._init_sinks()
         runtime._telemetry_source = lambda: loop.telemetry
+        runtime.attachment_generation = 0
         runtime._state = SessionState(
             opened=opened,
             loop=loop,
@@ -329,12 +342,13 @@ class ServerRuntime:
             "home", "cwd", "_server_provider", "_server_model", "_server_tools",
             "_server_disallowed_tools", "_require_tools", "_allow_hooks",
             "_auto_memory", "_cli_yolo", "_max_turns", "_test_scripted_provider",
-            "backend_factory", "manager", "retention_event_sink", "retention_wake",
+            "backend_factory", "manager", "retention_event_sink", "retention_wake", "_launch_scope",
         ):
             if hasattr(self, name):
                 setattr(runtime, name, getattr(self, name))
         runtime._project_registry_probed = True
         runtime._state = None
+        runtime.attachment_generation = 0
         runtime._init_sinks()
         return runtime
 
@@ -405,22 +419,6 @@ class ServerRuntime:
         self.manager.project_registry_unavailable = state.unavailable
         self._project_registry_probed = True
 
-    def list_sessions(self) -> list[SessionMetadata]:
-        return self.manager.list_sessions_read_only()
-
-    def list_sessions_read_only(self) -> list[SessionMetadata]:
-        return self.manager.list_sessions_read_only()
-
-    def available_project_features(self, features: list[str]) -> list[str]:
-        if self.manager.project_registry is not None:
-            return features
-        return [item for item in features if not item.startswith("projects")]
-
-    @property
-    def project_registry_warning(self) -> str | None:
-        unavailable = self.manager.project_registry_unavailable
-        return unavailable.warning if unavailable is not None else None
-
     def set_approval_control_binder(self, binder: ApprovalControlBinder) -> None:
         self._approval_control_binder = binder
 
@@ -487,14 +485,48 @@ class ServerRuntime:
         await self._replace(composition)
         return self.metadata
 
-    def _prepare_new_session(
+    async def capture_launch_scope(self) -> None:
+        """Freeze the idle history scope before accepting connections."""
+        if self._launch_scope is _LaunchScopeState.NOT_CAPTURED:
+            self._launch_scope = await asyncio.to_thread(self._resolve_launch_scope)
+
+    def _resolve_launch_scope(self) -> str | None | _LaunchScopeState:
+        try:
+            discovery, _, _, projection, project, _ = self._new_session_project(self.cwd, None, None)
+        except (ProjectRegistryError, OSError, ValueError, StorageFormatError):
+            return _LaunchScopeState.UNAVAILABLE
+        if discovery.git_unavailable or projection is None:
+            return _LaunchScopeState.UNAVAILABLE
+        if projection.health is not None:
+            # No projects/ at all means no project exists, so the launch is project-less.
+            if projection.health.code == "project_registry_unavailable" and self._registry_absent():
+                return None
+            return _LaunchScopeState.UNAVAILABLE
+        return project.project_id if project is not None else None
+
+    def _registry_absent(self) -> bool:
+        try:
+            self.manager.project_registry.root.lstat()
+        except FileNotFoundError:
+            return True
+        except OSError:
+            pass  # unreadable is not absent
+        return False
+
+    @property
+    def launch_project_id(self) -> str | None:
+        """The captured project ID, or None for a confirmed project-less launch."""
+        scope = self._launch_scope
+        if isinstance(scope, _LaunchScopeState):
+            raise ProjectRegistryError("cannot establish the serve launch project")
+        return scope
+
+    def _new_session_project(
         self, session_cwd: Path, provider: str | None, model: str | None
-    ) -> tuple[object, object, object, object, object, object]:
-        discovery = discover_project(session_cwd, user_home=self.home.parent)
+    ):
+        discovery = discover_project(session_cwd, user_home=login_home())
         repo_root = discovery.primary_root or discovery.cwd
         config = self._config(provider, model, project_root=repo_root)
-        skill_catalog = discover_session_skills(home=self.home, project_dir=repo_root)
-        agent_catalog = discover_session_agents(home=self.home, project_dir=repo_root)
         registry = self.manager.project_registry
         if registry is not None and config.auto_project:
             try:
@@ -514,8 +546,17 @@ class ServerRuntime:
             if projection is not None
             else None
         )
-        if session_project is None and cwd_project is not None:
-            session_project = cwd_project
+        return discovery, repo_root, config, projection, session_project or cwd_project, cwd_project
+
+    def _prepare_new_session(
+        self, session_cwd: Path, provider: str | None, model: str | None
+    ) -> tuple[object, object, object, object, object, object]:
+        discovery, repo_root, config, projection, session_project, cwd_project = (
+            self._new_session_project(session_cwd, provider, model)
+        )
+        skill_catalog = discover_session_skills(home=self.home, project_dir=repo_root)
+        agent_catalog = discover_session_agents(home=self.home, project_dir=repo_root)
+        registry = self.manager.project_registry
         context, projection = compose_with_stable_projection(
             registry,
             session_project.project_id if session_project is not None else None,
@@ -544,7 +585,7 @@ class ServerRuntime:
     def _prepare_resumed_session(
         self, opened: OpenedSession, session_cwd: Path
     ) -> tuple[object, object, object]:
-        discovery = discover_project(session_cwd, user_home=self.home.parent)
+        discovery = discover_project(session_cwd, user_home=login_home())
         repo_root = discovery.primary_root or discovery.cwd
         config = self._config(
             opened.metadata.provider,
@@ -707,6 +748,14 @@ class ServerRuntime:
             else:
                 logger.info("canceled session setup was cleaned up")
 
+    def set_session_changed_sink(self, sink: Callable[[], None] | None) -> None:
+        self._session_changed_sink = sink
+
+    def _set_state(self, state: SessionState | None) -> None:
+        self._state = state
+        if self._session_changed_sink is not None:
+            self._session_changed_sink()
+
     async def close(self) -> None:
         state = self._state
         if state is not None:
@@ -735,7 +784,7 @@ class ServerRuntime:
             )
             raise asyncio.CancelledError
         if self._state is state:
-            self._state = None
+            self._set_state(None)
 
     def _release_state_without_close_failure(
         self, state: SessionState, background_tasks: Any, failure_generation: int
@@ -744,7 +793,7 @@ class ServerRuntime:
             background_tasks.close_failure_generation() == failure_generation
             and self._state is state
         ):
-            self._state = None
+            self._set_state(None)
 
     async def _wait_for_setup_reapers(self) -> None:
         if not self._setup_reapers:
@@ -764,7 +813,8 @@ class ServerRuntime:
         state = SessionState.from_composition(composition)
         try:
             await self.close()
-            self._state = state
+            self._set_state(state)
+            self.attachment_generation += 1
             if self._approval_control_binder is not None:
                 self._approval_control_binder(state.policy)
             self._bind_background_event_sink(state)
@@ -774,7 +824,7 @@ class ServerRuntime:
                 state.loop.require_allowed_tools()
         except BaseException:
             if self._state is state:
-                self._state = None
+                self._set_state(None)
             await self._close_state(state)
             raise
 
@@ -895,8 +945,9 @@ class ServerRuntime:
         ollama_base_url: str | None = None,
         token_budget: int | None = None,
         account: AccountId | None = None,
+        use_backend_factory: bool = True,
     ) -> tuple[CompletionBackend, str]:
-        if self.backend_factory is not None:
+        if use_backend_factory and self.backend_factory is not None:
             return self.backend_factory(provider, model, home)
         if self._test_scripted_provider:
             from ..models.catalog import default_model

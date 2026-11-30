@@ -54,8 +54,8 @@ class ForegroundChildHeld(Exception):
     """A foreground child hit a hold too long to block its caller; its text is the receipt."""
 
 
-def foreground_hold_abandoned(data: Mapping[str, Any]) -> bool:
-    """A foreground child cannot block its caller on a hold this long; it stops instead."""
+def caller_outwaited(data: Mapping[str, Any]) -> bool:
+    """A hold too long for a caller to wait on: a foreground child stops, a background one wakes its parent."""
     return (
         data.get("limit") == "subscription"
         or float(data["retry_after"]) > LONG_HOLD_WAKE_SECONDS
@@ -76,14 +76,15 @@ def foreground_hold_text(data: Mapping[str, Any]) -> str:
     )
 
 
-def rate_limit_hold_text(data: Mapping[str, Any]) -> str:
+def rate_limit_hold_text(data: Mapping[str, Any], *, pinned: bool = False) -> str:
     """Describe a rate-limit hold event as local wall time plus the next probe."""
 
     until = datetime.fromtimestamp(data["until"]).astimezone()
     today = datetime.now().astimezone().date()
     stamp = until.strftime("%H:%M" if until.date() == today else "%b %d %H:%M")
     if data.get("limit") == "subscription":
-        return f"subscription limit until {stamp}; switch account or log in to resume"
+        recovery = "log in on the pinned account to retry sooner" if pinned else "switch account or log in to resume"
+        return f"subscription limit until {stamp}; {recovery}"
     return (
         f"rate-limited until {stamp} (provider asks {format_duration(data['retry_after'])}); "
         f"checking again in {format_duration(data['delay'])}"

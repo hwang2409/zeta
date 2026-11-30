@@ -565,6 +565,9 @@ async def test_slash_and_completed_reply_mutations_run_off_loop(
             project_calls.append(threading.get_ident())
             return project
 
+        def list_projects(self) -> list[object]:
+            return []
+
         def read(self, _project_id: str) -> object:
             return SimpleNamespace(mirror_files=dict)
 

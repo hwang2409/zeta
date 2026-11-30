@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -50,6 +51,19 @@ class AgentCatalog:
     def names(self) -> list[str]:
         return [agent.name for agent in self.agents]
 
+    def model_names(self) -> tuple[str, ...]:
+        return tuple(sorted({agent.model for agent in self.agents if agent.model is not None}))
+
+    def allowed_model_names(
+        self, configured_model: str | None, parent_model: str | None,
+    ) -> tuple[str, ...] | None:
+        """Return None for legacy, unrestricted overrides with only built-in presets."""
+        models = set(self.model_names())
+        if not models and all(agent.source == "packaged" for agent in self.agents):
+            return None
+        models.update(model for model in (configured_model, parent_model) if model)
+        return tuple(sorted(models))
+
     def description(self) -> str:
         choices = "; ".join(
             f"{agent.name}: {agent.selection_guidance}" for agent in self.agents
@@ -82,6 +96,8 @@ class AgentCatalog:
                     "max_turns": agent.max_turns,
                 }
             )
+            if agent.requires_cwd:
+                snapshot["requires_cwd"] = True
             snapshots.append(snapshot)
         return snapshots
 
@@ -102,6 +118,7 @@ class AgentCatalog:
             accepts_follow_ups = item.get("accepts_follow_ups", False)
             explicit_finish = item.get("explicit_finish", False)
             max_turns = item.get("max_turns")
+            requires_cwd = item.get("requires_cwd", False)
             source = item.get("source", "")
             path = item.get("path")
             agents_root = item.get("agents_root")
@@ -122,6 +139,7 @@ class AgentCatalog:
                 or type(allow_delegation) is not bool
                 or type(accepts_follow_ups) is not bool
                 or type(explicit_finish) is not bool
+                or type(requires_cwd) is not bool
                 or (max_turns is not None and not valid_max_turns(max_turns))
                 or type(source) is not str
                 or (path is not None and type(path) is not str)
@@ -143,6 +161,7 @@ class AgentCatalog:
                     accepts_follow_ups=accepts_follow_ups,
                     explicit_finish=explicit_finish,
                     max_turns=max_turns,
+                    requires_cwd=requires_cwd,
                 )
             )
         return cls(tuple(agents))
@@ -167,7 +186,7 @@ def _parse_tools(value: object, path: Path) -> frozenset[str] | None:
     return frozenset(_CLAUDE_TOOL_NAMES.get(name, name) for name in names)
 
 
-def _build_agent(
+def build_agent(
     document: MarkdownDocument, source: str, notices: list[str] | None
 ) -> AgentPreset:
     metadata = document.metadata
@@ -185,6 +204,8 @@ def _build_agent(
                 f"unknown model {model!r}; agent will inherit the parent model",
                 "agent",
             )
+            # Structured readers (the serve library catalog) get fixed text without the model value.
+            notice.error = "unknown model; agent will inherit the parent model"
             if notices is not None:
                 notices.append(notice)
             model = None
@@ -202,6 +223,12 @@ def _build_agent(
     if type(explicit_finish) is not bool:
         raise ValueError(
             f"agent {document.path} frontmatter explicit_finish must be a boolean"
+        )
+    # Opt in to requiring an explicit spawn directory instead of inheriting the parent's.
+    requires_cwd = metadata.get("requires_cwd", False)
+    if type(requires_cwd) is not bool:
+        raise ValueError(
+            f"agent {document.path} frontmatter requires_cwd must be a boolean"
         )
     max_turns = metadata.get("max_turns")
     if max_turns is not None and not valid_max_turns(max_turns):
@@ -234,6 +261,7 @@ def _build_agent(
         explicit_finish=explicit_finish,
         max_child_depth=max_child_depth,
         max_turns=max_turns,
+        requires_cwd=requires_cwd,
     )
 
 
@@ -242,6 +270,7 @@ def discover_agents(
     *,
     source: str,
     notices: list[str] | None = None,
+    capture: Callable[[AgentPreset, MarkdownDocument], None] | None = None,
     agents_dir: Path | None = None,
 ) -> list[AgentPreset]:
     """Discover one tier of flat agent definitions."""
@@ -250,13 +279,15 @@ def discover_agents(
     return discover_markdown(
         agents_dir,
         kind="agent",
-        build=lambda document: _build_agent(document, source, notices),
+        build=lambda document: build_agent(document, source, notices),
         notices=notices,
+        capture=capture,
     )
 
 
 def discover_session_agents(
-    *, home: str | Path | None = None, project_dir: str | Path | None = None
+    *, home: str | Path | None = None, project_dir: str | Path | None = None,
+    capture: Callable[[AgentPreset, MarkdownDocument], None] | None = None,
 ) -> AgentCatalog:
     """Discover packaged, home, and project agents for one session."""
 
@@ -267,7 +298,7 @@ def discover_session_agents(
             replace(preset, source="packaged") for preset in AGENT_PRESETS.values()
         ],
         discover=lambda root, source, notices: discover_agents(
-            root, source=source, notices=notices
+            root, source=source, notices=notices, capture=capture
         ),
         warn_override=lambda agent: warn_discovery(
             agent.path or Path(agent.name),
@@ -285,6 +316,7 @@ def discover_packaged_agents() -> AgentCatalog:
 __all__ = [
     "AgentCatalog",
     "AgentMeta",
+    "build_agent",
     "discover_agents",
     "discover_packaged_agents",
     "discover_session_agents",

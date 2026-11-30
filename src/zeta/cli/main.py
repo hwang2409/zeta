@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import copy
+import errno
 import json
 import os
 import sys
@@ -336,6 +337,15 @@ def build_parser() -> argparse.ArgumentParser:
     _add_project_subcommand(commands)
     _add_inbox_subcommand(commands)
 
+    otel = commands.add_parser("otel", help="OpenTelemetry tools")
+    otel_commands = otel.add_subparsers(dest="otel_action", required=True)
+    otel_receiver = otel_commands.add_parser("receiver", help="run the built-in OTLP receiver at http://127.0.0.1:4323/v1/traces")
+    otel_receiver.add_argument(
+        "--idle-exit",
+        action="store_true",
+        help="exit after 15 minutes with no OTLP ingest and no /health request (zeta passes this when it starts the receiver; without it, the receiver runs until stopped)",
+    )
+
     mcp = commands.add_parser("mcp", help="manage MCP servers")
     mcp_commands = mcp.add_subparsers(dest="mcp_action", required=True)
     add = mcp_commands.add_parser("add")
@@ -404,7 +414,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=90,
         metavar="SECONDS",
-        help="keep approvals pending, and turn_reconnect turns running, after a controller drops (default: 90)",
+        help=(
+            "keep approvals pending, and turn_reconnect turns running, after a controller drops; "
+            "a multi_controller session stays held this long after its controller closes, "
+            "even when idle (default: 90)"
+        ),
     )
     serve_parser.add_argument(
         "--auto-memory",
@@ -515,6 +529,7 @@ def _handle_login(args: argparse.Namespace) -> int:
 
 
 def _print_accounts(store: AccountStore, *, as_json: bool) -> None:
+    from ..accounts.login import no_accounts_message
     from ..accounts.usage import format_usage_lines, usage_json
 
     accounts = store.list_display()
@@ -552,7 +567,7 @@ def _print_accounts(store: AccountStore, *, as_json: bool) -> None:
             + marker
         )
         lines.extend(f"  {line}" for line in format_usage_lines(item.usage))
-    print("\n".join(lines))
+    print("\n".join(lines) or no_accounts_message())
 
 
 def _expiry_iso(expires_at: float) -> str:
@@ -604,6 +619,15 @@ async def _read_safe_account_status(
             "access_token_expires_at": None,
             "error": "invalid_credentials",
         }
+    except OSError as exc:
+        # the file could not be read, so the login state is unknown, not bad
+        exhausted = exc.errno in (errno.EMFILE, errno.ENFILE)
+        return None, {
+            "logged_in": None,
+            "access_token_expires_at": None,
+            "error": "too_many_open_files" if exhausted else "unreadable_credentials",
+            "retryable": exhausted,
+        }
     try:
         expiry = _expiry_iso(tokens.expires_at) if tokens is not None else None
     except (OSError, OverflowError, ValueError):
@@ -642,12 +666,16 @@ async def _account_status(
         "is_default": default == account,
         **safe_status,
     }
-    if safe_status.get("error") == "lock_timeout":
+    if (unknown := safe_status.get("error")) in {
+        "lock_timeout",
+        "too_many_open_files",
+        "unreadable_credentials",
+    }:
         if refresh:
             status["refresh"] = {
                 "ok": False,
-                "code": "lock_timeout",
-                "retryable": True,
+                "code": unknown,
+                "retryable": safe_status["retryable"],
             }
         return status, False
     if not refresh:
@@ -740,15 +768,23 @@ async def _account_statuses(
 
 
 def _print_account_statuses(
-    statuses: list[dict[str, object]], *, as_json: bool
+    statuses: list[dict[str, object]], provider: str | None, *, as_json: bool
 ) -> None:
+    from ..accounts.login import no_accounts_message
+
     if as_json:
         print(json.dumps(statuses))
+        return
+    if not statuses:
+        # status exits 1 here, so the hint goes to stderr like other failures.
+        print(no_accounts_message(provider), file=sys.stderr)
         return
     lines = []
     for status in statuses:
         if error := status.get("error"):
-            state = f"login invalid ({error})"
+            # logged_in None: the login could not be checked, not a bad login
+            known = status["logged_in"] is not None
+            state = f"login {'invalid' if known else 'unknown'} ({error})"
         else:
             state = "logged in" if status["logged_in"] else "login missing"
         default = "  default" if status["is_default"] else ""
@@ -796,7 +832,7 @@ def _run_accounts_action(store: AccountStore, args: argparse.Namespace) -> int:
         statuses, all_ok = asyncio.run(
             _account_statuses(store, provider, refresh=args.status_refresh)
         )
-        _print_account_statuses(statuses, as_json=args.json)
+        _print_account_statuses(statuses, provider, as_json=args.json)
         return 0 if all_ok else 1
     _print_accounts(store, as_json=args.json)
     return 0
@@ -1007,7 +1043,8 @@ def _exec_restart(entrypoint: str, argv: list[str], session_id: str) -> int:
     return 0
 def _has_console_message(exc: Exception) -> bool:
     from ..accounts import AccountError
-    return isinstance(exc, StorageFormatError | AccountError)
+    from ..oauth import CredentialReadError
+    return isinstance(exc, StorageFormatError | AccountError | CredentialReadError)
 def _run_console(run: Callable[[], int]) -> int:
     try:
         return run()
@@ -1109,6 +1146,8 @@ def _main(argv: list[str] | None = None) -> int:
                     if value.name == args.name and value.scope == args.scope
                 )
                 print(json.dumps(item.as_json(), sort_keys=True))
+                if item.status == "pending trust":
+                    print(f"pending trust: run zeta mcp trust {args.name}", file=sys.stderr)
                 return 0
             if args.mcp_action == "list":
                 view = asyncio.run(service.refresh_credentials())
@@ -1122,6 +1161,11 @@ def _main(argv: list[str] | None = None) -> int:
                     if args.json
                     else "\n".join(
                         f"{item['name']}\t{item['scope']}\t{item['status']}"
+                        + (
+                            f"\t(run zeta mcp trust {item['name']})"
+                            if item["status"] == "pending trust"
+                            else ""
+                        )
                         for item in values
                     )
                 )
@@ -1181,6 +1225,9 @@ def _main(argv: list[str] | None = None) -> int:
         except (MCPManagementError, OSError, ValueError, KeyError) as exc:
             print(f"mcp error: {exc}", file=sys.stderr)
             return 2
+    if args.command == "otel" and args.otel_action == "receiver":
+        from ..telemetry.receiver import run_receiver
+        return run_receiver(env_home(), idle_exit=args.idle_exit)
     if args.command == "session":
         from .session import run as _run_session
 
@@ -1194,7 +1241,7 @@ def _main(argv: list[str] | None = None) -> int:
 
         return _run_inbox(args)
     if args.command == "serve":
-        from ..server import ZetaServer, run_server
+        from ..server import ServerAlreadyListeningError, ZetaServer, run_server
 
         try:
             server = ZetaServer(
@@ -1228,6 +1275,13 @@ def _main(argv: list[str] | None = None) -> int:
                 approval_reconnect_grace=args.approval_reconnect_grace,
             )
             asyncio.run(run_server(server))
+        except ServerAlreadyListeningError as exc:
+            print(
+                f"zeta serve: {exc}. Connect your client to that socket, "
+                "or stop the running server before retrying.",
+                file=sys.stderr,
+            )
+            return 1
         except StorageFormatError:
             raise
         except (SessionError, ValueError) as exc:
@@ -1264,7 +1318,30 @@ def _main(argv: list[str] | None = None) -> int:
     return _run_tui_command(args, entrypoint, original_argv)
 
 
+# macOS OPEN_MAX: setrlimit refuses a higher RLIMIT_NOFILE even when the hard limit is unlimited.
+_OPEN_FILE_TARGET = 10240
+
+
+def _raise_open_file_limit() -> None:
+    """Lift the soft open-file limit (256 on macOS), which many live children exhaust."""
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target = (
+        _OPEN_FILE_TARGET
+        if hard == resource.RLIM_INFINITY
+        else min(hard, _OPEN_FILE_TARGET)
+    )
+    if soft == resource.RLIM_INFINITY or soft >= target:
+        return
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+    except (OSError, ValueError):
+        pass  # kern.maxfilesperproc may be lower; keep the inherited limit
+
+
 def main(argv: list[str] | None = None) -> int:
+    _raise_open_file_limit()
     return _run_console(lambda: _main(argv))
 
 

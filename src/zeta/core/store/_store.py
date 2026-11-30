@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-import fcntl
+import fcntl  # noqa: F401 - re-exported by the compatibility store facade
 import json  # noqa: F401 - re-exported by the compatibility store facade
 import math  # noqa: F401 - re-exported by the compatibility store facade
 import os
@@ -104,7 +104,7 @@ from ._rows import (
     _message_identity_digest,
     sent_message_receipts,
 )
-from ._session_state import SessionStatePersistenceMixin
+from ._session_state import ChildMarkers, SessionStatePersistenceMixin
 from ._step_delivery import StepDeliveryStoreMixin
 from ._validation import (
     AGENT_COMPLETION_NOTIFICATION_KIND,
@@ -162,7 +162,8 @@ class ConversationStore(
         _history_index: HistoryIndex | None = None,
     ) -> None:
         default_home = Path(os.environ.get("ZETA_HOME", Path.home() / ".zeta"))
-        self.root_dir = Path(session_dir or default_home / "sessions")
+        # Descendant lifecycle lookups reuse this absolute root without querying cwd.
+        self.root_dir = Path(session_dir or default_home / "sessions").absolute()
         home = self.root_dir
         while home.name != "sessions" and home != home.parent:
             home = home.parent
@@ -211,22 +212,14 @@ class ConversationStore(
             self._transcript_generation = 0
             self._initialize_async_writes()
             if not _read_only and not _must_exist:
-                with shape_lock(), session_root(self.root_dir, create=True) as root_fd:
-                    # Serialize first publication of the permanent append lock. On
-                    # Darwin, racing O_CREAT | O_NOFOLLOW opens can transiently
-                    # report ENOENT even though neither constructor removes it.
-                    fcntl.flock(root_fd, fcntl.LOCK_EX)
-                    try:
-                        with child_directory(
-                            root_fd, self.session_id, create=True
-                        ) as directory_fd:
-                            os.close(
-                                open_session_file(
-                                    directory_fd, ".lock", os.O_RDWR | os.O_CREAT
-                                )
-                            )
-                    finally:
-                        fcntl.flock(root_fd, fcntl.LOCK_UN)
+                with (
+                    shape_lock(),
+                    session_root(self.root_dir, create=True) as root_fd,
+                    child_directory(root_fd, self.session_id, create=True) as directory_fd,
+                ):
+                    os.close(
+                        open_session_file(directory_fd, ".lock", os.O_RDWR | os.O_CREAT)
+                    )
             self.path = self.session_dir / "conversation.jsonl"
             self.state_path = self.session_dir / "session_state.json"
             self._history_index = _history_index
@@ -248,7 +241,12 @@ class ConversationStore(
             self._todo_items: list[TodoItem] = []
             self._todo_dismissed = False
             self._agent_counter = 0
-            self._agent_children: dict[str, dict[str, Any]] = {}
+            self._child_markers = ChildMarkers(journal=_mutation_target)
+            # The last session_state.json bytes this store read or wrote, and their
+            # validated parse, so an unchanged file is not parsed or validated again.
+            self._session_state_cache: (
+                tuple[bytes, tuple[str, list[TodoItem], bool, dict[str, Any]]] | None
+            ) = None
             self._agent_parent: dict[str, Any] | None = None
             self._agent_canceled: dict[str, Any] | None = None
             self._agent_lifecycle: dict[str, Any] | None = None
@@ -364,7 +362,7 @@ class ConversationStore(
         self._todo_items = todo_items
         self._todo_dismissed = todo_dismissed
         self._agent_counter = agent_state["agent_counter"]
-        self._agent_children = agent_state["agent_children"]
+        self._child_markers.reconcile_stored(agent_state["agent_children"])
         self._agent_parent = agent_state["agent_parent"]
         self._agent_canceled = agent_state["agent_canceled"]
 
@@ -383,15 +381,11 @@ class ConversationStore(
             self._todo_dismissed = True
             self._write_session_state(self.bash_cwd, self._todo_items)
 
-    def _load_session_state(self) -> None:
-        try:
-            value = load_session_json(
-                read_session_file(self.directory_fd, "session_state.json")
-            )
-        except FileNotFoundError:
-            if not self._read_only:
-                self._write_session_state(self.cwd, ())
-            value = {"bash_cwd": self.cwd}
+    def _parse_session_state(
+        self, value: object
+    ) -> tuple[str, list[TodoItem], bool, dict[str, Any]]:
+        """Validate a parsed session state; markers equal to cached ones skip validation."""
+
         bash_cwd = value.get("bash_cwd") if isinstance(value, dict) else None
         if type(bash_cwd) is not str or not bash_cwd:
             raise ConversationIntegrityError(
@@ -403,29 +397,42 @@ class ConversationStore(
             raise ConversationIntegrityError(
                 f"session state todo list is invalid: {self.state_path}"
             ) from exc
-        agent_state = _parse_agent_state(value, self.state_path)
-        self.bash_cwd = bash_cwd
-        self._todo_items = todo_items
+        cached = self._session_state_cache
+        agent_state = _parse_agent_state(
+            value,
+            self.state_path,
+            None if cached is None else cached[1][3]["agent_children"],
+        )
         todo_dismissed = value.get("todo_dismissed", False)
         if type(todo_dismissed) is not bool:
             raise ConversationIntegrityError(
                 f"session state todo dismissal is invalid: {self.state_path}"
             )
+        return bash_cwd, todo_items, todo_dismissed, agent_state
+
+    def _load_session_state(self) -> None:
+        try:
+            raw = read_session_file(self.directory_fd, "session_state.json")
+        except FileNotFoundError:
+            if not self._read_only:
+                self._write_session_state(self.cwd, ())
+            parsed = self._parse_session_state({"bash_cwd": self.cwd})
+        else:
+            cached = self._session_state_cache
+            if cached is not None and cached[0] == raw:
+                parsed = cached[1]
+            else:
+                parsed = self._parse_session_state(load_session_json(raw))
+                self._session_state_cache = (raw, parsed)
+        bash_cwd, todo_items, todo_dismissed, agent_state = parsed
+        self.bash_cwd = bash_cwd
+        self._todo_items = [dict(item) for item in todo_items]
         self._todo_dismissed = todo_dismissed
-        loaded_children = agent_state["agent_children"]
-        for marker_key, loaded_marker in loaded_children.items():
-            live_marker = self._agent_children.get(marker_key)
-            if live_marker is not None and live_marker.get(
-                "child_session_path"
-            ) == loaded_marker.get("child_session_path"):
-                loaded_marker["turns_used"] = max(
-                    loaded_marker.get("turns_used", 0),
-                    live_marker.get("turns_used", 0),
-                )
-        self._agent_counter = agent_state["agent_counter"]
-        self._agent_children = loaded_children
-        self._agent_parent = agent_state["agent_parent"]
-        self._agent_canceled = agent_state["agent_canceled"]
+        self._child_markers.reconcile_stored(agent_state["agent_children"])
+        # allocate_agent_index raises the counter in memory; the next state write persists it.
+        self._agent_counter = max(self._agent_counter, agent_state["agent_counter"])
+        self._agent_parent = copy.deepcopy(agent_state["agent_parent"])
+        self._agent_canceled = copy.deepcopy(agent_state["agent_canceled"])
         self._agent_lifecycle = None
         try:
             lifecycle = load_session_json(
@@ -1318,6 +1325,15 @@ class ConversationStore(
             if ref.facts.identity_digest == digest:
                 return True
         return False
+
+    def unresolved_tool_call_ids(self) -> list[str]:
+        """Return active-branch tool call ids that have no result yet, in order."""
+        return list(dict.fromkeys(
+            item.tool_call.id
+            for ref in self.branch_refs() if ref.type == "message"
+            for item in Message.from_dict(self.entry(ref).data["message"]).content
+            if isinstance(item, ToolUseContent) and item.tool_call.id not in self._delivery_fold.tool_result_seqs
+        ))
 
     def tool_result(self, tool_call_id: str) -> ToolResult | None:
         """Return a strict tool result after waiting for concurrent writers."""
