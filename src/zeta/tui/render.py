@@ -643,7 +643,7 @@ def render_agent_notification(
                 parts.append(f"reason: {reason}")
     return Text(
         " · ".join(parts),
-        style=theme.ERROR if state != "completed" else theme.RECEIPT,
+        style=theme.ERROR if state == "failed" else theme.RECEIPT,
         overflow="ellipsis",
         no_wrap=True,
     )

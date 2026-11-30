@@ -16,6 +16,7 @@ from ...agent.conversation_channel import child_note_prefix
 from ...agent.receipt import (
     finish_report_truncation_note,
     has_agent_receipt_suffix,
+    split_killed_task_notice,
     terminal_state,
 )
 from ...protocol.types import StreamEvent, ToolCall
@@ -126,8 +127,10 @@ def _identity_description(value: str) -> str:
 
 
 def _state_style(state: str) -> str:
-    if state in {"error", "failed", "canceled"}:
+    if state in {"error", "failed"}:
         return theme.ERROR
+    if state == "canceled":
+        return theme.DIM
     if state in {"queued", "delivered", "sent", "completed"}:
         return theme.SUCCESS
     return theme.NOTICE
@@ -698,6 +701,9 @@ def _render_child_completion(
         text = text.rsplit(" · ", 5)[0]
     if state in {"failed", "canceled"}:
         reason = "conflicting completion state" if state_conflict else text
+        if isinstance(reason, str):
+            reason, stopped = split_killed_task_notice(reason)
+            reason = "; ".join(part for part in (reason, stopped) if part)
         body = f"reason: {reason}" if isinstance(reason, str) and reason else None
     else:
         lines: list[str] = []
