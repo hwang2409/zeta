@@ -21,6 +21,7 @@ from ...project_inbox_provenance import is_trusted
 from ...project_memory_history import PROJECT_MEMORY_FILES
 from ...project_registry import Project, ProjectRegistry
 from ..protocol import ErrorDescriptor
+from ..session_visibility import ListedSessions
 
 if TYPE_CHECKING:
     from ...core.session import SessionManager
@@ -103,10 +104,11 @@ class ProjectRequests:
         if not isinstance(project_id, str) or not project_id:
             raise RequestValidationError("project_id must be a non-empty string")
         self.require_project(project_id)
+        listed = ListedSessions(self.registry)
         return [
             item
             for item in self.manager.list_sessions_read_only()
-            if item.project_id == project_id
+            if listed.in_project(item, project_id)
         ]
 
     def show(

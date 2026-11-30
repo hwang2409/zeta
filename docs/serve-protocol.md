@@ -403,8 +403,11 @@ outbound clients send none, because none of them runs inside a span.
 
 Params: none. With the `list_sessions_paging` feature, optional `offset` and
 `limit` (see [size and pagination rules](#size-and-pagination-rules)). With the
-`projects` feature, optional `project_id` filters the result to that exact
-project and uses a read-only metadata scan. An unknown project returns `-32602`
+`projects` feature, optional `project_id` filters the result to the sessions
+that count as that project under [session visibility](#session-visibility)
+(the stored `project_id` when that project is registered, else the project the
+stored cwd resolves into; the stored `project_id` when that cannot be
+resolved), and uses a read-only metadata scan. An unknown project returns `-32602`
 with `data.code: "project_not_found"`. The list shows every session in the
 home, including sessions that [session visibility](#session-visibility) puts
 outside this connection's read scope; with the `session_in_scope` feature each
@@ -1302,7 +1305,9 @@ or task command is returned.
 
 Each request also accepts `limit` (1–200, default 50, or 200 for
 `state_session`) and a nullable `cursor`. Keep the filters and collection
-unchanged when passing `next_cursor`. Each response returns the largest
+unchanged when passing `next_cursor`. The `state_sessions` `project_id` filter
+matches sessions the same way as the `list_sessions` one: by the project each
+session counts as under [session visibility](#session-visibility). Each response returns the largest
 prefix that fits the 1 MiB frame. Lists return `items`, `next_cursor`, and
 `as_of_ns`; `state_session` returns `session`, `collection`, `items`, and
 `next_cursor`, with at most 1,000 items per collection. Timestamps are Unix

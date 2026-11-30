@@ -178,10 +178,10 @@ def read_session_page(
         return result
 
     def read_sessions(epoch):
-        listed = ListedSessions(registry, scope) if in_scope else None
+        listed = ListedSessions(registry, scope) if in_scope or select is not None else None
         candidates = []
         for item in list_session_metadata_read_only(root):
-            if select is not None and item.project_id != select:
+            if select is not None and not listed.in_project(item, select):
                 continue
             updated = _ns(item.updated_at) or 0
             key = updated + 1, item.session_id
@@ -200,7 +200,7 @@ def read_session_page(
                             continue
                         if len(rows) == room:
                             return None, rows, True
-                        rows.append(_session_row(item, fd, item_status, updated - 1, root, epoch, listed))
+                        rows.append(_session_row(item, fd, item_status, updated - 1, root, epoch, listed if in_scope else None))
         return None, rows, False
 
     def detail_shape(session, items, cursor):

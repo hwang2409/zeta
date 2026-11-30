@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ import pytest
 from tests.support.serve_close import close_serve
 from tests.support.serve_contract import ServeClient
 from tests.test_server_session_read import Harness
+from zeta.project_registry import ProjectRegistry
 
 BASE = ["serve_observers", "state_read_v1", "projects", "list_sessions_paging"]
 FEATURES = [*BASE, "session_in_scope"]
@@ -137,4 +139,40 @@ async def test_unreadable_registry_flags_every_row_unknown_and_the_list_still_wo
         assert {listed[same]["in_scope"], listed[other]["in_scope"]} == {None}
     finally:
         await asyncio.to_thread(os.chmod, projects, 0o700)
+        await close_serve(harness.server, *harness.writers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", METHODS)
+async def test_project_id_filter_matches_the_project_each_session_counts_as(tmp_path: Path, method: str) -> None:
+    """The filter uses the visibility rule's project, not the raw stored ``project_id``: a
+    project-less session (or one whose project was deleted) under the project's root is in
+    it; one stored with the project is in it; a session whose cwd git cannot resolve falls
+    back to its stored ``project_id``."""
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
+    launch_cwd = harness.server.controllers.attached().runtime.cwd
+    elsewhere = tmp_path / "elsewhere"
+    await asyncio.to_thread(elsewhere.mkdir)
+    broken = await asyncio.to_thread(broken_git_dir, tmp_path / "broken")
+    registry = ProjectRegistry(harness.server.home / "projects")
+    deleted = (await asyncio.to_thread(registry.create_project, "deleted", "repo")).project_id
+    await asyncio.to_thread(shutil.rmtree, harness.server.home / "projects" / deleted)
+    cases = {  # name: (stored project_id, cwd, listed under harness.project)
+        "stored-project": (harness.project, elsewhere, True),
+        "none-under-root": (None, launch_cwd, True),
+        "deleted-under-root": (deleted, launch_cwd, True),
+        "other-under-root": (harness.other_project, launch_cwd, False),
+        "none-elsewhere": (None, elsewhere, False),
+        "stored-project-git-fails": (harness.project, broken, True),
+        "none-git-fails": (None, broken, False),
+    }
+    ids = {}
+    for name, (project_id, cwd, _) in cases.items():
+        ids[name] = await asyncio.to_thread(harness.session, project_id, 1, cwd=cwd)
+    try:
+        await harness.server.start()
+        client = await connect(harness, BASE)
+        listed = await rows(client, method, "filtered", project_id=harness.project)
+        assert {name: ids[name] in listed for name in cases} == {name: want for name, (_, _, want) in cases.items()}
+    finally:
         await close_serve(harness.server, *harness.writers)
