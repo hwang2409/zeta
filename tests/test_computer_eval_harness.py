@@ -452,19 +452,12 @@ async def test_external_cancel_persists_cancelled_pilot(tmp_path: Path, monkeypa
 @pytest.mark.asyncio
 @pytest.mark.parametrize("blocked_close", ["loop", "registry"])
 async def test_cancel_during_close_propagates_within_bound(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocked_close: str) -> None:
-    from zeta.runtime.loop import AgentLoop
-    from zeta.tools import ToolRegistry
+    from zeta import tools
+    from zeta.runtime import loop as runtime_loop
 
     close_started = asyncio.Event()
     release_close = asyncio.Event()
     closed = []
-
-    async def activate(self):
-        pass
-
-    async def run_turn(self, *args, **kwargs):
-        for event in ():
-            yield event
 
     async def close(name):
         closed.append(name)
@@ -472,17 +465,30 @@ async def test_cancel_during_close_propagates_within_bound(tmp_path: Path, monke
             close_started.set()
             await asyncio.wait_for(release_close.wait(), 10)
 
-    async def close_loop(self):
-        await close("loop")
+    class Loop:
+        def __init__(self, *args, **kwargs):
+            pass
 
-    async def close_registry(self):
-        await close("registry")
+        async def activate(self):
+            pass
+
+        async def run_turn(self, *args, **kwargs):
+            for event in ():
+                yield event
+
+        async def close(self):
+            await close("loop")
+
+    class Registry:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def close(self):
+            await close("registry")
 
     # test-contract: seam controls the close interleaving without a provider or a sleep.
-    monkeypatch.setattr(AgentLoop, "activate", activate)
-    monkeypatch.setattr(AgentLoop, "run_turn", run_turn)
-    monkeypatch.setattr(AgentLoop, "close", close_loop)
-    monkeypatch.setattr(ToolRegistry, "close", close_registry)
+    monkeypatch.setattr(runtime_loop, "AgentLoop", Loop)
+    monkeypatch.setattr(tools, "ToolRegistry", Registry)
     if hasattr(computer_eval, "CLOSE_TIMEOUT"):
         monkeypatch.setattr(computer_eval, "CLOSE_TIMEOUT", 0.01)
     task = asyncio.create_task(computer_eval._run_zeta_loop(provider(), ComputerBackend(), tmp_path))
