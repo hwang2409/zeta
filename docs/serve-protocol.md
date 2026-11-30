@@ -473,9 +473,11 @@ Params: optional `offset` (default `0`) and `limit` (default `100`, maximum
 ```
 
 `roots` is empty when no canonical integration root is registered. The result
-is ordered like `zeta project list`. `next_offset` points to the next unread
-project. A frame-size bound can end a page before `limit`; that result also has
-`truncated: true`.
+is ordered like `zeta project list`. `session_count` is the total number of
+sessions that match the `list_sessions` `project_id` filter, before pagination.
+`last_activity` includes updates to those sessions. `next_offset` points to the
+next unread project. A frame-size bound can end a page before `limit`; that
+result also has `truncated: true`.
 
 ### `project_show` (`projects` feature)
 
@@ -1313,8 +1315,10 @@ Each request also accepts `limit` (1–200, default 50, or 200 for
 `state_session`) and a nullable `cursor`. Keep the filters and collection
 unchanged when passing `next_cursor`. The `state_sessions` `project_id` filter
 matches sessions the same way as the `list_sessions` one: by the project each
-session counts as under [session visibility](#session-visibility). Each response returns the largest
-prefix that fits the 1 MiB frame. Lists return `items`, `next_cursor`, and
+session counts as under [session visibility](#session-visibility). Both return
+`-32602` with `data.code: "project_not_found"` and `data.project_id` set to the
+requested id if the project is unknown. Each response returns the largest prefix
+that fits the 1 MiB frame. Lists return `items`, `next_cursor`, and
 `as_of_ns`; `state_session` returns `session`, `collection`, `items`, and
 `next_cursor`, with at most 1,000 items per collection. Timestamps are Unix
 nanoseconds; missing times are null.

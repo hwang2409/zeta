@@ -162,6 +162,8 @@ def read_session_page(
     root = home / "sessions"
     # Reuse the registry snapshot and cwd cache even if the storage read retries.
     listed = ListedSessions.read(registry, scope) if sessions and (in_scope or select is not None) else None
+    if listed is not None and select is not None:
+        listed.require_project(select)
     annotated = listed if in_scope else None
 
     def generation():
@@ -183,7 +185,7 @@ def read_session_page(
     def read_sessions(epoch):
         candidates = []
         for item in list_session_metadata_read_only(root):
-            if listed is not None and select is not None and not listed.in_project(item, select):
+            if listed is not None and select is not None and listed.filter_project(item) != select:
                 continue
             updated = _ns(item.updated_at) or 0
             key = updated + 1, item.session_id
