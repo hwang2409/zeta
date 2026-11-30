@@ -1,7 +1,5 @@
 # Agents and orchestration
 
-See [explicit completion for background subagents](child-finish-tool.md) for the proposed `finish` tool design.
-
 Custom agent profiles are Markdown files in `~/.zeta/agents/` or
 `<project>/.zeta/agents/`. Their YAML frontmatter defines the profile. For
 example, a worker that can converse with its parent uses:
@@ -18,6 +16,49 @@ accepts_follow_ups: true
 `true` when a worker or reviewer should accept follow-ups. Packaged `general`
 and `run` agents accept follow-ups; packaged `explore` and `plan` agents do
 not.
+
+## Profile frontmatter
+
+The Markdown body after the frontmatter is appended to the child's prompt.
+Frontmatter fields:
+
+| field | type, default | meaning |
+| --- | --- | --- |
+| `name` | string, required | Profile name; one word without spaces or `/`. |
+| `description` | string, required | Shown to the parent when it chooses an agent type. |
+| `model` | string, parent model | Model for the child. An unknown model logs a warning, and the child uses the parent's model. |
+| `tools` | list or comma-separated string, all tools | Tools the child may use. Claude Code names (`Read`, `Edit`, `Write`, `Bash`, `WebFetch`, `WebSearch`, `TodoWrite`) map to zeta tools. Spawning fails if a listed tool is unavailable. |
+| `allow_delegation` | bool, `true` | `false` removes the `agent` tool from the child. |
+| `accepts_follow_ups` | bool, `false` | A background child stays available for `agent_send` and receives `ask_parent`. |
+| `explicit_finish` | bool, `false` | The child must call `finish` to complete; see below. |
+| `max_turns` | positive integer, unlimited | Default turn limit for the child. The `agent` call's `max_turns` overrides it. |
+| `max_child_depth` | integer 0-5, inherited | Caps the nesting depth for this child and its descendants. The cap is the lower of this value and the parent's limit. Depth counts from the root session at 0, and an agent can spawn children only while its depth is below the cap. The root limit comes from `[agents].max_depth`: default 3, at most 5. |
+| `requires_cwd` | bool, `false` | The `agent` call must pass `cwd`. Otherwise the child does not inherit the parent's directory, and the call fails. |
+
+Sources: `src/zeta/skills/agent_catalog.py` (`build_agent`),
+`src/zeta/skills/discovery.py`, `src/zeta/agent/budget.py`, and
+`src/zeta/agent/runner.py`.
+
+## Explicit finish
+
+Explicit finish applies to a background child only when all of these are
+true:
+
+- the global `~/.zeta/settings.toml` sets `[agents] explicit_finish = true`
+  (project settings cannot set it);
+- the profile has `explicit_finish: true`;
+- the profile has `accepts_follow_ups: true`.
+
+A turn that ends without calling `finish` does not complete the child. The
+child becomes `idle` and waits for follow-ups. Zeta reminds it once when a
+turn ends with text and nudges it after 10 idle minutes. It sends at most three
+reminders and nudges per child. `finish` takes `status`
+(`done`/`blocked`/`failed`), `summary`, and the optional `head_sha` and
+`verdict`. The tool is refused while the child owns running tasks or child
+agents, has unread notifications, or has an unanswered `ask_parent` question.
+No packaged agent enables it. See
+[explicit completion for background subagents](child-finish-tool.md) for the
+design and its implementation status.
 
 The TUI `/runs` command lists every live background child that accepts
 follow-ups, including its agent type. When viewing an eligible child, plain

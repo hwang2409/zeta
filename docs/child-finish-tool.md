@@ -1,6 +1,8 @@
 # explicit completion for background subagents
 
-status: proposed
+status: implemented behind `[agents].explicit_finish` (default off); see
+[implementation status](#implementation-status) for what differs and what is
+not shipped
 
 date: 2026-10-20
 
@@ -14,6 +16,97 @@ eligible idle minutes, it can wake the child with a bounded reminder.
 this behavior starts behind a global setting and profile opt-in. phoebe will use
 it before it becomes the default. foreground children and other profiles keep
 the current one-shot behavior during the rollout.
+
+## implementation status
+
+checked against `main` at 58465c23c. file:line references in this section are
+for that revision; references in the rest of this document are from the
+original proposal and may have moved.
+
+shipped as designed:
+
+- global-only setting `[agents].explicit_finish` (default `false`; project
+  files cannot set `[agents]`), profile frontmatter `explicit_finish`, and the
+  eligibility rule global + profile + background + `accepts_follow_ups`
+  (`src/zeta/config/settings.py:95,102-112,185`,
+  `src/zeta/skills/agent_catalog.py:222-226`,
+  `src/zeta/agent/explicit_finish.py:127-135`).
+- the `finish` tool with `status`, `summary`, `head_sha`, and `verdict`, no
+  approval, not parallel-safe; other tools are rejected with `child is
+  finishing` after acceptance (`src/zeta/tools/finish/__init__.py:36-42,112-134`).
+- refusal while owned tasks or child agents run, and `agent_handoff` for
+  eligible children (`src/zeta/agent/child_run_owner.py:503-509`,
+  `src/zeta/agent/explicit_finish.py:150-168`, `src/zeta/agent/runner.py:577`).
+- `idle` lifecycle state with `idle_since`, the immediate reminder, the
+  10-minute idle nudge with a three-nudge lifetime limit, and `report_status`
+  and `idle_since` in `agent_status` (`src/zeta/agent/run_consumer.py:35-60,398-452`,
+  `src/zeta/agent/explicit_finish.py:36-99`,
+  `src/zeta/tools/agent/__init__.py:525-538`).
+- `done:`/`blocked:`/`failed:` receipts that keep `report_status`, `head_sha`,
+  and `verdict` through compaction and context eviction
+  (`src/zeta/agent/receipt.py:417-420,633-648`,
+  `src/zeta/context_eviction/__init__.py:1046-1048`).
+- idle-child count, fd floor of 3 per idle child, and the warning above 16 in
+  `agent_status` and the tui card (`src/zeta/agent/explicit_finish.py:16-17,102-123`,
+  `src/zeta/tui/cards/agent.py:686-706`).
+- opted-in runs never enter `run_finish_gate`
+  (`tests/test_agent.py::test_explicit_finish_never_enters_run_finish_gate`).
+
+differs from the design below:
+
+- **empty summary resends a refused report.** the schema has no
+  `minLength`. after a refused `finish`, a call with an empty or missing
+  `summary` resends the refused report; `head_sha` and `verdict` may be
+  overridden (`src/zeta/tools/finish/__init__.py:44-45,57-60,88-104,137-146`).
+  any other blank summary is rejected.
+- **finish waits for pending `ask_parent` answers.** when the store supports
+  durable questions, `finish` is refused while a question is pending. the
+  child then waits as `idle` with step `waiting for parent's answer` until
+  the answer arrives (`src/zeta/agent/child_run_owner.py:511-520`,
+  `src/zeta/agent/run_consumer.py:214-245,285-287`).
+- **`child_idle` goes to the parent only when nothing else can wake the
+  child.** the durable notice is skipped while the child owns a task or child
+  agent, has a pending question, or has model-visible input pending. it is
+  sent once per stalled episode, not on every idle transition. otherwise only
+  a display-only `child_idle` event is shown
+  (`src/zeta/agent/finish_gate.py:268-281`,
+  `src/zeta/agent/pending_delivery.py:224-262`,
+  `src/zeta/agent/run_consumer.py:356-396`). this notice is published before
+  the immediate reminder turn, not after it (`src/zeta/agent/run_consumer.py:337-420`).
+- **`ask_parent_question_id` is never set on a live notice.** the validator
+  accepts it, but `publish_idle` does not send it
+  (`src/zeta/core/store/_validation.py:107-110`,
+  `src/zeta/agent/conversation_channel.py:370-394`).
+- **the immediate reminder is skipped after a recoverable error turn**
+  (`src/zeta/agent/run_consumer.py:289-292,398-405`).
+- **the 3,600-second task safety deadline starts per running-task period.**
+  it starts when the child goes idle with a running task and resets when no
+  task is running, not once when the child first becomes idle
+  (`src/zeta/agent/run_consumer.py:300-309,421-428`,
+  `src/zeta/agent/background_owner.py:51`).
+- **restart can resume idle children.** when the home storage epoch has the
+  `child_recovery` feature (epoch 13, the current writer epoch), shutdown
+  suspends recoverable background children instead of canceling them, and
+  restart resumes them; idle children resume idle
+  (`src/zeta/storage_format.py:28,60`,
+  `src/zeta/agent/child_run_owner.py:146-148,376-386`,
+  `src/zeta/agent/background_lifecycle.py:217-229`,
+  `src/zeta/agent/resume_child.py:179`). the cancel-on-restart and
+  cancel-on-parent-exit rules below apply only without that feature or for
+  non-recoverable markers.
+
+not shipped:
+
+- rollout steps 5-8: the phoebe trial and its metrics are not recorded in
+  this repository. no packaged preset sets `explicit_finish`; packaged `run`
+  has not opted in (`src/zeta/agent/presets.py:34`).
+- three test-plan node ids do not exist under these names. the fence test
+  shipped as
+  `tests/test_agent.py::test_child_run_owner_serializes_finish_idle_nudge_cancel_and_recovery`
+  and the safety-deadline test as
+  `tests/test_background.py::test_explicit_finish_task_safety_deadline_names_cause_for_every_task`.
+  `test_explicit_finish_no_tool_turn_enters_idle_without_request` has no
+  same-named test.
 
 ## motivation
 
@@ -34,6 +127,8 @@ an agent should say when its contract is complete. silence at a turn boundary
 should mean “available for more work,” not “destroy this run.”
 
 ## current behavior
+
+this section describes behavior before this design was implemented.
 
 - `consume_child` saves an assistant message as final when `TURN_END` reports
   zero tool calls (`src/zeta/agent/runner.py:160-165`). it then returns a
@@ -122,7 +217,7 @@ register one session tool named `finish` for eligible children:
   "type": "object",
   "properties": {
     "status": {"enum": ["done", "blocked", "failed"]},
-    "summary": {"type": "string", "minLength": 1, "maxLength": 8000},
+    "summary": {"type": "string", "maxLength": 8000},
     "head_sha": {"type": "string", "pattern": "^[0-9a-f]{7,64}$"},
     "verdict": {"enum": ["pass", "fail", "inconclusive"]}
   },
@@ -253,7 +348,7 @@ live, while a model turn is active, or while input is pending or claimed does
 not count. the task/child completion or queued input is delivered first; a new
 idle clock starts only if the following turn returns to idle.
 
-there is no hard idle-child cap in v1 **pending user confirmation**. instead,
+there is no hard idle-child cap in v1 (decided; see open questions). instead,
 `agent_status` and the tui report the idle-child count and the known held
 idle-child fd floor: at least three per idle child—the session-directory fd,
 its `runtime.lease` file fd, and the cloned registry cwd fd. warn above 16 idle
