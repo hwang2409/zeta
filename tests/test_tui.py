@@ -2200,7 +2200,7 @@ def test_tool_card_then_agent_notification_has_one_blank_line() -> None:
 
 
 @pytest.mark.parametrize("status", ["error", "canceled"])
-def test_agent_notification_failures_use_error_style_and_bounded_reason(
+def test_agent_notification_failures_show_bounded_reason(
     status: str,
 ) -> None:
     event = StreamEvent(
@@ -2216,7 +2216,8 @@ def test_agent_notification_failures_use_error_style_and_bounded_reason(
     rendered = render_event(event)
 
     assert rendered is not None
-    assert rendered.style == theme.ERROR
+    # A requested cancel is not an error; only a failure is red.
+    assert rendered.style == (theme.ERROR if status == "error" else theme.RECEIPT)
     assert rendered.plain.startswith(
         f"⏺ inspect repository · {'failed' if status == 'error' else status}"
     )
@@ -6387,7 +6388,7 @@ def test_agent_card_toggle_is_symmetric_during_and_after_execution(
     )
     now[0] += 0.1
     transcript.finish_tool(call.id, render_event(event), event)
-    assert "completed · 1 turns · 0.1s" in transcript.render(120)
+    assert "completed · 1 turns · 0.1s" in Text.from_ansi(transcript.render(120)).plain
     assert transcript.toggle_latest_agent()
     rendered = Text.from_ansi(transcript.render(120)).plain
     assert "expand: ctrl+x ctrl+o" not in rendered
@@ -10366,7 +10367,7 @@ async def test_resume_replays_only_the_forked_branch(
     assert "[compaction marker: entries 1–4]" in rendered
     assert "checkpoint 'saved'" in rendered
     assert "forked to checkpoint 'saved'" in rendered
-    assert "task research · 2 turns" in rendered
+    assert "task research · completed · 2 turns" in rendered
     assert "read" in rendered
 
 
