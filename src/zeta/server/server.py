@@ -68,6 +68,7 @@ from .protocol import (
     _Frame,
     hello_result,
     negotiate_protocol_version,
+    resource_error,
 )
 from .runtime import BackendFactory, ServerRuntime
 from .session_controllers import (
@@ -77,6 +78,7 @@ from .session_controllers import (
     SessionUse,
 )
 from .session_replay import ReplayScopeId
+from .session_visibility import ReadScope, read_scope
 from .transport import WebSocketServer
 from .turn_context import PendingTurnContexts
 
@@ -328,6 +330,7 @@ class ZetaServer:
             else None
         )
         self._account_warnings: tuple[str, ...] = ()
+        self._read_scope: ReadScope | None = None  # set in start; None also when unresolved
         self._unix_listener: _UnixSocketListener | None = None
         self._prebound_socket = prebound_socket
         self._frame_writes = FrameWriteOwner()
@@ -391,6 +394,12 @@ class ZetaServer:
         if outgoing.runtime.opened is not None:
             self.parking.leave(previous, connection)
         return incoming
+
+    def read_scope(self) -> ReadScope:
+        """Serve's launch scope, captured once in ``start``; every pair holds the same."""
+        if self._read_scope is None:
+            raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE)
+        return self._read_scope
 
     def session_statuses(self) -> Mapping[str, str]:
         """Snapshot resident status before a sessionless metadata read goes off-loop."""
@@ -515,7 +524,12 @@ class ZetaServer:
         registry = self.manager.project_registry
         if registry is not None:
             self.projects = ProjectRequests(home=self.home, manager=self.manager, registry=registry)
-        await self.controllers.attached().runtime.capture_launch_scope()
+        launch = self.controllers.attached().runtime
+        await launch.capture_launch_scope()
+        try:
+            self._read_scope = read_scope(launch)
+        except ProtocolError:
+            self._read_scope = None  # unresolved: by-id reads fail closed
         self.connections = ConnectionRegistry(
             asyncio.get_running_loop(), self._publish_child_lifecycle
         )

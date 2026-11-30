@@ -24,6 +24,7 @@ from .. import control as control_module
 from .. import model_selection
 from ..host_commands import SessionHostCommands
 from ..protocol import MAX_FRAME_BYTES, ErrorDescriptor, ProtocolError
+from ..session_visibility import require_stored_visible
 from . import validation
 from .telemetry import live_view
 
@@ -296,13 +297,12 @@ async def _resume(
         previous_session_id = state.metadata.session_id if state is not None else None
         commands = host_commands(self, params)
         park = "session_park" in self.features
-        session_id = None
+        session_id, exempt = await _resolve_session_id(self, params, controller)
         if self.server.controllers.controller_mode == "multi":
-            session_id = await _resolve_session_id(self, params, controller)
             resident = await _multi_resident(self, params, session_id, controller)
         else:
             attached, park = await _resume_live_or_parked(
-                self, params, bindings, commands, park, controller
+                self, session_id, bindings, commands, park, controller
             )
             if attached is not None:
                 return attached
@@ -312,7 +312,8 @@ async def _resume(
     if resident is not None:
         return await _resume_resident(self, session_id, resident, bindings, commands, controller)
     return await _resume_reopen(
-        self, params, session_id, bindings, commands, park, previous_session_id, controller
+        self, params, session_id, bindings, commands, park, previous_session_id, controller,
+        exempt=exempt,
     )
 
 
@@ -396,22 +397,30 @@ async def _resume_resident(
 async def _resume_reopen(
     self,
     params: dict[str, Any],
-    session_id: str | None,
+    session_id: str,
     bindings: tuple[dict[str, dict[str, str]], dict[str, MCPServerConfig]] | None,
     commands: SessionHostCommands,
     park: bool,
     previous_session_id: str | None,
     controller: SessionUse | SessionController,
+    *,
+    exempt: bool = False,
 ) -> dict[str, object]:
-    """Open the session from disk, in place or in a new pair."""
+    """Open the session from disk, in place or in a new pair. ``exempt``: it passed
+    visibility only as resident; if it is no longer resident (its grace ended, or its
+    unhealthy pair was closed), it opens from disk and is checked as stored."""
     acquisition = None
     multi = self.server.controllers.controller_mode == "multi"
+    if exempt:
+        await self.server.controllers.wait_closed(session_id)
+        if self.server.controllers.resident(session_id) is None:
+            # before the swap, so a refusal still changes nothing
+            await require_stored_visible(controller.runtime, session_id)
     try:
         async with _session_swap(self, park, controller, session_id) as (incoming, leaving):
-            if session_id is None:
-                session_id = await _resolve_session_id(self, params, controller)
+            if not multi:
                 await self.server.controllers.wait_closed(session_id)
-            if multi:
+            else:
                 acquisition = self.server.controllers.reserve_session(
                     self, session_id, incoming or controller.record
                 )
@@ -422,6 +431,11 @@ async def _resume_reopen(
             )
             if incoming is None:
                 await controller.control._terminate_pending_approvals()
+            if exempt and not multi and self.server.controllers.resident(session_id) is None:
+                # defensive: the lease would not refuse this reopen (a lease held in this
+                # process is shared), so a record that left residency during the awaits
+                # above is checked as stored once more
+                await require_stored_visible(controller.runtime, session_id)
             runtime = (incoming.control if incoming is not None else controller.control).runtime
             if unhealthy_same_session:
                 try:
@@ -502,7 +516,7 @@ async def _resume_reopen(
 
 async def _resume_live_or_parked(
     self,
-    params: dict[str, Any],
+    session_id: str,
     bindings: tuple[dict[str, dict[str, str]], dict[str, MCPServerConfig]] | None,
     candidate: SessionHostCommands,
     park: bool,
@@ -515,7 +529,6 @@ async def _resume_live_or_parked(
         park or controller.control.state_change_busy()
     ):
         return None, park
-    session_id = await _resolve_session_id(self, params, controller)
     parking = self.server.parking
     await self.server.controllers.wait_closed(session_id)
     state = controller.runtime.state
@@ -541,8 +554,18 @@ async def _resume_live_or_parked(
 
 async def _resolve_session_id(
     self, params: dict[str, Any], controller: SessionUse | SessionController
-) -> str:
+) -> tuple[str, bool]:
+    """The full id of a session this connection may resume, and whether it passed only
+    by the resident exemption; checked before any swap, reservation, or lease, so a
+    refusal changes nothing."""
     session_id = validation.required_string(params, "session_id")
+    resolved = await _resolve_id(controller, session_id)
+    resident = self.server.controllers.resident(resolved) is not None
+    await require_stored_visible(controller.runtime, resolved, resident=resident)
+    return resolved, resident
+
+
+async def _resolve_id(controller: SessionUse | SessionController, session_id: str) -> str:
     try:
         return await asyncio.to_thread(
             controller.runtime.manager.resolve_id,

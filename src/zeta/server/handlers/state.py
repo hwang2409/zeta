@@ -47,10 +47,12 @@ state_attention = _project_state_handler("attention")
 async def _session_read(client, request_id, params, method, *, collection=None, detail=False):
     server = client.server
     snapshot = server.session_statuses()
+    # by-id reads only; the session lists are not scoped yet
+    scope = server.read_scope() if (collection is not None or detail) and params.get("session_id") is not None else None
     try:
         return await client.connections.run_blocking(lambda: read_session_page(
             server.home, method, params, lambda result: client.codec.response_fits(request_id, result), snapshot,
-            collection=collection, detail=detail,
+            collection=collection, detail=detail, scope=scope, registry=server.manager.project_registry,
         ))
     except InvalidParams:
         raise ProtocolError(ErrorDescriptor.INVALID_STATE_PARAMS, "invalid params") from None
