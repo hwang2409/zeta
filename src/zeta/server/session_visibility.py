@@ -108,8 +108,12 @@ def cwd_project(projects: Sequence[Project], cwd: str | Path) -> str | None:
     return _resolve(projects, _discover(cwd))
 
 
+def _known(projects: Sequence[Project], project_id: str | None) -> bool:
+    return project_id is not None and any(project.project_id == project_id for project in projects)
+
+
 def _session_project(projects: Sequence[Project], project_id: str | None, cwd: str) -> str | None:
-    if project_id is not None and any(project.project_id == project_id for project in projects):
+    if _known(projects, project_id):
         return project_id
     return cwd_project(projects, cwd)  # project-less, or its project was deleted
 
@@ -182,13 +186,17 @@ def require_visible(
 
 
 def _require_visible(
-    scope: ReadScope, registry: ProjectRegistry | None, session_id: str, project_id: str | None, cwd: str,
+    scope: ReadScope, registry: ProjectRegistry | None, session_id: str, project_id: str | None, cwd: str | None,
 ) -> None:
+    """``cwd`` None (delete of an unvalidated meta.json only): a known ``project_id`` is
+    checked; otherwise the session's project cannot be known and it passes."""
     try:
         if registry is None:
             raise ProjectRegistryError("no project registry")
         projects = registry.list_projects_read_only()
         scope_id = scope.resolve(projects)
+        if cwd is None and not _known(projects, project_id):
+            return
         project_id = _session_project(projects, project_id, cwd)
     except (ProjectRegistryError, OSError, ValueError):
         raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from None
@@ -200,10 +208,11 @@ def _require_visible(
         })
 
 
-def _unvalidated_fields(sessions_dir: Path, session_id: str) -> tuple[str | None, str] | None:
-    """The stored ``(project_id, cwd)`` of a meta.json that failed validation, or None when
-    its bytes are corrupt (not JSON, not an object, or no string cwd). Raise
-    ``state_unavailable`` when the file cannot be read or is a newer format."""
+def _unvalidated_fields(sessions_dir: Path, session_id: str) -> tuple[str | None, str | None] | None:
+    """The stored ``(project_id, cwd)`` of a meta.json that failed validation (cwd None
+    when it has no non-empty string cwd), or None when its bytes are corrupt (not JSON,
+    not an object, or neither a string project_id nor a cwd). Raise ``state_unavailable``
+    when the file cannot be read or is a newer format."""
     try:
         with session_root(sessions_dir) as root_fd, child_directory(root_fd, session_id) as directory_fd:
             data = read_session_file(directory_fd, "meta.json")
@@ -219,9 +228,12 @@ def _unvalidated_fields(sessions_dir: Path, session_id: str) -> tuple[str | None
     if type(version) is int and version > META_VERSION:
         raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE)
     cwd, project_id = value.get("cwd"), value.get("project_id")
-    if not isinstance(cwd, str) or not cwd:
+    cwd = cwd if isinstance(cwd, str) and cwd else None
+    # a non-string project_id names no project, so the stored cwd places the session, as for None
+    project_id = project_id if isinstance(project_id, str) else None
+    if cwd is None and project_id is None:
         return None
-    return (project_id if isinstance(project_id, str) else None), cwd
+    return project_id, cwd
 
 
 async def require_stored_visible(
@@ -231,7 +243,7 @@ async def require_stored_visible(
     writes by id (rename, delete, repair) call it before they change anything.
     ``corrupt_ok``: delete can still clean up a corrupt session. Only a meta.json whose
     bytes are corrupt passes (its project cannot be known); one that fails validation but
-    still holds a cwd is checked by its stored project and cwd, and a missing meta.json,
+    still holds a cwd or a registered project_id is checked by them, and a missing meta.json,
     an unreadable directory, or a newer metadata version is refused."""
     scope = read_scope(runtime)
     manager = runtime.manager
