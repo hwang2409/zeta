@@ -13,6 +13,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from ...accounts.status import (
+    AccountStatus,
+    account_status_text,
+    project_account_status,
+)
 from ...agent.explicit_finish import (
     format_idle_resource_usage,
     idle_resource_usage,
@@ -44,7 +49,7 @@ from ...core.checkpoints import (
     load_session_json,
 )
 from ...core.child_lifecycle import select_legacy_child_lifecycle
-from ...core.session_execution import execution_owner_state
+from ...core.child_runs import read_child_lifecycle
 from ...core.session_files import (
     child_directory,
     open_session_file,
@@ -80,7 +85,8 @@ _TERMINAL_AGENT_STATES = frozenset(
     {"completed", "failed", "canceled", "turn_limit"}
 )
 _DURABLE_TERMINAL_AGENT_STATES = frozenset({"completed", "failed", "canceled"})
-_NONTERMINAL_AGENT_STATES = frozenset({"running", "idle", "finishing"})
+_AGENT_STATES_REQUIRING_OWNER = frozenset({"running", "idle", "finishing"})
+_NONTERMINAL_AGENT_STATES = _AGENT_STATES_REQUIRING_OWNER | {"suspended"}
 _VALID_AGENT_STATES = _NONTERMINAL_AGENT_STATES | _DURABLE_TERMINAL_AGENT_STATES
 _STATUS_REASON_FALLBACK = "child status unavailable"
 _STATUS_REASON_MAX_BYTES = MAX_AGENT_RESULT_BYTES
@@ -320,18 +326,7 @@ def _read_child_file(store: ConversationStore, child_path: Path, name: str) -> b
 def _read_child_lifecycle(
     store: ConversationStore, child_path: Path
 ) -> tuple[object, str | None]:
-    with ExitStack() as cleanup:
-        directory_fd = store.directory_fd
-        for component in child_path.relative_to(store.session_dir.absolute()).parts:
-            directory_fd = cleanup.enter_context(
-                child_directory(directory_fd, component)
-            )
-        return (
-            read_agent_lifecycle_state(
-                directory_fd, child_path / "agent_lifecycle.json"
-            ),
-            execution_owner_state(directory_fd),
-        )
+    return read_child_lifecycle(store, child_path, read_state=read_agent_lifecycle_state)
 
 
 def _read_agent_transcript(
@@ -443,6 +438,7 @@ def _lost_agent_status(
     item: dict[str, StructuredContentValue], *, requested: bool
 ) -> dict[str, StructuredContentValue]:
     lost = dict(item)
+    lost.pop("account_status", None)
     lost.update(
         state="failed",
         finished_at="unknown",
@@ -518,6 +514,10 @@ def _project_agent_status(
         "description": description,
         "cwd": cwd,
     }
+    if state in _NONTERMINAL_AGENT_STATES and (
+        account_status := project_account_status(lifecycle.get("account_status"))
+    ) is not None:
+        item["account_status"] = dict(account_status)
     if projection is not None:
         item["handoff_path"] = projection.handoff_path
         item["final_result"] = projection.readable_text
@@ -592,6 +592,7 @@ def _status_response(
     next_offset: int | None,
     finished_omitted: int,
     idle_usage: dict[str, object] | None = None,
+    session_accounts: Sequence[AccountStatus] = (),
 ) -> dict[str, object]:
     details = "\n".join(
         (
@@ -617,6 +618,9 @@ def _status_response(
             }
         )
         + format_agent_stats(child)
+        + (f"; account: {account_status_text(status)}" if (
+            status := project_account_status(child.get("account_status"))
+        ) is not None else "")
         for child in children
     )
     omission_notice = (
@@ -636,8 +640,11 @@ def _status_response(
         if idle_usage["idle_child_count"]
         else ""
     )
+    account_text = "".join(
+        f"\nsession account: {account_status_text(status)}" for status in session_accounts
+    )
     content_text = (
-        f"agent status: {len(children)} children{resource_text}"
+        f"agent status: {len(children)} children{resource_text}{account_text}"
         f"{details_text}{notice}{omission_notice}"
     )
     structured: dict[str, object] = {
@@ -646,6 +653,8 @@ def _status_response(
         "truncated": truncated,
         "total": total,
     }
+    if session_accounts:
+        structured["session_account_status"] = list(session_accounts)
     if idle_usage["idle_child_count"]:
         structured.update(idle_usage)
     if finished_omitted:
@@ -820,7 +829,7 @@ def _read_agent_status(
                     running_handles is not None
                     and handle not in running_handles
                     and owner_state in {None, "recovery"}
-                    and item["state"] in _NONTERMINAL_AGENT_STATES
+                    and item["state"] in _AGENT_STATES_REQUIRING_OWNER
                 ):
                     item = _lost_agent_status(
                         item, requested=requested_handle is not None
@@ -870,6 +879,7 @@ async def _agent_status(
             limit=limit,
             max_bytes=max_bytes,
             running_handles=running_handles,
+            account_context=registry.account_context,
         )
     except (TypeError, ValueError) as exc:
         return _agent_error(str(exc), max_bytes)
@@ -1010,11 +1020,30 @@ async def _agent(
     )
 
 
+def agent_model_parameter(
+    allowed_models: tuple[str, ...] | None,
+) -> dict[str, object]:
+    choices = (
+        "Known model names include: " + ", ".join(known_model_names()) + ". "
+        if allowed_models is None
+        else "Allowed models: " + (", ".join(allowed_models) or "none") + ". "
+    )
+    return {
+        "type": "string",
+        "description": choices + (
+            "Override the profile's model (or the inherited parent model if the profile "
+            "does not set one). The provider follows from the model. Implies background "
+            "unless background is passed explicitly; --print runs children synchronously."
+        ),
+    }
+
+
 def agent_tool_schema(catalog: AgentCatalog) -> tuple[str, dict[str, object]]:
     """Build the catalog-dependent agent tool schema without registry state."""
 
     agent_names = catalog.names()
     agent_description = catalog.description()
+    cwd_required = ", ".join(preset.name for preset in catalog.agents if preset.requires_cwd)
     description = (
         "Delegate multi-step exploration or research that would pollute the "
         "main context. The child has its own bounded context and may spawn "
@@ -1048,28 +1077,17 @@ def agent_tool_schema(catalog: AgentCatalog) -> tuple[str, dict[str, object]]:
                     "Alias for agent_type. Select a preset from the session catalog."
                 ),
             },
-            "model": {
-                "type": "string",
-                "description": (
-                    "Known model names include: " + ", ".join(known_model_names()) + ". " +
-                    "Run the child on this model instead of inheriting the "
-                    "parent's. The provider follows from the model, so this "
-                    "is how one provider delegates to another. Implies "
-                    "background unless background is passed explicitly; "
-                    "--print runs children synchronously."
-                ),
-            },
+            "model": agent_model_parameter(catalog.allowed_model_names(None, None)),
             "cwd": {
                 "type": "string",
                 "description": (
-                    "Directory the child works in: its bash session cwd and "
-                    "relative read/edit/write paths resolve here. Absolute, "
-                    "or relative to your own working directory; must be an "
+                    "Starting directory for the child. Absolute, or relative to "
+                    "your bash session cwd, which follows cd; must be an "
                     "existing directory (a symlinked directory is rejected). "
                     "Pass this when delegating work in another directory or "
                     "git worktree so the child does not run in your checkout. "
-                    "Omit to inherit your working directory. Grandchildren "
-                    "default to their parent's cwd."
+                    "Omit to inherit your starting directory unless the preset requires cwd."
+                    + (f" Required for these presets: {cwd_required}." if cwd_required else "")
                 ),
             },
             "background": {
@@ -1108,6 +1126,10 @@ def register(registry: ToolRegistry) -> None:
             "one child, or omit it to list unfinished children plus terminal "
             "lost or unreadable records. Other finished children are omitted from "
             "list responses; query by handle for their results. "
+            "Without a handle, shows session account selections and cached usage before "
+            "fan-out. Child account status is a snapshot from spawn or hold. A zero "
+            "count means no alternative with confirmed cached headroom, not provider "
+            "exhaustion. Parent switches apply to new children only. "
             "Completion is announced automatically. Use this for on-demand "
             "inspection, not polling."
         ),

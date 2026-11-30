@@ -67,7 +67,7 @@ from zeta.storage_format import open_writer
 from zeta.tools._spill import SpillStore
 
 
-async def _fire_redirect(url: str) -> None:
+async def _fire_redirect(url: str) -> bytes:
     """Send a raw HTTP GET to the OAuth redirect listener without httpx."""
 
     parsed = urlparse(url)
@@ -81,9 +81,9 @@ async def _fire_redirect(url: str) -> None:
         f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
     ).encode("ascii")
     writer.write(request)
-    await writer.drain()
     try:
-        await reader.read(-1)
+        await writer.drain()
+        return await reader.read(-1)
     finally:
         writer.close()
         try:
@@ -1170,16 +1170,19 @@ def test_callback_error_is_safe_for_terminal() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("token_type", "expected_scheme"),
+    [("bearer", "Bearer"), ("bEaReR", "Bearer"), ("dPoP", "dPoP")],
+)
 async def test_http_client_refreshes_on_401_and_retries(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, token_type: str, expected_scheme: str
 ) -> None:
     home = _monkey_home(monkeypatch, tmp_path)
-    initial = _write_token("live", home, access_token="stale-token")
+    _write_token("live", home, access_token="stale-token")
 
-    call_count = 0
+    tool_call_auth_headers: list[str] = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal call_count
         url = str(request.url)
         if url.endswith("/token"):
             form = {
@@ -1193,7 +1196,7 @@ async def test_http_client_refreshes_on_401_and_retries(
                     "access_token": "fresh-token",
                     "refresh_token": "refresh-token-2",
                     "expires_in": 3600,
-                    "token_type": "Bearer",
+                    "token_type": token_type,
                 },
                 request=request,
             )
@@ -1211,12 +1214,9 @@ async def test_http_client_refreshes_on_401_and_retries(
                 request=request,
             )
         if body["method"] == "tools/call":
-            call_count += 1
-            auth_header = request.headers.get("authorization", "")
-            if call_count == 1:
-                assert auth_header == "Bearer stale-token"
+            tool_call_auth_headers.append(request.headers.get("authorization", ""))
+            if len(tool_call_auth_headers) == 1:
                 return httpx.Response(401, text="expired", request=request)
-            assert auth_header == "Bearer fresh-token"
             return httpx.Response(
                 200,
                 json={
@@ -1237,18 +1237,19 @@ async def test_http_client_refreshes_on_401_and_retries(
         url="https://mcp.test/rpc",
         auth_type="oauth",
     )
-    transport_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    client = StreamableHTTPMCPClient(config, client=transport_client, home=str(home))
-    await client.connect()
-    result = await client.call_tool("echo", {}, AbortSignal())
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
+        client = StreamableHTTPMCPClient(config, client=transport, home=str(home))
+        try:
+            await client.connect()
+            result = await client.call_tool("echo", {}, AbortSignal())
+        finally:
+            await client.close()
+    assert tool_call_auth_headers == ["Bearer stale-token", f"{expected_scheme} fresh-token"]
     assert result["content"][0]["text"] == "ok"
-    assert call_count == 2
     persisted = (await MCPCredentialStore(home=home).load("live")).token
     assert persisted is not None and persisted.access_token == "fresh-token"
     assert persisted.refresh_token == "refresh-token-2"
     assert persisted.refresh_error is None
-    del initial
-    await client.close()
 
 
 @pytest.mark.asyncio
@@ -1385,7 +1386,7 @@ async def test_http_client_reports_refresh_failure_shape(
     assert "run /mcp auth live" in text
     persisted = (await MCPCredentialStore(home=home).load("live")).token
     assert persisted is not None
-    assert persisted.refresh_error is None
+    assert persisted.refresh_error == "MCP OAuth: token endpoint returned HTTP 400"
     await client.close()
 
 
@@ -1506,6 +1507,7 @@ async def test_resources_list_and_attach_round_trip(
     )
     loop.set_mcp_scope(home=home, project_dir=project)
     await loop.slash_mcp("add live --http https://mcp.example")
+    await loop.slash_mcp("trust live")
 
     listing = await loop.slash_mcp("resources live")
     assert "mcp://doc/1" in listing
@@ -1772,6 +1774,7 @@ async def test_slash_mcp_status_shows_oauth_state(
     loop.set_mcp_scope(home=home, project_dir=project)
 
     await loop.slash_mcp("add live --http https://mcp.example --oauth")
+    await loop.slash_mcp("trust live")
     status = await loop.slash_mcp("")
     assert "auth: oauth (authorized)" in status
     await loop.close()
@@ -1872,6 +1875,7 @@ async def test_slash_mcp_auth_reports_flow_failure(
     )
     loop.set_mcp_scope(home=home, project_dir=project)
     await loop.slash_mcp("add live --http https://mcp.example --oauth")
+    await loop.slash_mcp("trust live")
 
     output = await loop.slash_mcp("auth live")
     assert "mcp error: consent denied" in output
@@ -1910,6 +1914,7 @@ async def test_slash_mcp_auth_rejects_stdio_server(
     )
     loop.set_mcp_scope(home=home, project_dir=project)
     await loop.slash_mcp("add local --stdio command")
+    await loop.slash_mcp("trust local")
 
     output = await loop.slash_mcp("auth local")
     assert "requires an HTTP MCP server" in output
@@ -2634,10 +2639,46 @@ async def test_logout_wins_failed_refresh_reload_windows(
         if replace_during_failure:
             changed = replace(original, access_token="changed-token")
             await MCPCredentialStore(home=home).save_login("live", changed)
-        race.connection.send((400, {"error": "invalid_grant"}))
+        # a transient failure; a login-required one persists needs-auth instead
+        race.connection.send((503, {"error": "temporarily_unavailable"}))
         await race.gate()
         await manager.logout("live", scope="user")
         race.release()
+        result = await race.result()
+
+        assert result["isError"] is True
+        assert race.headers == ["Bearer stale-token"]
+        authority = await MCPCredentialStore(home=home).load("live")
+        assert authority.token is None
+    finally:
+        await race.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "window", ["before_needs_auth_write", "after_needs_auth_write"]
+)
+async def test_logout_wins_needs_auth_write_windows(
+    tmp_path: Path, window: str
+) -> None:
+    home = tmp_path / "home"
+    _write_token("live", home, access_token="stale-token")
+    manager = await _oauth_manager(home, tmp_path / "project")
+    race = _CredentialRaceProcess(
+        home,
+        gate="none" if window == "before_needs_auth_write" else "after_save_if_current",
+    )
+    try:
+        await race.request(401, "expired")
+        token_request = await race.receive()
+        assert token_request[:2] == ("request", "/token")
+        if window == "before_needs_auth_write":
+            await manager.logout("live", scope="user")
+        race.connection.send((400, {"error": "invalid_grant"}))
+        if window == "after_needs_auth_write":
+            await race.gate()
+            await manager.logout("live", scope="user")
+            race.release()
         result = await race.result()
 
         assert result["isError"] is True

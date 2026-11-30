@@ -19,9 +19,9 @@ from tests.support.agent_lifecycle import wait_background_owner
 from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
+from zeta.agent.child_run_owner import ChildRunTransitionOwner
 from zeta.agent.presets import AGENT_PRESETS
 from zeta.agent.receipt import encode_json
-from zeta.agent.terminal_fence import TerminalTransitionFence
 from zeta.agent.tool_results import validated_tool_result
 from zeta.core.abort import AbortGenerationRegistry
 from zeta.core.agent_progress import (
@@ -158,24 +158,28 @@ async def test_agent_status_round_trip_and_live_snapshot(tmp_path: Path) -> None
     )
     assert durable_lifecycle["current_step"] == "starting"
 
-    live_status = await _status(loop, background_handle)
-    live_child = live_status["structuredContent"]["children"][0]
-    assert live_child["state"] == "running"
-    assert live_child["finished_at"] is None
-    assert live_child["current_step"] == "turn 1: thinking"
+    try:
+        await await_or_fail(
+            backend.child_started["inspect"].wait(), what="background child model call"
+        )
+        live_status = await _status(loop, background_handle)
+        live_child = live_status["structuredContent"]["children"][0]
+        assert live_child["state"] == "running"
+        assert live_child["finished_at"] is None
+        assert live_child["current_step"] == "turn 1: thinking"
 
-    live_list_status = await _status(loop)
-    live_list_child = live_list_status["structuredContent"]["children"][0]
-    assert live_list_child["handle"] == background_handle
-    assert live_list_child["state"] == "running"
-    assert live_list_child["finished_at"] is None
-    assert live_list_status["structuredContent"]["finished_omitted"] == 1
-    assert (
-        "1 finished children omitted (query by handle for results)"
-        in live_list_status["content"][0]["text"]
-    )
-
-    backend.release_children.set()
+        live_list_status = await _status(loop)
+        live_list_child = live_list_status["structuredContent"]["children"][0]
+        assert live_list_child["handle"] == background_handle
+        assert live_list_child["state"] == "running"
+        assert live_list_child["finished_at"] is None
+        assert live_list_status["structuredContent"]["finished_omitted"] == 1
+        assert (
+            "1 finished children omitted (query by handle for results)"
+            in live_list_status["content"][0]["text"]
+        )
+    finally:
+        backend.release_children.set()
     await await_or_fail(loop._background_owner.wait(), what="loop._background_owner.wait()")
     all_status = await _status(loop)
     children = all_status["structuredContent"]["children"]
@@ -203,19 +207,19 @@ async def test_agent_status_reports_child_while_finish_is_being_published(
 ) -> None:
     finish_accepted = asyncio.Event()
     release_finish = asyncio.Event()
-    original_accept_finish = TerminalTransitionFence.accept_finish
+    original_accept_finish = ChildRunTransitionOwner.accept_finish
 
     async def accept_finish_and_hold(
-        fence: TerminalTransitionFence, report: dict[str, object]
+        owner: ChildRunTransitionOwner, report: dict[str, object]
     ) -> str | None:
-        reason = await original_accept_finish(fence, report)
+        reason = await original_accept_finish(owner, report)
         if reason is None:
             finish_accepted.set()
             await asyncio.wait_for(release_finish.wait(), timeout=10)
         return reason
 
     monkeypatch.setattr(
-        TerminalTransitionFence, "accept_finish", accept_finish_and_hold
+        ChildRunTransitionOwner, "accept_finish", accept_finish_and_hold
     )
     monkeypatch.setitem(
         AGENT_PRESETS,
@@ -546,6 +550,22 @@ async def test_agent_status_projects_running_lifecycle_after_owner_is_killed(
         _kill_and_drain_child_owner(owner)
         await loop.close()
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_agent_status_keeps_an_unowned_suspended_child_visible(tmp_path: Path) -> None:
+    with ConversationStore(tmp_path) as store:
+        child, handle = _new_live_child(store, 1)
+        with child:
+            _persist_finished_receipt(store, child, "agent-1", handle)
+            child.transition_agent_suspension(reason="normal_exit")
+        loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty())
+        try:
+            result = await _status(loop, handle)
+            [item] = result["structuredContent"]["children"]
+            assert item["state"] == "suspended", "suspension does not require a live owner"
+        finally:
+            await loop.close()
 
 
 @pytest.mark.asyncio

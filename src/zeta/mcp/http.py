@@ -16,8 +16,10 @@ from typing import TypeVar
 import httpx
 
 from ..core.abort import AbortSignal
+from ..oauth import OAuthRefreshFailure, classify_oauth_refresh_failure
 from ..tools._spill import SpillStore
 from .client import (
+    MCPAuthRequiredError,
     MCPCanceled,
     MCPClient,
     MCPError,
@@ -53,6 +55,7 @@ from .envelope import (
 )
 from .oauth import (
     MCPOAuthError,
+    MCPOAuthTokenEndpointError,
     refresh_access_token,
 )
 from .oauth_store import (
@@ -402,7 +405,12 @@ class StreamableHTTPMCPClient(MCPClient):
         if self._sealed:
             raise _Sealed()
         if snapshot.token is None:
-            raise self._auth_error(MCPHTTPError(401, "authorization required"))
+            raise self._auth_error(
+                MCPHTTPError(401, "authorization required"), reauthorize=False
+            )
+        if snapshot.token.refresh_error is not None:
+            # a rejected refresh was persisted; only /mcp auth can replace this token
+            raise self._auth_error(MCPHTTPError(401, snapshot.token.refresh_error))
         try:
             return await send(snapshot.token)
         except MCPHTTPError as exc:
@@ -442,7 +450,24 @@ class StreamableHTTPMCPClient(MCPClient):
                 access = response.get("access_token")
                 if type(access) is not str or not access:
                     raise MCPOAuthError("refresh response missing access_token")
-            except MCPOAuthError:
+            except MCPOAuthError as error:
+                if (
+                    isinstance(error, MCPOAuthTokenEndpointError)
+                    and classify_oauth_refresh_failure(
+                        status_code=error.status_code, response_body=error.body
+                    )
+                    is OAuthRefreshFailure.LOGIN_REQUIRED
+                ):
+                    marked = await self._credential_store.save_if_current(
+                        self.config.name,
+                        current.generation,
+                        replace(token, refresh_error=str(error)),
+                    )
+                    # stale: another writer (a new login) won, so retry with its token
+                    return (
+                        marked.disposition is SaveDisposition.STALE
+                        and marked.snapshot.token is not None
+                    )
                 after_failure = await self._credential_store.load(self.config.name)
                 return (
                     after_failure.token is not None
@@ -480,11 +505,13 @@ class StreamableHTTPMCPClient(MCPClient):
             )
             return saved.disposition is not SaveDisposition.DELETED
 
-    def _auth_error(self, exc: MCPHTTPError) -> MCPHTTPError:
+    def _auth_error(
+        self, exc: MCPHTTPError, *, reauthorize: bool = True
+    ) -> MCPAuthRequiredError:
         hint = OAUTH_HINT.format(name=self.config.name)
-        return MCPHTTPError(
-            401,
+        return MCPAuthRequiredError(
             f"MCP OAuth token refresh failed ({exc}); {hint}",
+            reauthorize=reauthorize,
         )
 
     @contextlib.asynccontextmanager
@@ -497,6 +524,7 @@ class StreamableHTTPMCPClient(MCPClient):
         content_type: str | None = None,
         extra_headers: Mapping[str, str | bytes] = (),
         json: object = None,
+        timeout: httpx.Timeout | None = None,
     ) -> AsyncIterator[httpx.Response]:
         headers = self._auth_headers(oauth_token)
         headers["accept"] = accept
@@ -510,7 +538,11 @@ class StreamableHTTPMCPClient(MCPClient):
         transport_error: str | None = None
         try:
             async with self._client.stream(
-                method, self.config.url, headers=headers, json=json
+                method,
+                self.config.url,
+                headers=headers,
+                json=json,
+                timeout=self._client.timeout if timeout is None else timeout,
             ) as response:
                 if response.status_code == 401:
                     detail = self._redact_error(await _response_detail(response))
@@ -525,6 +557,16 @@ class StreamableHTTPMCPClient(MCPClient):
             raise MCPHTTPError(
                 0, transport_error or "MCP transport request failed"
             )
+
+    def _request_timeout(self, method: str) -> httpx.Timeout | None:
+        if method != "tools/call":
+            return None
+        # the actor's call deadline owns a slow tool; the read limit is only a
+        # backstop, so it must outlast the deadline and never fire first.
+        return httpx.Timeout(
+            HTTP_TIMEOUT_SECONDS,
+            read=self._limits.deadline_seconds + HTTP_TIMEOUT_SECONDS,
+        )
 
     def _redact_error(self, message: str) -> str:
         for secret in (*self.config.headers.values(), self.config.auth_token):
@@ -553,6 +595,7 @@ class StreamableHTTPMCPClient(MCPClient):
                 content_type="application/json",
                 extra_headers=caller_trace_context(str(payload["method"])),
                 json=dict(payload),
+                timeout=self._request_timeout(str(payload["method"])),
             ) as response:
                 state.response = response
                 session_id = response.headers.get("mcp-session-id")
@@ -763,9 +806,10 @@ class StreamableHTTPMCPClient(MCPClient):
         if self.config.auth_type == "bearer" and self.config.auth_token is not None:
             headers["authorization"] = f"Bearer {self.config.auth_token}"
         elif self.config.auth_type == "oauth" and oauth_token is not None:
-            headers["authorization"] = (
-                f"{oauth_token.token_type} {oauth_token.access_token}"
-            )
+            scheme = oauth_token.token_type
+            if scheme.casefold() == "bearer":
+                scheme = "Bearer"
+            headers["authorization"] = f"{scheme} {oauth_token.access_token}"
         return headers
 
 

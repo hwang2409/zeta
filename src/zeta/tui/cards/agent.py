@@ -17,7 +17,11 @@ from rich.text import Text
 
 from ...agent.conversation_channel import has_follow_up_loop
 from ...agent.explicit_finish import format_idle_resource_usage, idle_resource_usage
-from ...agent.receipt import has_agent_receipt_suffix, terminal_state
+from ...agent.receipt import (
+    finish_report_truncation_note,
+    has_agent_receipt_suffix,
+    terminal_state,
+)
 from ...core.agent_progress import live_agent_lifecycle
 from ...core.checkpoints import ConversationIntegrityError
 from ...core.child_runs import NONTERMINAL_AGENT_STATES, child_run_rows
@@ -29,6 +33,7 @@ from .agent_sync import (
     AgentTranscriptTreeSnapshot,
 )
 from .base import compact_tool_card
+from .markdown import render_markdown
 from .shared import hard_wrap_by_cells
 
 if TYPE_CHECKING:
@@ -38,6 +43,27 @@ AGENT_TOOL_NAME = "agent"
 MAX_ARGUMENTS = 140
 MAX_RESULT = 180
 MAX_TAIL_LINES = 20
+
+
+class _Receipt:
+    def __init__(self, header: Text, answer: str, note: str = "") -> None:
+        self._header = header
+        self._answer = answer
+        self._note = note
+
+    @property
+    def plain(self) -> str:
+        return f"{self._header.plain} · {self._answer}"
+
+    def __rich_console__(
+        self, console: Console, options: ConsoleOptions
+    ) -> RenderResult:
+        yield self._header
+        answer = self._answer.removesuffix(self._note).rstrip() if self._note else self._answer
+        yield render_markdown(answer)
+        if self._note:
+            yield Text()
+            yield Text(self._note, style=theme.NOTICE)
 
 
 class _TailLine(str):
@@ -176,7 +202,7 @@ class AgentCard:
         self._elapsed_seconds = 0.0
         self._turns = 0
         self._child_session_path = ""
-        self._expanded = True
+        self._expanded = call.name.casefold() != "code"
         self._receipt: RenderableType | None = None
         self._depth = 1
         self._tail: tuple[_TailLine, ...] = ()
@@ -303,7 +329,11 @@ class AgentCard:
     ) -> list[_TailLine]:
         """Project a bounded recursive card tail from immutable snapshots."""
 
-        from .agent_message import AgentIdentityIndex, agent_send_tail_lines
+        from .agent_message import (
+            AgentIdentityIndex,
+            _provider_retry_text,
+            agent_send_tail_lines,
+        )
 
         seen = set() if seen is None else seen
         identities = identities or AgentIdentityIndex()
@@ -362,6 +392,12 @@ class AgentCard:
                 )
                 lines.extend(projected)
                 if nested_path is not None:
+                    structured = tool_result.get("structured_content")
+                    if isinstance(structured, dict) and (handle := structured.get("child_instance_id")):
+                        for lifecycle in tree.lifecycles:
+                            if lifecycle.get("handle") == handle and lifecycle.get("suspension_reason") == "provider_unavailable":
+                                lines.append(_TailLine(f"  {_provider_retry_text(lifecycle)}", wrap=True))
+                                break
                     nested_tail = cls._tail_lines(
                         tree,
                         nested_path,
@@ -453,7 +489,7 @@ class AgentCard:
         turns_used: int | None = None,
         depth: int | None = None,
         lifecycle: dict[str, Any] | None = None,
-    ) -> Text | None:
+    ) -> RenderableType | None:
         call = event.tool_call
         result = event.tool_result
         if call is None or result is None or call.name.casefold() != "agent":
@@ -466,16 +502,20 @@ class AgentCard:
         )
         if lifecycle:
             lifecycle_elapsed = lifecycle.get("elapsed")
-            if type(lifecycle_elapsed) in {int, float} and lifecycle_elapsed >= 0:
+            if type(lifecycle_elapsed) in {int, float} and lifecycle_elapsed > 0:
                 elapsed_seconds = float(lifecycle_elapsed)
         elapsed = elapsed_seconds
         if elapsed is None:
             value = event.data.get("elapsed_seconds")
-            if isinstance(value, (int, float)):
-                elapsed = max(0.0, float(value))
+            if isinstance(value, (int, float)) and value > 0:
+                elapsed = float(value)
             else:
                 value = event.data.get("elapsed_ms")
-                elapsed = max(0.0, float(value) / 1000) if isinstance(value, (int, float)) else 0.0
+                elapsed = (
+                    float(value) / 1000
+                    if isinstance(value, (int, float)) and value > 0
+                    else None
+                )
         turns = turns_used
         event_depth = event.data.get("depth")
         display_depth = 1
@@ -508,6 +548,10 @@ class AgentCard:
         canonical_receipt = has_agent_receipt_suffix(result.content)
         receipt_parts = result.content.rsplit(" · ", 5) if canonical_receipt else []
         receipt_answer = receipt_parts[0] if canonical_receipt else result.content
+        if canonical_receipt and elapsed_seconds is None:
+            elapsed_text = receipt_parts[2].removesuffix("s")
+            if re.fullmatch(r"\d+(?:\.\d+)?", elapsed_text):
+                elapsed = float(elapsed_text)
         tool_calls = lifecycle.get("tool_calls") if lifecycle else None
         if type(tool_calls) is not int or tool_calls < 0:
             tool_calls_text = receipt_parts[3] if canonical_receipt else ""
@@ -524,27 +568,31 @@ class AgentCard:
         handle = cls._short_handle(structured.get("child_instance_id"))
         if handle:
             fields[1 if agent_type else 0] += f" {handle}"
-        fields.extend(
-            (
-                f"{turns} turns",
-                f"{max(0.0, elapsed or 0.0):.1f}s",
-                receipt_status,
-                f"depth {display_depth}",
-            )
-        )
+        fields.append(f"{turns} turns")
+        if elapsed is not None and elapsed > 0:
+            fields.append(f"{elapsed:.1f}s")
+        fields.extend((receipt_status, f"depth {display_depth}"))
         if tool_calls is not None:
             fields.append(f"{tool_calls} tool calls")
         model = structured.get("model", cls._model(call))
         if isinstance(model, str) and model:
             fields.append(model)
-        if receipt_answer:
-            fields.append(receipt_answer)
-        return Text(
+        fields = [field for field in fields if field != "0.0s"]
+        header = Text(
             " · ".join(fields),
             style=theme.ERROR if receipt_status in {"failed", "canceled"} else theme.RECEIPT,
             no_wrap=True,
             overflow="ellipsis",
         )
+        if not receipt_answer:
+            return header
+        note = ""
+        child_id = structured.get("child_instance_id")
+        if isinstance(child_id, str) and structured.get("report_status"):
+            truncation = finish_report_truncation_note(child_id)
+            if receipt_answer.endswith(truncation):
+                note = truncation
+        return _Receipt(header, receipt_answer, note)
 
     @classmethod
     def render_start(cls, event: StreamEvent) -> RenderableType | None:
@@ -638,7 +686,11 @@ class AgentCard:
         usage = idle_resource_usage(snapshot.lifecycles)
         status_lines: list[_TailLine] = []
         root_lifecycle = snapshot.lifecycles[0] if snapshot.lifecycles else {}
-        if root_lifecycle.get("state") == "idle":
+        if root_lifecycle.get("suspension_reason") == "provider_unavailable":
+            from .agent_message import _provider_retry_text
+
+            status_lines.append(_TailLine(_provider_retry_text(root_lifecycle), wrap=True))
+        elif root_lifecycle.get("state") == "idle":
             idle_since = root_lifecycle.get("idle_since")
             try:
                 idle_seconds = max(

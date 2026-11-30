@@ -57,6 +57,7 @@ CONTROLLER_FEATURES = (
     "child_runs",
     "child_run_history",
     "child_run_events",
+    "child_recovery",
 )
 Route = tuple[EventDescriptor, str]
 
@@ -81,7 +82,7 @@ class Serve:
 
     @property
     def store(self) -> Any:
-        return self.server.runtime.opened.store
+        return self.server.controllers.attached().runtime.opened.store
 
     async def client(self) -> ReplayClient:
         client = await connect_replay(self.server, self.transport)
@@ -128,7 +129,7 @@ async def _serve(tmp_path: Path, transport: Transport, backend: Any) -> Serve:
     observer = await connect_replay(server, transport)
     await negotiate(controller, extra=CONTROLLER_FEATURES, protocol_version="1.2")
     created = await controller.request(2, "new_session", {"provider": "codex"})
-    await negotiate(observer, observer=True, protocol_version="1.2")
+    await negotiate(observer, observer=True, extra=("child_runs", "child_recovery"), protocol_version="1.2")
     serve = Serve(server, transport, controller, observer, created["result"]["session"]["session_id"])
     assert server.connections is not None
     original = server.connections._replay_covers
@@ -142,17 +143,13 @@ async def _serve(tmp_path: Path, transport: Transport, backend: Any) -> Serve:
             serve.published.append((event, dict(fields), replay_row or rows.RowFacts(), covers))
         return covers
 
-    publish_child_lifecycle = server.connections.publish_child_lifecycle
+    publish_session = server.connections.publish_session
 
-    def recorded_child_lifecycle(
-        event: EventDescriptor,
-        scope: Any,
-        session_id: str,
-        fields: dict[str, Any],
-        covers: int | None,
-    ) -> None:
-        serve.published.append((event, dict(fields), rows.RowFacts(), covers))
-        publish_child_lifecycle(event, scope, session_id, fields, covers)
+    def recorded_session(owner: Any, event: EventDescriptor, session_id: str | None, **fields: Any):
+        if fields.get("replay_scope") is not None:
+            payload = {key: value for key, value in fields.items() if key not in {"replay_scope", "covers"}}
+            serve.published.append((event, payload, rows.RowFacts(), fields.get("covers")))
+        return publish_session(owner, event, session_id, **fields)
 
     admit_deferred = server.connections._admit_deferred
 
@@ -163,7 +160,7 @@ async def _serve(tmp_path: Path, transport: Transport, backend: Any) -> Serve:
     # test-contract: seam observe each publication's internal covers before the wire strips it
     server.connections._replay_covers = recorded  # type: ignore[method-assign]
     # test-contract: seam observe child lifecycle publication at its scope router
-    server.connections.publish_child_lifecycle = recorded_child_lifecycle  # type: ignore[method-assign]
+    server.connections.publish_session = recorded_session  # type: ignore[method-assign]
     # test-contract: seam observe each deferred copy's covers when its row is found
     server.connections._admit_deferred = recorded_deferred  # type: ignore[method-assign]
     return serve
@@ -246,7 +243,7 @@ async def _wait_event(
 
 
 def _background_diagnostic(serve: Serve, backend: PerActorFakeBackend, parent_started: bool) -> str:
-    active = tuple(serve.server.control._approvals.active_keys())
+    active = tuple(serve.server.controllers.attached().control._approvals.active_keys())
     published = [event.value for event, _fields, _facts, _covers in serve.published]
     buffered = [frame.get("params", {}).get("event") for frame in serve.observer.buffered]
     milestones = {
@@ -312,7 +309,7 @@ async def _send_images(serve: Serve) -> None:
 
 
 async def _send_skill(serve: Serve) -> None:
-    input_id = serve.server.control._model_inputs.register(
+    input_id = serve.server.controllers.attached().control._model_inputs.register(
         serve.session_id,
         ModelInputEnvelope("skill-marker expanded body", "skill-marker", MessageOrigin.SKILL_EXPANSION),
     )
@@ -344,7 +341,7 @@ async def _delivery_after_newer_row(serve: Serve) -> None:
     """The echo is admitted after a newer row installed, so its row is not the newest."""
     release = asyncio.Event()
     entered = asyncio.Event()
-    original = serve.server.control.user_message
+    original = serve.server.controllers.attached().control.user_message
 
     async def held(*args: Any, **kwargs: Any) -> None:
         entered.set()
@@ -352,7 +349,7 @@ async def _delivery_after_newer_row(serve: Serve) -> None:
         await original(*args, **kwargs)
 
     # test-contract: seam hold the echo after its delivery row installed
-    serve.server.control.user_message = held  # type: ignore[method-assign]
+    serve.server.controllers.attached().control.user_message = held  # type: ignore[method-assign]
     send = asyncio.create_task(
         serve.controller.request(serve.request_id(), "send", {"text": "delivery-marker", "delivery_id": "d-1"})
     )
@@ -363,7 +360,7 @@ async def _delivery_after_newer_row(serve: Serve) -> None:
         await await_or_fail(send, what="send response")
     finally:
         release.set()
-        serve.server.control.user_message = original  # type: ignore[method-assign]
+        serve.server.controllers.attached().control.user_message = original  # type: ignore[method-assign]
     await _wait_event(serve.observer, "user_message", text="delivery-marker")
     await _wait_event(serve.observer, "agent_end")
 
@@ -464,7 +461,21 @@ NOTIFICATIONS: dict[EventDescriptor, Callable[[Any], None]] = {
 
 def _notification(event: EventDescriptor) -> Callable[[Serve, Any], Awaitable[None]]:
     async def run(serve: Serve, backend: Any) -> None:
-        NOTIFICATIONS[event](serve.store)
+        if event in {EventDescriptor.CHILD_RECOVERED, EventDescriptor.CHILD_SUSPENDED}:
+            # Recovery publishes immediately, not as part of the next model turn.
+            store = serve.store
+            notice, _ = store.append_child_recovered(
+                f"{store.session_id}:1", 1, path="/tmp/child", description="child",
+                suspension={"code": "server_error", "text": "suspended: provider unavailable"}
+                if event is EventDescriptor.CHILD_SUSPENDED else None
+            )
+            await serve.server.controllers.attached().control._event(
+                StreamEvent(StreamEventType.AGENT_NOTIFICATION,
+                            data={"notification_id": notice.id, **notice.data}, row_seq=notice.seq),
+                session_id=store.session_id, background=True,
+            )
+        else:
+            NOTIFICATIONS[event](serve.store)
         await serve.controller.request(serve.request_id(), "send", {"text": "go"})
         await _wait_event(serve.observer, event.value)
         await _wait_event(serve.observer, "agent_end")
@@ -491,7 +502,7 @@ async def _synthetic_abort(serve: Serve) -> None:
         Message(MessageRole.ASSISTANT, [ToolUseContent(call) for call in calls]),
         [(call.id, call) for call in calls],
     )
-    control = serve.server.control
+    control = serve.server.controllers.attached().control
     for call in calls:
         await control._event(StreamEvent(StreamEventType.TOOL_APPROVAL_START, tool_call=call))
 
@@ -538,7 +549,7 @@ SCENARIOS = {
             lambda tmp: _text_backend("ok"),
             _notification(event),
         )
-        for event in NOTIFICATIONS
+        for event in (*NOTIFICATIONS, EventDescriptor.CHILD_RECOVERED, EventDescriptor.CHILD_SUSPENDED)
     },
 }
 
@@ -556,7 +567,8 @@ PREMISE_SCENARIOS: dict[Route, tuple[str, ...]] = {
     (EventDescriptor.DELIVERY_STATUS, ""): ("dropped_steer",),
     (EventDescriptor.CHILD_STARTED, ""): ("background_child",),
     (EventDescriptor.CHILD_ENDED, ""): ("background_child",),
-    **{(event, "durable"): (f"notification_{event.value}",) for event in NOTIFICATIONS},
+    **{(event, "durable"): (f"notification_{event.value}",)
+       for event in (*NOTIFICATIONS, EventDescriptor.CHILD_RECOVERED, EventDescriptor.CHILD_SUSPENDED)},
 }
 ROW_BACKED = [
     route for route, source in rows.ROUTES.items() if source is not rows.LIVE
@@ -698,7 +710,7 @@ def test_every_serve_event_kind_has_a_route_or_is_never_published() -> None:
 
 
 async def _turn_start(serve: Serve) -> None:
-    await serve.server.control._notify(EventDescriptor.TURN_START, serve.session_id, data={})
+    await serve.server.controllers.attached().control._notify(EventDescriptor.TURN_START, serve.session_id, data={})
 
 
 @pytest.mark.asyncio
@@ -722,7 +734,7 @@ async def test_unrouted_event_ends_the_stream_and_is_logged(
 
 
 async def _publish_tool_end(serve: Serve, call_id: str) -> None:
-    await serve.server.control._notify(
+    await serve.server.controllers.attached().control._notify(
         EventDescriptor.TOOL_END,
         serve.session_id,
         tool_call={"id": call_id, "name": "read", "arguments": {}},

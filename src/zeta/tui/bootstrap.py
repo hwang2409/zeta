@@ -354,7 +354,7 @@ def _create_app_with_root(
     except SettingsError as exc:
         raise SessionError(str(exc)) from exc
     try:
-        telemetry = Telemetry.configure(config)
+        telemetry = Telemetry.configure(config, home)
     except TelemetryError as exc:
         raise SessionError(str(exc)) from None
     # the app owns it after a successful start; until then this startup cleanup does
@@ -705,6 +705,8 @@ def _create_app_with_root(
         observer_host=observer_host,
         telemetry=telemetry,
         otel_endpoint=config.otel_endpoint,
+        voice_engine=config.voice_engine,
+        voice_model=config.voice_model,
     )
     if composition.memory_reconciler is not None:
         composition.memory_reconciler.notice = app._print_system

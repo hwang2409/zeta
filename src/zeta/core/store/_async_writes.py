@@ -7,6 +7,7 @@ import copy
 import threading
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from ...agent.receipt import encode_json
@@ -16,6 +17,7 @@ from ..checkpoints.mutation import (
     ConversationGenerationConflict,
     ConversationMutation,
     MutationCancellationPolicy,
+    _copy_patch_value,
     _cursor,
     _ResidentPatch,
     execute_mutation,
@@ -36,25 +38,16 @@ _PATCH_FIELDS = (
     "_client_deliveries",
     "_client_delivery_outcomes",
     "_agent_counter",
-    "_agent_children",
     "_agent_parent",
     "_agent_canceled",
     "_agent_lifecycle",
 )
-_DEEP_PATCH_FIELDS = frozenset({"_agent_children"})
 
 
 def _snapshot_patch_fields(
     store: ConversationStore, fields: tuple[str, ...]
 ) -> dict[str, object]:
-    return {
-        field: (
-            copy.deepcopy(getattr(store, field))
-            if field in _DEEP_PATCH_FIELDS
-            else copy.copy(getattr(store, field))
-        )
-        for field in fields
-    }
+    return {field: copy.copy(getattr(store, field)) for field in fields}
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -234,6 +227,7 @@ class _StageDeliveryRequestCommand(_StoreMutationCommand):
     token_counter: Any
     notification_selector: Any
     notification_context: Any
+    ignore_prompts: bool = False
 
     def apply(self, store: Any) -> Any:
         return store._stage_delivery_request(
@@ -241,6 +235,7 @@ class _StageDeliveryRequestCommand(_StoreMutationCommand):
             self.token_counter,
             self.notification_selector,
             self.notification_context,
+            self.ignore_prompts,
         )
 
 
@@ -280,10 +275,11 @@ class _AcceptExplicitFinishCommand(_StoreMutationCommand):
     report: dict[str, object]
     notification_ids: frozenset[str]
     prompt_id: str | None
+    question_settlement: bool = False
 
     def apply(self, store: Any) -> Any:
         return store._accept_explicit_finish(
-            self.report, self.notification_ids, self.prompt_id
+            self.report, self.notification_ids, self.prompt_id, self.question_settlement
         )
 
 
@@ -326,9 +322,16 @@ class _ResolveApprovalCommand(_StoreMutationCommand):
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _MarkAgentCanceledCommand(_StoreMutationCommand):
     tool_call_id: str
+    current_step: str | None = None
 
     def apply(self, store: Any) -> None:
-        store.mark_agent_canceled(self.tool_call_id)
+        store.mark_agent_canceled(self.tool_call_id, current_step=self.current_step)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _AllocateAgentIndexCommand(_StoreMutationCommand):
+    def apply(self, store: Any) -> int:
+        return store.allocate_agent_index()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -342,6 +345,7 @@ class _RegisterAgentChildCommand(_StoreMutationCommand):
     accepts_follow_ups: bool
     explicit_finish: bool
     turns_used: int
+    resume: dict[str, Any] | None = None
 
     def apply(self, store: Any) -> Any:
         return store.register_agent_child(
@@ -354,7 +358,134 @@ class _RegisterAgentChildCommand(_StoreMutationCommand):
             accepts_follow_ups=self.accepts_follow_ups,
             explicit_finish=self.explicit_finish,
             turns_used=self.turns_used,
+            resume=self.resume,
         )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _SelectChildAccountsCommand(_StoreMutationCommand):
+    run_id: str
+    pins: dict[str, str]
+
+    def apply(self, store: Any) -> None:
+        store.select_child_accounts(self.run_id, self.pins)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _ChildTurnsCommand(_StoreMutationCommand):
+    run_id: str
+    turns: int
+
+    def apply(self, store: Any) -> None:
+        store.persist_agent_child_turns(self.run_id, self.turns)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _ReserveQuestionSettlementCommand(_StoreMutationCommand):
+    question_ids: frozenset[str]
+    turn: int
+
+    def apply(self, store: ConversationStore) -> None:
+        from ...protocol.types import Message, MessageRole, TextContent
+        from ._pending_prompts import PENDING_PROMPT_ID_METADATA
+
+        with store.pending_prompt_queue._lock():
+            fold = store._delivery_fold
+            rows = [
+                ("child_question_state", {**fold.child_questions[q].data, "settlement_turn": self.turn})
+                for q in self.question_ids
+            ]
+            # The single settlement turn must see the entire queued follow-up batch.
+            for prompt in store.pending_prompt_queue._pending_unlocked():
+                text = prompt.data["text"]
+                if prompt.id not in fold.prompt_messages:
+                    message = Message(MessageRole.USER, [TextContent(text)], metadata={
+                        "zeta.origin": prompt.data["origin"], PENDING_PROMPT_ID_METADATA: prompt.id,
+                    })
+                    rows.append(("message", {"message": message.to_dict()}))
+                rows.append(("pending_prompt_ack", {"prompt_id": prompt.id}))
+            store._append_many_unlocked(rows)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _ChildQuestionsCommand(_StoreMutationCommand):
+    rows: tuple[dict[str, Any], ...]
+
+    def apply(self, store: ConversationStore) -> None:
+        if not store.child_question_hold_enabled:
+            raise ValueError("child question state requires a newer home epoch")
+        store.append_many(("child_question_state", data) for data in self.rows)
+
+
+@dataclass(frozen=True, slots=True)
+class _ChildActivityCommand(_StoreMutationCommand):
+    state: str | None = None
+    turns: int | None = None
+
+    current_step: str | None = None
+
+    def apply(self, store: Any) -> None:
+        store.persist_child_activity(state=self.state, turns=self.turns, current_step=self.current_step)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _ChildSuspensionCommand(_StoreMutationCommand):
+    reason: str | None = None
+    activate: int | None = None
+    blocked: str | None = None
+
+    provider_retry: dict[str, str | int] | None = None
+    retry_progress: bool = False
+    retry_schedule: tuple[str, int] | None = None
+    activation_stopped: Callable[[], bool] | None = None
+
+    def apply(self, store: Any) -> Any:
+        return store.transition_agent_suspension(
+            reason=self.reason, activate=self.activate, blocked=self.blocked,
+            provider_retry=self.provider_retry, retry_progress=self.retry_progress, retry_schedule=self.retry_schedule,
+            activation_stopped=self.activation_stopped,
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _RepairChildInterruptionCommand(_StoreMutationCommand):
+    # A call id maps to a longer canceled text that says what recovery did with its process.
+    notes: Mapping[str, str] = dataclass_field(default_factory=dict)
+
+    def apply(self, store: Any) -> None:
+        from ...protocol.types import Message, MessageRole, TextContent
+        from ...runtime.approval_recovery import recover_store_approvals
+        from ..approval import canceled_result
+
+        pending = store.unresolved_tool_call_ids()
+        recover_store_approvals(store, store._storage_lease.observed_epoch)
+        for call_id in pending:
+            if store.tool_result(call_id) is None:
+                result = canceled_result(call_id, self.notes.get(call_id))
+                store.append_message(Message(
+                    MessageRole.TOOL_RESULT, [TextContent(result.content)], tool_result=result,
+                ))
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _CloseChildApprovalHistoryCommand(_StoreMutationCommand):
+    payload: dict[str, object]
+
+    def apply(self, store: Any) -> None:
+        store.append_approval_history_end_if_absent(self.payload)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _AppendChildRecoveredCommand(_StoreMutationCommand):
+    run_id: str
+    episode: int
+    path: str
+    description: str
+
+    suspension: dict | None = None
+
+    def apply(self, store: Any) -> Any:
+        return store.append_child_recovered(self.run_id, self.episode, path=self.path, description=self.description, suspension=self.suspension)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -388,6 +519,7 @@ class _FinishAgentLifecycleCommand(_StoreMutationCommand):
     killed_task_count: int | None
     killed_task_ids_truncated: bool | None
     canonical_receipt: bool
+    current_step: str | None = None
 
     def apply(self, store: Any) -> None:
         store.finish_agent_lifecycle(
@@ -398,6 +530,7 @@ class _FinishAgentLifecycleCommand(_StoreMutationCommand):
             killed_task_count=self.killed_task_count,
             killed_task_ids_truncated=self.killed_task_ids_truncated,
             canonical_receipt=self.canonical_receipt,
+            current_step=self.current_step,
         )
 
 
@@ -548,6 +681,7 @@ class _ResidentMutationBaseline:
     generation: int
     cursor: tuple[tuple[int, int, int] | None, int, int | None, bytes | None, bytes]
     patch: Mapping[str, object]
+    child_markers: Mapping[str, Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -556,6 +690,8 @@ class _SubmittedMutationOutcome:
     delta: CommittedDelta[Any] | None
     error: BaseException | None
     receipts: Any
+    # The durable writer's child-marker changes; the owner merges them per key.
+    child_markers: Mapping[str, Any] | None = None
 
 
 class _AsyncWriteLock(asyncio.Lock):
@@ -673,6 +809,11 @@ class AsyncDurableWritesMixin:
                 self._record_client_delivery_entries(entries)
         return entries
 
+    def _install_patch_fields(self: ConversationStore, delta: CommittedDelta[Any]) -> None:
+        for field, value in delta._resident_patch.values.items():
+            if getattr(self, field) == delta._resident_patch.expected[field]:
+                setattr(self, field, _copy_patch_value(field, value))
+
     def _install_committed_delta(
         self: ConversationStore, delta: CommittedDelta[Any]
     ) -> tuple[ConversationEntry, ...] | str:
@@ -681,11 +822,11 @@ class AsyncDurableWritesMixin:
             return ()
         entries_to_install = self._rebase_committed_entries(delta)
         if entries_to_install is None:
+            # The rows are resident and the owner's cursor is newer; the state fields still install.
+            self._install_patch_fields(delta)
             return ()
         entries = self._install_delta_entries(entries_to_install, delta)
-        for field, value in delta._resident_patch.values.items():
-            if getattr(self, field) == delta._resident_patch.expected[field]:
-                setattr(self, field, copy.deepcopy(value))
+        self._install_patch_fields(delta)
         cursor = delta.log_cursor
         self._entry_prefix_digest = cursor.entry_prefix_digest
         self._log_identity = cursor.identity
@@ -746,7 +887,7 @@ class AsyncDurableWritesMixin:
             committed_entries=(),
             entries_to_install=(),
             _resident_patch=_ResidentPatch(
-                {field: copy.deepcopy(getattr(writer, field)) for field in _PATCH_FIELDS},
+                {field: _copy_patch_value(field, getattr(writer, field)) for field in _PATCH_FIELDS},
                 baseline.patch,
                 replace_entries=True,
             ),
@@ -786,6 +927,7 @@ class AsyncDurableWritesMixin:
                     None,
                     PendingPromptWriterReloadedError(),
                     writer.take_persisted_appends(),
+                    writer._child_markers.take_changes(),
                 )
             generation = (
                 writer.conversation_generation
@@ -811,10 +953,18 @@ class AsyncDurableWritesMixin:
                 if prelude is None:
                     raise
                 return _SubmittedMutationOutcome(
-                    prelude, None, error, writer.take_persisted_appends()
+                    prelude,
+                    None,
+                    error,
+                    writer.take_persisted_appends(),
+                    writer._child_markers.take_changes(),
                 )
             return _SubmittedMutationOutcome(
-                prelude, delta, None, writer.take_persisted_appends()
+                prelude,
+                delta,
+                None,
+                writer.take_persisted_appends(),
+                writer._child_markers.take_changes(),
             )
         except (ConversationGenerationConflict, PendingPromptWriterReloadedError):
             raise
@@ -867,6 +1017,7 @@ class AsyncDurableWritesMixin:
         self: ConversationStore,
         command: ConversationMutation[Any],
         outcome: _SubmittedMutationOutcome,
+        baseline: _ResidentMutationBaseline,
     ) -> CommittedDelta[Any]:
         await self._before_committed_install()
         installed: list[tuple[ConversationEntry, ...] | str] = []
@@ -876,6 +1027,8 @@ class AsyncDurableWritesMixin:
                     installed.append(self._install_committed_delta(outcome.prelude))
                 if outcome.delta is not None:
                     installed.append(self._install_committed_delta(outcome.delta))
+                if outcome.child_markers:
+                    self._child_markers.install(outcome.child_markers, baseline.child_markers)
             self._accept_persisted_appends(outcome.receipts)
         if "reset" in installed:
             self._publish_entries_installed("reset")
@@ -916,13 +1069,14 @@ class AsyncDurableWritesMixin:
                 self._entry_prefix_digest,
             ),
             baseline_patch,
+            self._child_markers.baseline(),
         )
         return await _submit_durable_mutation(
             command,
             lambda cancellation: self._run_committed_mutation(
                 command, expected_generation, cancellation
             ),
-            lambda outcome: self._finish_submitted_mutation(command, outcome),
+            lambda outcome: self._finish_submitted_mutation(command, outcome, baseline),
             before_submit=self._before_mutation_submit,
             before_write=self._before_committed_mutation,
             worker_context=baseline,
@@ -1002,6 +1156,8 @@ class AsyncDurableWritesMixin:
         token_counter: Any,
         notification_selector: Any,
         notification_context: Any,
+        *,
+        ignore_prompts: bool = False,
     ) -> Any:
         return await self._commit_storage_command(
             _StageDeliveryRequestCommand(
@@ -1009,6 +1165,7 @@ class AsyncDurableWritesMixin:
                 token_counter=token_counter,
                 notification_selector=notification_selector,
                 notification_context=notification_context,
+                ignore_prompts=ignore_prompts,
             )
         )
 
@@ -1045,12 +1202,15 @@ class AsyncDurableWritesMixin:
         report: dict[str, object],
         notification_ids: frozenset[str],
         prompt_id: str | None,
+        *,
+        question_settlement: bool = False,
     ) -> Any:
         return await self._commit_storage_command(
             _AcceptExplicitFinishCommand(
                 report=report,
                 notification_ids=notification_ids,
                 prompt_id=prompt_id,
+                question_settlement=question_settlement,
             )
         )
 
@@ -1064,10 +1224,10 @@ class AsyncDurableWritesMixin:
         return await self._commit_storage_command(_TerminalTransitionCommand())
 
     async def mark_agent_canceled_async(
-        self: ConversationStore, parent_tool_call_id: str
+        self: ConversationStore, parent_tool_call_id: str, *, current_step: str
     ) -> None:
         await self._commit_storage_command(
-            _MarkAgentCanceledCommand(tool_call_id=parent_tool_call_id)
+            _MarkAgentCanceledCommand(tool_call_id=parent_tool_call_id, current_step=current_step)
         )
 
     async def idle_nudge_eligible(

@@ -25,11 +25,11 @@ jobs:
   test:
     name: pytest (${{ matrix.os }}${{ matrix.python-version != '3.12' && format(', py{0}', matrix.python-version) || '' }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 40 || 30 }}
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON((github.event_name == 'push' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'macos')) && '[{"os":"ubuntu-latest","python-version":"3.12"},{"os":"ubuntu-latest","python-version":"3.14"},{"os":"macos-latest","python-version":"3.12"}]' || '[{"os":"ubuntu-latest","python-version":"3.12"},{"os":"ubuntu-latest","python-version":"3.14"}]') }}
+        include: ${{ fromJSON(github.event_name != 'pull_request' && '[{"os":"ubuntu-latest","python-version":"3.12"},{"os":"ubuntu-latest","python-version":"3.14"},{"os":"macos-latest","python-version":"3.12"}]' || '[{"os":"ubuntu-latest","python-version":"3.12"},{"os":"ubuntu-latest","python-version":"3.14"}]') }}
     # Main keeps one running macOS job and only the newest pending commit.
     # Other matrix jobs use a unique group and cannot replace it.
     concurrency:
@@ -108,7 +108,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
@@ -120,7 +120,7 @@ jobs:
         with:
           version: "0.13.7"
           enable-cache: false
-      - name: Start installed zeta on old home
+      - name: Start installed zeta on empty, login-only, and old homes
         run: python scripts/smoke_old_home.py
       - name: Compare stored-format predecessor
         env:

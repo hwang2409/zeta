@@ -4,19 +4,31 @@ import ast
 import json
 import re
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
+from tests.support.login import isolated_logins
 from tests.support.serve_contract import ServeContract
 from zeta.core.slash import create_slash_registry
+from zeta.project_registry import ProjectRegistry
+from zeta.server.handlers.projects import ProjectRequests
+from zeta.server.handlers.registry import RESOLVE, Resolve
+from zeta.server.handlers.resources import FAMILIES
+from zeta.server.handlers.resources._mcp_auth import MCPAuth
 from zeta.server.protocol import (
+    Access,
     ErrorDescriptor,
     EventDescriptor,
     FrameCodec,
     MethodDescriptor,
+    ProtocolError,
     SlashErrorCodeDescriptor,
     SlashResultKindDescriptor,
+    served_methods,
 )
+from zeta.server.resource_protocol import collect_families
 from zeta.skills import SkillCatalog
 
 ROOT = Path(__file__).parents[1]
@@ -78,15 +90,233 @@ def _documented_slash_error_codes(document: str) -> set[str]:
 def test_method_registry_matches_documented_table() -> None:
     document = PROTOCOL_DOC.read_text(encoding="utf-8")
     section = _section(document, "## method table", "## common JSON-RPC shapes")
-    rows = re.findall(
-        r"^\| `([^`]+)` \| `([^`]+)` \| `([^`]+)` \| `([^`]+)` \|$",
-        section,
-        re.MULTILINE,
+    rows = re.compile(r"^\| `([^`]+)` \| `([^`]+)` \| `([^`]+)` \| `([^`]+)` \|$", re.MULTILINE)
+    legacy = rows.findall(section)
+    families = rows.findall(_section(document, "## resource families", "## errors"))
+    expected = [(item.wire, item.since or "1.0", item.feature or "none", item.access.value) for item in served_methods()]
+    assert legacy == expected[:len(legacy)]
+    assert sorted(legacy + families) == sorted(expected), "document each resource method in its own family section"
+
+
+
+# Each key is either a legacy method or feature:method for a resource method.
+_EXPECTED_OWNERSHIP = {
+    Resolve.OWNED: """
+        new_session resume send steer delete_session send_images slash_list account_list
+        account_logout account_refresh account_switch login_start login_cancel run_work_list
+        child_run_send
+        account_list_idle_v1:account_list account_list_idle_v1:login_start
+        child_run_control_v1:child_run_spawn child_run_control_v1:child_run_cancel
+        home_settings_v1:home_settings_update library_write_v1:skill_write
+        library_write_v1:skill_delete library_write_v1:agent_profile_write
+        library_write_v1:agent_profile_delete
+        mcp_management_v1:mcp_server_add mcp_management_v1:mcp_server_remove
+        mcp_management_v1:mcp_server_set_enabled mcp_management_v1:mcp_server_set_trusted
+        mcp_management_v1:mcp_server_test mcp_management_v1:mcp_auth_start
+        mcp_management_v1:mcp_auth_cancel mcp_management_v1:mcp_auth_logout
+        project_writes_v1:project_memory_update project_writes_v1:project_inbox_send
+        project_init_v1:project_init
+    """,
+    Resolve.OBSERVER_VIEW: """
+        status content_read model_catalog session_settings delivery_status session_grants
+        library_read_v1:skill_catalog library_read_v1:skill_read
+        library_read_v1:agent_profile_catalog library_read_v1:agent_profile_read
+        mcp_management_v1:mcp_server_list session_history_read_v1:session_history_read
+    """,
+    Resolve.SELECTED: """
+        session_tree session_history session_history_and_subscribe
+        child_run_history child_run_events path_complete child_run_list
+    """,
+    Resolve.OWNED_FIRST: """
+        approve deny abort rename_session repair_transcript switch_branch
+        fork_message set_settings set_compaction slash_run set_turn_context
+        clear_steering revoke_session_grants background_task_cancel
+        mcp_refresh_tools
+    """,
+    Resolve.NONE: """
+        list_sessions login_status login_providers ping list_projects
+        project_show project_memory_log project_inbox state_sessions
+        state_session state_agents state_background_tasks state_catalog
+        state_projects state_memory state_memory_detail state_inbox
+        state_inbox_detail state_attention state_settings state_accounts
+        state_storage state_retention telemetry_status telemetry_sessions
+        telemetry_trace telemetry_overview telemetry_models telemetry_tools
+        telemetry_errors telemetry_series telemetry_agent_tree
+        agent_run_catalog_v1:agent_run_catalog home_settings_v1:home_settings_get
+        mcp_management_v1:mcp_auth_status
+    """,
+}
+
+
+def test_request_ownership_is_exhaustive() -> None:
+    expected = [
+        (key, policy)
+        for policy, methods in _EXPECTED_OWNERSHIP.items()
+        for key in methods.split()
+    ]
+    actual = {
+        key.wire if isinstance(key, MethodDescriptor) else ":".join(key): policy
+        for key, policy in RESOLVE.items()
+    }
+    assert len(expected) == len(dict(expected)), "each method must have exactly one owner"
+    assert actual == dict(expected)
+    assert MethodDescriptor.PROJECT_INBOX.access is Access.CONTROLLER_READ
+
+    server_root = PROTOCOL_MODULE.parent
+    sources = {path.relative_to(server_root).as_posix(): ast.parse(path.read_text())
+               for path in server_root.rglob("*.py")}
+    accesses = {"attached": [], "selected": []}
+
+    def scan(node, path, scope=()):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            scope = (*scope, node.name)
+        if isinstance(node, ast.Attribute) and node.attr in accesses and (
+            isinstance(node.value, ast.Attribute) and node.value.attr == "controllers"
+        ):
+            accesses[node.attr].append((path, ".".join(scope)))
+        for child in ast.iter_child_nodes(node):
+            scan(child, path, scope)
+
+    for path, tree in sources.items():
+        scan(tree, path)
+    assert sorted(accesses["attached"]) == sorted([
+        ("server.py", "ZetaServer.controls"),  # legacy attached + parked iteration
+        ("server.py", "ZetaServer.new_pair"),  # legacy path without an explicit source
+        ("server.py", "ZetaServer.attach"),  # legacy attached/parked swap
+        ("server.py", "ZetaServer.start"),  # bootstrap project registry probe
+        ("server.py", "ZetaServer.start"),  # bootstrap launch scope capture
+    ])
+    assert sorted(accesses["selected"]) == sorted([
+        ("connections.py", "ConnectionRegistry.read_tree"),  # session_tree
+        ("connections.py", "ConnectionRegistry.read_history"),  # session_history
+        ("session_replay/__init__.py", "join_history_and_subscribe"),
+        ("connections.py", "ConnectionRegistry.read_child_run_history"),
+        ("handlers/registry.py", "child_run_events"),
+        ("handlers/registry.py", "path_complete"),
+        ("handlers/registry.py", "child_run_list"),
+    ])
+    client = next(node for node in sources["server.py"].body
+                  if isinstance(node, ast.ClassDef) and node.name == "_Client")
+    assert not any(isinstance(node, ast.Attribute) and node.attr == "projects"
+                   and isinstance(node.value, ast.Name) and node.value.id == "self"
+                   for node in ast.walk(client))
+    assert not any(isinstance(node, ast.Attribute) and node.attr in {"runtime", "codec"}
+                   for node in ast.walk(sources["handlers/projects.py"]))
+
+
+_REVISION = "0" * 64
+_MCP_OWNER = "zeta.mcp.management.MCPManagementService"
+# Valid inputs and the owner entry point each registered method must reach.
+_OWNER_FAILURE_CASES = {
+    "home_settings_get": ("zeta.config.home_settings.get", {}),
+    "home_settings_update": ("zeta.config.home_settings.update", {
+        "expected_revision": f"sha256:{_REVISION}", "changes": {"telemetry": {"enabled": True}},
+    }),
+    "agent_run_catalog": ("zeta.server.handlers.resources._agent_run_catalog.read_page", {}),
+    "child_run_spawn": ("zeta.agent.runner.spawn_child", {
+        "session_id": "test-session", "agent_type": "worker", "task": "test task",
+    }),
+    "child_run_cancel": ("zeta.agent.child_run_owner.cancel_child_run", {
+        "session_id": "test-session", "run_id": "test-run",
+    }),
+    "skill_catalog": ("zeta.skills.catalog.discover_session_skills", {}),
+    "skill_read": ("zeta.skills.catalog.discover_session_skills", {"name": "test", "scope": "effective"}),
+    "agent_profile_catalog": ("zeta.skills.agent_catalog.discover_session_agents", {}),
+    "agent_profile_read": (
+        "zeta.skills.agent_catalog.discover_session_agents", {"name": "test", "scope": "effective"},
+    ),
+    "skill_write": ("zeta.skills.resource_store.write", {"name": "test", "scope": "home", "mutation": {"document": "x"}}),
+    "skill_delete": ("zeta.skills.resource_store.delete", {"name": "test", "scope": "home", "revision": _REVISION}),
+    "agent_profile_write": (
+        "zeta.skills.resource_store.write", {"name": "test", "scope": "project", "mutation": {"document": "x"}},
+    ),
+    "agent_profile_delete": (
+        "zeta.skills.resource_store.delete", {"name": "test", "scope": "project", "revision": _REVISION},
+    ),
+    "project_init": ("zeta.project_registry.ProjectRegistry.find_for_directory", {"directory": "/tmp"}),
+    "session_history_read": ("zeta.server.handlers.resources.session_read._read", {"session_id": "other-session"}),
+    "mcp_server_list": (f"{_MCP_OWNER}.read_disk", {}),
+    "mcp_server_add": (f"{_MCP_OWNER}.add", {
+        "revision": _REVISION, "mutation": {"name": "test", "scope": "user", "command": "test"},
+    }),
+    "mcp_server_remove": (f"{_MCP_OWNER}.remove", {
+        "revision": _REVISION, "mutation": {"name": "test", "scope": "user"},
+    }),
+    "mcp_server_set_enabled": (f"{_MCP_OWNER}.set_enabled", {
+        "revision": _REVISION, "mutation": {"name": "test", "scope": "user", "enabled": False},
+    }),
+    "mcp_server_set_trusted": (f"{_MCP_OWNER}.set_trusted", {
+        "revision": _REVISION, "mutation": {"name": "test", "trusted": True},
+    }),
+    "mcp_server_test": (f"{_MCP_OWNER}.test", {"name": "test"}),
+    "mcp_auth_start": (f"{_MCP_OWNER}.connectable_target", {"name": "test"}),
+    "mcp_auth_status": ("zeta.server.handlers.resources._mcp_auth.MCPAuth.status", {"name": "test"}),
+    "mcp_auth_cancel": ("zeta.server.handlers.resources._mcp_auth.MCPAuth.cancel", {"name": "test"}),
+    "mcp_auth_logout": (f"{_MCP_OWNER}.logout", {"name": "test"}),
+    "account_list": ("zeta.accounts.AccountStore.catalog_snapshot", {}),
+    "login_start": ("zeta.server.login.Logins.login_start", {"provider": "claude"}),
+    "project_memory_update": ("zeta.project_registry.ProjectRegistry.show_project", {
+        "project_id": "test-project", "revision": _REVISION,
+        "mutation": {"format": 1, "op": "set", "file": "brief.md", "content": "test"},
+    }),
+    "project_inbox_send": ("zeta.project_registry.ProjectRegistry.show_project", {
+        "project_id": "test-project",
+        "mutation": {"kind": "question", "title": "test", "body": "test", "delivery_id": "test-delivery"},
+    }),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", [method.wire for family in FAMILIES for method in family.METHODS])
+async def test_collected_resource_handler_closes_unexpected_errors(method: str, tmp_path: Path) -> None:
+    assert method in _OWNER_FAILURE_CASES, f"add an owner failure case for {method}"
+    target, params = _OWNER_FAILURE_CASES[method]
+    handler = next(descriptor.handler for descriptor in collect_families() if descriptor.wire == method)
+
+    async def run_blocking(call):
+        return call()
+
+    async def run_read(_client, call, _controller, *, fence):
+        return await run_blocking(call)
+
+    registry = ProjectRegistry.for_state_read(tmp_path / "projects", 0)
+    manager = SimpleNamespace(project_registry=registry)
+    client = SimpleNamespace(
+        features=frozenset(),
+        connections=SimpleNamespace(run_blocking=run_blocking, run_read=run_read),
+        logins=isolated_logins(tmp_path),
+        mcp_auth_owner=None,
+        server=SimpleNamespace(
+            home=tmp_path, _mcp_auth=MCPAuth(),
+            projects=ProjectRequests(home=tmp_path, manager=manager, registry=registry),
+        ),
     )
-    assert rows == [
-        (item.wire, item.since or "1.0", item.feature or "none", item.access.value)
-        for item in MethodDescriptor
-    ], "document every method in descriptor order"
+    controller = SimpleNamespace(
+        runtime=SimpleNamespace(
+            opened=SimpleNamespace(metadata=SimpleNamespace(project_id="test-project", cwd=tmp_path)),
+            project_dir=tmp_path, session_id="test-session", attachment_generation=0,
+            manager=manager,
+            loop=SimpleNamespace(_mcp_project_dir_value=tmp_path, tool_registry=None),
+        ),
+        control=SimpleNamespace(
+            _reject_if_unhealthy=lambda: None,
+            client_turn_detached=lambda: False,
+            state_change_busy=lambda: False,
+        ),
+    )
+    failure = RuntimeError("unexpected test exception at /private/test-config with test-secret-canary")
+    with patch(target, side_effect=failure) as owner:
+        with pytest.raises(ProtocolError) as caught:
+            await handler(client, 7, params, controller)
+        # test-contract: seam prove the injected failure came from the owner, not adapter setup
+        assert owner.call_count == 1, f"{method} did not reach its owner"
+
+    error = caught.value
+    assert json.loads(FrameCodec().error_response(7, error.descriptor, error.message, error.data)) == {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "error": {"code": -32000, "message": "unexpected server or storage failure"},
+    }, f"{method} must return the fixed internal error for unexpected owner failures"
 
 
 @pytest.mark.asyncio
@@ -208,7 +438,9 @@ async def test_every_observer_request_has_transport_parity(
             "controller-catalog", "model_catalog"
         )
         assert catalog["result"] == controller_catalog["result"]
-        settings = await observer.request("observer-settings", "session_settings")
+        settings = await observer.request(
+            "observer-settings", "session_settings", {"session_id": session_id}
+        )
         assert settings["result"] == {
             "model": "gpt-5.6-luna",
             "approval_mode": "ask",
@@ -642,9 +874,13 @@ class _RawFrameBypassVisitor(ast.NodeVisitor):
             self._add(node, "descriptor data owns the structured error code")
 
     def _check_event_call(self, node: ast.Call, name: str | None) -> None:
-        if name not in {"notification", "publish_controller", "_notify"}:
+        if name in {"publish_session", "publish_session_event", "publish_connection"}:
+            position = 1
+        elif name in {"notification", "publish_global", "_notify"}:
+            position = 0
+        else:
             return
-        event = _call_argument(node, 0, "event")
+        event = _call_argument(node, position, "event")
         valid = (
             _event_descriptor_expression(event)
             or isinstance(event, ast.Starred)
@@ -888,7 +1124,7 @@ class _DispatchMappingVisitor(ast.NodeVisitor):
 
 
 def _dispatch_mapping_bypasses(sources: dict[Path, str]) -> list[str]:
-    wires = {item.wire for item in MethodDescriptor}
+    wires = {item.wire for item in served_methods()}
     violations: list[str] = []
     for path, source in sources.items():
         tree = ast.parse(source)
@@ -935,9 +1171,28 @@ def test_one_table_is_the_only_serve_method_dispatch_authority() -> None:
         and node.target.id == "HANDLERS"
     )
     assert isinstance(handlers, ast.Dict)
-    assert len(handlers.keys) == len(MethodDescriptor)
+    names = """
+        LIST_SESSIONS NEW_SESSION RESUME SEND STEER APPROVE DENY ABORT STATUS RENAME_SESSION
+        DELETE_SESSION REPAIR_TRANSCRIPT SESSION_TREE SESSION_HISTORY SESSION_HISTORY_AND_SUBSCRIBE
+        CHILD_RUN_HISTORY CHILD_RUN_EVENTS CONTENT_READ SWITCH_BRANCH FORK_MESSAGE MODEL_CATALOG
+        SESSION_SETTINGS SET_SETTINGS SET_COMPACTION SEND_IMAGES PATH_COMPLETE SLASH_LIST SLASH_RUN
+        ACCOUNT_LIST ACCOUNT_LOGOUT ACCOUNT_REFRESH ACCOUNT_SWITCH LOGIN_START LOGIN_STATUS
+        LOGIN_CANCEL LOGIN_PROVIDERS PING SET_TURN_CONTEXT LIST_PROJECTS PROJECT_SHOW
+        PROJECT_MEMORY_LOG PROJECT_INBOX CLEAR_STEERING DELIVERY_STATUS SESSION_GRANTS
+        REVOKE_SESSION_GRANTS RUN_WORK_LIST BACKGROUND_TASK_CANCEL CHILD_RUN_LIST CHILD_RUN_SEND
+        MCP_REFRESH_TOOLS STATE_SESSIONS STATE_SESSION STATE_AGENTS STATE_BACKGROUND_TASKS
+        STATE_CATALOG STATE_PROJECTS STATE_MEMORY STATE_MEMORY_DETAIL STATE_INBOX STATE_INBOX_DETAIL
+        STATE_ATTENTION STATE_SETTINGS STATE_ACCOUNTS STATE_STORAGE STATE_RETENTION TELEMETRY_STATUS
+        TELEMETRY_SESSIONS TELEMETRY_TRACE TELEMETRY_OVERVIEW TELEMETRY_MODELS TELEMETRY_TOOLS
+        TELEMETRY_ERRORS TELEMETRY_SERIES TELEMETRY_AGENT_TREE
+    """
+    legacy = frozenset(names.split())
+    message = "add new methods through src/zeta/server/resource_protocol.py and handlers/resources/, not the legacy registry"
+    assert {item.name for item in MethodDescriptor} == legacy, message
+    assert {ast.unparse(key).removeprefix("MethodDescriptor.") for key in handlers.keys} == legacy, message
+    assert len(handlers.keys) == len(legacy), message
     assert all(isinstance(value, ast.Name) for value in handlers.values)
-    assert len({value.id for value in handlers.values}) == len(MethodDescriptor)
+    assert len({value.id for value in handlers.values}) == len(legacy)
     assert not (
         violations := _dispatch_mapping_bypasses(_server_sources())
     ), "\n".join(violations)
@@ -995,6 +1250,15 @@ def test_static_gate_rejects_committed_bypass_mutations(source: str) -> None:
 
 
 STRUCTURED_ERROR_FIXTURES = (
+    (
+        ErrorDescriptor.SESSION_CONTROLLED,
+        "the requested session is controlled by another client; the connection stays open",
+        {
+            "session_id": "s1",
+            "holder": {"client_version": "1.4", "connected_for_ms": 12000},
+        },
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32014,"message":"the requested session is controlled by another client; the connection stays open","data":{"code":"session_controlled","session_id":"s1","holder":{"client_version":"1.4","connected_for_ms":12000}}}}\n',
+    ),
     (
         ErrorDescriptor.STALE_EVENT_SEQUENCE,
         "replay continuity was invalidated",
@@ -1133,6 +1397,102 @@ STRUCTURED_ERROR_FIXTURES = (
         {"home_epoch": 2, "required_epoch": 4},
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32013,"message":"transcript repair needs the stored-format upgrade (home epoch 2, needs 4)","data":{"code":"transcript_repair_requires_upgrade","home_epoch":2,"required_epoch":4}}}\n',
     ),
+    (
+        ErrorDescriptor.INVALID_TELEMETRY_PARAMS,
+        "invalid params",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"invalid params","data":{"code":"invalid_params"}}}\n',
+    ),
+    (
+        ErrorDescriptor.INVALID_STATE_PARAMS,
+        "invalid params",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"invalid params","data":{"code":"invalid_params"}}}\n',
+    ),
+    (
+        ErrorDescriptor.STATE_READ_UNAVAILABLE,
+        "state unavailable",
+        {"retryable": True},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"state unavailable","data":{"code":"state_unavailable","retryable":true}}}\n',
+    ),
+    (
+        ErrorDescriptor.CORRUPT_STATE,
+        "stored state is invalid",
+        {"resource": "storage-format.json"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32000,"message":"stored state is invalid","data":{"code":"corrupt_state","resource":"storage-format.json"}}}\n',
+    ),
+    (
+        ErrorDescriptor.STALE_STATE_SNAPSHOT,
+        "snapshot changed; retry",
+        {"retryable": True},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32009,"message":"snapshot changed; retry","data":{"code":"stale_state_snapshot","retryable":true}}}\n',
+    ),
+    (
+        ErrorDescriptor.TRACE_NOT_FOUND,
+        "resource not found",
+        {"id": "00112233445566778899aabbccddeeff"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"resource not found","data":{"code":"trace_not_found","id":"00112233445566778899aabbccddeeff"}}}\n',
+    ),
+    (
+        ErrorDescriptor.TELEMETRY_OFF,
+        "state unavailable",
+        {"retryable": True},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"state unavailable","data":{"code":"telemetry_off","retryable":true}}}\n',
+    ),
+    (
+        ErrorDescriptor.TELEMETRY_SCHEMA_MISMATCH,
+        "telemetry schema is unsupported",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32000,"message":"telemetry schema is unsupported","data":{"code":"telemetry_schema_mismatch"}}}\n',
+    ),
+    (
+        ErrorDescriptor.RESULT_TOO_LARGE,
+        "result exceeds frame limit",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32007,"message":"result exceeds frame limit","data":{"code":"result_too_large"}}}\n',
+    ),
+    (
+        ErrorDescriptor.RESOURCE_BUSY,
+        "another process is writing this resource",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32004,"message":"another process is writing this resource","data":{"code":"operation_busy"}}}\n',
+    ),
+    (
+        ErrorDescriptor.CUSTOM_HOME_SETTING,
+        "the setting has a custom value that serve does not change",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"the setting has a custom value that serve does not change","data":{"code":"custom_home_setting"}}}\n',
+    ),
+    (
+        ErrorDescriptor.STALE_REVISION,
+        "settings.toml changed since the given revision",
+        {"current_revision": "sha256:" + "0" * 64},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32009,"message":"settings.toml changed since the given revision","data":{"code":"stale_revision","current_revision":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}}}\n',
+    ),
+    (
+        ErrorDescriptor.SETTINGS_BUSY,
+        "another zeta process is writing settings.toml",
+        {"retryable": True},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32009,"message":"another zeta process is writing settings.toml","data":{"code":"settings_busy","retryable":true}}}\n',
+    ),
+    (
+        ErrorDescriptor.SETTINGS_MALFORMED,
+        "settings.toml does not parse or validate",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32000,"message":"settings.toml does not parse or validate","data":{"code":"settings_malformed"}}}\n',
+    ),
+    (
+        ErrorDescriptor.SETTINGS_UNSAFE,
+        "settings.toml is a link or not a regular, unshared file",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32000,"message":"settings.toml is a link or not a regular, unshared file","data":{"code":"settings_unsafe"}}}\n',
+    ),
+    (
+        ErrorDescriptor.TELEMETRY_UNAVAILABLE,
+        "telemetry cannot start in this zeta install or environment",
+        {"detail": "OpenTelemetry support is not installed; install zeta[otel]"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"telemetry cannot start in this zeta install or environment","data":{"code":"telemetry_unavailable","detail":"OpenTelemetry support is not installed; install zeta[otel]"}}}\n',
+    ),
 )
 
 
@@ -1262,7 +1622,7 @@ async def test_session_settings_telemetry_is_negotiated_on_every_reply(
                 "set_settings",
                 {"session_id": session_id, "model": "gpt-5.6-luna", "approval_mode": "ask"},
             ),
-            await observer.request_raw("observe", "session_settings"),
+            await observer.request_raw("observe", "session_settings", {"session_id": session_id}),
         ]
     finally:
         await contract.close()

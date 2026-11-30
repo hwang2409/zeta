@@ -26,6 +26,7 @@ from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
 from websockets.protocol import State
 
+from ..locking import open_created
 from .protocol import MAX_FRAME_BYTES
 
 if TYPE_CHECKING:
@@ -244,7 +245,10 @@ class WebSocketConnection:
         if self._pending is None:
             return
         payload, self._pending = self._pending, None
-        await self._connection.send(payload, text=True)
+        try:
+            await self._connection.send(payload, text=True)
+        except ConnectionClosed as exc:
+            raise BrokenPipeError("WebSocket peer closed") from exc
 
     def close(self) -> None:
         if self._close_task is None:
@@ -311,7 +315,7 @@ def acquire_connection_lock(path: Path, secure_parent: bool = True) -> int:
     parent_fd = _prepare_parent(path, secure_parent=secure_parent)
     fd = -1
     try:
-        fd = os.open(
+        fd = open_created(
             path.name,
             os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
             0o600,

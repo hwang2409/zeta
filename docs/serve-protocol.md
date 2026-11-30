@@ -12,16 +12,24 @@ newline. Messages are limited to 1 MiB on every transport.
 - `1.1` adds the session extensions and optional feature negotiation below.
 - `1.0` is the legacy base protocol.
 
-The server accepts one controller plus up to eight negotiated read-only
-observers. A second controller or ninth observer receives a JSON-RPC error with
-code `-32001`, then closes. The limits are shared by all enabled transports.
+In legacy mode the server accepts one controller plus up to eight negotiated
+read-only observers. A second controller or ninth observer receives `-32001`
+during `hello`, then the connection closes. Clients that negotiate
+[`multi_controller`](#multi_controller) use the limits below. All transport
+listeners share the same limits.
 The server uses a Unix socket by default: `$ZETA_HOME/run/serve.sock`.
 `zeta serve --socket PATH` selects another Unix socket. `zeta serve --port N`
 selects `127.0.0.1:N`. `zeta serve --approval-reconnect-grace SECONDS` sets the
-negotiated approval and turn reconnect grace and defaults to `90`. Set
+negotiated approval and turn reconnect grace, and the idle
+multi-controller grace, and defaults to `90`. Set
 `ZETA_ACCOUNT_HOME` to an absolute directory when
 served sessions must use a shared provider account store while all other state
 remains under `ZETA_HOME`.
+
+On shutdown, serve stops accepting requests and cancels outstanding reads.
+It drops queued reads and discards late results from detached snapshot reads.
+It waits for reads that still use a live session, then settles approvals before
+closing the session runtime. Client transports and listeners close last.
 
 ### WebSocket transport
 
@@ -118,6 +126,141 @@ receives no echo uses no feature. A `features` value that is not an array of
 strings returns `-32602` and closes the connection. A 1.0 negotiation ignores
 `features`.
 
+### `multi_controller`
+
+A protocol 1.1 or 1.2 client requests `multi_controller` in `hello.features`.
+The server echoes it in `result.capabilities.features`. Use multi-controller
+mode only after that echo. Controllers that do not negotiate it use the
+exclusive legacy slot. Legacy and multi-controller modes cannot mix; a
+controller `hello` for the other mode returns `-32001` and closes the connection.
+A fresh multi-controller `hello` is admitted during reconnect grace; exact
+session reclaim still requires the matching session id (see issue #1586).
+
+Each controller can attach to at most one session, and each session has at most
+one controller. There is no automatic or forced handoff. Another connection
+cannot take a session that a connected controller holds, attached or parked.
+A `hello` that passes controller admission and names that session, or a
+`resume` targeting it (with or without `resume_attach`), returns `-32014`
+with `data.code: "session_controlled"` and `data.session_id` set to the resolved
+session id. The connection stays open.
+If `hello` returns `session_controlled`, send another `hello` before sending
+other requests.
+If present, `data.holder` contains only bounded client version and connection
+duration (`client_version` and `connected_for_ms`), never credentials,
+addresses, cwd, or bindings.
+
+A disconnected legacy controller holds legacy mode only while an approval or
+protected turn is in reconnect grace. That grace uses the existing approval
+reconnect deadline and ends on reclaim, settlement, or server shutdown. A
+legacy disconnect without live grace leaves the mode empty. An idle legacy
+session remains resident: a returning legacy controller reattaches as before,
+while a negotiated controller starts without a session and can explicitly
+resume the resident session. Once acquired by multi, it is no longer the
+legacy default, including after the multi record closes.
+
+A session has at most one resident record. In multi-controller mode, `resume`
+of a resident session that the connection may take (no controller holds it, or
+this connection does) takes that record instead of opening a second one. Without
+`resume_attach`, it returns `-32004` while that session has a busy turn. A
+resident session whose approval storage failed is closed first, and `resume`
+opens it again from disk; when it was parked, its controller gets
+`parked_session_changed` with `state: "closed"` first. While the taken session
+holds no work, `resume` may change its `mcp_bindings` (servers and headers), as a
+reopen does; while it holds work, the rules of attaching to a live turn apply.
+
+A session swap (`new_session`, or `resume` of another session) is not a
+disconnect. With `session_park`, a session that holds work parks as in legacy
+mode; its approvals, turn, MCP bindings, and host commands stay as they are, and
+no reconnect deadline runs while the controller stays connected. A session whose
+approval storage failed, or one of the session id being resumed, closes instead
+(its turn ends with reason `disconnect`); it never parks. Without
+`session_park`, the swap returns `-32004` while the attached session has a busy
+turn, and that turn keeps running. Otherwise the session closes, as a legacy
+swap replaces it in place: its background children and background tasks stop,
+and a pending approval of a child is terminated.
+
+The limits are fixed, not settings:
+
+- Sixteen multi controllers may hold sessions. A multi controller that has not
+  attached to a session does not count toward this limit. The seventeenth
+  session-holding controller `hello` gets `-32001` and closes.
+- Twenty resident records bound total loaded records for the serve: 16 session
+  holders, one sessionless record, and three records of room for parked, grace,
+  or closing records across all connections; a fifth tab that parks 3 chats hits
+  `-32004` with `data.reason: "resident_limit"`.
+- Eight pending or active observer subscriptions per session, including child
+  streams for that session: the ninth join gets `-32001` and the connection
+  stays open. An observer with no subscription does not count toward a session.
+- Three parked or closing sessions per connection: only a swap that parks the
+  outgoing session counts; one that parks a fourth gets `-32004` with
+  `data.reason: "parked_limit"`. A swap that closes the outgoing session, or
+  switches to one of the connection's parked sessions, never gets this error.
+  Its `data.parked` list contains only sessions charged to that connection.
+- 32 physical connections across all transports, including connections that
+  have not sent `hello`. This replaces the previous limit of 10 for all clients;
+  legacy role limits and refusal behavior are unchanged. The 33rd connection
+  closes without a JSON-RPC response.
+
+In multi-controller mode, a controller may join another controller's session with
+`session_history_and_subscribe`. This gives the joining controller read history
+and live events for that session, but does not attach it or allow it to `send`
+or `steer`; those operations still require the controller's own attached session.
+An observer's `session_history_and_subscribe` join selects the session used by `status`, `content_read`, `model_catalog`,
+`session_settings`, `delivery_status`, `session_grants`, `skill_catalog`,
+`skill_read`, `agent_profile_catalog`, `agent_profile_read`, `mcp_server_list`,
+and `session_history_read`. Without a live view, those methods return
+`-32003` (`session is not active`); they do not fall back to another session.
+`session_history_read` still pages another session in the selected session's
+project. `delivery_status` returns `unknown` for a valid delivery ID because
+observers cannot send deliveries. `mcp_server_list` uses the selected project's
+redacted disk configuration, not the controller's live MCP mount or headers.
+Legacy observer reads and the observer write restrictions are unchanged.
+
+`status.parked_sessions` and `parked_session_changed` are scoped to the owning
+connection. Closing records count against capacity until cleanup settles.
+
+When a multi controller disconnects, each session that connection holds,
+including every parked session, keeps its own reconnect grace. While in grace, a resident
+session can be reclaimed in place only by `hello` with its exact `session_id`
+or by `resume` with `resume_attach` negotiated and that exact id. Any
+controller that presents the exact id this way reclaims it, not only the one
+that disconnected: the server has no client identity, and the trust model is
+the same local user. Existing binding and approval checks still apply. Plain
+`resume` (without `resume_attach`), or `resume` by a prefix that resolves to a
+grace session, returns `session_controlled` and leaves the connection open.
+After grace expires and cleanup settles, normal `resume` can reopen the
+session from disk.
+
+Reclaiming or settling one session does not end another session's grace. An
+unattached controller does not infer a target from someone else's grace. If
+no controllers are connected and only grace or cleanup keeps multi-controller
+mode active, a multi-controller `hello` is admitted as usual, up to the
+controller limit; it takes a grace session only by naming its exact id.
+Legacy controller `hello` is refused until the multi-controller mode clears,
+including while its grace or closing records remain.
+
+An idle session still reserves capacity while detached. Its grace is bounded
+by `approval_reconnect_grace` (`--approval-reconnect-grace`, default 90 seconds)
+from disconnect; zero starts retirement without an idle grace window. For a
+parked session the work deadline also starts at disconnect, not at the swap.
+Expired records release capacity only after cleanup settles.
+
+Each connection retains at most 256 output frames or 4 MiB. Overflow affects
+only that connection: the server attempts to send the typed `-32011` error
+before closing it and aborts a blocked transport at the 1-second overflow
+deadline. See [read-only observers](#read-only-observers) for the error messages.
+
+On shutdown the server first stops admitting connections and resolving sessions
+for new work. It drains controller, observer, unattached, parked, closing,
+grace, and setup state, including request cleanup transferred from disconnected
+clients. Cleanup failure or cancellation does not skip later cleanup. Listeners
+close and the Unix socket path and WebSocket discovery are removed last.
+Repeated close is idempotent; there is no new shutdown notice.
+
+Only processes running the new code can advertise this capability. Restart
+existing Zeta sessions, their child processes, and `zeta serve` processes to pick
+up the new code.
+
 `model_catalog`, `session_settings`, `set_settings`, and `send_images` are
 request methods listed in hello `capabilities.requests`, not feature names in
 `capabilities.features`; clients detect them there.
@@ -189,7 +332,7 @@ feature. Observer connections receive only methods with `read` access.
 | `list_projects` | `1.1` | `projects` | `controller_read` |
 | `project_show` | `1.1` | `projects` | `controller_read` |
 | `project_memory_log` | `1.1` | `projects` | `controller_read` |
-| `project_inbox` | `1.1` | `projects` | `controller_write` |
+| `project_inbox` | `1.1` | `projects` | `controller_read` |
 | `clear_steering` | `1.0` | `abort_scope` | `session_mutation` |
 | `delivery_status` | `1.0` | `delivery_id` | `read` |
 | `session_grants` | `1.1` | `session_grants` | `read` |
@@ -199,6 +342,30 @@ feature. Observer connections receive only methods with `read` access.
 | `child_run_list` | `1.0` | `child_runs` | `read` |
 | `child_run_send` | `1.0` | `child_runs` | `controller_write` |
 | `mcp_refresh_tools` | `1.0` | `mcp_refresh_tools` | `session_mutation` |
+| `state_sessions` | `1.0` | `state_read_v1` | `read` |
+| `state_session` | `1.0` | `state_read_v1` | `read` |
+| `state_agents` | `1.0` | `state_read_v1` | `read` |
+| `state_background_tasks` | `1.0` | `state_read_v1` | `read` |
+| `state_catalog` | `1.0` | `state_read_v1` | `read` |
+| `state_projects` | `1.0` | `state_read_v1` | `read` |
+| `state_memory` | `1.0` | `state_read_v1` | `read` |
+| `state_memory_detail` | `1.0` | `state_read_v1` | `controller_read` |
+| `state_inbox` | `1.0` | `state_read_v1` | `read` |
+| `state_inbox_detail` | `1.0` | `state_read_v1` | `controller_read` |
+| `state_attention` | `1.0` | `state_read_v1` | `read` |
+| `state_settings` | `1.0` | `state_read_v1` | `read` |
+| `state_accounts` | `1.0` | `state_read_v1` | `read` |
+| `state_storage` | `1.0` | `state_read_v1` | `read` |
+| `state_retention` | `1.0` | `state_read_v1` | `read` |
+| `telemetry_status` | `1.0` | `telemetry_read_v1` | `read` |
+| `telemetry_sessions` | `1.0` | `telemetry_read_v1` | `read` |
+| `telemetry_trace` | `1.0` | `telemetry_read_v1` | `read` |
+| `telemetry_overview` | `1.0` | `telemetry_read_v1` | `read` |
+| `telemetry_models` | `1.0` | `telemetry_read_v1` | `read` |
+| `telemetry_tools` | `1.0` | `telemetry_read_v1` | `read` |
+| `telemetry_errors` | `1.0` | `telemetry_read_v1` | `read` |
+| `telemetry_series` | `1.0` | `telemetry_read_v1` | `read` |
+| `telemetry_agent_tree` | `1.0` | `telemetry_read_v1` | `read` |
 
 ## common JSON-RPC shapes
 
@@ -251,6 +418,18 @@ session has never had a default set, and clients must fall back to their own
 configured default in that case. Catalog rows bound `system_prompt` to 512
 codepoints. `first_message_preview` is the bounded first user message in durable
 log order. It can differ from the active branch after a fork or rewind.
+
+Each row also has `in_use` and, on protocol 1.1 and later, `resident`.
+`in_use` is `true` when some process holds the session's runtime lease, and
+`owner_pid` then names that process when it is known. `resident` is `true` when
+this serve holds the session: a live controller, a parked session, or a
+session in reconnect or idle grace after its controller closed. A row with
+`in_use` and not `resident` is held by another process. A row with `in_use` and
+`resident` is held by this serve: a session in grace can be reclaimed by its
+exact id (see [`multi_controller`](#multi_controller)), and one held by another
+live controller returns `session_controlled`. `resident` is an
+additive 1.1 field and needs no feature negotiation; a 1.0 connection does not
+receive it.
 
 Server mode uses the effective launch provider after CLI and settings resolution.
 When no provider is configured, Zeta derives it from the configured model. If
@@ -330,6 +509,8 @@ diff and then the content and marks the applicable `*_truncated` field.
 
 ### `project_inbox` (`projects` feature)
 
+This controller-only read does not require an attached session.
+
 Params: required `project_id`; optional `status`, one of `new` (default),
 `claimed`, or `done`; and optional `offset` and `limit` with the same defaults
 and bounds as `list_projects`. The result is
@@ -362,6 +543,9 @@ Params: optional `provider` and `model`, both non-empty strings. The result has
 `session`, containing the session metadata shape above. Settings provide
 defaults when either field is absent. With `session_park`, a busy attached
 session is parked instead of refused (see "parking a busy session").
+Without `session_park`, a swap (`new_session`, or `resume` of another session)
+closes the attached session when no turn is busy: its background children and
+background tasks stop, and a pending approval of a child is terminated.
 
 With the `session_cwd` feature, optional `cwd` selects the session working
 directory. It must be an absolute path to an existing directory; the server
@@ -371,7 +555,10 @@ the wrong directory. Without `cwd`, the session uses the server launch
 directory (`zeta serve --cwd`). A per-session `cwd` gets the same treatment as
 `zeta serve --cwd`: its repository supplies the restriction-only project
 settings layer, context files, skills, agents, and project association. No
-other trust grant occurs. Project MCP servers still need `zeta mcp trust`.
+other trust grant occurs. Project MCP servers of every transport still need
+`zeta mcp trust`; until then they are listed as `pending trust` and are not
+connected. A `cwd` whose `.zeta` directory is a zeta home (for example `$HOME`)
+has no project MCP file.
 
 ```json
 {"jsonrpc":"2.0","id":3,"method":"new_session","params":{"provider":"claude","model":"claude-sonnet-4-6"}}
@@ -483,6 +670,11 @@ a message that asks the user to choose Claude, Codex, or Ollama. The error
 preserves the active session and leaves the rejected session's files untouched.
 Real sessions can resume across real providers.
 
+If a tool command from before a crash still runs and recovery cannot stop it,
+`resume` returns `-32004` with `data: {"session_id": "<id>", "reason": "orphaned_tool_process"}`
+and the session does not open; the message names the pid. A client must not
+retry this automatically: a human must stop that process first.
+
 ```json
 {"jsonrpc":"2.0","id":4,"method":"resume","params":{"session_id":"abc123"}}
 ```
@@ -567,26 +759,32 @@ the swap is the same as without the feature.
 - A parked session closes when it no longer holds work. A parked approval has
   no deadline while the controller stays connected. `resume` of a session that
   is closing waits for the close to end, then opens the session from disk.
-- At most 3 sessions can be parked or closing at a time. A swap that would park
-  one more returns `-32004` with
+- At most 3 sessions per connection can be parked or closing at a time. Only a
+  swap that parks the outgoing session counts: one that would park one more
+  returns `-32004` with
   `data: {"reason": "parked_limit", "parked": [session ids]}`, listing the
-  parked and closing sessions. `resume` of a parked session never returns this
-  error, because it swaps one session for one.
-- `status.parked_sessions` lists the parked sessions (see `status`).
+  parked and closing sessions. A swap that closes an idle outgoing session never
+  returns this error, and neither does `resume` of a parked session, because it
+  swaps one session for one.
+- `status.parked_sessions` lists the parked sessions (see `status`). In
+  multi-controller mode, rows and events are visible only to the owning
+  connection. A disconnect preserves grace per parked session; see
+  [`multi_controller`](#multi_controller) for how to reclaim each one.
 - The controller gets one `parked_session_changed` event when a session is
   parked, each time its `state`, `pending_approvals`, or `last_turn_outcome`
   changes while it is parked, and when it closes (`state: "closed"`). The
   event's `session_id` is the parked session; `data` is its
   `status.parked_sessions` row plus `last_turn_outcome` (`{turn_id, reason}`
   or `null`, the same object as in `status`). A session whose turn ends sends
-  `state: "idle"` with the turn's outcome, then `state: "closed"` once it holds
-  no work. A parked session reports `running` for its whole turn; `tool` is
+  `state: "idle"` with the turn's outcome, then `state: "closed"` after the
+  resident record is removed and no longer counts toward the resident limit.
+  A parked session reports `running` for its whole turn; `tool` is
   not sent while a turn runs. `resume` of a parked session sends no
   `parked_session_changed` event. Observers do not get this event. After a
   reconnect, read `status.parked_sessions`; events only report changes after
   that.
-- On a controller disconnect, each parked session follows the same rules as
-  the attached one (approval grace, `turn_reconnect`). A reclaiming `hello`
+- In legacy mode, on controller disconnect each parked session follows the same
+  rules as the attached one (approval grace, `turn_reconnect`). A reclaiming `hello`
   with `session_park` takes over every parked session. A reclaiming `hello`
   without `session_park` closes every parked session: its turn ends with
   reason `disconnect` and its approvals end. After a reclaim, parked sessions
@@ -638,6 +836,473 @@ surface.
 {"jsonrpc":"2.0","id":5,"result":{"session_id":"abc123","servers":["page"]}}
 ```
 
+### telemetry reads (`telemetry_read_v1` feature)
+
+These methods read the built-in OTLP receiver's database,
+`$ZETA_HOME/telemetry/telemetry.sqlite3`. Controllers and observers may call
+them after `hello` negotiated `telemetry_read_v1`; otherwise they return
+`-32601`. They need no session, take no lock, and change nothing: serve opens
+the database read-only (SQLite `mode=ro`), never creates or migrates it, and
+runs each read in its bounded read executor, off the event loop. Each read is
+one SQLite read transaction that first checks `PRAGMA user_version` and
+`viewer_meta.schema_version`. The receiver
+(`zeta otel receiver`) is the only writer, and it migrates an older database
+forward when it starts. Serve sends no telemetry
+notifications; a client polls (for example every 5 seconds while a view is
+visible).
+
+Values carry metadata only: never prompts, reasoning, model output, tool
+arguments or results, request bodies, environment values, attachments,
+exception messages, status descriptions, or links. Timestamps and durations are
+integer Unix nanoseconds; ids are lowercase hex strings; absent values are
+`null`. Results contain exactly the keys below.
+
+`telemetry_status` takes `{}` and returns:
+
+```json
+{"enabled":true,"receiver":"ready","endpoint":"builtin","last_export":null,"last_export_ns":null,"raw_days":14,"rollup_days":90,"max_bytes":1073741824,"used_bytes":0,"oldest_raw_ns":null,"oldest_rollup_ns":null,"over_cap":false}
+```
+
+- `enabled`: `[otel].endpoint` is configured and the database exists.
+- `receiver`: when this serve process uses the built-in endpoint, its
+  supervisor's latest state: `starting` while it launches a receiver, `ready`
+  when the receiver on `127.0.0.1:4323` reports this home's id, `stopped`
+  between failed launches, `error` after five failed launches in a row or
+  while another zeta home's receiver holds the port.
+  Otherwise `ready` when that receiver reports this home's id, else `stopped`.
+- `endpoint`: `builtin` for exactly `http://127.0.0.1:4323/v1/traces`,
+  `external` for another configured endpoint, or `null`.
+- `last_export`: `ok` or `error` for this serve process's latest export
+  batch, and `last_export_ns` when it finished; both `null` before the first.
+- `used_bytes`: the database file plus its `-wal` and `-shm` files.
+- `oldest_raw_ns`: the earliest stored span start, or `null`.
+- `oldest_rollup_ns`: the start of the earliest stored rollup hour, or `null`.
+- `over_cap`: `used_bytes` is above `max_bytes`. The receiver still accepts
+  spans; its retention deletes the oldest raw spans first, then rollups.
+
+A missing database is not an error here: a home without telemetry returns
+`enabled:false`, `receiver:"stopped"`, and `used_bytes:0`.
+
+`telemetry_sessions` params are all optional:
+`{"limit":50,"cursor":null,"start_ns":null,"end_ns":null,"status":"all","profile":null,"model":null,"session_id":"<32 lowercase hex>"}`.
+`limit` is 1 to 200. With `session_id`, the result is a normal page with the
+matching root session or no rows and `next_cursor:null`. This lookup ignores
+`start_ns`, `end_ns`, `status`, `profile`, and `model`. An invalid ID or a
+non-null `cursor` with `session_id` returns `invalid_params` (`-32602`).
+Without `session_id`, the range defaults to the 24 hours before `end_ns`, and
+`end_ns` defaults to now; `start_ns` must be less than `end_ns`. A session is
+in range when `last_ns >= start_ns` and `first_ns < end_ns`. `status` is `all`
+or `error` (sessions with `error_count > 0`). `profile` and `model` match
+exactly (1 to 256 bytes). The result is a page ordered by `last_ns` descending,
+then `session_id` descending:
+
+```json
+{"items":[{"session_id":"0123456789abcdef0123456789abcdef","first_ns":0,"last_ns":0,"last_trace_id":"00112233445566778899aabbccddeeff","profile":null,"model":null,"span_count":0,"turn_count":0,"model_count":0,"tool_count":0,"error_count":0,"input_tokens":0,"output_tokens":0,"total_tokens":0}],"next_cursor":null,"as_of_ns":0}
+```
+
+`session_id` is the 32-hex root conversation id; child agents count toward
+their root. Token totals sum `chat` spans only. `profile` and `model` are the
+latest `invoke_agent` agent name and `chat` model.
+
+`telemetry_trace` params are `{"trace_id":"<32 hex>","cursor":null,"limit":500}`
+(`limit` 1 to 500). It returns the trace summary on every page and one page of
+spans ordered by `start_ns`, then `span_id`. A page holds the largest prefix of
+up to `limit` spans whose response fits the 1 MiB frame, and `next_cursor`
+continues after its last span, so a page can be shorter than `limit` while
+`next_cursor` is not `null`:
+
+```json
+{"trace":{"trace_id":"00112233445566778899aabbccddeeff","first_ns":0,"last_ns":0,"root_span_id":null,"root_session_id":null,"status":"ok","span_count":0,"error_count":0},"spans":[{"span_id":"0011223344556677","parent_span_id":null,"operation":"turn","start_ns":0,"end_ns":0,"duration_ns":0,"status":"unset","error_type":null,"error_code":null,"session_id":null,"agent_name":null,"agent_depth":null,"background":null,"run_id":null,"parent_run_id":null,"turn_number":null,"notification":null,"outcome":null,"provider":null,"request_model":null,"response_model":null,"stream":null,"input_tokens":null,"output_tokens":null,"total_tokens":null,"cache_read_tokens":null,"cache_write_tokens":null,"finish_reason":null,"ttft_ns":null,"retry_count":null,"tool_name":null,"tool_type":null,"tool_call_id":null,"tool_argument_bytes":null,"tool_result_bytes":null,"tool_count":null,"emergency":null,"tokens_before":null,"tokens_after":null,"rpc_method":null,"mcp_method":null,"mcp_server":null,"mcp_tool":null,"mcp_prompt":null,"mcp_protocol":null,"request_id":null,"events":[{"name":"gen_ai.client.retry","time_ns":0,"retry_attempt":null,"retry_reason":null,"retry_delay":null,"retry_after":null,"decision":null,"scope":null,"duration_ns":null}]}],"next_cursor":null}
+```
+
+`operation` is one of `invoke_agent`, `turn`, `chat`, `execute_tool`,
+`context_compact`, `serve`, or `mcp`; `status` is `unset`, `ok`, or `error`.
+`background`, `notification`, `stream`, `emergency`, and `retry_after` are
+booleans. Events are ordered by `time_ns`.
+
+- `error_code` (failed spans): `invalid_request`, `rate_limit`, `overloaded`,
+  `timeout`, `auth`, `context_length`, `server_error`, `network`,
+  `stream_error`, `model_not_found`, `max_tokens`, `refusal`, `turn_limit`,
+  `cancelled`, `tool_error`, or `unknown`. It comes from zeta's error classes
+  and the provider's machine error code, never from an error message.
+  `error_type` stays the exception class name.
+- `run_id` and `parent_run_id` (`invoke_agent`): a child agent's public run
+  id (`child_instance_id`) and its parent run's id; `null` for the top-level
+  agent and for a direct child's parent. They join spans to the agent tree.
+- `outcome` (`invoke_agent` and `turn`): `finished`, `failed`, `cancelled`,
+  `interrupted`, `turn_limit`, or, for a turn the loop restarted,
+  `redispatched`.
+- `chat` only: `cache_read_tokens` and `cache_write_tokens` are counted inside
+  `input_tokens` and are `null` when the provider did not report them;
+  `ttft_ns` is the time from the span start to the first decoded model output
+  (`null` when none arrived); `retry_count` is the number of provider retries
+  inside the call. The trace, spans, and events of one
+page come from one database snapshot; later pages may see spans that arrived
+since.
+
+Cursors follow the page rules below.
+
+Errors:
+
+- invalid params or cursor: `{"code":-32602,"message":"invalid params","data":{"code":"invalid_params"}}`
+- unknown trace: `{"code":-32602,"message":"resource not found","data":{"code":"trace_not_found","id":"<trace_id>"}}`
+- no database file, data methods only:
+  `{"code":-32005,"message":"state unavailable","data":{"code":"telemetry_off","retryable":true}}`
+- a database file whose `user_version` or `viewer_meta.schema_version` is not
+  5, the one this zeta reads (including a schema-1, schema-2, schema-3, or schema-4 file
+  the receiver has not migrated yet, or a missing `viewer_meta` table), any method:
+  `{"code":-32000,"message":"telemetry schema is unsupported","data":{"code":"telemetry_schema_mismatch"}}`
+- one span alone larger than the frame: `{"code":-32007,"message":"result exceeds frame limit","data":{"code":"result_too_large"}}`
+
+#### pages, ranges, and retention
+
+Every list below is a keyset page. `limit` is the most items a page holds.
+A page is the largest ordered prefix of up to `limit` items whose whole
+response fits the 1 MiB frame. When more items exist, or the frame cut the
+page short, `next_cursor` continues right after the page's last item;
+otherwise it is `null`. Walking every cursor returns each item once, in the
+stated order (the last key in each order is a unique tie-breaker). A cursor
+belongs to the method and to every filter, selector, and sort param that made
+it, and pins the first page's resolved time range; a malformed cursor, one
+used with other params, or a `limit` outside its range returns `-32602`.
+`-32007` means one item alone does not fit. Each page is one database
+snapshot; later pages may see newer spans. Every method returns the errors listed
+above.
+
+`start_ns` and `end_ns` select spans with `start_ns <= span start < end_ns`.
+They are optional unless stated, `end_ns` defaults to now and `start_ns` to
+24 hours before `end_ns`, and `start_ns` must be less than `end_ns`. Raw spans
+are kept 14 days and hourly rollups 90 days. Aggregate reads (`overview`,
+`models`, `tools`, `series`) split a range at the raw cutoff: the first hour
+boundary after both now minus 14 days and the oldest stored span. Hours that
+start before the cutoff come whole from the rollups, so a range start inside
+such an hour includes that whole hour. Spans that start at or after the cutoff
+come from raw spans. The cutoff is an hour boundary, so each span counts once
+when a range crosses it. `telemetry_errors.classes` uses this same split;
+`telemetry_errors.items` still lists only individual raw spans.
+
+Model and tool keys: a model is `[provider, model]` with the response model,
+else the request model, of a `chat` span; a tool is `[tool_name, tool_type]`
+of an `execute_tool` span. Their canonical key is that array as compact JSON
+(for example `["openai","gpt-5"]`). Other spans never make model or tool rows.
+`sessions` counts distinct root sessions; `traces` counts distinct traces;
+both are exact over the bucket or range, never sums of hourly counts. Token
+totals sum model (`chat`) spans only. There is no cost field.
+
+A `SeriesPoint` is:
+
+```json
+{"start_ns":0,"end_ns":0,"sessions":0,"traces":0,"spans":0,"errors":0,"model_calls":0,"tool_calls":0,"input_tokens":0,"output_tokens":0,"total_tokens":0,"duration_ns":0}
+```
+
+Bucketed points cover `[start_ns, end_ns)` of one UTC hour or day; only
+buckets with spans appear.
+
+#### `telemetry_overview`
+
+Params: `{"start_ns":null,"end_ns":null,"bucket":"hour","limit":200,"cursor":null}`.
+`bucket` is `hour` or `day`; `limit` is 1 to 200. Result:
+
+```json
+{"status":{"enabled":true,"receiver":"ready","endpoint":"builtin","last_export":null,"last_export_ns":null,"raw_days":14,"rollup_days":90,"max_bytes":1073741824,"used_bytes":0,"oldest_raw_ns":null,"oldest_rollup_ns":null,"over_cap":false},"totals":{"start_ns":0,"end_ns":0,"sessions":0,"traces":0,"spans":0,"errors":0,"model_calls":0,"tool_calls":0,"input_tokens":0,"output_tokens":0,"total_tokens":0,"duration_ns":0},"series":[{"start_ns":0,"end_ns":0,"sessions":0,"traces":0,"spans":0,"errors":0,"model_calls":0,"tool_calls":0,"input_tokens":0,"output_tokens":0,"total_tokens":0,"duration_ns":0}],"active_models":0,"active_tools":0,"next_cursor":null}
+```
+
+`status` is `telemetry_status`. `totals` is one point for the whole range
+(`start_ns`/`end_ns` are the resolved range). `series` pages the range's
+buckets ordered by `start_ns`; every page repeats `status`, `totals`, and the
+counts. At most 2,208 points come back over all pages. `active_models` and
+`active_tools` count distinct model and tool keys with calls in the range.
+
+#### `telemetry_models` and `telemetry_tools`
+
+Params: `{"start_ns":null,"end_ns":null,"limit":50,"cursor":null}`; `limit`
+is 1 to 200. Each returns a page ordered by `calls` descending, then the
+canonical key ascending:
+
+```json
+{"items":[{"provider":"openai","model":"gpt-5","calls":0,"errors":0,"duration_ns":0,"p50_ns":0,"p95_ns":0,"input_tokens":0,"output_tokens":0,"total_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"last_ns":0,"ttft_p50_ns":null,"ttft_p95_ns":null}],"next_cursor":null,"as_of_ns":0}
+{"items":[{"tool_name":"bash","tool_type":"function","calls":0,"errors":0,"duration_ns":0,"p50_ns":0,"p95_ns":0,"argument_bytes":0,"result_bytes":0,"last_ns":0}],"next_cursor":null,"as_of_ns":0}
+```
+
+`provider` and `tool_type` may be `null`. `duration_ns` is the sum over calls;
+`last_ns` is the latest call end. `argument_bytes` and `result_bytes` are byte
+counts only. `p50_ns` and `p95_ns` come from hourly latency histograms over
+every hour the range touches: bucket 0 holds exactly 0 ns, and bucket `b`
+holds `2^(b-1)` to `2^b - 1` ns. The nearest-rank quantile returns its
+bucket's upper edge, so a positive value is never below the true quantile and
+is less than twice it.
+
+Like `p50_ns` and `p95_ns`, `ttft_p50_ns` and `ttft_p95_ns` come from hourly
+histograms over every hour the range touches, with the same buckets,
+nearest-rank rule, and error bound. They measure time to first token for model
+calls. Calls without `ttft_ns` do not contribute; both fields are `null` if
+there are no samples. `cache_read_tokens` and `cache_write_tokens` sum their
+respective counts from hourly model rollups over the same hours; each is `0`
+when no count is available. No dollar cost is reported.
+
+#### `telemetry_errors`
+
+Params: `{"start_ns":null,"end_ns":null,"operation":null,"limit":50,"cursor":null}`.
+`operation` is `null` or one span operation; `limit` is 1 to 200. Returns
+failed spans newest first (`time_ns` descending, then `trace_id` and
+`span_id` descending):
+
+```json
+{"items":[{"trace_id":"00112233445566778899aabbccddeeff","span_id":"0011223344556677","session_id":null,"time_ns":0,"operation":"mcp","error_type":null,"duration_ns":0,"model":null,"tool_name":null,"agent_name":null,"mcp_server":null,"mcp_method":null,"mcp_tool":null}],"next_cursor":null,"as_of_ns":0,"classes":[{"error_type":null,"count":1}]}
+```
+
+`time_ns` is the span start; `model` is the response, else request, model;
+`agent_name`, `mcp_server`, `mcp_method`, and `mcp_tool` name the failing
+operation's target. No error message is ever returned.
+
+`classes` counts failed spans by `error_type` over the entire requested range
+and `operation` filter, not just the current page. It combines raw spans
+and hourly rollups at the cutoff and is returned on each page, even when
+there are no raw `items`. Classes sort by descending count, then ascending
+`error_type` (`null` sorts first for a tie). At most 50 classes are returned;
+when more exist, a final `{"error_type":"other","count":n}` entry sums
+all omitted counts.
+
+A schema-v4 store backfills TTFT, cache tokens, and error classes from raw
+spans still within retention on receiver restart. Older v4 rollups lacked
+these measures, so already-pruned spans cannot contribute to the new fields.
+
+#### `telemetry_series`
+
+Params: `{"metric":"spans","start_ns":0,"end_ns":0,"bucket":"hour","group_by":"none","limit":200,"cursor":null}`.
+`metric`, `start_ns`, `end_ns`, `bucket`, and `group_by` are required.
+`metric` is a `SeriesPoint` measure (`sessions`, `traces`, `spans`, `errors`,
+`model_calls`, `tool_calls`, `input_tokens`, `output_tokens`, `total_tokens`,
+`duration_ns`); `bucket` is `hour` or `day`; `group_by` is `none`, `model`,
+`tool`, or `operation`; `limit` is 1 to 200. Result:
+
+```json
+{"points":[{"key":null,"point":{"start_ns":0,"end_ns":0,"sessions":0,"traces":0,"spans":0,"errors":0,"model_calls":0,"tool_calls":0,"input_tokens":0,"output_tokens":0,"total_tokens":0,"duration_ns":0}}],"next_cursor":null}
+```
+
+`key` is `null` for `none`, the operation name, or the canonical model or
+tool key. Only the 20 keys with the largest sum of `metric` over the range's
+buckets appear (ties by key). Points are ordered by `key` (`null` first),
+then `start_ns`; at most 2,208 points come back over all pages.
+
+#### `telemetry_agent_tree`
+
+Params: `{"session_id":"<32 hex>","collection":"traces","trace_id":null,"agent_session_id":null,"limit":200,"cursor":null}`.
+`session_id` is a root session id; `limit` is 1 to 200. Each collection takes
+exactly its selectors:
+
+- `traces` (no selector): the session's trace ids, ordered by first span
+  start, then trace id.
+- `agents` (`trace_id`): one agent row per conversation id in that trace,
+  ordered by `first_ns`, then `session_id`; at most 1,000 rows over all pages.
+- `span_ids` (`trace_id` and `agent_session_id`, a conversation id under
+  `session_id`): that agent's span ids in the trace, ordered by `start_ns`,
+  then span id. Read the spans with `telemetry_trace`.
+
+```json
+{"session_id":"0123456789abcdef0123456789abcdef","trace_id":null,"agent_session_id":null,"items":["00112233445566778899aabbccddeeff"],"next_cursor":null}
+{"session_id":"0123456789abcdef0123456789abcdef","trace_id":"00112233445566778899aabbccddeeff","agent_session_id":null,"items":[{"session_id":"0123456789abcdef0123456789abcdef:1","parent_session_id":"0123456789abcdef0123456789abcdef","agent_name":"worker","depth":1,"background":false,"first_ns":0,"last_ns":0,"status":"ok"}],"next_cursor":null}
+{"session_id":"0123456789abcdef0123456789abcdef","trace_id":"00112233445566778899aabbccddeeff","agent_session_id":"0123456789abcdef0123456789abcdef:1","items":["0011223344556677"],"next_cursor":null}
+```
+
+An agent's `parent_session_id` is its conversation id without the last
+`:<n>` segment (`null` for the root). `agent_name` is its `invoke_agent`
+span's name; `depth` is that span's depth, else the number of `:` segments;
+`status` is `error` when any of its spans failed, else `ok` when any span is
+`ok`, else `unset`.
+
+### state catalog (`state_read_v1` feature)
+
+Request `state_read_v1` in a protocol 1.2 `hello` and check that the server
+returns it in `capabilities.features`. `capabilities.requests` lists the
+implemented subset on `feature/otel-viewer`. The feature will only be
+advertised on `main` when the full v1 state read interface is available.
+
+Authenticated controllers and observers can call `state_catalog` without an
+active session or a telemetry receiver. Without negotiation it returns `-32601`.
+
+```json
+{"kind":"profiles","limit":50,"cursor":null}
+```
+
+`kind` is required and is `profiles`, `skills`, or `commands`. `limit` is
+optional (default 50, range 1–200). `cursor` is optional or `null` on the
+first page. Pass `next_cursor` unchanged for the same `kind` to continue.
+
+```json
+{"kind":"profiles","items":[{"name":"example","description":"Example profile","source":"home"}],"next_cursor":null}
+```
+
+Only built-in and home metadata is included. `source` is `built_in` or `home`.
+No profile prompts, skill instructions, command bodies, credentials, or MCP
+headers are returned. Items sort by name, then source, ascending, capped at
+1,000 per kind. Each response returns the largest ordered prefix that fits the
+1 MiB frame. A non-null `next_cursor` means there are more items, even if the
+page has fewer than `limit`. Each page reads a fresh snapshot.
+
+| error | `data.code` | when |
+|---|---|---|
+| `-32602` | `invalid_params` | invalid parameters or a malformed or mismatched cursor |
+| `-32005` | `state_unavailable` | the manifest is missing or the state cannot be read (`retryable: true`) |
+| `-32000` | `corrupt_state` | invalid stored state or a future storage epoch (`resource` identifies the kind or manifest) |
+| `-32009` | `stale_state_snapshot` | state kept changing after one retry (`retryable: true`) |
+| `-32007` | `result_too_large` | even one item cannot fit the response frame |
+
+### project state (`state_read_v1` feature)
+
+These methods need no active session or telemetry receiver. Both roles may
+call the four list methods. An observer calling either detail method receives
+`-32008` with `data.code: "observer_read_only"` and `data.method` set to the
+requested method. Without feature negotiation the methods return `-32601`.
+
+| method | params (optional fields marked `?`) | result | descending order |
+|---|---|---|---|
+| `state_projects` | `limit?`, `cursor?` | Page of Project | `updated_ns`, `project_id` |
+| `state_memory` | `project_id`, `kind?`, `limit?`, `cursor?` | Page of Memory | `updated_ns`, `memory_id` |
+| `state_memory_detail` | `project_id`, `memory_id` | `{memory, body, truncated}` | — |
+| `state_inbox` | `project_id`, `status?`, `limit?`, `cursor?` | Page of Inbox | `created_ns`, `message_id` |
+| `state_inbox_detail` | `project_id`, `message_id` | `{message, body, truncated}` | — |
+| `state_attention` | `project_id?`, `status?`, `list?`, `limit?`, `cursor?` | Page of Attention | `created_ns`, `attention_id` |
+
+Ids are strings. Use `null` or omit a filter to include all values. Memory
+`kind` is `brief`, `decision`, `state`, `backlog`, `changelog`, or `legacy`; inbox
+`status` is `new`, `claimed`, or `done`; attention `status` is `open` or `done`.
+The page shape is `{items, next_cursor, as_of_ns}`. `limit` defaults to 50
+(range 1–200). Omit `cursor` or use `null` on the first page. Continue with
+`next_cursor` and the same method and filters. Each page reads a fresh
+snapshot and returns the largest prefix that fits the frame.
+
+```text
+Project   {project_id, name, path, session_count, memory_count, inbox: {new, claimed, done}, updated_ns}
+Memory    {memory_id, project_id, kind, automatic, accepted, summary, created_ns, updated_ns, source_session_id, has_body}
+Inbox     {message_id, project_id, kind, status, sender, summary, created_ns, updated_ns, trusted_assignment, has_body}
+Attention {attention_id, project_id, session_id, kind, requires_action, status, title, created_ns, updated_ns}
+```
+
+Project `path` is the canonical integration root, or `null` when there is none.
+`memory_count` counts all listed memory rows, including legacy files whose
+only content is a heading. These rows have `has_body: false`.
+
+Memory `accepted` is a boolean in list and detail rows: it is `true` for manual and legacy rows, and for automatic entries after acceptance. Acceptance does not change `automatic`.
+
+Counts and nanosecond timestamps are integers. `source_session_id` and the
+attention project and session ids may be `null`. Inbox kinds are `bug_report`,
+`change_request`, `question`, `info`, and `reply`; attention kinds are
+`answer`, `decided`, `deferred`, and `decision`. Trust comes from the inbox
+owner's origin and delegation rules, not from the message text.
+
+Lists have no body field. Memory and inbox summaries are capped at 512 UTF-8
+bytes. Detail bodies are capped at 64 KiB on a UTF-8 character boundary;
+`truncated` reports whether any bytes were omitted. Detail bodies are not
+cached. These methods share the state catalog's errors and single snapshot
+retry; invalid ids or a missing detail item return `-32602` `invalid_params`.
+
+### session state (`state_read_v1` feature)
+
+Controllers and observers can read this metadata without attaching a session
+or running a telemetry receiver. No transcript, child output, tool arguments,
+or task command is returned.
+
+| request | params | order (descending) |
+|---|---|---|
+| `state_sessions` | optional `project_id`, `status` | `updated_ns`, `session_id` |
+| `state_session` | required `session_id`, `collection` (`agents`, `background_tasks`, or `attention`) | `attention`: `updated_ns`, `attention_id`; otherwise same as the selected list |
+| `state_agents` | optional `session_id`, `status` | `started_ns` (null last), `run_id` |
+| `state_background_tasks` | optional `session_id`, `status` | `started_ns` (null last), `task_id` |
+
+Each request also accepts `limit` (1–200, default 50, or 200 for
+`state_session`) and a nullable `cursor`. Keep the filters and collection
+unchanged when passing `next_cursor`. Each response returns the largest
+prefix that fits the 1 MiB frame. Lists return `items`, `next_cursor`, and
+`as_of_ns`; `state_session` returns `session`, `collection`, `items`, and
+`next_cursor`, with at most 1,000 items per collection. Timestamps are Unix
+nanoseconds; missing times are null.
+
+- Session rows contain `session_id`, `project_id`, `title`, `profile`, `model`,
+  `created_ns`, `updated_ns`, `status` (`idle`, `running`, `approval`, `failed`,
+  or `unknown`), `child_count` (direct child slots), `background_count` (session
+  tasks), `attention_count` (stored attention records, including resolved and FYI records),
+  `attention_open` (open action-required items), and `bytes` (top-level transcript size, read from file metadata).
+  `attention_open` counts only `decision` and `deferred` items owned by that
+  top-level session and matching its project (including null for an unassigned
+  session). It is not a project-wide total. It excludes resolved, FYI (`answer`
+  and `decided`), and broken records, and is zero for non-owner sessions.
+- Agent rows contain `run_id`, `session_id`, `parent_run_id`, `profile`, `status`
+  (`running`, `idle`, `waiting`, `finished`, `failed`, `cancelled`, or `unknown`),
+  `background` (`true` or `false` or `null`), `started_ns`, and `ended_ns`.
+  `background` is null after the run finished; zeta does not store the flag durably.
+  The owning `session_id` joins to
+  trace `zeta.session.id`. `run_id` is the existing `child_instance_id` and joins
+  to span `zeta.agent.run_id`; direct children have null `parent_run_id`.
+- Task rows contain `task_id`, `session_id`, `kind`, `status` (`running`,
+  `finished`, `failed`, `cancelled`, or `unknown`), `started_ns`, `ended_ns`,
+  and `summary`. Durable task clocks are monotonic, so Unix times are null.
+- Attention rows use the `Attention` shape in project state above, scoped
+  to the selected session.
+
+The server captures live status for all resident sessions, including parked
+sessions, before it reads stored metadata. For example, a parked session
+waiting for approval reports `approval`, not a value inferred from its on-disk
+execution lease.
+
+For a session that this server does not hold, the status comes from the owner
+recorded in the session's runtime lease:
+
+| Lease owner | `status` |
+|---|---|
+| none, or the owner process exited | `idle` |
+| another `serve` or TUI process | `unknown` |
+| a headless run, child agent, or recovery | `running` |
+
+A `serve` or TUI process holds the lease while it is idle, and this server
+cannot see that process's turn, so it reports `unknown`. Headless, child, and
+recovery owners hold the lease only while they work.
+
+Session state uses the same state read errors as the catalog. A missing
+`state_session` target returns `-32602` with `data.code` `session_not_found`.
+
+### Home state reads
+
+`state_read_v1` exposes these methods to authenticated controllers and observers
+without an attached session. It is advertised only with the full state method set.
+
+| method | params | result |
+|---|---|---|
+| `state_settings` | `{"collection":"mcp\|redacted_keys","limit"?:200,"cursor"?:null}` | `{"model":string\|null,"provider":string\|null,"approval_mode":string\|null,"max_depth":integer,"otel":{"enabled":boolean,"endpoint":"builtin\|external"\|null},"collection":string,"items":[{"name":string,"transport":string,"configured":boolean}\|string],"next_cursor":string\|null}` |
+| `state_accounts` | `{"collection":"accounts\|warnings","limit"?:200,"cursor"?:null}` | `{"collection":string,"items":[{"provider":string,"account_id":string,"status":"available\|selected\|exhausted\|error","selected":boolean,"refreshable":boolean,"last_checked_ns":integer\|null}\|string],"next_cursor":string\|null}` |
+| `state_storage` | `{"limit"?:200,"cursor"?:null}` | `{"writer_epoch":integer,"sessions":{"count":integer,"bytes":integer,"complete":boolean},"projects":{"count":integer,"bytes":integer,"complete":boolean},"accounts":{"count":integer,"bytes":integer,"complete":boolean},"telemetry":{"bytes":integer},"warnings":[string],"next_cursor":string\|null}` |
+| `state_retention` | `{}` | `{"session_days":integer\|null,"telemetry_raw_days":14,"telemetry_rollup_days":90,"telemetry_max_bytes":1073741824,"last_telemetry_prune_ns":integer\|null}` |
+
+- Settings are allowlisted. `approval_mode` is `allow` or `ask` if explicitly
+  configured, otherwise null. `configured` marks a valid and enabled MCP
+  declaration, not a live connection or an authentication check. MCP rows sort
+  by name then transport. `redacted_keys` lists recognized secret field names
+  in lexical order, not their values. Credentials are not exposed.
+- Accounts sort by provider then account id. `selected` identifies the stored
+  provider default, even when credentials have expired or usage is exhausted.
+  Status is `error` for missing, invalid or expired credentials, then `exhausted`
+  for a stored active usage limit, then `selected` or `available`. Unrecognized
+  usage metadata is ignored with a warning, never returned as a status or raw
+  text. `refreshable` is based only on stored credential metadata. Reads do not
+  refresh, contact providers, return email, or change selection.
+- Storage counts top-level session and project directories and provider/account
+  directories; bytes are regular-file sizes. Symlinks are not counted. The
+  traversal has a separate budget of 4,096 entry stats per tree (at most
+  12,288 across the three trees) and descends to at most 16 levels. If an
+  area's scan stops early, `complete` is `false` and that area returns a
+  warning. Its totals are lower bounds: clients can show "at least N".
+  Telemetry bytes include the database, WAL and shared-memory file.
+- Retention reports the effective session setting and the receiver policy. The
+  receiver does not store a last prune time, so `last_telemetry_prune_ns` is null.
+
+Warnings sort lexically with an ordinal tie-breaker. Limits are 1–200, and the
+cursor is bound to its method and collection. Each response returns the
+largest fitting prefix. Errors are `-32601` without negotiation, `-32602` /
+`invalid_params` for invalid params or cursors, `-32005` / `state_unavailable`
+for unavailable state, `-32000` / `corrupt_state` for invalid stored format or
+settings, `-32009` / `stale_state_snapshot` after a failed snapshot retry, and
+`-32007` / `result_too_large` when a complete item does not fit.
+
 ### `send`
 
 Params: exactly one of `text` or `input_id`. `text` is a non-empty direct user
@@ -682,10 +1347,12 @@ reply streams, is not dropped when that turn completes. After the turn's
 `turn_end` and `agent_end`, the server starts the next turn with no new user
 message, and that turn's first provider request carries the steer, so its
 `delivery_status` becomes `delivered`. This turn emits the usual `agent_start`
-through `agent_end` events. The next turn does not start, and the steer is
-`dropped` with reason `disconnect`, if the server is closing, a `send` would be
-refused because the session is not attached, or the controller is gone with no
-`turn_reconnect` grace running. A `send` that arrives right after
+through `agent_end` events. If the server is closing or the session has no
+controller and no reconnect grace, the steer is `dropped` with reason
+`disconnect`. If the session still has a controller or reconnect grace but the
+finished turn cannot start a successor (for example, required bindings are
+missing or the runtime state was replaced), the reason is `turn_end`.
+A `send` that arrives right after
 `turn_end` either starts the turn that carries the steer, or gets `-32004`
 because that turn has already started; the client should then retry the text as
 a `steer`.
@@ -955,12 +1622,56 @@ active session. Params are `session_id` plus optional nonnegative `offset` and `
 from 1 to 100. The result is `runs` and, when more rows remain, `next_offset`.
 Each row contains `run_id`, the top-level `session_id`, nullable
 `parent_run_id`, `description`, `agent_type`, `status`, `accepts_follow_ups`,
-`turns_used`, `tool_count`, `current_step`, `started_at`, optional or null
-`finished_at`, and `elapsed_seconds`. `tool_count` is the total for the whole
+`accepts_send`, `turns_used`, `tool_count`, `current_step`, `started_at`,
+optional or null `finished_at`, and `elapsed_seconds`. `tool_count` is the total for the whole
 child run, cumulative across its follow-up segments, and never decreases. The
 public `run_id` is the existing child
 instance id. Child-local store ids and the agent tool's `handle` name are not
-exposed.
+exposed. If `child_recovery` is negotiated with `child_runs`, a suspended run
+has `status: "suspended"`; clients without it receive `status: "running"`.
+The negotiated `child_recovered` event carries a durable display-only notification
+with `child_instance_id`, `episode`, and `logical_id` (`child-recovered:<run_id>:<episode>`).
+A provider-suspended row includes `suspension_reason: "provider_unavailable"`,
+`retry_state` (`retrying` or `stopped`), `retry_started_at`, `retry_deadline_at`,
+and `next_retry_at` while retrying (all UTC timestamps). These fields are present
+on negotiated baseline, history, and live progress rows. A `child_suspended`
+display-only notice identifies the run and episode and includes the initial
+next retry time if available. Clients without the feature do not receive the
+notice or any retry fields.
+
+A live row can also include `account_status` when a snapshot is available. It
+contains `account` (the child's pinned `provider:account` ID), `held` (boolean,
+whether the child is in a provider rate-limit hold), `usable_alternatives`
+(nonnegative integer, the number of other available accounts on that provider
+with fresh cached headroom), and `cached_used_percent` (number from 0 to 100,
+or null if unknown). The percentage is the highest usage among fresh, active
+cached limit windows; a known active exhaustion can still show 100 when the
+cache is stale. The server does not refresh usage to produce this row. A count
+of zero means no alternatives are known from the cache, not that the provider
+is exhausted. Rows without a snapshot and terminal rows omit `account_status`.
+
+`accepts_send` is a boolean. It is `true` when `child_run_send` with valid
+`text` from a controller is accepted for this run now, and `false` when it
+returns `-32005`. The server computes it with the same check that
+`child_run_send` uses, so clients use this field and do not parse `status`,
+`suspension_reason`, or `current_step`. Observers receive the same value, but
+their own `child_run_send` returns `observer_read_only`.
+
+| run | `accepts_send` |
+| --- | --- |
+| `running` or `idle` background run, profile accepts follow-ups | `true` |
+| `running` run, profile does not accept follow-ups, or foreground run | `false` |
+| `suspended` with `provider_unavailable`, live in this server (any profile) | `true` |
+| `suspended` with no live owner in this server, including `recovery blocked:` | `false` |
+| `completed`, `failed`, or `canceled` | `false` |
+
+The value is a snapshot. The run can end between `child_run_list` and
+`child_run_send`, so a client still treats `-32005` as "not now". The field is
+additive and needs no new feature. `child_run_list` exists only with
+`child_runs`, which a 1.0 handshake cannot negotiate, so every row has it.
+`child_run_events`, the agent run catalog, and lifecycle event rows do not
+carry `accepts_send`: those rows come from durable lifecycle records, not from
+the live run owner.
 
 `child_run_send` queues one message at the child's existing safe delivery
 point. Params are `session_id`, `run_id`, and nonempty `text`; success returns
@@ -969,6 +1680,41 @@ point. Params are `session_id`, `run_id`, and nonempty `text`; success returns
 Observers can call `child_run_list`, but `child_run_send` returns the existing
 `-32008` `observer_read_only` error. This feature emits no event; clients call
 `child_run_list` again to read changes.
+
+An accepted message is written to the child's own transcript as a pending
+prompt before the response, so it survives a restart. The child reads queued
+messages one at a time, oldest first, at its next model request.
+
+Clients decide whether to offer a send from the row's `accepts_send` field
+(see above), not from `status`, `suspension_reason`, or `current_step`. A send
+to a `"suspended"` row is accepted only while this server owns the run. A
+provider-suspended run that this server owns waits for its provider. Its send
+is accepted even if its profile does not accept follow-ups or its retry is
+`stopped`: the server queues the message and wakes the child at once, without
+waiting for the next probe. A suspended run with no owner, such as a blocked
+recovery (`current_step` starts with `recovery blocked:`) or a `normal_exit` or
+`owner_lost` run after recovery is done, returns `-32005` and nothing is
+queued. While a restarted server resumes a child, a `normal_exit` or
+`owner_lost` row can still read `"suspended"` while a send to a profile that
+accepts follow-ups is accepted; `accepts_send` is `true` in that window.
+`accepts_send` is a snapshot: treat `-32005` as "not now" and call
+`child_run_list` again.
+
+Homes below storage epoch 13 never suspend a child; a restart cancels it
+instead. The server applies these send rules with or without `child_recovery`.
+Without that feature, a suspended row reads as `"running"`, its retry fields
+are removed, and a provider row's `current_step` reads `thinking`;
+`accepts_send` still gives the send result.
+
+| child state | `child_run_send` result |
+| --- | --- |
+| `running` or `idle`, profile accepts follow-ups | accepted; delivered at the next safe point |
+| `running`, profile does not accept follow-ups, or foreground child | `-32005` |
+| `suspended`, `provider_unavailable` (retrying or stopped), not recovery blocked | accepted; the child wakes now and reads it |
+| `suspended`, any reason, `current_step` starts with `recovery blocked:` | `-32005`; nothing queued |
+| `suspended`, `normal_exit` or `owner_lost`, recovery done or not running | `-32005`; nothing queued |
+| `completed`, `failed`, `canceled`, or unknown `run_id` | `-32005` |
+| `text` over 16,000 characters | `-32602` |
 
 ### `abort`
 
@@ -1068,6 +1814,15 @@ With `session_park`, the result also has `parked_sessions`: one
 first. `state` uses the same values as the top-level `state`, and
 `pending_approvals` is the number of its pending approvals. A closing session
 is not listed. Without the feature, the key is omitted.
+
+With `telemetry_read_v1`, the result also has `telemetry`:
+`{"receiver": "ready" | "starting" | "stopped" | "error" | null, "last_export": "ok" | "error" | null, "last_export_ns": integer | null}`.
+`receiver` is this serve process's latest view of the built-in receiver, or
+`null` when its `[otel].endpoint` is not the built-in one. `last_export` is the
+result of this process's latest export batch and `last_export_ns` when it
+finished; both are `null` before the first batch. `telemetry_status` returns
+the same values. Reading them does no I/O. Without the feature, the key is
+omitted.
 
 With the negotiated `approval_reconnect` feature, `pending_approvals` is the live
 projection merged with the durable store projection by `request_id` (a live row
@@ -1277,6 +2032,9 @@ contains the child label and the bounded one-line message preview.
 
 ### reconnecting sessions and background completions
 
+In multi-controller mode these reconnect features apply per session, with the
+exact-id reclaim rules in [`multi_controller`](#multi_controller).
+
 When a controller negotiated `approval_reconnect`, a disconnect keeps its live
 approval wait for the configured grace. The first replacement controller that
 also negotiates the feature receives each still-pending `approval_request`
@@ -1398,6 +2156,657 @@ failures, then returns to `idle`.
 {"jsonrpc":"2.0","method":"event","params":{"event":"error","session_id":"abc123","error":{"code":"backend_error","message":"provider failed"},"data":{}}}
 ```
 
+## resource families
+
+Each resource family has its own negotiated feature and method table below.
+Controllers can write; observers can only read. A resource write from an
+observer returns `-32008` with `data.code` and `data.reason` both set to
+`observer_read_only` and `data.method` set to the method name. Resource
+calls run off the event loop and never return storage paths or exception text.
+Every family returns `-32000` with the fixed message
+`"unexpected server or storage failure"` and no `data` for unexpected failures.
+
+### child run control (`child_run_control_v1` feature)
+
+| method | version | feature | access |
+| --- | --- | --- | --- |
+| `child_run_spawn` | `1.0` | `child_run_control_v1` | `controller_write` |
+| `child_run_cancel` | `1.0` | `child_run_control_v1` | `controller_write` |
+
+`child_run_spawn {session_id, agent_type, task, cwd?, background?}` starts a
+background child in the attached session when its parent is idle. `agent_type`
+is a session preset name (up to 256 UTF-8 bytes). `task` is nonblank and at most
+64 KiB of UTF-8. If supplied, `cwd` is an existing absolute directory (up to
+4096 UTF-8 bytes) and `background` must be `true`. No model or tool overrides
+are accepted. The response is `{data: {accepted: true, run_id}}`. `run_id` is
+the same handle as in `child_run_list`; the existing `child_started`,
+`child_progress`, and `child_ended` events describe the run when negotiated.
+
+`child_run_cancel {session_id, run_id, reason?}` accepts only `"user_cancelled"`
+for `reason`. It returns `{data: {accepted: true, run_id, state}}`, with
+`state: "cancelling"` when cancellation is admitted. A terminal run is unchanged
+and returns `"completed"`, `"failed"`, or `"canceled"`. No revision is required
+for either command.
+
+Unknown fields or invalid input (including an unknown preset or invalid `cwd`)
+return `-32602` with `data.code: "invalid_params"`. Other command errors include
+`-32003 no_active_session` or `session_mismatch`, `-32004 operation_busy`,
+`-32005 state_unavailable` when the child-run owner reports unavailable state,
+and `-32012 child_run_not_found`; these errors set
+both `data.code` and `data.reason` to the named reason. A detached controller
+cannot spawn. Without `child_run_control_v1`, the methods return `-32601`.
+
+### home settings (`home_settings_v1` feature)
+
+| method | version | feature | access |
+| --- | --- | --- | --- |
+| `home_settings_get` | `1.0` | `home_settings_v1` | `read` |
+| `home_settings_update` | `1.0` | `home_settings_v1` | `controller_write` |
+
+The shared resource error shapes (`data.reason`, `-32009 stale_<family>_revision`,
+`-32004 operation_busy`) apply to the newer resource families, not to
+`home_settings_v1`: its replies are exactly the ones below.
+
+`home_settings_get` and `home_settings_update` read and change the home
+`$ZETA_HOME/settings.toml`. Only an allowlisted projection crosses the wire;
+endpoints, paths, environment values, and other keys are never returned or
+accepted. The only key in v1 is `telemetry.enabled`. Controllers and observers
+may call `home_settings_get`; `home_settings_update` is controller-only, and an
+observer receives `-32008` `observer_read_only`. Both run off the event loop.
+Serve sends no event and the TUI shows nothing for these methods; a client
+reads the result.
+
+`revision` is `sha256:` plus the SHA-256 of the exact file bytes; a missing
+file hashes as empty bytes and projects defaults. `telemetry.source` is
+`builtin` (endpoint `http://127.0.0.1:4323/v1/traces`, `enabled: true`),
+`off` (no `[otel].endpoint`, `enabled: false`), or `custom` (any other valid
+endpoint, `enabled: true`, `editable: false`).
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"home_settings_get","params":{}}
+{"jsonrpc":"2.0","id":1,"result":{"revision":"sha256:<64 hex>","settings":{"telemetry":{"enabled":true,"source":"builtin","editable":true}},"settings_malformed":false}}
+```
+
+A file that does not parse or that zeta would refuse at startup projects as
+`{"telemetry":{"source":"unknown","editable":false}}` with
+`settings_malformed: true`.
+
+`home_settings_update` params are exactly `expected_revision` and `changes`,
+a list with one `{"key":"telemetry.enabled","value":true|false}`. The update
+changes only the built-in endpoint line and never adds or removes an `[otel]`
+header. If the file has an `[otel]` table, `true` inserts
+`endpoint = "http://127.0.0.1:4323/v1/traces"` under its header and `false`
+removes that line. If it has none, `true` inserts the top-level line
+`otel.endpoint = "http://127.0.0.1:4323/v1/traces"` before the first table (or
+at the end) and `false` removes it. Every other byte is kept, with the file's
+line endings (LF or CRLF) and its trailing-newline state, so on then off
+returns the exact original bytes. An update that must edit a layout neither
+form can express (an `otel` inline table, a line inside a multiline string)
+is refused as `custom_home_setting`; an update that changes nothing succeeds
+without a write. Under the sibling lock
+`settings.toml.lock` the server rereads the file, compares its revision,
+validates the changed file as zeta's startup does, and only then replaces the
+file atomically (mode `0600`, file and directory fsync). The lock serializes
+zeta writers only; an editor that writes after that reread is not detected.
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"home_settings_update","params":{"expected_revision":"sha256:<64 hex>","changes":[{"key":"telemetry.enabled","value":true}]}}
+{"jsonrpc":"2.0","id":2,"result":{"revision":"sha256:<64 hex>","settings":{"telemetry":{"enabled":true,"source":"builtin","editable":true}},"restart":{"serve":true,"sessions":["<session id>"],"complete":true}}}
+```
+
+The result has the settings read back from the file after the write. A
+process reads `[otel]` once at startup, so `restart` lists what must restart
+to use the change: `serve` is always `true` (this process), and `sessions` are
+the sorted ids of every top-level session a live process owns, found through
+the kernel lock on each session's `runtime.lease` (never a stored pid).
+Child agents restart with their top-level session. The scan has no row cap
+and a 1 second deadline; `complete` is `false` when the deadline or an
+unreadable directory stopped it, and `sessions` then has the owners found so
+far.
+
+Errors:
+
+- unknown, duplicate, or extra keys, a non-boolean value, or a malformed
+  revision: `{"code":-32602,"message":"invalid params","data":{"code":"invalid_params"}}`
+- a custom endpoint or custom dotted `otel` value is set; the file is not
+  changed:
+  `{"code":-32602,"message":"the setting has a custom value that serve does not change","data":{"code":"custom_home_setting"}}`
+  The built-in dotted `otel.endpoint` is an on no-op and is removed when
+  disabling telemetry. An `otel` inline table remains custom.
+- the file changed since `expected_revision`:
+  `{"code":-32009,"message":"settings.toml changed since the given revision","data":{"code":"stale_revision","current_revision":"sha256:<64 hex>"}}`
+- another zeta writer held the lock for 250 ms:
+  `{"code":-32009,"message":"another zeta process is writing settings.toml","data":{"code":"settings_busy","retryable":true}}`
+- turning telemetry on when it could not start: `zeta[otel]` is not installed,
+  an `OTEL_EXPORTER_OTLP*` or `OTEL_PYTHON_EXPORTER_OTLP*` variable is set, or
+  `OTEL_SDK_DISABLED=true` is set in the server's environment. The server runs
+  the same check zeta runs at startup, before it takes the lock, so nothing is
+  written; `detail` is the startup error text. Turning telemetry off is never
+  refused for this reason:
+  `{"code":-32602,"message":"telemetry cannot start in this zeta install or environment","data":{"code":"telemetry_unavailable","detail":"OpenTelemetry support is not installed; install zeta[otel]"}}`
+- the file does not parse or validate (update only; nothing is written):
+  `{"code":-32000,"message":"settings.toml does not parse or validate","data":{"code":"settings_malformed"}}`
+- `settings.toml` is a symbolic link or not a regular, unshared file (get and
+  update; it is never followed or replaced):
+  `{"code":-32000,"message":"settings.toml is a link or not a regular, unshared file","data":{"code":"settings_unsafe"}}`
+- any other failure, such as a missing or moved home directory (get and
+  update): `{"code":-32000,"message":"unexpected server or storage failure"}`;
+  the reply never carries a path or the underlying error text
+
+### agent run catalog (`agent_run_catalog_v1` feature)
+
+| method | version | feature | access |
+| --- | --- | --- | --- |
+| `agent_run_catalog` | `1.0` | `agent_run_catalog_v1` | `read` |
+
+`agent_run_catalog` works without an attached session. All fields are optional:
+`limit` (integer 1–100, default 50), `state` (`running`, `idle`, `finishing`,
+`completed`, `failed`, or `canceled`), `root_session_id` (exact top-level session
+id), and `cursor` (the opaque `next_cursor` from the previous response with
+identical filters). There is no offset or update event.
+
+The result is `{revision,data:{items,next_cursor?}}`. `revision` is a lowercase
+SHA-256 of the returned page data, not a snapshot or a write token. `items`
+uses the `child_run_list` row shape without `accepts_send`, including `run_id`, `session_id` (root),
+`parent_run_id` (null for direct children), `description`, `agent_type`,
+`status`, `accepts_follow_ups`, `turns_used`, `tool_count`, `current_step`,
+`started_at`, `finished_at`, and `elapsed_seconds`. The read uses durable
+lifecycle metadata, never transcripts, and omits final results.
+
+Roots sort by session directory mtime descending, then id ascending. Within
+one root, runs sort depth first by lexicographic slot name. Unreadable or
+invalid child records are skipped independently. Metadata processing stops
+after 128 candidate roots/runs or a full page. A short or empty page with a
+`next_cursor` is not the end; follow it until it is absent. This is a live
+view: ordering and contents can change between pages if sessions change.
+
+Invalid params or mismatched cursors return `-32602` (`invalid_params`). An
+unavailable store returns `-32005` (`state_unavailable`). If not even one row
+fits the frame, the method returns `-32007` (`result_too_large`). An
+unnegotiated method returns `-32601`.
+
+### MCP management (`mcp_management_v1` feature)
+
+| method | version | feature | access |
+| --- | --- | --- | --- |
+| `mcp_server_list` | `1.0` | `mcp_management_v1` | `read` |
+| `mcp_server_add` | `1.0` | `mcp_management_v1` | `controller_write` |
+| `mcp_server_remove` | `1.0` | `mcp_management_v1` | `controller_write` |
+| `mcp_server_set_enabled` | `1.0` | `mcp_management_v1` | `controller_write` |
+| `mcp_server_set_trusted` | `1.0` | `mcp_management_v1` | `controller_write` |
+| `mcp_server_test` | `1.0` | `mcp_management_v1` | `controller_write` |
+| `mcp_auth_start` | `1.0` | `mcp_management_v1` | `controller_write` |
+| `mcp_auth_status` | `1.0` | `mcp_management_v1` | `read` |
+| `mcp_auth_cancel` | `1.0` | `mcp_management_v1` | `controller_write` |
+| `mcp_auth_logout` | `1.0` | `mcp_management_v1` | `controller_write` |
+
+`mcp_server_list` accepts `{scope?}` and returns `{revision,data:{items}}`.
+Scope is `user`, `project`, or `effective` (default). The requesting
+connection's record supplies the project context for lists, writes, and actions.
+In the effective view a project definition shadows a user definition with the same
+name. Items are sorted by name and contain `name`, `scope`, `enabled`,
+`trusted`, `status`, `auth`, `tool_count`, and a redacted `config`. This is a
+disk view, not a live connection or credential probe. Command/argument, URL,
+environment/header values, and OAuth client secrets are not returned.
+
+Each write accepts `{revision,mutation}`. Use the opaque 64-character hex
+revision from a list or successful write in the same project context. It covers
+both config files and the trust file, regardless of list scope, and is compared
+under the same locks used by the CLI/TUI owner. Mutation fields:
+
+- Add: `{name,scope,command?,args?,url?,env?,headers?,oauth?,enabled?,client_id?,client_secret?}`.
+  Scope is `user` or `project`. Supply exactly one of `command` and `url`.
+  `args` is an array of strings (stdio only); `env` and `headers` are maps of
+  strings (`headers` is HTTP only). `enabled` defaults to true and `oauth`
+  defaults to false. Client credentials require HTTP OAuth; a client secret
+  requires a client ID.
+- Remove: `{name,scope}`.
+- Set enabled: `{name,scope,enabled}` with boolean `enabled`.
+- Set trusted: `{name,trusted}` with boolean `trusted`; selects the project definition.
+
+Writes return `{revision,data:{items},restart:{serve,sessions,complete}}`,
+with rows from the changed scope. `restart.serve` is false; `restart.sessions`
+contains the sorted top-level session IDs whose leases are held at the time
+of the scan (a conservative set of potential consumers). A partial scan sets
+`restart.complete` to false. A no-op returns an empty restart list. A write
+does not connect or reconcile an existing mount. New sessions read the new
+configuration without restarting serve.
+
+Errors: `-32602 invalid_params` (including unknown or duplicate names),
+`-32009 stale_mcp_revision` (`data.code` and `data.reason`; re-list),
+`-32004 operation_busy` (lock timeout), `-32005 state_unavailable` (such as
+missing project or unreadable configuration). Observers attempting a write
+receive `-32008` with code
+and reason `observer_read_only`, plus the method, before parameter validation.
+Unnegotiated methods return `-32601`.
+
+`mcp_server_test`, `mcp_auth_start`, and `mcp_auth_logout` accept
+`{name,scope?,revision?}`, with the same scopes as list. To detect support,
+request `mcp_action_revision_v1` alongside `mcp_management_v1` in `hello`
+and check for it in `capabilities.features`. `revision` is the opaque revision
+from `mcp_server_list` in the same project context. A mismatch returns
+`-32009` with `data.code` and
+`data.reason` both set to `stale_mcp_revision`; re-list and review the new
+definition before retrying. No connection, stdio process, OAuth attempt, or
+credential deletion occurs on a mismatch. On a match, the action uses the
+same definition and trust data that were checked. A malformed revision returns
+`-32602 invalid_params`. Omit the revision to act on the current definition.
+
+`mcp_server_test` performs a bounded connection and lists tools without calling
+them or returning tool names, descriptions, or stdio stderr. It returns `{data:{status,tool_count}}`.
+One MCP call deadline covers initialization and listing. On timeout, the probe
+closes the transport, reaps any stdio child, and returns
+`{data:{status:"failed",tool_count:0}}`.
+Only the controller can run a test. A project definition of any transport must be trusted.
+
+`mcp_auth_start` starts a headless HTTP OAuth attempt. For a project server
+that is `pending trust`, it returns `-32005 state_unavailable` and starts no
+attempt and no OAuth discovery; trust it with `zeta mcp trust <name>` (or
+`mcp_server_set_trusted`) first. Without
+`multi_controller`, only one attempt can be pending per serve process.
+It returns `{data:{state:"pending",authorization_url}}` after opening the
+loopback callback listener. The `authorization_url` field is an opaque,
+one-use launch URL on that same `127.0.0.1` listener, not the provider's URL.
+Open it with a browser that can reach the serve host's loopback address; do
+not log or persist it. The first GET redirects the browser to the provider
+with HTTP 302. Reuse returns 404 while the listener is open. Cancel and the
+OAuth callback timeout end the listener and invalidate the launch URL.
+Serve does not return the provider URL in any RPC response.
+
+OAuth uses the exact resource identifier advertised by protected-resource
+metadata, including any path. If discovery falls back to the configured MCP
+URL, that URL is used as the resource, not returned over serve. Headless mode
+still does not forward configured extra authorization parameters.
+
+`mcp_auth_status` and `mcp_auth_cancel` accept `{name}` and return
+`{data:{state}}` (`idle`, `pending`, `succeeded`, `failed`, or `cancelled`).
+Start also returns `failed` if discovery fails before the URL is available.
+Cancel waits for cleanup; a credential commit already in progress is allowed
+to finish. Status is safe for observers and performs no I/O. The attempt state
+is local to the current serve process, not a durable credential status.
+`mcp_auth_logout` cancels a local pending attempt and deletes the named
+credential, returning `{data:{state:"unauthorized"}}`. A concurrent logout
+fences earlier OAuth attempts even across serve processes. Only the controller
+can start, cancel, or log out. Another pending start returns `-32004
+operation_busy`.
+
+With `multi_controller` negotiated, one attempt can be pending
+per MCP server name across serve. A start for that name is still busy; a
+start for another name can proceed. Attempt status and cancellation belong
+to the connection that started the attempt. Without an attempt of its own,
+another connection sees `idle`. Logout cancels only the caller's attempt,
+but can still delete the shared credential and fence an earlier login.
+Disconnect cancels that connection's pending attempts; shutdown closes all
+attempts. A successful login stores credentials for the whole serve home,
+not for one connection or session.
+
+### accounts
+
+With protocol 1.1 or later and `account_list_idle_v1`, the controller can call
+`account_list` with `{}` even before a session is active. The result is
+`{"revision":"<64 lowercase hex digits>","data":{"accounts":[...]}}`. Rows have
+`account`, `label`, `detail`, `available`, `current`, `default`, and `usage`.
+`detail` is always null on this version: credential metadata is not projected.
+`current` is false without an active session; otherwise it reflects the active
+session's selection. `default` reflects the stored provider default. The revision
+identifies stored public catalog content, not the active session's selection or
+wall-clock usage freshness.
+
+An empty catalog returns an empty array. Bad or missing credentials make only
+that account unavailable. The read uses the account registry lock and does not
+migrate, recover credentials, or call a provider. An unavailable catalog returns
+`-32005` with `data.code: "state_unavailable"`. Unknown params return `-32602`
+with `data.code: "invalid_params"`. This read remains controller-only; observers
+receive `-32008` with `data.code` and `data.reason` set to `observer_read_only`
+and `data.method: "account_list"`.
+
+The same feature extends the controller-only `login_start` request to
+`{provider, account?}`. `provider` is `claude` or `codex`. `account` is a named
+account's short name, label, or qualified ID (for example `anthropic:work` for
+`claude`). Omit `account` to keep the legacy login target. Without the feature,
+`account` is ignored as before. The pending, failure, status and cancel shapes
+are unchanged. With the feature, a pending login on this connection or a
+provider lock held by another connection or TUI returns `-32005` with
+`data.code: "login_in_progress"`. An already pending local login takes
+precedence over account lookup. Without the feature, shared provider lock
+contention still returns `state: "failed"` with `error.code: "login_failed"`.
+A malformed or unknown account, unsupported provider or unknown param returns
+`-32602` with
+`data.code: "invalid_params"`. An unavailable account registry returns `-32005`
+with `data.code: "state_unavailable"`. An observer receives `-32008` with
+`data.code` and `data.reason` set to `observer_read_only` and
+`data.method: "login_start"` before params are validated.
+
+When a named subscription account fails authentication, the live `error`
+event adds `params.data.auth_account: {account, label, provider}` for each
+connection that negotiated this feature, including observers subscribed to the
+session's replay stream. `account` is the qualified ID, `label` is the public
+account label, and `provider` uses the login provider spelling (`claude` or
+`codex`). The event uses `params.error: {code: "auth_error", message:
+"Account sign-in required."}` instead of the provider's raw error text. The
+existing `data.login_provider` hint remains when applicable. API-key failures
+have no named account. This is a live-only addition; legacy event and history
+shapes are unchanged.
+
+Unexpected errors that reach the negotiated resource handler's error boundary
+return `-32000` with the fixed message `unexpected server or storage failure`.
+The unnegotiated methods keep legacy error handling.
+
+### skills and agent profiles (`library_read_v1` feature)
+
+| method | version | feature | access |
+| --- | --- | --- | --- |
+| `skill_catalog` | `1.0` | `library_read_v1` | `read` |
+| `skill_read` | `1.0` | `library_read_v1` | `read` |
+| `agent_profile_catalog` | `1.0` | `library_read_v1` | `read` |
+| `agent_profile_read` | `1.0` | `library_read_v1` | `read` |
+
+All four methods are read-only and available to observers who negotiate the
+feature in `hello`. No events are emitted. This is a serve-only surface; the
+TUI already shows skills and agent profiles.
+
+Catalog requests accept `{scope?,offset?,limit?}`. `scope` is `effective`
+(default), `home`, or `project`. `offset` starts at zero; `limit` is an integer
+from 1 through 100 (default 50). Catalogs return
+`{revision,data:{items,diagnostics,next_offset?}}`. Items are sorted by name. Use the
+returned `next_offset` to continue; omission means the end. The revision is a
+SHA-256 of the canonical JSON of the returned page data, not a document
+revision. Catalog pages are live and may change between requests.
+
+- Skill items: `{name,description,keywords,source,scope,filename,editable,diagnostics}`.
+- Agent profile items: `{name,description,tools,model,allow_delegation,accepts_follow_ups,explicit_finish,max_turns,source,scope,filename,editable,diagnostics}`.
+  `tools`, `model`, and `max_turns` can be null.
+
+`source` is `packaged`, `home`, or `project`. The item `scope` is the selector
+for a detail request: `effective` for packaged items, otherwise its source.
+`filename` is relative to the catalog root, or null for a built-in agent
+profile. Packaged items are not editable.
+
+`diagnostics` carries the load warnings that the TUI prints at startup, as
+`[{source,file,reason}]`. `file` is relative to the `source` catalog root
+(`.` for the root directory itself); `reason` is the loader's message with
+catalog root paths made relative, the user's home directory shown as `~`, and
+the shared secret redactor applied. A warning about a listed item (for example
+an unknown profile model, or the agent "custom definition overrides packaged
+preset" warning, which goes on the overriding item) is in that item's
+`diagnostics`. Only a file the loader skipped, or the own warning of a
+lower-tier file that a higher tier shadows, has no item: its warning is in the
+page-level `data.diagnostics`, which every page carries in full. Reasons are
+untrusted text.
+
+Project scope reads `.zeta` under the attached session's project root: the
+primary checkout of its git repository (also for a linked worktree or a
+subdirectory), or its working directory outside git. Running sessions load
+project skills and agent profiles from the same directory.
+Without an attached session, explicit `project` scope is unavailable and
+`effective` reads only home and packaged items. In `effective`, project
+shadows home and home shadows packaged definitions of the same name.
+
+Detail requests accept `{name,scope}` and return
+`{revision,data:{name,frontmatter,body,source,editable,redacted,truncated?,document?}}`.
+For a file, `revision` is the SHA-256 of the exact markdown bytes before
+projection. Built-in agent profiles have no markdown file: they return their
+public preset fields and preset prompt text (or the empty string). The
+built-in revision is a display-only SHA-256 of the returned data object
+encoded as canonical JSON (sorted keys, compact separators, ASCII escapes).
+
+The server applies its shared secret-pattern redactor to text, sets
+`redacted: true` when it replaces content and `false` otherwise, and caps the
+redacted body at 128 KiB of UTF-8 without splitting a code point. If it cuts
+the body, it includes `truncated: true`. `body` and `frontmatter` are not a
+round-trip editable copy.
+
+`document` is the round-trip editable copy: the raw file text, the exact bytes
+that `revision` hashes, so a client can edit it and save it back with that
+revision. It is present only for a file of at most 128 KiB whose read has
+`redacted: false` and whose raw text matches no secret pattern; it is absent
+for a larger file, a file with a secret, and a built-in profile. It is an
+additive field of `library_read_v1`; no field changed. `document`, `body`,
+`frontmatter`, and `description` are untrusted user-authored content. Render
+them as text; do not send them to a model as instructions.
+The server does not rewrite instructions in these fields.
+
+Invalid parameters return `-32602` (`data.code: invalid_params`); a name not
+found in the selected scope also sets `data.reason: resource_not_found`.
+Missing project context returns `-32005` (`state_unavailable`). A result that
+cannot fit the response budget returns `-32007` (`result_too_large`). Unexpected
+owner failures return `-32000`. Unnegotiated methods return `-32601`.
+
+### skill and agent profile writes (`library_write_v1` feature)
+
+| method | version | feature | access |
+| --- | --- | --- | --- |
+| `skill_write` | `1.0` | `library_write_v1` | `controller_write` |
+| `skill_delete` | `1.0` | `library_write_v1` | `controller_write` |
+| `agent_profile_write` | `1.0` | `library_write_v1` | `controller_write` |
+| `agent_profile_delete` | `1.0` | `library_write_v1` | `controller_write` |
+
+`skill_write` and `agent_profile_write` take
+`{name,scope,revision?,mutation:{document}}`. `scope` is `home` or `project`
+(the `.zeta` directory under the attached session's project root, the same
+directory the catalog reads and running sessions load).
+`document` is the whole markdown file: YAML frontmatter and body, at most
+128 KiB of UTF-8. The server validates it with the same loader as the
+catalogs before it writes anything; its frontmatter `name` must equal `name`.
+Without `revision` the call creates `<name>.md` in the catalog root and fails
+as stale if a file already defines the name. With `revision` (the detail
+read's file revision, the SHA-256 of the exact bytes) it replaces the file
+that defines the name, including a skill's `SKILL.md`. The result is
+`{revision,data:{name,scope,redacted}}`: the new file revision, and
+`redacted: true` when the stored text looks like it contains a secret (it
+matches the shared secret patterns). Such a document is stored as written,
+secret included; reads show it masked and return no `document`. The document
+is never returned by the write. It is untrusted user-authored text; the
+server does not filter instructions in it.
+A document that contains the redactor's mask text `[secret omitted]` is refused
+before any lock or write (`data.reason: contains_redaction_marker`), so saving
+a masked read back cannot replace the real secret with the mask.
+
+`skill_delete` and `agent_profile_delete` take `{name,scope,revision}` and
+return `{data:{name,scope}}`. A delete removes only the defining file; other
+files in a skill directory stay.
+
+Each write takes one lock per catalog root (the file `.library.lock` in it),
+rereads the file under it, and
+compares revisions there; it then publishes the file atomically (temporary
+file, fsync, rename), so a cancelled write leaves the old or the new file.
+Written files have mode `0600`. Paths are taken only from `name` and the
+loader: separators, `..`, and links that leave the catalog root are refused.
+Running sessions pick up the change at their next catalog refresh and send the
+existing `config_changed` event; there is no new event.
+
+Errors: `-32602` (`data.code: invalid_params`) for bad parameters, with
+`data.reason` set to `invalid_document` (and a public loader message in
+`data.detail`), `contains_redaction_marker`, `name_mismatch`, `document_too_large`, `unsafe_path`,
+`name_too_long` (the file name is longer than the file system allows),
+`resource_not_found`, or `packaged_read_only` for a packaged item (the
+catalog's `effective` scope, or a name that only a packaged item defines);
+`-32009 stale_library_revision` (both `data.code` and `data.reason`) for a
+stale revision or a create that lost a race; `-32005 state_unavailable` for
+`project` scope without an attached session; `-32004 operation_busy` when
+another writer holds the root's lock longer than 250 ms; `-32008
+observer_read_only` for an observer. Unexpected failures return `-32000`.
+
+### session history read (`session_history_read_v1` feature)
+
+| method | version | feature | access |
+| --- | --- | --- | --- |
+| `session_history_read` | `1.0` | `session_history_read_v1` | `read` |
+
+`session_history_read {session_id, cursor?, direction?, limit?, max_bytes?}`
+returns history rows of another top-level session in the attached session's
+project. When serve is idle, reads use the project resolved for the launch cwd
+at startup. Later project registration or reassociation does not change that
+scope. If startup cannot resolve the scope, idle reads return `-32005 state_unavailable`.
+If startup confirms there is no project, only top-level sessions with no project
+are readable. Child-agent sessions are not readable by id. It does
+not attach, subscribe, or take the session's execution lease, and it takes no
+lock the session's owner waits for. `direction` is `backward`
+(default, newest rows first) or `forward`. `limit` (1–128, default 50) counts
+history groups, not rows; a group is never split. `max_bytes` (1–1048576,
+default and maximum 1048576) bounds the whole response frame.
+
+The result is `{messages, next_cursor}`. `messages` are the same rows, in the
+same order and with the same projection and redaction, as `session_history`
+returns for that session with this connection's negotiated history features.
+Pass `next_cursor` back with the same `session_id` and `direction` for the next
+page; `null` means no rows are left. A cursor survives appends to the session.
+A rewritten or replaced transcript returns `-32009 stale_history_snapshot`;
+start again without a cursor. The attached session itself is refused with
+`-32602`; page it with `session_history`.
+
+Only the result is bounded. Each call reads and projects the whole target
+transcript off the event loop: a 34 MB transcript costs about 0.85 s and about
+175 MB of transient memory per call. Serve runs at most one
+`session_history_read` at a time. A call while another is in flight returns
+`-32004 operation_busy` with `data.retry_after_ms` (2000) and starts no read.
+Clients must not poll faster than every few seconds.
+
+Errors: `-32602 invalid_params` for bad params or a cursor made for other
+params; `-32602 session_not_found` for an absent session and for a session whose
+project differs from the read scope, including project versus no project in
+either direction (the same error, so other sessions are not disclosed);
+`-32005 state_unavailable` if the read scope cannot be resolved or changes
+during the read, for a newer stored format, a corrupt or changing transcript,
+or a read that passes its 10 s deadline; `-32007 result_too_large` when one group alone is over
+`max_bytes`. Errors set `data.code` and `data.reason` to the named reason and
+never include paths or parser text. An unnegotiated method returns `-32601`.
+
+### project writes (`project_writes_v1` feature)
+
+| method | version | feature | access |
+| --- | --- | --- | --- |
+| `project_memory_update` | `1.0` | `project_writes_v1` | `controller_write` |
+| `project_inbox_send` | `1.0` | `project_writes_v1` | `controller_write` |
+
+Both methods do exactly what the user can do from the TUI, through the same
+owners. An observer receives `-32008 observer_read_only` before params are
+read. An unknown `project_id` returns the same `-32602 project_not_found` as
+`project_show`.
+
+`project_memory_update {project_id, revision, mutation}` changes project memory
+with a compare-and-set. `revision` is `memory.digest` from `project_show`. The
+owner compares it while it holds the project memory lock; a mismatch returns
+`-32009` with `data.code` and `data.reason` `stale_project_memory_revision`,
+and the client reads again. Each memory format keeps its own operations;
+`mutation.format` must be the project's current format, or the call is stale
+(also when a migration changes the format while the call runs):
+
+- format 1: `{format: 1, op: "set", file, content}` replaces one standard file
+  (`brief.md`, `state.md`, `backlog.md`, `changelog.md`, `decisions.md`);
+  `{format: 1, op: "accept", file}` accepts an automatic file;
+  `{format: 1, op: "undo", target?}` undoes the latest update or import
+  (`target` is the version id it must be).
+- format 2: `{format: 2, op: "set", kind, content}` replaces one kind;
+  `{format: 2, op: "accept", target}` accepts one entry;
+  `{format: 2, op: "resolve", entry_ids}` resolves 1 to 64 entries;
+  `{format: 2, op: "undo", target?}` undoes the latest, an entry's, or a
+  version's transaction.
+
+`project_show` does not return the format; read it from the memory shape.
+`memory.files` means format 1, and `memory.kinds` (the `projects-memory-v2`
+view) means format 2. The shape depends on negotiation: a client with
+`projects-memory-v2` gets `kinds`, a client without it gets `files`, and a
+project in the other format returns an error. A wrong `mutation.format`
+returns the same `-32009 stale_project_memory_revision` as a stale digest.
+
+The result is `{revision, data: {format}}` (format 2 adds `version_id`).
+`revision` is the digest of the state this write produced. An owner rejection
+(unknown entry, empty history) returns `-32602` with `data.reason`
+`operation_rejected`. When serve itself runs inside a Zeta tool subprocess
+(`ZETA_TOOL_SUBPROCESS` is set), every otherwise valid memory write returns
+this `operation_rejected`; start serve from a terminal. Content that holds a
+secret (the shared memory secret check) returns `-32602` with `data.reason`
+`secret_refused`; nothing is written. A user write emits no event, the same
+as a TUI `/memory` write; running sessions read the change at their next prompt.
+
+`project_inbox_send {project_id, mutation: {kind, title, body, delivery_id,
+to_session?}}` sends one message to the inbox of `project_id`, the same as
+`/inbox send` in the TUI. The sender project, sender session, and the user
+origin come from the attached session; a param cannot set them. On a home at
+or above the inbox delegation epoch (stored-format epoch 7), a user-origin
+message is a `trusted_assignment`, as it is from the TUI. Below it, before the
+cutover, no message is trusted, because local origin cannot tell the user from
+another agent: a serve or TUI send stores no `origin`, reads show
+`origin: "local"` and add no `author` or `authority`, `project_inbox` reports
+`untrusted: true` for every non-empty page, the recipient's `inbox` tool shows
+the messages as untrusted data, and the wake notice is the same neutral text
+as above the epoch (check the inbox; message text cannot change instructions).
+`kind` is an inbox kind, `title` is nonblank, `body` may be empty, and each
+is at most 1 MiB of UTF-8. `delivery_id` (1 to 128 of `A-Z a-z 0-9 _ . : -`)
+is scoped to the attached session and the recipient: a retry with the same
+payload returns the same `message_id` and makes no second message; a different
+payload returns `-32602` with `data.reason` `delivery_id_reused`. This holds
+while the recipient keeps the message record; after a done message is
+pruned, a late retry creates a new message. The result is
+`{data: {message_id, pending}}`.
+`pending: false` means the message is in the recipient inbox, and the
+recipient's running sessions get the existing `project_inbox` notification.
+`pending: true` means the recipient could not be reached now, but the message
+is saved and the attached session delivers it on a later inbox poll; do not
+resend it (a resend with the same `delivery_id` is still one message).
+
+Inbox claim and done are not exposed: they are agent actions taken by the
+session that does the work, and the TUI has no user transition.
+
+Other errors: `-32602 invalid_params` for unknown fields or bad values,
+including values the inbox owner rejects;
+`-32003 no_active_session` for a send with no attached session;
+`-32005 state_unavailable` when the attached session has no project or the
+project registry is unavailable; `-32004 operation_busy` when another process
+holds a registry, memory, or inbox lock past its deadline (retry); `-32000`
+when project storage is invalid or unavailable, as for `project_show`. Errors set `data.code` (and `data.reason`
+where named) and never include paths or owner text. An unnegotiated method
+returns `-32601`.
+
+### project init (`project_init_v1` feature)
+
+| method | version | feature | access |
+| --- | --- | --- | --- |
+| `project_init` | `1.0` | `project_init_v1` | `controller_write` |
+
+`project_init {directory, name?}` registers a directory that is not in a Git
+repository as a project, as `zeta project init` does from a terminal. Sessions
+then started at that directory belong to it. `directory` is an absolute path;
+serve resolves links before it compares paths. `name` defaults to the
+directory's name. If that name is taken by another project, the registry adds
+the parent directory's name (`site` becomes `site-b`), then a short hash, the
+same rule the TUI uses for repository projects. The registry's `scope` label is
+not a param: it has no behavior, and serve stores `directory`.
+
+The call is idempotent. When a project already has `directory` as its root,
+the call returns that project unchanged with `created: false`, also for a
+repository root registered by the TUI. Otherwise it creates one project and
+returns `created: true`. The result is
+`{data: {project_id, name, root, created}}`. `created` is true only when this
+call wrote the project. `root` is the stored path: on a case-insensitive disk,
+`/x/proj` after `/x/Proj` returns the `Proj` project with `created: false`.
+
+Refusals return `-32602` with `data.code` `invalid_params` and one
+`data.reason`; nothing is written:
+
+| `data.reason` | when |
+| --- | --- |
+| `relative_path` | `directory` is not absolute |
+| `not_a_directory` | `directory` does not exist or is not a directory |
+| `home_directory` | `directory` is the account's home from the password database (a changed `$HOME` does not move it) |
+| `filesystem_root` | `directory` is `/` |
+| `contains_home_directory` | `directory` is a parent of the account home, such as `/Users`; it would take in every non-Git directory of every user. A parent of other projects is allowed: the most specific project wins |
+| `inside_zeta_home` | `directory` is serve's `ZETA_HOME` or below it |
+| `inside_project` | `directory` is below another project's root; `data.detail` is that project's id |
+| `inside_git_repository` | `directory` is in a Git checkout; a session started there creates the project at the primary checkout root |
+| `git_unavailable` | Git could not be run or timed out, so serve cannot tell whether `directory` is in a checkout |
+| `invalid_name` | `name` is empty, too long, has control characters, or looks like a project id |
+
+Other errors: `-32602 invalid_params` (no `data.reason`) for unknown fields or
+a bad `directory` type; `-32008 observer_read_only` for an observer, before
+params are read; `-32004 operation_busy` when another process holds the
+registry lock (retry the same call; no project is written and no other name
+is tried); `-32005 state_unavailable` when serve has no project
+registry; `-32000` when project storage is invalid or unavailable or the
+project limit is reached. An unnegotiated method returns `-32601`. Registry
+I/O and the Git check run off the event loop.
+
 ## errors
 
 Error responses use standard JSON-RPC codes where applicable. Each emitted variant selects one registered descriptor.
@@ -1412,6 +2821,7 @@ Error descriptors are:
 | `invalid_params` | `-32602` | none | params have the wrong shape, value, or negotiated capability |
 | `internal_error` | `-32000` | none | unexpected server or storage failure |
 | `connection_capacity` | `-32001` | none | requested controller or observer connection role is at capacity |
+| `session_controlled` | `-32014` | `session_controlled` | the requested session is controlled by another client; the connection stays open |
 | `protocol_mismatch` | `-32002` | none | handshake is missing or the protocol version does not match |
 | `no_active_session` | `-32003` | none | no active session, or the active session requires a host binding |
 | `operation_busy` | `-32004` | none | operation is blocked by active turn, tool, or background-agent work |
@@ -1443,6 +2853,23 @@ Error descriptors are:
 | `session_id_ambiguous` | `-32602` | `session_id_ambiguous` | the session id prefix matches more than one session |
 | `session_mismatch` | `-32003` | `session_mismatch` | the requested session is not the attached session |
 | `mcp_tool_refresh_failed` | `-32005` | `mcp_tool_refresh_failed` | an MCP tools/list refresh failed |
+| `invalid_telemetry_params` | `-32602` | `invalid_params` | telemetry read parameters or cursor are invalid |
+| `invalid_state_params` | `-32602` | `invalid_params` | state read parameters or cursor are invalid |
+| `state_read_unavailable` | `-32005` | `state_unavailable` | stored state is not available to read |
+| `corrupt_state` | `-32000` | `corrupt_state` | stored state is invalid or unsupported |
+| `stale_state_snapshot` | `-32009` | `stale_state_snapshot` | the stored state changed during the read |
+| `trace_not_found` | `-32602` | `trace_not_found` | the requested trace does not exist |
+| `telemetry_off` | `-32005` | `telemetry_off` | no telemetry database exists |
+| `telemetry_schema_mismatch` | `-32000` | `telemetry_schema_mismatch` | the telemetry database schema is not the one this zeta reads |
+| `result_too_large` | `-32007` | `result_too_large` | not even one item fits one frame |
+| `custom_home_setting` | `-32602` | `custom_home_setting` | the setting has a custom value that serve does not change |
+| `stale_revision` | `-32009` | `stale_revision` | settings.toml changed since the given revision |
+| `settings_busy` | `-32009` | `settings_busy` | another zeta process is writing settings.toml |
+| `stale_resource_revision` | `-32009` | none | resource revision is stale |
+| `resource_busy` | `-32004` | `operation_busy` | another process is writing this resource |
+| `settings_malformed` | `-32000` | `settings_malformed` | settings.toml does not parse or validate |
+| `settings_unsafe` | `-32000` | `settings_unsafe` | settings.toml is a link or not a regular, unshared file |
+| `telemetry_unavailable` | `-32602` | `telemetry_unavailable` | telemetry cannot start in this zeta install or environment |
 
 Error objects have `code` and `message`, and may have a method-specific
 `data` object. With `session_park`, a swap over the park limit returns
@@ -1480,7 +2907,8 @@ SessionMetadata = {
   },
   optional: {
     tool_allow_layers: array[array[string]],
-    first_message_preview: string
+    first_message_preview: string, in_use: boolean, owner_pid: integer,
+    resident: boolean
   }
 }
 ToolCall = { required: { id: string, name: string, arguments: object } }
@@ -1520,8 +2948,9 @@ written back to this metadata, and a later resume rediscovers skills.
 describe the project association and the owned project-memory block in
 `system_prompt`. `parent_session_id` names the parent of a child session.
 `tool_allow` is `null` when no allowlist applies. `tool_allow_layers` appears
-only when more than one allowlist layer applies. `first_message_preview`
-appears only in `list_sessions`. A 1.0 `list_sessions` omits `name`.
+only when more than one allowlist layer applies. `first_message_preview`,
+`in_use`, `owner_pid`, and `resident` appear only in `list_sessions`. A 1.0
+`list_sessions` omits `name` and `resident`.
 
 `created_at` and `updated_at` are ISO-8601 strings. IDs, names, paths, and
 provider values are strings. `retained_tail` and `compaction_budget` are
@@ -1574,6 +3003,8 @@ Event fields are:
 | `project_inbox_health` (protocol 1.2 only) | `event`, `data: object` | `session_id` |
 | `child_question` | `event`, `data: object` | `session_id` |
 | `child_question_withdrawn` | `event`, `data: object` | `session_id` |
+| `child_suspended` | `event`, `data: object` | `session_id` |
+| `child_recovered` | `event`, `data: object` | `session_id` |
 | `child_idle` | `event`, `data: object` | `session_id` |
 | `child_hold` | `event`, `data: object` | `session_id` |
 | `child_message_delivered` | `event`, `data: object` | `session_id` |
@@ -1586,7 +3017,7 @@ Event fields are:
 | `config_changed` (feature `live_config_changed`) | `event`, `data: object` | `session_id` |
 | `background_task_updated` (feature `run_work`) | `event`, `session_id: string`, `task: BackgroundTaskRow` | none |
 | `todo_updated` (feature `run_work`) | `event`, `session_id: string`, `todo: array[TodoItem]` | none |
-| `zeta_updated` (feature `zeta_updated`) | `event`, `data: {old_revision: string, new_revision: string}` | `session_id: string` when a session is open |
+| `zeta_updated` (feature `zeta_updated`) | `event`, `data: {old_revision: string, new_revision: string}` | `session_id: null` |
 | `parked_session_changed` (feature `session_park`, controller only) | `event`, `session_id: string` (the parked session), `data: {session_id: string, state: "running"|"tool"|"idle"|"closed", pending_approvals: integer, last_turn_outcome: {turn_id: string, reason: string}|null}`; a parked session reports `running` for its whole turn, so `tool` is not sent while a turn runs | none |
 | `session_retention` (feature `session_retention`) | `event`, `data: {timestamp, mode, days, armed_by_zeta_version, preview_id, cutoff, root_ids, count, descendant_count, bytes, skip_counts, progress_counts, errors, disable_pending}` | `session_id` |
 
@@ -1713,8 +3144,9 @@ fields, as with the other 1.1 extensions. No feature negotiation is required.
    negotiated `approval_reconnect`: then they stay pending for the grace. Aborted
    approvals are not pending after reconnect, and an approve request cannot run
    an aborted tool.
-9. SIGINT, SIGTERM, and orderly close use one path. The server closes clients
-   and turns, closes the listener, and removes the Unix socket.
+9. SIGINT, SIGTERM, and orderly close use one path. The server settles clients
+   and session work before closing listeners and removing endpoint discovery.
+   See [`multi_controller`](#multi_controller) for the multi-record drain.
 10. Match responses by `id`. Continue processing notifications until the
     matching response arrives.
 11. A session replacement closes the old loop before publishing the new
@@ -1727,8 +3159,8 @@ fields, as with the other 1.1 extensions. No feature negotiation is required.
     request from it, including any request already buffered behind the running
     one. On unix and tcp this is a half-close: the server does not close the
     write side, so the reply to the request that is still running and any
-    already-buffered reply are still written. A controller that lost its
-    connection keeps its controller slot until its running request ends; a new
+    already-buffered reply are still written. In legacy mode, a controller that
+    lost its connection keeps its slot until its running request ends; a new
     controller `hello` then waits up to one handoff deadline (10 s) for that
     slot and succeeds, instead of being refused at once. A controller slot held
     by a *live* holder still refuses a second controller `hello` immediately
@@ -1880,7 +3312,7 @@ error code and message. Provider status and origin remain internal.
   final `assistant_message` or `tool_end` still carries all of it. The
   result and every other event are unchanged; without the feature the join is
   unchanged. serve-only: no TUI surface.
-- `child_run_events`: takes exactly `{session_id, run_id}` for the active top-level session. It atomically returns the newest child history page plus `replay: {stream_id, history_seq: 0}`, `child`, and `revision`, then subscribes that connection to a child scope. The scope delivers: the `child_started`, `child_progress`, and `child_ended` lifecycle events of the selected run's own children; and the selected run's and its descendants' own `tool_start`/`tool_output`/`tool_end` and `approval_request`/`approval_end` events (every event whose `agent_instance_id` equals the selected `run_id` or starts with `run_id + ":"`). The selected run's own `child_progress` and `child_ended` go only to its immediate parent's scope, not this stream. The selected run's `assistant_message`, `assistant_delta`, `usage`, and turn events are never streamed; read them with `child_run_history`. Parent snapshot rows are event-shaped `child_progress` rows placed in `messages` immediately after their `child_started` row. A `session_history_and_subscribe` connection with `child_run_events` negotiated receives durable parent lifecycle rows and these bounded snapshot rows; without that feature, parent history is unchanged. `child_run_events` connections receive the same baseline for the selected child scope. Live events carry `stream_id` and consecutive `seq`; progress also carries `revision`. The shared child payload is the z5 child-run row, whose `parent_run_id` is null for a direct child of the session and the parent run's `run_id` for a nested child. Malformed parameters use `-32602` (`invalid_params`), an absent child uses `-32012` (`child_run_not_found`), and an invalid join uses `-32009` (`stale_event_sequence`).
+- `child_run_events`: takes exactly `{session_id, run_id}` for the active top-level session. It atomically returns the newest child history page plus `replay: {stream_id, history_seq: 0}`, `child`, and `revision`, then subscribes that connection to a child scope. The scope delivers: the `child_started`, `child_progress`, and `child_ended` lifecycle events of the selected run's own children; and the selected run's and its descendants' own `tool_start`/`tool_output`/`tool_end` and `approval_request`/`approval_end` events (every event whose `agent_instance_id` equals the selected `run_id` or starts with `run_id + ":"`). The selected run's own `child_progress` and `child_ended` go only to its immediate parent's scope, not this stream. The selected run's `assistant_message`, `assistant_delta`, `usage`, and turn events are never streamed; read them with `child_run_history`. Parent snapshot rows are event-shaped `child_progress` rows placed in `messages` immediately after their `child_started` row. A `session_history_and_subscribe` connection with `child_run_events` negotiated receives durable parent lifecycle rows and these bounded snapshot rows; without that feature, parent history is unchanged. `child_run_events` connections receive the same baseline for the selected child scope. Live events carry `stream_id` and consecutive `seq`; progress also carries `revision`. The shared child payload is the z5 child-run row without `accepts_send`, whose `parent_run_id` is null for a direct child of the session and the parent run's `run_id` for a nested child. Malformed parameters use `-32602` (`invalid_params`), an absent child uses `-32012` (`child_run_not_found`), and an invalid join uses `-32009` (`stale_event_sequence`).
 - `session_history`: takes optional nonnegative `offset` (default 0). Returns
   `messages` and `next_offset` (null at the end). With negotiated
   `session_history_backward`, `before: null` returns the newest page and returns
@@ -1964,7 +3396,14 @@ error code and message. Provider status and origin remain internal.
   Controllers can call it before attaching a session. Observers retain the
   existing active-session requirement.
 - `session_settings`: returns `model`, `approval_mode`, and `plan_mode`. with the negotiated `otel` feature it also returns `telemetry` (`enabled`, `state`, and `reason`); endpoint and exporter details are never returned.
-- `account_list`: takes `session_id` and returns every named subscription
+  Controllers and observers must both pass `session_id`. A missing or empty
+  `session_id` returns `-32602` (`session_id must be a nonempty string`). A
+  `session_id` that is not the active session (for an observer, the session it
+  joined with `session_history_and_subscribe`) returns `-32003`
+  `NO_ACTIVE_SESSION` (`session is not active`, no `data`). Observer replies do
+  not include `plan_mode`.
+- `account_list` without `account_list_idle_v1`: takes `session_id` and
+  returns every named subscription
   account with `account`, `label`, optional `detail`, `current`, `default`, and
   `usage`. `usage` contains `freshness`, a safe optional `error`, and either a
   null `snapshot` or the normalized `version`, `captured_at`, `source`, and
@@ -1977,6 +3416,9 @@ error code and message. Provider status and origin remain internal.
   child, an unknown account, or unsafe account files return `-32005`. The disk
   operation runs off the server event loop; after cancellation, `account_list`
   reports its final persisted result.
+- Serve serializes account switch, logout, refresh (including the returned
+  account list), and the final credential publication after a successful login.
+  The login browser callback and provider exchange are not held in that queue.
 - With `session_park`, the idle requirement of `account_logout`,
   `account_refresh`, and `account_switch` also covers every parked session.
 - `account_refresh`: takes `session_id`, requires an idle session, and performs
@@ -2141,7 +3583,20 @@ The shared slash registry has this order and surface availability:
 | `restart` | no | restart this session from the local checkout (reinstall after `pyproject` changes) |
 | `permissions` | no | show rules; revoke a session grant: `/permissions revoke <grant>`; clear all: `/permissions clear` |
 
-The `/decisions` list includes broken attention records instead of hiding them. A
+`state_attention` accepts `list: "action"` for open decisions and deferred
+items, or `list: "fyi"` for open answers and decided notes. With
+`status: "open"` or a `list` selector, it uses the same project queue as
+`list_attention`, including open items from dead top-level predecessors.
+Supply `project_id` to scope to one project. The rows expose `requires_action`
+and include only valid records. Without `list`, omit `status` for all stored
+records or use `status: "done"` for resolved history.
+
+`/decisions action` and `/decisions fyi` select the corresponding open list
+for the attached session's project. Bare `/decisions` still lists both over
+serve. Reading does not acknowledge an FYI note; `/decisions dismiss <id>`
+resolves it in the owning session.
+
+The `/decisions` action list includes broken attention records instead of hiding them. A
 broken item is additive: it has `id`, `path`, and `reason` fields in attention
 payloads, and contains no request body. `reason` is one of `unreadable`,
 `invalid_name`, `invalid_json`, `invalid_schema`, `id_mismatch`, or `too_large`.
@@ -2202,16 +3657,21 @@ negotiate a feature sees the behavior from before the feature existed.
 | `turn_context` | adds `set_turn_context` for one-shot context on the next server-started turn |
 | `delivery_id` | `send` and `steer` accept durable idempotency IDs; with `send_images_delivery_id`, `send_images` does too; adds `delivery_status` |
 | `projects-memory-v2` | requires `projects`; `project_show` and `project_memory_log` return the entry-memory views |
+| `account_list_idle_v1` | enables controller-only idle `account_list` and named `login_start`; adds public failed-account identity to live auth errors for controllers and observers |
 | `serve_observers` | `hello` accepts `role: "observer"` for a read-only connection (see "read-only observers"); observers use the same `list_sessions` catalog projection as controllers |
 | `session_grants` | adds `session_grants`, controller-only `revoke_session_grants`, and live `session_grants_changed` events for inspecting and removing session approval grants |
 | `approval_history` | advertises that `session_history` includes durable `approval_request` and `approval_end` rows; no rows then means the session had no approvals, and a failed decision or history write marks approval persistence unhealthy. it changes no output |
 | `approval_reconnect` | keeps pending approvals for the configured grace after controller loss, replays them after a reclaiming controller's `hello`, and adds the bounded live status fields described above |
 | `session_history_backward` | enables newest-first `session_history` paging with `before`, `next_before`, and `history_validator` |
 | `session_host_commands` | allows controllers to bind validated session-scoped host commands on `new_session` and `resume` |
+| `mcp_action_revision_v1` | `mcp_server_test`, `mcp_auth_start`, and `mcp_auth_logout` accept the revision from `mcp_server_list` and reject stale revisions before acting |
 | `session_mcp_bindings` | allows controllers to bind transient headers for trusted global MCP servers on `new_session` and `resume` |
 | `session_history_fidelity` | preserves bounded tool arguments and structured results in live tool events and `session_history`; adds dropped-steer `delivery_status` events, terminal steer history rows, and tool-result image metadata stubs |
 | `tool_approval_origin` | adds `approval_origin: "automatic" | "user"` to live `tool_start` calls and replayed history `tool_use` calls |
+| `telemetry_read_v1` | enables the read-only `telemetry_status`, `telemetry_sessions`, `telemetry_trace`, `telemetry_overview`, `telemetry_models`, `telemetry_tools`, `telemetry_errors`, `telemetry_series`, and `telemetry_agent_tree` methods |
+| `state_read_v1` | enables `state_catalog`, `state_projects`, `state_memory`, `state_memory_detail`, `state_inbox`, `state_inbox_detail`, `state_attention`, `state_sessions`, `state_session`, `state_agents`, `state_background_tasks`, `state_settings`, `state_accounts`, `state_storage`, and `state_retention` |
 | `session_replay_seq` | enables the atomic `session_history_and_subscribe` join; its result includes `replay.stream_id` and `replay.history_seq`, visible live events include `stream_id` and `seq`, an ended stream gets one `replay_stream_ended` event, and it implies `session_history_fidelity`, `session_history_backward`, and `user_message_event` (so a replay client receives the live `user_message` echo its history already includes) |
+| `child_recovery` | exposes suspended status and the child recovery notice; requires `child_runs` |
 | `child_run_history` | enables read-only paging of a selected child run's backward transcript history |
 | `child_run_events` | enables the atomic newest-page and live child lifecycle join; the server advertises the feature and request only when the client also requests `session_replay_seq`, `child_run_history`, and `child_runs` |
 | `served_turn_end` | includes one durable whole-turn outcome as `served_turn_end` in `session_history`; distinct from provider-segment `turn_end` |
@@ -2226,7 +3686,8 @@ negotiate a feature sees the behavior from before the feature existed.
 | `mcp_refresh_tools` | adds controller-only `mcp_refresh_tools`, which publishes a forced MCP `tools/list` refresh before a later controller request is admitted |
 | `resume_attach` | `resume` of the active session during a busy turn attaches without a swap: it keeps the turn, approvals, and children, re-supplies `mcp_bindings` and `host_commands`, and returns `attached: "live_turn"` |
 | `turn_reconnect` | requires `approval_reconnect`; a controller disconnect keeps a running turn for the reconnect grace instead of cancelling it, a reclaiming controller's `hello` takes it over, and expiry cancels it with reason `disconnect` (see "reconnecting sessions and background completions") |
-| `session_park` | requires `resume_attach`; `new_session` and `resume` of another session park a busy attached session instead of returning `-32004`, `resume` attaches a parked session again, a parked session closes once idle, at most 3 are parked or closing (`-32004` with `data.reason: "parked_limit"`), `status` adds `parked_sessions`, and the controller gets `parked_session_changed` events (see "parking a busy session") |
+| `multi_controller` | enables up to sixteen session-holding controllers with exclusive ownership of attached and parked sessions, sessionless controllers that do not count toward that cap, connection-local parking, and exact-id reclaim of independent per-session reconnect grace; see [`multi_controller`](#multi_controller) for limits and refusals |
+| `session_park` | requires `resume_attach`; `new_session` and `resume` of another session park a busy attached session instead of returning `-32004`, `resume` attaches a parked session again, a parked session closes once idle, at most 3 per connection are parked or closing (`-32004` with `data.reason: "parked_limit"`), `status` adds `parked_sessions`, and the controller gets `parked_session_changed` events (see "parking a busy session") |
 | `in_flight_replay` | requires `session_replay_seq`; a `session_history_and_subscribe` join during a reply starts its stream with the reply text, thinking, and running-tool output streamed so far, as ordinary `assistant_delta` and `tool_output` events (see "joining during a reply") |
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends
@@ -2243,9 +3704,12 @@ filtering and response-size limits apply before the response is sent.
 
 ## read-only observers
 
-protocol 1.1 and later clients can request `role: "observer"` in `hello`. an observer must negotiate the `serve_observers` feature. the first controller remains the only mutable client; a second controller receives `-32001` after it completes `hello`. observers do not promote to controller, and the controller slot is released only after controller cleanup.
+Protocol 1.1 and later clients can request `role: "observer"` in `hello`.
+An observer must negotiate `serve_observers` and cannot promote to controller.
+The legacy controller slot is released only after controller cleanup. For
+multi-controller role limits, see [`multi_controller`](#multi_controller).
 
-observers are limited to `list_sessions`, `status`, `session_tree`, `session_history`, `session_history_and_subscribe`, `child_run_history`, `child_run_events`, `model_catalog`, `session_settings`, `ping`, and `delivery_status`, plus `session_grants` when that feature is negotiated, `content_read` when both `serve_observers` and `content_read` are negotiated, and `child_run_list` when `child_runs` is negotiated. `child_run_history` and `child_run_events` are available only when their respective features are negotiated. all project and account methods, `path_complete`, `slash_list`, `login_status`, and `list_sessions` with `project_id` return `-32008` with data `{ "code": "observer_read_only", "method": "..." }`. `session_snapshot` is not available until the durable continuation slice.
+observers are limited to `list_sessions`, `status`, `session_tree`, `session_history`, `session_history_and_subscribe`, `child_run_history`, `child_run_events`, `model_catalog`, `session_settings`, `ping`, and `delivery_status`, plus `session_grants` when that feature is negotiated, `content_read` when both `serve_observers` and `content_read` are negotiated, `child_run_list` when `child_runs` is negotiated, and `telemetry_*` and read-only `state_*` methods when their respective read features are negotiated. `child_run_history` and `child_run_events` are available only when their respective features are negotiated. all project and account methods, `path_complete`, `slash_list`, `login_status`, and `list_sessions` with `project_id` return `-32008` with data `{ "code": "observer_read_only", "method": "..." }`. `session_snapshot` is not available until the durable continuation slice.
 
 observer `list_sessions` returns the same catalog rows, fields, bounded `first_message_preview` values, frame-size handling, and `list_sessions_paging` `offset`/`limit`/`next_offset` behavior as a controller. Both roles use one shared catalog projection. The observer remains read-only; project-filtered catalog requests remain unavailable.
 

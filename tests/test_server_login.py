@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
 import threading
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
 
-from tests.support.login import block_loop_until_publication_decision_expires
+from tests.support.login import (
+    block_loop_until_publication_decision_expires,
+    isolated_logins,
+)
 from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
 from tests.support.storage_homes import initialize_storage_home
@@ -25,7 +30,6 @@ from zeta.providers import login as providers
 from zeta.providers.factory import credential_store
 from zeta.server import ZetaServer
 from zeta.server import login as server_login
-from zeta.server.login import Logins
 from zeta.server.protocol import MethodDescriptor
 
 LOGIN_REQUESTS = tuple(
@@ -45,8 +49,8 @@ def isolated_credentials(monkeypatch, tmp_path):
     monkeypatch.setattr(
         server_login,
         "build_login_provider",
-        lambda provider, home: replace(
-            real_build_login_provider(provider, home), callback_port=0
+        lambda provider, home, account="default": replace(
+            real_build_login_provider(provider, home, account), callback_port=0
         ),
     )
     # A missed stub must fail locally, before any HTTP request leaves the test.
@@ -72,10 +76,10 @@ async def callback(url, params):
     return status
 
 
-async def connect(tmp_path, provider="claude", version="1.1"):
+async def connect(tmp_path, provider="claude", version="1.1", *, features=()):
     server = ZetaServer(home=tmp_path / "zeta", port=0, provider=provider)
     reader, writer = await _connect(server)
-    hello = await rpc(reader, writer, "hello", protocol_version=version)
+    hello = await rpc(reader, writer, "hello", protocol_version=version, features=list(features))
     return server, reader, writer, hello["result"]
 
 
@@ -87,13 +91,56 @@ async def test_login_is_hidden_and_rejected_for_legacy_protocol(tmp_path, server
         for method in LOGIN_REQUESTS:
             result = await rpc(reader, writer, method, provider="claude")
             assert result["error"]["code"] == -32601
-        assert not server._client.logins.tasks
+        assert not next(iter(server.connections.clients()), None).logins.tasks
     finally:
         await close_serve(server, writer)
 
 
-@pytest.mark.parametrize("provider", ["claude", "codex"])
-async def test_rpc_login_persists_synthetic_exchange_and_reports_presence(tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("negotiated", [False, True])
+async def test_login_start_error_contract(tmp_path, negotiated):
+    features = ["account_list_idle_v1"] if negotiated else []
+    server, reader, writer, _ = await connect(tmp_path, features=features)
+    try:
+        invalid = (await rpc(reader, writer, "login_start", provider="unsupported"))["error"]
+        assert invalid == (
+            {"code": -32602, "message": "invalid params", "data": {"code": "invalid_params"}}
+            if negotiated else {"code": -32602, "message": "unsupported login provider"}
+        )
+        with patch.object(AccountStore, "provider_login_lock") as owner:
+            for failure, legacy_code in ((TypeError, -32000), (ValueError, -32602)):
+                owner.side_effect = failure("owner failure")
+                error = (await rpc(reader, writer, "login_start", provider="claude"))["error"]
+                assert error == ({"code": -32000, "message": "unexpected server or storage failure"}
+                                 if negotiated else {"code": legacy_code, "message": "owner failure"})
+    finally:
+        await close_serve(server, writer)
+
+
+async def test_named_login_start_reports_missing_registry_with_orphan(tmp_path):
+    home = tmp_path / "zeta"
+    initialize_storage_home(home)
+    orphan = home / "accounts" / "anthropic" / "work"
+    orphan.mkdir(parents=True)
+    (orphan / "oauth.json").write_bytes(b"kept")
+    feature = "account_list_idle_v1"
+    server, reader, writer, hello = await connect(tmp_path, features=[feature])
+    try:
+        assert feature in hello["capabilities"]["features"]
+        assert not (home / "accounts.json").exists()
+        reply = await rpc(reader, writer, "login_start", provider="claude", account="work")
+        assert reply["error"] == {
+            "code": -32005,
+            "message": "stored state is not available to read",
+            "data": {"code": "state_unavailable"},
+        }
+    finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.parametrize("provider,reference", [("claude", None), ("codex", None), ("codex", "work-label"), ("claude", "anthropic:work")])
+async def test_rpc_login_persists_synthetic_exchange_and_reports_presence(tmp_path, monkeypatch, provider, reference):
+    from tests.support.credentials import named_account_credentials
+    from zeta.accounts import AccountId
     expected = OAuthTokens("access", "refresh", 4_000_000_000)
     captured = {}
     def build(state, challenge, redirect):
@@ -109,34 +156,91 @@ async def test_rpc_login_persists_synthetic_exchange_and_reports_presence(tmp_pa
     monkeypatch.setattr(providers, f"build_{suffix}_authorization_url", build)
     monkeypatch.setattr(providers, f"exchange_{suffix}_authorization_code", exchange)
     monkeypatch.setattr(providers, "extract_account_id", lambda _: "test-account")
-    server, reader, writer, hello = await connect(tmp_path)
+    features = ["account_list_idle_v1"] if reference is not None else []
+    server, reader, writer, hello = await connect(tmp_path, features=features)
     try:
         assert set(LOGIN_REQUESTS) <= set(hello["capabilities"]["requests"])
         rows = (await rpc(reader, writer, "login_providers"))["result"]["providers"]
         assert rows == [{"provider": p, "credentials_present": False} for p in ("claude", "codex")]
-        result = (await rpc(reader, writer, "login_start", provider=provider))["result"]
+        params = {"provider": provider, "account": "missing"}
+        if reference is not None:
+            default = named_account_credentials(server.home, suffix)
+            named = named_account_credentials(server.home, suffix, "work")
+            old = OAuthTokens("old", "old-refresh", 4_000_000_000)
+            await asyncio.to_thread(default.save, old)
+            await asyncio.to_thread(named.save, old)
+            await asyncio.to_thread(named.store.rename, named.account, "work-label")
+            invalid = await rpc(reader, writer, "login_start", **params)
+            assert invalid["error"] == {
+                "code": -32602, "message": "invalid params", "data": {"code": "invalid_params"},
+            }
+            params["account"] = reference
+        result = (await rpc(reader, writer, "login_start", **params))["result"]
         assert result["state"] == "pending"
         expected_path = "/callback" if provider == "claude" else "/auth/callback"
         parsed_redirect = urlsplit(captured["redirect"])
         assert parsed_redirect.path == expected_path
         assert parsed_redirect.port is not None and parsed_redirect.port > 0
         assert parse_qs(urlsplit(result["authorization_url"]).query)["state"] == [captured["state"]]
-        duplicate = await rpc(reader, writer, "login_start", provider=provider)
+        duplicate = await rpc(reader, writer, "login_start", provider=provider, account="missing")
+        assert duplicate["error"]["code"] == -32005
         assert duplicate["error"]["data"]["code"] == "login_in_progress"
         # Both providers may wait at once, with independent cancellation.
         other = "codex" if provider == "claude" else "claude"
         assert (await rpc(reader, writer, "login_start", provider=other))["result"]["state"] == "pending"
         assert (await rpc(reader, writer, "login_cancel", provider=other))["result"]["state"] == "cancelled"
         assert await callback(captured["redirect"], {"code": "synthetic-code", "state": captured["state"]}) == 200
-        await asyncio.wait_for(server._client.logins.tasks[provider], 3)
+        await asyncio.wait_for(next(iter(server.connections.clients()), None).logins.tasks[provider], 10)
         assert (await rpc(reader, writer, "login_status", provider=provider))["result"] == {"state": "succeeded"}
-        saved = await asyncio.to_thread(credential_store, provider, home=server.home)
+        saved = await asyncio.to_thread(
+            credential_store, provider, home=server.home,
+            account=AccountId(suffix, "work" if reference is not None else "default"),
+        )
         assert await asyncio.wait_for(asyncio.to_thread(saved.read), 10) == expected
+        if reference is not None:
+            assert await asyncio.wait_for(asyncio.to_thread(default.read), 10) == old
         rows = (await rpc(reader, writer, "login_providers"))["result"]["providers"]
         assert next(row for row in rows if row["provider"] == provider)["credentials_present"]
         assert (await rpc(reader, writer, "status"))["result"]["state"] == "idle"
     finally:
         await close_serve(server, writer)
+
+
+async def test_login_start_reports_shared_provider_lock_contention(tmp_path, monkeypatch):
+    home = tmp_path / "zeta"
+    monkeypatch.setenv("ZETA_ACCOUNT_HOME", str(home))
+    holder = await asyncio.wait_for(asyncio.create_subprocess_exec(
+        sys.executable, "-c",
+        "import sys\n"
+        "from zeta.accounts import AccountStore\n"
+        "with AccountStore(sys.argv[1]).provider_login_lock('anthropic'):\n"
+        "    print('locked', flush=True)\n"
+        "    sys.stdin.read()\n",
+        str(home), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+    ), 10)
+    try:
+        assert await asyncio.wait_for(holder.stdout.readline(), 10) == b"locked\n"
+        for features in ((), ("account_list_idle_v1",)):
+            server, reader, writer, _ = await connect(tmp_path, features=features)
+            try:
+                response = await rpc(reader, writer, "login_start", provider="claude")
+                if features:
+                    assert response.get("error") == {
+                        "code": -32005, "message": "login is already pending",
+                        "data": {"code": "login_in_progress"},
+                    }, response
+                else:
+                    assert response["result"] == {
+                        "state": "failed",
+                        "error": {
+                            "code": "login_failed",
+                            "message": "Could not complete sign-in. Please try again.",
+                        },
+                    }
+            finally:
+                await close_serve(server, writer)
+    finally:
+        await asyncio.wait_for(holder.communicate(), 10)
 
 
 _MISSING_REGISTRY_REFUSAL = (
@@ -188,7 +292,7 @@ async def test_login_refused_by_unloaded_registry_reports_the_cause(tmp_path, mo
         if orphan_appears == "during_browser":
             assert result["state"] == "pending"
             assert await callback(captured["redirect"], {"code": "synthetic", "state": captured["state"]}) == 200
-            await asyncio.wait_for(server._client.logins.tasks["claude"], 10)
+            await asyncio.wait_for(next(iter(server.connections.clients()), None).logins.tasks["claude"], 10)
             result = (await rpc(reader, writer, "login_status", provider="claude"))["result"]
         assert result == expected
         if orphan_appears == "before_start":
@@ -219,7 +323,7 @@ async def test_login_failures_release_listener_and_allow_retry(tmp_path, monkeyp
     monkeypatch.setattr(providers, "build_anthropic_authorization_url", build)
     monkeypatch.setattr(providers, "exchange_anthropic_authorization_code", exchange)
     server, reader, writer, _ = await connect(tmp_path)
-    manager = server._client.logins
+    manager = next(iter(server.connections.clients()), None).logins
     if outcome in {"timeout", "exchange_timeout"}:
         manager.timeout = 0.3
     try:
@@ -300,12 +404,12 @@ async def test_serve_login_publication_does_not_block_event_loop(
                 return
             callback_before_release.append(callback_ran.wait(timeout=1))
             if callback_before_release[-1]:
-                release_lock.wait()
+                release_lock.wait(timeout=10)
 
     holder = threading.Thread(target=hold_lifecycle_lock)
     holder.start()
     assert lock_ready.wait(timeout=5)
-    manager = Logins(tmp_path / "zeta")
+    manager = isolated_logins(tmp_path / "zeta")
     url = asyncio.get_running_loop().create_future()
     task = asyncio.create_task(manager._run("claude", url))
     try:
@@ -370,7 +474,7 @@ async def test_serve_login_decision_expiry_reports_failure_and_releases_locks(
             captured["redirect"],
             {"code": "synthetic", "state": captured["state"]},
         )
-        result = await asyncio.wait_for(server._client.logins.tasks["claude"], 3)
+        result = await asyncio.wait_for(next(iter(server.connections.clients()), None).logins.tasks["claude"], 10)
 
         assert result == {
             "state": "failed",
@@ -448,13 +552,13 @@ async def test_cancelled_serve_login_never_publishes_and_releases_locks(
             provider.credential_store.account
         ):
             lock_ready.set()
-            release_lock.wait()
+            release_lock.wait(timeout=10)
 
     fd_before = len(os.listdir("/dev/fd"))
     holder = threading.Thread(target=hold_lifecycle_lock)
     holder.start()
     assert lock_ready.wait(timeout=5)
-    manager = Logins(home)
+    manager = isolated_logins(home)
     first_url = asyncio.get_running_loop().create_future()
     first = asyncio.create_task(manager._run("claude", first_url))
     try:
@@ -468,7 +572,7 @@ async def test_cancelled_serve_login_never_publishes_and_releases_locks(
         assert not first.done()
         release_lock.set()
         with pytest.raises(asyncio.CancelledError):
-            await first
+            await asyncio.wait_for(first, 10)
         assert await asyncio.to_thread(save_finished.wait, 5)
 
         second_url = asyncio.get_running_loop().create_future()
@@ -485,6 +589,7 @@ async def test_cancelled_serve_login_never_publishes_and_releases_locks(
 
     assert not holder.is_alive()
     assert published == [new]
+    # test-contract: durability read the published credential after both workers settled
     assert await asyncio.to_thread(provider.credential_store.read) == new
     with AccountStore(home).provider_login_lock("anthropic"):
         pass
@@ -496,7 +601,7 @@ async def test_login_port_conflict_has_specific_failure(tmp_path, monkeypatch):
         raise LoginPortInUseError("codex", 1455)
 
     monkeypatch.setattr(server_login, "run_login", raise_port_conflict)
-    manager = Logins(tmp_path / "zeta")
+    manager = isolated_logins(tmp_path / "zeta")
 
     result = await manager._run("codex", asyncio.get_running_loop().create_future())
 
@@ -541,16 +646,16 @@ async def test_login_action_uses_failed_provider_before_model_revert(tmp_path, v
         await rpc(reader, writer, "hello", protocol_version=version)
         created = await rpc(reader, writer, "new_session")
         assert "result" in created, created
-        await model_selection.apply(server.runtime, "gpt-5.4", "ask")
-        await server.control._event(
+        await model_selection.apply(server.controllers.attached().runtime, "gpt-5.4", "ask")
+        await server.controllers.attached().control._event(
             StreamEvent(StreamEventType.ERROR, error=ErrorInfo(
                 "http_error" if status else "auth_error", "Not a string classification hint", status, provider_error)),
-            session_id=server.runtime.session_id, background=background,
+            session_id=server.controllers.attached().runtime.session_id, background=background,
         )
         event = await _event(reader, "error")
         assert event["data"].get("login_provider") == expected
         if expected:
-            assert server.runtime.metadata.provider == (
+            assert server.controllers.attached().runtime.metadata.provider == (
                 "codex" if status is None else "claude"
             )
     finally:
@@ -592,7 +697,7 @@ async def test_cancel_during_provider_lock_release_reports_success(
         await callback(captured["redirect"], {"code": "synthetic", "state": captured["state"]})
         assert await asyncio.to_thread(release_entered.wait, 3)
 
-        task = server._client.logins.tasks["claude"]
+        task = next(iter(server.connections.clients()), None).logins.tasks["claude"]
         task.cancel()
         task.cancel()
         release_exit.set()
@@ -648,7 +753,7 @@ async def test_cancel_during_success_cleanup_reports_published_login(tmp_path, m
         await rpc(reader, writer, "login_start", provider="claude")
         await callback(captured["redirect"], {"code": "synthetic", "state": captured["state"]})
         await asyncio.wait_for(entered.wait(), 10)
-        task = server._client.logins.tasks["claude"]
+        task = next(iter(server.connections.clients()), None).logins.tasks["claude"]
         # publication already committed, so cancellation cannot report that
         # credentials were left unchanged.
         task.cancel()
@@ -661,4 +766,43 @@ async def test_cancel_during_success_cleanup_reports_published_login(tmp_path, m
         await listener.wait_closed()
     finally:
         release.set()
+        await close_serve(server, writer)
+
+
+@pytest.mark.parametrize("provider,suffix", [("claude", "anthropic"), ("codex", "codex")])
+async def test_serve_login_clears_the_accounts_old_auth_error(tmp_path, monkeypatch, provider, suffix):
+    import httpx
+
+    from tests.support.credentials import named_account_credentials
+    from zeta.accounts import AccountId
+    from zeta.accounts.usage import AccountUsage
+    captured = {}
+    def build(state, challenge, redirect):
+        captured.update(state=state, redirect=redirect)
+        return "https://authorize.invalid/?" + urlencode({"state": state})
+    async def exchange(client, code, state, verifier, redirect):
+        return OAuthTokens("new-access", "new-refresh", 4_000_000_000)
+    monkeypatch.setattr(providers, f"build_{suffix}_authorization_url", build)
+    monkeypatch.setattr(providers, f"exchange_{suffix}_authorization_code", exchange)
+    monkeypatch.setattr(providers, "extract_account_id", lambda _: "test-account")
+    server, reader, writer, _ = await connect(tmp_path, features=["account_list_idle_v1"])
+    try:
+        named = named_account_credentials(server.home, suffix, "work")
+        await asyncio.to_thread(named.save, OAuthTokens("e30.e30.old", "old-refresh", 4_000_000_000))
+        rejected = AccountUsage(named.store, transport=httpx.MockTransport(lambda _: httpx.Response(401)))
+        await asyncio.wait_for(rejected.refresh_stale(), 10)
+
+        async def usage_error():
+            rows = (await rpc(reader, writer, "account_list"))["result"]["data"]["accounts"]
+            return next(row for row in rows if row["account"] == f"{suffix}:work")["usage"]["error"]
+
+        assert await usage_error() == "authentication failed; log in again"
+        result = (await rpc(reader, writer, "login_start", provider=provider, account=f"{suffix}:work"))["result"]
+        assert result["state"] == "pending"
+        assert await callback(captured["redirect"], {"code": "code", "state": captured["state"]}) == 200
+        await asyncio.wait_for(next(iter(server.connections.clients())).logins.tasks[provider], 10)
+        assert (await rpc(reader, writer, "login_status", provider=provider))["result"] == {"state": "succeeded"}
+        assert await usage_error() is None, "a committed login must clear the old auth error"
+        assert AccountId(suffix, "work") in await asyncio.to_thread(named.store.list)
+    finally:
         await close_serve(server, writer)

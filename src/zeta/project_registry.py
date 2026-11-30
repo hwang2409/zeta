@@ -18,7 +18,7 @@ import secrets
 import stat
 import uuid
 import weakref
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,6 +38,7 @@ from .project_context.projection import (
 )
 from .project_errors import (
     ProjectNotFoundError,
+    ProjectRegistryBusyError,
     ProjectRegistryError,
 )
 from .project_locking import ProjectLockingMixin
@@ -107,6 +108,20 @@ class Project:
             "canonical_integration_root": self.canonical_integration_root,
             "repo_agents": self.repo_agents,
         }
+
+
+def most_specific_containing(projects: Iterable[Project], path: Path) -> Project | None:
+    """Return the project with the longest canonical root that contains path."""
+    return max(
+        (
+            project
+            for project in projects
+            if project.canonical_integration_root is not None
+            and path.is_relative_to(project.canonical_integration_root)
+        ),
+        key=lambda project: len(project.canonical_integration_root or ""),
+        default=None,
+    )
 
 
 def _now() -> str:
@@ -250,6 +265,8 @@ class ProjectRegistry(
 ):
     """A local registry whose root can be overridden for tests."""
 
+    _read_epoch: int | None = None
+
     def __init__(
         self,
         root: Path | str | None = None,
@@ -271,10 +288,56 @@ class ProjectRegistry(
         else:
             self._storage_lease = _storage_lease
 
+    @classmethod
+    def for_state_read(cls, root: Path, observed_epoch: int) -> ProjectRegistry:
+        """Use the owner decoders without opening a writer lease or any lock."""
+        registry = cls.__new__(cls)
+        registry.root = root
+        registry.memory_transactions = MemoryTransactions(registry)
+        registry._read_epoch = observed_epoch
+        return registry
+
     @property
     def observed_storage_epoch(self) -> int:
         """The stored-format epoch observed when this registry opened its lease."""
+        if self._read_epoch is not None:
+            return self._read_epoch
         return self._storage_lease.observed_epoch
+
+    @contextmanager
+    def state_project_fd(self, project_id: str) -> Iterator[int]:
+        """Open an existing validated project without the identity or domain locks."""
+        root_fd, _ = self._open_root()
+        try:
+            fd = self._validated_project_fd(root_fd, project_id)
+            try:
+                yield fd
+            finally:
+                os.close(fd)
+        finally:
+            os.close(root_fd)
+
+    def state_projects_read_only(self) -> list[tuple[Project, int]]:
+        """Read project records and count links without touching transcripts."""
+        try:
+            root_fd, _ = self._open_root()
+        except ProjectNotFoundError:
+            return []
+        try:
+            rows = []
+            for project in self._list_locked(root_fd):
+                fd = self._project_dir(root_fd, project.project_id)
+                try:
+                    links = self._read_session_records(fd, repair_torn_final=False)
+                    rows.append((project, len(links)))
+                finally:
+                    os.close(fd)
+            return rows
+        finally:
+            os.close(root_fd)
+
+    def state_project_paths(self) -> tuple[Path, ...]:
+        return tuple(path for path in sorted(self.root.glob("p_*")) if _PROJECT_ID.fullmatch(path.name))
 
     def _ensure_root(self) -> None:
         created = False
@@ -584,22 +647,31 @@ class ProjectRegistry(
     def find_or_create_for_directory(
         self, directory: str | Path, *, name: str | None = None, scope: str = "git"
     ) -> Project:
-        """Find the project for a repository root, creating it safely if absent.
+        """Find the project for a repository root, creating it safely if absent."""
+        return self.ensure_project_for_directory(directory, name=name, scope=scope)[0]
+
+    def ensure_project_for_directory(
+        self, directory: str | Path, *, name: str | None = None, scope: str = "git"
+    ) -> tuple[Project, bool]:
+        """Return the project containing directory and whether this call created it.
 
         Creation races are resolved by re-reading the registry after another
-        process publishes the same canonical root.
+        process publishes the same canonical root. A busy registry lock raises
+        ``ProjectRegistryBusyError`` instead of trying another name.
         """
         path = Path(directory).expanduser().resolve()
         existing = self.find_for_directory(path)
         if existing is not None:
-            return existing
+            return existing, False
         base_name = name or path.name
         try:
-            return self.create_project(base_name, scope, path, memory_profile="zeta")
+            return self.create_project(base_name, scope, path, memory_profile="zeta"), True
+        except ProjectRegistryBusyError:
+            raise
         except ProjectRegistryError:
             existing = self.find_for_directory(path)
             if existing is not None:
-                return existing
+                return existing, False
             # Name allocation is retried under create_project's registry lock;
             # the canonical root check still makes concurrent callers converge.
             parent_name = path.parent.name or "repo"
@@ -611,29 +683,19 @@ class ProjectRegistry(
                 try:
                     return self.create_project(
                         candidate, scope, path, memory_profile="zeta"
-                    )
+                    ), True
+                except ProjectRegistryBusyError:
+                    raise
                 except ProjectRegistryError:
                     existing = self.find_for_directory(path)
                     if existing is not None:
-                        return existing
+                        return existing, False
             raise
 
     def find_for_directory(self, directory: str | Path) -> Project | None:
         """Return the most-specific project whose canonical root contains directory."""
-        path = Path(directory).expanduser().resolve()
-        matches = []
-        for project in self.list_projects():
-            if project.canonical_integration_root is None:
-                continue
-            try:
-                path.relative_to(Path(project.canonical_integration_root))
-            except ValueError:
-                continue
-            matches.append(project)
-        return max(
-            matches,
-            key=lambda item: len(item.canonical_integration_root or ""),
-            default=None,
+        return most_specific_containing(
+            self.list_projects(), Path(directory).expanduser().resolve()
         )
 
     def _memory_fd(self, directory_fd: int) -> int:

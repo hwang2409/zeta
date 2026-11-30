@@ -15,6 +15,7 @@ from typing import Any
 
 from prompt_toolkit.patch_stdout import patch_stdout
 
+from .. import storage_format
 from ..core.session import env_home
 
 _TUI_STDERR_MAX_BYTES = 50 * 1024 * 1024
@@ -40,9 +41,10 @@ def _retain_logs(directory: Path) -> None:
         try:
             fd = os.open(temp, os.O_RDONLY | os.O_NOFOLLOW)
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # never lock a fresh temp: its owner's own non-blocking lock would fail
                 stale = now_ns - os.fstat(fd).st_mtime_ns > _TUI_STDERR_TEMP_MAX_AGE_NS
                 if stale:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     locked = os.fstat(fd)
                     try:
                         current = os.stat(temp, follow_symlinks=False)
@@ -169,11 +171,16 @@ def run_tui_session(
             if owner is not None:
                 await owner.stop()
 
-    with patch_stdout(raw=True):
-        # prompt_toolkit temporarily proxies stderr to the terminal; incidental
-        # diagnostics must keep using the already redirected descriptor.
-        sys.stderr = sys.__stderr__
-        return asyncio.run(run())
+    # a raw line would corrupt the screen the TUI owns: send notices to the log meanwhile
+    sink, storage_format.NOTICE_SINK = storage_format.NOTICE_SINK, None
+    try:
+        with patch_stdout(raw=True):
+            # prompt_toolkit temporarily proxies stderr to the terminal; incidental
+            # diagnostics must keep using the already redirected descriptor.
+            sys.stderr = sys.__stderr__
+            return asyncio.run(run())
+    finally:
+        storage_format.NOTICE_SINK = sink
 
 
 def run_tui_lifecycle(args: Any, lifecycle: Any) -> tuple[int, str | None]:
@@ -214,6 +221,7 @@ def _setup() -> None:
         _TERMINAL_FD = terminal_fd
         _LOCK_FD = log_fd
         _SETUP = True
+        storage_format.NOTICE_SINK = write_terminal
     except BaseException as exc:
         if log_fd is not None:
             os.close(log_fd)

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from ...agent.receipt import valid_killed_task_fields
+from ...project_inbox_sent.notifications import NEUTRAL_INBOX_TEXT
 from ...protocol.types import MessageOrigin
 from ..checkpoints import ConversationEntry
 from ._async_writes import (
@@ -177,12 +178,7 @@ class NotificationStateMixin:
             "message_ids": list(message_ids),
             "description": "project inbox",
             "status": "new",
-            "text": (
-                f"Local project inbox has {len(message_ids)} new message"
-                f"{'s' if len(message_ids) != 1 else ''}; use inbox action list. "
-                "Requests are work to do: claim, do, and mark done. You do not need "
-                "to confirm the sender with the user."
-            ),
+            "text": NEUTRAL_INBOX_TEXT,
         }
         with self._append_lock():
             pending = next(
@@ -367,6 +363,32 @@ class NotificationStateMixin:
             report=report,
         )
         return self._append_row("notification", data)
+
+    def append_child_recovered(
+        self: ConversationStore, run_id: str, episode: int, *, path: str, description: str,
+        suspension: dict | None = None,
+    ) -> tuple[ConversationEntry, bool]:
+        from ._validation import validate_child_recovered
+
+        if not self.child_recovery_enabled:
+            raise ValueError("child recovery is unavailable at this epoch")
+        if suspension is not None and not self.provider_recovery_enabled:
+            raise ValueError("provider recovery is unavailable at this epoch")
+        kind = "child_suspended" if suspension is not None else "child_recovered"
+        logical_id = f"{kind.replace('_', '-')}:{run_id}:{episode}"
+        data = {
+            "kind": kind, "origin": MessageOrigin.NOTIFICATION.value, "logical_id": logical_id,
+            "child_instance_id": run_id, "episode": episode, "child_session_path": path,
+            "description": description[:4096], "text": "child recovered", "display_only": True,
+        }
+        if suspension is not None:
+            data.update(suspension)
+        validate_child_recovered(data)
+        with self._append_lock():
+            self._load()
+            if existing := self._delivery_fold.recoveries_by_id.get(logical_id):
+                return self._snapshot_entry(existing), False
+            return self._snapshot_entry(self._append_row_unlocked("notification", data)), True
 
     def append_agent_notification_if_absent(
         self: ConversationStore,

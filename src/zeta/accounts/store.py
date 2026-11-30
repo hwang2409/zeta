@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import fcntl
+import hashlib
 import json
 import logging
+import math
 import os
 import stat
 import threading
@@ -32,10 +35,12 @@ from ..core.session_files import (
 from ..oauth import (
     ACCOUNT_LOCK_TURN_WAIT_SECONDS,
     OAUTH_REFRESH_TIMEOUT_SECONDS,
+    CredentialReadError,
     OAuthRefreshFailure,
     OAuthTokens,
     classify_oauth_refresh_failure,
     credential_file_lock,
+    raise_if_unreadable,
 )
 from ..storage_format import (
     DeleteValue,
@@ -61,6 +66,7 @@ from .registry import (
     _UNSAFE_REGISTRY_WARNINGS,
     AccountError,
     AccountId,
+    AccountRegistryBrokenError,
     _account_label,
     _AccountRegistry,
     _publication_record,
@@ -89,6 +95,10 @@ class AccountCredentialLockTimeoutError(AccountError):
         if account is not None:
             message = f"cannot access {account}: {message}; retry the turn"
         super().__init__(message)
+
+
+class AccountLockBusyError(AccountError):
+    """Another holder owns the account lock."""
 
 
 class AccountLoopThreadLockError(AccountError):
@@ -136,7 +146,7 @@ class AccountStore(_AccountRegistry):
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
             except BlockingIOError as exc:
-                raise AccountError(
+                raise AccountLockBusyError(
                     "a login for this provider is already in progress"
                 ) from exc
             yield
@@ -152,28 +162,36 @@ class AccountStore(_AccountRegistry):
     def _lifecycle_guard(
         self, home_fd: int, account: AccountId, *, wait: bool = True
     ) -> Iterator[None]:
-        with (
-            _account_lock_directory(home_fd, account) as lock_fd,
-            self._lock_at(lock_fd, "lifecycle.lock", wait=wait),
-        ):
+        with self._account_lock(home_fd, account, "lifecycle.lock", wait=wait):
             yield
 
     @contextmanager
     def usage_guard(self, account: AccountId) -> Iterator[None]:
         with (
             self._home() as home_fd,
-            _account_lock_directory(home_fd, account) as lock_fd,
-            self._lock_at(lock_fd, "usage.lock"),
+            self._account_lock(home_fd, account, "usage.lock"),
         ):
             yield
 
+    @contextmanager
+    def _account_lock(
+        self, home_fd: int, account: AccountId, name: str, *, wait: bool = True
+    ) -> Iterator[None]:
+        with ExitStack() as stack:
+            with unreadable_account_directory(account):  # e.g. a root-owned lock dir
+                lock_fd = stack.enter_context(_account_lock_directory(home_fd, account))
+                stack.enter_context(self._lock_at(lock_fd, name, wait=wait))
+            yield
+
     def _read_usage_bytes(self, account: AccountId) -> bytes | None:
-        with self._home() as home_fd:
-            try:
-                with _open_account_directory(home_fd, account) as account_fd:
-                    return _read_optional_bytes(account_fd, "usage.json")
-            except FileNotFoundError:
-                return None
+        try:
+            with (
+                _owned_fd(os.open(self.home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)) as home_fd,
+                _open_account_directory(home_fd, account) as account_fd,
+            ):
+                return _read_optional_bytes(account_fd, "usage.json")
+        except FileNotFoundError:
+            return None
 
     def _write_usage_bytes(self, account: AccountId, data: bytes) -> None:
         with (
@@ -208,10 +226,85 @@ class AccountStore(_AccountRegistry):
                 for key in self._read_registry(home_fd)["accounts"]
             ]
 
+    def public_identity(self, account: AccountId) -> dict[str, str]:
+        """Name an already selected account without credentials or a writer lease."""
+        with (
+            _owned_fd(os.open(self.home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)) as home_fd,
+            self._registry_guard(home_fd),
+        ):
+            label = self._read_registry(home_fd)["labels"].get(str(account), account.name)
+        return {
+            "account": str(account),
+            "label": label,
+            "provider": "claude" if account.provider == "anthropic" else account.provider,
+        }
+
     def list_catalog(self) -> list[availability.AccountDisplay]:
         with self._home() as home_fd:
             value = self._read_registry(home_fd)
         return availability.catalog_display(value)
+
+    def state_rows(self) -> tuple[list[dict[str, Any]], list[str]]:
+        """Project stored account status without a writer lease, refresh, or selection change."""
+        from .usage import read_usage
+
+        rows: list[dict[str, Any]] = []
+        warnings: list[str] = []
+        now = time.time()
+        with _owned_fd(os.open(self.home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)) as home_fd:
+            try:
+                registry = self._read_registry(home_fd)
+            except AccountRegistryBrokenError:
+                return [], ["account registry is invalid"]
+            for item in availability.catalog_display(registry):
+                account = item.account
+                selected = registry["defaults"].get(account.provider) == str(account)
+                usage = read_usage(self, account)
+                tokens = _listed_tokens(home_fd, account)
+                if tokens is None or not math.isfinite(tokens.expires_at) or tokens.expires_at <= now:
+                    status = "error"
+                    warnings.append(f"{account}: credentials unavailable or expired")
+                elif usage.known_exhausted():
+                    status = "exhausted"
+                else:
+                    status = "selected" if selected else "available"
+                if usage.error:
+                    warnings.append(f"{account}: usage could not be checked")
+                checked = usage.snapshot.captured_at if usage.snapshot else None
+                rows.append({
+                    "provider": account.provider, "account_id": str(account), "status": status,
+                    "selected": selected, "refreshable": bool(tokens and tokens.refresh_token),
+                    "last_checked_ns": int(checked.timestamp() * 1_000_000_000) if checked else None,
+                })
+        return rows, warnings
+
+    def catalog_snapshot(
+        self,
+    ) -> tuple[str, list[availability.AccountDisplay], dict[str, str]]:
+        """Read a consistent catalog without a writer lease or credential recovery."""
+        from .usage import UsageState, read_usage, usage_json
+
+        displays = []
+        with (
+            _owned_fd(os.open(self.home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)) as home_fd,
+            self._registry_guard(home_fd),
+        ):
+            registry = self._read_registry(home_fd)
+            defaults = registry["defaults"]
+            content = []
+            for item in availability.catalog_display(registry):
+                available = _listed_tokens(home_fd, item.account) is not None
+                try:
+                    usage = read_usage(self, item.account)
+                except (OverflowError, RecursionError):
+                    usage = UsageState(None, "usage unknown", "invalid usage response")
+                displays.append(availability.AccountDisplay(
+                    item.account, item.label, usage=usage, available=available,
+                ))
+                # Do not hash tokens or derived freshness, which can change without a file write.
+                content.append((str(item.account), item.label, available, usage_json(usage)["snapshot"]))
+            revision = hashlib.sha256(json.dumps((defaults, content), sort_keys=True).encode()).hexdigest()
+        return revision, displays, defaults
 
     def list_display(self) -> list[availability.AccountDisplay]:
         return availability.list_display(self)
@@ -311,12 +404,13 @@ class AccountStore(_AccountRegistry):
             raise AccountError("account reference must be provider:name") from exc
         return self.resolve_reference(provider, reference)
 
-    def resolve_reference(self, provider: str, name_or_label: str) -> AccountId:
+    def resolve_reference(
+        self, provider: str, name_or_label: str, *, refuse_orphans: bool = False,
+    ) -> AccountId:
         reference = AccountId(provider, name_or_label)
         with self._home() as home_fd, self._registry_guard(home_fd):
-            resolved = _registry_reference_index(self._read_registry(home_fd)).get(
-                (provider, reference.name)
-            )
+            registry = self._read_registry(home_fd, refuse_orphans=refuse_orphans)
+            resolved = _registry_reference_index(registry).get((provider, reference.name))
         if resolved is not None:
             return resolved
         raise AccountError(f"account {reference} does not exist")
@@ -477,7 +571,7 @@ class AccountStore(_AccountRegistry):
             ):
                 return ()
             with self._lock_at(home_fd, ".accounts-migration.lock"):
-                with self._registry_guard(home_fd):
+                with self._keeping_unreadable(warnings), self._registry_guard(home_fd):
                     state, value = self._load_registry(home_fd)
                     if state is _Registry.LOADED:
                         self._sweep_orphan_directories(
@@ -495,7 +589,8 @@ class AccountStore(_AccountRegistry):
                     if state is _Registry.MISSING and warnings:
                         logger.warning("%s", warnings[-1])
                 for provider in ("anthropic", "codex"):
-                    self._migrate_provider(home_fd, provider, warnings)
+                    with self._keeping_unreadable(warnings):
+                        self._migrate_provider(home_fd, provider, warnings)
         return tuple(warnings)
 
     def refuse_orphaning_registration(self, account: AccountId) -> None:
@@ -503,6 +598,28 @@ class AccountStore(_AccountRegistry):
 
         with self._home() as home_fd:
             self._refuse_orphaning_registration(home_fd, account)
+
+    @contextmanager
+    def _keeping_unreadable(self, warnings: list[str]) -> Iterator[None]:
+        """The one owner of a failed read at startup: warn, keep every file, go on."""
+
+        try:
+            yield
+        except OSError as exc:
+            if exc.errno in (errno.EMFILE, errno.ENFILE):
+                raise
+            code = errno.errorcode.get(exc.errno or 0, "unknown error")
+            reason = f"{code}: {os.strerror(exc.errno)}" if exc.errno else code
+            warning = (
+                f"kept every account file: account migration failed ({reason}); "
+                "fix it, then restart zeta"
+                if exc.filename is None  # e.g. ENOSPC from os.write: no path to name
+                else f"kept {_failed_path(self.home, exc.filename)}: could not be read "
+                f"or written ({reason}); fix its permissions, then restart zeta"
+            )
+            if warning not in warnings:  # each later step trips on the same path
+                warnings.append(warning)
+                logger.warning("%s", warning)
 
     def _migrate_provider(
         self, home_fd: int, provider: str, warnings: list[str]
@@ -540,9 +657,10 @@ class AccountStore(_AccountRegistry):
                 )
                 logger.warning("%s", warnings[-1])
                 return
+            # read before creating the account directory: a failed read leaves no trace
+            tokens = _read_tokens(home_fd, legacy_name) if keep is _Keep.LEGACY else None
             with _account_directory(home_fd, account) as account_fd:
-                if keep is _Keep.LEGACY:
-                    tokens = _read_tokens(home_fd, legacy_name)
+                if tokens is not None:
                     self._stage_account_tokens(account_fd, account, tokens)
                 if str(account) not in self._read_registry(home_fd)["accounts"]:
                     self._register_account(home_fd, account)
@@ -673,8 +791,16 @@ class AccountCredentials:
         cancel_event: threading.Event | None = None,
     ) -> None:
         with self.store.credential_guard(self.account, timeout=lock_timeout) as home_fd:
-            if cancel_event is None or not cancel_event.is_set():
-                self._publish(home_fd, tokens)
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            self._publish(home_fd, tokens)
+        from .usage import clear_auth_error
+
+        # after the credential locks: a usage refresh takes usage.lock, then them
+        try:
+            clear_auth_error(self.store, self.account)
+        except OSError:
+            pass  # the login is saved; the next usage refresh rewrites the label
 
     def bootstrap(self) -> OAuthTokens | None:
         with self.store.credential_guard(
@@ -936,27 +1062,43 @@ def _account_lock_directory(home_fd: int, account: AccountId) -> Iterator[int]:
 
 
 @contextmanager
+def unreadable_account_directory(account: AccountId) -> Iterator[None]:
+    """The one owner of a failed open of one account's directory: a read error naming it.
+
+    A missing directory and descriptor exhaustion keep their meaning (see raise_if_unreadable).
+    """
+    try:
+        yield
+    except OSError as exc:
+        raise_if_unreadable(exc, f"account {account} directory")
+        raise
+
+
+@contextmanager
 def _account_directory(home_fd: int, account: AccountId) -> Iterator[int]:
     with ExitStack() as stack:
-        accounts_fd = stack.enter_context(
-            _owned_fd(_mkdir_child_durable(home_fd, "accounts"))
-        )
-        provider_fd = stack.enter_context(
-            _owned_fd(_mkdir_child_durable(accounts_fd, account.provider))
-        )
-        account_fd = stack.enter_context(
-            _owned_fd(_mkdir_child_durable(provider_fd, account.name))
-        )
+        with unreadable_account_directory(account):
+            accounts_fd = stack.enter_context(
+                _owned_fd(_mkdir_child_durable(home_fd, "accounts"))
+            )
+            provider_fd = stack.enter_context(
+                _owned_fd(_mkdir_child_durable(accounts_fd, account.provider))
+            )
+            account_fd = stack.enter_context(
+                _owned_fd(_mkdir_child_durable(provider_fd, account.name))
+            )
         yield account_fd
 
 
 @contextmanager
 def _open_account_directory(home_fd: int, account: AccountId) -> Iterator[int]:
-    with (
-        child_directory(home_fd, "accounts") as accounts_fd,
-        child_directory(accounts_fd, account.provider) as provider_fd,
-        child_directory(provider_fd, account.name) as account_fd,
-    ):
+    with ExitStack() as stack:
+        with unreadable_account_directory(account):
+            accounts_fd = stack.enter_context(child_directory(home_fd, "accounts"))
+            provider_fd = stack.enter_context(
+                child_directory(accounts_fd, account.provider)
+            )
+            account_fd = stack.enter_context(child_directory(provider_fd, account.name))
         yield account_fd
 
 
@@ -1002,7 +1144,20 @@ def _read_account_tokens(home_fd: int, account: AccountId) -> OAuthTokens | None
     except AccountError:
         raise
     except OSError as exc:
+        raise_if_unreadable(exc, "OAuth credentials file")
         raise AccountError("OAuth credentials are invalid; login required") from exc
+
+
+def _listed_tokens(home_fd: int, account: AccountId) -> OAuthTokens | None:
+    """Read one account's tokens for a listing: a bad or unreadable login lists it unavailable."""
+    try:
+        return _read_account_tokens(home_fd, account)
+    except CredentialReadError as exc:
+        if exc.errno in (errno.EMFILE, errno.ENFILE):
+            raise  # nothing was read, so no account's state is known
+        return None
+    except (AccountError, ValueError, OverflowError, RecursionError):
+        return None
 
 
 def _read_tokens(directory_fd: int, name: str) -> OAuthTokens:
@@ -1014,6 +1169,7 @@ def _read_tokens(directory_fd: int, name: str) -> OAuthTokens:
     except AccountError:
         raise
     except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise_if_unreadable(exc, "OAuth credentials file")
         raise AccountError("OAuth credentials are invalid; login required") from exc
 
 
@@ -1068,8 +1224,40 @@ def _keep_token(
 
 
 def _read_optional_tokens(directory_fd: int) -> OAuthTokens | None:
-    credential = _read_optional_bytes(directory_fd, "oauth.json")
+    try:
+        credential = _read_optional_bytes(directory_fd, "oauth.json")
+    except OSError as exc:
+        raise_if_unreadable(exc, "OAuth credentials file")
+        if exc.errno == errno.ELOOP:  # a symlinked login is a bad login, as in _read_tokens
+            raise AccountError("OAuth credentials are invalid; login required") from exc
+        raise
     return None if credential is None else _tokens_from_bytes(credential)
+
+
+def _children(directory: Path) -> list[Path]:
+    try:
+        return [] if directory.is_symlink() else list(directory.iterdir())
+    except OSError:  # missing, unreadable, or a file
+        return []
+
+
+def _failed_path(home: Path, name: str) -> Path:
+    """Reads go through dir_fd, so an error names only the last component; find it."""
+
+    roots = [home / "accounts", home / "account-locks"]
+    providers = [root / provider for root in roots for provider in _PROVIDERS]
+    accounts = [path for provider in providers for path in _children(provider)]
+    files = [path for account in accounts for path in _children(account)]
+    matches = [
+        path
+        for path in (home / name, *roots, *providers, *accounts, *files)
+        if path.name == name and os.path.lexists(path)
+    ]
+    # the same name can sit in several trees: the unreadable one failed
+    return next(
+        (path for path in matches if not os.access(path, os.R_OK)),
+        matches[0] if matches else home / name,
+    )
 
 
 def _tokens_from_bytes(credential: bytes) -> OAuthTokens:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 import asyncio
 import logging
+from dataclasses import replace
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 from .retention.computer import ComputerScreenshotRetention
@@ -28,6 +29,7 @@ from .context_parts.admission import (
     SessionRequestAdmission,
     ollama_model_window_guidance,
 )
+from .context_parts.code_audit import code_projection, nested_approval_anchors
 from .store import ConversationEntry, ConversationStore
 from .store._client_delivery import without_client_delivery_marker
 from ..context_eviction import (
@@ -91,6 +93,19 @@ def _with_interrupted_results(
         if entry.type == "message"
         for request in entry.data.get("approval_requests", ())
     }
+    nested = nested_approval_anchors(entries)
+    if nested:
+        anchors = set(nested.values())
+        items = [item for item in items if (
+            (item.entry is None or item.entry.id not in anchors)
+            and (item.message.tool_result is None or item.message.tool_result.tool_call_id not in nested)
+        )]
+    for i, item in enumerate(items):
+        result = item.message.tool_result
+        if result is not None and code_projection(result.structured_content):
+            items[i] = replace(item, message=replace(
+                item.message, tool_result=replace(result, structured_content=None),
+            ), count_source=None)
     return repair_tool_batches(
         items,
         lambda item: item.message,
@@ -925,10 +940,13 @@ class ContextAssembler(ContextMarkerMixin):
         previous_floor = _fact_floor.previous_fact_floor(
             eviction_markers, invalid_markers
         )
-        record_rows = (
-            (int(item.message.metadata.get("source_seq", item.entry.seq)), item.message)
-            for item in candidates
-            if item.entry is not None
+        record_rows = sorted(
+            (
+                (int(item.message.metadata.get("source_seq", item.entry.seq)), item.message)
+                for item in candidates
+                if item.entry is not None
+            ),
+            key=lambda record: record[0],
         )
         source_messages = {
             entry.seq: Message.from_dict(entry.data["message"])
@@ -995,12 +1013,19 @@ class ContextAssembler(ContextMarkerMixin):
             pinned_message,
             ([] if floor_plan.message is None else [floor_plan.message]),
         )
-        proposed = floor_plan.proposed_messages(system_messages, view_messages)
         result_seqs = {
             id(m): int(m.metadata["source_seq"])
             for m in view_messages
             if m.tool_result is not None
         }
+        # Interrupted results have no source row. Recreate them in the provider
+        # projection with the same repair used when replaying the marker.
+        repaired = _with_interrupted_results(
+            [_ContextItem(None, message) for message in view_messages], branch
+        )
+        proposed = floor_plan.proposed_messages(
+            system_messages, [item.message for item in repaired]
+        )
         truncated = truncate_tool_results(
             proposed, assembly_budget, result_seqs, self.token_counter
         )

@@ -109,6 +109,10 @@ class AttentionRecord:
     decision: str | None = None
     kind: AttentionKind = "decision"
 
+    @property
+    def requires_action(self) -> bool:
+        return self.kind in {"decision", "deferred"}
+
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> AttentionRecord:
         reject_unknown_keys(value, "attention_record")
@@ -141,6 +145,17 @@ class AttentionRecord:
         ):
             raise ValueError("invalid attention record")
         return record
+
+    def state_row(self) -> dict[str, Any]:
+        from .state_snapshot import timestamp_ns
+
+        return {
+            "attention_id": self.id, "project_id": self.project_id, "session_id": self.session_id,
+            "kind": self.kind, "requires_action": self.requires_action,
+            "status": "open" if self.status == "open" else "done",
+            "title": self.title, "created_ns": timestamp_ns(self.created_at),
+            "updated_ns": timestamp_ns(self.resolved_at or self.created_at),
+        }
 
     def to_dict(self) -> dict[str, Any]:
         result = {
@@ -410,6 +425,83 @@ class AttentionStore:
         )
 
 
+def _state_attention_files(session_dir: Path) -> tuple[Path, ...]:
+    directory = session_dir / "attention"
+    if session_dir.is_symlink() or directory.is_symlink():
+        raise ValueError("unsafe attention directory")
+    return tuple(sorted(directory.glob("*.json")))
+
+
+def state_attention_slots(session_dir: Path) -> Iterator[str]:
+    """Yield ids of regular attention slots without opening any record body."""
+    for path in _state_attention_files(session_dir):
+        try:
+            _check_id(path.stem)
+            if stat.S_ISREG(path.lstat().st_mode):
+                yield path.stem
+        except (ValueError, FileNotFoundError):
+            continue
+
+
+def state_attention_rows(session_dir: Path, observed_epoch: int) -> list[dict[str, Any]]:
+    store = AttentionStore(session_dir, writer_epoch=observed_epoch)
+    rows = []
+    for path in _state_attention_files(session_dir):
+        _check_id(path.stem)
+        state = store.record_state(path.stem)
+        if isinstance(state, Missing):
+            continue
+        if isinstance(state, Broken) or state.value.session_id != session_dir.name:
+            raise ValueError("invalid attention record")
+        rows.append(state.value.state_row())
+    return rows
+
+
+def state_attention_page(session_dir, observed_epoch, start, limit, *, fits, shape):
+    """Page one session's attention using its updated time and id."""
+    from .read_page import Key, descending_page
+
+    return descending_page(
+        state_attention_rows(session_dir, observed_epoch),
+        (Key("updated_ns", int, True), Key("attention_id", str, True)),
+        start, limit, fits=fits, shape=shape, total=1000,
+    )
+
+
+def state_attention_generation(session_dir: Path) -> object:
+    from .state_snapshot import stamps
+
+    return stamps((session_dir / "attention", *_state_attention_files(session_dir)))
+
+
+def _attention_sessions(sessions_dir: Path) -> tuple[Path, ...]:
+    if sessions_dir.is_symlink():
+        raise ValueError("unsafe sessions directory")
+    return tuple(path for path in sorted(sessions_dir.glob("*")) if _is_attention_id(path.name))
+
+
+def _is_attention_id(value: str) -> bool:
+    return len(value) == 32 and all(character in "0123456789abcdef" for character in value)
+
+
+def state_attention_home_generation(sessions_dir: Path, *, include_owner: bool = False) -> object:
+    from .state_snapshot import stamps
+
+    sessions = _attention_sessions(sessions_dir)
+    owner_paths = (path / "meta.json" for path in sessions) if include_owner else ()
+    return stamps((sessions_dir, *owner_paths)), tuple(state_attention_generation(path) for path in sessions)
+
+
+def state_attention_home_rows(
+    sessions_dir: Path, epoch: int, project_id: str | None, status: str | None,
+):
+    return [
+        row for path in _attention_sessions(sessions_dir) for row in state_attention_rows(path, epoch)
+        if (project_id is None or row["project_id"] == project_id)
+        and (status is None or row["status"] == status)
+    ]
+
+
 def remove_fork_session_links(
     sessions_root: Path,
     session_ids: tuple[str, ...],
@@ -449,9 +541,7 @@ def _remove_store_fork_links(store, remove_ids, charge) -> None:
 
 
 def _check_id(attention_id: str) -> None:
-    if len(attention_id) != 32 or any(
-        character not in "0123456789abcdef" for character in attention_id
-    ):
+    if not _is_attention_id(attention_id):
         raise ValueError("invalid attention id")
 
 

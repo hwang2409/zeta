@@ -7,6 +7,8 @@ import multiprocessing
 import os
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -181,9 +183,161 @@ def test_writer_refuses_each_gated_home_shape_without_a_manifest(
     assert not (tmp_path / "storage-format.json").exists()
 
 
-def test_two_processes_can_race_to_bootstrap_one_empty_home(tmp_path: Path) -> None:
+def _hold_exclusive_lock(home: Path) -> int:
+    home.mkdir(parents=True, exist_ok=True)
+    fd = os.open(home / ".storage-format.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def test_first_start_waits_for_a_concurrent_bootstrap_then_opens(
+    tmp_path: Path,
+) -> None:
+    holder = _hold_exclusive_lock(tmp_path)
+    try:
+        command = (
+            "import sys; from zeta.cli.main import main; "
+            "sys.exit(main(['session', 'list']))"
+        )
+        started = subprocess.Popen(
+            [sys.executable, "-c", command],
+            env={**os.environ, "ZETA_HOME": str(tmp_path)},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            try:
+                started.wait(2)  # the other first start is still publishing
+            except subprocess.TimeoutExpired:
+                pass
+            (tmp_path / "storage-format.json").write_text(
+                json.dumps({"writer_epoch": storage_format.WRITER_EPOCH}) + "\n"
+            )
+        finally:
+            fcntl.flock(holder, fcntl.LOCK_UN)
+        stdout, stderr = started.communicate(timeout=30)
+    finally:
+        os.close(holder)
+    assert "manifest is missing" not in stderr
+    assert started.returncode == 0, stderr
+    assert "no stored zeta sessions" in stdout
+    assert verify(tmp_path).writer_epoch == storage_format.WRITER_EPOCH
+
+
+@pytest.mark.parametrize(
+    ("held", "notices", "alive"), [(2.0, 1, True), (0.05, 0, True), (2.0, 1, False)]
+)
+def test_first_start_says_once_that_it_waits_for_a_slow_bootstrap(
+    tmp_path: Path, held: float, notices: int, alive: bool
+) -> None:
+    pid = os.getpid()
+    if not alive:  # a crashed holder's pid: the process is gone
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait(30)
+        pid = dead.pid
+    holder = _hold_exclusive_lock(tmp_path)
+    os.pwrite(holder, f"{pid}\n".encode(), 0)
+    try:
+        started = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys; from zeta.storage_format import open_writer; "
+                    "open_writer(sys.argv[1]).close()"
+                ),
+                str(tmp_path),
+            ],
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            time.sleep(held)
+            (tmp_path / "storage-format.json").write_text(
+                json.dumps({"writer_epoch": storage_format.WRITER_EPOCH}) + "\n"
+            )
+        finally:
+            fcntl.flock(holder, fcntl.LOCK_UN)
+        _stdout, stderr = started.communicate(timeout=30)
+    finally:
+        os.close(holder)
+    assert started.returncode == 0, stderr
+    named = f" (pid {pid})" if alive else ""
+    expected = (
+        f"zeta: waiting for another zeta process{named} "
+        f"to finish creating {tmp_path.resolve()}"
+    )
+    assert stderr.splitlines().count(expected) == notices, stderr
+    assert stderr.count("waiting for another zeta process") == notices, stderr
+
+
+def test_bootstrap_names_its_pid_in_the_lock_only_while_publishing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    publish = storage_format._publish_manifest
+    seen: list[str] = []
+
+    def observed(home: Path, epoch: int) -> None:
+        seen.append((home / ".storage-format.lock").read_text())
+        publish(home, epoch)
+
+    # test-contract: seam observe the lock payload a concurrent first start would read
+    monkeypatch.setattr(storage_format, "_publish_manifest", observed)
+    open_writer(tmp_path).close()
+    assert seen == [f"{os.getpid()}\n"]
+    assert (tmp_path / ".storage-format.lock").read_bytes() == b""
+
+
+def test_first_start_wait_is_bounded_then_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # test-contract: seam shorten the 10 s bootstrap wait so a stuck holder is cheap to model
+    monkeypatch.setattr(storage_format, "_BOOTSTRAP_WAIT_SECONDS", 0.2, raising=False)
+    holder = _hold_exclusive_lock(tmp_path)
+    # the holder lets go after 5 s, so an unbounded wait fails the elapsed check, not hangs
+    release = threading.Timer(5, fcntl.flock, (holder, fcntl.LOCK_UN))
+    release.start()
+    try:
+        started = time.monotonic()
+        with pytest.raises(storage_format.MissingManifest, match="manifest is missing"):
+            open_writer(tmp_path)
+        elapsed = time.monotonic() - started
+    finally:
+        release.cancel()
+        release.join(10)
+        os.close(holder)
+    # test-contract: latency the refusal must come at its bound, before the 5 s release
+    assert elapsed < 4, f"bootstrap wait took {elapsed:.2f} s; it must stop at its bound"
+    assert not (tmp_path / "storage-format.json").exists()
+
+
+def test_data_bearing_home_still_refuses_after_waiting(tmp_path: Path) -> None:
+    (tmp_path / "accounts.json").write_text("{}\n")
+    holder = _hold_exclusive_lock(tmp_path)
+    release = threading.Timer(0.3, fcntl.flock, (holder, fcntl.LOCK_UN))
+    release.start()
+    try:
+        with pytest.raises(storage_format.MissingManifest, match="--expected-epoch 0"):
+            open_writer(tmp_path)
+    finally:
+        release.join(10)
+        os.close(holder)
+    assert not (tmp_path / "storage-format.json").exists()
+
+
+def test_writer_creates_and_bootstraps_a_missing_home(tmp_path: Path) -> None:
+    home = tmp_path / "not" / "yet"
+
+    with open_writer(home):
+        pass
+
+    assert verify(home).writer_epoch == storage_format.WRITER_EPOCH
+
+
+def test_concurrent_first_starts_all_open_one_empty_home(tmp_path: Path) -> None:
     context = multiprocessing.get_context("spawn")
-    connections = [context.Pipe() for _ in range(2)]
+    connections = [context.Pipe() for _ in range(6)]
     processes = [
         context.Process(target=_first_open, args=(str(tmp_path), child))
         for (_parent, child) in connections
@@ -218,12 +372,12 @@ def test_two_processes_can_race_to_bootstrap_one_empty_home(tmp_path: Path) -> N
             process.close()
 
     assert all(exitcode == 0 for exitcode in exitcodes)
-    assert outcomes.count("opened") in {1, 2}
-    assert all(
-        outcome == "opened" or "stored-format manifest is missing" in outcome
-        for outcome in outcomes
-    )
+    assert outcomes == ["opened"] * len(processes)
     assert verify(tmp_path).writer_epoch == storage_format.WRITER_EPOCH
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        ".storage-format.lock",
+        "storage-format.json",
+    ]
 
 
 def test_advance_is_exclusive_across_processes(tmp_path: Path) -> None:

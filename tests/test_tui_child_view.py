@@ -6,6 +6,7 @@ import re
 import sys
 from collections.abc import Callable
 from io import StringIO
+from pathlib import Path
 from time import perf_counter
 
 import pytest
@@ -30,7 +31,9 @@ from tests.support.tui_child_view_home import (
     ChildViewHome,
     generate_child_view_home,
 )
+from zeta.core.checkpoints.mutation import AppendConversationRows, ConversationRow
 from zeta.core.store import ConversationStore
+from zeta.protocol.types import Message, MessageRole, TextContent
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 from zeta.tui.app import TUIApp
@@ -277,13 +280,206 @@ def child_view_fixture(tmp_path_factory: pytest.TempPathFactory) -> ChildViewHom
     return generate_child_view_home(tmp_path_factory.mktemp("child-view-home"))
 
 
+@pytest.mark.asyncio
+async def test_root_follows_latest_tail_after_child_view(tmp_path: Path) -> None:
+    # Use a private fixture: this journey adds durable rows to the root log.
+    fixture = await asyncio.to_thread(generate_child_view_home, tmp_path)
+    with await asyncio.to_thread(
+        ConversationStore, fixture.home / "sessions", session_id=fixture.session_id
+    ) as store:
+        async def append_root_rows(count: int, marker: str) -> None:
+            texts = [f"root update {i}" for i in range(count - 1)] + [marker]
+            rows = tuple(
+                ConversationRow("message", {"message": Message(
+                    MessageRole.ASSISTANT, [TextContent(text)]
+                ).to_dict()})
+                for text in texts
+            )
+            delta = await store.commit_async(AppendConversationRows(rows), store.conversation_generation)
+            entry = delta.committed_entries[-1]
+            assert store.active_branch_head_id() == entry.id
+            assert entry.data["message"]["content"][0]["text"] == marker
+
+        # Fill the first page with enough rendered units to use virtual history.
+        initial_tail = "root-tail-before-child-view"
+        await append_root_rows(128, initial_tail)
+        app = TUIApp(
+            AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
+            provider="codex", model="offline", resumed=True, zeta_home=fixture.home,
+        )
+        output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=120), enable_cpr=False)
+        with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
+            session = app._make_session()
+            run_task = asyncio.create_task(app.run(session))
+            try:
+                await _wait_until(lambda: session.app.is_running, what="running TUIApp")
+                await _wait_for_screen(app, initial_tail, "initial root tail")
+                transcript = app._transcript
+                assert transcript.follow_tail
+                assert len(transcript.units) >= 128
+                assert transcript.durable_scroll_anchor is not None
+
+                await _enter_child(app, pipe)
+                final_tail = "root-tail-after-child-view"
+                # The old anchor's one newer page cannot reach this marker.
+                await append_root_rows(260, final_tail)
+                await _return_to_root(app, pipe)
+
+                assert transcript.follow_tail, "returning from a child stopped root tail-follow"
+                await _wait_for_screen(app, final_tail, "latest root tail after returning with h")
+            finally:
+                app.request_exit()
+                await await_or_fail(run_task, what="root tail regression TUI shutdown")
+
+
+@pytest.mark.skipif(
+    bool(os.environ.get("CI")) and sys.version_info < (3, 14),
+    reason="real-TUI finder regression runs once in the Python 3.14 PR job",
+)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", ["scroll-first", "restore-first", "switch-first"])
+async def test_finder_return_respects_new_navigation(
+    child_view_fixture: ChildViewHome, monkeypatch: pytest.MonkeyPatch, order: str
+) -> None:
+    fixture = child_view_fixture
+    store = await asyncio.to_thread(
+        ConversationStore, fixture.home / "sessions", session_id=fixture.session_id
+    )
+    app = TUIApp(
+        AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
+        provider="codex", model="offline", resumed=True, zeta_home=fixture.home,
+    )
+    output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=120), enable_cpr=False)
+    release = asyncio.Event()
+    started = asyncio.Event()
+    finished = asyncio.Event()
+    restore = app._return_to_view
+    restore_task = None
+
+    async def held_restore(follow_tail, anchor):
+        nonlocal restore_task
+        restore_task = asyncio.current_task()
+        restore_task.add_done_callback(lambda _: finished.set())
+        started.set()
+        await asyncio.wait_for(release.wait(), 10)
+        await restore(follow_tail, anchor)
+
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
+        session = app._make_session()
+        run_task = asyncio.create_task(app.run(session))
+
+        async def next_frame(check, *, what, key=None):
+            drawn = asyncio.Event()
+
+            def after_render(_):
+                if check():
+                    drawn.set()
+
+            session.app.after_render += after_render
+            try:
+                if key is None:
+                    session.app.invalidate()
+                else:
+                    pipe.send_bytes(key)
+                await await_or_fail(drawn.wait(), what=what)
+            finally:
+                session.app.after_render -= after_render
+
+        try:
+            await _wait_until(lambda: bool(app._transcript.units), what="root first paint")
+            await _enter_child(app, pipe)
+            navigation = app._agent_navigation
+            control = navigation.transcript_control
+            transcript = control.transcript
+            child_path = navigation.current_path
+
+            def anchor():
+                return transcript.durable_scroll_anchor
+
+            await next_frame(anchor, key=b"\x1b[5~", what="draw pre-finder PageUp")
+            saved = anchor()
+            pages = app._resident_page_keys()
+
+            await next_frame(
+                lambda: transcript.finder_active, key=b"\x06", what="draw open child finder"
+            )
+            pipe.send_bytes(b"visible assistant 95")
+            await _wait_until(
+                lambda: control.search_task is not None, what="child finder scan started"
+            )
+            await await_or_fail(control.search_task, timeout=90, what="child finder scan")
+            await next_frame(
+                lambda: app._resident_page_keys() != pages,
+                what="draw child finder preview on different resident pages",
+            )
+
+            # test-contract: seam hold only the async return, not search or input
+            monkeypatch.setattr(app, "_return_to_view", held_restore)
+            pipe.send_bytes(b"\x03")
+            await await_or_fail(started.wait(), what="finder closed and return held")
+            await next_frame(lambda: not transcript.finder_active, what="draw closed finder")
+
+            if order == "switch-first":
+                await _return_to_root(app, pipe)
+                root_rows = (await _terminal_text(app)).splitlines()[:3]
+                root_anchor = app._transcript.durable_scroll_anchor
+                root_pages = app._resident_page_keys()
+                release.set()
+                await await_or_fail(finished.wait(), what="old child restore completed")
+                await next_frame(lambda: True, what="draw root after old child restore")
+                assert app._resident_page_keys() == root_pages
+                assert app._transcript.durable_scroll_anchor == root_anchor
+                assert _drawn_terminal_text(app).splitlines()[:3] == root_rows
+                return
+
+            if order == "restore-first":
+                release.set()
+                await await_or_fail(finished.wait(), what="finder return completed before PageUp")
+                await next_frame(lambda: anchor() == saved, what="draw restored bookmark")
+
+            before_scroll = anchor()
+            before_pages = app._resident_page_keys()
+            await next_frame(
+                lambda: anchor() is not None and anchor() != before_scroll,
+                key=b"\x1b[5~", what="draw latest PageUp",
+            )
+            scrolled = anchor()
+            rows = (await _child_rows(app))[:3]
+            assert app._resident_page_keys() == before_pages
+            assert not transcript.at_resident_top
+
+            release.set()
+            await await_or_fail(finished.wait(), what="finder return settled after PageUp")
+            await next_frame(lambda: True, what="draw child after finder return settled")
+            assert anchor() == scrolled, "finder return overwrote a newer drawn PageUp"
+            assert (await _child_rows(app))[:3] == rows
+
+            await _return_to_root(app, pipe)
+            parked = control._saved_view(child_path)
+            assert parked is not None and parked.anchor == scrolled
+            await _enter_child(app, pipe)
+            await next_frame(lambda: True, what="draw re-entered child")
+            assert anchor() == parked.anchor
+            assert (await _child_rows(app))[:3] == rows
+        finally:
+            release.set()
+            try:
+                if restore_task is not None:
+                    await await_or_fail(finished.wait(), what="held finder return stopped")
+                    if not restore_task.cancelled():
+                        restore_task.result()
+            finally:
+                app.request_exit()
+                await await_or_fail(run_task, what="real child-view TUI shutdown")
+
+
 @pytest.mark.skipif(
     bool(os.environ.get("CI")) and sys.version_info < (3, 14),
     reason="real-TUI journey runs once in the Python 3.14 PR job",
 )
 @pytest.mark.asyncio
 async def test_real_tui_child_view_journey(
-    child_view_fixture: ChildViewHome,
+    child_view_fixture: ChildViewHome, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fixture = child_view_fixture
     store = await asyncio.to_thread(
@@ -613,7 +809,9 @@ async def test_real_tui_child_view_journey(
                     f"length={len(session.default_buffer.text)}"
                 )
 
-            child_transcript = app._agent_navigation.transcript_control.transcript
+            control = app._agent_navigation.transcript_control
+            child_path = app._agent_navigation.current_path
+            child_transcript = control.transcript
             prior_child_anchor = child_transcript.durable_scroll_anchor
             await _wait_until(
                 lambda: (
@@ -622,19 +820,40 @@ async def test_real_tui_child_view_journey(
                 ),
                 what="visible selected child prompt and transcript before PageUp",
             )
-            await _send(pipe, "\x1b[5~")
-            await _wait_until(
-                lambda: (
-                    child_transcript.durable_scroll_anchor is not None
-                    and child_transcript.durable_scroll_anchor != prior_child_anchor
-                ),
-                what="child anchor after PageUp",
-            )
-            child_anchor = child_transcript.durable_scroll_anchor
-            assert child_anchor is not None
+            page_up = app._page_history_up
+            page_up_handled = False
+            page_up_drawn = asyncio.Event()
+
+            def mark_page_up():
+                nonlocal page_up_handled
+                page_up()
+                page_up_handled = True
+
+            def after_page_up_frame(_):
+                if page_up_handled:
+                    page_up_drawn.set()
+
+            # A redraw of the taller composer can move the tail anchor before PageUp.
+            with monkeypatch.context() as patch:
+                # test-contract: seam observe key handling without changing the scroll
+                patch.setattr(app, "_page_history_up", mark_page_up)
+                session.app.after_render += after_page_up_frame
+                try:
+                    pipe.send_text("\x1b[5~")
+                    await await_or_fail(page_up_drawn.wait(), what="drawn child PageUp")
+                finally:
+                    session.app.after_render -= after_page_up_frame
+            scrolled_rows = (await _child_rows(app))[:3]
+            scrolled_anchor = child_transcript.durable_scroll_anchor
+            assert scrolled_anchor is not None and scrolled_anchor != prior_child_anchor
 
             await _return_to_root(app, pipe)
             try:
+                parked = control._saved_view(child_path)
+                assert parked is not None and parked.anchor == scrolled_anchor, (
+                    "child-park: durable anchor changed between drawn PageUp and park; "
+                    f"scrolled={scrolled_anchor!r} parked={parked!r}"
+                )
                 await _wait_until(
                     lambda: bool(app._transcript.units),
                     what="restored root transcript",
@@ -653,16 +872,20 @@ async def test_real_tui_child_view_journey(
                     lambda: not app._agent_navigation.transcript_control.transition_pending(),
                     what="published child re-entry",
                 )
+                restored_rows = (await _child_rows(app))[:3]
                 restored_anchor = child_transcript.durable_scroll_anchor
-                assert restored_anchor == child_anchor, (
+                assert restored_anchor == parked.anchor, (
                     "child-return: durable anchor changed; "
                     f"before_pageup={prior_child_anchor!r} "
-                    f"parked={child_anchor!r} "
+                    f"parked={parked.anchor!r} "
                     f"before_reentry={anchor_before_reentry!r} "
                     f"after_reentry={anchor_after_reentry!r} "
                     f"at_check={restored_anchor!r}; "
                     f"redraws={redraw_events!r}; "
                     f"screen={_drawn_terminal_text(app)!r}"
+                )
+                assert restored_rows == scrolled_rows, (
+                    "child-return: the drawn top rows changed from the parked view"
                 )
                 assert not app._transcript.units, (
                     "child-return: the inactive root widget still holds rendered units"

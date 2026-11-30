@@ -19,13 +19,21 @@ from tests.support.fake_backend import (
     PerActorFakeBackend,
     ScriptedTurn,
 )
+from tests.support.live_home import files_containing
 from tests.support.owned import await_or_fail
 from tests.support.server_client import event as _event
 from tests.test_server import TIMEOUT, _connect, _request
+from zeta.core.session import SessionManager
 from zeta.mcp import MCPMount, MCPServerConfig, StreamableHTTPMCPClient
 from zeta.mcp.call_deadline import MCPCallDeadline
 from zeta.mcp.client import MCPHTTPError
-from zeta.protocol.types import TextContent, ToolCall
+from zeta.protocol.types import (
+    Message,
+    MessageRole,
+    TextContent,
+    ToolCall,
+    ToolUseContent,
+)
 from zeta.runtime.loop.mcp_session import MCPSession
 from zeta.server import ZetaServer
 from zeta.server.protocol import EventDescriptor
@@ -499,7 +507,7 @@ async def test_session_mcp_binding_mounts_and_stays_out_of_wire_and_home(tmp_pat
             await asyncio.wait_for(mcp.auth_received.wait(), TIMEOUT)
             assert all(value == f"Bearer {SECRET}" for value in mcp.headers if value is not None)
             assert all(SECRET not in json.dumps(frame) for frame in frames)
-            assert all(SECRET not in path.read_text(errors="ignore") for path in tmp_path.rglob("*") if path.is_file())
+            assert files_containing(tmp_path, SECRET.encode()) == []
             assert session["session_id"]
         finally:
             writer.close(); await writer.wait_closed(); await server.close()
@@ -739,7 +747,7 @@ async def test_explicit_refresh_fences_send_before_unread_list_changed_notificat
             },
         }
         assert "page__x" in {
-            schema["name"] for schema in server.runtime.loop._active_tool_schemas()
+            schema["name"] for schema in server.controllers.attached().runtime.loop._active_tool_schemas()
         }
     finally:
         writer.close()
@@ -953,9 +961,9 @@ async def test_socket_http_approved_tool_runs_once(
             timeout=30,
             what="approved MCP approval request",
         )
-        live_turn = server.control._turn_task
+        live_turn = server.controllers.attached().control._turn_task
         assert live_turn is not None
-        server.control._turn_task = None
+        server.controllers.attached().control._turn_task = None
         approved = await await_or_fail(
             _request(reader, writer, 5, "approve", {
                 "request_id": approval["request_id"],
@@ -964,7 +972,7 @@ async def test_socket_http_approved_tool_runs_once(
             what="approved MCP approval response",
         )
         assert "error" not in approved[-1]
-        recovery_turn = server.control._turn_task
+        recovery_turn = server.controllers.attached().control._turn_task
         assert recovery_turn is not None
         await await_or_fail(
             asyncio.gather(live_turn, recovery_turn),
@@ -1086,7 +1094,7 @@ async def test_socket_approved_tool_after_turn_end_runs_once(
     )
     first_agent_end = asyncio.Event()
     release_first_agent_end = asyncio.Event()
-    notify = server.control._notify
+    notify = server.controllers.attached().control._notify
 
     async def hold_first_agent_end(
         event: EventDescriptor, session_id: str | None = None, **fields: object
@@ -1096,7 +1104,7 @@ async def test_socket_approved_tool_after_turn_end_runs_once(
             await asyncio.wait_for(release_first_agent_end.wait(), TIMEOUT)
         return await notify(event, session_id, **fields)
 
-    server.control._notify = hold_first_agent_end
+    server.controllers.attached().control._notify = hold_first_agent_end
     features = ["approval_reconnect", "new_session_settings", "session_mcp_bindings"]
     binding = {"server": "page", "headers": {"Authorization": "Bearer mixed"}}
     reader, writer = await _connect(server)
@@ -1113,7 +1121,7 @@ async def test_socket_approved_tool_after_turn_end_runs_once(
         await _request(reader, writer, 3, "send", {"text": "warm"})
         await _event(reader, "turn_end")
         await asyncio.wait_for(first_agent_end.wait(), TIMEOUT)
-        loop = server.runtime.loop
+        loop = server.controllers.attached().runtime.loop
         assert loop is not None
         reservation_ready = asyncio.Event()
         recovery_waiting = asyncio.Event()
@@ -1162,8 +1170,8 @@ async def test_socket_approved_tool_after_turn_end_runs_once(
         await _request(reader, writer, 4, "send", {"text": "run bash"})
         approval = await _event(reader, "approval_request")
         # The live turn waits on approval, so it stays busy after the warm-up turn_end.
-        assert server.control.turn_busy()
-        live_turn = server.control._turn_task
+        assert server.controllers.attached().control.turn_busy()
+        live_turn = server.controllers.attached().control._turn_task
         assert live_turn is not None
         live_finished = asyncio.Event()
         live_turn.add_done_callback(lambda _task: live_finished.set())
@@ -1176,12 +1184,12 @@ async def test_socket_approved_tool_after_turn_end_runs_once(
             return await resume_pending_tool(*args, **kwargs)
 
         monkeypatch.setattr(loop, "resume_pending_tool", resume_after_live_turn)
-        server.control._turn_task = None
+        server.controllers.attached().control._turn_task = None
         allowed = await _request(reader, writer, 5, "approve", {
             "request_id": approval["request_id"]
         })
         assert "error" not in allowed[-1]
-        recovery_turn = server.control._turn_task
+        recovery_turn = server.controllers.attached().control._turn_task
         assert recovery_turn is not None
         await asyncio.wait_for(live_claimed.wait(), TIMEOUT)
         await asyncio.wait_for(live_finished.wait(), TIMEOUT)
@@ -1301,8 +1309,8 @@ async def test_reconnect_rebind_runs_only_the_pending_approved_tool(
             marker.write_text(marker.read_text() + "run\n" if marker.exists() else "run\n")
             return "ok"
 
-        assert server.runtime.loop is not None
-        server.runtime.loop.tool_registry.register("page__x", host_tool)
+        assert server.controllers.attached().runtime.loop is not None
+        server.controllers.attached().runtime.loop.tool_registry.register("page__x", host_tool)
         await _request(reader, writer, 4, "send", {"text": "run host tool"})
         host_approval = await _event(reader, "approval_request")
         writer.close()
@@ -1432,14 +1440,14 @@ async def test_session_mcp_binding_disconnect_requires_resume(tmp_path: Path) ->
         session = (await _request(reader, writer, 2, "new_session", {"mcp_bindings": [{"server": "page", "headers": {"Authorization": "Bearer x"}}]}))[-1]["result"]["session"]
         writer.close(); await writer.wait_closed()
         async def wait_for_release() -> None:
-            while server.control._controller_release_task is None:
+            while server.controllers.attached().control._controller_release_task is None:
                 await asyncio.wait_for(asyncio.sleep(0), 10)
             await asyncio.wait_for(
-                asyncio.shield(server.control._controller_release_task), 10
+                asyncio.shield(server.controllers.attached().control._controller_release_task), 10
             )
 
         await asyncio.wait_for(wait_for_release(), 10)
-        assert not server.runtime.loop._mcp_bindings
+        assert not server.controllers.attached().runtime.loop._mcp_bindings
         reader2, writer2 = await asyncio.open_connection("127.0.0.1", server.port)
         try:
             await _request(reader2, writer2, 3, "hello", {"protocol_version": "1.2", "features": ["session_mcp_bindings"]})
@@ -1554,7 +1562,7 @@ async def test_session_mcp_binding_disconnect_closes_authenticated_stream(
         })
         await _request(reader, writer, 3, "send", {"text": "mount"})
         await asyncio.wait_for(model_called.wait(), TIMEOUT)
-        loop = server.runtime.loop
+        loop = server.controllers.attached().runtime.loop
         assert loop is not None
         await asyncio.wait_for(mcp.notification_opened.wait(), TIMEOUT)
         mcp.send_tool_change.set()
@@ -1645,7 +1653,7 @@ async def test_session_mcp_binding_disconnect_suspends_all_servers_together(
         })
         await _request(reader, writer, 3, "send", {"text": "mount"})
         await asyncio.wait_for(model_called.wait(), TIMEOUT)
-        loop = server.runtime.loop
+        loop = server.controllers.attached().runtime.loop
         assert loop is not None
         await asyncio.wait_for(first.notification_opened.wait(), TIMEOUT)
         await asyncio.wait_for(second.notification_opened.wait(), TIMEOUT)
@@ -1697,7 +1705,7 @@ async def test_session_mcp_binding_disconnect_suspends_all_servers_together(
                 TIMEOUT,
             )
         assert second.notification_closed.is_set()
-        release_task = server.control._controller_release_task
+        release_task = server.controllers.attached().control._controller_release_task
         assert release_task is not None and not release_task.done()
         release_first_close.set()
         await asyncio.wait_for(first_suspended.wait(), TIMEOUT)
@@ -1789,10 +1797,10 @@ async def test_session_mcp_binding_reconnect_uses_only_new_header(
 
 
 async def _wait_for_controller_release(server: ZetaServer) -> None:
-    while server.control._controller_release_task is None:
+    while server.controllers.attached().control._controller_release_task is None:
         await asyncio.wait_for(asyncio.sleep(0), 10)
     await asyncio.wait_for(
-        asyncio.shield(server.control._controller_release_task), 10
+        asyncio.shield(server.controllers.attached().control._controller_release_task), 10
     )
 
 
@@ -1836,12 +1844,12 @@ async def test_bound_mcp_tools_are_not_inherited_by_child_agents(
         })
         await _request(reader, writer, 3, "send", {"text": "warm"})
         await asyncio.wait_for(mcp.request_received.wait(), TIMEOUT)
-        await asyncio.wait_for(server.runtime.loop._ensure_mcp_servers(), TIMEOUT)
-        assert server.runtime.loop._mcp_mount.statuses["page"].state == "mounted", repr(
-            server.runtime.loop._mcp_mount.statuses["page"]
+        await asyncio.wait_for(server.controllers.attached().runtime.loop._ensure_mcp_servers(), TIMEOUT)
+        assert server.controllers.attached().runtime.loop._mcp_mount.statuses["page"].state == "mounted", repr(
+            server.controllers.attached().runtime.loop._mcp_mount.statuses["page"]
         )
-        assert server.control._turn_task is not None
-        await asyncio.wait_for(asyncio.shield(server.control._turn_task), TIMEOUT)
+        assert server.controllers.attached().control._turn_task is not None
+        await asyncio.wait_for(asyncio.shield(server.controllers.attached().control._turn_task), TIMEOUT)
         await _request(reader, writer, 4, "send", {"text": "delegate"})
         async def wait_for_child() -> None:
             async with asyncio.timeout(TIMEOUT):
@@ -1989,15 +1997,15 @@ async def test_unbound_disconnect_preserves_ordinary_mcp_mount(
 
         async def wait_for_mount() -> object:
             async with asyncio.timeout(TIMEOUT):
-                while server.runtime.loop._mcp_mount is None:
+                while server.controllers.attached().runtime.loop._mcp_mount is None:
                     await asyncio.sleep(0)
-            return server.runtime.loop._mcp_mount
+            return server.controllers.attached().runtime.loop._mcp_mount
 
         mount = await asyncio.wait_for(wait_for_mount(), TIMEOUT)
         writer.close()
         await writer.wait_closed()
         await _wait_for_controller_release(server)
-        assert server.runtime.loop._mcp_mount is mount
+        assert server.controllers.attached().runtime.loop._mcp_mount is mount
     finally:
         if not writer.is_closing():
             writer.close()
@@ -2074,11 +2082,11 @@ async def test_bound_http_error_redacts_header_everywhere(
         async def wait_for_statuses() -> object:
             async with asyncio.timeout(TIMEOUT):
                 while (
-                    server.runtime.loop._mcp_mount is None
-                    or server.runtime.loop._mcp_mount.statuses["page"].state == "connecting"
+                    server.controllers.attached().runtime.loop._mcp_mount is None
+                    or server.controllers.attached().runtime.loop._mcp_mount.statuses["page"].state == "connecting"
                 ):
                     await asyncio.sleep(0)
-            return server.runtime.loop._mcp_mount.statuses
+            return server.controllers.attached().runtime.loop._mcp_mount.statuses
 
         statuses = await asyncio.wait_for(wait_for_statuses(), TIMEOUT)
         exposed = json.dumps(frames) + caplog.text + repr(statuses)
@@ -2294,3 +2302,69 @@ async def test_session_mcp_binding_rejects_invalid_and_reserved_header_names(
         writer.close()
         await writer.wait_closed()
         await server.close()
+
+
+
+def _seed_pending_approval(home: Path, cwd: Path, call: ToolCall) -> str:
+    # What a serve process that exited mid-approval leaves on disk.
+    opened = SessionManager(home).create(provider="codex", model="offline", cwd=cwd)
+    try:
+        opened.store.append_message_with_approval_requests(
+            Message(MessageRole.ASSISTANT, [ToolUseContent(call)]),
+            [(call.id, call, {"action": None}, {})],
+        )
+        return opened.store.session_id
+    finally:
+        opened.store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("server_kept", [True, False])
+async def test_serve_restart_runs_the_restored_approved_mcp_tool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server_kept: bool
+) -> None:
+    allow_local_http(monkeypatch)
+    project = tmp_path / "project"
+    project.mkdir()
+    mcp = LocalMCP()
+    port = await await_or_fail(mcp.start(), timeout=30, what="restart MCP start")
+    # A removed server is a real change: the restored approval must not run.
+    name = "page" if server_kept else "other"
+    (tmp_path / "mcp.json").write_text(json.dumps({"servers": {name: {
+        "transport": "streamable-http", "url": f"http://127.0.0.1:{port}"
+    }}}))
+    session_id = await asyncio.to_thread(
+        _seed_pending_approval, tmp_path, project,
+        ToolCall("page-call", "page__echo", {}),
+    )
+    backend = FakeBackend([ScriptedTurn(content=[TextContent("done")])])
+    server = ZetaServer(
+        home=tmp_path,
+        cwd=project,
+        port=0,
+        provider="codex",
+        backend_factory=lambda *_: (backend, "offline"),
+    )
+    reader, writer = await _connect(server)
+    try:
+        await _request(reader, writer, 1, "hello", {
+            "protocol_version": "1.2", "features": ["approval_reconnect"]
+        })
+        resumed = await _request(reader, writer, 2, "resume", {"session_id": session_id})
+        assert "error" not in resumed[-1]
+        allowed = await _request(reader, writer, 3, "approve", {"request_id": "page-call"})
+        assert "error" not in allowed[-1]
+        assert server.controllers.attached().control._turn_task is not None
+        await await_or_fail(
+            asyncio.shield(server.controllers.attached().control._turn_task), timeout=30, what="restored tool"
+        )
+
+        result = server.controllers.attached().runtime.opened.store.tool_result("page-call")
+        assert result is not None
+        assert result.is_error is not server_kept, result.content
+        assert mcp.methods.count("tools/call") == int(server_kept)
+    finally:
+        writer.close()
+        await await_or_fail(writer.wait_closed(), timeout=30, what="socket close")
+        await await_or_fail(server.close(), timeout=30, what="serve close")
+        await await_or_fail(mcp.close(), timeout=30, what="restart MCP close")

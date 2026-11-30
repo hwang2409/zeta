@@ -334,6 +334,8 @@ def test_registered_home_project_does_not_capture_nested_repo(
     user_home = tmp_path / "home"
     user_home.mkdir()
     nested = repo(user_home)
+    # the project rules read the login home, not $HOME
+    monkeypatch.setattr("zeta.core.session.login_home", lambda: user_home.resolve())
     monkeypatch.setenv("HOME", str(user_home))
     registry = ProjectRegistry(tmp_path / "zeta" / "projects")
     home_project = registry.create_project("home", "manual", user_home)
@@ -389,6 +391,8 @@ def test_git_repo_at_home_does_not_create_project_for_descendant(
     git(user_home, "init")
     nested = user_home / "src"
     nested.mkdir()
+    # the project rules read the login home, not $HOME
+    monkeypatch.setattr("zeta.core.session.login_home", lambda: user_home.resolve())
     monkeypatch.setenv("HOME", str(user_home))
 
     opened = manager(tmp_path).create(provider="codex", model="test", cwd=nested)
@@ -766,6 +770,8 @@ async def test_registered_home_and_injected_filesystem_root_projects_do_not_auto
 
     from zeta.tui.app import create_app
 
+    # the project rules read the login home, not $HOME
+    monkeypatch.setattr("zeta.core.session.login_home", lambda: user_home.resolve())
     monkeypatch.setenv("HOME", str(user_home))
     monkeypatch.setenv("ZETA_HOME", str(tmp_path / "zeta"))
     monkeypatch.chdir(user_home)

@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Protocol
 
+from ..core.agent_state import BrokenAgentLifecycle, read_agent_lifecycle_state
 from ..core.session_execution import SessionOwnedError
-from ..core.store import ConversationStore, TranscriptLoadError
+from ..core.store import ConversationIntegrityError, ConversationStore
 from ..protocol.types import ToolResult
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class AgentLoopForRecovery(Protocol):
@@ -76,19 +80,41 @@ def acquire_recovery_subtree(
     child_path: Path,
     leases: ExitStack,
     recovery_stores: dict[Path, ConversationStore],
+    *, retained: set[ConversationStore] | None = None,
 ) -> bool:
-    """Lease a complete child subtree before any recovery mutation."""
+    """Lease a complete child subtree before any recovery mutation.
+
+    A child whose files cannot be read is left as it is (marker and all) and
+    logged: recovery cannot decide its outcome, and startup must not fail.
+    """
 
     try:
         child_store = open_child_store(parent_store, child_path)
     except SessionOwnedError:
         return False
-    except TranscriptLoadError:
+    except ConversationIntegrityError as exc:
+        _LOGGER.warning("child recovery skipped for %s: %s", child_path, exc)
         return False
     if child_store is None:
         return True
-    leases.enter_context(child_store)
+    if retained is None:
+        leases.enter_context(child_store)
+    else:
+        def release() -> None:
+            if child_store not in retained:
+                child_store.close()
+        leases.callback(release)
     if not leases.enter_context(child_store.orphan_recovery_lease()):
+        return False
+    lifecycle = read_agent_lifecycle_state(
+        child_store.directory_fd, child_store.agent_lifecycle_path
+    )
+    if isinstance(lifecycle, BrokenAgentLifecycle):
+        _LOGGER.warning(
+            "child recovery skipped for %s: broken agent_lifecycle.json (%s)",
+            child_path,
+            lifecycle.reason,
+        )
         return False
     recovery_stores[child_path] = child_store
     return all(
@@ -96,7 +122,7 @@ def acquire_recovery_subtree(
             child_store,
             Path(marker["child_session_path"]),
             leases,
-            recovery_stores,
+            recovery_stores, retained=retained,
         )
         for marker in child_store.agent_children().values()
     )
@@ -117,7 +143,7 @@ def bootstrap_agent_children(loop: AgentLoopForRecovery, home_epoch: int) -> Non
     from .background_lifecycle import recover_agent_children
 
     recover_agent_children(loop, home_epoch)
-    loop._children_recovered = True
+    loop._children_recovered = not loop.store.child_recovery_enabled
 
 
 def _has_recovery_work(loop: AgentLoopForRecovery) -> bool:
@@ -131,6 +157,10 @@ async def activate_agent_children(loop: AgentLoopForRecovery) -> None:
     if not loop._children_recovered:
         if _has_recovery_work(loop):
             await recover_agent_children_off_loop(loop)
+            if loop.store.child_recovery_enabled:
+                from .resume_child import resume_agent_children
+
+                await resume_agent_children(loop)
         loop._children_recovered = True
 
 

@@ -38,7 +38,7 @@ from zeta.accounts.usage import (
     UsageWindow,
     format_usage_lines,
     read_usage,
-    record_subscription_limit,
+    record_usage_snapshot,
 )
 from zeta.core.session import SessionError, SessionManager
 from zeta.core.store import ConversationStore
@@ -131,7 +131,7 @@ def test_unknown_429_and_changed_schema_are_not_exhaustion() -> None:
     )
 
 
-def test_anthropic_429_is_not_classified_without_fixture() -> None:
+def test_anthropic_429_with_codex_shape_is_not_exhaustion() -> None:
     assert (
         classify_subscription_limit(
             "anthropic",
@@ -175,7 +175,7 @@ def test_limit_marks_account_known_exhausted_until_reset(tmp_path: Path) -> None
     limit = SubscriptionLimit(ACCOUNT, NOW + timedelta(hours=1), 10080)
     state = limit.usage_state(NOW)
     assert state.snapshot is not None
-    record_subscription_limit(store, ACCOUNT, state.snapshot, NOW)
+    record_usage_snapshot(store, ACCOUNT, state.snapshot, NOW)
 
     persisted = read_usage(store, ACCOUNT, now=NOW)
     assert persisted.known_exhausted(NOW)
@@ -982,11 +982,6 @@ async def test_account_switch_never_replays_transcript(
         "build_backend",
         lambda *_args, **_kwargs: (SimpleNamespace(model="offline"), "codex"),
     )
-    monkeypatch.setattr(
-        server_accounts,
-        "build_backend",
-        lambda *_args, **_kwargs: (SimpleNamespace(model="offline"), "codex"),
-    )
     loop = SimpleNamespace(
         account_context=context,
         backend=SimpleNamespace(model="offline"),
@@ -1010,14 +1005,16 @@ async def test_account_switch_never_replays_transcript(
     assert task is not None
     await asyncio.wait_for(task, 10)
 
-    async def idle() -> None:
-        return None
-
     response = await asyncio.wait_for(
         server_accounts.switch(
-            SimpleNamespace(loop=loop, metadata=context.metadata),
-            idle,
-            {"account": str(first)},
+            SimpleNamespace(
+                loop=loop,
+                metadata=context.metadata,
+                _build_backend=lambda *_args, **_kwargs: (
+                    SimpleNamespace(model="offline"), "codex"
+                ),
+            ),
+            first,
         ),
         10,
     )

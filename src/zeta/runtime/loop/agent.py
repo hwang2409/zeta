@@ -13,9 +13,11 @@ from collections.abc import (
     Sequence,
 )
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
+from ...accounts import AccountCredentials
 from ...agent import recovery_lease
 from ...agent.background_owner import BackgroundAgentOwner
 from ...agent.budget import (
@@ -44,12 +46,13 @@ from ...agent.turn_limit import ChildTurnControl
 from ...core.abort import AbortSignal as ToolAbortSignal
 from ...core.approval import ApprovalPolicy
 from ...core.context import BudgetExceeded, ContextAssembler
+from ...core.context_parts.code_audit import nested_approval_anchors
 from ...core.hooks import HookManager
 from ...core.retention.computer import ComputerScreenshotRetention
 from ...core.session_links import ChildLineagePublisher
 from ...core.store import ConversationStore
 from ...core.store._approval_display import ApprovalAuditRequest
-from ...core.tool_dispatch import dispatch_tool_calls
+from ...core.tool_dispatch import dispatch_tool_calls, execute_owned_tool
 from ...mcp import MCPManagementService, MCPMount
 from ...memory.auto import AutoMemoryReconciler
 from ...prompts import load_identity
@@ -79,15 +82,21 @@ from ...providers.completion import (
     ProviderAccountSwitched,
     ResetPolicy,
 )
+from ...providers.must_complete_close import DeadlineClock, MonotonicDeadlineClock
 from ...runtime.tool_setup import select_tool_registry
 from ...skills import SkillCatalog
 from ...skills.agent_catalog import AgentCatalog
 from ...telemetry import Telemetry
 from ...tools import ToolHandler, ToolRegistry, ToolStreamPublisher
 from ...tools._shared.process import TaskExitInput
-from ...tools.registry import ToolExecutionContext, _validate_unique_tool_call_ids
+from ...tools.agent import agent_model_parameter
+from ...tools.registry import (
+    ToolExecutionContext,
+    ToolOrigin,
+    _validate_unique_tool_call_ids,
+)
 from ..backend_state import effective_backend_budget
-from ..prompt import RuntimePrompt
+from ..prompt import CHILD_PROFILE_BODY, RuntimePrompt
 from ._completion import (
     InferenceObservation,
     _error_info,
@@ -117,6 +126,7 @@ from .empty_turn import (
 from .live_config import LiveConfigMixin
 from .mcp_session import MCPSession
 from .plan_mode_runtime import PlanModeRuntimeMixin
+from .pre_dispatch import PreDispatchTimeout, PreDispatchWatchdog
 from .project_context_recovery import ProjectContextRecoveryMixin
 from .project_inbox import ProjectInboxNotificationMixin
 from .tool_schema import canonical_tool_schemas
@@ -171,8 +181,10 @@ class AgentLoop(
         live_config_home: Path | None = None,
         live_config_project_dir: Path | None = None,
         freeze_live_config: bool = False,
+        configured_model: str | None = None,
         child_turn_control: ChildTurnControl | None = None,
         telemetry: Telemetry | None = None,
+        pre_dispatch_clock: DeadlineClock | None = None,
     ) -> None:
         if type(max_agent_depth) is not int or not (
             0 <= max_agent_depth <= HARD_MAX_AGENT_DEPTH
@@ -185,6 +197,10 @@ class AgentLoop(
                 f"agent depth must be between 0 and {HARD_MAX_AGENT_DEPTH}"
             )
         self.backend = backend
+        self.configured_model = configured_model
+        self._pre_dispatch_clock = pre_dispatch_clock or MonotonicDeadlineClock()
+        self._set_pre_dispatch_step: Callable[[str], None] = lambda _step: None
+        self._report_pre_dispatch_stall: Callable[[str, str], None] = lambda _step, _error: None
         # the process owner's telemetry (TUI app or zeta serve); disabled is a no-op
         self.telemetry = telemetry or Telemetry.disabled()
         # span identity: the child runner sets the profile name and background flag
@@ -349,6 +365,11 @@ class AgentLoop(
             if record.running
         )
         return self._background_owner.active_descriptions + process_work
+    def allowed_child_models(self) -> tuple[str, ...] | None:
+        return self.tool_registry.agent_catalog.allowed_model_names(
+            self.configured_model, getattr(self.backend, "model", None),
+        )
+
     def _active_tool_schemas(self) -> list[ToolSchema]:
         schemas = (
             self.tool_registry.schemas
@@ -361,6 +382,20 @@ class AgentLoop(
             )
         if not agent_tool_available(self.agent_depth, self.max_agent_depth):
             schemas = [schema for schema in schemas if schema.get("name") != "agent"]
+        # The registered schema is context-free; the active backend can change mid-session.
+        definition = self.tool_registry.definition_reference("agent")
+        if definition is not None and definition.origin is ToolOrigin.PACKAGED_BUILTIN:
+            for schema in schemas:
+                if schema["name"] != "agent":
+                    continue
+                properties = schema.get("parameters", {}).get("properties", {})
+                if "model" in properties:
+                    allowed = self.allowed_child_models()
+                    model = agent_model_parameter(allowed)
+                    if allowed:
+                        model["enum"] = list(allowed)
+                    properties["model"] = model
+                break
         return canonical_tool_schemas(schemas)
     def _account_safe_context(self, messages: list[Message]) -> list[Message]:
         account_context = getattr(self, "account_context", None)
@@ -465,14 +500,21 @@ class AgentLoop(
             execution_context=execution_context,
         )
 
+    def _nested_executor_for(self, call, abort, publish, environment, coordinator):
+        from .nested_tools import LoopNestedToolExecutor
+
+        return LoopNestedToolExecutor(
+            self, call, abort or self.tool_registry.abort_signal, publish, environment,
+            coordinator=coordinator,
+        )
+
     def prepare_resume_pending_tool(self, tool_call: ToolCall) -> bool:
         """Reserve the abort generation before resuming an approved tool."""
         if self._existing_tool_result(tool_call.id) is not None:
             return False
-        if not self.store.prepare_pending_approval_execution(
-            tool_call.id,
-            self.tool_registry.approval_definition_identity(tool_call.name),
-        ):
+        if ":code:" in tool_call.id and tool_call.id in self._nested_approval_ids():
+            return False
+        if not self.store.prepare_pending_approval_execution(tool_call.id):
             return False
         self.tool_registry.start_batch()
         return True
@@ -527,15 +569,12 @@ class AgentLoop(
                 self.tool_registry.background_tasks.begin_shutdown(
                     background_task_cause
                 )
-                self._background_owner.cancel_all()
+                await self._background_owner.close_children()
             elif cancel_background:
                 for cancel in tuple(self._background_child_cancellers.values()):
                     cancel()
-            watchers = tuple(self._background_child_watchers.values())
-            if cancel_background and watchers:
+                watchers = tuple(self._background_child_watchers.values())
                 await asyncio.gather(*watchers, return_exceptions=True)
-            if cancel_background and self.agent_depth == 0:
-                await self._background_owner.wait()
             tracked_tasks = tuple(
                 task
                 for task in self._tracked_tasks
@@ -598,6 +637,7 @@ class AgentLoop(
         for item in self._pending_task_recovery:
             await self.tool_registry.background_tasks.deliver_recovered_exit(item)
         self._pending_task_recovery = ()
+        await self._recover_nested_approvals()
         await recovery_lease.activate_agent_children(self)
         self.session_start()
         if self.memory_reconciler is not None:
@@ -606,6 +646,22 @@ class AgentLoop(
         # Render now; MCP-dependent operations await the background connection.
         if not self._mcp_mount_attempted and self._mcp_mount_task is None:
             self._mcp_mount_task = asyncio.create_task(self._mount_mcp_servers())
+    def _nested_approval_ids(self) -> dict[str, str]:
+        return nested_approval_anchors(tuple(self.store.entry(ref) for ref in self.store.branch_refs()))
+
+    async def _recover_nested_approvals(self) -> None:
+        for call_id in self._nested_approval_ids():
+            if self._existing_tool_result(call_id) is not None:
+                continue
+            state = self.store.approval_state_now(call_id)
+            if state is None:
+                continue
+            if state[1] is None:
+                await self.store.resolve_approval_async(call_id, "abort", reason="turn_canceled")
+            self._finalize_tool_results([state[0]], [ToolResult(
+                call_id, "code invocation interrupted; inner call cannot resume", True, is_canceled=True,
+            )])
+
     async def resume_pending_tool(
         self,
         request_id: str,
@@ -620,9 +676,15 @@ class AgentLoop(
         if state is None or state[1] is None:
             return None
         tool_call = state[0]
+        # Only now, with MCP mounted, is the identity real after a restart.
+        self.store.bind_pending_approval_definition(
+            tool_call.id, self.tool_registry.approval_definition_identity(tool_call.name)
+        )
         existing = self._existing_tool_result(tool_call.id)
         if existing is not None:
             return existing
+        if ":code:" in request_id and request_id in self._nested_approval_ids():
+            return None
         if not self.plan_mode_allows(tool_call):
             result = ToolResult(
                 tool_call.id,
@@ -650,8 +712,8 @@ class AgentLoop(
                     )
                 )
         try:
-            result = await self.tool_registry.execute(
-                tool_call,
+            result = await execute_owned_tool(
+                self, tool_call, _validated_tool_result,
                 abort_signal=abort_signal,
                 _scope_signal=abort_signal,
                 _host_environment=host_environment,
@@ -673,7 +735,6 @@ class AgentLoop(
             raise
         except Exception as exc:  # noqa: BLE001 - report execution failures
             result = ToolResult(tool_call.id, str(exc), is_error=True)
-        result = _validated_tool_result(result, tool_call.id)
         if result.is_canceled:
             result = self.finalize_canceled(tool_call)
         else:
@@ -702,6 +763,19 @@ class AgentLoop(
         return self._finalize_tool_results([tool_call], [None])[0]
     def _existing_tool_result(self, tool_call_id: str) -> ToolResult | None:
         return self.store.tool_result(tool_call_id)
+    @staticmethod
+    def _can_recover_provider(owner, budget: CompletionRetryBudget | None) -> bool:
+        return (
+            owner is not None and owner.provider_recovery_enabled and budget is not None
+            and budget.exhausted and budget.first_failure_retryable and not budget.committed
+        )
+
+    @staticmethod
+    async def _suspend_for_provider(owner, budget: CompletionRetryBudget, *, reset: bool) -> AsyncIterator[StreamEvent]:
+        if reset:
+            yield StreamEvent(StreamEventType.ASSISTANT_RESET)
+        await owner.provider_suspend(budget.first_failure_code, budget.failure_elapsed)
+
     async def _run_turn_impl(
         self,
         user_text: str,
@@ -720,7 +794,9 @@ class AgentLoop(
     ) -> AsyncIterator[StreamEvent]:
         step_delivery = await self._ensure_step_delivery()
         self._advance_project_context_recovery()
-        await self.refresh_live_config()
+        reload_child_profile = CHILD_PROFILE_BODY in self._skill_prompt_base().prompt_components
+        if not reload_child_profile:
+            await self.refresh_live_config()
         if system_message is not None and system_message.role is not MessageRole.SYSTEM:
             raise ValueError("system_message must have the system role")
         await self._await_project_inbox_turn_start()
@@ -749,7 +825,8 @@ class AgentLoop(
             raise ValueError("cannot reuse a user message that is not persisted")
         if system_message is None and persist_user_message:
             await self._append_turn_message(user_message)
-        await self._flush_live_config_notices()
+        if not reload_child_profile:
+            await self._flush_live_config_notices()
         setup_error: ErrorInfo | None = None
         try:
             await self._ensure_mcp_servers()
@@ -787,7 +864,7 @@ class AgentLoop(
             return
         yield StreamEvent(StreamEventType.AGENT_START)
         turn_number = 0
-        retrying_context = False
+        redispatch: Literal["context", "account", "provider"] | None = None
         overflow_context_tokens: int | None = None
         self._turn_provider_retry_records = []
         recovery_state = EmptyTurnRecoveryState()
@@ -797,15 +874,19 @@ class AgentLoop(
         iteration_consuming_notifications = False
         provider_retry_budget: CompletionRetryBudget | None = None
         provider_budget_prompt_id: str | None = None
+        owner = getattr(self, "_child_run_owner", None)
+        delivery_published = False
         while (
             self.max_turns is None
             or turn_number < self.max_turns
             or step_delivery.has_pending_edge
-            or retrying_context
+            or redispatch is not None
             or nudge_turn_pending
             or recovering_output_limit
         ):
-            if not retrying_context:
+            new_request = redispatch is None
+            retrying_context = redispatch == "context"
+            if new_request:
                 if self._abort_admitted:
                     return
                 if self.child_turn_control is not None:
@@ -815,6 +896,7 @@ class AgentLoop(
                     if warning is not None:
                         await self._append_turn_message(warning)
                 provider_retry_budget = None
+                delivery_published = False
                 self._turn_provider_retry_records = []
                 iteration_consuming_notifications = consuming_notifications
                 consuming_notifications = False
@@ -822,7 +904,13 @@ class AgentLoop(
                 nudge_turn_pending = False
                 self._turn_stop_reason = None
                 self._turn_output_tokens = None
+                if reload_child_profile:
+                    await self.refresh_live_config()
+                    await self._flush_live_config_notices()
                 self.tool_registry.start_batch()
+            watchdog = PreDispatchWatchdog(self._pre_dispatch_clock, self._report_pre_dispatch_stall)
+            self._set_pre_dispatch_step("preparing context")
+            if new_request:
                 yield StreamEvent(
                     StreamEventType.TURN_START, data={"turn": turn_number}
                 )
@@ -834,96 +922,127 @@ class AgentLoop(
             provider_error: ErrorInfo | None = None
             provider_error_source: BaseException | ErrorInfo | None = None
             provider_error_data: dict[str, Any] = {}
+            attempt_credentials = None
             provider_retry_usage: dict[str, Any] | None = None
             incomplete_tool_name: str | None = None
             provider_started = False
             # the one owner of this call's inference span: leaving the block ends it once
             with InferenceObservation() as inference:
                 try:
-                    account_context = getattr(self, "account_context", None)
-                    if (
-                        account_context is not None
-                        and account_context.account_state_unknown
-                    ):
-                        yield StreamEvent(StreamEventType.ACCOUNT_STATE_UNKNOWN)
-                        await account_context.ensure_account_state(self)
-                    try:
-                        should_compact = await self.context_assembler.prepare_context(
-                            force=retrying_context,
-                            system_append=host_instruction,
+                    if redispatch != "provider":
+                        account_context = getattr(self, "account_context", None)
+                        if (
+                            account_context is not None
+                            and account_context.account_state_unknown
+                        ):
+                            self._set_pre_dispatch_step("recovering account state")
+                            yield StreamEvent(StreamEventType.ACCOUNT_STATE_UNKNOWN)
+                            await watchdog.wait(
+                                "account recovery", "recovering account state",
+                                partial(account_context.ensure_account_state, self),
+                            )
+                            self._set_pre_dispatch_step("preparing context")
+                        try:
+                            should_compact = await watchdog.wait(
+                                "context preparation", "preparing context",
+                                partial(
+                                    self.context_assembler.prepare_context,
+                                    force=retrying_context,
+                                    system_append=host_instruction,
+                                ),
+                            )
+                            if should_compact:
+                                self._set_pre_dispatch_step("compacting context")
+                                yield StreamEvent(StreamEventType.COMPACTION_START, data={"turn": turn_number})
+                            context_messages = await watchdog.wait(
+                                "eviction" if should_compact else "context assembly",
+                                "compacting context" if should_compact else "assembling context",
+                                partial(
+                                    self.context_assembler.assemble,
+                                    backend=self.backend,
+                                    force=retrying_context,
+                                    emergency=retrying_context,
+                                    system_append=host_instruction,
+                                ),
+                            )
+                        except BudgetExceeded:
+                            if not notification_turn:
+                                raise
+                            self._set_pre_dispatch_step("compacting context")
+                            context_messages = await watchdog.wait(
+                                "eviction", "compacting context",
+                                partial(
+                                    self.context_assembler.assemble,
+                                    backend=self.backend,
+                                    force=True,
+                                    emergency=True,
+                                    system_append=host_instruction,
+                                ),
+                            )
+                        finally:
+                            # cancellation must not retain the prepared message graph.
+                            self.context_assembler.discard_prepared_context()
+                        if self._plan_mode:
+                            context_messages = plan_mode_messages(context_messages)
+                        context_messages = self._account_safe_context(context_messages)
+                        context = self.context_assembler.last_context
+                        if retrying_context:
+                            current_tokens = None if context is None else context.token_count
+                            ensure_context_reduced(current_tokens, overflow_context_tokens)
+                        if context is not None and context.compacted:
+                            yield StreamEvent(
+                                StreamEventType.COMPACTION_END,
+                                data={
+                                    "turn": turn_number,
+                                    "token_count": context.token_count,
+                                },
+                            )
+                        # a tool result can announce new tools; give that refresh its capped wait
+                        await self._wait_for_pending_mcp_refreshes()
+                        active_tools = self._active_tool_schemas()
+                        steering = self.store.pending_client_steering()
+                        notification_context = system_message if notification_turn else None
+                        self._set_pre_dispatch_step("admitting request")
+                        if owner is not None:
+                            await owner.repair_before_replay()
+                        prepared_delivery = await watchdog.wait(
+                            "request admission", "admitting request",
+                            partial(
+                                step_delivery.prepare_request,
+                                "after_tools", context_messages, steering, active_tools,
+                                notification_context=notification_context,
+                            ),
                         )
-                        if should_compact:
-                            yield StreamEvent(StreamEventType.COMPACTION_START, data={"turn": turn_number})
-                        context_messages = await self.context_assembler.assemble(
-                            backend=self.backend,
-                            force=retrying_context,
-                            emergency=retrying_context,
-                            system_append=host_instruction,
+                        system_message, on_persisted = complete_notification_context_staging(
+                            prepared_delivery, system_message, notification_turn, on_persisted
                         )
-                    except BudgetExceeded:
-                        if not notification_turn:
-                            raise
-                        context_messages = await self.context_assembler.assemble(
-                            backend=self.backend,
-                            force=True,
-                            emergency=True,
-                            system_append=host_instruction,
+                        self._delivery_wake_pending = False
+                        context_messages = list(prepared_delivery.messages)
+                        steering = prepared_delivery.steering
+                        self._delivering_prompt_id = prepared_delivery.prompt_id
+                        disposition = delivery_disposition(
+                            step_delivery,
+                            prepared_delivery,
+                            notification_turn=notification_turn,
+                            notice_sink=self._mcp_notice_sink,
                         )
-                    finally:
-                        # cancellation must not retain the prepared message graph.
-                        self.context_assembler.discard_prepared_context()
-                    if self._plan_mode:
-                        context_messages = plan_mode_messages(context_messages)
-                    context_messages = self._account_safe_context(context_messages)
-                    context = self.context_assembler.last_context
-                    if retrying_context:
-                        current_tokens = None if context is None else context.token_count
-                        ensure_context_reduced(current_tokens, overflow_context_tokens)
-                    if context is not None and context.compacted:
-                        yield StreamEvent(
-                            StreamEventType.COMPACTION_END,
-                            data={
-                                "turn": turn_number,
-                                "token_count": context.token_count,
-                            },
-                        )
-                    active_tools = self._active_tool_schemas()
-                    steering = self.store.pending_client_steering()
-                    notification_context = system_message if notification_turn else None
-                    prepared_delivery = await step_delivery.prepare_request(
-                        "after_tools",
-                        context_messages,
-                        steering,
-                        active_tools,
-                        notification_context=notification_context,
-                    )
-                    system_message, on_persisted = complete_notification_context_staging(
-                        prepared_delivery, system_message, notification_turn, on_persisted
-                    )
-                    self._delivery_wake_pending = False
-                    context_messages = list(prepared_delivery.messages)
-                    steering = prepared_delivery.steering
-                    self._delivering_prompt_id = prepared_delivery.prompt_id
-                    disposition = delivery_disposition(
-                        step_delivery,
-                        prepared_delivery,
-                        notification_turn=notification_turn,
-                        notice_sink=self._mcp_notice_sink,
-                    )
-                    if disposition == "dispatch":
-                        disposition = self._dispatch_progress.admit(self.store, prepared_delivery, step_delivery, retrying_context, waits_for_input=self.agent_instance_id is None or self.explicit_finish)
-                    if disposition == "deferred":
-                        yield StreamEvent(StreamEventType.AGENT_END)
-                        return
-                    if isinstance(disposition, ErrorInfo):
-                        self._persist_partial_with_cancelled_tools(
-                            [], None, failure=disposition
-                        )
-                        if disposition.code == NO_PROGRESS_LOOP_CODE and self.agent_instance_id is not None:
-                            await self._background_owner.conversation_channel.publish_not_delivered(self, disposition.message)
-                        yield StreamEvent(StreamEventType.ERROR, error=disposition)
-                        yield StreamEvent(StreamEventType.AGENT_END)
-                        return
+                        if disposition == "dispatch":
+                            disposition = self._dispatch_progress.admit(
+                                self.store, prepared_delivery, step_delivery, not new_request,
+                                waits_for_input=self.agent_instance_id is None or self.explicit_finish,
+                            )
+                        if disposition == "deferred":
+                            yield StreamEvent(StreamEventType.AGENT_END)
+                            return
+                        if isinstance(disposition, ErrorInfo):
+                            self._persist_partial_with_cancelled_tools(
+                                [], None, failure=disposition
+                            )
+                            if disposition.code == NO_PROGRESS_LOOP_CODE and self.agent_instance_id is not None:
+                                await self._background_owner.conversation_channel.publish_not_delivered(self, disposition.message)
+                            yield StreamEvent(StreamEventType.ERROR, error=disposition)
+                            yield StreamEvent(StreamEventType.AGENT_END)
+                            return
                     if (
                         provider_retry_budget is None
                         or prepared_delivery.prompt_id != provider_budget_prompt_id
@@ -933,6 +1052,7 @@ class AgentLoop(
                         self._turn_provider_retry_records = provider_retry_budget.records
                     admitted_request = prepared_delivery.admitted_request
                     assert admitted_request is not None
+                    await watchdog.close()
                     if self._abort_admitted:
                         return
                     # one span per logical call: provider retries inside the run are events on it
@@ -942,6 +1062,7 @@ class AgentLoop(
                         stream=True,
                         conversation_id=self.conversation_id,
                     ))
+                    attempt_credentials = getattr(self.backend, "token_store", None)
                     completion = self.context_assembler.dispatch_admitted_request(
                         self.backend,
                         admitted_request,
@@ -958,7 +1079,8 @@ class AgentLoop(
                             account_limit=getattr(getattr(self, "account_context", None), "subscription_limit_event", None),
                         ),
                     )
-                    has_active_delivery = prepared_delivery.has_active_delivery
+                    self._set_pre_dispatch_step("thinking")
+                    has_active_delivery = prepared_delivery.has_active_delivery and not delivery_published
                     provider_stream = observed_completion(
                         completion,
                         self.store,
@@ -971,6 +1093,8 @@ class AgentLoop(
                             StreamEventType.MESSAGE_END,
                         }:
                             provider_started = True
+                        if owner is not None and event.type in {StreamEventType.MESSAGE_UPDATE, StreamEventType.MESSAGE_END}:
+                            await owner.provider_replay_progress()
                         self.context_assembler.observe_event(event)
                         inference.observe(event)
                         if event.type is StreamEventType.ERROR:
@@ -1033,7 +1157,10 @@ class AgentLoop(
                 except ProviderAccountSwitched as exc:  # redispatch through the new account's backend
                     inference.error = exc
                     await completion.aclose()  # type: ignore[union-attr]
-                    self._dispatch_progress.reset()
+                    if reload_child_profile:
+                        redispatch = redispatch or "account"
+                    else:
+                        self._dispatch_progress.reset()
                     continue
                 except Exception as exc:
                     if completion is not None:
@@ -1047,6 +1174,8 @@ class AgentLoop(
                     provider_error = error
                     provider_error_source = exc
                     completion = None
+                finally:
+                    await watchdog.close()
                 cleanup_error: BaseException | None = None
                 if completion is not None:
                     try:
@@ -1070,7 +1199,7 @@ class AgentLoop(
                 self.context_assembler.record_context_overflow(
                     provider_prompt_tokens(provider_error_source)
                 )
-                retrying_context = True
+                redispatch = "context"
                 yield StreamEvent(
                     StreamEventType.RETRY,
                     data={"text": "context limit reached; compacting and retrying"},
@@ -1078,11 +1207,12 @@ class AgentLoop(
                 continue
             if provider_error is not None:
                 source = provider_error_source or provider_error
-                provider_error, limit_event = await subscription_limit_failure(
-                    getattr(self, "account_context", None), provider_error, source
-                )
-                if limit_event is not None:
-                    yield limit_event
+                if not isinstance(source, PreDispatchTimeout):
+                    provider_error, limit_event = await subscription_limit_failure(
+                        getattr(self, "account_context", None), provider_error, source
+                    )
+                    if limit_event is not None:
+                        yield limit_event
                 retry_usage = getattr(source, "retry_usage", None)
                 if provider_retry_usage is None and isinstance(retry_usage, Mapping):
                     provider_retry_usage = dict(retry_usage)
@@ -1091,6 +1221,17 @@ class AgentLoop(
                         step_delivery
                     ):
                         yield publication
+                if self._can_recover_provider(owner, provider_retry_budget):
+                    delivery_published |= provider_started and has_active_delivery
+                    async for recovery_event in self._suspend_for_provider(
+                        owner, provider_retry_budget, reset=bool(partial_blocks or assistant_message is not None),
+                    ):
+                        yield recovery_event
+                    partial_blocks = []
+                    assistant_message = None
+                    provider_retry_budget = None
+                    redispatch = "provider"
+                    continue
                 if (
                     provider_retry_budget is not None
                     and provider_retry_budget.exhausted
@@ -1107,16 +1248,25 @@ class AgentLoop(
                 self._persist_partial_with_cancelled_tools(
                     partial_blocks, assistant_message, failure=provider_error
                 )
+                auth_account = None
+                if provider_error.provider_auth_failure and isinstance(attempt_credentials, AccountCredentials):
+                    try:
+                        auth_account = await asyncio.to_thread(
+                            attempt_credentials.store.public_identity, attempt_credentials.account
+                        )
+                    except Exception:  # noqa: BLE001, S110 - the label is optional; the original auth error still applies
+                        pass
                 yield StreamEvent(
                     StreamEventType.ERROR,
                     error=provider_error,
                     data=provider_error_data,
+                    auth_account=auth_account,
                 )
                 if self.agent_instance_id is None:
                     await step_delivery.admit_terminal("foreground_end")
                 yield StreamEvent(StreamEventType.AGENT_END)
                 return
-            retrying_context = False
+            redispatch = None
             if provider_started and has_active_delivery:
                 async for publication in self._accepted_delivery_events(step_delivery):
                     yield publication
@@ -1289,7 +1439,8 @@ class AgentLoop(
             finally:
                 await dispatch.aclose()
                 await self._background_owner.wait_for_store_closes()
-            if self._explicit_finish_report is not None:
+            owner = getattr(self, "_child_run_owner", None)
+            if self._explicit_finish_report is not None or (owner is not None and owner.finish_waits_for_answer):
                 if self.child_turn_control is not None:
                     self.child_turn_control.finish_completion()
                 yield StreamEvent(

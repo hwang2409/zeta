@@ -317,6 +317,9 @@ class MCPSession:
                 if len(parts) != 2:
                     return MCP_USAGE
                 await service.sync_runtime()
+                if parts[1] not in mount.configs:
+                    # Not mounted: name the trust step when the definition is pending.
+                    await service.connectable_target(parts[1], scope="effective")
                 await mount.reconnect(parts[1], notice_sink=self._mcp_notice_sink)
                 return await self._render_mcp_status(mount, service)
             if verb == "add":

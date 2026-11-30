@@ -13,6 +13,7 @@ import secrets
 import stat
 import sys
 import threading
+import time
 import weakref
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -22,10 +23,11 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, Self
 
-from .locking import format_lock, shape_lock
+from .locking import format_lock, open_created, shape_lock
 
-WRITER_EPOCH: Final = 12
+WRITER_EPOCH: Final = 13
 P06_FEATURE_EPOCH: Final = 6
+CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
 
 class StorageFeature(StrEnum):
@@ -40,6 +42,9 @@ class StorageFeature(StrEnum):
     SESSION_RETENTION_ACTIVATION = "session_retention_activation"
     INBOX_DURABLE_INTENT = "inbox_durable_intent"
     TRANSCRIPT_TAIL_EVIDENCE = "transcript_tail_evidence"
+    CHILD_RECOVERY = "child_recovery"
+    PROVIDER_RECOVERY = "provider_recovery"
+    CHILD_QUESTION_HOLD = "child_question_hold"
 
 
 FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
@@ -52,6 +57,10 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.SESSION_RETENTION: 8,
     StorageFeature.SESSION_RETENTION_ACTIVATION: 11,
     StorageFeature.TRANSCRIPT_TAIL_EVIDENCE: 12,
+    StorageFeature.CHILD_RECOVERY: 13,
+    # feature-branch epochs 14 and 15 collapse into main's single +1 epoch.
+    StorageFeature.CHILD_QUESTION_HOLD: 13,
+    StorageFeature.PROVIDER_RECOVERY: 13,
     # APPROVAL_RESTART_REASON and INBOX_DURABLE_INTENT must be fixed int literals
     # (test_storage_feature_epochs forbids referencing WRITER_EPOCH here).
     # Recheck main+1 at the final merge.
@@ -120,6 +129,25 @@ GATED_HOME_PATHS: Final[tuple[tuple[str, str], ...]] = (
 # Persisted mappings that reject unknown keys.  Names are wire-shape names, not
 # Python type names, so a conditional variant can be compared independently.
 ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
+    "child_question_state": frozenset({
+        "question_id", "state", "question", "options", "held_at_turn_limit",
+        "ancestor_target_ids", "settlement_turn",
+    }),
+    "child_suspended_notification": frozenset({
+        "kind", "origin", "logical_id", "child_instance_id", "child_session_path", "description", "episode", "text", "display_only", "code", "next_retry_at",
+    }),
+    "child_recovered_notification": frozenset({
+        "kind", "origin", "logical_id", "child_instance_id", "child_session_path", "description", "episode", "text", "display_only",
+    }),
+    "child_resume": frozenset({
+        "preset", "requested_model", "model", "provider", "requested_max_turns",
+        "effective_max_turns", "depth", "cwd", "description", "background",
+        "follow_up", "explicit_finish", "account_pins", "selected_accounts",
+    }),
+    "child_resume_preset": frozenset({
+        "name", "source", "tool_names", "preamble", "prompt_suffix", "allow_delegation",
+        "accepts_follow_ups", "explicit_finish", "max_child_depth", "max_turns",
+    }),
     "hook_config": frozenset({"hook"}),
     "hook_record": frozenset({"event", "command", "timeout_seconds", "tools", "on_error"}),
     "notification_marker": frozenset({"notification_id"}),
@@ -258,6 +286,14 @@ BROAD_OWNED_SUBTREES: Final[dict[str, frozenset[tuple[str, ...]]]] = {
 }
 
 CLOSED_VARIANTS: Final[dict[str, frozenset[object]]] = {
+    "child_question_state.state": CHILD_QUESTION_STATES,
+    "notification.child_suspended": frozenset({"child_suspended"}),
+    "notification.child_recovered": frozenset({"child_recovered"}),
+    "child_lifecycle.state": frozenset({"running", "idle", "finishing", "completed", "canceled", "failed", "suspended"}),
+    "child_lifecycle.resume_mode": frozenset({"idle", "active"}),
+    "child_lifecycle.suspension_reason": frozenset({"normal_exit", "owner_lost", "provider_unavailable"}),
+    "child_lifecycle.retry_state": frozenset({"retrying", "stopped"}),
+    "child_resume.account_pins": frozenset({"pending", "selected"}),
     "approval.resolution_reason": APPROVAL_RESOLUTION_REASONS,
     "attention.kind": frozenset({"decision", "answer", "decided", "deferred"}),
     "account.provider": frozenset({"anthropic", "codex"}),
@@ -324,10 +360,16 @@ RECOVERY_STATE_MEMORY_PAIRS: Final[frozenset[tuple[str, str]]] = frozenset(
 )
 _MANIFEST = "storage-format.json"
 _LOCK = ".storage-format.lock"
+_BOOTSTRAP_WAIT_SECONDS = 10.0
+_BOOTSTRAP_NOTICE_SECONDS = 1.0
 
 
 class StorageFormatError(ValueError):
     """Raised when a home cannot be accessed by this stored-format version."""
+
+
+class MissingManifest(StorageFormatError):
+    """The home has no storage manifest to validate."""
 
 
 def reject_unknown_keys(payload: Mapping[str, object], shape: str) -> None:
@@ -712,7 +754,7 @@ def _shape_lock(
                 | getattr(os, "O_CLOEXEC", 0),
             )
             try:
-                fd = os.open(
+                fd = open_created(
                     digest,
                     os.O_RDWR
                     | os.O_CREAT
@@ -754,12 +796,17 @@ def _open_lock(home: Path) -> int:
     return fd
 
 
-def _missing_manifest_error(home: Path) -> StorageFormatError:
-    return StorageFormatError(
+# Shipped to remote hosts (remote_sync/ssh.py): Python 3.8 stdlib only.
+def _missing_manifest_text(home: Path) -> str:
+    return (
         f"stored-format manifest is missing at {home}; run "
         "zeta storage-format advance --expected-epoch 0 "
         f"--target-epoch {WRITER_EPOCH}"
     )
+
+
+def _missing_manifest_error(home: Path) -> MissingManifest:
+    return MissingManifest(_missing_manifest_text(home))
 
 
 def _read_manifest(home: Path, *, absent_epoch: int | None = None) -> int:
@@ -779,7 +826,7 @@ def _read_manifest(home: Path, *, absent_epoch: int | None = None) -> int:
         epoch = value["writer_epoch"]
         if type(epoch) is not int or epoch < 0:
             raise ValueError
-    except (UnicodeError, ValueError, json.JSONDecodeError) as exc:
+    except (UnicodeError, ValueError, KeyError) as exc:
         raise StorageFormatError(
             f"stored-format manifest is invalid at {home}"
         ) from exc
@@ -790,7 +837,8 @@ def _home_has_gated_state(home: Path) -> bool:
     home_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         for pattern, _owner in GATED_HOME_PATHS:
-            name = pattern.removesuffix("/*")
+            # not str.remove*suffix (Python 3.9): this source ships to 3.8 hosts
+            name = pattern[:-2] if pattern.endswith("/*") else pattern  # noqa: FURB188
             try:
                 info = os.stat(name, dir_fd=home_fd, follow_symlinks=False)
             except FileNotFoundError:
@@ -815,16 +863,86 @@ def _home_has_gated_state(home: Path) -> bool:
         os.close(home_fd)
 
 
-def _bootstrap_empty_home(fd: int, home: Path) -> None:
+# the TUI points this at the terminal it kept while fd 2 goes to its capture log
+NOTICE_SINK: Callable[[str], None] | None = None
+
+
+def _say_waiting(fd: int, home: Path) -> None:
+    pid = os.pread(fd, 32, 0).decode(errors="replace").strip()
+    holder = f" (pid {pid})" if pid.isdigit() else ""
+    if holder:
+        try:
+            os.kill(int(pid), 0)
+        except PermissionError:
+            pass  # alive, owned by another user
+        except (ProcessLookupError, OverflowError):
+            holder = ""  # a crashed holder left its pid behind
+    message = f"zeta: waiting for another zeta process{holder} to finish creating {home}"
+    if NOTICE_SINK is not None:
+        NOTICE_SINK(message)
+    else:
+        print(message, file=sys.stderr, flush=True)
+
+
+def _wait_for_bootstrap(fd: int, home: Path, deadline: float) -> bool:
+    """Poll for a shared lock until the exclusive holder finishes or the deadline passes."""
+    notice = time.monotonic() + _BOOTSTRAP_NOTICE_SECONDS
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            now = time.monotonic()
+            if now >= deadline:
+                return False
+            if now >= notice:
+                notice = deadline  # say it once
+                _say_waiting(fd, home)
+        time.sleep(0.01)
+
+
+def _lease_home(fd: int, home: Path) -> str:
+    """Take a shared lease on the lock ``fd``, first publishing an empty home's manifest.
+
+    The one first-open owner: every writer open, local or remote, calls this.
+    Returns "" with the lease held, "busy" when another holder outlasts the
+    bounded wait, or "gated" when stored state exists without a manifest.
+    Shipped to remote hosts: Python 3.8 stdlib only. remote_sync ships this
+    source (and its helpers) to hosts without zeta.
+    """
+    if (home / _MANIFEST).exists():
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        return ""
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        raise _missing_manifest_error(home) from None
+        # another first start or advance holds the lock: wait a bounded time, then the
+        # caller reads the manifest it published (still missing -> the usual refusal)
+        if _wait_for_bootstrap(fd, home, time.monotonic() + _BOOTSTRAP_WAIT_SECONDS):
+            return ""
+        return "busy"
     if not (home / _MANIFEST).exists():
         if _home_has_gated_state(home):
-            _read_manifest(home)
-        _publish_manifest(home, WRITER_EPOCH)
+            return "gated"
+        # the pid lets a waiting first start name this process; the lock is not stored state
+        os.pwrite(fd, f"{os.getpid()}\n".encode(), 0)
+        try:
+            _publish_manifest(home, WRITER_EPOCH)
+        finally:
+            os.ftruncate(fd, 0)
     fcntl.flock(fd, fcntl.LOCK_SH)
+    return ""
+
+
+@contextmanager
+def open_reader(home: str | Path) -> Iterator[int]:
+    """Validate an existing home without a lease, bootstrapping, or writes."""
+    epoch = _read_manifest(_canonical_home(home))
+    if epoch > WRITER_EPOCH:
+        raise StorageFormatError(
+            f"stored format {epoch} is newer than reader capability {WRITER_EPOCH}"
+        )
+    yield epoch
 
 
 def open_writer(home: str | Path, *, capability: int | None = None) -> WriterLease:
@@ -857,10 +975,8 @@ def _open_writer(home: str | Path, *, capability: int) -> WriterLease:
             )
         fd = _open_lock(canonical)
         try:
-            if (canonical / _MANIFEST).exists():
-                fcntl.flock(fd, fcntl.LOCK_SH)
-            else:
-                _bootstrap_empty_home(fd, canonical)
+            if _lease_home(fd, canonical):
+                raise _missing_manifest_error(canonical)
             epoch = _read_manifest(canonical)
             if epoch > capability:
                 raise StorageFormatError(
@@ -969,7 +1085,16 @@ def apply_mutations(raw: object, mutations: Iterable[Mutation]) -> dict[str, Any
 
     if type(raw) is not dict:
         raise StorageFormatError("stored JSON root must be an object")
-    output = copy.deepcopy(raw)
+    return _apply_mutations_in_place(copy.deepcopy(raw), mutations)
+
+
+def _apply_mutations_in_place(
+    output: object, mutations: Iterable[Mutation]
+) -> dict[str, Any]:
+    """Apply deltas to a root the caller owns, such as a fresh parse."""
+
+    if type(output) is not dict:
+        raise StorageFormatError("stored JSON root must be an object")
     for mutation in mutations:
         parent, key = _mapping_at(
             output, mutation.path, create=not isinstance(mutation, DeleteValue)
@@ -1110,14 +1235,15 @@ class WriterLease:
             try:
                 fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd)
             except FileNotFoundError:
-                raw = {} if initial is None else initial
+                raw = {} if initial is None else copy.deepcopy(initial)
             else:
                 try:
                     with os.fdopen(fd, "rb") as stream:
                         raw = json.load(stream)
                 except (OSError, ValueError) as exc:
                     raise StorageFormatError(f"stored JSON is invalid: {name}") from exc
-            output = apply_mutations(raw, mutations)
+            # The parse is owned here, so it is patched without a whole-file copy.
+            output = _apply_mutations_in_place(raw, mutations)
             encoded = (
                 json.dumps(output, separators=(",", ":"), sort_keys=True) + "\n"
             ).encode()
