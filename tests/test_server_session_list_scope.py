@@ -182,7 +182,7 @@ async def test_project_id_filter_matches_the_project_each_session_counts_as(
             registry_reads += 1
             return read_projects(registry, root_fd)
 
-        # test-contract: count full registry scans for the request, not startup reads.
+        # test-contract: complexity count registry scans made by the request, not startup.
         monkeypatch.setattr(ProjectRegistry, "_list_locked", count_registry_read)
         listed = await rows(client, method, "filtered", project_id=harness.project)
         assert {name: ids[name] in listed for name in cases} == {name: want for name, (_, _, want) in cases.items()}
