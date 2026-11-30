@@ -26,8 +26,8 @@ Frontmatter fields:
 | --- | --- | --- |
 | `name` | string, required | Profile name; one word without spaces or `/`. |
 | `description` | string, required | Shown to the parent when it chooses an agent type. |
-| `model` | string, parent model | Model for the child. An unknown model logs a warning, and the child uses the parent's model. |
-| `tools` | list or comma-separated string, all tools | Tools the child may use. Claude Code names (`Read`, `Edit`, `Write`, `Bash`, `WebFetch`, `WebSearch`, `TodoWrite`) map to zeta tools. Spawning fails if a listed tool is unavailable, or if the list names `agent` while `allow_delegation` is `false`, or names `inbox` or an attention tool. Zeta adds `ask_parent` for children that accept follow-ups and `finish` and `agent_handoff` for explicit-finish children automatically. |
+| `model` | string, parent model | Model for the child. The `agent` call's `model` argument overrides it. An unknown model logs a warning, and the child uses the parent's model. |
+| `tools` | list or comma-separated string, all child-allowed tools | Tools the child may use. When omitted, the child gets every tool except `inbox` and the attention tools, and without `agent` when `allow_delegation` is `false`. Claude Code names (`Read`, `Edit`, `Write`, `Bash`, `WebFetch`, `WebSearch`, `TodoWrite`) map to zeta tools. Spawning fails if a listed tool is unavailable, or if the list names `agent` while `allow_delegation` is `false`, or names `inbox` or an attention tool. Zeta adds `ask_parent` for children that accept follow-ups and `finish` and `agent_handoff` for explicit-finish children automatically. |
 | `allow_delegation` | bool, `true` | `false` removes the `agent` tool from the child. |
 | `accepts_follow_ups` | bool, `false` | A background child stays available for `agent_send` and receives `ask_parent`. |
 | `explicit_finish` | bool, `false` | The child must call `finish` to complete; see below. |
@@ -57,7 +57,7 @@ including after it is resumed.
 
 A turn that ends without calling `finish` does not complete the child. The
 child becomes `idle` and waits for follow-ups. Zeta reminds it once when a
-turn ends with text and nudges it after 10 idle minutes. It sends at most three
+turn ends with text (not after a recoverable error) and nudges it after 10 idle minutes. It sends at most three
 reminders and nudges per run (reset when a child is resumed after a restart). `finish` takes `status`
 (`done`/`blocked`/`failed`), `summary`, and the optional `head_sha` and
 `verdict`. The tool is refused while the child owns running tasks or child
