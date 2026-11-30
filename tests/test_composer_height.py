@@ -15,7 +15,11 @@ from rich.console import Console
 from rich.text import Text
 
 from tests.support.fake_backend import FakeBackend
+from tests.support.owned import owned_app
 from tests.support.tui_render import render_full_screen
+from zeta.accounts.availability import AccountDisplay
+from zeta.accounts.registry import AccountId
+from zeta.accounts.session import AccountListSnapshot
 from zeta.core.store import ConversationStore
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
@@ -316,6 +320,56 @@ async def test_composer_height_caps_and_keeps_cursor_visible(tmp_path: Path) -> 
 
     session.default_buffer.set_document(Document())
     assert len(_composer_rows(render_full_screen(session, 80), 80)) == 1 + 2 * COMPOSER_PAD_Y
+
+
+@pytest.mark.asyncio
+async def test_accounts_picker_keeps_composer_height(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, session = _app(tmp_path)
+    async with owned_app(app):
+        width, height = 80, 10
+        session.app.output = SimpleNamespace(
+            get_size=lambda: Size(rows=height, columns=width),
+        )
+        app._transcript.append(Text("\n".join(f"transcript row {i}" for i in range(20))))
+        accounts = tuple(AccountId("codex", f"account-{i}") for i in range(6))
+
+        async def list_snapshot() -> AccountListSnapshot:
+            return AccountListSnapshot(
+                tuple(AccountDisplay(account, account.name) for account in accounts),
+                {"codex": accounts[0]},
+                {"codex": accounts[0]},
+            )
+
+        monkeypatch.setattr(
+            app.loop, "account_context",
+            SimpleNamespace(list_snapshot=list_snapshot, switching_unavailable=None),
+            raising=False,
+        )
+
+        def paint() -> Screen:
+            session.app.render_counter += 1
+            return render_full_screen(session, width, height)
+
+        before = len(_composer_rows(paint(), width))
+        assert before == 1 + 2 * COMPOSER_PAD_Y
+
+        def picker_drawn(screen: Screen) -> bool:
+            return any(
+                "select an account" in "".join(screen.data_buffer[y][x].char for x in range(width))
+                for y in range(height)
+            )
+
+        await app.slash_accounts("")
+        opened = paint()
+        assert picker_drawn(opened)
+        assert len(_composer_rows(opened, width)) == before, "the picker shrank the composer"
+
+        app._picker_cancel()
+        closed = paint()
+        assert not picker_drawn(closed)
+        assert len(_composer_rows(closed, width)) == before
 
 
 @pytest.mark.asyncio
