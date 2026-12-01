@@ -317,6 +317,7 @@ final class EvalWindow {
                 || (req["repeat"] as? Int ?? 1) != 1 { throw HelperError.actionRefused("shortcut is outside the task allowlist") }
         case "type":
             if !allowedText.contains(req["text"] as? String ?? "") { throw HelperError.actionRefused("text is outside the task allowlist") }
+        case "ax_snapshot", "ax_action": throw HelperError.actionRefused("AX observation and input are not confined")
         case "mouse_down", "mouse_up": throw HelperError.actionRefused("held pointer buttons are disabled in confined mode")
         case "click":
             if (req["button"] as? String ?? "left") != "left" || (req["count"] as? Int ?? 1) != 1 {

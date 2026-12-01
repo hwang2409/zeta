@@ -16,6 +16,8 @@ from .._results import text_block
 from ..registry import ToolRegistry
 from .backend import (
     ELEMENT_ACTIONS,
+    KILL_SHORTCUT,
+    KILL_SWITCH_WARNING,
     Button,
     ComputerBackend,
     ComputerError,
@@ -24,7 +26,6 @@ from .backend import (
     ScreenState,
 )
 from .observation import describe_snapshot, valid_element_id
-from .projection import KILL_SHORTCUT, KILL_SWITCH_WARNING
 from .scaling import (
     OutOfBounds,
     ScreenGeometry,

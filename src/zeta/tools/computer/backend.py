@@ -12,6 +12,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, NotRequired, Protocol, TypedDict, get_args
 
+KILL_SHORTCUT = "ctrl+opt+cmd+esc"
+KILL_SWITCH_WARNING = "warning: kill switch unavailable"
+
 ElementAction = Literal["press", "focus", "set_value"]
 ELEMENT_ACTIONS = frozenset(get_args(ElementAction))
 Button = Literal["left", "right", "middle"]

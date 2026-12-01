@@ -6,12 +6,10 @@ from collections.abc import Mapping
 from typing import NotRequired, TypedDict
 
 from . import BATCH_ACTIONS, BATCH_MAX, BATCH_MIN
-from .backend import ELEMENT_ACTIONS
+from .backend import ELEMENT_ACTIONS, KILL_SWITCH_WARNING
 from .observation import MAX_AX_NODES, valid_element_id
 
 CONTROL_STATES = frozenset({"active", "idle", "denied", "killed"})
-KILL_SHORTCUT = "ctrl+opt+cmd+esc"
-KILL_SWITCH_WARNING = "warning: kill switch unavailable"
 _MAX_ACTION = 64
 _MAX_BUNDLE_ID = 255
 _MAX_SHORTCUT = 64
@@ -25,6 +23,8 @@ class ComputerProjection(TypedDict):
     ax_elements: NotRequired[int]
     ax_partial: NotRequired[bool]
     element_id: NotRequired[str]
+    helper_diagnostic: NotRequired[str]
+    warning: NotRequired[str]
     batch_total: NotRequired[int]
     batch_completed: NotRequired[int]
     stopped_index: NotRequired[int]
