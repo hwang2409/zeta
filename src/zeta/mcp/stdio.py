@@ -122,7 +122,22 @@ class _Invalidation:
     reason: MCPTransportError
     initiator: asyncio.Task[object] | None
     final_frame: bool = False
+    transport_stopped: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[None] | None = None
+
+    def has_live_calls(self) -> bool:
+        return any(not call.future.done() for call in self.pending.values())
+
+    def abandon_unneeded_tail(self) -> None:
+        reader = self.reader_task
+        if (
+            self.final_frame
+            and reader is not None
+            and not reader.done()
+            and not reader.cancelling()
+            and not self.has_live_calls()
+        ):
+            reader.cancel()
 
 
 class _StdioCallLimit(MCPTransportError):
@@ -194,8 +209,6 @@ class StdioMCPClient(MCPClient):
         invalidation = self._invalidation
         if invalidation is not None and invalidation.task is not None:
             await asyncio.shield(invalidation.task)
-            if invalidation.final_frame and invalidation.reader_task is not None:
-                await asyncio.shield(invalidation.reader_task)
             if self._closed:
                 raise MCPTransportError("MCP stdio server is closed")
             if self._invalidation is invalidation:
@@ -351,21 +364,24 @@ class StdioMCPClient(MCPClient):
         self._record_outcomes(invalidation, set(), set(), set(), deadline_ids)
 
     async def close(self) -> None:
-        if self._closed:
-            return
+        first_close = not self._closed
         self._closed = True
         invalidation = self._start_invalidation(
             MCPTransportError("MCP stdio server closed"),
             report_failure=False,
             default_outcome="closed",
         )
-        # The EOF reader still owns the spill until it finishes parsing.
-        final_reader = invalidation.reader_task if invalidation.final_frame else None
-        reader_owns_spill = final_reader is not None and not final_reader.done()
-        if invalidation.task is not None:
-            await asyncio.shield(invalidation.task)
-        if self._owns_spill_store and not reader_owns_spill:
-            self._spill_store.close()
+        task = invalidation.task
+        assert task is not None
+        if first_close and task.done() and self._owns_spill_store:
+            # Retirement finished before it could observe explicit close.
+            await asyncio.to_thread(self._spill_store.close)
+        # A live caller may still receive the tail after close joins transport stop.
+        if invalidation.final_frame and invalidation.has_live_calls():
+            await invalidation.transport_stopped.wait()
+            if invalidation.has_live_calls():
+                return
+        await asyncio.shield(task)
 
     async def _request(
         self,
@@ -423,6 +439,15 @@ class StdioMCPClient(MCPClient):
             raise
         finally:
             self._pending.pop(request_id, None)
+            invalidation = self._invalidation
+            if (
+                invalidation is not None
+                and invalidation.final_frame
+                and request_id in invalidation.pending
+            ):
+                # asyncio.wait does not cancel a detached response when its caller leaves.
+                response.cancel()
+                invalidation.abandon_unneeded_tail()
 
     async def _wait_for_response(
         self,
@@ -597,9 +622,10 @@ class StdioMCPClient(MCPClient):
             if request_id in invalidation.pending:
                 invalidation.outcomes[request_id] = "deadline"
         # A held final parse cannot delay a caller's cancellation or deadline.
-        if invalidation.final_frame:
+        if invalidation.final_frame and (cancel_ids or deadline_ids):
             for request_id in cancel_ids | (deadline_ids or set()):
                 self._resolve_invalidation(invalidation, request_id)
+            invalidation.abandon_unneeded_tail()
 
     async def _finish_invalidation(self, invalidation: _Invalidation) -> None:
         reader_tasks = [
@@ -620,10 +646,16 @@ class StdioMCPClient(MCPClient):
             if stderr_task is not None:
                 await stderr_task
         finally:
-            if not invalidation.final_frame:
+            invalidation.transport_stopped.set()
+            try:
+                if invalidation.final_frame and invalidation.reader_task is not None:
+                    await asyncio.gather(invalidation.reader_task, return_exceptions=True)
                 if invalidation.accumulator is not None:
                     await invalidation.accumulator.close()
                 self._settle_invalidation(invalidation)
+            finally:
+                if self._closed and self._owns_spill_store:
+                    await asyncio.to_thread(self._spill_store.close)
 
     def _resolve_invalidation(self, invalidation: _Invalidation, request_id: int) -> None:
         pending = invalidation.pending.get(request_id)
@@ -690,11 +722,14 @@ class StdioMCPClient(MCPClient):
                     envelope = MCPCallEnvelope(self._limits, self._spill_store)
                     frame = _Frame()
                     self._active_accumulator = envelope
-            if frame.total_bytes:
+            if frame.total_bytes and generation == self._generation:
                 process = self._process
-                if process is not None and generation == self._generation:
+                if process is not None and any(
+                    not call.future.done() for call in self._pending.values()
+                ):
                     await self._deliver_final_frame(process, frame, envelope)
                 else:
+                    # With no reply to preserve, keep normal EOF diagnostics.
                     frame.value = await self._finish_frame(envelope)
                     if await self._finish_read_frame(frame):
                         yield frame
@@ -729,14 +764,6 @@ class StdioMCPClient(MCPClient):
                 self._publish_frame(frame, invalidation.pending)
         except Exception as exc:  # noqa: BLE001 - finish retiring the generation on read failure
             invalidation.reason = MCPTransportError(f"MCP stdio reader failed: {exc}")
-        finally:
-            try:
-                if invalidation.task is not None:
-                    await asyncio.shield(invalidation.task)
-            finally:
-                self._settle_invalidation(invalidation)
-                if self._closed and self._owns_spill_store:
-                    self._spill_store.close()
 
     async def _finish_read_frame(self, frame: _Frame) -> bool:
         overflow = self._charge_frame(frame, self._pending)

@@ -718,9 +718,9 @@ async def test_late_old_generation_frame_cannot_resolve_new_request(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("expires", [False, True], ids=["success", "deadline"])
+@pytest.mark.parametrize("case", ["success", "deadline", "close-after-deadline"])
 async def test_stdio_held_final_parse(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expires: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     monkeypatch.setenv("WIKI_AGENT_RUNTIME_DIR", str(tmp_path))
     pid_path = tmp_path / "pid"
@@ -740,10 +740,10 @@ async def test_stdio_held_final_parse(
     release = threading.Event()
     load = json.load
 
-    def held_load(*args, **kwargs):
+    def held_load(handle):
         loop.call_soon_threadsafe(entered.set)
         assert release.wait(15), "test did not release the final parse"
-        return load(*args, **kwargs)
+        return load(io.StringIO("{}") if handle.closed else handle)
 
     async def wait_for_child_exit(pid: int) -> None:
         while True:
@@ -754,6 +754,7 @@ async def test_stdio_held_final_parse(
             await asyncio.sleep(0.01)  # test-contract: latency observe direct child reaping
 
     await asyncio.wait_for(client.connect(), 10)
+    reader = client._reader_task if case == "close-after-deadline" else None
     monkeypatch.setattr(json, "load", held_load)
     deadline = asyncio.timeout(20)
 
@@ -764,18 +765,25 @@ async def test_stdio_held_final_parse(
     call = asyncio.create_task(call_with_deadline())
     try:
         await asyncio.wait_for(entered.wait(), 10)
-        try:
-            # test-contract: latency teardown must reap the child before parsing is released
-            await asyncio.wait_for(wait_for_child_exit(int(pid_path.read_text())), 1.5)
-        except TimeoutError:
-            pytest.fail("transport teardown waited for the held final parse")
+        if case != "close-after-deadline":
+            try:
+                # test-contract: latency teardown must reap the child before parsing is released
+                await asyncio.wait_for(wait_for_child_exit(int(pid_path.read_text())), 1.5)
+            except TimeoutError:
+                pytest.fail("transport teardown waited for the held final parse")
         assert not call.done(), "teardown settled the call before its deadline"
-        if expires:
+        if case != "success":
             # Move the caller's own deadline to now, without releasing the parse.
             deadline.reschedule(loop.time())
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(call, 10)
             assert deadline.expired()
+            if case == "close-after-deadline":
+                await asyncio.wait_for(client.close(), 10)
+                assert client._spill_store._transient_bytes == 0, (
+                    "closed client still holds transient spill quota with no live caller"
+                )
+                assert reader is not None and reader.done(), "close left the final reader running"
         else:
             # Give the parked implementation's 2.5 s cap a chance to reject the reply.
             await asyncio.wait({call}, timeout=2.75)
