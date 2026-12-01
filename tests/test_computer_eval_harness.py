@@ -185,8 +185,8 @@ async def test_trial_drives_real_loop_and_resets_on_success_or_cancel(tmp_path, 
     (False, False, "com.apple.UserNotificationCenter", None, "system dialog is frontmost"),
     (False, True, "com.apple.SecurityAgent", None, "system dialog is frontmost"),
     (False, False, "com.apple.CoreServicesUIAgent", None, "system dialog is frontmost"),
-    (False, False, BROWSER, "screen_recording", "screen_recording"),
-    (False, False, BROWSER, "accessibility", "accessibility"),
+    (False, False, BROWSER, "screen_recording", "Grant Screen & System Audio Recording"),
+    (False, False, BROWSER, "accessibility", "invalid permission flags"),
     (False, False, BROWSER, "kill_switch", "kill_switch"),
 ])
 async def test_preflight_only_checks_hello_and_state(monkeypatch, locked, secure_input, frontmost, missing, reason):
@@ -294,6 +294,8 @@ async def test_existing_windows_flag_and_post_launch_snapshot(monkeypatch, tmp_p
 
     def request(_client, op, **args):
         commands.append(op)
+        if op == "hello":
+            return dict.fromkeys(("screen_recording", "accessibility", "kill_switch"), True)
         if op == "confine_prepare":
             return {"has_windows": args.get("require_no_windows", False)}
         if op == "confine_launch":
@@ -308,7 +310,10 @@ async def test_existing_windows_flag_and_post_launch_snapshot(monkeypatch, tmp_p
     desktop = GuardedDesktop(["unused-helper"], require_no_windows=strict)
     with pytest.raises(SkipTask if strict else UnsafeDesktop, match="close your" if strict else "windows changed"):
         await desktop.open_window(TASKS["textedit-fill"], tmp_path, "")
-    assert commands == (["confine_prepare"] if strict else ["confine_prepare", "confine_launch", "confine_claim", "confine_verify"])
+    assert commands == [
+        "hello", "confine_prepare",
+        *([] if strict else ["confine_launch", "confine_claim", "confine_verify"]),
+    ]
 
 
 @pytest.mark.asyncio
@@ -389,7 +394,7 @@ async def test_browser_claim_and_cleanup_use_only_the_child(monkeypatch, tmp_pat
     finally:
         await desktop.close_window()
     assert events == [
-        "confine_prepare", "confine_launch", "hello", "state", "launch child", "confine_claim",
+        "hello", "confine_prepare", "confine_launch", "state", "launch child", "confine_claim",
         *([] if refuse_claim else ["confine_verify"]), "confine_close", "terminate child",
     ]
     assert await desktop.verify_windows() == "unchanged"
@@ -489,6 +494,8 @@ async def test_helper_refusal_reaches_agent_tool_result(monkeypatch, tmp_path, c
     from zeta.tools.computer.helper_client import HelperClient, HelperError
 
     def request(_client, op, **args):
+        if op == "hello":
+            return dict.fromkeys(("screen_recording", "accessibility", "kill_switch"), True)
         if op == "state":
             return {"locked": False, "secure_input": False, "frontmost_bundle_id": BROWSER}
         assert op == "key"
