@@ -108,9 +108,29 @@ def _message_texts(messages: list[dict[str, object]], role: str) -> list[str]:
     ]
 
 
+def test_installed_serve_refuses_public_socket_directory(tmp_path: Path) -> None:
+    socket_path = _socket_path(tmp_path)
+    socket_path.parent.chmod(0o755)
+    environment = os.environ.copy()
+    environment["ZETA_HOME"] = str(tmp_path / "home")
+    result = subprocess.run(
+        [_entrypoint(), "serve", "--socket", str(socket_path), "--provider", "codex"],
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 2, result.stderr
+    assert "zeta serve:" in result.stderr
+    assert str(socket_path.parent.resolve()) in result.stderr
+    assert "private owner-only directory" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
 def test_installed_serve_refuses_held_socket_lock_without_traceback(tmp_path: Path) -> None:
     socket_path = tmp_path / "run" / "serve.sock"
-    socket_path.parent.mkdir()
+    socket_path.parent.mkdir(mode=0o700)
     with socket_path.with_suffix(".sock.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         result = subprocess.run(

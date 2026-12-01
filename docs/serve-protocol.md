@@ -18,8 +18,16 @@ during `hello`, then the connection closes. Clients that negotiate
 [`multi_controller`](#multi_controller) use the limits below. All transport
 listeners share the same limits.
 The server uses a Unix socket by default: `$ZETA_HOME/run/serve.sock`.
-`zeta serve --socket PATH` selects another Unix socket. `zeta serve --port N`
-selects `127.0.0.1:N`; see [TCP authentication](#tcp-authentication).
+`zeta serve --socket PATH` selects another Unix socket. The path must be
+protected by an owner-only directory, either the immediate socket directory
+or an ancestor such as a private `$ZETA_HOME`. For example, an existing
+`0755` run directory under a `0700` `$ZETA_HOME` is allowed if the path cannot
+be replaced by another user and macOS ACLs do not grant access. Serve creates
+missing directories at `0700` but never changes the mode of existing ones.
+If serve cannot verify the path is private, it refuses to listen. Choose or
+create a private owner-only directory and try again.
+
+`zeta serve --port N` selects `127.0.0.1:N`; see [TCP authentication](#tcp-authentication).
 `zeta serve --approval-reconnect-grace SECONDS` sets the
 negotiated approval and turn reconnect grace, and the idle
 multi-controller grace, and defaults to `90`. Set
