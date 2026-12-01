@@ -199,13 +199,16 @@ async def test_each_request_kind_resolves_its_expected_record_count(
 
             monkeypatch.setattr(SessionControllers, name, spy)
         counts = {}
+        seen = []
         for method, params in (
             ("send", {"text": "B-only"}),
             ("session_history", {"session_id": a}),
             ("list_sessions", {}),
         ):
             calls.clear()
-            response = (await client.frames(method, params))[-1]
+            frames = await client.frames(method, params)
+            seen.extend(frames)
+            response = frames[-1]
             assert "error" not in response, response
             counts[method] = list(calls)
         assert counts == {
@@ -213,7 +216,8 @@ async def test_each_request_kind_resolves_its_expected_record_count(
             "session_history": ["selected"],
             "list_sessions": [],
         }
-        await frames_until_event(client.reader, "agent_end")
+        if not any(frame.get("params", {}).get("event") == "agent_end" for frame in seen):
+            await frames_until_event(client.reader, "agent_end")
     finally:
         backend.open_all()
         await _close(server, client and client.writer)
