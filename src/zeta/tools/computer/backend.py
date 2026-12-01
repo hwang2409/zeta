@@ -64,8 +64,22 @@ class ScreenState:
     frontmost_bundle_id: str | None
 
 
-class AccessibilityNode(TypedDict):
+class AccessibilityCell(TypedDict, total=False):
+    """One table cell: its static text and at most one control. A secure control has no ``id`` or ``value``."""
+
+    text: str
     id: str
+    role: str
+    subrole: str
+    label: str
+    value: str
+    enabled: bool
+    focused: bool
+    bounds: list[float]
+
+
+class AccessibilityNode(TypedDict):
+    id: NotRequired[str]  # absent on an AXRow: its cells carry the ids
     role: str
     subrole: NotRequired[str]
     label: NotRequired[str]
@@ -73,6 +87,7 @@ class AccessibilityNode(TypedDict):
     enabled: NotRequired[bool]
     focused: NotRequired[bool]
     bounds: NotRequired[list[float]]  # x, y, width, height in global points
+    cells: NotRequired[list[AccessibilityCell]]  # AXRow only
 
 
 @dataclass(frozen=True, slots=True)

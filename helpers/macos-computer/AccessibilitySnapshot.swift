@@ -17,10 +17,16 @@ private let axValueRoles: Set<String> = [
 private let axContainerRoles: Set<String> = [
     "AXGroup", "AXLayoutArea", "AXLayoutItem", "AXScrollArea", "AXSplitGroup", "AXUnknown",
 ]
+private let axRowMaxCells = 12
+private let axCellMaxDescendants = 6
+private let axCellMaxText = 40  // Unicode scalars per cell.
+private let axCellControlRoles: Set<String> = [
+    "AXCheckBox", "AXRadioButton", "AXButton", "AXLink", "AXTextField", "AXPopUpButton", "AXComboBox",
+]
 
 private func walkAX<Node, Target>(
     _ root: Node, withinBudget: () -> Bool, inScope: (Node) -> Bool,
-    classify: (Node) throws -> Target?, readDetails: (Node, Target) -> Bool,
+    classify: (Node) throws -> Target?, readDetails: (Node, Target) throws -> Bool,
     children: (Node, Int) -> [Node]
 ) rethrows -> Bool {
     var queue = [(root, 0)]
@@ -31,7 +37,7 @@ private func walkAX<Node, Target>(
         let (node, depth) = queue[index]
         index += 1
         guard inScope(node), let target = try classify(node),
-              inScope(node), readDetails(node, target) else { continue }
+              inScope(node), try readDetails(node, target) else { continue }
         // Read one extra child to detect truncation without copying a large child array.
         let room = depth < axMaxDepth ? axMaxNodes - queue.count : 0
         guard inScope(node) else { continue }
@@ -45,6 +51,57 @@ private func walkAX<Node, Target>(
 private func axText(_ value: Any?) -> String? {
     guard let text = value as? String, !text.isEmpty else { return nil }
     return String(text.unicodeScalars.prefix(axMaxText))
+}
+
+/// Element ids of one generation; `valid_element_id` accepts 1-999.
+private struct AXIDCounter {
+    private(set) var last = 0
+    var exhausted: Bool { last >= 999 }
+
+    mutating func next() -> Int? {
+        guard !exhausted else { return nil }
+        last += 1
+        return last
+    }
+}
+
+/// Reads one table row as at most `axRowMaxCells` cells (the row's children). Each cell reads itself and at most
+/// `axCellMaxDescendants` descendants depth-first: static text joins into "text", and the first control becomes the
+/// cell's element, with an id unless it is secure. A secure node's value and subtree are never read.
+private func compactRow<Node>(
+    _ row: Node, ids: inout AXIDCounter, inScope: (Node) -> Bool, classify: (Node) throws -> AXTarget?,
+    text: (Node) -> String?, control: (Node, AXTarget, Int?) -> [String: Any], children: (Node, Int) -> [Node]
+) rethrows -> (cells: [[String: Any]], partial: Bool) {
+    let found = children(row, axRowMaxCells + 1)
+    var partial = found.count > axRowMaxCells
+    var cells: [[String: Any]] = []
+    for cell in found.prefix(axRowMaxCells) {
+        var entry: [String: Any] = [:]
+        var texts: [String] = []
+        var stack = [cell]
+        var room = axCellMaxDescendants
+        while let node = stack.popLast() {
+            guard inScope(node), let target = try classify(node), inScope(node) else { continue }
+            let secure = secureRole(target.role, target.subrole)
+            if entry.isEmpty, secure || axCellControlRoles.contains(target.role) {
+                let id = secure ? nil : ids.next()
+                partial = partial || (!secure && id == nil)
+                entry = control(node, target, id)
+            }
+            if !secure, target.role == "AXStaticText", let value = text(node) { texts.append(value) }
+            // A control or text describes itself; reading its subtree would repeat its label.
+            guard !secure, target.role != "AXStaticText", !axCellControlRoles.contains(target.role) else { continue }
+            let next = children(node, room + 1)
+            partial = partial || next.count > room
+            let kept = next.prefix(room)
+            room -= kept.count
+            stack.append(contentsOf: kept.reversed())
+        }
+        let joined = texts.joined(separator: " ")
+        if !joined.isEmpty { entry["text"] = String(joined.unicodeScalars.prefix(axCellMaxText)) }
+        cells.append(entry)
+    }
+    return (cells, partial)
 }
 
 private func secureRole(_ role: String, _ subrole: String?) -> Bool {
@@ -156,7 +213,8 @@ private final class AXReader {
 
     func descends(_ element: AXUIElement, from root: AXUIElement) -> Bool {
         var node = element
-        for _ in 0..<axMaxDepth {
+        // A cell control sits up to a cell plus its descendants below a row at the walk's depth limit.
+        for _ in 0..<(axMaxDepth + 1 + axCellMaxDescendants) {
             if CFEqual(node, root) { return true }
             guard let parent = related(node, kAXParentAttribute), let target = classify(parent),
                   !secureRole(target.role, target.subrole) else { return false }
@@ -190,60 +248,89 @@ func accessibilitySnapshot(_ req: [String: Any]) throws -> [String: Any] {
     var nodes: [[String: Any]] = []
     var targets: [String: AXTarget] = [:]
     var partial = false
+    var rowsPartial = false
+    var ids = AXIDCounter()
     let scope = evalWindow.enabled ? try evalWindow.scope() : nil
     guard scope == nil || scope?.target.pid == pid else { throw HelperError.staleElement }
     let window = scope?.root ?? reader.related(application, kAXFocusedWindowAttribute)
+    func inScope(_ element: AXUIElement) -> Bool {
+        guard let scope else { return true }
+        var elementPID: pid_t = 0
+        guard AXUIElementGetPid(element, &elementPID) == .success, elementPID == scope.target.pid else { return false }
+        if CFEqual(element, scope.root) { return true }
+        return reader.related(element, kAXWindowAttribute).map { CFEqual($0, scope.root) } ?? false
+    }
+    func classify(_ element: AXUIElement) throws -> AXTarget? {
+        try checkKilled(currentKill())
+        guard let target = reader.classify(element) else { return nil }
+        if let scope, !CFEqual(element, scope.root), [kAXWindowRole, kAXSheetRole].contains(target.role) { return nil }
+        return target
+    }
+    func children(_ element: AXUIElement, _ limit: Int) -> [AXUIElement] {
+        var result: CFArray?
+        guard reader.query({ AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString, 0, limit, &result) }) == .success
+        else { return [] }
+        return (result as? [AXUIElement]) ?? []
+    }
+    func details(_ element: AXUIElement, _ target: AXTarget) -> [String: Any] {
+        let secure = secureRole(target.role, target.subrole)
+        var keys = secure ? Array(axDetailAttributes.dropFirst(3)) : axDetailAttributes
+        if !secure, axValueRoles.contains(target.role) { keys.append(kAXValueAttribute) }
+        let details = reader.attributes(element, keys)
+        var node: [String: Any] = ["role": target.role]
+        node["subrole"] = target.subrole
+        node["label"] = [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute].lazy.compactMap { axText(details[$0]) }.first
+        if !secure, axValueRoles.contains(target.role) {
+            let value = details[kAXValueAttribute]
+            node["value"] = axText(value) ?? (value as? NSNumber).flatMap { axText($0.stringValue) }
+        }
+        node["enabled"] = details[kAXEnabledAttribute] as? Bool
+        node["focused"] = details[kAXFocusedAttribute] as? Bool
+        node["bounds"] = axBounds(details[kAXPositionAttribute], details[kAXSizeAttribute])
+        return node
+    }
+    /// Numbers a listed element; a non-secure one becomes an action target.
+    func identify(_ node: inout [String: Any], _ target: AXTarget, _ number: Int?) {
+        guard let number else { return }
+        let id = "\(generation):\(number)"
+        node["id"] = id
+        if !secureRole(target.role, target.subrole) { targets[id] = target }
+    }
     if let window {
-        partial = try walkAX(window, withinBudget: { reader.available }, inScope: { element in
-            guard let scope else { return true }
-            var elementPID: pid_t = 0
-            guard AXUIElementGetPid(element, &elementPID) == .success, elementPID == scope.target.pid else { return false }
-            if CFEqual(element, scope.root) { return true }
-            return reader.related(element, kAXWindowAttribute).map { CFEqual($0, scope.root) } ?? false
-        }, classify: { element -> AXTarget? in
-            try checkKilled(currentKill())
-            guard let target = reader.classify(element) else { return nil }
-            if let scope, !CFEqual(element, scope.root), [kAXWindowRole, kAXSheetRole].contains(target.role) { return nil }
-            return target
-        }, readDetails: { element, target in
-            let role = target.role
-            let subrole = target.subrole
-            let secure = secureRole(role, subrole)
-            var keys = secure ? Array(axDetailAttributes.dropFirst(3)) : axDetailAttributes
-            if !secure, axValueRoles.contains(role) { keys.append(kAXValueAttribute) }
-            let details = reader.attributes(element, keys)
-            let labels = [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute].compactMap { axText(details[$0]) }
-            if !axContainerRoles.contains(role) || !labels.isEmpty {
-                let id = "\(generation):\(nodes.count + 1)"
-                var node: [String: Any] = ["id": id, "role": role]
-                node["subrole"] = subrole
-                node["label"] = labels.first
-                if !secure {
-                    targets[id] = target
-                    if axValueRoles.contains(role) {
-                        let value = details[kAXValueAttribute]
-                        node["value"] = axText(value) ?? (value as? NSNumber).flatMap { axText($0.stringValue) }
-                    }
-                }
-                node["enabled"] = details[kAXEnabledAttribute] as? Bool
-                node["focused"] = details[kAXFocusedAttribute] as? Bool
-                node["bounds"] = axBounds(details[kAXPositionAttribute], details[kAXSizeAttribute])
+        partial = try walkAX(window, withinBudget: { reader.available && !ids.exhausted }, inScope: inScope,
+            classify: classify, readDetails: { element, target in
+            let secure = secureRole(target.role, target.subrole)
+            var node = details(element, target)
+            guard !axContainerRoles.contains(target.role) || node["label"] != nil else { return !secure }
+            if target.role == "AXRow" {
+                // The row has no id: its cells carry the actionable ids, and a row id would cost ~40 bytes
+                // of the observe text budget per row. The walk does not enter the read row.
+                let row = try compactRow(element, ids: &ids, inScope: inScope, classify: classify, text: { cell in
+                    axText(reader.attributes(cell, [kAXValueAttribute])[kAXValueAttribute])
+                }, control: { cell, target, number in
+                    var control = details(cell, target)
+                    identify(&control, target, number)
+                    return control
+                }, children: children)
+                node["cells"] = row.cells
+                rowsPartial = rowsPartial || row.partial
                 nodes.append(node)
+                return false
             }
-            return !secure
-        }, children: { element, limit in
-            var result: CFArray?
-            guard reader.query({ AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString, 0, limit, &result) }) == .success
-            else { return [] }
-            return (result as? [AXUIElement]) ?? []
-        })
+            // An exhausted counter ends the walk as partial (withinBudget).
+            guard let number = ids.next() else { return false }
+            identify(&node, target, number)
+            nodes.append(node)
+            // A column repeats the cells of every row.
+            return !secure && target.role != "AXColumn"
+        }, children: children)
     }
     guard try checkedAXFrontmost(bundle) == pid else {
         throw HelperError.notPermitted("frontmost app changed; observe again")
     }
     if let scope, try evalWindow.scope().target != scope.target { throw HelperError.staleElement }
     if let window { latestAXGeneration = AXGeneration(pid: pid, window: window, claim: scope?.target, targets: targets) }
-    return ["nodes": nodes, "partial": partial || reader.partial, "has_window": window != nil]
+    return ["nodes": nodes, "partial": partial || rowsPartial || reader.partial, "has_window": window != nil]
 }
 
 /// Resolves an element id of the current generation while its observed window is still focused and holds it.
@@ -485,6 +572,59 @@ func accessibilityAction(_ req: [String: Any]) throws -> [String: Any] {
     return valueDiffers ? ["value_differs": true] : [:]
 }
 
+private func selfTestCompactRow() {
+    // Node -> (role, subrole, children); a static text node's text is "t<node>".
+    var tree: [Int: (String, String?, [Int])] = [0: ("AXRow", nil, Array(1...13))]
+    for cell in 1...13 { tree[cell] = ("AXCell", nil, []) }
+    tree[1] = ("AXCell", nil, [100, 101, 102])
+    tree[100] = ("AXStaticText", nil, [])
+    tree[101] = ("AXCheckBox", nil, [])
+    tree[102] = ("AXButton", nil, [])
+    tree[2] = ("AXCell", nil, [200, 202])
+    tree[200] = ("AXSecureTextField", nil, [201])
+    tree[201] = ("AXStaticText", nil, [])
+    tree[202] = ("AXButton", nil, [])
+    tree[3] = ("AXCell", nil, [300])
+    for node in 300..<310 { tree[node] = ("AXGroup", nil, [node + 100, node + 1]); tree[node + 100] = ("AXStaticText", nil, []) }
+    tree[4] = ("AXCell", nil, [500, 501])
+    tree[500] = ("AXLink", nil, [])
+    tree[501] = ("AXRadioButton", nil, [])
+    tree[5] = ("AXCell", nil, [600])
+    tree[600] = ("AXStaticText", nil, [])
+    let element = AXUIElementCreateSystemWide()
+    var read: [Int] = []
+    func build(_ ids: inout AXIDCounter) -> (cells: [[String: Any]], partial: Bool) {
+        read = []
+        return compactRow(0, ids: &ids, inScope: { _ in true }, classify: { node in
+            read.append(node)
+            return tree[node].map { AXTarget(element: element, role: $0.0, subrole: $0.1) }
+        }, text: { node in node == 600 ? String(repeating: "x", count: 50) : "t\(node)" }, control: { _, target, id in
+            var cell: [String: Any] = ["role": target.role]
+            cell["id"] = id
+            return cell
+        }, children: { node, limit in
+            precondition(node != 200, "read inside a secure field")
+            return Array((tree[node]?.2 ?? []).prefix(limit))
+        })
+    }
+    var ids = AXIDCounter()
+    let row = build(&ids)
+    precondition(row.partial && row.cells.count == 12 && !read.contains(13), "12-cell cap")
+    precondition(row.cells[0]["text"] as? String == "t100" && row.cells[0]["role"] as? String == "AXCheckBox"
+        && row.cells[0]["id"] as? Int == 1, "one control per cell")
+    precondition(row.cells[1]["role"] as? String == "AXSecureTextField" && row.cells[1]["id"] == nil
+        && row.cells[1]["text"] == nil && !read.contains(201), "secure descendant has no id and no text")
+    precondition(read.filter { (300..<500).contains($0) }.count == 6
+        && row.cells[2]["text"] as? String == "t400 t401 t402", "6-descendant cap, depth first")
+    precondition(row.cells[3]["role"] as? String == "AXLink" && row.cells[3]["id"] as? Int == 2 && ids.last == 2)
+    precondition((row.cells[4]["text"] as? String)?.count == 40, "cell text cap")
+    // The counter stops at 999: the control past it is listed without an id and the row is partial.
+    while ids.last < 998 { _ = ids.next() }
+    let exhausted = build(&ids)
+    precondition(exhausted.cells[0]["id"] as? Int == 999 && exhausted.cells[3]["id"] == nil
+        && exhausted.cells[3]["role"] as? String == "AXLink" && ids.exhausted && ids.next() == nil, "id counter <= 999")
+}
+
 func selfTestAXSnapshot() {
     var visited = 0
     precondition(walkAX(0, withinBudget: { true }, inScope: { _ in true }, classify: { $0 },
@@ -520,6 +660,7 @@ func selfTestAXSnapshot() {
             exit(1)
         }
     }
+    selfTestCompactRow()
     precondition(axText(String(repeating: "🙂", count: 121))?.utf8.count == 480)
     precondition(secureRole("AXTextField", "AXSecureTextField") && secureRole("AXSecureTextField", nil))
     precondition(!readableSubrole(nil))

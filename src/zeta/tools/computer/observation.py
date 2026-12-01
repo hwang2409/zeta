@@ -6,10 +6,12 @@ import json
 import math
 import re
 
-from .backend import AccessibilityNode, AccessibilitySnapshot
+from .backend import AccessibilityCell, AccessibilityNode, AccessibilitySnapshot
 from .scaling import ScreenGeometry
 
 MAX_AX_NODES = 300
+_MAX_CELLS = 12
+_MAX_CELL_TEXT = 40
 _MAX_TEXT = 10_000
 _HEADER_RESERVE = 120
 _ELEMENT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:[1-9][0-9]{0,2}")
@@ -30,13 +32,13 @@ def _image_bounds(geometry: ScreenGeometry, bounds: list[float]) -> str:
     return f" bounds=[{x0},{y0},{x1 - x0},{y1 - y0}]" if x1 > x0 and y1 > y0 else ""
 
 
-def _describe_node(node: AccessibilityNode, geometry: ScreenGeometry) -> str:
+def _describe_node(node: AccessibilityNode | AccessibilityCell, geometry: ScreenGeometry) -> str:
     role, subrole = node["role"], node.get("subrole")
     secure = "AXSecureTextField" in (role, subrole)
-    line = f"{node['id']} {role}" + (f"/{subrole}" if subrole else "")
+    line = (f"{node['id']} " if "id" in node else "") + role + (f"/{subrole}" if subrole else "")
     if not secure:
         for key in ("label", "value"):
-            if value := node.get(key):
+            if isinstance(value := node.get(key), str) and value:
                 line += f" {key}=" + json.dumps(value[:120], ensure_ascii=False)
     if node.get("enabled") is False:
         line += " disabled"
@@ -47,25 +49,51 @@ def _describe_node(node: AccessibilityNode, geometry: ScreenGeometry) -> str:
     return line
 
 
+def _describe_cell(cell: object, geometry: ScreenGeometry) -> str:
+    """One cell as ``[<control>] text``; anything the helper sent malformed renders as an empty cell."""
+
+    if not isinstance(cell, dict):
+        return ""
+    parts = []
+    if isinstance(cell.get("role"), str):
+        control = {key: value for key, value in cell.items() if key != "id" or valid_element_id(value)}
+        parts.append(f"[{_describe_node(control, geometry)}]")
+    if isinstance(text := cell.get("text"), str) and (text := " ".join(text.split())[:_MAX_CELL_TEXT]):
+        parts.append(text.replace("|", "\\|"))
+    return " ".join(parts)
+
+
+def _describe_row(node: AccessibilityNode, geometry: ScreenGeometry) -> str:
+    line = _describe_node(node, geometry)
+    if isinstance(cells := node.get("cells"), list):
+        line += "".join(f" | {_describe_cell(cell, geometry)}" for cell in cells[:_MAX_CELLS])
+    return line
+
+
 def describe_snapshot(
     snapshot: AccessibilitySnapshot, geometry: ScreenGeometry, *, text_budget: int,
 ) -> tuple[str, int, bool]:
     budget = min(_MAX_TEXT, text_budget)
     partial = snapshot.partial or len(snapshot.nodes) > MAX_AX_NODES
     lines: list[str] = []
+    rows = 0
     size = 0
+    # A table row is one line, so the budget drops whole rows.
     for node in snapshot.nodes[:MAX_AX_NODES]:
-        line = _describe_node(node, geometry)
+        line = _describe_row(node, geometry)
         size += len(line.encode("utf-8")) + 1
         if size + _HEADER_RESERVE > budget:
             partial = True
             break
         lines.append(line)
+        rows += "cells" in node
     title = f"AX snapshot: {len(lines)} elements"
     if not snapshot.has_window:
         title += "; no focused window"
     if partial:
         title += " (partial)"
+        if rows:
+            title += f"; table rows 1-{rows} shown"
     if lines:
         title += "; bounds=[x,y,width,height] in screenshot pixels"
     return "\n".join([title[:budget], *lines]), len(lines), partial

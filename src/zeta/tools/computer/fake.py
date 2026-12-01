@@ -54,8 +54,8 @@ class FakeBackend:
     actions: list[tuple] = field(default_factory=list)
     killed: bool = False
     set_value_differs: bool = False
-    # Element id -> observed (role, subrole); secure nodes get no id.
-    _element_ids: dict[str, tuple[str, str | None]] = field(default_factory=dict, init=False)
+    # Element id -> (node index, cell index or None, observed role, subrole); secure elements are not targets.
+    _element_ids: dict[str, tuple[int, int | None, str, str | None]] = field(default_factory=dict, init=False)
     _observed_bundle: str | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
@@ -93,12 +93,29 @@ class FakeBackend:
         if self.frontmost_bundle_id != frontmost_bundle_id:
             raise ComputerError("not_permitted", "frontmost app changed; observe again")
         generation = str(uuid4())
-        nodes = [dict(node, id=f"{generation}:{i}") for i, node in enumerate(self.snapshot.nodes, 1)]
+        count = 0
+
+        def identify(element: dict, index: int, cell: int | None) -> dict:
+            # Like the helper: one id counter for nodes and cell controls; a row and a secure cell control get no id.
+            nonlocal count
+            secure = "AXSecureTextField" in (element["role"], element.get("subrole"))
+            if (cell is not None and secure) or "cells" in element:
+                return element
+            count += 1
+            element = dict(element, id=f"{generation}:{count}")
+            if not secure:
+                self._element_ids[element["id"]] = (index, cell, element["role"], element.get("subrole"))
+            return element
+
+        nodes = []
+        for index, source in enumerate(self.snapshot.nodes):
+            node = identify(dict(source), index, None)
+            if "cells" in node:
+                node["cells"] = [
+                    identify(dict(cell), index, i) if "role" in cell else dict(cell) for i, cell in enumerate(node["cells"])
+                ]
+            nodes.append(node)
         self._observed_bundle = frontmost_bundle_id
-        self._element_ids.update(
-            (node["id"], (node["role"], node.get("subrole")))
-            for node in nodes if "AXSecureTextField" not in (node["role"], node.get("subrole"))
-        )
         return AccessibilitySnapshot(nodes, self.snapshot.partial, self.snapshot.has_window)
 
     def _check_ax_guards(self) -> None:
@@ -120,10 +137,12 @@ class FakeBackend:
         """Return the node's ``value``; like the helper, refuse a node whose role changed since observe."""
         self._check_element(element_id, frontmost_bundle_id)
         self.actions.append(("read_text", element_id))
-        node = self.snapshot.nodes[int(element_id.rsplit(":", 1)[1]) - 1]
-        if (node["role"], node.get("subrole")) != self._element_ids[element_id]:
+        index, cell, *observed = self._element_ids[element_id]
+        node = self.snapshot.nodes[index]
+        element = node if cell is None else node["cells"][cell]
+        if [element["role"], element.get("subrole")] != observed:
             raise ComputerError("stale_element", "stale element id; take a fresh observation with observe")
-        return node.get("value", "")
+        return element.get("value", "")
 
     def _check_element(self, element_id: str, frontmost_bundle_id: str) -> None:
         self._check_ax_guards()
