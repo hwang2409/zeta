@@ -26,6 +26,7 @@ from zeta.providers.completion import (
     TaskDeadlineExceeded,
     TransportActivity,
 )
+from zeta.tui.render import render_event
 
 
 async def _within[T](awaitable: Awaitable[T]) -> T:
@@ -184,6 +185,105 @@ def _control(
         budget=budget or CompletionRetryBudget(),
         task_deadline=None,
     )
+
+
+@pytest.mark.asyncio
+async def test_retryable_refused_connection_renders_network_error() -> None:
+    class RetryableRefusal(ConnectionRefusedError):
+        retryable = True
+        retry_after = 0.0
+
+    backend = _AttemptBackend(
+        [_SequenceAttempt(RetryableRefusal("connection refused"))], _ManualClock()
+    )
+    completion = backend.complete([], [], control=_control())
+    try:
+        retry = await _within(completion.__anext__())
+    finally:
+        await _within(completion.aclose())
+    assert retry.type is StreamEventType.RETRY
+    assert str(render_event(retry)).split(",", 1)[0] == "network error"
+
+
+class _PartialUnauthorizedAttempt(_SequenceAttempt):
+    def __init__(self) -> None:
+        self.error = ErrorInfo("auth_error", "expired token", status_code=401)
+        self.refreshed = False
+        super().__init__(
+            AttemptSignal(
+                TransportActivity.MODEL_PROGRESS,
+                StreamEvent(StreamEventType.MESSAGE_UPDATE, delta="Hello "),
+            ),
+            AttemptSignal(
+                TransportActivity.MODEL_PROGRESS,
+                StreamEvent(StreamEventType.ERROR, error=self.error),
+            ),
+        )
+
+    async def refresh_auth(self) -> str:
+        self.refreshed = True
+        return "new-token"
+
+
+@pytest.mark.asyncio
+async def test_401_after_visible_output() -> None:
+    first = _PartialUnauthorizedAttempt()
+    second = _SequenceAttempt(
+        AttemptSignal(
+            TransportActivity.MODEL_PROGRESS,
+            StreamEvent(StreamEventType.MESSAGE_UPDATE, delta="Hello world"),
+        ),
+        AttemptSignal(
+            TransportActivity.MODEL_PROGRESS,
+            StreamEvent(StreamEventType.MESSAGE_END),
+        ),
+    )
+    backend = _AttemptBackend([first, second], _ManualClock())
+    completion = backend.complete(
+        [], [], control=_control(reset=ResetPolicy.ALLOW_ASSISTANT_RESET)
+    )
+    try:
+        visible = await _within(completion.__anext__())
+        assert visible.delta == "Hello "
+        reset = await _within(completion.__anext__())
+        assert reset.type is StreamEventType.ASSISTANT_RESET
+        assert first.closed == 1
+        assert backend.created == 2
+        events = await _within(_collect(completion))
+    finally:
+        await _within(completion.aclose())
+    assert backend.created == 2
+    assert [event.type for event in events] == [
+        StreamEventType.MESSAGE_UPDATE,
+        StreamEventType.MESSAGE_END,
+    ]
+    assert events[0].delta == "Hello world"
+
+
+@pytest.mark.asyncio
+async def test_401_on_last_attempt_preserves_partial_output() -> None:
+    first = _PartialUnauthorizedAttempt()
+    backend = _AttemptBackend([first], _ManualClock())
+    completion = backend.complete(
+        [],
+        [],
+        control=_control(
+            reset=ResetPolicy.ALLOW_ASSISTANT_RESET,
+            budget=CompletionRetryBudget(max_attempts=1),
+        )
+    )
+    try:
+        visible = await _within(completion.__anext__())
+        assert visible.delta == "Hello "
+        failure = await _within(completion.__anext__())
+        assert failure.type is StreamEventType.ERROR
+        assert failure.error is first.error
+        with pytest.raises(StopAsyncIteration):
+            await _within(completion.__anext__())
+    finally:
+        await _within(completion.aclose())
+    assert not first.refreshed
+    assert backend.created == first.closed == 1
 
 
 @pytest.mark.asyncio
