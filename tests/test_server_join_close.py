@@ -204,13 +204,13 @@ async def test_output_writer_failure_closes_connection_and_releases_slot(
 
     failed = False
 
-    def broken(target: Any, item: Any) -> None:
+    def broken(target: Any, item: Any, **kwargs: Any) -> None:
         nonlocal failed
         held = not failed and HELD_EVENT in item.payload
         failed = failed or held
         if held and charged:
             raise RuntimeError("injected output writer failure")
-        original(target, item)
+        original(target, item, **kwargs)
         if held:
             raise RuntimeError("injected output writer failure")
 
@@ -268,8 +268,8 @@ async def test_reply_after_writer_failure_fails_at_once_and_releases_slot(
 
     original = connections._end_frame_write
 
-    def broken(target: Any, item: Any) -> None:
-        original(target, item)
+    def broken(target: Any, item: Any, **kwargs: Any) -> None:
+        original(target, item, **kwargs)
         if HELD_EVENT in item.payload:
             raise RuntimeError("injected output writer failure")
 
