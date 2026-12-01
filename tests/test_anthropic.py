@@ -1141,8 +1141,8 @@ async def test_401_refresh_then_retryable_failure_uses_retry_budget(
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=SSE, request=request)
         return httpx.Response(status_code, json={"error": {"message": "busy"}}, request=request)
 
-    async def refresh_token(client: httpx.AsyncClient) -> str:
-        refreshes.append(client)
+    async def refresh_token() -> str:
+        refreshes.append("fresh-access")
         return "fresh-access"
 
     async def no_sleep(delay: float) -> None:
@@ -1305,14 +1305,13 @@ async def test_expired_claude_login_refreshes_into_zeta_store(
         tmp_path / "zeta" / "anthropic.json",
         token_url="https://test.invalid/oauth/token",
     )
-    client = client_for(handler)
+    client_factory = lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
-    assert await store.access_token(client) == "refreshed-access"
+    assert await store.access_token(client_factory) == "refreshed-access"
     assert len(token_requests) == 1
     assert store.read() is not None
     assert oct(store.path.stat().st_mode & 0o777) == "0o600"
     assert claude_path.read_text() == original_claude_credentials
-    await client.aclose()
 
 
 def test_payload_caches_latest_conversation_block_and_stable_prefix() -> None:
@@ -2812,12 +2811,20 @@ def test_thinking_tool_turn_replays_assistant_blocks_before_tool_result() -> Non
 
 
 @pytest.mark.asyncio
-async def test_refresh_auth_failure_is_typed(tmp_path: Path) -> None:
+async def test_refresh_auth_failure_is_typed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(401, json={"error": {"message": "expired"}}, request=request)
 
     store = anthropic_credentials(tmp_path / "zeta.json")
     store.save(OAuthTokens("access-test", "refresh-test", 4_000_000_000))
+    refresh_token = store.refresh_token
+
+    async def refresh_with_test_endpoint() -> str:
+        return await refresh_token(lambda: client_for(handler))
+
+    monkeypatch.setattr(store, "refresh_token", refresh_with_test_endpoint)
     client = client_for(handler)
     with pytest.raises(AnthropicAuthError):
         await anext(AnthropicBackend(client=client, token_store=store).complete([], [], control=completion_control()))
@@ -3505,14 +3512,17 @@ async def test_concurrent_refreshes_share_rotating_token_lock(tmp_path: Path) ->
 
     store = anthropic_credentials(tmp_path / "zeta.json", token_url="https://test.invalid/token")
     store.save(OAuthTokens("expired-access", "rotating-refresh", 1))
-    client = client_for(handler)
+    client_factory = lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
-    assert await asyncio.gather(store.access_token(client), store.access_token(client)) == [
+    results = await await_or_fail(
+        asyncio.gather(store.access_token(client_factory), store.access_token(client_factory)),
+        what="concurrent token access",
+    )
+    assert results == [
         "rotated-access",
         "rotated-access",
     ]
     assert len(requests) == 1
-    await client.aclose()
 
 
 @pytest.mark.asyncio

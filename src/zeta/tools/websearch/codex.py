@@ -172,37 +172,6 @@ def _source_values(event: dict[str, Any]) -> list[dict[str, Any]]:
     return values
 
 
-async def _acquire_token(store: AccountCredentials, timeout: httpx.Timeout) -> str:
-    """Acquire and persist credentials in a task that is safe from caller cancellation."""
-
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        return await store.access_token(
-            client, lock_timeout=credential_wait_timeout_seconds()
-        )
-
-
-_credential_tasks: dict[Path, asyncio.Task[str]] = {}
-
-
-def _credential_task_done(path: Path, task: asyncio.Task[str]) -> None:
-    if _credential_tasks.get(path) is task:
-        del _credential_tasks[path]
-    if not task.cancelled():
-        task.exception()
-
-
-def _start_credential_task(
-    store: AccountCredentials, timeout: httpx.Timeout
-) -> asyncio.Task[str]:
-    path = store.path.expanduser().resolve()
-    if task := _credential_tasks.get(path):
-        return task
-    task = asyncio.create_task(_acquire_token(store, timeout))
-    _credential_tasks[path] = task
-    task.add_done_callback(lambda completed: _credential_task_done(path, completed))
-    return task
-
-
 async def search(
     query: str,
     abort_signal: AbortSignal,
@@ -240,9 +209,7 @@ async def _search_with_account(
     timeout = httpx.Timeout(CODEX_SEARCH_TIMEOUT)
     try:
         async with asyncio.timeout(CODEX_SEARCH_DEADLINE):
-            # A deadline or caller cancellation stops this search, but shield lets a
-            # rotating OAuth refresh finish and persist its replacement token.
-            token = await asyncio.shield(_start_credential_task(store, timeout))
+            token = await store.access_token(lock_timeout=credential_wait_timeout_seconds())
             headers = store.auth_headers(token)
             payload = {
                 "model": CODEX_SEARCH_MODEL,

@@ -85,10 +85,9 @@ async def test_refresh_writes_token_and_lock_to_account_home(
         return fresh
 
     monkeypatch.setattr(store, "refresh", return_fresh)
-    async with httpx.AsyncClient() as client:
-        assert await store.access_token(client) == fresh.access_token
+    assert await asyncio.wait_for(store.access_token(), 10) == fresh.access_token
 
-    assert await asyncio.to_thread(store.read) == fresh
+    assert await asyncio.wait_for(asyncio.to_thread(store.read), 10) == fresh
     assert store.path.is_relative_to(account_home)
     assert (account_home / "account-locks/anthropic/work/lifecycle.lock").is_file()
     assert not (zeta_home / "accounts").exists()

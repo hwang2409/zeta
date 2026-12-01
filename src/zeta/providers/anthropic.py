@@ -262,9 +262,9 @@ class AnthropicCredential(Protocol):
     ignorant of which one it was handed.
     """
 
-    async def access_token(self, client: httpx.AsyncClient) -> str: ...
+    async def access_token(self) -> str: ...
 
-    async def refresh_token(self, client: httpx.AsyncClient) -> str: ...
+    async def refresh_token(self) -> str: ...
 
     def auth_headers(self, token: str) -> dict[str, str]: ...
 
@@ -369,12 +369,10 @@ class AnthropicApiKeyCredential:
 
     api_key: str
 
-    async def access_token(self, client: httpx.AsyncClient) -> str:
-        del client
+    async def access_token(self) -> str:
         return self.api_key
 
-    async def refresh_token(self, client: httpx.AsyncClient) -> str:
-        del client
+    async def refresh_token(self) -> str:
         raise AnthropicAuthError(
             "Anthropic API key was rejected (HTTP 401); check ANTHROPIC_API_KEY",
             status_code=401,
@@ -576,7 +574,7 @@ class AnthropicBackend(CompletionBackend):
         )
 
     async def _refresh_token(self) -> str:
-        return await self._lease.refresh(self.token_store.refresh_token)
+        return await self.token_store.refresh_token()
 
     async def _complete_once(
         self,
@@ -610,7 +608,7 @@ class AnthropicBackend(CompletionBackend):
         completed = False
         primary_exception: BaseException | None = None
         try:
-            token = token if token is not None else await self.token_store.access_token(client)
+            token = token if token is not None else await self.token_store.access_token()
             payload = {
                 "model": self.model, "messages": [{"role": "user", "content": "x"}],
                 "max_tokens": 1, "stream": True,

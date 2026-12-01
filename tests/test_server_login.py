@@ -789,7 +789,7 @@ async def test_serve_login_clears_the_accounts_old_auth_error(tmp_path, monkeypa
     try:
         named = named_account_credentials(server.home, suffix, "work")
         await asyncio.to_thread(named.save, OAuthTokens("e30.e30.old", "old-refresh", 4_000_000_000))
-        rejected = AccountUsage(named.store, transport=httpx.MockTransport(lambda _: httpx.Response(401)))
+        rejected = AccountUsage(named.store, client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(401))))
         await asyncio.wait_for(rejected.refresh_stale(), 10)
 
         async def usage_error():

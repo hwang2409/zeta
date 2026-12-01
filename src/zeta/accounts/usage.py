@@ -225,21 +225,19 @@ class AccountUsage:
         store: AccountStore,
         *,
         clock: Callable[[], datetime] | None = None,
-        transport: httpx.AsyncBaseTransport | None = None,
+        client_factory: Callable[[], httpx.AsyncClient] | None = None,
     ) -> None:
         self.store = store
         self._clock = clock or (lambda: datetime.now(UTC))
-        self._transport = transport
+        self._client_factory = client_factory
 
     async def refresh_stale(self) -> dict[AccountId, UsageState]:
         from .store import AccountCredentialLockTimeoutError
 
         results: dict[AccountId, UsageState] = {}
-        timeout = httpx.Timeout(REQUEST_TIMEOUT_SECONDS)
-        async with httpx.AsyncClient(
-            timeout=timeout,
-            transport=self._transport,
-            follow_redirects=False,
+        async with (
+            httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS)
+            if self._client_factory is None else self._client_factory()
         ) as client:
             for account in await asyncio.to_thread(self.store.list):
                 now = _utc(self._clock())
@@ -329,7 +327,7 @@ class AccountUsage:
         )
         credentials = AccountCredentials(self.store, account, driver)
         token = await credentials.access_token(
-            client, lock_timeout=credential_wait_timeout_seconds()
+            self._client_factory, lock_timeout=credential_wait_timeout_seconds()
         )
         headers = credentials.auth_headers(token)
         headers["accept"] = "application/json"

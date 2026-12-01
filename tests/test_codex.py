@@ -3493,11 +3493,9 @@ async def test_bootstrap_reads_codex_store_without_writing_codex_auth(
     original = auth_path.read_text()
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     store = codex_credentials(tmp_path / "zeta" / "codex.json")
-    client = client_for(sse(message_stream()))
-    assert await store.access_token(client) == access_token()
+    assert await store.access_token() == access_token()
     assert auth_path.read_text() == original
     assert oct(store.path.stat().st_mode & 0o777) == "0o600"
-    await client.aclose()
 
 
 @pytest.mark.parametrize("codex_home", [None, ""])
@@ -3589,15 +3587,11 @@ def _refresh_process(
     start: object,
 ) -> None:
     ready.put("ready")
-    start.wait()
+    assert start.wait(timeout=10)
 
     async def run() -> None:
-        client = httpx.AsyncClient()
-        try:
-            token = await codex_credentials(path, token_url=token_url).access_token(client)
-            results.put(token)
-        finally:
-            await client.aclose()
+        token = await codex_credentials(path, token_url=token_url).access_token()
+        results.put(token)
 
     asyncio.run(run())
 
@@ -3770,13 +3764,16 @@ async def test_expired_codex_token_refreshes_under_shared_store_lock(tmp_path: P
     await asyncio.to_thread(
         store.save, OAuthTokens(access_token(), "rotating-refresh", 1)
     )
-    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    assert await asyncio.gather(store.access_token(client), store.access_token(client)) == [
+    client_factory = lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    results = await await_or_fail(
+        asyncio.gather(store.access_token(client_factory), store.access_token(client_factory)),
+        what="concurrent token access",
+    )
+    assert results == [
         access_token("refreshed-account"),
         access_token("refreshed-account"),
     ]
     assert len(requests) == 1
-    await client.aclose()
 
 
 @pytest.mark.asyncio
@@ -3799,13 +3796,12 @@ async def test_codex_refresh_keeps_existing_token_when_response_does_not_rotate(
     await asyncio.to_thread(
         store.save, OAuthTokens(access_token(), "non-rotating-refresh", 1)
     )
-    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client_factory = lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
-    assert await store.access_token(client) == access_token("refreshed-account")
-    refreshed = await asyncio.to_thread(store.read)
+    assert await store.access_token(client_factory) == access_token("refreshed-account")
+    refreshed = await asyncio.wait_for(asyncio.to_thread(store.read), 10)
     assert refreshed is not None
     assert refreshed.refresh_token == "non-rotating-refresh"
-    await client.aclose()
 
 
 @pytest.mark.asyncio

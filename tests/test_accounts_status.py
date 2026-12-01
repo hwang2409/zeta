@@ -59,9 +59,9 @@ def _use_token_endpoint(
 
     monkeypatch.setattr(cli_main, "credential_store", credentials)
     monkeypatch.setattr(
-        cli_main.httpx,
+        httpx,
         "AsyncClient",
-        lambda: original_async_client(transport=transport),
+        lambda **kwargs: original_async_client(transport=transport, **kwargs),
     )
 
 
@@ -1031,7 +1031,7 @@ def test_one_unreadable_account_fails_alone_with_a_message(
         fixture = Path(__file__).parent / "fixtures/usage/anthropic_oauth_usage.json"
         reply = json.loads(fixture.read_text())["response"]
         transport = httpx.MockTransport(lambda _: httpx.Response(200, json=reply))
-        usage = AccountUsage(store, transport=transport)
+        usage = AccountUsage(store, client_factory=lambda: httpx.AsyncClient(transport=transport))
         if row == "usage out-of-files":
 
             def exhausted_read(directory_fd: int, name: str) -> bytes | None:
@@ -1214,7 +1214,7 @@ def test_cli_login_clears_the_accounts_old_auth_error(
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     _save_account(tmp_path, "anthropic", "work")
     store = AccountStore(tmp_path)
-    rejected = AccountUsage(store, transport=httpx.MockTransport(lambda _: httpx.Response(401)))
+    rejected = AccountUsage(store, client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(401))))
     asyncio.run(rejected.refresh_stale())
 
     def usage_error() -> object:

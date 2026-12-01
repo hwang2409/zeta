@@ -537,25 +537,24 @@ async def test_oauth_refresh_network_wait_is_bounded(
         )
         raise AssertionError("unreachable")
 
-    async with _mock_client(no_refresh_response) as client:
-        with pytest.raises(store.http_error_type, match="OAuth token refresh stalled"):
-            await await_or_fail(
-                getattr(store, method_name)(client),
-                what="OAuth token refresh stall",
-            )
-        assert json.loads(store.path.read_text())["access_token"] == "expired-access"
-
-        async def recovered_refresh(_token: str, _client: httpx.AsyncClient) -> OAuthTokens:
-            return OAuthTokens("fresh-access", "refresh-fixture", 4_000_000_000)
-
-        monkeypatch.setattr(store, "refresh", recovered_refresh)
-        assert (
-            await await_or_fail(
-                store.access_token(client),
-                what="recovered OAuth access token",
-            )
-            == "fresh-access"
+    with pytest.raises(store.http_error_type, match="OAuth token refresh stalled"):
+        await await_or_fail(
+            getattr(store, method_name)(lambda: _mock_client(no_refresh_response)),
+            what="OAuth token refresh stall",
         )
+    assert json.loads(store.path.read_text())["access_token"] == "expired-access"
+
+    async def recovered_refresh(_token: str, _client: httpx.AsyncClient) -> OAuthTokens:
+        return OAuthTokens("fresh-access", "refresh-fixture", 4_000_000_000)
+
+    monkeypatch.setattr(store, "refresh", recovered_refresh)
+    assert (
+        await await_or_fail(
+            store.access_token(),
+            what="recovered OAuth access token",
+        )
+        == "fresh-access"
+    )
 
 
 async def test_oauth_credential_lock_wait_is_bounded(
@@ -564,26 +563,25 @@ async def test_oauth_credential_lock_wait_is_bounded(
     store = _codex_store(tmp_path / "codex.json")
     monkeypatch.setattr(account_store, "OAUTH_REFRESH_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(account_store, "ACCOUNT_LOCK_TURN_WAIT_SECONDS", 0.05)
-    async with _mock_client(lambda _request: httpx.Response(500)) as client:
-        async with store._async_guard(registry=False, timeout=30):
-            with pytest.raises(
-                account_store.AccountCredentialLockTimeoutError,
-                match=(
-                    "cannot access codex:default: another process holds the account "
-                    "lock; retry the turn"
-                ),
-            ):
-                await await_or_fail(
-                    store.access_token(client),
-                    what="account credential lock stall",
-                )
-        assert (
+    async with store._async_guard(registry=False, timeout=30):
+        with pytest.raises(
+            account_store.AccountCredentialLockTimeoutError,
+            match=(
+                "cannot access codex:default: another process holds the account "
+                "lock; retry the turn"
+            ),
+        ):
             await await_or_fail(
-                store.access_token(client),
-                what="access token after credential lock release",
+                store.access_token(),
+                what="account credential lock stall",
             )
-            == _codex_access_token()
+    assert (
+        await await_or_fail(
+            store.access_token(),
+            what="access token after credential lock release",
         )
+        == _codex_access_token()
+    )
 
 
 async def test_codex_keepalives_do_not_reset_progress_deadline(

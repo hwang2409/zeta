@@ -168,8 +168,7 @@ def _refresh_account_token(
     credential.refresh = refresh  # type: ignore[method-assign]
 
     async def access() -> str:
-        async with httpx.AsyncClient() as client:
-            return await credential.access_token(client)
+        return await credential.access_token()
 
     try:
         result.put(("ok", asyncio.run(access())))
@@ -208,10 +207,9 @@ def _wait_for_refreshed_account_token(
     credential.refresh = unexpected_refresh  # type: ignore[method-assign]
 
     async def access() -> str:
-        async with httpx.AsyncClient() as client:
-            return await credential.access_token(
-                client, lock_timeout=account_store.credential_wait_timeout_seconds()
-            )
+        return await credential.access_token(
+            lock_timeout=account_store.credential_wait_timeout_seconds()
+        )
 
     try:
         result.put(("ok", asyncio.run(access())))
@@ -425,8 +423,7 @@ def _refresh_for_turn_holder(
     credential.refresh = refresh  # type: ignore[method-assign]
 
     async def access() -> str:
-        async with httpx.AsyncClient() as client:
-            return await credential.access_token(client)
+        return await credential.access_token()
 
     try:
         result.put(("ok", asyncio.run(access())))
@@ -783,41 +780,40 @@ async def test_access_token_times_out_when_another_process_holds_registry_lock(
         operation: asyncio.Task[str] | None = None
         progress_future: asyncio.Future[None] | None = None
         try:
-            async with httpx.AsyncClient() as client:
-                operation = asyncio.create_task(credential.access_token(client))
-                assert await await_or_fail(
-                    asyncio.to_thread(lock_waiting.wait, 10),
-                    what="registry lock-wait signal",
-                )
-                loop = asyncio.get_running_loop()
-                progress_future = loop.create_future()
+            operation = asyncio.create_task(credential.access_token())
+            assert await await_or_fail(
+                asyncio.to_thread(lock_waiting.wait, 10),
+                what="registry lock-wait signal",
+            )
+            loop = asyncio.get_running_loop()
+            progress_future = loop.create_future()
 
-                def mark_progress() -> None:
-                    if (
-                        operation is not None
-                        and not operation.done()
-                        and not progress_future.done()
-                    ):
-                        progress_future.set_result(None)
-                    # release the parked worker thread even if the operation has
-                    # already finished, so no thread stays blocked.
-                    progress_seen.set()
+            def mark_progress() -> None:
+                if (
+                    operation is not None
+                    and not operation.done()
+                    and not progress_future.done()
+                ):
+                    progress_future.set_result(None)
+                # release the parked worker thread even if the operation has
+                # already finished, so no thread stays blocked.
+                progress_seen.set()
 
-                loop.call_soon(mark_progress)
-                done, _ = await await_or_fail(
-                    asyncio.wait(
-                        (progress_future, operation),
-                        timeout=10,
-                        return_when=asyncio.FIRST_COMPLETED,
-                    ),
-                    what="event-loop progress during registry lock wait",
-                )
-                assert progress_future in done, (
-                    "registry lock wait completed without event-loop progress"
-                )
-                assert not operation.done()
-                with pytest.raises(AccountCredentialLockTimeoutError):
-                    await await_or_fail(operation, what="access token")
+            loop.call_soon(mark_progress)
+            done, _ = await await_or_fail(
+                asyncio.wait(
+                    (progress_future, operation),
+                    timeout=10,
+                    return_when=asyncio.FIRST_COMPLETED,
+                ),
+                what="event-loop progress during registry lock wait",
+            )
+            assert progress_future in done, (
+                "registry lock wait completed without event-loop progress"
+            )
+            assert not operation.done()
+            with pytest.raises(AccountCredentialLockTimeoutError):
+                await await_or_fail(operation, what="access token")
         finally:
             # unpark the worker thread before draining, so cancel/drain cannot hang.
             progress_seen.set()
@@ -845,8 +841,7 @@ async def test_registry_lock_timeout_reaches_tui_turn_error_card(
     class TurnSetupBackend:
         @owned_completion
         async def complete(self, _messages, _tool_schemas):
-            async with httpx.AsyncClient() as client:
-                await credential.access_token(client)
+            await credential.access_token()
             if False:
                 yield
 
@@ -1034,8 +1029,7 @@ def test_missing_codex_login_raises_login_required_error(tmp_path: Path) -> None
     credential = named_account_credentials(tmp_path, "codex")
 
     async def access() -> str:
-        async with httpx.AsyncClient() as client:
-            return await credential.access_token(client)
+        return await credential.access_token()
 
     with pytest.raises(codex_module.CodexLoginRequiredError):
         asyncio.run(access())
@@ -1045,8 +1039,7 @@ def test_missing_anthropic_login_keeps_auth_error_type(tmp_path: Path) -> None:
     credential = named_account_credentials(tmp_path, "anthropic")
 
     async def access() -> str:
-        async with httpx.AsyncClient() as client:
-            return await credential.access_token(client)
+        return await credential.access_token()
 
     with pytest.raises(anthropic_module.AnthropicAuthError):
         asyncio.run(access())
@@ -1093,8 +1086,7 @@ def test_provider_driver_refresh_through_account_credentials_keeps_headers_and_r
         )
 
     async def run() -> str:
-        async with httpx.AsyncClient(transport=httpx.MockTransport(refresh)) as client:
-            return await credential.refresh_token(client)
+        return await credential.refresh_token(lambda: httpx.AsyncClient(transport=httpx.MockTransport(refresh)))
 
     assert asyncio.run(run()) == "new-access"
     request = requests.pop()
@@ -1195,15 +1187,14 @@ def test_oauth_refresh_deadline_is_transient_http_error(
     async def blocked_refresh(
         _refresh_token: str, _client: httpx.AsyncClient
     ) -> OAuthTokens:
-        await asyncio.Event().wait()
+        await asyncio.wait_for(asyncio.Event().wait(), 10)
         raise AssertionError("unreachable")
 
     monkeypatch.setattr(credential, "refresh", blocked_refresh)
 
     async def run() -> None:
-        async with httpx.AsyncClient() as client:
-            with pytest.raises(RuntimeError) as raised:
-                await credential.access_token(client)
+        with pytest.raises(RuntimeError) as raised:
+            await credential.access_token()
         assert raised.value.code == "http_error"
         assert retryable_provider_error(raised.value)
         assert isinstance(raised.value.__cause__, TimeoutError)
@@ -1229,8 +1220,7 @@ def test_anthropic_email_address_captured_on_refresh(tmp_path: Path) -> None:
         )
 
     async def run() -> None:
-        async with httpx.AsyncClient(transport=httpx.MockTransport(refresh)) as client:
-            await credential.refresh_token(client)
+        await credential.refresh_token(lambda: httpx.AsyncClient(transport=httpx.MockTransport(refresh)))
 
     asyncio.run(run())
     persisted = credential.read()
@@ -1788,8 +1778,7 @@ def test_refresh_after_migration_writes_the_account_credential(
     monkeypatch.setattr(store, "refresh", return_fresh)
 
     async def refresh() -> str:
-        async with httpx.AsyncClient() as client:
-            return await store.access_token(client)
+        return await store.access_token()
 
     assert asyncio.run(refresh()) == fresh.access_token
     assert store.path == AccountStore(tmp_path).credential_path(
@@ -1884,8 +1873,7 @@ def test_crash_between_credential_and_registry_publish_recovers_account(
     ) == AccountId("anthropic", "default")
 
     async def access() -> str:
-        async with httpx.AsyncClient() as client:
-            return await credential.access_token(client)
+        return await credential.access_token()
 
     assert asyncio.run(access()) == expected.access_token
     store = AccountStore(tmp_path)
@@ -1920,8 +1908,7 @@ def test_recovery_never_overwrites_a_corrupt_staged_credential(
     )
 
     async def access() -> str:
-        async with httpx.AsyncClient() as client:
-            return await credential.access_token(client)
+        return await credential.access_token()
 
     with pytest.raises(AccountError, match="credentials are invalid"):
         asyncio.run(access())
@@ -1957,10 +1944,9 @@ def test_bootstrap_refresh_runs_without_the_registry_lock(
         try:
 
             async def access() -> None:
-                async with httpx.AsyncClient() as client:
-                    assert (
-                        await credential.access_token(client) == refreshed.access_token
-                    )
+                assert (
+                    await credential.access_token() == refreshed.access_token
+                )
 
             asyncio.run(access())
         except Exception as exc:  # noqa: BLE001 - report thread failures in test
@@ -2020,13 +2006,57 @@ def test_bootstrap_writes_credential_registry_row_and_default_together(
     assert store is not None
 
     async def access() -> str:
-        async with httpx.AsyncClient() as client:
-            return await store.access_token(client)
+        return await store.access_token()
 
     assert asyncio.run(access()) == "bootstrap-access"
     registry = AccountStore(tmp_path / "zeta")
     assert registry.list() == [AccountId("anthropic", "default")]
     assert registry.default("anthropic") == AccountId("anthropic", "default")
+
+
+def test_cancelled_caller_does_not_lose_rotated_refresh_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    credential = named_account_credentials(tmp_path, "codex")
+    credential.save(OAuthTokens("old-access", "old-refresh", 1.0))
+    rotated = OAuthTokens("new-access", "rotated-refresh", 4_000_000_000)
+
+    clients: list[httpx.AsyncClient] = []
+
+    async def race() -> OAuthTokens | None:
+        refresh_started = asyncio.Event()
+        release_response = asyncio.Event()
+
+        async def refresh(refresh_token: str, client: httpx.AsyncClient) -> OAuthTokens:
+            assert refresh_token == "old-refresh"
+            refresh_started.set()
+            await asyncio.wait_for(release_response.wait(), 10)
+            assert not client.is_closed
+            return rotated
+
+        monkeypatch.setattr(credential, "refresh", refresh)
+        def client_factory() -> httpx.AsyncClient:
+            client = httpx.AsyncClient()
+            clients.append(client)
+            return client
+
+        caller = asyncio.create_task(credential.access_token(client_factory))
+        try:
+            await asyncio.wait_for(refresh_started.wait(), 10)
+            caller.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(caller, 10)
+        finally:
+            release_response.set()
+            await asyncio.wait_for(asyncio.gather(caller, return_exceptions=True), 10)
+        # The read takes the same lifecycle lock. It sees the result after
+        # the refresh owner releases the lock, without starting a retry.
+        return await asyncio.wait_for(asyncio.to_thread(credential.read), 10)
+
+    stored = asyncio.run(race())
+    assert stored is not None
+    assert stored.refresh_token == rotated.refresh_token
+    assert len(clients) == 1 and clients[0].is_closed
 
 
 def test_refresh_racing_replacement_login_keeps_replacement(
@@ -2056,19 +2086,18 @@ def test_refresh_racing_replacement_login_keeps_replacement(
         replacement_done.set()
 
     async def race() -> None:
-        async with httpx.AsyncClient() as client:
-            refresh_task = asyncio.create_task(credential.access_token(client))
-            await asyncio.to_thread(refresh_started.wait)
-            replacement_thread = threading.Thread(target=replace_login)
-            replacement_thread.start()
-            await asyncio.to_thread(replacement_started.wait)
-            # Old code publishes replacement while refresh is paused. The shared
-            # lifecycle lock makes replacement wait until refresh publishes.
-            await asyncio.to_thread(replacement_done.wait, 0.2)
-            release_refresh.set()
-            await refresh_task
-            replacement_thread.join(timeout=5)
-            assert not replacement_thread.is_alive()
+        refresh_task = asyncio.create_task(credential.access_token())
+        await asyncio.to_thread(refresh_started.wait)
+        replacement_thread = threading.Thread(target=replace_login)
+        replacement_thread.start()
+        await asyncio.to_thread(replacement_started.wait)
+        # Old code publishes replacement while refresh is paused. The shared
+        # lifecycle lock makes replacement wait until refresh publishes.
+        await asyncio.to_thread(replacement_done.wait, 0.2)
+        release_refresh.set()
+        await asyncio.wait_for(refresh_task, 10)
+        replacement_thread.join(timeout=5)
+        assert not replacement_thread.is_alive()
 
     asyncio.run(race())
     assert credential.read() == replacement
@@ -3326,8 +3355,7 @@ def test_refresh_keeps_workspace_when_response_has_only_email(tmp_path: Path) ->
     credential.refresh = refresh  # type: ignore[method-assign]
 
     async def run() -> None:
-        async with httpx.AsyncClient() as client:
-            await credential.refresh_token(client)
+        await credential.refresh_token()
 
     asyncio.run(run())
     assert credential.read() == OAuthTokens(
@@ -3353,8 +3381,7 @@ def test_refresh_keeps_email_when_response_has_only_workspace(tmp_path: Path) ->
     credential.refresh = refresh  # type: ignore[method-assign]
 
     async def run() -> None:
-        async with httpx.AsyncClient() as client:
-            await credential.refresh_token(client)
+        await credential.refresh_token()
 
     asyncio.run(run())
     assert credential.read() == OAuthTokens(

@@ -276,12 +276,6 @@ class HTTPClientLease:
                 _retain_background_closes((self._close.task,), report_failure)
             raise
 
-    async def refresh(
-        self, refresh_token: Callable[[httpx.AsyncClient], Awaitable[str]]
-    ) -> str:
-        async with self.borrow("token refresh") as client:
-            return await refresh_token(client)
-
 
 async def build_response_error[ErrorT: RuntimeError](
     response: httpx.Response,

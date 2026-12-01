@@ -2251,7 +2251,7 @@ async def test_child_backend_build_runs_off_loop_and_retries_server_error(
     class TokenStore:
         path = tmp_path / "codex.json"
 
-        async def access_token(self, _client: httpx.AsyncClient) -> str:
+        async def access_token(self) -> str:
             encode = lambda value: base64.urlsafe_b64encode(
                 json.dumps(value).encode()
             ).decode().rstrip("=")

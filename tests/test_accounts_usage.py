@@ -164,7 +164,7 @@ def test_failed_refresh_keeps_previous_snapshot_and_reports_safe_error(
     usage = AccountUsage(
         store,
         clock=lambda: NOW,
-        transport=httpx.MockTransport(lambda request: next(replies)),
+        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(lambda request: next(replies))),
     )
     assert asyncio.run(usage.refresh_stale())[account].error is None
 
@@ -172,7 +172,7 @@ def test_failed_refresh_keeps_previous_snapshot_and_reports_safe_error(
     usage = AccountUsage(
         store,
         clock=lambda: later,
-        transport=httpx.MockTransport(lambda request: next(replies)),
+        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(lambda request: next(replies))),
     )
     result = asyncio.run(usage.refresh_stale())[account]
 
@@ -229,14 +229,14 @@ def test_successful_refresh_clears_previous_failure_label(
         AccountUsage(
             store,
             clock=lambda: NOW,
-            transport=httpx.MockTransport(lambda request: next(replies)),
+            client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(lambda request: next(replies))),
         ).refresh_stale()
     )[account]
     succeeded = asyncio.run(
         AccountUsage(
             store,
             clock=lambda: NOW + timedelta(minutes=2),
-            transport=httpx.MockTransport(lambda request: next(replies)),
+            client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(lambda request: next(replies))),
         ).refresh_stale()
     )[account]
 
@@ -265,7 +265,7 @@ def test_refresh_is_sequential_one_request_per_account_and_respects_cooldown(
     usage = AccountUsage(
         store,
         clock=lambda: NOW,
-        transport=httpx.MockTransport(handler),
+        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
     )
     first = asyncio.run(usage.refresh_stale())
     second = asyncio.run(usage.refresh_stale())
@@ -298,7 +298,7 @@ async def test_usage_request_does_not_hold_lifecycle_lock(
     usage = AccountUsage(
         store,
         clock=lambda: NOW,
-        transport=httpx.MockTransport(handler),
+        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
     )
     refresh_task = asyncio.create_task(usage.refresh_stale())
     context = multiprocessing.get_context("spawn")
@@ -358,7 +358,7 @@ async def test_refresh_has_total_deadline_and_releases_locks(
         async def __aiter__(self):
             response_started.set()
             yield b"x"
-            await asyncio.Event().wait()
+            await asyncio.wait_for(asyncio.Event().wait(), 10)
 
         async def aclose(self) -> None:
             pass
@@ -366,8 +366,8 @@ async def test_refresh_has_total_deadline_and_releases_locks(
     usage = AccountUsage(
         store,
         clock=lambda: NOW,
-        transport=httpx.MockTransport(
-            lambda request: httpx.Response(200, stream=Drip())
+        client_factory=lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, stream=Drip())),
         ),
     )
     task = asyncio.create_task(usage.refresh_stale())
@@ -510,9 +510,9 @@ def test_usage_write_is_atomic_and_display_read_is_lock_free(
     usage = AccountUsage(
         store,
         clock=lambda: NOW,
-        transport=httpx.MockTransport(
-            lambda request: httpx.Response(
-                200, json=_fixture("anthropic_oauth_usage.json")
+        client_factory=lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, json=_fixture("anthropic_oauth_usage.json"))
             )
         ),
     )
@@ -540,7 +540,7 @@ def _record_failure(store: AccountStore, account: AccountId, reply: object) -> s
         assert isinstance(reply, httpx.Response)
         return reply
 
-    usage = AccountUsage(store, clock=lambda: NOW, transport=httpx.MockTransport(handler))
+    usage = AccountUsage(store, clock=lambda: NOW, client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
     return asyncio.run(usage.refresh_stale())[account].error
 
 
@@ -603,7 +603,7 @@ async def test_login_during_a_usage_refresh_waits_and_clears_the_old_login_error
         await await_or_fail(release.wait(), what="release gated usage request")
         return httpx.Response(401)  # the old login's token was rejected
 
-    usage = AccountUsage(store, clock=lambda: NOW, transport=httpx.MockTransport(handler))
+    usage = AccountUsage(store, clock=lambda: NOW, client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
     refresh = asyncio.create_task(usage.refresh_stale())
     credentials = named_account_credentials(store.home, "anthropic", "work")
     new_tokens = OAuthTokens("new-access", "new-refresh", 9_999_999_999)

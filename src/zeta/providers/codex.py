@@ -249,7 +249,7 @@ class CodexBackend(CompletionBackend):
         )
 
     async def _refresh_token(self) -> str:
-        return await self._lease.refresh(self.token_store.refresh_token)
+        return await self.token_store.refresh_token()
 
     async def _complete_once(
         self,
@@ -286,7 +286,7 @@ class CodexBackend(CompletionBackend):
             access_token = (
                 token
                 if token is not None
-                else await self.token_store.access_token(client)
+                else await self.token_store.access_token()
             )
             payload = build_responses_payload(
                 messages,

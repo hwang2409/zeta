@@ -139,13 +139,13 @@ async def test_401_refreshes_token_and_retries_once(provider, tmp_path, monkeypa
 
     store, client, backend = _setup(provider, tmp_path, handler)
 
-    async def refresh_token(refresh_client):
-        refreshes.append(refresh_client)
+    async def refresh_token():
+        refreshes.append(provider.fresh_token)
         return provider.fresh_token
 
     monkeypatch.setattr(store, "refresh_token", refresh_token)
     events = await _collect(backend)
-    assert refreshes == [client]
+    assert refreshes == [provider.fresh_token]
     assert len(requests) == 2
     assert requests[0].headers["authorization"] == f"Bearer {provider.stale_token}"
     assert requests[1].headers["authorization"] == f"Bearer {provider.fresh_token}"
@@ -164,15 +164,15 @@ async def test_second_401_fails_loudly_without_a_retry_loop(provider, tmp_path, 
 
     store, client, backend = _setup(provider, tmp_path, handler)
 
-    async def refresh_token(refresh_client):
-        refreshes.append(refresh_client)
+    async def refresh_token():
+        refreshes.append(provider.fresh_token)
         return provider.fresh_token
 
     monkeypatch.setattr(store, "refresh_token", refresh_token)
     with pytest.raises(provider.auth_error_type, match=provider.auth_error_match):
         await _collect(backend)
     assert len(requests) == 2
-    assert refreshes == [client]
+    assert refreshes == [provider.fresh_token]
     await client.aclose()
 
 
@@ -187,7 +187,7 @@ async def test_401_refresh_failure_propagates_without_retry(provider, tmp_path, 
 
     store, client, backend = _setup(provider, tmp_path, handler)
 
-    async def refresh_token(_client):
+    async def refresh_token():
         raise RuntimeError("refresh failed")
 
     monkeypatch.setattr(store, "refresh_token", refresh_token)
@@ -208,8 +208,8 @@ async def test_server_error_retries_without_refresh(provider, tmp_path, monkeypa
 
     store, client, backend = _setup(provider, tmp_path, handler)
 
-    async def refresh_token(refresh_client):
-        refreshes.append(refresh_client)
+    async def refresh_token():
+        refreshes.append(provider.fresh_token)
         return provider.fresh_token
 
     async def no_sleep(_delay):

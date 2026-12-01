@@ -29,18 +29,12 @@ from ..storage_format import (
 from .retention import create_tui_app
 
 if TYPE_CHECKING:
-    import httpx
-
     from ..accounts import AccountCredentials, AccountId, AccountStore
     from ..oauth import OAuthTokens
 
 
 def __getattr__(name: str) -> object:
     # Keep existing test patch seams without importing command dependencies at startup.
-    if name == "httpx":
-        import httpx
-
-        return httpx
     if name == "credential_store":
         from ..providers.factory import credential_store
 
@@ -649,7 +643,6 @@ async def _account_status(
     default: AccountId | None,
     *,
     refresh: bool,
-    client: httpx.AsyncClient,
 ) -> tuple[dict[str, object], bool]:
     from ..providers.factory import credential_store as default_credential_store
 
@@ -688,7 +681,7 @@ async def _account_status(
         }
     else:
         try:
-            await credentials.refresh_existing_token(client)
+            await credentials.refresh_existing_token()
         except RuntimeError as exc:
             result = _refresh_failure(exc)
         else:
@@ -750,20 +743,16 @@ async def _account_statuses(
         for name in sorted(pending_providers)
     ]
     all_ok = bool(accounts) and not pending_providers
-    import httpx as httpx_module
-
-    async with (globals().get("httpx") or httpx_module).AsyncClient() as client:
-        for item in accounts:
-            status, ok = await _account_status(
-                store,
-                item.account,
-                item.label,
-                defaults[item.account.provider],
-                refresh=refresh,
-                client=client,
-            )
-            statuses.append(status)
-            all_ok = all_ok and ok
+    for item in accounts:
+        status, ok = await _account_status(
+            store,
+            item.account,
+            item.label,
+            defaults[item.account.provider],
+            refresh=refresh,
+        )
+        statuses.append(status)
+        all_ok = all_ok and ok
     return statuses, all_ok
 
 
