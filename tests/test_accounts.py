@@ -872,7 +872,7 @@ async def test_registry_lock_timeout_reaches_tui_turn_error_card(
         console=Console(file=StringIO(), force_terminal=False),
     )
     rendered: list[object] = []
-    app._print = rendered.append
+    app._paint_raw = rendered.append
     try:
         async with _registry_lock_holder(tmp_path):
             await await_or_fail(

@@ -361,7 +361,7 @@ async def test_mcp_background_notice_is_dim_in_forced_terminal(tmp_path: Path) -
     with ConversationStore(tmp_path / "sessions") as store:
         app = _test_tui_app(store, output)
         async with owned_app(app):
-            app._print = print_notice
+            app._paint_raw = print_notice
             background_notice(app, "mcp · server mounted")
 
     assert rendered[0].style == DIM
@@ -550,7 +550,7 @@ async def _background_event_transcript_count(
             def fail_output(*args: object, **kwargs: object) -> None:
                 raise shutdown_output_error("shutdown output unavailable")
 
-            app._print = fail_output
+            app._paint_raw = fail_output
             app._print_unit = fail_output
         app.request_exit()
         cancellation_owned_at_shutdown = True
@@ -3745,7 +3745,7 @@ async def test_streamed_tool_output_is_not_repeated_at_end(tmp_path: Path) -> No
     )
 
     rendered: list[object] = []
-    app._print = rendered.append
+    app._paint_raw = rendered.append
 
     await app._consume_turn("prompt")
 
@@ -3813,7 +3813,7 @@ async def test_tui_overflow_final_render_is_authoritative(tmp_path: Path) -> Non
         console=Console(file=StringIO(), force_terminal=False),
     )
     rendered: list[object] = []
-    app._print = rendered.append
+    app._paint_raw = rendered.append
 
     await app._consume_turn("prompt")
 
@@ -3880,7 +3880,7 @@ async def test_tui_cancel_replaces_streamed_region_with_canceled_render(
         console=Console(file=StringIO(), force_terminal=False),
     )
     rendered: list[object] = []
-    app._print = rendered.append
+    app._paint_raw = rendered.append
     task = asyncio.create_task(app._consume_turn("prompt"))
     app._active_task = task
 
@@ -4653,7 +4653,7 @@ async def test_provider_failure_card_is_visible_in_both_modes(
     )
     app._active_session = app._make_session() if full_screen else None
     rendered: list[object] = []
-    app._print = rendered.append
+    app._paint_raw = rendered.append
 
     await app._consume_turn("prompt")
 
@@ -4694,7 +4694,7 @@ async def test_oauth_refresh_rejection_renders_as_login_problem(tmp_path: Path) 
         console=Console(file=StringIO(), force_terminal=False),
     )
     rendered: list[object] = []
-    app._print = rendered.append
+    app._paint_raw = rendered.append
 
     await app._consume_turn("prompt")
 
@@ -4733,7 +4733,7 @@ async def test_transport_failure_shapes_render_error_cards(
         console=Console(file=StringIO(), force_terminal=False),
     )
     rendered: list[object] = []
-    app._print = rendered.append
+    app._paint_raw = rendered.append
 
     await app._consume_turn("prompt")
 
@@ -7820,7 +7820,7 @@ def test_stream_kind_switch_keeps_partial_assistant_transient(tmp_path: Path) ->
         console=Console(file=StringIO(), force_terminal=False),
     )
     rendered = []
-    app._print = rendered.append
+    app._paint_raw = rendered.append
 
     app._consume_text(
         StreamEvent(
@@ -8094,7 +8094,7 @@ async def test_error_flushes_assistant_before_error(tmp_path: Path) -> None:
         if renderable is not None:
             rendered.append(renderable)
 
-    app._print = capture
+    app._paint_raw = capture
 
     await app._consume_turn("prompt")
 
@@ -8132,7 +8132,7 @@ async def test_verbose_error_flushes_before_raw_error(tmp_path: Path) -> None:
         if renderable is not None:
             rendered.append(renderable)
 
-    app._print = capture
+    app._paint_raw = capture
 
     await app._consume_turn("prompt")
 
@@ -8206,7 +8206,7 @@ async def test_verbose_transition_flushes_before_raw_event(
         if renderable is not None:
             rendered.append(renderable)
 
-    app._print = capture
+    app._paint_raw = capture
 
     await app._consume_turn("prompt")
 
