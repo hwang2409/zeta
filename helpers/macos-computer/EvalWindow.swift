@@ -239,7 +239,7 @@ final class EvalWindow {
         return children.filter { (attr($0, kAXRoleAttribute) as String?) == "AXSheet" }
     }
 
-    func scope(point: CGPoint? = nil) throws -> (target: WindowIdentity.Key, frame: CGRect, content: CGRect, hit: AXUIElement?) {
+    func scope(point: CGPoint? = nil) throws -> (target: WindowIdentity.Key, frame: CGRect, content: CGRect, hit: AXUIElement?, root: AXUIElement) {
         try guardSafety()
         guard let window = claimed, let ownedKey, WindowIdentity.Key(window) == ownedKey,
               let app = application(),
@@ -277,11 +277,11 @@ final class EvalWindow {
                 throw refused("point hits \(app) (pid \(hitPID), role \(role)), not the claimed window")
             }
         }
-        return (ownedKey, frame, content, hit)
+        return (ownedKey, frame, content, hit, window)
     }
 
     func captureScope() throws -> (pid_t, CGRect, CGRect) {
-        let (owner, axFrame, target, _) = try scope()
+        let (owner, axFrame, target, _, _) = try scope()
         guard let current = WindowIdentity.resolve(owner, in: try WindowIdentity.list(.optionOnScreenOnly)),
               current.layer == 0 else {
             throw refused("pinned capture window ID is not visible for the claimed process")
@@ -299,8 +299,11 @@ final class EvalWindow {
 
     func allow(_ op: String, _ req: [String: Any]) throws {
         switch op {
-        case "ax_snapshot", "ax_action":
-            throw HelperError.actionRefused("unscoped accessibility operations are disabled in confined mode")
+        case "ax_action":
+            if req["action"] as? String == "set_value",
+               !allowedText.contains(req["text"] as? String ?? "") {
+                throw HelperError.actionRefused("text is outside the task allowlist")
+            }
         case "key":
             let parts = (req["combo"] as? String ?? "").lowercased().components(separatedBy: "+")
             let modifiers = parts.dropLast().map { part in
