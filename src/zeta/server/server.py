@@ -19,7 +19,6 @@ from typing import Any
 from ..config.settings import load_settings
 from ..core.session import SessionError
 from ..core.store import ConversationIntegrityError, TranscriptLoadError
-from ..core.thread_call import run_owned_thread_call
 from ..core.transcript_recovery.runtime import TranscriptRepairRequiresUpgrade
 from ..locking import socket_lock
 from ..project_errors import ProjectRegistryBusyError
@@ -28,7 +27,6 @@ from ..runtime.foreground_events import (
     ServeEvent,
     SessionEventSource,
 )
-from ..runtime.offload import await_joined_offload
 from ..session_retention.activation import make_retention_owner
 from ..storage_format import (
     StorageFeature,
@@ -82,14 +80,7 @@ from .session_controllers import (
 )
 from .session_replay import ReplayScopeId
 from .session_visibility import ReadScope, read_scope
-from .transport import (
-    WebSocketServer,
-    acquire_connection_lock,
-    new_token,
-    release_connection_lock,
-    token_matches,
-    write_connection_file,
-)
+from .transport import TcpDiscovery, WebSocketServer, token_matches
 from .turn_context import PendingTurnContexts
 
 logger = logging.getLogger(__name__)
@@ -267,9 +258,7 @@ class ZetaServer:
             else self.home / "run" / "serve.sock"
         )
         self.port = port
-        self._tcp_discovery: Path | None = None
-        self._tcp_lock_fd: int | None = None
-        self._tcp_token: str | None = None
+        self._tcp_discovery: TcpDiscovery | None = None
         self.approval_reconnect_grace = approval_reconnect_grace
         # deadlines for a controller connection lost mid-request (tests override).
         # drain this long once another controller contends, then cancel the holder.
@@ -574,23 +563,8 @@ class ZetaServer:
                     "127.0.0.1", self.port, limit=MAX_FRAME_BYTES + 1, start_serving=False,
                 )
                 self.port = int(self._server.sockets[0].getsockname()[1])
-                self._tcp_discovery = self.home / "run" / f"serve.tcp.{self.port}.json"
-                self._tcp_lock_fd = await run_owned_thread_call(
-                    partial(
-                        acquire_connection_lock, self._tcp_discovery.with_suffix(".json.lock"),
-                        transport="TCP",
-                    ),
-                    os.close,
-                    close_is_thread_safe=True,
-                )
-                self._tcp_token = new_token()
-                await self._server.start_serving()
-                await await_joined_offload(
-                    write_connection_file,
-                    self._tcp_discovery,
-                    payload={"port": self.port, "token": self._tcp_token, "pid": os.getpid()},
-                    transport="TCP",
-                )
+                self._tcp_discovery = TcpDiscovery(self.home, self.port)
+                await self._tcp_discovery.start(self._server)
             except BaseException:
                 await self.close()
                 raise
@@ -701,17 +675,9 @@ class ZetaServer:
                 self._server.close()
                 await attempt(self._server.wait_closed())
         finally:
-            if self._tcp_lock_fd is not None:
-                assert self._tcp_discovery is not None
-                await attempt(asyncio.to_thread(
-                    release_connection_lock,
-                    self._tcp_discovery,
-                    secure_parent=True,
-                    token=self._tcp_token,
-                    lock_fd=self._tcp_lock_fd,
-                ))
-                self._tcp_lock_fd = None
-                self._tcp_token = None
+            if self._tcp_discovery is not None:
+                await attempt(self._tcp_discovery.close())
+                self._tcp_discovery = None
             self.connections = None
             self._server = None
             self._unix_listener = None
@@ -812,8 +778,9 @@ class _Client:
         except ProtocolError:
             pass
         else:
-            if request["method"] == "hello" and token_matches(
-                request["params"].pop("token", None), self.server._tcp_token
+            discovery = self.server._tcp_discovery
+            if request["method"] == "hello" and discovery is not None and token_matches(
+                request["params"].pop("token", None), discovery.token
             ):
                 return request
         raise ProtocolError(
