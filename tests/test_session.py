@@ -2902,26 +2902,30 @@ async def test_slash_approve_and_deny_answer_pending_by_key(
         )
     )
 
-    await wait_until(lambda: len(app.pending_approvals) == 2)
-    app._present_pending_approvals()
-    rendered = app.console.file.getvalue()
-    assert "child a: bash" in rendered
-    assert "child b: bash" in rendered
-    # y/n only answer the first card, so the second one names its own key.
-    assert "y approve · n deny" in rendered
-    assert "/approve ('child-b', 'same-request')" in rendered
+    tasks = {("child-a", "same-request"): task_a, ("child-b", "same-request"): task_b}
+    try:
+        await wait_until(lambda: len(app.pending_approvals) == 2)
+        first, second = app.pending_approvals
+        app._present_pending_approvals()
+        rendered = app.console.file.getvalue()
+        assert "child a: bash" in rendered
+        assert "child b: bash" in rendered
+        # Concurrent requests can register in either order. Only the first gets y/n.
+        assert app.first_pending_approval_key == str(first.key)
+        assert "y approve · n deny" in rendered
+        assert f"/approve {second.key}" in rendered
 
-    assert "approve" not in app.loop.tool_registry.registered_names
-    assert "deny" not in app.loop.tool_registry.registered_names
-    await app._handle_prompt_value("/deny ('child-b', 'same-request')")
-    assert [request.key for request in app.pending_approvals] == [
-        ("child-a", "same-request")
-    ]
-    await app._handle_prompt_value("/approve ('child-a', 'same-request')")
-    assert await asyncio.wait_for(task_a, timeout=10) == ApprovalDecision.ALLOW
-    assert await asyncio.wait_for(task_b, timeout=10) == ApprovalDecision.DENY
-    signal_a.abort()
-    signal_b.abort()
+        assert "approve" not in app.loop.tool_registry.registered_names
+        assert "deny" not in app.loop.tool_registry.registered_names
+        await app._handle_prompt_value(f"/deny {second.key}")
+        assert [request.key for request in app.pending_approvals] == [first.key]
+        await app._handle_prompt_value(f"/approve {first.key}")
+        assert await asyncio.wait_for(tasks[first.key], timeout=10) == ApprovalDecision.ALLOW
+        assert await asyncio.wait_for(tasks[second.key], timeout=10) == ApprovalDecision.DENY
+    finally:
+        signal_a.abort()
+        signal_b.abort()
+        await asyncio.wait_for(asyncio.gather(task_a, task_b, return_exceptions=True), timeout=10)
 
 
 @pytest.mark.asyncio

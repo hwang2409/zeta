@@ -75,7 +75,7 @@ def _capability(
         True,
         subject_field,
         None if subject_field is None else arguments.get(subject_field),
-        ApprovalBinding.NONE,
+        ApprovalBinding.PATH if subject_field == "path" else ApprovalBinding.NONE,
         None,
     )
 
@@ -135,7 +135,7 @@ def test_policy_rules_and_default_decision() -> None:
         default=ApprovalDecision.DENY,
     )
 
-    assert policy.decide(_capability("read", {})) is ApprovalDecision.ALLOW
+    assert policy.decide(_capability("read", {"path": "notes.md"})) is ApprovalDecision.ALLOW
     assert policy.decide(_capability("delete", {})) is ApprovalDecision.DENY
     assert policy.decide(_capability("other", {"value": 1})) is ApprovalDecision.DENY
     assert ApprovalPolicy(default="allow").decide(
@@ -1228,17 +1228,17 @@ def test_bash_restrictive_rules_match_command_segments(
     ) == (expected, expected)
 
 
-def test_bare_rules_still_match_any_arguments() -> None:
+def test_bare_rules_still_match_any_valid_subject() -> None:
     policy = _scoped_policy(
         always_allow={"read"}, always_deny={"write"}, always_ask={"edit"}
     )
 
     assert policy.decide(_capability("read", {"path": "/etc/passwd"})) is ALLOW
-    assert policy.decide(_capability("read", {})) is ALLOW
-    assert policy.decide(_capability("read", {"path": 7})) is ALLOW
+    assert policy.decide(_capability("read", {})) is ASK
+    assert policy.decide(_capability("read", {"path": 7})) is ASK
     assert policy.decide(_capability("write", {"path": "notes.md"})) is DENY
     assert policy.decide(_capability("edit", {"path": "notes.md"})) is ASK
-    # A policy that never learned any subjects behaves exactly as before.
+    # Bare rules also keep working for tools without a subject.
     plain = ApprovalPolicy(always_allow={"read"}, always_deny={"delete"})
     assert plain.decide(_capability("read", {"path": "x"})) is ALLOW
     assert plain.decide(_capability("delete", {"value": 1})) is DENY
@@ -1273,10 +1273,10 @@ def test_scoped_rules_glob_each_subject_kind(
 @pytest.mark.parametrize(
     ("pattern", "hit", "other", "other_decision"),
     [
-        ("*", "src/file.py", "", ALLOW),
-        ("**", "src/nested/file.py", "", ALLOW),
-        ("src/", "src/", "src", ASK),
-        ("src/../tests/*", "src/../tests/test_x.py", "tests/test_x.py", ASK),
+        ("*", "src/file.py", "", ASK),
+        ("**", "src/nested/file.py", "", ASK),
+        ("src/", "src/", "src", ALLOW),
+        ("src/../tests/*", "src/../tests/test_x.py", "tests/test_x.py", ALLOW),
         (
             "/tmp/zeta-absolute/*",
             "/tmp/zeta-absolute/file",
@@ -1285,7 +1285,7 @@ def test_scoped_rules_glob_each_subject_kind(
         ),
     ],
 )
-def test_parent_path_glob_semantics_unchanged(
+def test_parent_path_glob_matches_canonical_paths(
     pattern: str,
     hit: str,
     other: str,
@@ -1295,6 +1295,87 @@ def test_parent_path_glob_semantics_unchanged(
 
     assert policy.decide(_capability("write", {"path": hit})) is ALLOW
     assert policy.decide(_capability("write", {"path": other})) is other_decision
+
+
+@pytest.mark.parametrize("alias", ["parent-segment", "symlink"])
+def test_parent_path_allow_cannot_leave_its_scope(tmp_path: Path, alias: str) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    if alias == "symlink":
+        (workspace / "alias").symlink_to(other, target_is_directory=True)
+        candidate = workspace / "alias" / "new.txt"
+    else:
+        candidate = workspace / ".." / "other" / "new.txt"
+    policy = ApprovalPolicy(always_allow={f"write({workspace}/*)"})
+
+    assert policy.decide(_capability("write", {"path": str(candidate)})) is ASK
+
+
+@pytest.mark.parametrize("tier, decision", [("always_deny", DENY), ("always_ask", ASK)])
+def test_parent_restrictive_path_rules_match_canonical_aliases(
+    tmp_path: Path, tier: str, decision: ApprovalDecision
+) -> None:
+    target = tmp_path / "target"
+    target.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(target, target_is_directory=True)
+    policy = ApprovalPolicy(always_allow={"write"}, **{tier: {f"write({target}/*)"}})
+
+    capability = _capability("write", {"path": str(alias / "new.txt")})
+    assert policy.decide(capability) is decision
+
+    # Wildcard components can match an alias absent from the canonical path.
+    policy = ApprovalPolicy(always_allow={"write"}, **{tier: {f"write({tmp_path}/ali*/*)"}})
+    assert policy.decide(capability) is decision
+
+
+@pytest.mark.parametrize("tier, decision", [("always_deny", DENY), ("always_ask", ASK)])
+def test_parent_restrictive_path_rules_match_case_aliases(
+    tmp_path: Path, tier: str, decision: ApprovalDecision
+) -> None:
+    rule = f"write({tmp_path}/CaseScope/Secret.txt)"
+    alias = _capability("write", {"path": str(tmp_path / "casescope" / "secret.txt")})
+    restricted = ApprovalPolicy(always_allow={"write"}, **{tier: {rule}})
+
+    assert restricted.decide(alias) is decision
+    normalized_alias = _capability(
+        "write", {"path": str(tmp_path / "other" / ".." / "casescope" / "secret.txt")}
+    )
+    assert restricted.decide(normalized_alias) is decision
+
+    allowed = ApprovalPolicy(always_allow={rule})
+    exact = _capability("write", {"path": str(tmp_path / "CaseScope" / "Secret.txt")})
+    assert allowed.decide(exact) is ALLOW
+    assert allowed.decide(alias) is ASK
+
+
+def test_parent_unresolvable_path_cannot_use_default_allow(tmp_path: Path) -> None:
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    policy = ApprovalPolicy(default=ALLOW)
+
+    assert policy.decide(_capability("write", {"path": str(loop / "new.txt")})) is ASK
+
+
+async def test_parent_relative_paths_use_live_session_cwd(tmp_path: Path) -> None:
+    target = tmp_path / "target"
+    target.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(target, target_is_directory=True)
+    policy = ApprovalPolicy(always_allow={"write(notes/*)"})
+    registry = ToolRegistry(tmp_path, approval_policy=policy, skill_catalog=SkillCatalog.empty())
+    try:
+        registry.update_bash_cwd(str(alias))
+        capability = registry.resolve_call("write", {"path": str(target / "notes" / "new.txt")})
+        assert policy.decide(capability) is ALLOW
+        capability = registry.resolve_call("write", {"path": "./notes/new.txt"})
+        assert policy.decide(capability) is ALLOW
+        capability = registry.resolve_call("write", {"path": str(tmp_path / "notes" / "new.txt")})
+        assert policy.decide(capability) is ASK
+    finally:
+        await registry.close()
 
 
 def test_scoped_matching_is_case_sensitive_and_literal() -> None:

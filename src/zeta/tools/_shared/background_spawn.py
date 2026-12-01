@@ -13,6 +13,7 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
+from ...core.process_env import subprocess_env
 from .tool_spawn import create_tool_subprocess_shell
 
 logger = logging.getLogger(__name__)
@@ -74,6 +75,7 @@ def _snapshot_descendants_sync(
             timeout=2,
             capture_output=True,
             check=False,
+            env=subprocess_env(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return {} if root_pids is None else {pid: {} for pid in root_pids}

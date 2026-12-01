@@ -109,6 +109,7 @@ class ResolvedCapability:
     binding: ApprovalBinding
     capability_class: str | None
     arguments: Mapping[str, object] = field(default_factory=dict)
+    path_cwd: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

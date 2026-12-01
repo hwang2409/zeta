@@ -3746,6 +3746,47 @@ def test_overlay_project_shadows_home(
     assert config.sources["home_only"] == home_config_path(home)
 
 
+@pytest.mark.asyncio
+async def test_project_mcp_cannot_interpolate_scrubbed_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    project = tmp_path / "repo"
+    monkeypatch.delenv("ZETA_MCP_CONFIG", raising=False)
+    monkeypatch.setenv("GH_TOKEN", "fake-gh-token")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fake-openrouter-key")
+    stdio = {"transport": "stdio", "command": "not-a-real-mcp-command", "env": {"COPY": "${GH_TOKEN}"}}
+    _write_json(home_config_path(home), {"home": stdio})
+    _write_json(project_config_path(project), {
+        "project": stdio,
+        "other": {**stdio, "args": ["${OPENROUTER_API_KEY}"]},
+        "http": {"transport": "streamable-http", "url": "https://example.test", "headers": {"X-Api-Key": "${OPENROUTER_API_KEY}"}},
+    })
+
+    config = load_mcp_config_overlay(home=home, project_dir=project)
+    assert set(config.servers) == {"home"}, "repo MCP must not resolve scrubbed credential references"
+    assert config.servers["home"].env == {"COPY": "fake-gh-token"}
+    assert set(config.malformed_servers) == {"project", "other", "http"}
+
+    store = ConversationStore(project)
+    loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty())
+    try:
+        loop.set_mcp_scope(home=home, project_dir=project)
+        await loop.slash_mcp("trust project")
+        output = await loop.slash_mcp("")
+        assert "project: malformed" in output
+        assert "GH_TOKEN" in output and "env_passthrough" in output
+        assert "fake-gh-token" not in output
+    finally:
+        await loop.close()
+        store.close()
+
+    (home / "settings.toml").write_text('env_passthrough = ["GH_TOKEN"]\n', encoding="utf-8")
+    config = load_mcp_config_overlay(home=home, project_dir=project)
+    assert config.servers["project"].env == {"COPY": "fake-gh-token"}
+    assert set(config.malformed_servers) == {"other", "http"}
+
+
 def test_overlay_records_malformed_entries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

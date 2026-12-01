@@ -734,7 +734,7 @@ async def test_cancel_during_success_cleanup_reports_published_login(tmp_path, m
 
     async def start_server(callback, *args, **kwargs):
         listener = await original_start_server(callback, *args, **kwargs)
-        if callback.__name__ != "handle_callback":
+        if getattr(callback, "__name__", None) != "handle_callback":
             return listener
         return DelayedClose(listener)
 
