@@ -104,21 +104,28 @@ func killCallback(
 
 // best-effort: needs Accessibility. if it cannot be created (headless CI, no grant) the helper
 // still runs; input ops just fail with not_permitted on their own.
+private let killSwitchInstall = DispatchGroup()
+private let killSwitchInstalled = Flag()
+
 func installKillSwitch() {
+    killSwitchInstall.enter()
     let thread = Thread {
         let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
         guard
             let tap = CGEvent.tapCreate(
                 tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
-                eventsOfInterest: mask, callback: killCallback, userInfo: nil)
+                eventsOfInterest: mask, callback: killCallback, userInfo: nil),
+            let source = CFMachPortCreateRunLoopSource(nil, tap, 0)
         else {
+            killSwitchInstall.leave()
             FileHandle.standardError.write(
                 Data("zeta-computer-helper: kill switch unavailable (grant Accessibility)\n".utf8))
             return
         }
-        let source = CFMachPortCreateRunLoopSource(nil, tap, 0)
         CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
+        if CGEvent.tapIsEnabled(tap: tap) { killSwitchInstalled.set() }
+        killSwitchInstall.leave()
         CFRunLoopRun()
     }
     thread.name = "zeta-computer-helper.killswitch"
@@ -504,10 +511,14 @@ func guardCoordinateInput() throws {
 func handle(_ op: String, _ req: [String: Any]) throws -> [String: Any] {
     switch op {
     case "hello":
+        // A stalled install must not advertise a shortcut or hold the request indefinitely.
+        let installed = killSwitchInstall.wait(timeout: .now() + .seconds(2)) == .success
+            && killSwitchInstalled.isSet
         return [
             "version": helperVersion,
             "screen_recording": CGPreflightScreenCaptureAccess(),
             "accessibility": AXIsProcessTrusted(),
+            "kill_switch": installed,
         ]
     case "state":
         return [

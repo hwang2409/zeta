@@ -24,10 +24,11 @@ class ComputerError(Exception):
     ``internal``); the ``computer`` tool turns it into a per-action message.
     ``completed`` means the input succeeded but its post-action guard refused capture."""
 
-    def __init__(self, code: str, message: str, *, completed: bool = False) -> None:
+    def __init__(self, code: str, message: str, *, completed: bool = False, show_in_receipt: bool = False) -> None:
         self.code = code
         self.message = message
         self.completed = completed
+        self.show_in_receipt = show_in_receipt
         super().__init__(f"{code}: {message}")
 
 
@@ -76,6 +77,11 @@ class AccessibilitySnapshot:
 
 class ComputerBackend(Protocol):
     """Capture and input on one desktop. Coordinates are backend points."""
+
+    @property
+    def kill_switch_available(self) -> bool | None:
+        """Whether the backend confirmed the kill shortcut; None means not checked."""
+        ...
 
     async def screenshot(self, display: int | None = None) -> ScreenFrame: ...
 

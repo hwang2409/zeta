@@ -168,7 +168,7 @@ async def test_computer_exit_acceptance_table(tmp_path: Path, case: str, argumen
     assert result["structuredContent"]["computer"] == {
         "action": action,
         "control": control,
-        "kill_switch": "ctrl+opt+cmd+esc",
+        "kill_switch": "ctrl+opt+cmd+esc" if backend is not None else None,
         "frontmost_bundle_id": frontmost,
         "has_screenshot": bool(expected_actions) and case != "capture_failure" and expected_actions[-1][0] == "screenshot",
     }
@@ -200,7 +200,7 @@ async def test_schema_rejects_irrelevant_malformed_fields_before_desktop(
     assert result["structuredContent"]["computer"] == {
         "action": arguments["action"] if isinstance(arguments["action"], str) else "action",
         "control": "idle",
-        "kill_switch": "ctrl+opt+cmd+esc",
+        "kill_switch": None,
         "frontmost_bundle_id": None,
         "has_screenshot": False,
     }

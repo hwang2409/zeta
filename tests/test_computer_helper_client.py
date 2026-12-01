@@ -24,7 +24,9 @@ def make_client(timeout: float = 5.0) -> HelperClient:
 def test_hello_round_trip() -> None:
     with make_client() as client:
         reply = client.request("hello")
-    assert reply == {"version": "fake", "screen_recording": False, "accessibility": False}
+    assert reply == {
+        "version": "fake", "screen_recording": True, "accessibility": True, "kill_switch": True,
+    }
 
 
 def test_sequential_requests_match_ids() -> None:
@@ -55,9 +57,19 @@ def test_timeout_does_not_hang() -> None:
         client.request("block")
 
 
-def test_crash_raises_protocol_error() -> None:
-    with make_client() as client, pytest.raises(HelperProtocolError):
+def test_crash_raises_protocol_error_with_bounded_stderr(caplog: pytest.LogCaptureFixture) -> None:
+    with make_client() as client, pytest.raises(HelperProtocolError) as caught:
         client.request("crash")
+    assert "last stderr marker" in str(caught.value)
+    assert "old stderr marker" not in str(caught.value)
+    assert len(str(caught.value)) < 8192
+    assert "last stderr marker" in caplog.text
+
+
+def test_noisy_helper_can_answer(caplog: pytest.LogCaptureFixture) -> None:
+    with make_client() as client:
+        assert client.request("noisy") == {}
+    assert "last stderr marker" in caplog.text
 
 
 def test_garbage_line_raises_protocol_error() -> None:
