@@ -127,9 +127,15 @@ def _observe(work: asyncio.Future) -> None:
 
 
 class _StdioProtocol(asyncio.subprocess.SubprocessStreamProtocol):
-    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+    def __init__(self, loop: asyncio.AbstractEventLoop, stdout_lost: Callable[[BaseException | None], None]) -> None:
         super().__init__(limit=1 << 16, loop=loop)
         self.exited = loop.create_future()
+        self._stdout_lost = stdout_lost
+
+    def pipe_connection_lost(self, fd: int, exc: BaseException | None) -> None:
+        super().pipe_connection_lost(fd, exc)
+        if fd == 1:
+            self._stdout_lost(exc)
 
     def process_exited(self) -> None:
         self.exited.set_result(None)
@@ -299,7 +305,7 @@ class StdioMCPClient(MCPClient):
                 self._check_live(g)
             loop = asyncio.get_running_loop()
             transport, protocol = await loop.subprocess_exec(
-                lambda: _StdioProtocol(loop),
+                lambda: _StdioProtocol(loop, partial(self._stdout_lost, g)),
                 self.config.command, *self.config.args,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
@@ -337,6 +343,13 @@ class StdioMCPClient(MCPClient):
     def _check_live(self, g: _Generation) -> None:
         if self._current is not g or g.stopping.done() or self._closed:
             raise g.reason or MCPTransportError("MCP stdio server is closed")
+
+    def _stdout_lost(self, g: _Generation, exc: BaseException | None) -> None:
+        if g.stopping.done():
+            return
+        g.final_frame = asyncio.get_running_loop().create_future()
+        detail = f": {_error_text(exc)}" if exc is not None else ""
+        self._stop(g, MCPTransportError(f"MCP stdio server exited or closed stdout{detail}"))
 
     async def _list_pages(
         self,
@@ -671,14 +684,11 @@ class StdioMCPClient(MCPClient):
         envelope = MCPCallEnvelope(self._limits, self._spill_store)
         frame = _Frame()
         try:
-            while not g.stopping.done():
+            while not g.stopping.done() or g.final_frame is not None:
                 chunk = await stream.read(65_536)
-                if g.stopping.done():
+                if g.stopping.done() and g.final_frame is None:
                     return
                 eof = not chunk
-                if eof:
-                    g.final_frame = asyncio.get_running_loop().create_future()
-                    self._stop(g, MCPTransportError(f"MCP stdio server exited with code {g.process.returncode}"))
                 pending_at_arrival = tuple(g.pending)
                 remaining = chunk
                 while remaining or (eof and frame.total_bytes):
@@ -687,7 +697,7 @@ class StdioMCPClient(MCPClient):
                     part, remaining = remaining[:end], remaining[end:]
                     if part:
                         appended = await _append_frame_part(envelope, frame, part, pending_at_arrival)
-                        if g.stopping.done():
+                        if g.stopping.done() and g.final_frame is None:
                             return
                         if isinstance(appended, _FrameInvalidation):
                             self._stop(g, MCPTransportError("MCP stdio response exceeded its bounds"),
@@ -701,7 +711,9 @@ class StdioMCPClient(MCPClient):
                         frame.value = await envelope._parse_json()
                     except json.JSONDecodeError as exc:
                         malformed = MCPProtocolError(f"invalid MCP JSON: {exc.msg}")
-                    if (eof and asyncio.get_running_loop().time() >= g.stop_deadline) or (not eof and g.stopping.done()):
+                    if (eof and asyncio.get_running_loop().time() >= g.stop_deadline) or (
+                        not eof and g.stopping.done() and g.final_frame is None
+                    ):
                         return
                     overflow = self._charge_frame(g, frame)
                     if overflow:
@@ -709,12 +721,18 @@ class StdioMCPClient(MCPClient):
                                    default="restart", affected=overflow, outcome="limit")
                         return
                     if malformed is not None:
-                        self._fail_pending(g, _StoppedProtocol(str(malformed)) if eof else malformed)
+                        error = _StoppedProtocol(str(malformed)) if eof else malformed
+                        self._fail_pending(g, error)
+                        if not eof:
+                            self._stop(g, MCPTransportError(str(error)))
                     elif type(frame.value) is not dict:
-                        self._fail_pending(g, MCPProtocolError("MCP message must be an object"))
+                        error = MCPProtocolError("MCP message must be an object")
+                        self._fail_pending(g, error)
+                        if not eof:
+                            self._stop(g, MCPTransportError(str(error)))
                     if not eof:
                         await envelope.close()
-                        if g.stopping.done():
+                        if g.stopping.done() and g.final_frame is None:
                             return
                     if type(frame.value) is dict and (not eof or type(frame.value.get("id")) is int):
                         yield frame
@@ -722,6 +740,8 @@ class StdioMCPClient(MCPClient):
                         break
                     envelope = MCPCallEnvelope(self._limits, self._spill_store)
                     frame = _Frame()
+                if eof:
+                    return
         except Exception as exc:  # noqa: BLE001 - settle before disposing the frame
             if not g.stopping.done():
                 self._stop(g, MCPTransportError(f"MCP stdio reader failed: {_error_text(exc)}"))

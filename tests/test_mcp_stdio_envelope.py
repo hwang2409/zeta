@@ -149,9 +149,9 @@ async def _done(task, seconds=3):
     return task.result()
 
 
-async def _until(predicate, reason):
+async def _until(predicate, reason, seconds=4):
     now = asyncio.get_running_loop().time
-    deadline = now() + 4
+    deadline = now() + seconds
     while not predicate() and now() < deadline:
         # test-contract: latency observe real fd/reap completion with a bounded check.
         await asyncio.sleep(0.001)
@@ -507,7 +507,14 @@ async def test_stdio_terminal_settlement_ignores_held_worker(
             call = f.call("matched-line" if trigger == "complete-eof" else "malformed")
             await asyncio.wait_for(gate.entered.wait(), 10)
 
-            if trigger == "malformed-retry":
+            if trigger == "complete-eof":
+                await _until(
+                    lambda: f.client.protocol_version is None,
+                    "stdout EOF did not close admission",
+                    3,
+                )
+                gate.open()
+            else:
                 result = await _done(call)
                 assert "invalid MCP JSON" in result["content"][0]["text"]
                 call = f.call("echo")
@@ -792,6 +799,7 @@ async def _spill_case(f):
             assert f.stopped(), "terminal parse delayed transport teardown"
         gate.open()
         if not eof:
+            await _done(f.task(f.client.connect(), "reconnect after malformed frame"))
             assert (await _done(f.call("echo")))["content"][0]["text"] == "ok"
         return
     if case == "spill-eof-unmatched":
