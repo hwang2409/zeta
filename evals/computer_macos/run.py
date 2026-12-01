@@ -36,6 +36,9 @@ DEFAULT_MODEL = "gpt-5.6-luna"
 TRIAL_SECONDS = 480
 CLEANUP_SECONDS = 8
 SUITE_DOLLARS = 10
+QUIET_SECONDS = 60
+POLL_SECONDS = 5
+BUSY_SECONDS = 3600
 ROOT = Path(__file__).resolve().parents[2]
 POLICY = (
     '[computer]\nenabled = true\nkill_switch = true\ndefault_app_access = "deny"\n'
@@ -56,6 +59,28 @@ def desktop_lock(path: Path):
     finally:
         # Closing releases flock; unlinking would let another process lock a different inode.
         os.close(fd)
+
+
+class DesktopBusy(RuntimeError):
+    """Another process kept a Chrome for Testing window open past the suite's wait budget."""
+
+
+async def wait_for_quiet(backend, budget: float, *, settle: bool) -> float:
+    """Wait until no foreign browser window was seen for QUIET_SECONDS; return the seconds waited.
+
+    Without `settle`, a desktop that is quiet at the first look needs no wait.
+    """
+    start = time.monotonic()
+    seen = start if settle else None
+    while True:
+        now = time.monotonic()
+        if await backend.foreign_browser_windows():
+            seen = now
+        if seen is None or now - seen >= QUIET_SECONDS:
+            return now - start
+        if now - start >= budget:
+            raise DesktopBusy(f"desktop busy: a foreign Chrome for Testing window stayed open past {BUSY_SECONDS}s of waiting")
+        await asyncio.sleep(POLL_SECONDS)
 
 
 @contextmanager
@@ -186,7 +211,7 @@ async def _bounded(tasks, force_stop, *, deadline=None) -> tuple[list[str], bool
 
 
 async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
-    from .reset import SkipTask, TaskSafetyStop, UnsafeDesktop
+    from .reset import ForeignWindow, SkipTask, TaskSafetyStop, UnsafeDesktop
 
     task = TASKS[task_id]
     row = {"task": task_id, "trial": trial, "window_check": "not_checked", "success": False, "failure_reason": None, "wall_seconds": 0.0,
@@ -255,7 +280,7 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
             row["window_check"] = await backend.verify_windows()
             window_pending = False
             if row["window_check"] == "changed":
-                raise UnsafeDesktop("pre-existing app windows changed; stopping the suite")
+                raise backend.windows_changed("pre-existing app windows changed; stopping the suite")
         finally:
             if (pid := getattr(backend, "browser_terminated_pid", None)) is not None:
                 row["browser_terminated_pid"] = pid
@@ -275,7 +300,10 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
             except (SkipTask, UnsafeDesktop):
                 pass  # The trial already reports the setup error.
             finally:
-                await close_and_verify()
+                try:
+                    await close_and_verify()
+                except ForeignWindow:
+                    pass  # foreign_interrupted() marks the trial invalid below.
 
     async def close_runtime():
         if not execution.done():
@@ -339,7 +367,9 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
             raise asyncio.CancelledError
         if isinstance(getattr(backend, "unsafe", None), TaskSafetyStop):
             backend.unsafe = None
-        row["success"] = row["failure_reason"] is None
+        if not asyncio.current_task().cancelling() and await backend.foreign_interrupted():
+            row["invalid_reason"] = "foreign window"
+        row["success"] = row["failure_reason"] is None and "invalid_reason" not in row
     return row
 
 
@@ -379,23 +409,32 @@ async def suite(args, lane: Path, output: Path) -> dict:
                     await backend.preflight(hello)
                     deadline = time.monotonic() + len(task_ids) * args.trials * (TRIAL_SECONDS + CLEANUP_SECONDS)
                     cost = 0.0
+                    busy_left = BUSY_SECONDS
                     for task_id in task_ids:
                         for trial in range(1, args.trials + 1):
-                            backend.cleanup_deadline = None
-                            remaining = deadline - time.monotonic()
-                            if remaining <= 0 or cost >= SUITE_DOLLARS:
-                                raise RuntimeError("suite reached its time or estimated spend limit; ask before continuing")
-                            provider, model = await asyncio.to_thread(
-                                build_backend, args.provider, args.model, home=home, require_credentials=True,
-                            )
-                            if args.provider != provider.provider or args.model != model:
-                                raise RuntimeError(f"provider/model resolved to {provider.provider}/{model}, not requested pair")
-                            with TemporaryDirectory(dir=root, prefix="trial-") as workspace:
-                                async with asyncio.timeout(remaining):
-                                    row = await run_trial(task_id, trial, provider, backend, Path(workspace), home, result["trials"])
-                            cost += row["estimated_cost_usd"] or 0
-                            atomic_json(output, result)
-                            print(f"{task_id} {trial}/{args.trials}: {'pass' if row['success'] else row['failure_reason']}", flush=True)
+                            # A foreign browser window spoils a trial without making it unsafe: wait, retry once.
+                            for retry in (False, True):
+                                backend.cleanup_deadline = None
+                                waited = await wait_for_quiet(backend, busy_left, settle=retry)
+                                busy_left -= waited
+                                deadline += waited + (TRIAL_SECONDS + CLEANUP_SECONDS) * retry
+                                remaining = deadline - time.monotonic()
+                                if remaining <= 0 or cost >= SUITE_DOLLARS:
+                                    raise RuntimeError("suite reached its time or estimated spend limit; ask before continuing")
+                                provider, model = await asyncio.to_thread(
+                                    build_backend, args.provider, args.model, home=home, require_credentials=True,
+                                )
+                                if args.provider != provider.provider or args.model != model:
+                                    raise RuntimeError(f"provider/model resolved to {provider.provider}/{model}, not requested pair")
+                                with TemporaryDirectory(dir=root, prefix="trial-") as workspace:
+                                    async with asyncio.timeout(remaining):
+                                        row = await run_trial(task_id, trial, provider, backend, Path(workspace), home, result["trials"])
+                                cost += row["estimated_cost_usd"] or 0
+                                atomic_json(output, result)
+                                outcome = "pass" if row["success"] else f"invalid ({row['invalid_reason']})" if "invalid_reason" in row else row["failure_reason"]
+                                print(f"{task_id} {trial}/{args.trials}: {outcome}", flush=True)
+                                if "invalid_reason" not in row:
+                                    break
                 finally:
                     errors, interrupted = await _bounded(
                         {"helper shutdown": asyncio.to_thread(backend.close)}, backend.force_stop,
@@ -410,6 +449,8 @@ async def suite(args, lane: Path, output: Path) -> dict:
             result["failure_reason"] = "cancelled"
             raise
         except Exception as exc:
+            if isinstance(exc, DesktopBusy):
+                result["status"] = "desktop busy"
             result["failure_reason"] = str(exc) or type(exc).__name__
             raise
         finally:
@@ -472,7 +513,7 @@ def main() -> None:
         cli.exit(130, "eval cancelled\n")
     except (RuntimeError, OSError, ValueError) as exc:
         cli.exit(2, f"eval: {exc}\n")
-    if not all(row["success"] or row.get("skip_reason") for row in result["trials"]):
+    if not all(row["success"] or row.get("skip_reason") or row.get("invalid_reason") for row in result["trials"]):
         cli.exit(1, "one or more trials failed grading or execution\n")
 
 

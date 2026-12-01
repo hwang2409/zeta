@@ -23,6 +23,10 @@ class TaskSafetyStop(UnsafeDesktop):
     """Stop this trial; continue only after cleanup and fresh preflight."""
 
 
+class ForeignWindow(TaskSafetyStop):
+    """Only another process's Chrome for Testing window changed; the trial is invalid, not unsafe."""
+
+
 class SkipTask(RuntimeError):
     """This app cannot open a dedicated fixture window under current policy."""
 
@@ -53,6 +57,8 @@ class Desktop(MacBackend):
         self.browser_terminated_pid: int | None = None
         self.refused_shortcuts: list[str] = []
         self.window_changes: list[dict] = []
+        self.own_browser_pids: set[int] = set()
+        self.frontmost_refused = False
         super().__init__([*argv, "--confine-to-window"], preserve_on_cancel=True)
 
     async def _call(self, op: str, **args: object) -> dict:
@@ -63,6 +69,8 @@ class Desktop(MacBackend):
         except ComputerError as exc:
             if exc.code == "action_refused" and op == "key":
                 self.refused_shortcuts.append(str(args.get("combo", ""))[:80])
+            if exc.code == "action_refused" and "claimed window is not frontmost" in exc.message:
+                self.frontmost_refused = True
             if ((exc.code == "settle_unavailable" and op in {"fingerprint", "settle"})
                     or (op == "ax_action" and (exc.code == "stale_element" or exc.completed))):
                 raise
@@ -143,7 +151,38 @@ class Desktop(MacBackend):
             if isinstance(exc, TimeoutError):
                 raise UnsafeDesktop("isolated Chrome for Testing launch exceeded its deadline") from exc
             raise
+        self.own_browser_pids.add(self.browser.pid)
         return self.browser.pid
+
+    def _foreign_changes_only(self) -> bool:
+        """The one classifier: only another process's Chrome for Testing windows appeared or moved."""
+        return bool(self.window_changes) and all(
+            change.get("bundle_id") == BROWSER and change.get("pid") not in self.own_browser_pids
+            and change.get("change") != "removed" for change in self.window_changes
+        )
+
+    def windows_changed(self, message: str) -> UnsafeDesktop:
+        """A foreign browser window spoils the trial; any other change stops the suite."""
+        return ForeignWindow(f"foreign window: {message}") if self._foreign_changes_only() else UnsafeDesktop(message)
+
+    async def foreign_browser_windows(self) -> bool:
+        """Read-only window-list probe between trials; never acts on the windows it sees."""
+        # Prepare snapshots every Chrome for Testing user window; the harness's own browser is closed by now.
+        try:
+            reply = await self._call(
+                "confine_prepare", bundle=BROWSER, fixture_target="http://127.0.0.1:1/",
+                require_no_windows=True, keys=[], texts=[], inset=[0, 0],
+            )
+        finally:
+            await self._call("confine_verify", finish=True)
+        return reply["has_windows"]
+
+    async def foreign_interrupted(self) -> bool:
+        """Whether only a foreign browser window disturbed the finished trial."""
+        refused, self.frontmost_refused = self.frontmost_refused, False
+        if self.window_changes:
+            return self._foreign_changes_only()
+        return refused and await self.foreign_browser_windows()
 
     def _window_check(self, reply: dict) -> str | None:
         if reply.get("window_check") == "changed":
@@ -166,7 +205,7 @@ class Desktop(MacBackend):
             raise SkipTask(f"close your {task.app} windows or remove --require-no-existing-windows")
         launch = await self._call("confine_launch", target=target)
         if self._window_check(launch) == "changed":
-            raise UnsafeDesktop("pre-existing windows changed before fixture launch")
+            raise self.windows_changed("pre-existing windows changed before fixture launch")
         method = launch["launch"]
         claim_args = {}
         if method == "isolated-browser":
@@ -182,7 +221,7 @@ class Desktop(MacBackend):
                     claim = await self._call("confine_claim", **claim_args)
                     if claim["claimed"]:
                         if self._window_check(await self._call("confine_verify")) != "unchanged":
-                            raise UnsafeDesktop("pre-existing windows changed during fixture launch")
+                            raise self.windows_changed("pre-existing windows changed during fixture launch")
                         return method
                     if "new_windows" in claim:
                         diagnostics = f"no matching AX window; new windows={claim['new_windows']}"
