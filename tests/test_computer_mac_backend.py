@@ -56,7 +56,7 @@ async def test_repeated_cancellation_drains_one_cleanup_and_restarts() -> None:
 
         def request(self, op: str, **_args: object) -> dict:
             if op == "hello":
-                return {"screen_recording": True, "accessibility": True}
+                return {"screen_recording": True, "accessibility": True, "kill_switch": True}
             self.request_started.set()
             self.release.wait(10)
             return {}
@@ -208,6 +208,8 @@ async def test_helper_error_maps_to_computer_error() -> None:
 class _RefusingBackend:
     """A backend whose click is refused, to check the tool's per-action message."""
 
+    kill_switch_available = True
+
     async def screenshot(self, display: int | None = None) -> ScreenFrame:
         raise AssertionError("not called")
 
@@ -288,7 +290,7 @@ async def test_missing_grant_refuses_before_input_and_shows_guidance(
 
 
 @pytest.mark.asyncio
-async def test_hello_cached_and_kill_switch_warning_reaches_both_surfaces(
+async def test_first_receipt_warns_before_late_kill_switch_stderr(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ops = tmp_path / "ops"
@@ -310,6 +312,6 @@ async def test_hello_cached_and_kill_switch_warning_reaches_both_surfaces(
     assert result["isError"] is again["isError"] is False
     tui, wire = _receipt(call, result)
     for text in (tui, wire.decode()):
-        assert "kill switch unavailable" in text
+        assert "kill switch unavailable" in text, "first receipt must not depend on stderr arriving"
         assert "ctrl+opt+cmd+esc" not in text
     assert ops.read_text().splitlines() == ["hello", "state", "cursor_position", "state", "cursor_position"]

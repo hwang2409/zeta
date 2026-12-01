@@ -24,7 +24,9 @@ def make_client(timeout: float = 5.0) -> HelperClient:
 def test_hello_round_trip() -> None:
     with make_client() as client:
         reply = client.request("hello")
-    assert reply == {"version": "fake", "screen_recording": True, "accessibility": True}
+    assert reply == {
+        "version": "fake", "screen_recording": True, "accessibility": True, "kill_switch": True,
+    }
 
 
 def test_sequential_requests_match_ids() -> None:

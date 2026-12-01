@@ -56,6 +56,11 @@ class ScreenState:
 class ComputerBackend(Protocol):
     """Capture and input on one desktop. Coordinates are backend points."""
 
+    @property
+    def kill_switch_available(self) -> bool | None:
+        """Whether the backend confirmed the kill shortcut; None means not checked."""
+        ...
+
     async def screenshot(self, display: int | None = None) -> ScreenFrame: ...
 
     async def move(self, x: int, y: int) -> None: ...

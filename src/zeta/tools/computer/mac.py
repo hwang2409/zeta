@@ -51,6 +51,16 @@ def make_mac_backend(config: ComputerUseConfig | None = None) -> MacBackend | No
     return MacBackend([str(path)])
 
 
+def _missing_grants(reply: dict) -> list[str]:
+    grants = {
+        "screen_recording": "Screen & System Audio Recording",
+        "accessibility": "Accessibility",
+    }
+    if any(type(reply.get(key)) is not bool for key in grants):
+        raise HelperProtocolError("invalid permission flags in helper hello")
+    return [name for key, name in grants.items() if not reply[key]]
+
+
 class MacBackend:
     """Implements :class:`ComputerBackend` by talking to the Swift helper."""
 
@@ -59,6 +69,7 @@ class MacBackend:
         self._binary = Path(argv[0]).resolve()
         self._spawn: asyncio.Task[None] | None = None
         self._hello: dict | None = None
+        self._kill_switch_available: bool | None = None
         self._start_lock = asyncio.Lock()
         self._cleanup_task: asyncio.Task[None] | None = None
 
@@ -71,13 +82,8 @@ class MacBackend:
                     self._spawn = asyncio.create_task(asyncio.to_thread(self._client.start))
                 await asyncio.shield(self._spawn)
                 reply = await asyncio.to_thread(self._client.request, "hello")
-                grants = {
-                    "screen_recording": "Screen & System Audio Recording",
-                    "accessibility": "Accessibility",
-                }
-                if any(type(reply.get(key)) is not bool for key in grants):
-                    raise HelperProtocolError("invalid permission flags in helper hello")
-                missing = [name for key, name in grants.items() if not reply[key]]
+                missing = _missing_grants(reply)
+                self._kill_switch_available = reply.get("kill_switch") is True
                 if missing:
                     settings = "; ".join(f"System Settings > Privacy & Security > {name}" for name in missing)
                     raise ComputerError(
@@ -91,8 +97,8 @@ class MacBackend:
             return self._hello
 
     @property
-    def kill_switch_unavailable(self) -> bool:
-        return self._client.kill_switch_unavailable
+    def kill_switch_available(self) -> bool | None:
+        return self._kill_switch_available
 
     async def _call(self, op: str, **args: object) -> dict:
         try:
@@ -136,6 +142,7 @@ class MacBackend:
         finally:
             self._spawn = None
             self._hello = None
+            self._kill_switch_available = None
 
     async def screenshot(self, display: int | None = None) -> ScreenFrame:
         args = {} if display is None else {"display": display}
@@ -193,3 +200,4 @@ class MacBackend:
         self._client.close()
         self._spawn = None
         self._hello = None
+        self._kill_switch_available = None

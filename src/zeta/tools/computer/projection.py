@@ -43,11 +43,7 @@ def computer_state(
         control = "idle"
 
     projected = {"action": action, "control": control}
-    shortcut = (
-        KILL_SHORTCUT
-        if running
-        else _optional_text(state.get("kill_switch"), _MAX_SHORTCUT)
-    )
+    shortcut = None if running else _optional_text(state.get("kill_switch"), _MAX_SHORTCUT)
     bundle = _optional_text(state.get("frontmost_bundle_id"), _MAX_BUNDLE_ID)
     if not running and state.get("kill_switch_unavailable") is True:
         projected["warning"] = KILL_SWITCH_WARNING

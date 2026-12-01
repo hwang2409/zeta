@@ -26,12 +26,11 @@ from typing import BinaryIO, Self
 DEFAULT_TIMEOUT = 10.0
 _READ_CHUNK = 65536
 _STDERR_LIMIT = 4096
-_KILL_SWITCH_UNAVAILABLE = b"kill switch unavailable"
 _logger = logging.getLogger(__name__)
 
 
 class _Stderr:
-    """Drain continuously, retaining only a tail and the sticky startup warning."""
+    """Drain continuously, retaining only a tail."""
 
     def __init__(self, pipe: BinaryIO) -> None:
         self._pipe = pipe
@@ -39,12 +38,11 @@ class _Stderr:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._tail = b""
-        self._kill_switch_unavailable = False
         os.set_blocking(self._fd, False)
         self._reader = threading.Thread(target=self._read, name="computer-helper-stderr", daemon=True)
         self._reader.start()
 
-    def drain(self) -> bool:
+    def _drain(self) -> bool:
         with self._lock:
             try:
                 chunk = os.read(self._fd, _READ_CHUNK)
@@ -52,24 +50,18 @@ class _Stderr:
                 return True
             if not chunk:
                 return False
-            text = self._tail + chunk
-            self._kill_switch_unavailable |= _KILL_SWITCH_UNAVAILABLE in text
-            self._tail = text[-_STDERR_LIMIT:]
+            self._tail = (self._tail + chunk)[-_STDERR_LIMIT:]
             return True
 
     def _read(self) -> None:
         with selectors.DefaultSelector() as sel:
             sel.register(self._fd, selectors.EVENT_READ)
             while not self._stop.is_set():
-                if sel.select(0.1) and not self.drain():
+                if sel.select(0.1) and not self._drain():
                     break
 
-    @property
-    def kill_switch_unavailable(self) -> bool:
-        return self._kill_switch_unavailable
-
     def log_tail(self) -> str:
-        self.drain()
+        self._drain()
         with self._lock:
             decoded = self._tail.decode("utf-8", errors="replace")
         tail = "".join(c for c in decoded if c.isprintable() or c in "\n\t").strip()
@@ -174,10 +166,6 @@ class HelperClient:
         self._buf = b""
         self._proc = None
 
-    @property
-    def kill_switch_unavailable(self) -> bool:
-        return self._stderr is not None and self._stderr.kill_switch_unavailable
-
     def __enter__(self) -> Self:
         self.start()
         return self
@@ -199,11 +187,7 @@ class HelperClient:
             request_id = self._next_id
             self._next_id += 1
             self._write({"id": request_id, "op": op, **args}, deadline)
-            response = self._parse_response(self._read_line(deadline), request_id)
-            if self._stderr is not None:
-                # Observe stderr written before the reply, even if the reader is behind.
-                self._stderr.drain()
-            return response
+            return self._parse_response(self._read_line(deadline), request_id)
         except _HelperFailure as exc:
             if isinstance(exc, HelperTimeout):
                 self._kill()

@@ -14,7 +14,6 @@ from ...protocol.types import StructuredToolResult
 from .._results import text_block
 from ..registry import ToolRegistry
 from .backend import Button, ComputerBackend, ComputerError, Modifiers, ScreenState
-from .mac import MacBackend
 from .projection import KILL_SHORTCUT, KILL_SWITCH_WARNING
 from .scaling import (
     OutOfBounds,
@@ -262,17 +261,17 @@ def _result(
     screenshot: bool = False,
     error: bool = True,
     diagnostic: str | None = None,
-    kill_switch_unavailable: bool = False,
+    kill_switch_available: bool | None = None,
 ) -> StructuredToolResult:
     computer: dict[str, Any] = {
         "action": action, "control": control,
-        "kill_switch": None if kill_switch_unavailable else KILL_SHORTCUT,
+        "kill_switch": KILL_SHORTCUT if kill_switch_available is True else None,
         "frontmost_bundle_id": state.frontmost_bundle_id if state else None,
         "has_screenshot": screenshot,
     }
     if diagnostic is not None:
         computer["helper_diagnostic"] = diagnostic
-    if kill_switch_unavailable:
+    if kill_switch_available is False:
         computer["kill_switch_unavailable"] = True
     structured_content: dict[str, Any] = {"computer": computer}
     if structured:
@@ -343,8 +342,8 @@ async def run_action(registry: ToolRegistry, raw_action: object, args: dict[str,
         content = [text_block(f"{prefix}: {exc}")]
         error = not completed
 
-    kill_switch_unavailable = isinstance(backend, MacBackend) and backend.kill_switch_unavailable
-    if kill_switch_unavailable:
+    kill_switch_available = backend.kill_switch_available if backend is not None else None
+    if kill_switch_available is False:
         content.append(text_block(KILL_SWITCH_WARNING))
     return _result(
         action,
@@ -355,7 +354,7 @@ async def run_action(registry: ToolRegistry, raw_action: object, args: dict[str,
         screenshot=screenshot,
         error=error,
         diagnostic=diagnostic,
-        kill_switch_unavailable=kill_switch_unavailable,
+        kill_switch_available=kill_switch_available,
     )
 
 
