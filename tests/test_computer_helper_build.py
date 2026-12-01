@@ -57,6 +57,11 @@ def test_indicator_lifecycle_and_interruptible_steps_are_present() -> None:
     assert 'runInterruptibleSteps(Array(text)' in source
 
 
+def test_visual_probe_cannot_fall_back_to_the_display() -> None:
+    source = (HELPER_SOURCE.parent / "VisualSettle.swift").read_text()
+    assert "SCContentFilter(display:" not in source, "visual probes must not capture composite or fallback display pixels"
+
+
 def test_helper_builds_and_answers_hello() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         subprocess.run(
@@ -66,6 +71,9 @@ def test_helper_builds_and_answers_hello() -> None:
         assert binary.exists() and binary.stat().st_mode & 0o111
         output = subprocess.check_output([str(binary), "--selftest-ax-snapshot"], text=True, timeout=15)
         assert output.strip() == "AX snapshot self-test ok"
+
+        output = subprocess.check_output([str(binary), "--selftest-visual-settle"], text=True, timeout=15)
+        assert output.strip() == "visual settle self-test ok"
 
         with HelperClient([str(binary)], timeout=15.0) as client:
             reply = client.request("hello")

@@ -61,6 +61,11 @@ def main():
             else:
                 respond({"id": rid, "ok": True, "png_b64": base64.b64encode(_PNG_1x1).decode(),
                          "width": 1, "height": 1, "scale": 2.0, "origin_x": 0, "origin_y": 0})
+        elif op == "fingerprint":
+            respond({"id": rid, "ok": True, "token": rid})
+        elif op == "settle":
+            respond({"id": rid, "ok": True, "elapsed_ms": 0, "samples": 1,
+                     "changed": "token" in req, "timed_out": "token" not in req})
         elif op in ("move", "click", "mouse_down", "mouse_up", "drag", "type", "key", "scroll"):
             respond({"id": rid, "ok": True})
         elif op == "echo":

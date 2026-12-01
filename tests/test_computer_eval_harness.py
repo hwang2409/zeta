@@ -660,6 +660,8 @@ async def test_helper_refusal_reaches_agent_tool_result(monkeypatch, tmp_path, c
             return dict.fromkeys(("screen_recording", "accessibility", "kill_switch"), True)
         if op == "state":
             return {"locked": False, "secure_input": False, "frontmost_bundle_id": BROWSER}
+        if op == "fingerprint":
+            return {"token": 1}
         assert op == "key"
         raise HelperError(code, "test refusal")
 

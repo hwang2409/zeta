@@ -28,7 +28,15 @@ from zeta.skills import SkillCatalog
 from zeta.skills.agent_catalog import AgentCatalog
 from zeta.tools import ToolRegistry
 from zeta.tools.computer import mac as mac_module
-from zeta.tools.computer.backend import Button, ComputerError, ScreenFrame, ScreenState
+from zeta.tools.computer.backend import (
+    Button,
+    ComputerError,
+    Modifiers,
+    ScreenFrame,
+    ScreenState,
+    SettleOutcome,
+)
+from zeta.tools.computer.fake import FakeBackend
 from zeta.tools.computer.mac import MacBackend
 from zeta.tools.computer.scaling import ScreenGeometry
 from zeta.tui.app import _status_card_lines
@@ -42,7 +50,8 @@ def make_backend() -> MacBackend:
 
 
 @pytest.mark.asyncio
-async def test_repeated_cancellation_drains_one_cleanup_and_restarts() -> None:
+@pytest.mark.parametrize("visual", [False, True])
+async def test_repeated_cancellation_drains_one_cleanup_and_restarts(visual: bool) -> None:
     class FakeClient:
         def __init__(self) -> None:
             self.release = threading.Event()
@@ -57,6 +66,9 @@ async def test_repeated_cancellation_drains_one_cleanup_and_restarts() -> None:
         def request(self, op: str, **_args: object) -> dict:
             if op == "hello":
                 return {"screen_recording": True, "accessibility": True, "kill_switch": True}
+            if op == "settle":
+                assert _args["timeout"] == pytest.approx(0.4)
+                assert type(_args["deadline_ns"]) is int
             self.request_started.set()
             self.release.wait(10)
             return {}
@@ -71,7 +83,8 @@ async def test_repeated_cancellation_drains_one_cleanup_and_restarts() -> None:
     client = FakeClient()
     backend = make_backend()
     backend._client = client  # type: ignore[assignment]
-    call = asyncio.create_task(backend._call("move", x=1, y=2))
+    dispatch = backend.settle("dev.zeta.fake", duration=0.25) if visual else backend.move(1, 2)
+    call = asyncio.create_task(dispatch)
     await asyncio.wait_for(asyncio.to_thread(client.request_started.wait, 10), 10)
     call.cancel()
     call.cancel()
@@ -205,19 +218,14 @@ async def test_helper_error_maps_to_computer_error() -> None:
     assert excinfo.value.code == "secure_input"
 
 
-class _RefusingBackend:
+class _RefusingBackend(FakeBackend):
     """A backend whose click is refused, to check the tool's per-action message."""
-
-    kill_switch_available = True
 
     async def screenshot(self, display: int | None = None) -> ScreenFrame:
         raise AssertionError("not called")
 
-    async def click(self, x: int, y: int, button: Button, count: int, modifiers: tuple[str, ...] = ()) -> None:
+    async def click(self, x: int, y: int, button: Button, count: int, modifiers: Modifiers = ()) -> None:
         raise ComputerError("locked", "screen is locked")
-
-    async def state(self) -> ScreenState:
-        return ScreenState(False, False, "com.example.app")
 
 
 @pytest.mark.asyncio
@@ -254,6 +262,67 @@ def _receipt(call: ToolCall, result: dict) -> tuple[str, bytes]:
     Console(file=out, width=140, force_terminal=False).print(render_event(event))
     wire = FrameCodec().notification(EventDescriptor.TOOL_END, "session", **tool_end(event))
     return out.getvalue(), wire
+
+
+@pytest.mark.asyncio
+async def test_settle_evidence_renders_in_tui_and_serve(tmp_path: Path) -> None:
+    class UnchangedBackend(FakeBackend):
+        async def settle(self, bundle, *, token=None, duration=0.75):
+            return SettleOutcome(230, 3, False, False)
+
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty(), computer=ComputerUseConfig(
+        enabled=True, default_app_access="allow",
+    ))
+    registry.computer_backend = UnchangedBackend()
+    call = ToolCall("verify", "computer", {"action": "type", "text": "private fixture input"})
+    try:
+        result = await registry.execute(call)
+    finally:
+        await registry.close()
+
+    tui, wire = _receipt(call, result)
+    assert "settle 230 ms, 3 probes" in tui
+    assert "no visible change" in tui
+    assert b'"settle":{"elapsed_ms":230,"samples":3,"changed":false,"timed_out":false}' in wire
+    assert b"private fixture input" not in wire
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unavailable_at", ["fingerprint", "settle"])
+async def test_unverified_window_skips_settle_without_retrying_input(tmp_path: Path, unavailable_at: str) -> None:
+    ops = []
+
+    class UnverifiedBackend(FakeBackend):
+        async def fingerprint(self, bundle):
+            ops.append("fingerprint")
+            if unavailable_at == "fingerprint":
+                raise ComputerError("settle_unavailable", "settle unavailable")
+            return 1
+
+        async def settle(self, bundle, *, token=None, duration=0.75):
+            ops.append("settle")
+            raise ComputerError("settle_unavailable", "settle unavailable")
+
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty(), computer=ComputerUseConfig(
+        enabled=True, default_app_access="allow",
+    ))
+    backend = registry.computer_backend = UnverifiedBackend()
+    call = ToolCall("skip", "computer", {"action": "type", "text": "fixture"})
+    try:
+        result = await registry.execute(call)
+    finally:
+        await registry.close()
+
+    assert not result["isError"], "missing probe identity must not fail the input"
+    assert [action for action in backend.actions if action[0] != "state"] == [
+        ("type_text", "fixture"), ("screenshot", None),
+    ], "missing probe identity must neither skip nor retry the input or final capture"
+    assert ops == (["fingerprint"] if unavailable_at == "fingerprint" else ["fingerprint", "settle"])
+    assert result["content"][-1]["text"] == "settle unavailable"
+    assert "settle" not in result["structuredContent"]["computer"]
+    tui, wire = _receipt(call, result)
+    assert "settle unavailable" in tui
+    assert b'"settle_unavailable":true' in wire
 
 
 @pytest.mark.asyncio

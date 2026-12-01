@@ -453,6 +453,8 @@ for line in sys.stdin:
         reply = {"ok": True, "accessibility": True, "screen_recording": True, "kill_switch": True}
     elif req["op"] == "state":
         reply = {"ok": True, "frontmost_bundle_id": "dev.zeta.fake", "locked": False, "secure_input": False}
+    elif req["op"] == "fingerprint":
+        reply = {"ok": True, "token": 1}
     elif req["op"] == "ax_action":
         reply = {"ok": False, "error": {"code": sys.argv[1], "message": sys.argv[2], "completed": True}}
     else:

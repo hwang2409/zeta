@@ -13,7 +13,7 @@ from rich.text import Text
 
 from ...core.context_parts.code_audit import code_projection
 from ...protocol.types import StreamEvent, ToolCall, flatten_tool_content
-from ...tools.computer.projection import computer_state
+from ...tools.computer.projection import ComputerProjection, computer_state
 from .. import theme
 from .base import (
     header_with_status,
@@ -108,6 +108,19 @@ def read_header(call: ToolCall, content: str, result: Any | None) -> Text:
     )
 
 
+def _settle_labels(state: ComputerProjection) -> list[str]:
+    parts = []
+    if state.get("settle_unavailable"):
+        parts.append("settle unavailable")
+    if settle := state.get("settle"):
+        parts.append(f"settle {settle['elapsed_ms']} ms, {settle['samples']} probes")
+        if settle["timed_out"]:
+            parts.append("settle timed out")
+        if settle["samples"] and not settle["changed"]:
+            parts.append("no visible change")
+    return parts
+
+
 @register_tool_card("computer")
 def computer_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     call = event.tool_call
@@ -144,6 +157,7 @@ def computer_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     if element_id := state.get("element_id"):
         generation, index = element_id.split(":")
         parts.append(f"element {generation[:8]}:{index}")
+    parts.extend(_settle_labels(state))
     shortcut = state.get("kill_switch")
     if shortcut:
         parts.append(f"kill {shortcut}")
