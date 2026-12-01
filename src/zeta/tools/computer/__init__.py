@@ -249,10 +249,26 @@ def _type_text(registry: ToolRegistry, backend: ComputerBackend, args: dict[str,
     return partial(backend.type_text, text)
 
 
-def _key(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any], state: ScreenState) -> _Dispatch:
+def _key_combo(args: dict[str, Any]) -> str:
     text = args.get("text")
     if type(text) is not str or not text:
         raise _BadAction("key requires a nonempty key combo in text")
+    modifiers = _modifiers(args)
+    if any(name.lower() not in _MODIFIER_NAMES for name in modifiers):
+        raise _BadAction("unknown modifier")
+    parts = [*modifiers, *(_KEY_ALIASES.get(part.lower(), part) for part in text.split("+") if part)]
+    lowered = [part.lower() for part in parts]
+    named = [part for part in lowered if part in _MODIFIER_NAMES]
+    if len(named) != len(set(named)):
+        raise _BadAction("duplicate modifier")
+    keys = set(lowered) - _MODIFIER_NAMES
+    if not keys or not keys <= _KEY_NAMES:
+        raise _BadAction("invalid key combo")
+    return "+".join(parts)
+
+
+def _key(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any], state: ScreenState) -> _Dispatch:
+    combo = _key_combo(args)
     repeat = args.get("repeat", 1)
     if type(repeat) is not int or not 1 <= repeat <= 100:
         raise _BadAction("repeat must be an integer from 1 to 100")
@@ -260,7 +276,7 @@ def _key(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any],
     release = args.get("release", False)
     if type(hold) is not bool or type(release) is not bool or hold and release:
         raise _BadAction("hold and release must be exclusive boolean flags")
-    return partial(backend.key, text, repeat, hold, release)
+    return partial(backend.key, combo, repeat, hold, release)
 
 
 def _scroll(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any], state: ScreenState) -> _Dispatch:
@@ -333,7 +349,7 @@ _BATCH_FIELDS = {
     "mouse_move": ("coordinate",),
     "left_click_drag": ("coordinate", "start_coordinate", "path"),
     "type": ("text",),
-    "key": ("text", "repeat", "hold", "release"),
+    "key": ("text", "modifiers", "repeat", "hold", "release"),
     "scroll": (*_CLICK_FIELDS, "scroll_direction", "scroll_amount"),
     "wait": ("duration", "until"),
 }
@@ -342,6 +358,8 @@ BATCH_ACTIONS = frozenset(_BATCH_FIELDS)
 _KEY_NAMES = frozenset("abcdefghijklmnopqrstuvwxyz0123456789=-][\';\\,/.`") | frozenset(
     ["return", "enter", "tab", "space", "delete", "backspace", "escape", "esc", "forwarddelete", "fdelete", "left", "right", "down", "up", "home", "end", "pageup", "pagedown"]
 ) | {f"f{i}" for i in range(1, 13)}
+# Models often name arrows the DOM way (ARROWRIGHT); the helper knows only left/right/up/down.
+_KEY_ALIASES = {"arrowleft": "left", "arrowright": "right", "arrowup": "up", "arrowdown": "down"}
 _MODIFIER_NAMES = frozenset(["cmd", "command", "meta", "super", "shift", "ctrl", "control", "opt", "option", "alt", "fn", "function"])
 
 
@@ -362,10 +380,6 @@ def _prepare_batch(registry: ToolRegistry, backend: ComputerBackend, args: dict[
                 raise _BadAction("unknown modifier")
             if isinstance(text := member.get("text"), str):
                 text.encode("utf-8")
-                if action == "key":
-                    parts = set(text.lower().split("+")) - {""} - _MODIFIER_NAMES
-                    if not parts or not parts <= _KEY_NAMES:
-                        raise _BadAction("invalid key combo")
             prepared.append((action, _INPUT_ACTIONS[action](registry, backend, member, state)))
         except ValueError as exc:
             raise _BadAction(f"batch member {index + 1} ({action}): {exc}") from exc
