@@ -37,7 +37,10 @@ from zeta.server.protocol import EventDescriptor, FrameCodec
 from zeta.server.session_replay.in_flight import InFlightReply
 from zeta.skills import SkillCatalog
 from zeta.tools import ToolRegistry
+from zeta.tools.computer.backend import AccessibilitySnapshot
+from zeta.tools.computer.fake import FakeBackend
 from zeta.tools.computer.mac import MacBackend
+from zeta.tools.computer.projection import computer_state
 from zeta.tui.render import render_event
 
 
@@ -305,6 +308,43 @@ def test_computer_history_matches_live_state_and_stubs_images(action: str) -> No
         Console(file=output, width=80, force_terminal=False).print(render_event(event))
         assert "observe · idle · AX: 3 elements (partial)" in output.getvalue()
         assert "private result" not in output.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_read_text_counts_reach_tui_and_serve_without_document_text(tmp_path) -> None:
+    backend = FakeBackend(snapshot=AccessibilitySnapshot([{"id": "", "role": "AXTextArea", "value": "DOC-private\nline two"}]))
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty(),
+                            computer=ComputerUseConfig(enabled=True, default_app_access="allow"))
+    registry.computer_backend = backend
+    try:
+        observation = await registry.execute(ToolCall("obs", "computer", {"action": "observe"}))
+        element_id = observation["content"][-1]["text"].splitlines()[1].split()[0]
+        call = ToolCall("read", "computer", {"action": "read_text", "element_id": element_id})
+        result = validated_tool_result(await registry.execute(call), call.id)
+    finally:
+        await registry.close()
+    event = StreamEvent(StreamEventType.TOOL_EXECUTION_END, tool_call=call, tool_result=result)
+    expected = {
+        "action": "read_text", "control": "idle", "kill_switch": "ctrl+opt+cmd+esc", "frontmost_bundle_id": "com.example.app",
+        "text_lines": [1, 2, 2], "text_chars": 20, "text_complete": True, "element_id": element_id,
+    }
+    live = _wire(event, start=False)
+    assert live["computer"] == expected
+    durable = ComputerScreenshotRetention().durable(result)
+    entry = SimpleNamespace(id="entry", type="message", data={"message": {
+        "role": "tool", "content": [{"type": "tool_use", "tool_call": call.to_dict()}], "tool_result": durable.to_dict(),
+    }})
+    rows = _history_entry_rows(entry, {}, {}, include_delivery_id=False, fidelity=True, content_read=False, approval_origin=False)
+    # History carries the element id in the call arguments, as for element actions.
+    assert rows[0]["tool_result"]["structured_content"] == {"computer": {k: v for k, v in expected.items() if k != "element_id"}}
+    output = StringIO()
+    Console(file=output, width=120, force_terminal=False).print(render_event(event))
+    assert f"read_text · idle · read lines 1-2 of 2 · element {element_id[:8]}:1" in output.getvalue()
+    assert "DOC-private" in result.content
+    assert "DOC-private" not in json.dumps([live, rows]) + output.getvalue()
+    for bad in ({"text_lines": [2, 1, 2]}, {"text_lines": [1, 1, 1], "text_chars": 0}, {"text_chars": 262_145}, {"text_complete": "yes"}):
+        state = {**result.structured_content["computer"], **bad}
+        assert "text_lines" not in computer_state("computer", call.arguments, {"computer": state}, running=False)
 
 
 @pytest.mark.asyncio

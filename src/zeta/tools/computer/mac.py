@@ -24,6 +24,7 @@ from pathlib import Path
 from ...config.settings import ComputerUseConfig
 from .backend import (
     AUTOMATIC_SETTLE_S,
+    MAX_READ_TEXT_BYTES,
     MAX_SETTLE_SAMPLES,
     AccessibilitySnapshot,
     Button,
@@ -208,6 +209,16 @@ class MacBackend:
         self, action: ElementAction, element_id: str, frontmost_bundle_id: str, text: str | None = None,
     ) -> None:
         await self._call("ax_action", action=action, element_id=element_id, frontmost_bundle_id=frontmost_bundle_id, text=text)
+
+    async def read_text(self, element_id: str, frontmost_bundle_id: str) -> str:
+        reply = await self._call("ax_read", element_id=element_id, frontmost_bundle_id=frontmost_bundle_id)
+        text = reply.get("text")
+        try:
+            if isinstance(text, str) and len(text.encode("utf-8")) <= MAX_READ_TEXT_BYTES:
+                return text
+        except UnicodeEncodeError:
+            pass  # a lone surrogate from the JSON line is not text the model can use
+        raise ComputerError("internal", "invalid AX text reply")
 
     async def move(self, x: int, y: int) -> None:
         await self._call("move", x=x, y=y)

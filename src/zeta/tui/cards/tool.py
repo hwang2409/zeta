@@ -154,6 +154,10 @@ def computer_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     if "ax_elements" in state:
         label = f"AX: {state['ax_elements']} elements"
         parts.append(f"{label} (partial)" if state.get("ax_partial") else label)
+    if lines := state.get("text_lines"):
+        start, end, total = lines
+        label = f"read lines {start}-{end} of {total}" if total else "read empty text"
+        parts.append(label if state.get("text_complete") else f"{label} (partial)")
     if element_id := state.get("element_id"):
         generation, index = element_id.split(":")
         parts.append(f"element {generation[:8]}:{index}")

@@ -756,6 +756,8 @@ func handle(_ op: String, _ req: [String: Any]) throws -> [String: Any] {
     case "ax_action":
         try accessibilityAction(req)
         return [:]
+    case "ax_read":
+        return try accessibilityRead(req)
     case "move":
         try guardCoordinateInput()
         try moveMouse(try pointArg(req))

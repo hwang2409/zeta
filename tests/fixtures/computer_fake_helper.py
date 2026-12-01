@@ -6,6 +6,7 @@ error mapping without a real desktop. Behavior is driven by the request op:
 - ``hello``/``state``/``cursor_position``: canned ok payloads.
 - ``screenshot``: a 1x1 PNG frame; ``display: 99`` is a sentinel that returns a ``secure_input``
   error so the MacBackend error mapping can be tested. Input ops (``move``/``click``/...) ok.
+- ``ax_read``: canned text replies keyed by ``element_id`` (valid, non-string, oversized).
 - ``echo``: echoes back the ``value`` arg (to check arbitrary payload fields survive framing).
 - ``fail``: responds ``ok: false`` with the requested ``code``/``message``.
 - ``slow``: sleeps ``seconds`` before answering (to trigger the client timeout).
@@ -68,6 +69,10 @@ def main():
                      "changed": "token" in req, "timed_out": "token" not in req})
         elif op in ("move", "click", "mouse_down", "mouse_up", "drag", "type", "key", "scroll"):
             respond({"id": rid, "ok": True})
+        elif op == "ax_read":
+            # element_id picks the reply: a valid text, a non-string, or an oversized string.
+            text = {"text": "a\n🙂", "number": 7, "huge": "x" * 262_145}[req.get("element_id")]
+            respond({"id": rid, "ok": True, "text": text})
         elif op == "echo":
             respond({"id": rid, "ok": True, "value": req.get("value")})
         elif op == "fail":
