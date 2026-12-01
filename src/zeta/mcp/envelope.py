@@ -5,13 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
 from typing import BinaryIO
 
-from ..core.thread_call import run_owned_thread_call
 from ..tools._spill import SpillStore
-from .fs import _retirement_io
+from .blocking_io import mcp_blocking_io
 
 _SPILL_WRITE_SIZE = 64 * 1024
 _MEBIBYTE = 1024 * 1024
@@ -53,10 +53,7 @@ class MCPTransientQuotaError(RuntimeError):
 class MCPCallEnvelope:
     """Charge and retain one decoded response, keeping blocking work off-loop."""
 
-    def __init__(
-        self, limits: MCPCallLimits, spill_store: SpillStore, *, join_spill: bool = False
-    ) -> None:
-        self._join_spill = join_spill
+    def __init__(self, limits: MCPCallLimits, spill_store: SpillStore) -> None:
         self.limits = limits
         self.spill_store = spill_store
         self.total = 0
@@ -76,19 +73,12 @@ class MCPCallEnvelope:
         if self._handle is None:
             await self._reserve(self.total)
             temporary = self.spill_store.temporary_file()
-            if self._join_spill:
-                def open_spill() -> None:
-                    self._handle = temporary.__enter__()
-                    self._temporary = temporary
 
-                await _retirement_io(open_spill)
-            else:
-                self._handle = await run_owned_thread_call(
-                    temporary.__enter__,
-                    lambda _handle: temporary.__exit__(None, None, None),
-                    close_is_thread_safe=True,
-                )
+            def open_spill() -> None:
+                self._handle = temporary.__enter__()
                 self._temporary = temporary
+
+            await mcp_blocking_io(open_spill)
             self._spill_buffer.extend(b"".join(self._parts))
             self._parts.clear()
         extra = self.total - self._reserved
@@ -106,16 +96,8 @@ class MCPCallEnvelope:
             self._reserved += byte_count
 
         try:
-            if self._join_spill:
-                # Transfer ownership before cancellation so reader retirement joins the release.
-                await _retirement_io(reserve)
-            else:
-                await run_owned_thread_call(
-                    partial(self.spill_store.reserve_transient, byte_count),
-                    lambda _result: self.spill_store.release_transient(byte_count),
-                    close_is_thread_safe=True,
-                )
-                self._reserved += byte_count
+            # Ownership lands before a cancelled waiter returns, so close() releases it.
+            await mcp_blocking_io(reserve)
         except RuntimeError as exc:
             raise MCPTransientQuotaError from exc
 
@@ -126,13 +108,23 @@ class MCPCallEnvelope:
         self._spill_buffer.clear()
         await asyncio.to_thread(self._handle.write, chunk)
 
-    async def finish_json(self) -> object:
+    async def finish_json(
+        self, run_blocking: Callable[[Callable[[], object]], Awaitable[object]] = asyncio.to_thread
+    ) -> object:
+        """Decode the response; run_blocking picks the thread pool for the parse."""
         try:
             if self._handle is None:
-                return await asyncio.to_thread(json.loads, b"".join(self._parts))
-            await self._flush_spill()
-            await asyncio.to_thread(self._handle.seek, 0)
-            return await asyncio.to_thread(json.load, self._handle)
+                return await run_blocking(partial(json.loads, b"".join(self._parts)))
+            handle = self._handle
+            tail = bytes(self._spill_buffer)
+            self._spill_buffer.clear()
+
+            def load() -> object:
+                handle.write(tail)
+                handle.seek(0)
+                return json.load(handle)
+
+            return await run_blocking(load)
         finally:
             await self.close()
 
@@ -155,7 +147,7 @@ class MCPCallEnvelope:
                 if reserved:
                     self.spill_store.release_transient(reserved)
 
-        await _retirement_io(dispose)
+        await mcp_blocking_io(dispose)
 
 
 __all__ = [

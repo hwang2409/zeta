@@ -717,7 +717,9 @@ async def test_late_old_generation_frame_cannot_resolve_new_request(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["success", "deadline", "cancel", "eof", "close"])
+@pytest.mark.parametrize(
+    "outcome", ["success", "deadline", "cancel", "eof", "close", "close_tail"]
+)
 @pytest.mark.parametrize("spill", [False, True], ids=["inline", "spilled"])
 @pytest.mark.parametrize("waiter", ["normal", "cancelled", "repeated"])
 async def test_stdio_retirement(
@@ -747,11 +749,11 @@ async def test_stdio_retirement(
     real_parse = MCPCallEnvelope.finish_json
     armed = False
 
-    async def hold_parse(envelope: MCPCallEnvelope) -> object:
+    async def hold_parse(envelope: MCPCallEnvelope, *args: object) -> object:
         if armed:
             parse_entered.set()
             await asyncio.wait_for(parse_release.wait(), 10)
-        return await real_parse(envelope)
+        return await real_parse(envelope, *args)
 
     loop = asyncio.get_running_loop()
     disposed = asyncio.Event()
@@ -803,6 +805,8 @@ async def test_stdio_retirement(
             assert calling in done, "call did not settle at its own deadline"
             with pytest.raises(TimeoutError):
                 calling.result()
+        elif outcome == "close_tail":
+            assert not calling.done(), "final reply settled before close"
         else:
             if outcome in {"success", "eof"}:
                 parse_release.set()
@@ -831,6 +835,12 @@ async def test_stdio_retirement(
                 if first is None:
                     first = asyncio.create_task(client.close())
                     tasks.append(first)
+                if outcome == "close_tail":
+                    # Close joins the eligible tail first, then its parse runs.
+                    async with asyncio.timeout(10):
+                        while client._close_task is None:
+                            await asyncio.sleep(0)
+                    parse_release.set()
                 await await_or_fail(disposed.wait(), what="disposal starts off default executor")
                 assert len(dispose_threads) == 1
                 assert dispose_threads[0] != loop_thread, "spill disposal ran on the event loop"
@@ -856,6 +866,9 @@ async def test_stdio_retirement(
                 assert not executor_release.is_set()
                 assert len(dispose_threads) == 1
                 assert store._closed
+                if outcome == "close_tail":
+                    result = await await_or_fail(calling, what="final reply after close")
+                    assert result["content"][0]["text"] == text
             finally:
                 executor_release.set()
                 await asyncio.wait_for(worker, 10)

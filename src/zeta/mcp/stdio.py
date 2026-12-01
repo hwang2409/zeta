@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from functools import partial
@@ -16,6 +16,7 @@ from ..core.process_env import subprocess_env
 from ..protocol.types import StructuredToolResult
 from ..tools._shared.background_spawn import _kill_and_reap as _reap_process_group
 from ..tools._spill import SpillStore
+from .blocking_io import mcp_blocking_io
 from .client import (
     MCPCanceled,
     MCPClient,
@@ -47,7 +48,6 @@ from .envelope import (
     MCPWireLimitError,
     _format_wire_limit,
 )
-from .fs import _retirement_io
 from .pagination import drain_pages
 from .stderr_log import RotatingStderrLog
 
@@ -119,7 +119,7 @@ class _Invalidation:
     accumulator: MCPCallEnvelope | None
     pending: dict[int, _PendingCall]
     outcomes: dict[int, _Outcome]
-    report_failure: bool
+    closing: bool
     reason: MCPTransportError
     # None means normal retirement; a set grants the old stdout reader its EOF tail.
     final_ids: set[int] | None
@@ -382,13 +382,13 @@ class StdioMCPClient(MCPClient):
         # A close racing spawn cannot miss the process that spawn hands over.
         async with self._spawn_lock:
             retirement = self._retire_generation(
-                MCPTransportError("MCP stdio server closed"), report_failure=False
+                MCPTransportError("MCP stdio server closed"), closing=True
             )
         try:
             await retirement
         finally:
             if self._owns_spill_store:
-                await _retirement_io(self._spill_store.close)
+                await mcp_blocking_io(self._spill_store.close)
 
     async def _request(
         self,
@@ -500,7 +500,7 @@ class StdioMCPClient(MCPClient):
         *,
         outcomes: Mapping[int, _Outcome] | None = None,
         default: _Outcome = "transport",
-        report_failure: bool = True,
+        closing: bool = False,
         final_frame: bool = False,
     ) -> asyncio.Task[None]:
         retired = self._invalidation
@@ -508,7 +508,7 @@ class StdioMCPClient(MCPClient):
             retired = _Invalidation(
                 self._generation, self._process, self._reader_task, self._stderr_task,
                 self._active_accumulator, self._pending,
-                dict.fromkeys(self._pending, default), report_failure, reason,
+                dict.fromkeys(self._pending, default), closing, reason,
                 {key for key, call in self._pending.items() if not call.future.done()}
                 if final_frame else None,
             )
@@ -522,7 +522,8 @@ class StdioMCPClient(MCPClient):
         for key, outcome in (outcomes or {}).items():
             if key in retired.outcomes and retired.outcomes[key] != "deadline":
                 retired.outcomes[key] = outcome
-        if not report_failure and retired.final_ids is not None and not retired.final_ids:
+        # Close keeps an eligible final reply; a tail nobody waits for is only diagnostics.
+        if closing and retired.final_ids is not None and not retired.final_ids:
             _cancel_reader(retired.reader_task)
         if outcomes:
             self._leave_final_reply(retired, outcomes.keys())
@@ -548,7 +549,7 @@ class StdioMCPClient(MCPClient):
                 call.future.set_exception(error_type() if error_type else retired.reason)
         if self._reader_error is None:
             self._reader_error = retired.reason
-        if retired.report_failure:
+        if not retired.closing:
             self._report_failure(retired.reason)
 
     async def _finish_retirement(self, retired: _Invalidation) -> None:
@@ -573,7 +574,7 @@ class StdioMCPClient(MCPClient):
         """Yield bounded frames with pending-at-arrival byte ownership."""
 
         generation = self._generation if generation is None else generation
-        envelope = MCPCallEnvelope(self._limits, self._spill_store, join_spill=True)
+        envelope = MCPCallEnvelope(self._limits, self._spill_store)
         frame = _Frame()
         self._active_accumulator = envelope
         try:
@@ -608,7 +609,7 @@ class StdioMCPClient(MCPClient):
                     yield frame
                     if generation != self._generation:
                         return
-                    envelope = MCPCallEnvelope(self._limits, self._spill_store, join_spill=True)
+                    envelope = MCPCallEnvelope(self._limits, self._spill_store)
                     frame = _Frame()
                     self._active_accumulator = envelope
             if frame.total_bytes and generation == self._generation:
@@ -616,7 +617,8 @@ class StdioMCPClient(MCPClient):
                 self._retire_generation(self._eof_reason(self._process), final_frame=True)
                 retired = self._invalidation
                 assert retired is not None
-                frame.value = await self._finish_frame(envelope)
+                # Close joins this parse, so it cannot wait on the default executor.
+                frame.value = await self._finish_frame(envelope, mcp_blocking_io)
                 if self._finish_read_frame(frame, retired.pending):
                     yield frame
         finally:
@@ -624,9 +626,13 @@ class StdioMCPClient(MCPClient):
                 self._active_accumulator = None
             await envelope.close()
 
-    async def _finish_frame(self, envelope: MCPCallEnvelope) -> object:
+    async def _finish_frame(
+        self,
+        envelope: MCPCallEnvelope,
+        run_blocking: Callable[[Callable[[], object]], Awaitable[object]] = asyncio.to_thread,
+    ) -> object:
         try:
-            return await envelope.finish_json()
+            return await envelope.finish_json(run_blocking)
         except json.JSONDecodeError as exc:
             return _MalformedMessage(MCPProtocolError(f"invalid MCP JSON: {exc.msg}"))
 

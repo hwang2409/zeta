@@ -14,7 +14,8 @@ from pathlib import Path
 
 from ..core.fsio import write_all
 from ..locking import open_created
-from .fs import _retirement_io, ensure_directory_below_existing_root
+from .blocking_io import mcp_blocking_io
+from .fs import ensure_directory_below_existing_root
 
 MCP_STDERR_LOG_FILE_BYTES = 2 * 1024 * 1024
 MCP_STDERR_LOG_FILE_COUNT = 3
@@ -112,7 +113,7 @@ class RotatingStderrLog:
         async def append(chunk: bytes) -> bool:
             nonlocal dropped_bytes, drop_episode
             marker_bytes = dropped_bytes
-            written = await _retirement_io(partial(self._append, chunk, marker_bytes))
+            written = await mcp_blocking_io(partial(self._append, chunk, marker_bytes))
             if written is None:
                 return False
             dropped_bytes -= marker_bytes
@@ -168,7 +169,7 @@ class RotatingStderrLog:
         directory_fd, self._directory_fd = self._directory_fd, -1
         lock_fd, self._lock_fd = self._lock_fd, -1
         if directory_fd >= 0 or lock_fd >= 0:
-            await _retirement_io(partial(_close_fds, directory_fd, lock_fd))
+            await mcp_blocking_io(partial(_close_fds, directory_fd, lock_fd))
 
     def _append(self, data: bytes, dropped_bytes: int = 0) -> int | None:
         try:
