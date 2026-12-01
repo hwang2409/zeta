@@ -643,6 +643,8 @@ async def test_serve_blocking_git_does_not_block_ping(
     first = await server.controllers.attached().runtime.create_session()
     if method == "resume":
         await server.controllers.attached().runtime.create_session()
+    # capture the launch scope with the real git; resume needs it (session visibility)
+    await server.controllers.attached().runtime.capture_launch_scope()
     real_git = shutil.which("git")
     assert real_git is not None
     fake_bin = tmp_path / "bin"

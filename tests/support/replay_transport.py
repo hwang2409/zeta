@@ -210,6 +210,34 @@ async def connect_replay(server: ZetaServer, transport: Transport) -> ReplayClie
     return ReplayClient(reader, writer, True)
 
 
+async def connect_peer(server: ZetaServer, transport: Transport) -> tuple[ReplayClient, Any]:
+    """Connect one client; return it with the server connection registered for its socket.
+
+    Pick a server connection by identity, not by its index in ``clients()``: a
+    closed peer stays listed until it unregisters. No other socket may be
+    awaiting registration: connect each earlier client of the test through
+    this helper too, one at a time.
+    """
+    registry = server.connections
+    assert registry is not None, "start the server before connect_peer"
+    registered: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+    register = registry.register
+
+    def record(connection: Any) -> None:
+        register(connection)
+        if not registered.done():
+            registered.set_result(connection)
+
+    # test-contract: seam observe which server connection this socket registers.
+    registry.register = record  # type: ignore[method-assign]
+    try:
+        client = await connect_replay(server, transport)
+        peer = await await_or_fail(registered, what="server registers the replay socket")
+    finally:
+        registry.register = register  # type: ignore[method-assign]
+    return client, peer
+
+
 def replay_server(home: Path, transport: Transport, backend_factory: Any) -> ZetaServer:
     options: dict[str, object] = {
         "home": home,

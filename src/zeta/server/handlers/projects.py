@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import json
+from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -21,9 +22,11 @@ from ...project_inbox_provenance import is_trusted
 from ...project_memory_history import PROJECT_MEMORY_FILES
 from ...project_registry import Project, ProjectRegistry
 from ..protocol import ErrorDescriptor
+from ..session_visibility import ListedSessions, ReadScope
 
 if TYPE_CHECKING:
     from ...core.session import SessionManager
+    from ...core.session_metadata import SessionMetadata
 
 
 ResponseFits = Callable[[object], bool]
@@ -98,16 +101,20 @@ class ProjectRequests:
         self.inbox = ProjectInbox(registry, sessions_root=home / "sessions")
         self.entry_views = EntryProjectViews(registry=registry, manager=manager)
 
-    def project_sessions(self, project_id: object) -> list[Any]:
-        """Read provider-compatible sessions for one validated project."""
+    def project_sessions(
+        self, project_id: object, scope: ReadScope | None
+    ) -> tuple[list[Any], ListedSessions]:
+        """Read sessions for one validated project and return their shared projection."""
         if not isinstance(project_id, str) or not project_id:
             raise RequestValidationError("project_id must be a non-empty string")
-        self.require_project(project_id)
-        return [
+        listed = ListedSessions(self.registry.list_projects(), scope)
+        listed.require_project(project_id)
+        sessions = [
             item
             for item in self.manager.list_sessions_read_only()
-            if item.project_id == project_id
+            if listed.filter_project(item) == project_id
         ]
+        return sessions, listed
 
     def show(
         self,
@@ -152,15 +159,22 @@ class ProjectRequests:
         limit = self._integer(
             params, "limit", DEFAULT_PAGE_LIMIT, minimum=1, maximum=MAX_PAGE_LIMIT
         )
-        sessions = self.manager.list_sessions_read_only()
-        projects = [
-            self._project_metadata(project, sessions)
-            for project in self.registry.list_projects()
+        projects = self.registry.list_projects()
+        listed = ListedSessions(projects, None)
+        linked: dict[str | None, list[SessionMetadata]] = defaultdict(list)
+        for item in self.manager.list_sessions_read_only():
+            linked[listed.filter_project(item)].append(item)
+        summaries = [
+            self._project_metadata(project, linked.get(project.project_id, []))
+            for project in projects
         ]
-        return self._page(fits, "projects", projects, offset, limit)
+        return self._page(fits, "projects", summaries, offset, limit)
 
     def _show(self, fits: ResponseFits, project: Project) -> dict[str, object]:
-        sessions = self.manager.list_sessions_read_only()
+        linked = [
+            item for item in self.manager.list_sessions_read_only()
+            if item.project_id == project.project_id
+        ]
         state = self.registry.memory_state(project.project_id)
         automatic = set(state.automatic_files)
         files = [
@@ -173,7 +187,7 @@ class ProjectRequests:
             for name in PROJECT_MEMORY_FILES
         ]
         result = {
-            "project": self._project_metadata(project, sessions, include_dates=True),
+            "project": self._project_metadata(project, linked, include_dates=True),
             "memory": {
                 "version_id": state.version,
                 "digest": state.digest,
@@ -441,9 +455,8 @@ class ProjectRequests:
 
     @staticmethod
     def _project_metadata(
-        project: Project, sessions: list[Any], *, include_dates: bool = False
+        project: Project, linked: list[SessionMetadata], *, include_dates: bool = False
     ) -> dict[str, object]:
-        linked = [item for item in sessions if item.project_id == project.project_id]
         last_activity = max([project.updated_at, *(item.updated_at for item in linked)])
         result: dict[str, object] = {
             "id": project.project_id,

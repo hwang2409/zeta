@@ -7753,7 +7753,7 @@ async def test_idle_status_resolves_config_off_event_loop_once_per_request(
     )
     try:
         startup_config_calls = len(config_threads)
-        assert startup_config_calls == 1
+        assert startup_config_calls == 0  # the launch scope is project identity only, no settings
         await _request(reader, writer, 1, "hello", {"protocol_version": "1.2"})
         await _request(
             observer_reader,

@@ -59,7 +59,12 @@ from zeta.agent.runner import resolve_child_backend
 from zeta.core.login_flow import LoginPublicationError
 from zeta.core.session import SessionManager, account_home
 from zeta.core.store import ConversationStore
-from zeta.oauth import OAuthTokens, ProviderLoginRequiredError
+from zeta.oauth import (
+    OAuthRefreshFailure,
+    OAuthTokens,
+    ProviderLoginRequiredError,
+    classify_oauth_refresh_failure,
+)
 from zeta.protocol.types import (
     Message,
     MessageOrigin,
@@ -1161,6 +1166,17 @@ def test_oauth_refresh_response_classifies_auth_rejection_only(
         )
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "code",
+    ["invalid_grant", "refresh_token_reused", "refresh_token_expired", "refresh_token_invalidated"],
+)
+def test_oauth_refresh_nested_rejection_requires_login(code: str) -> None:
+    outcome = classify_oauth_refresh_failure(
+        status_code=400, response_body={"error": {"code": code}}
+    )
+    assert outcome is OAuthRefreshFailure.LOGIN_REQUIRED
 
 
 @pytest.mark.parametrize(

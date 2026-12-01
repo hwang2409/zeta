@@ -17109,14 +17109,15 @@ async def test_explicit_finish_background_child_preserves_report_end_to_end(
 ) -> None:
     from zeta.tui.render import render_event
 
-    prefix = "\n\n".join(
+    # The link leads so it stays in the parent's collapsed receipt head.
+    prefix = "[exact-head remote tests](https://example.com/ci) passed with `pytest`.\n\n"
+    prefix += "\n\n".join(
         f"Check {i}: verified that the integration wrapper returns the expected "
         "result when a background build completes. Replayed the parent session "
         "and confirmed that each completed job still has its own report. "
         "The existing workflow needs no configuration changes."
         for i in range(1, 18 if construct else 13)
     )
-    prefix += "\n\n[exact-head remote tests](https://example.com/ci) passed with `pytest`."
     report = {
         "status": "done",
         "summary": f"{prefix}\n\n{construct.format('segment ' * 150)}" if construct else prefix,
@@ -17182,7 +17183,8 @@ async def test_explicit_finish_background_child_preserves_report_end_to_end(
         console = Console(file=console_output, width=120, color_system=None)
         console.print(render_event(terminal))
         rendered = console_output.getvalue()
-        assert "done: Check 1" in rendered
+        assert "done: exact-head remote tests" in rendered
+        assert "… +" in rendered
         summary = prefix
         if construct:
             from zeta.server.event_contract import notification_payload, tool_end

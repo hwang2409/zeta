@@ -13,13 +13,16 @@ from typing import TYPE_CHECKING, Any, Self
 from rich import box
 from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
 from rich.panel import Panel
+from rich.segment import Segment
 from rich.text import Text
 
+from ...agent.child_stream import live_child_text
 from ...agent.conversation_channel import has_follow_up_loop
 from ...agent.explicit_finish import format_idle_resource_usage, idle_resource_usage
 from ...agent.receipt import (
     finish_report_truncation_note,
     has_agent_receipt_suffix,
+    split_killed_task_notice,
     terminal_state,
 )
 from ...core.agent_progress import live_agent_lifecycle
@@ -32,7 +35,7 @@ from .agent_sync import (
     AgentTranscriptSource,
     AgentTranscriptTreeSnapshot,
 )
-from .base import compact_tool_card
+from .base import compact_tool_card, strip_terminal_controls
 from .markdown import render_markdown
 from .shared import hard_wrap_by_cells
 
@@ -43,13 +46,16 @@ AGENT_TOOL_NAME = "agent"
 MAX_ARGUMENTS = 140
 MAX_RESULT = 180
 MAX_TAIL_LINES = 20
+MAX_RECEIPT_LINES = 8
+MAX_RECEIPT_DESCRIPTION = 60
 
 
 class _Receipt:
-    def __init__(self, header: Text, answer: str, note: str = "") -> None:
+    def __init__(self, header: Text, answer: str, note: str = "", footer: str = "") -> None:
         self._header = header
         self._answer = answer
         self._note = note
+        self._footer = footer
 
     @property
     def plain(self) -> str:
@@ -60,10 +66,20 @@ class _Receipt:
     ) -> RenderResult:
         yield self._header
         answer = self._answer.removesuffix(self._note).rstrip() if self._note else self._answer
-        yield render_markdown(answer)
+        lines = console.render_lines(render_markdown(answer), options, pad=False)
+        if len(lines) > MAX_RECEIPT_LINES:
+            # The child view keeps the whole report; the parent shows its head.
+            omitted = len(lines) - MAX_RECEIPT_LINES + 1
+            lines = lines[: MAX_RECEIPT_LINES - 1]
+            lines.append([Segment(f"… +{omitted} lines", console.get_style(theme.AFFORDANCE))])
+        for line in lines:
+            yield from line
+            yield Segment.line()
         if self._note:
             yield Text()
             yield Text(self._note, style=theme.NOTICE)
+        if self._footer:
+            yield Text(self._footer, style=theme.RECEIPT)
 
 
 class _TailLine(str):
@@ -561,29 +577,39 @@ class AgentCard:
                 else None
             )
         agent_type = cls._agent_type(call)
-        description = structured.get("description", cls._description(call))
-        fields = [str(description)]
+        description = Text(str(structured.get("description", cls._description(call))))
+        description.truncate(MAX_RECEIPT_DESCRIPTION, overflow="ellipsis")
+        lead = [description.plain]
         if agent_type:
-            fields.insert(0, agent_type)
+            lead.insert(0, agent_type)
         handle = cls._short_handle(structured.get("child_instance_id"))
         if handle:
-            fields[1 if agent_type else 0] += f" {handle}"
-        fields.append(f"{turns} turns")
+            lead[-1] += f" {handle}"
+        lead.append(receipt_status)
+        details = [f"{turns} turns"]
         if elapsed is not None and elapsed > 0:
-            fields.append(f"{elapsed:.1f}s")
-        fields.extend((receipt_status, f"depth {display_depth}"))
+            details.append(f"{elapsed:.1f}s")
+        if display_depth > 1:
+            details.append(f"depth {display_depth}")
         if tool_calls is not None:
-            fields.append(f"{tool_calls} tool calls")
+            details.append(f"{tool_calls} tool calls")
         model = structured.get("model", cls._model(call))
         if isinstance(model, str) and model:
-            fields.append(model)
-        fields = [field for field in fields if field != "0.0s"]
-        header = Text(
-            " · ".join(fields),
-            style=theme.ERROR if receipt_status in {"failed", "canceled"} else theme.RECEIPT,
+            details.append(model)
+        header = Text.assemble(
+            (" · ".join(lead), theme.ERROR if receipt_status == "failed" else theme.BODY),
+            (" · " + " · ".join(details), theme.RECEIPT),
             no_wrap=True,
             overflow="ellipsis",
         )
+        receipt_answer, stopped = split_killed_task_notice(receipt_answer)
+        if receipt_status == "canceled":
+            # The child view keeps the full text; the parent shows one line.
+            line = receipt_answer.strip().split("\n", 1)[0]
+            line = "; ".join(part for part in (line, stopped) if part)
+            if line:
+                header.append(f"\n{line}", style=theme.RECEIPT)
+            return header
         if not receipt_answer:
             return header
         note = ""
@@ -592,7 +618,7 @@ class AgentCard:
             truncation = finish_report_truncation_note(child_id)
             if receipt_answer.endswith(truncation):
                 note = truncation
-        return _Receipt(header, receipt_answer, note)
+        return _Receipt(header, receipt_answer, note, stopped)
 
     @classmethod
     def render_start(cls, event: StreamEvent) -> RenderableType | None:
@@ -618,9 +644,10 @@ class AgentCard:
         return max(0.0, time.monotonic() - self._started_at)
 
     def _progress(self) -> Panel | None:
+        live = live_child_text(Path(self._child_session_path)) if self._child_session_path else ""
         return type(self).render_progress(
             self.call,
-            "\n".join(self._output),
+            strip_terminal_controls(live) or "\n".join(self._output),
             elapsed_seconds=self._elapsed(),
             turns_used=self._turns,
             depth=self._depth,
@@ -847,9 +874,16 @@ class AgentCard:
         return self._progress()
 
     def _expanded_render(self) -> Panel | None:
+        tail = self._tail
+        live = (
+            strip_terminal_controls(live_child_text(Path(self._child_session_path))).strip()
+            if self.active else ""
+        )
+        if live:
+            tail = (*tail, _TailLine(live.rsplit("\n", 1)[-1], wrap=True))
         return type(self)._expanded_panel(
             self.call,
-            self._tail,
+            tail,
             elapsed_seconds=self._elapsed_seconds if self._finished else self._elapsed(),
             turns_used=self._turns,
             depth=self._depth,

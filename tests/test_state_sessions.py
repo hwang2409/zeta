@@ -25,6 +25,7 @@ from zeta.core.store import ConversationStore
 from zeta.protocol.types import ToolCall
 from zeta.server import ZetaServer, protocol
 from zeta.server.read_sessions import read_session_page
+from zeta.server.session_visibility import ReadScope
 from zeta.tools._shared.process import background_tasks_for_session
 
 MARKER = "PRIVATE-CONTENT-STATE-S6C"
@@ -247,10 +248,12 @@ def test_external_lease_holder_status(tmp_path, surface, expected):
     sid = opened.metadata.session_id
     opened.store.close()
 
+    registry = SessionManager(home).project_registry
+
     def statuses():
         listed = read_session_page(home, protocol.MethodDescriptor.STATE_SESSIONS, {}, lambda _: True, {})
         detail = read_session_page(home, protocol.MethodDescriptor.STATE_SESSION, {"session_id": sid, "collection": "agents"},
-                                   lambda _: True, {}, detail=True)
+                                   lambda _: True, {}, detail=True, scope=ReadScope(None), registry=registry)
         return [row["status"] for row in listed["items"]], detail["session"]["status"]
 
     holder = subprocess.Popen(
