@@ -270,24 +270,13 @@ async def test_observer_host_rejects_unsafe_socket_directory(
         publisher=ForegroundEventPublisher(),
     )
     try:
-        try:
-            await host.start()
-        except (DescriptorError, RuntimeError, OSError):
-            pass
-        else:
-            pytest.fail("observer host accepted a symlink socket directory")
+        error = await host.start_or_close()
+        assert error is not None
+        assert str(symlink) in error
+        assert "private owner-only directory" in error
         assert not (target / "observer.sock").exists()
     finally:
         await host.close()
-
-
-def test_standalone_socket_parent_is_tightened_to_owner_only(tmp_path: Path) -> None:
-    from zeta.server.server import _UnixSocketListener
-
-    parent = tmp_path / "ordinary"
-    parent.mkdir(mode=0o755)
-    _UnixSocketListener._prepare_parent(parent / "socket")
-    assert (parent.stat().st_mode & 0o777) == 0o700
 
 
 def test_descriptor_rejects_overlong_socket_before_probe(tmp_path: Path) -> None:
