@@ -30,6 +30,8 @@ PENDING_APPROVAL_LIMIT = 64
 
 # Bound the synchronous shlex work before scanning or tokenizing.
 _BASH_PARSE_LIMIT = 8192  # characters
+# Slice 1a's shell syntax check, including ASCII controls other than tab.
+_BASH_SCOPED_ALLOW_BLOCKERS = re.compile(r"[;&|`$<>()\\\x00-\x08\x0a-\x1f\x7f]")
 _BASH_COMMAND_SEPARATORS = re.compile(r"[;&|\n`()]+")
 _BASH_PUNCTUATION = ";&|<>()\n"
 _BASH_SEPARATORS = {";", "&&", "||", "|", "\n"}
@@ -129,6 +131,21 @@ def _parse_bash_commands(command: str) -> list[list[str]] | None:
         return None
     commands.append(argv)
     return commands
+
+
+def _bash_allow_subjects(command: str, argvs: list[list[str]]) -> list[str]:
+    command = command.strip(" \t\n")
+    if not _BASH_SCOPED_ALLOW_BLOCKERS.search(command):
+        return [command]
+    if not all(_bash_argv_supports_allow(argv) for argv in argvs):
+        return []
+    return [
+        " ".join(
+            word if word and not re.search(r"[\s'\"\\]", word) else shlex.quote(word)
+            for word in argv
+        )
+        for argv in argvs
+    ]
 
 
 def child_instance_in_subtree(candidate: str, root: str) -> bool:
@@ -897,9 +914,9 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         value = capability.subject_value  # Legacy cmd alone has no canonical approval subject.
         command = value if isinstance(value, str) and value else None
         argvs = _parse_bash_commands(command) if command is not None else None
-        normalized = [shlex.join(argv) for argv in argvs or ()]
-        subjects = set(normalized)
+        subjects: set[str] = set()
         if command is not None and (deny or ask):
+            subjects.update(shlex.join(argv) for argv in argvs or ())
             subjects.update(_bash_restrictive_subjects(command, argvs or ()))
         for patterns, decision in ((deny, ApprovalDecision.DENY), (ask, ApprovalDecision.ASK)):
             if not patterns:
@@ -916,12 +933,13 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 return decision, False
         if None in allow:
             return ApprovalDecision.ALLOW, False
-        if allow_scoped and allow and argvs and all(
-            (len(argvs) == 1 or _bash_argv_supports_allow(argv))
-            and any(fnmatch.fnmatchcase(subject, pattern) for pattern in allow if pattern is not None)
-            for argv, subject in zip(argvs, normalized, strict=True)
-        ):
-            return ApprovalDecision.ALLOW, True
+        if allow_scoped and allow and command is not None and argvs:
+            allow_subjects = _bash_allow_subjects(command, argvs)
+            if allow_subjects and all(
+                any(fnmatch.fnmatchcase(subject, pattern) for pattern in allow if pattern is not None)
+                for subject in allow_subjects
+            ):
+                return ApprovalDecision.ALLOW, True
         return self.default, False
 
     def _decide_path(
