@@ -34,6 +34,7 @@ from zeta.tools.computer.backend import (
     AccessibilitySnapshot,
     ComputerError,
     ScreenState,
+    SettleOutcome,
 )
 from zeta.tools.computer.fake import FakeBackend
 from zeta.tools.computer.scaling import ScreenGeometry
@@ -104,9 +105,13 @@ async def test_computer_action_acceptance_table(tmp_path: Path, monkeypatch: pyt
         "frontmost_bundle_id": "com.example.app",
         "has_screenshot": has_screenshot,
         **({"ax_elements": 0, "ax_partial": False} if action == "observe" else {}),
+        **({"settle": {"changed": True, "elapsed_ms": 0, "samples": 1, "timed_out": False}}
+           if action in {"left_click", "right_click", "middle_click", "double_click", "triple_click",
+                         "left_click_drag", "type", "key", "scroll"} else {}),
     }
+    if "settle" in result["structuredContent"]["computer"]:
+        expected_actions = [("state",), *expected_actions, ("state",)]
     assert backend.actions == expected_actions
-    assert Counter(op[0] for op in backend.actions) == Counter(op[0] for op in expected_actions)
     assert any(block["type"] == "image" for block in result["content"]) is has_screenshot
     if action == "cursor_position":
         assert result["structuredContent"] == {
@@ -130,7 +135,7 @@ async def test_computer_action_acceptance_table(tmp_path: Path, monkeypatch: pyt
         ("killed", {"action": "left_click", "coordinate": [1, 2]}, "com.example.app", "killed", True, [("state",), ("click", 1, 2, "left", 1)], "kill switch"),
         ("backend_error", {"action": "left_click", "coordinate": [1, 2]}, "com.example.app", "idle", True, [("state",), ("click", 1, 2, "left", 1)], "input failed"),
         ("focus_change", {"action": "left_click", "coordinate": [1, 2]}, "com.denied.app", "denied", False, [("state",), ("click", 1, 2, "left", 1), ("state",)], "screenshot failed"),
-        ("capture_failure", {"action": "left_click", "coordinate": [1, 2]}, "com.changed.app", "idle", False, [("state",), ("click", 1, 2, "left", 1), ("state",), ("screenshot", None)], "done; screenshot failed"),
+        ("capture_failure", {"action": "left_click", "coordinate": [1, 2]}, "com.example.app", "idle", False, [("state",), ("click", 1, 2, "left", 1), ("state",), ("screenshot", None)], "done; screenshot failed"),
         ("optional_coordinate", {"action": "left_click"}, "com.example.app", "idle", False, [("state",), ("cursor_position",), ("click", 0, 0, "left", 1), ("state",), ("screenshot", None)], "screenshot"),
     ],
 )
@@ -138,12 +143,12 @@ async def test_computer_exit_acceptance_table(tmp_path: Path, case: str, argumen
     class CaseBackend(FakeBackend):
         async def state(self) -> ScreenState:
             self.actions.append(("state",))
-            if case in {"focus_change", "capture_failure"} and any(op[0] == "click" for op in self.actions):
-                self.frontmost_bundle_id = "com.denied.app" if case == "focus_change" else "com.changed.app"
             return ScreenState(self.locked, self.secure_input, self.frontmost_bundle_id)
 
         async def click(self, x: int, y: int, button: str, count: int, modifiers: tuple[str, ...] = ()) -> None:
             self.actions.append(("click", x, y, button, count))
+            if case == "focus_change":
+                self.frontmost_bundle_id = "com.denied.app"
             if case == "killed":
                 raise ComputerError("killed", "kill switch engaged")
             if case == "backend_error":
@@ -171,7 +176,13 @@ async def test_computer_exit_acceptance_table(tmp_path: Path, case: str, argumen
         "kill_switch": "ctrl+opt+cmd+esc" if backend is not None else None,
         "frontmost_bundle_id": frontmost,
         "has_screenshot": bool(expected_actions) and case != "capture_failure" and expected_actions[-1][0] == "screenshot",
+        **({"settle": {"changed": True, "elapsed_ms": 0, "samples": 1, "timed_out": False}}
+           if case in {"optional_coordinate", "capture_failure"} else {}),
     }
+    if case in {"killed", "backend_error", "focus_change", "capture_failure", "optional_coordinate"}:
+        expected_actions = [("state",), *expected_actions]
+        if case == "optional_coordinate":
+            expected_actions.append(("state",))
     actual_actions = [] if backend is None else backend.actions
     assert actual_actions == expected_actions
     assert Counter(op[0] for op in actual_actions) == Counter(op[0] for op in expected_actions)
@@ -620,7 +631,7 @@ async def test_whole_computer_setting_allows_frontmost_app_and_follow_up_screens
     assert screenshot["isError"] is False
     assert click["isError"] is False
     assert ("click", 1, 2, "left", 1) in backend.actions
-    assert backend.actions[-1] == ("screenshot", None)
+    assert backend.actions[-2:] == [("screenshot", None), ("state",)]
     assert any(block["type"] == "image" for block in click["content"])
 
 
@@ -875,10 +886,10 @@ async def test_batch_guards_stop_and_capture(tmp_path: Path, stop: str) -> None:
     assert state["batch_total"] == 3
     assert state["batch_completed"] == (3 if complete else 1)
     assert state["has_screenshot"] is (stop in {"none", "input_error"})
-    assert backend.actions == [
-        ("state",), ("state",), ("type_text", "first"), ("state",),
-        *([("key", "TAB"), ("state",), ("type_text", "last")] if complete else []),
-        *([("state",), ("screenshot", None), ("state",)] if capture else []),
+    assert _ops(backend) == [
+        ("type_text", "first"),
+        *([("key", "TAB"), ("type_text", "last")] if complete else []),
+        *([("screenshot", None)] if capture else []),
     ]
     if not complete:
         assert (state["stopped_index"], state["stopped_action"]) == (1, "key")
@@ -923,3 +934,40 @@ async def test_batch_has_own_approval_subject(tmp_path: Path, rule: str, allowed
             result = await registry.execute(call)
     assert result["isError"] is not allowed
     assert bool(_ops(backend)) is allowed
+
+
+@pytest.mark.parametrize("batch", [False, True])
+async def test_visual_verification_orders_guard_input_and_capture(tmp_path: Path, batch: bool) -> None:
+    class SettleBackend(FakeBackend):
+        async def state(self):
+            self.actions.append(("guard",))
+            return await super().state()
+
+        async def fingerprint(self, bundle):
+            self.actions.append(("fingerprint", bundle))
+            return 42
+
+        async def settle(self, bundle, *, token=None, duration=0.75):
+            self.actions.append(("settle", bundle, token, duration))
+            return SettleOutcome(230, 3, False, token is None)
+
+    backend = SettleBackend()
+    action = {"action": "type", "text": "first"}
+    wait = {"action": "wait", "until": "change_then_stable", "duration": 0.5}
+    args = {"action": "batch", "actions": [action, wait]} if batch else action
+    async with _computer_registry(tmp_path, backend=backend) as registry:
+        result = await registry.execute(ToolCall("visual", "computer", args))
+    bundle = "com.example.app"
+    assert _ops(backend) == [
+        ("guard",), *([("guard",)] if batch else []), ("fingerprint", bundle), ("guard",),
+        ("type_text", "first"), ("settle", bundle, 42, 0.75),
+        *([("guard",), ("settle", bundle, None, 0.5)] if batch else []),
+        ("guard",), ("screenshot", None), ("guard",),
+    ]
+    assert not result["isError"]
+    assert sum(block["type"] == "image" for block in result["content"]) == 1
+    note = "no visible change; the action may have missed or the UI may still be updating"
+    assert result["content"][-1]["text"] == note
+    assert result["structuredContent"]["computer"]["settle"] == {
+        "elapsed_ms": 460 if batch else 230, "samples": 6 if batch else 3, "changed": False, "timed_out": batch,
+    }

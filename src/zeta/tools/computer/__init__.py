@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from functools import partial
 from typing import Any
 
@@ -18,12 +18,14 @@ from .backend import (
     ELEMENT_ACTIONS,
     KILL_SHORTCUT,
     KILL_SWITCH_WARNING,
+    MAX_WAIT_S,
     Button,
     ComputerBackend,
     ComputerError,
     ElementAction,
     Modifiers,
     ScreenState,
+    SettleOutcome,
 )
 from .observation import describe_snapshot, valid_element_id
 from .scaling import (
@@ -55,7 +57,10 @@ class _Handled:
     screenshot: bool = False
 
 
-_Dispatch = Callable[[], Awaitable[None]]
+_NO_VISIBLE_CHANGE = "no visible change; the action may have missed or the UI may still be updating"
+_CHANGE_THEN_STABLE = "change_then_stable"
+
+_Dispatch = Callable[[], Awaitable[None | SettleOutcome]]
 _PrepareInput = Callable[[ToolRegistry, ComputerBackend, dict[str, Any], ScreenState], _Dispatch]
 
 
@@ -286,8 +291,12 @@ async def _cursor_position(registry: ToolRegistry, backend: ComputerBackend, arg
 
 def _wait(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any], state: ScreenState) -> _Dispatch:
     duration = args.get("duration", 1)
-    if type(duration) not in (int, float) or not 0 <= duration <= 10:
+    if type(duration) not in (int, float) or not 0 <= duration <= MAX_WAIT_S:
         raise _BadAction("duration must be between 0 and 10 seconds")
+    if args.get("until") == _CHANGE_THEN_STABLE:
+        if not state.frontmost_bundle_id:
+            raise _BadAction("no frontmost app to pin")
+        return partial(backend.settle, state.frontmost_bundle_id, duration=duration)
     return partial(asyncio.sleep, duration)
 
 
@@ -326,7 +335,7 @@ _BATCH_FIELDS = {
     "type": ("text",),
     "key": ("text", "repeat", "hold", "release"),
     "scroll": (*_CLICK_FIELDS, "scroll_direction", "scroll_amount"),
-    "wait": ("duration",),
+    "wait": ("duration", "until"),
 }
 BATCH_ACTIONS = frozenset(_BATCH_FIELDS)
 # The helper's key names, checked here so a bad combo never follows a write.
@@ -368,6 +377,32 @@ def _check_bundle(state: ScreenState, expected_bundle: str | None) -> None:
         raise _GuardError("not_permitted", "frontmost app changed", state)
 
 
+async def _baseline(
+    registry: ToolRegistry, backend: ComputerBackend, action: str, bundle: str | None, *, split_key: bool = False,
+) -> int | None:
+    if action in {"wait", "mouse_move", "left_mouse_down", "left_mouse_up"} or split_key:
+        return None
+    if not bundle:
+        raise _BadAction("no frontmost app to pin")
+    token = await backend.fingerprint(bundle)
+    _check_bundle(await _guard(registry, backend), bundle)
+    return token
+
+
+async def _settle_input(registry: ToolRegistry, backend: ComputerBackend, bundle: str, token: int) -> SettleOutcome:
+    try:
+        return await backend.settle(bundle, token=token)
+    except ComputerError as exc:
+        if exc.code == "not_permitted":
+            # Preserve denied/app-switch state in the receipt when the probe refused it first.
+            _check_bundle(await _guard(registry, backend), bundle)
+        raise
+
+
+def _unchanged(outcome: SettleOutcome) -> bool:
+    return outcome.samples > 0 and not outcome.changed
+
+
 def _control(exc: Exception | None) -> str:
     if isinstance(exc, ComputerError):
         return {"not_allowed": "denied", "killed": "killed"}.get(exc.code, "idle")
@@ -390,6 +425,8 @@ async def _batch(registry: ToolRegistry, backend: ComputerBackend, args: dict[st
     frame = _Handled()
     stopped = members[0]["action"]
     attempted = False
+    settles: list[SettleOutcome] = []
+    unchanged: list[int] = []
     try:
         state = await _guard(registry, backend)
         bundle = state.frontmost_bundle_id
@@ -403,10 +440,18 @@ async def _batch(registry: ToolRegistry, backend: ComputerBackend, args: dict[st
             state = None
             state = await _guard(registry, backend)
             _check_bundle(state, bundle)
+            token = await _baseline(registry, backend, action, bundle)
             attempted = True
-            await dispatch()
+            outcome = await dispatch()
             completed += 1
-        stopped = None
+            attempted = False
+            stopped = members[completed]["action"] if completed < total else None
+            if token is not None:
+                outcome = await _settle_input(registry, backend, bundle, token)
+                if _unchanged(outcome):
+                    unchanged.append(completed)
+            if outcome is not None:
+                settles.append(outcome)
     except (ComputerError, ValueError, OSError) as exc:
         failure = exc
         if isinstance(exc, _GuardError):
@@ -430,6 +475,11 @@ async def _batch(registry: ToolRegistry, backend: ComputerBackend, args: dict[st
     progress = {"batch_total": total, "batch_completed": completed}
     if stopped is not None:
         progress.update(stopped_index=completed, stopped_action=stopped)
+    if settles:
+        progress["settle"] = asdict(SettleOutcome(
+            sum(item.elapsed_ms for item in settles), sum(item.samples for item in settles),
+            any(item.changed for item in settles), any(item.timed_out for item in settles),
+        ))
     receipt = f"batch {completed}/{total} completed"
     if failure is not None:
         if stopped is not None:
@@ -441,9 +491,12 @@ async def _batch(registry: ToolRegistry, backend: ComputerBackend, args: dict[st
             receipt += "; the stopped member may have partially run"
     if capture_failure is not None:
         receipt += f"; screenshot failed: {_failure_message(capture_failure)}"
+    if unchanged:
+        receipt += "; no visible change for members " + ", ".join(map(str, unchanged))
     return _result(
         "batch", state=state, control=_control(capture_failure or failure),
-        content=[text_block(receipt), *(frame.content or [])], structured={"computer": progress},
+        content=[text_block(receipt), *(frame.content or []), *([text_block(_NO_VISIBLE_CHANGE)] if unchanged else [])],
+        structured={"computer": progress},
         screenshot=frame.screenshot, error=completed != total,
     )
 
@@ -495,6 +548,7 @@ async def _computer(registry: ToolRegistry, args: dict[str, Any]) -> StructuredT
     screenshot = False
     error = True
     diagnostic = None
+    outcome = None
     completed = False
     backend = registry.computer_backend
 
@@ -511,14 +565,22 @@ async def _computer(registry: ToolRegistry, args: dict[str, Any]) -> StructuredT
             return await _batch(registry, backend, args)
         if "actions" in args:
             raise _BadAction("actions is only for batch")
+        if "until" in args and action != "wait":
+            raise _BadAction("until is only for wait")
         state = await _guard(registry, backend)
         if prepare := _INPUT_ACTIONS.get(action):
             dispatch = prepare(registry, backend, args, state)
-            await dispatch()
+            bundle = state.frontmost_bundle_id
+            token = await _baseline(registry, backend, action, bundle, split_key=bool(
+                action == "key" and (args.get("hold") or args.get("release"))
+            ))
+            outcome = await dispatch()
             completed = True
-            bundle = state.frontmost_bundle_id if action in ELEMENT_ACTIONS else None
             state = None
-            handled, state = await _capture_followup(registry, backend, args, bundle)
+            if token is not None:
+                assert bundle is not None
+                outcome = await _settle_input(registry, backend, bundle, token)
+            handled, state = await _capture_followup(registry, backend, args, bundle if outcome is not None else None)
         elif reader := _READ_ACTIONS.get(action):
             handled = await reader(registry, backend, args)
         else:
@@ -548,6 +610,10 @@ async def _computer(registry: ToolRegistry, args: dict[str, Any]) -> StructuredT
     except (ValueError, OSError) as exc:
         content = [text_block(f"{action} failed: {exc}")]
 
+    if outcome is not None:
+        structured = {"computer": {"settle": asdict(outcome)}}
+        if action != "wait" and _unchanged(outcome):
+            content.append(text_block(_NO_VISIBLE_CHANGE))
     kill_switch_available = backend.kill_switch_available if backend is not None else None
     if kill_switch_available is False:
         content.append(text_block(KILL_SWITCH_WARNING))
@@ -575,7 +641,9 @@ _FIELDS = {
     "repeat": {"type": "integer", "minimum": 1, "maximum": 100},
     "hold": {"type": "boolean"},
     "release": {"type": "boolean"},
-    "duration": {"type": "number", "minimum": 0, "maximum": 10},
+    "duration": {"type": "number", "minimum": 0, "maximum": MAX_WAIT_S},
+    "until": {"type": "string", "enum": [_CHANGE_THEN_STABLE],
+              "description": "For wait only: return when a visible change settles, up to duration seconds."},
     "scroll_direction": {"type": "string", "enum": list(_SCROLL_UNIT)},
     "scroll_amount": {"type": "integer", "minimum": 1, "maximum": 2**31 - 1},
     "display": {"type": "integer", "minimum": 0},
@@ -607,7 +675,8 @@ def register(registry: ToolRegistry) -> None:
         description=(
             "Control the desktop. Use observe for a screenshot plus accessibility ids. "
             "Use press, focus, or set_value with a fresh element_id; if unsupported, use a separate coordinate action. "
-            "Input returns a fresh screenshot. Batch 2–5 discrete actions with one final screenshot; "
+            "Input returns a fresh screenshot. Use wait with until=change_then_stable and a duration limit "
+            "for delayed visible changes. Batch 2–5 discrete actions with one final screenshot; "
             "an element action may only come first. Batch only stable sequences that do not need intermediate inspection. "
             "Use separate calls and fresh observation for app switches, async updates, destructive ambiguity, "
             "or another element action. Do not batch key holds or releases."

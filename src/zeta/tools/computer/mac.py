@@ -24,6 +24,7 @@ from pathlib import Path
 from ...config.settings import ComputerUseConfig
 from .backend import (
     AUTOMATIC_SETTLE_S,
+    MAX_SETTLE_SAMPLES,
     AccessibilitySnapshot,
     Button,
     ComputerError,
@@ -194,7 +195,7 @@ class MacBackend:
         changed = reply.get("changed")
         timed_out = reply.get("timed_out")
         if (type(elapsed) is not int or not 0 <= elapsed <= int(duration * 1000)
-                or type(samples) is not int or not 0 <= samples <= 125
+                or type(samples) is not int or not 0 <= samples <= MAX_SETTLE_SAMPLES
                 or type(changed) is not bool or type(timed_out) is not bool):
             raise ComputerError("internal", "invalid visual settle outcome")
         return SettleOutcome(elapsed, samples, changed, timed_out)

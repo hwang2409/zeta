@@ -447,8 +447,12 @@ async def test_ax_write_completed_even_when_helper_blocks_capture(tmp_path, code
 import json, sys
 for line in sys.stdin:
     req = json.loads(line)
-    if req["op"] == "state":
+    if req["op"] == "hello":
+        reply = {"ok": True, "screen_recording": True, "accessibility": True, "kill_switch": True}
+    elif req["op"] == "state":
         reply = {"ok": True, "frontmost_bundle_id": "dev.zeta.fake", "locked": False, "secure_input": False}
+    elif req["op"] == "fingerprint":
+        reply = {"ok": True, "token": 1}
     elif req["op"] == "ax_action":
         reply = {"ok": False, "error": {"code": sys.argv[1], "message": sys.argv[2], "completed": True}}
     else:

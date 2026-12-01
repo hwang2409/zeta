@@ -144,6 +144,12 @@ def computer_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     if element_id := state.get("element_id"):
         generation, index = element_id.split(":")
         parts.append(f"element {generation[:8]}:{index}")
+    if settle := state.get("settle"):
+        parts.append(f"settle {settle['elapsed_ms']} ms, {settle['samples']} probes")
+        if settle["timed_out"]:
+            parts.append("settle timed out")
+        if settle["samples"] and not settle["changed"]:
+            parts.append("no visible change")
     shortcut = state.get("kill_switch")
     if shortcut:
         parts.append(f"kill {shortcut}")

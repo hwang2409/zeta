@@ -6,13 +6,25 @@ from collections.abc import Mapping
 from typing import NotRequired, TypedDict
 
 from . import BATCH_ACTIONS, BATCH_MAX, BATCH_MIN
-from .backend import ELEMENT_ACTIONS, KILL_SWITCH_WARNING
+from .backend import (
+    ELEMENT_ACTIONS,
+    KILL_SWITCH_WARNING,
+    MAX_SETTLE_SAMPLES,
+    MAX_WAIT_S,
+)
 from .observation import MAX_AX_NODES, valid_element_id
 
 CONTROL_STATES = frozenset({"active", "idle", "denied", "killed"})
 _MAX_ACTION = 64
 _MAX_BUNDLE_ID = 255
 _MAX_SHORTCUT = 64
+
+
+class SettleProjection(TypedDict):
+    elapsed_ms: int
+    samples: int
+    changed: bool
+    timed_out: bool
 
 
 class ComputerProjection(TypedDict):
@@ -29,6 +41,7 @@ class ComputerProjection(TypedDict):
     batch_completed: NotRequired[int]
     stopped_index: NotRequired[int]
     stopped_action: NotRequired[str]
+    settle: NotRequired[SettleProjection]
 
 
 def _optional_text(value: object, limit: int) -> str | None:
@@ -104,4 +117,12 @@ def computer_state(
             index, stopped = state.get("stopped_index"), state.get("stopped_action")
             if type(index) is int and index == completed < total and isinstance(stopped, str) and stopped in BATCH_ACTIONS:
                 projected.update(stopped_index=index, stopped_action=stopped)
+    if not running and isinstance(settle := state.get("settle"), Mapping):
+        elapsed, samples = settle.get("elapsed_ms"), settle.get("samples")
+        changed, timed_out = settle.get("changed"), settle.get("timed_out")
+        limit = projected.get("batch_total", 1) if action == "batch" else 1
+        if (type(elapsed) is int and 0 <= elapsed <= MAX_WAIT_S * 1000 * limit
+                and type(samples) is int and 0 <= samples <= MAX_SETTLE_SAMPLES * limit
+                and type(changed) is bool and type(timed_out) is bool):
+            projected["settle"] = {"elapsed_ms": elapsed, "samples": samples, "changed": changed, "timed_out": timed_out}
     return projected

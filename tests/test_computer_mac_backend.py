@@ -28,7 +28,14 @@ from zeta.skills import SkillCatalog
 from zeta.skills.agent_catalog import AgentCatalog
 from zeta.tools import ToolRegistry
 from zeta.tools.computer import mac as mac_module
-from zeta.tools.computer.backend import Button, ComputerError, Modifiers, ScreenFrame
+from zeta.tools.computer.backend import (
+    Button,
+    ComputerError,
+    Modifiers,
+    ScreenFrame,
+    ScreenState,
+    SettleOutcome,
+)
 from zeta.tools.computer.fake import FakeBackend
 from zeta.tools.computer.mac import MacBackend
 from zeta.tools.computer.scaling import ScreenGeometry
@@ -255,6 +262,29 @@ def _receipt(call: ToolCall, result: dict) -> tuple[str, bytes]:
     Console(file=out, width=140, force_terminal=False).print(render_event(event))
     wire = FrameCodec().notification(EventDescriptor.TOOL_END, "session", **tool_end(event))
     return out.getvalue(), wire
+
+
+@pytest.mark.asyncio
+async def test_settle_evidence_renders_in_tui_and_serve(tmp_path: Path) -> None:
+    class UnchangedBackend(FakeBackend):
+        async def settle(self, bundle, *, token=None, duration=0.75):
+            return SettleOutcome(230, 3, False, False)
+
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty(), computer=ComputerUseConfig(
+        enabled=True, default_app_access="allow",
+    ))
+    registry.computer_backend = UnchangedBackend()
+    call = ToolCall("verify", "computer", {"action": "type", "text": "private fixture input"})
+    try:
+        result = await registry.execute(call)
+    finally:
+        await registry.close()
+
+    tui, wire = _receipt(call, result)
+    assert "settle 230 ms, 3 probes" in tui
+    assert "no visible change" in tui
+    assert b'"settle":{"elapsed_ms":230,"samples":3,"changed":false,"timed_out":false}' in wire
+    assert b"private fixture input" not in wire
 
 
 @pytest.mark.asyncio
