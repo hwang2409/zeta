@@ -565,6 +565,7 @@ async def test_server_close_freezes_credentials_before_retention_join(
 
     monkeypatch.setattr(credential.store, "contains", blocked_probe)
     monkeypatch.setattr(credential, "refresh", refresh)
+    # test-contract: seam hold retention cleanup open while the credential lookup resumes
     monkeypatch.setattr(server, "_retention_owner", SimpleNamespace(stop=stop_retention))
     caller = asyncio.create_task(credential.access_token(httpx.AsyncClient))
     closing = None
