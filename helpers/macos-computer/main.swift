@@ -295,10 +295,13 @@ final class EventGate {
     private let killed: Flag
     private let poster: (CGEvent) -> Void
     private let validation: (CGPoint?) throws -> pid_t?
+    private let useHIDPointer: () -> Bool
     private func send(_ event: CGEvent, point: CGPoint? = nil) throws {
+        let hid = point != nil && useHIDPointer()
         if let pid = try validation(point) {
             try checkKilled(killed)
-            event.postToPid(pid)
+            if hid { poster(event) }
+            else { event.postToPid(pid) }
         } else { poster(event) }
     }
 
@@ -307,10 +310,11 @@ final class EventGate {
     private var cursor = CGPoint.zero
 
     init(killed: Flag, validation: @escaping (CGPoint?) throws -> pid_t? = { _ in nil },
-         poster: @escaping (CGEvent) -> Void) {
+         useHIDPointer: @escaping () -> Bool = { false }, poster: @escaping (CGEvent) -> Void) {
         self.killed = killed
         self.validation = validation
         self.poster = poster
+        self.useHIDPointer = useHIDPointer
     }
 
     func post(_ event: CGEvent, type: CGEventType, point: CGPoint, button: CGMouseButton) throws {
@@ -375,7 +379,7 @@ final class EventGate {
 var eventGate = EventGate(killed: killed, validation: { point in
     guard evalWindow.enabled else { return nil }
     return try evalWindow.scope(point: point).0
-}) { $0.post(tap: .cghidEventTap) }
+}, useHIDPointer: { evalWindow.usesHIDPointer }) { $0.post(tap: .cghidEventTap) }
 var activeKill = killed
 killed.observe { DispatchQueue.global().async { eventGate.kill() } }
 func currentKill() -> Flag { activeKill }

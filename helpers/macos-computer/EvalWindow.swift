@@ -7,6 +7,7 @@ final class EvalWindow {
     private var claimed: AXUIElement?
     private var ownedKey: WindowIdentity.Key?
     var claimedWindowID: CGWindowID { ownedKey?.id ?? 0 }
+    var usesHIDPointer: Bool { bundleID == browser }
     private var claimFrame = CGRect.null
     private var ownedTextEdit: NSRunningApplication?
     private var ownedBrowser: NSRunningApplication?
