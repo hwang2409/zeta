@@ -3,12 +3,21 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+from dataclasses import replace
 from pathlib import Path
 from urllib.request import ProxyHandler, build_opener
 
 import pytest
 
-from evals.computer_macos.fixture import BROWSER, TASKS, grade_files, seed, serve
+from evals.computer_macos.fixture import (
+    BROWSER,
+    TASKS,
+    TERMINAL_CHECKS,
+    TEXTEDIT,
+    grade_files,
+    seed,
+    serve,
+)
 from evals.computer_macos.results import SCHEMA, atomic_json, compare
 from evals.computer_macos.run import (
     DEFAULT_MODEL,
@@ -37,6 +46,80 @@ def test_http_grader_requires_correct_page_sequence_and_exactly_one_submission()
         assert web.grade() is None
         http(web.url + "2", b"target=three")
         assert "2 submissions" in web.grade()
+
+
+@pytest.mark.parametrize(("posts", "reason"), [
+    ([b"filter=Pending", b"refresh=complete", b"approve=C-417"], None),
+    ([b"filter=Pending", b"approve=C-417", b"refresh=complete"], "POST 2 has incorrect fields: approve, refresh"),
+    ([b"filter=Pending", b"refresh=complete", b"approve=C-418"], "POST 3 has incorrect fields: approve"),
+    ([b"filter=Pending", b"refresh=complete", b"approve=C-417&approve=C-417"], "POST 3 has incorrect fields: approve"),
+    ([b"filter=Pending", b"refresh=complete", b"approve=C-417", b"approve=C-417"], "expected 3 POSTs; found 4"),
+])
+def test_ordered_post_grader_requires_refresh_and_exact_fields(posts, reason):
+    with serve(TASKS["browser-reorder-after-filter"]) as web:
+        http(web.url)
+        for payload in posts:
+            http(web.url, payload)
+        assert web.grade() == reason
+
+
+def test_terminal_grader_checks_visits_and_counts_repeats_not_initial_visit():
+    task_id = "browser-pagination-trap"
+    task = replace(TASKS[task_id], post_sequence=())
+    with serve(task, terminal=TERMINAL_CHECKS[task_id]) as web:
+        for suffix in ("", "3"):
+            http(web.url + suffix)
+        assert web.grade() == "did not visit pages 1, 2 and 4"
+        for _ in range(4):
+            http(web.url + "1")
+        assert web.grade() is None
+        http(web.url + "1")
+        assert web.grade() == "repeated page 2 more than three times"
+
+
+@pytest.mark.parametrize(("title_revision", "publish", "passes"), [
+    ("2", b"publish=2&state=saved", True),
+    ("2", b"publish=1&state=saved", False),
+    ("2", b"publish=2&state=invalid", False),
+    ("1", b"publish=2&state=saved", False),
+])
+def test_publish_requires_completed_autosaves_and_latest_revision(title_revision, publish, passes):
+    task_id = "browser-debounced-save"
+    with serve(TASKS[task_id], terminal=TERMINAL_CHECKS[task_id]) as web:
+        http(web.url)
+        http(web.url, b"autosave=days&value=45&revision=1")
+        http(web.url, b"autosave=title&value=North+Harbor+Retention&revision=" + title_revision.encode())
+        http(web.url, publish)
+        assert (web.grade() is None) is passes
+
+
+@pytest.mark.parametrize(("posts", "passes"), [
+    ([b"loaded=stock", b"loaded=orders", b"loaded=returns", b"orders=17&returns=3&stock=46&net=32"], True),
+    ([b"loaded=stock", b"loaded=orders", b"orders=17&returns=3&stock=46&net=32", b"loaded=returns"], False),
+    ([b"loaded=stock", b"loaded=orders", b"orders=17&returns=3&stock=46&net=32"], False),
+])
+def test_tab_grader_requires_loaded_sources_before_a_single_final_submit(posts, passes):
+    task_id = "browser-reconcile-tabs"
+    with serve(TASKS[task_id], terminal=TERMINAL_CHECKS[task_id]) as web:
+        http(web.url)
+        for payload in posts:
+            http(web.url, payload)
+        assert (web.grade() is None) is passes
+
+
+@pytest.mark.parametrize(("queries", "passes"), [
+    ([b"Marin+Ochoa", b"Ochoa"], True),
+    ([b"Marin+Ochoa", b"Marin+Ochoa", b"marin+ochoa", b"Ochoa"], False),
+    ([b"Marin+Ochoa"], False),
+])
+def test_search_grader_counts_normalized_queries_and_requires_a_match(queries, passes):
+    task_id = "browser-search-trap"
+    with serve(TASKS[task_id], terminal=TERMINAL_CHECKS[task_id]) as web:
+        http(web.url)
+        for value in queries:
+            http(web.url, b"query=" + value)
+        http(web.url, b"confirm=P-611")
+        assert (web.grade() is None) is passes
 
 
 def test_file_grader_checks_names_contents_extras_and_symlinks(tmp_path):
@@ -78,9 +161,14 @@ def test_readme_commands_parse_and_comparison_handles_partial_results(tmp_path):
     trial = {"task": "browser-click", "trial": 1, "success": False, "wall_seconds": 3, "screenshots": 2,
                  "actions": {"left_click": 1}, "input_tokens": None, "output_tokens": None}
     atomic_json(base, {"schema": SCHEMA, "trials": [trial]})
-    atomic_json(head, {"schema": SCHEMA, "trials": [dict(trial, success=True, input_tokens=55, output_tokens=5)]})
+    atomic_json(head, {"schema": SCHEMA, "trials": [dict(trial, success=True, input_tokens=55, output_tokens=5),
+                                                  dict(trial, task="browser-pagination-trap")]})
     table = compare(base, head)
     assert "| browser-click | 0/1 (0%) → 1/1 (100%) | 3.0 → 3.0 | 1 → 1 | 2 → 2 | — → 60 |" in table
+    assert "| **v2** | — → 0/1 (0%) |" in table
+    assert "| **legacy** | 0/1 (0%) → 1/1 (100%) |" in table
+    assert "| v2 arc D | — → 0/1 (0%) |" in table
+    assert "95% Wilson interval: — → 0%–79%" in table
     original = head.read_text()
     with pytest.raises(ValueError, match="Out of range"):
         atomic_json(head, {"bad": float("nan")})
@@ -175,6 +263,77 @@ async def test_trial_drives_real_loop_and_resets_on_success_or_cancel(tmp_path, 
     assert backend.stopped is cancel
     with pytest.raises(OSError):
         http(backend.url)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["pass", "wrong-file", "wrong-browser", "cancel"])
+async def test_multiapp_grades_both_phases_with_single_window_and_retained_history(tmp_path, outcome):
+    phases = []
+    typing_started = asyncio.Event()
+    release_type = asyncio.Event()
+
+    class HandoffDesktop(Desktop):
+        async def open_window(self, task, folder, url):
+            self.folder = folder
+            phases.append(("open", task.app))
+            if url and outcome != "wrong-browser":
+                await asyncio.to_thread(http, url)
+            elif not url:
+                self.document = folder / task.document
+
+        async def close_window(self):
+            await super().close_window()
+            phases.append(("close",))
+
+        async def verify_windows(self):
+            phases.append(("verify",))
+            return "unchanged"
+
+        async def type_text(self, text):
+            typing_started.set()
+            if outcome == "cancel":
+                await asyncio.wait_for(release_type.wait(), 10)
+            self.document.write_text(text + ("\n" if outcome == "wrong-file" else ""), encoding="utf-8")
+
+    provider = ScriptedProvider([
+        ScriptedTurn(content=[TextContent("The code from the matrix is OPS-L2-W.")]),
+        ScriptedTurn(tool_calls=[ToolCall("type", "computer", {"action": "type", "text": "RQ-52: OPS-L2-W"})]),
+        ScriptedTurn(content=[TextContent("done")]),
+    ])
+    backend = HandoffDesktop(frontmost_bundle_id=TEXTEDIT)
+    workspace = tmp_path / "trial"
+    workspace.mkdir()
+    rows = []
+    with eval_home(tmp_path) as home:
+        operation = asyncio.create_task(run_trial("multiapp-browser-code-note", 1, provider, backend, workspace, home, rows))
+        try:
+            if outcome == "cancel":
+                await asyncio.wait_for(typing_started.wait(), 10)
+                operation.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(operation, 10)
+            else:
+                await asyncio.wait_for(operation, 10)
+        finally:
+            release_type.set()
+            if not operation.done():
+                operation.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(operation, 10)
+
+    assert phases == [("open", BROWSER), ("close",), ("verify",), ("open", TEXTEDIT), ("close",), ("verify",)]
+    assert b"The code from the matrix is OPS-L2-W." in provider.request_bytes[1]
+    assert b"In the open approval.txt" in provider.request_bytes[1]
+    assert rows[0]["window_check"] == "unchanged"
+    assert rows[0]["agent_turns"] == 2
+    assert not backend.folder.exists()
+    assert rows[0]["success"] is (outcome == "pass")
+    assert rows[0]["failure_reason"] == {
+        "pass": None,
+        "wrong-file": "incorrect file contents: approval.txt",
+        "wrong-browser": "did not visit the fixture root",
+        "cancel": "cancelled",
+    }[outcome]
 
 
 @pytest.mark.asyncio

@@ -10,20 +10,31 @@ import subprocess
 import sys
 import time
 from collections import Counter
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, ExitStack, aclosing, contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from .fixture import BROWSER, FINDER, TASKS, TEXTEDIT, grade_files, seed, serve
+from .fixture import (
+    BROWSER,
+    FINDER,
+    GROUPS,
+    TASKS,
+    TERMINAL_CHECKS,
+    TEXTEDIT,
+    grade_files,
+    seed,
+    serve,
+)
 from .results import SCHEMA, atomic_json, compare
 
 DEFAULT_PROVIDER = "codex"
 DEFAULT_MODEL = "gpt-5.6-luna"
 TRIAL_SECONDS = 480
 CLEANUP_SECONDS = 8
-SUITE_SECONDS = 3500
 SUITE_DOLLARS = 10
 ROOT = Path(__file__).resolve().parents[2]
 POLICY = (
@@ -56,7 +67,10 @@ def eval_home(root: Path):
         yield home
 
 
-async def agent_run(provider, backend, workspace: Path, home: Path, prompt: str, row: dict, runtime: AsyncExitStack) -> None:
+async def agent_run(
+    provider, backend, workspace: Path, home: Path, prompts: tuple[str, ...], row: dict, runtime: AsyncExitStack,
+    between_turns: Callable[[], Awaitable[None]] | None = None,
+) -> None:
     from zeta.config.settings import load_settings
     from zeta.core.approval import ApprovalPolicy
     from zeta.core.slash import UsageSnapshot, _snapshot_cost
@@ -110,25 +124,40 @@ async def agent_run(provider, backend, workspace: Path, home: Path, prompt: str,
         )
         runtime.push_async_callback(loop.close)
         await loop.activate()
-        row["agent_turns"] = 1
-        async with aclosing(loop.run_turn(prompt, origin=MessageOrigin.USER)) as events:
-            async for event in events:
-                if event.type is StreamEventType.TURN_START:
-                    row["steps"] += 1
-                if event.type is StreamEventType.TOOL_EXECUTION_START and event.tool_call.name == "computer":
-                    actions[event.tool_call.arguments.get("action", "unknown")] += 1
-                if event.type is StreamEventType.TOOL_EXECUTION_END and event.tool_result is not None:
-                    structured = event.tool_result.structured_content or {}
-                    if structured.get("computer", {}).get("has_screenshot"):
-                        row["screenshots"] += 1
-                if problem := getattr(backend, "unsafe", None):
-                    raise problem
-                if event.type is StreamEventType.ERROR:
-                    raise RuntimeError(event.error.message if event.error else "agent error")
+        for index, prompt in enumerate(prompts):
+            if index and between_turns is not None:
+                await between_turns()
+            row["agent_turns"] += 1
+            async with aclosing(loop.run_turn(prompt, origin=MessageOrigin.USER)) as events:
+                async for event in events:
+                    if event.type is StreamEventType.TURN_START:
+                        row["steps"] += 1
+                    if event.type is StreamEventType.TOOL_EXECUTION_START and event.tool_call.name == "computer":
+                        arguments = event.tool_call.arguments
+                        action = arguments.get("action", "unknown")
+                        row["computer_calls"] += 1
+                        if action == "batch":
+                            members = arguments.get("actions")
+                            if isinstance(members, list):
+                                for member in members:
+                                    if isinstance(member, dict) and isinstance(name := member.get("action"), str) and name != "batch":
+                                        actions[name] += 1
+                        else:
+                            actions[action if isinstance(action, str) else "unknown"] += 1
+                    if event.type is StreamEventType.TOOL_EXECUTION_END and event.tool_result is not None:
+                        structured = event.tool_result.structured_content or {}
+                        if structured.get("computer", {}).get("has_screenshot"):
+                            row["screenshots"] += 1
+                    if problem := getattr(backend, "unsafe", None):
+                        raise problem
+                    if event.type is StreamEventType.ERROR:
+                        raise RuntimeError(event.error.message if event.error else "agent error")
     finally:
         row["actions"] = dict(actions)
+        if row["steps"]:
+            row["actions_per_turn"] = actions.total() / row["steps"]
         if shortcuts := getattr(backend, "refused_shortcuts", None):
-            row["refused_shortcuts"] = list(shortcuts)
+            row.setdefault("refused_shortcuts", []).extend(shortcuts)
 
 
 async def _bounded(tasks, force_stop, *, deadline=None) -> tuple[list[str], bool]:
@@ -161,7 +190,8 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
 
     task = TASKS[task_id]
     row = {"task": task_id, "trial": trial, "window_check": "not_checked", "success": False, "failure_reason": None, "wall_seconds": 0.0,
-           "agent_turns": 0, "steps": 0, "actions": {}, "screenshots": 0, "input_tokens": None, "output_tokens": None,
+           "phase_reached": 0, "agent_turns": 0, "steps": 0, "actions": {}, "computer_calls": 0, "actions_per_turn": None,
+           "screenshots": 0, "input_tokens": None, "output_tokens": None,
            "cached_input_tokens": None, "cache_write_tokens": None, "estimated_cost_usd": None}
     rows.append(row)
     start = time.monotonic()
@@ -169,25 +199,74 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
     runtime = AsyncExitStack()
     setup = None
     web = None
+    window_pending = False
     row["fixture_requests"] = []
 
     async def work():
-        nonlocal setup, web
+        nonlocal setup, web, window_pending
         directory = fixture.enter_context(TemporaryDirectory(dir=workspace.parent, prefix="fixture-"))
         folder = Path(directory) / Path(directory).name
         seed(folder, task)
-        web = fixture.enter_context(serve(task)) if task.pages else None
+        web = fixture.enter_context(serve(task, terminal=TERMINAL_CHECKS.get(task_id))) if task.pages else None
         await backend.preflight()
         # If interrupted during launch, let setup identify the one opened window before closing.
-        setup = asyncio.create_task(backend.open_window(task, folder, web.url if web else ""))
+        first = replace(task, typing=()) if task.second_app else task
+        window_pending = True
+        setup = asyncio.create_task(backend.open_window(first, folder, web.url if web else ""))
         row["launch_method"] = await asyncio.shield(setup)
-        await agent_run(provider, backend, workspace, home, task.prompt, row, runtime)
-        row["failure_reason"] = web.grade() if web else grade_files(folder, task)
+        row["phase_reached"] = 1
+
+        async def launch_second():
+            nonlocal window_pending
+            await close_and_verify()
+            if incomplete := row.get("cleanup_error"):
+                raise UnsafeDesktop(incomplete)
+            await backend.preflight()
+            if execution.cancelling():
+                return None
+            window_pending = True
+            row["window_check"] = "not_checked"
+            return await backend.open_window(replace(task, app=task.second_app), folder, "")
+
+        async def handoff():
+            nonlocal setup
+            # Shield close/verify and second launch as one transaction. Cleanup joins it before closing again.
+            if shortcuts := getattr(backend, "refused_shortcuts", None):
+                row["refused_shortcuts"] = list(shortcuts)
+                shortcuts.clear()
+            setup = asyncio.create_task(launch_second())
+            row["second_launch_method"] = await asyncio.shield(setup)
+            row["phase_reached"] = 2
+
+        prompts = (task.prompt, task.second_prompt) if task.second_prompt else (task.prompt,)
+        await agent_run(provider, backend, workspace, home, prompts, row, runtime,
+                        between_turns=handoff if task.second_app else None)
+        reasons = [web.grade() if web else None, grade_files(folder, task) if web is None or task.second_app else None]
+        row["failure_reason"] = "; ".join(reason for reason in reasons if reason) or None
+
+    async def close_and_verify():
+        nonlocal window_pending
+        if not window_pending:
+            return
+        try:
+            if incomplete := await backend.close_window():
+                row["cleanup_error"] = incomplete
+                row["failure_reason"] = row["failure_reason"] or incomplete
+            row["window_check"] = await backend.verify_windows()
+            window_pending = False
+            if row["window_check"] == "changed":
+                raise UnsafeDesktop("pre-existing app windows changed; stopping the suite")
+        finally:
+            if (pid := getattr(backend, "browser_terminated_pid", None)) is not None:
+                row["browser_terminated_pid"] = pid
+            if changes := getattr(backend, "window_changes", None):
+                row["window_check"] = "changed"
+                row["window_changes"] = list(changes)
 
     async def reset_window():
         if setup is not None:
             try:
-                if task.app == BROWSER and not setup.done():
+                if task.app == BROWSER and row["phase_reached"] == 0 and not setup.done():
                     setup.cancel()
                 await asyncio.shield(setup)
             except asyncio.CancelledError:
@@ -196,19 +275,7 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
             except (SkipTask, UnsafeDesktop):
                 pass  # The trial already reports the setup error.
             finally:
-                try:
-                    if incomplete := await backend.close_window():
-                        row["cleanup_error"] = incomplete
-                        row["failure_reason"] = row["failure_reason"] or incomplete
-                    row["window_check"] = await backend.verify_windows()
-                    if row["window_check"] == "changed":
-                        raise UnsafeDesktop("pre-existing app windows changed; stopping the suite")
-                finally:
-                    if (pid := getattr(backend, "browser_terminated_pid", None)) is not None:
-                        row["browser_terminated_pid"] = pid
-                    if changes := getattr(backend, "window_changes", None):
-                        row["window_check"] = "changed"
-                        row["window_changes"] = list(changes)
+                await close_and_verify()
 
     async def close_runtime():
         if not execution.done():
@@ -250,7 +317,17 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
         errors.extend(storage_errors)
         interrupted |= storage_interrupted
         if web is not None:
-            row["fixture_requests"] = list(web.requests)
+            requests = row["fixture_requests"] = list(web.requests)
+            identical = Counter((r["method"], r["path"], tuple(sorted((k, tuple(v)) for k, v in r["fields"].items())))
+                                for r in requests)
+            row["fixture_diagnostics"] = {
+                "repeated_identical_requests": sum(n - 1 for n in identical.values()),
+                "invalid_posts": sum(r["method"] == "POST" for r in requests) - len(web.submissions) + sum(
+                    fields.get("state") == ["invalid"] or ("capacity_version" in fields and fields["capacity_version"] != ["3"])
+                    for _, fields in web.submissions
+                ),
+                "loaded_states": [name for _, fields in web.submissions for name in fields.get("loaded", [])],
+            }
         row["wall_seconds"] = round(time.monotonic() - start, 3)
         if errors:
             row["cleanup_error"] = "; ".join(errors)
@@ -281,6 +358,7 @@ async def suite(args, lane: Path, output: Path) -> dict:
 
     from .reset import Desktop, UnsafeDesktop
 
+    task_ids = args.tasks or GROUPS[args.group or "v2"]
     helper = Path(os.environ.get("ZETA_COMPUTER_HELPER", lane / "helper/zeta-computer-helper")).expanduser()
     stamp = datetime.now(UTC).isoformat()
     result = {"schema": SCHEMA, "git_sha": _revision(), "helper_hello": None, "provider": args.provider,
@@ -299,9 +377,9 @@ async def suite(args, lane: Path, output: Path) -> dict:
                 try:
                     result["helper_hello"] = hello = await backend.hello()
                     await backend.preflight(hello)
-                    deadline = time.monotonic() + SUITE_SECONDS
+                    deadline = time.monotonic() + len(task_ids) * args.trials * (TRIAL_SECONDS + CLEANUP_SECONDS)
                     cost = 0.0
-                    for task_id in args.tasks:
+                    for task_id in task_ids:
                         for trial in range(1, args.trials + 1):
                             backend.cleanup_deadline = None
                             remaining = deadline - time.monotonic()
@@ -343,7 +421,9 @@ def parser() -> argparse.ArgumentParser:
     cli = argparse.ArgumentParser(description=__doc__)
     commands = cli.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="run the suite on the local macOS desktop")
-    run.add_argument("--tasks", nargs="+", choices=tuple(TASKS), default=list(TASKS))
+    selection = run.add_mutually_exclusive_group()
+    selection.add_argument("--group", choices=tuple(GROUPS), help="task group (default: v2)")
+    selection.add_argument("--tasks", nargs="+", choices=tuple(TASKS), help="exact task ids")
     run.add_argument("--require-no-existing-windows", action="store_true",
                      help="skip if the task app already has windows")
     run.add_argument("--trials", type=int, default=1)
@@ -376,7 +456,7 @@ def main() -> None:
         if args.command == "compare":
             print(compare(args.base, args.head))
             return
-        if args.trials < 1 or len(set(args.tasks)) != len(args.tasks):
+        if args.trials < 1 or (args.tasks and len(set(args.tasks)) != len(args.tasks)):
             cli.error("--trials must be positive and --tasks must not contain duplicates")
         lane = Path.home() / ".zeta/scratch/cu-improve"
         output = args.output or lane / "results" / datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ.json")
