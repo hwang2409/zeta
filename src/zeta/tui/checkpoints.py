@@ -713,12 +713,11 @@ class CheckpointTranscriptMixin:
             for unit in page.units
             if not hasattr(unit.value, "type")
         )
-        parked_rows, self._parked_root_rows = self._parked_root_rows, []
-        parked_notifications = {key for _, key, _ in parked_rows if key is not None}
+        held_receipts = self._root_notices.pending_receipt_ids()
         self._rendering_history = True
         try:
             for _ in self._render_history_entries(
-                entries, rendered_notifications, parked_notifications
+                entries, rendered_notifications, held_receipts
             ):
                 pass
         finally:
@@ -726,7 +725,7 @@ class CheckpointTranscriptMixin:
         if live_values:
             self._transcript.adopt_units(live_values)
         # The root pager is bound again; publish held rows in delivery order.
-        self._publish_parked_root_rows(parked_rows)
+        self._root_notices.replay()
         marker_write = self._persist_rendered_notifications(
             rendered_notifications, asynchronous=True
         )
@@ -735,22 +734,11 @@ class CheckpointTranscriptMixin:
             self._history_marker_tasks.add(task)
             task.add_done_callback(self._history_marker_tasks.discard)
 
-    def _publish_parked_root_rows(
-        self, rows: list[tuple[RenderableType, str | None, bool]]
-    ) -> None:
-        seen: set[str] = set()
-        for renderable, notification_id, blank_before in rows:
-            if notification_id is not None:
-                if notification_id in seen:
-                    continue
-                seen.add(notification_id)
-            self._print_unit(renderable, blank_before=blank_before)
-
     def _render_history_entries(
         self,
         branch: tuple[Any, ...],
         rendered_notifications: list[str],
-        parked_notifications: Collection[str] = (),
+        held_receipts: Collection[str] = (),
     ) -> Iterator[None]:
         """Render one already bounded, detached history page."""
 
@@ -815,7 +803,7 @@ class CheckpointTranscriptMixin:
                         and entry.id not in acknowledged_notifications
                         and entry.id not in presented_notifications
                     ):
-                        if entry.id in parked_notifications:
+                        if entry.id in held_receipts:
                             # The live delivery will paint this receipt in arrival order.
                             rendered_notifications.append(entry.id)
                             yield

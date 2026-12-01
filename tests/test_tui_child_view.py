@@ -44,6 +44,7 @@ from zeta.protocol.types import (
 )
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
+from zeta.tools._shared.background_task_types import BackgroundTaskNotice
 from zeta.tui.app import TUIApp
 
 
@@ -166,7 +167,7 @@ async def _enter_child(app: TUIApp, pipe, *, child_id: str = CHILD_ID, expect_lo
     await navigation.wait_for_publication()
 
 
-async def _return_to_root(app: TUIApp, pipe) -> None:
+async def _return_to_root(app: TUIApp, pipe, *, key: str = "h") -> None:
     navigation = app._agent_navigation
     if not navigation.child_view_focused() and not navigation.list_focused():
         await _wait_until(
@@ -182,10 +183,10 @@ async def _return_to_root(app: TUIApp, pipe) -> None:
         what="visible child navigation focus",
     )
     await navigation.wait_for_publication()
-    await _send(pipe, "h")
+    await _send(pipe, key)
     await _wait_until(
         lambda: not app._agent_navigation.child_view_active,
-        what="root transcript after h",
+        what=f"root transcript after back key {key!r}",
     )
     await navigation.wait_for_publication()
 
@@ -422,15 +423,22 @@ async def test_root_follows_latest_tail_after_child_view(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("exit_via", ["h", "escape", "picker-after-child-switch"])
 async def test_root_background_rows_arrive_in_order_after_child_view(
-    tmp_path: Path,
+    tmp_path: Path, exit_via: str,
 ) -> None:
-    fixture = await asyncio.to_thread(generate_child_view_home, tmp_path)
-    with await asyncio.to_thread(
-        ConversationStore, fixture.home / "sessions", session_id=fixture.session_id
-    ) as store:
+    with ConversationStore(tmp_path / "sessions", session_id="root") as store:
+        parent = store.session_dir
+        for depth, child_id in enumerate(("1", "2"), start=1):
+            with ConversationStore(parent / "agents", session_id=child_id) as child:
+                child.start_agent_lifecycle(
+                    handle=f"{parent.name}:{child_id}", started_at="2026-01-01T00:00:00+00:00",
+                    depth=depth, agent_type="worker", description=f"worker {child_id}",
+                )
+                child.append_message(Message(MessageRole.ASSISTANT, [TextContent(f"child {child_id}")]))
+                parent = child.session_dir
         loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty())
-        app = TUIApp(loop, provider="codex", model="offline", resumed=True, zeta_home=fixture.home)
+        app = TUIApp(loop, provider="codex", model="offline", resumed=True, zeta_home=tmp_path)
         output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=120), enable_cpr=False)
         with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
             session = app._make_session()
@@ -439,27 +447,40 @@ async def test_root_background_rows_arrive_in_order_after_child_view(
                 await _wait_until(
                     lambda: session.app.is_running and app.interaction_ready(), what="ready TUI"
                 )
-                await _enter_child(app, pipe)
-                rows = ["root-B5-first", "root-B5-second", "root-B5-third"]
+                await _enter_child(app, pipe, child_id="1")
+                rows = ["root-B5-lifecycle", "root-B5-config", "root-B5-receipt", "root-B5-tail"]
                 with set_app(session.app):
+                    loop.tool_registry.background_tasks._notice(BackgroundTaskNotice(
+                        message=rows[0], task_id="b5", phase="task_kill", owner="run_background",
+                    ))
                     loop._publish_background_event(StreamEvent(
-                        StreamEventType.CONFIG_CHANGED, data={"message": rows[0]},
+                        StreamEventType.CONFIG_CHANGED, data={"message": rows[1]},
                     ))
                     delta = await store.commit_async(AppendConversationRows((
                         ConversationRow("notification", {
                             "origin": "notification", "kind": "task_exited", "task_id": "b5",
-                            "headline": rows[1], "exit_code": 0, "output_tail": "",
+                            "headline": rows[2], "exit_code": 0, "output_tail": "",
                         }),
                     )), store.conversation_generation)
                     notice = delta.committed_entries[-1]
-                    loop._publish_background_event(StreamEvent(
+                    event = StreamEvent(
                         StreamEventType.AGENT_NOTIFICATION,
                         data={"notification_id": notice.id, **notice.data}, row_seq=notice.seq,
-                    ))
+                    )
+                    loop._publish_background_event(event)
+                    loop._publish_background_event(event)
+                assert not re.findall(r"root-B5-[a-z]+", await _terminal_text(app))
+                if exit_via == "picker-after-child-switch":
+                    await _enter_child(app, pipe, child_id="2")
+                with set_app(session.app):
                     loop._publish_background_event(StreamEvent(
-                        StreamEventType.CONFIG_CHANGED, data={"message": rows[2]},
+                        StreamEventType.CONFIG_CHANGED, data={"message": rows[3]},
                     ))
-                await _return_to_root(app, pipe)
+                assert not re.findall(r"root-B5-[a-z]+", await _terminal_text(app))
+                if exit_via == "picker-after-child-switch":
+                    await _leave_via_picker(app, pipe)
+                else:
+                    await _return_to_root(app, pipe, key="\x1b" if exit_via == "escape" else "h")
                 drawn_rows = re.findall(r"root-B5-[a-z]+", await _terminal_text(app))
                 assert drawn_rows == rows, "root background rows must appear once, in arrival order"
             finally:
