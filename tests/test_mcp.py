@@ -823,7 +823,7 @@ async def test_stdio_write_after_server_exit_preserves_protocol_error(
         stdout=asyncio.subprocess.PIPE,
     )
     client._process = process
-    reader_task = asyncio.create_task(client._read_stdout())
+    reader_task = asyncio.create_task(client._read_stdout(client._generation, asyncio.Future()))
     client._reader_task = reader_task
     try:
         await process.wait()
@@ -859,7 +859,7 @@ async def test_stdio_write_failure_does_not_wait_for_live_stdout(
     assert process.stderr is not None
     await asyncio.wait_for(process.stderr.readexactly(5), timeout=10)
     client._process = process
-    client._reader_task = asyncio.create_task(client._read_stdout())
+    client._reader_task = asyncio.create_task(client._read_stdout(client._generation, asyncio.Future()))
     try:
         with pytest.raises(MCPTransportError, match="closed its input"):
             await asyncio.wait_for(client._request("initialize", {}), timeout=10)

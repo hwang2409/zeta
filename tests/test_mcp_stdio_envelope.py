@@ -479,7 +479,7 @@ async def test_valid_large_stdio_frame_parse_allows_event_loop_heartbeat(
 
     monkeypatch.setattr(stdio_module.json, "load", observed_load)
     try:
-        frames = [item async for item in client._read_messages(stream)]
+        frames = [item async for item in client._read_messages(stream, 0, asyncio.Future())]
         assert len(frames) == 1
         assert heartbeat.is_set()
         assert parse_threads != [main_thread]
@@ -538,7 +538,7 @@ async def test_tiny_stdio_reads_keep_spill_writes_and_frame_accounting_bounded(
     )
 
     try:
-        frames = [frame async for frame in client._read_messages(_OneByteReader(data))]
+        frames = [frame async for frame in client._read_messages(_OneByteReader(data), 0, asyncio.Future())]
         assert temporary.handle.write_count == 1
         assert len(frames) == 1
         assert frames[0].total_bytes == len(data)
@@ -690,14 +690,9 @@ async def test_late_old_generation_frame_cannot_resolve_new_request(
             yield frame
 
     monkeypatch.setattr(client, "_read_messages", observe_reader)
-    read_stdout = client._read_stdout
-    if "generation" in inspect.signature(read_stdout).parameters:
-        old_reader = asyncio.create_task(read_stdout(client._generation))
-        await reader_started.wait()
-        client._generation += 1
-    else:
-        old_reader = asyncio.create_task(read_stdout())
-        await reader_started.wait()
+    old_reader = asyncio.create_task(client._read_stdout(client._generation, asyncio.Future()))
+    await reader_started.wait()
+    client._generation += 1
 
     new_stream = asyncio.StreamReader()
     new_process = Process(new_stream)
