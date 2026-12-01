@@ -1176,7 +1176,7 @@ _RM_DENY = {"always_deny": {"bash(rm *)"}}
         pytest.param("git status\ngit diff", _GIT_PAIR, ALLOW, id="newline"),
         pytest.param("git status; git diff", _GIT_STATUS, ASK, id="uncovered"),
         pytest.param("git status | rm -rf /", _GIT_STATUS | _RM_DENY, DENY, id="deny-stage"),
-        pytest.param('cd /; "/bin/rm" -rf x', _ANY_BASH_SUBJECT | _RM_DENY, DENY,
+        pytest.param('true; "/bin/rm" -rf x', _ANY_BASH_SUBJECT | _RM_DENY, DENY,
                      id="deny-parsed-basename"),
         pytest.param("cd / && rm -rf x $(true)", _RM_DENY, DENY, id="deny-fallback"),
         pytest.param("rm -rf x $(true)", _RM_DENY | {"default": ALLOW}, DENY, id="deny-yolo"),
@@ -1196,6 +1196,30 @@ _RM_DENY = {"always_deny": {"bash(rm *)"}}
         pytest.param(" \tgit status\t-s \n", _GIT_STATUS, ALLOW, id="outer-whitespace-and-tab"),
         pytest.param('echo "a b"', {"always_allow": {"bash(echo 'a b')"}}, ALLOW, id="quoted-arg"),
         pytest.param("echo *.txt ~", {"always_allow": {"bash(echo *)"}}, ALLOW, id="glob-tilde-args"),
+        pytest.param("true && echo ok", {"always_allow": {"bash(true)", "bash(echo ok)"}},
+                     ALLOW, id="pure-builtins"),
+        pytest.param("[ x = x ] && true", {"always_allow": {"bash('[' x = x ']')", "bash(true)"}},
+                     ALLOW, id="pure-bracket"),
+        pytest.param("trap 'printf HIDDEN' EXIT; true", {
+            "always_allow": {"bash(trap *)", "bash(true)"},
+        }, ASK, id="trap-exit"),
+        pytest.param("trap 'printf HIDDEN' ERR; false", {
+            "always_allow": {"bash(trap *)", "bash(false)"},
+        }, ASK, id="trap-err"),
+        pytest.param("trap 'printf HIDDEN' EXIT; true", _BARE_BASH, ALLOW, id="trap-bare"),
+        pytest.param("trap 'printf HIDDEN' EXIT; true", {"default": ALLOW}, ALLOW, id="trap-yolo"),
+        pytest.param("hash -p /tmp/x git; git status", {
+            "always_allow": {"bash(hash *)", "bash(git status)"},
+        }, ASK, id="hash-resolution"),
+        pytest.param("declare -x PATH=/tmp:/usr/bin; git status", {
+            "always_allow": {"bash(declare *)", "bash(git status)"},
+        }, ASK, id="declare-path"),
+        pytest.param("printf -v PATH /tmp:/usr/bin; git status", {
+            "always_allow": {"bash(printf *)", "bash(git status)"},
+        }, ASK, id="printf-path"),
+        pytest.param("cd sub && ./x", {
+            "always_allow": {"bash(cd sub)", "bash(./x)"},
+        }, ASK, id="cd-resolution"),
         pytest.param("echo $(id)", _BARE_BASH, ALLOW, id="bare-unsupported"),
         pytest.param(None, _BARE_BASH, ALLOW, id="bare-legacy"),
         pytest.param(None, _GIT_STATUS, ASK, id="legacy-unreadable-allow"),
@@ -1274,6 +1298,20 @@ def test_bash_command_policy(
         policy.decide(capability),
         policy.decide_for_child(capability, parent_cwd=tmp_path, child_cwd=tmp_path),
     ) == (expected, expected)
+
+
+def test_bash_command_policy_limits_parsing() -> None:
+    prefix = "git status "
+    command = prefix + "a" * (8192 - len(prefix))
+    policy = ApprovalPolicy(**_GIT_STATUS)
+    assert policy.decide(_capability("bash", {"command": command})) is ALLOW
+    over_limit = _capability("bash", {"command": command + "a"})
+    assert policy.decide(over_limit) is ASK
+    assert ApprovalPolicy(**_BARE_BASH).decide(over_limit) is ALLOW
+    assert ApprovalPolicy(default=ALLOW, **_GIT_STATUS).decide(over_limit) is ALLOW
+    restricted = _capability("bash", {"command": command + "; /bin/rm x"})
+    assert ApprovalPolicy(**(_BARE_BASH | _RM_DENY)).decide(restricted) is DENY
+    assert ApprovalPolicy(default=ALLOW, always_ask={"bash(rm *)"}).decide(restricted) is ASK
 
 
 def test_bare_rules_still_match_any_valid_subject() -> None:

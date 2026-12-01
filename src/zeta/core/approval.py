@@ -28,24 +28,34 @@ from .store import ConversationStore
 PRECEDENCE = ("deny", "ask", "allow", "default")
 PENDING_APPROVAL_LIMIT = 64
 
+# Bound the synchronous shlex work before scanning or tokenizing.
+_BASH_PARSE_LIMIT = 8192  # characters
 _BASH_COMMAND_SEPARATORS = re.compile(r"[;&|\n`()]+")
 _BASH_PUNCTUATION = ";&|<>()\n"
 _BASH_SEPARATORS = {";", "&&", "||", "|", "\n"}
 _BASH_UNSUPPORTED_CHARS = re.compile(r"[\\$`#\x00-\x08\x0b-\x1f\x7f]")
 _BASH_DYNAMIC_EXECUTABLE = re.compile(r"[?*\[~{}]|^[a-zA-Z_][a-zA-Z0-9_]*\+?=")
-_BASH_RESERVED_OR_INDIRECT = {
-    "if", "then", "else", "elif", "fi", "for", "while", "until", "case", "esac", "in",
-    "select", "do", "done", "function", "coproc", "!",
-    "eval", ".", "source", "sudo", "env", "command", "builtin", "exec", "nohup", "time",
-    "xargs", "find", "alias", "unalias", "set", "shopt",
-}
+# Bash 5.2 `compgen -b` and `compgen -k`.
+_BASH_BUILTINS_AND_KEYWORDS = frozenset({
+    ".", ":", "[", "alias", "bg", "bind", "break", "builtin", "caller", "cd", "command",
+    "compgen", "complete", "compopt", "continue", "declare", "dirs", "disown", "echo",
+    "enable", "eval", "exec", "exit", "export", "false", "fc", "fg", "getopts", "hash",
+    "help", "history", "jobs", "kill", "let", "local", "logout", "mapfile", "popd", "printf",
+    "pushd", "pwd", "read", "readarray", "readonly", "return", "set", "shift", "shopt",
+    "source", "suspend", "test", "times", "trap", "true", "type", "typeset", "ulimit", "umask",
+    "unalias", "unset", "wait",
+    "if", "then", "else", "elif", "fi", "case", "esac", "for", "select", "while", "until",
+    "do", "done", "in", "function", "time", "{", "}", "!", "[[", "]]", "coproc",
+})
+_BASH_PURE_BUILTINS = frozenset({":", "true", "false", "echo", "pwd", "test", "["})
+_BASH_EXTERNAL_WRAPPERS = {"sudo", "env", "nohup", "xargs", "find"}
 _SHELL_NAMES = {
     "ash", "bash", "busybox", "csh", "dash", "fish", "ksh", "ksh93", "mksh", "nu",
     "powershell", "pwsh", "rbash", "rksh", "sh", "tcsh", "yash", "zsh",
 }
 
 
-def _bash_restrictive_subjects(command: str) -> Iterable[str]:
+def _bash_restrictive_subjects(command: str, argvs: Iterable[list[str]]) -> Iterable[str]:
     yield command
     # Keep the 1a quote-blind vetoes, including on unsupported shell syntax.
     for part in _BASH_COMMAND_SEPARATORS.split(command):
@@ -57,6 +67,10 @@ def _bash_restrictive_subjects(command: str) -> Iterable[str]:
         _, slash, name = argv0.rpartition("/")
         if slash and name:
             yield name + segment[len(argv0):]
+    for argv in argvs:
+        _, slash, name = argv[0].rpartition("/")
+        if slash:
+            yield shlex.join([name, *argv[1:]])
 
 
 def _bash_quotes_supported(command: str) -> bool:
@@ -75,10 +89,16 @@ def _bash_quotes_supported(command: str) -> bool:
 
 
 def _bash_argv_supported(argv: list[str]) -> bool:
-    if not argv or not argv[0] or _BASH_DYNAMIC_EXECUTABLE.search(argv[0]):
+    if not argv or not argv[0]:
         return False
-    name = argv[0].rsplit("/", 1)[-1]
-    if name in _BASH_RESERVED_OR_INDIRECT:
+    executable = argv[0]
+    name = executable.rsplit("/", 1)[-1]
+    # A final lone `[` in the basename is literal; still check its directory.
+    if _BASH_DYNAMIC_EXECUTABLE.search(executable[:-1] if name == "[" else executable):
+        return False
+    if name in _BASH_EXTERNAL_WRAPPERS or (
+        name in _BASH_BUILTINS_AND_KEYWORDS and name not in _BASH_PURE_BUILTINS
+    ):
         return False
     return name not in _SHELL_NAMES or not any(
         arg.startswith("--command=") or arg == "--command"
@@ -89,7 +109,7 @@ def _bash_argv_supported(argv: list[str]) -> bool:
 
 def _parse_bash_commands(command: str) -> list[list[str]] | None:
     # shortcut: accept a small shell subset; use a Bash AST if richer syntax needs scoped allows.
-    if not _bash_quotes_supported(command):
+    if len(command) > _BASH_PARSE_LIMIT or not _bash_quotes_supported(command):
         return None
     lexer = shlex.shlex(command.strip(" \t\n"), posix=True, punctuation_chars=_BASH_PUNCTUATION)
     lexer.whitespace = " \t"
@@ -883,16 +903,14 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         normalized = [shlex.join(argv) for argv in argvs or ()]
         subjects = set(normalized)
         if command is not None and (deny or ask):
-            subjects.update(_bash_restrictive_subjects(command))
-            subjects.update(
-                shlex.join([argv[0].rsplit("/", 1)[-1], *argv[1:]])
-                for argv in argvs or () if "/" in argv[0]
-            )
+            subjects.update(_bash_restrictive_subjects(command, argvs or ()))
         for patterns, decision in ((deny, ApprovalDecision.DENY), (ask, ApprovalDecision.ASK)):
             if not patterns:
                 continue
             if None in patterns or command is None:
                 return decision, False
+            # fnmatchcase uses atomic groups between stars, so a fixed rule scans subjects
+            # without combinatorial backtracking. Keep the original 1a glob semantics.
             if any(
                 fnmatch.fnmatchcase(subject, pattern)
                 for pattern in patterns if pattern is not None
