@@ -50,6 +50,7 @@ class _Handled:
     content: list[dict[str, Any]] | None = None
     structured: dict[str, Any] | None = None
     screenshot: bool = False
+    expected_bundle: str | None = None
 
 
 _ActionHandler = Callable[[ToolRegistry, ComputerBackend, dict[str, Any]], Awaitable[_Handled]]
@@ -166,7 +167,7 @@ def _element_action(action: ElementAction) -> _ActionHandler:
         if not bundle:
             raise _BadAction("no frontmost app; take a fresh observation with observe")
         await backend.element_action(action, element_id, bundle, text)
-        return _Handled()
+        return _Handled(expected_bundle=bundle)
 
     return handle
 
@@ -363,7 +364,10 @@ async def run_action(registry: ToolRegistry, raw_action: object, args: dict[str,
             followup_capture = True
             state = None
             state = await _guard(registry, backend)
-            handled = await _capture_frame(registry, backend, args.get("display"))
+            expected_bundle = handled.expected_bundle
+            if expected_bundle is not None and state.frontmost_bundle_id != expected_bundle:
+                raise ComputerError("not_permitted", "frontmost app changed; observe again")
+            handled = await _capture_frame(registry, backend, args.get("display"), expected_bundle=expected_bundle)
         content = handled.content or []
         structured = handled.structured
         screenshot = handled.screenshot

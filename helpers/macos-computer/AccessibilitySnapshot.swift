@@ -226,9 +226,7 @@ func accessibilityAction(_ req: [String: Any]) throws {
         guard let focused = reader.related(application, kAXFocusedWindowAttribute) else { return false }
         return CFEqual(focused, generation.window)
     }
-    guard sameWindow(), let current = reader.classify(target.element),
-        current.role == target.role, current.subrole == target.subrole
-    else { throw HelperError.staleElement }
+    guard sameWindow() else { throw HelperError.staleElement }
     // Re-attest ancestry instead of trusting a detached element handle or an old window.
     var ancestor = target.element
     for _ in 0..<axMaxDepth {
@@ -248,7 +246,7 @@ func accessibilityAction(_ req: [String: Any]) throws {
         attribute = kAXFocusedAttribute
         value = kCFBooleanTrue
     } else if operation == "set_value", let text {
-        guard ["AXTextField", "AXTextArea", "AXComboBox"].contains(current.role) else { throw fallback }
+        guard ["AXTextField", "AXTextArea", "AXComboBox"].contains(target.role) else { throw fallback }
         attribute = kAXValueAttribute
         value = text as CFString
     }
@@ -258,7 +256,10 @@ func accessibilityAction(_ req: [String: Any]) throws {
         if result == .invalidUIElement { throw HelperError.staleElement }
         guard result == .success, settable.boolValue else { throw fallback }
     }
-    guard sameWindow(), try checkedAXFrontmost(bundle) == generation.pid else {
+    guard sameWindow(), let current = reader.classify(target.element),
+        current.role == target.role, current.subrole == target.subrole,
+        !secureRole(current.role, current.subrole), try checkedAXFrontmost(bundle) == generation.pid
+    else {
         try checkKilled(currentKill())
         throw HelperError.staleElement
     }
@@ -270,12 +271,14 @@ func accessibilityAction(_ req: [String: Any]) throws {
         }
         return AXUIElementPerformAction(target.element, kAXPressAction as CFString)
     }
-    try checkKilled(currentKill())
+    guard try checkedAXFrontmost(bundle) == generation.pid else {
+        throw HelperError.notPermitted("frontmost app changed during AX action; observe again before retrying")
+    }
     switch result {
     case .success: return
     case .invalidUIElement: throw HelperError.staleElement
-    case .cannotComplete: throw HelperError.internalError("AX action result is uncertain; observe again before retrying")
-    default: throw fallback
+    case .actionUnsupported, .attributeUnsupported, .notImplemented: throw fallback
+    default: throw HelperError.internalError("AX action result is uncertain; observe again before retrying")
     }
 }
 

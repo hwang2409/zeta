@@ -741,9 +741,11 @@ async def test_element_action_uses_current_snapshot_once(tmp_path: Path, action:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("guard", ["next_snapshot", "coordinate_input", "different_app", "locked", "secure_input", "killed", "not_allowed", "denied_approval"])
+@pytest.mark.parametrize("guard", ["next_snapshot", "coordinate_input", "different_app", "locked", "secure_input", "killed", "not_allowed", "denied_approval", "secure_target"])
 async def test_element_action_refuses_stale_or_guarded_target(tmp_path: Path, guard: str) -> None:
-    backend = FakeBackend(snapshot=AccessibilitySnapshot([{"id": "", "role": "AXButton"}]))
+    secure_target = guard == "secure_target"
+    node = {"id": "", "role": "AXTextField", "subrole": "AXSecureTextField"} if secure_target else {"id": "", "role": "AXButton"}
+    backend = FakeBackend(snapshot=AccessibilitySnapshot([node]))
     with ConversationStore(tmp_path / "sessions") as store:
         async with _computer_registry(tmp_path, backend=backend) as registry:
             observe = ToolCall("obs", "computer", {"action": "observe"})
@@ -759,13 +761,39 @@ async def test_element_action_refuses_stale_or_guarded_target(tmp_path: Path, gu
                 registry.computer_config = ComputerUseConfig(enabled=True)
             elif guard == "denied_approval":
                 registry.set_approval_policy(ApprovalPolicy(always_deny={"computer(press)"}, default="allow", store=store))
-            else:
+            elif not secure_target:
                 setattr(backend, guard, True)
-            result = await registry.execute(ToolCall("press", "computer", {"action": "press", "element_id": element_id}))
+            action = "set_value" if secure_target else "press"
+            args = {"text": "not a password"} if secure_target else {}
+            result = await registry.execute(ToolCall("element", "computer", {"action": action, "element_id": element_id, **args}))
     assert result["isError"]
     text = result["content"][0]["text"].lower()
-    if guard in {"next_snapshot", "coordinate_input", "different_app"}:
+    if guard in {"next_snapshot", "coordinate_input", "different_app", "secure_target"}:
         assert "stale element id" in text and "take a fresh observation" in text
     elif guard == "denied_approval":
         assert "denied" in text
-    assert not any(op[0] == "press" for op in backend.actions)
+    assert not any(op[0] == action for op in backend.actions)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("switch_during", ["action", "screenshot"])
+async def test_element_action_suppresses_followup_image_on_app_switch(tmp_path: Path, switch_during: str) -> None:
+    class SwitchingBackend(FakeBackend):
+        async def element_action(self, action, element_id, frontmost_bundle_id, text=None):
+            await super().element_action(action, element_id, frontmost_bundle_id, text)
+            if switch_during == "action":
+                self.frontmost_bundle_id = "com.example.other"
+
+        async def screenshot(self, display=None):
+            if switch_during == "screenshot" and any(op[0] == "press" for op in self.actions):
+                self.frontmost_bundle_id = "com.example.other"
+            return await super().screenshot(display)
+
+    backend = SwitchingBackend(snapshot=AccessibilitySnapshot([{"id": "", "role": "AXButton"}]))
+    async with _computer_registry(tmp_path, backend=backend) as registry:
+        observation = await registry.execute(ToolCall("obs", "computer", {"action": "observe"}))
+        element_id = observation["content"][-1]["text"].splitlines()[1].split()[0]
+        result = await registry.execute(ToolCall("press", "computer", {"action": "press", "element_id": element_id}))
+    assert not any(block["type"] == "image" for block in result["content"])
+    assert not result["isError"] and "done; screenshot failed" in result["content"][0]["text"]
+    assert backend.actions.count(("press", element_id, None)) == 1
