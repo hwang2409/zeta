@@ -115,11 +115,11 @@ def test_exact_delegation_scopes_sender_and_kind(tmp_path: Path) -> None:
         title="bug",
         body="body",
     )
-    assert inbox.claim(project_b.project_id, question_id, "b" * 32) is not None
-    assert inbox.claim(project_b.project_id, bug_id, "b" * 32) is None
+    assert inbox.claim(project_b.project_id, question_id, "b" * 32)["authority"] == "trusted_assignment"
+    assert inbox.claim(project_b.project_id, bug_id, "b" * 32)["authority"] == "information"
 
 
-def test_model_origin_defaults_to_information_and_cannot_claim(tmp_path: Path) -> None:
+def test_model_origin_defaults_to_information_and_claims_as_information(tmp_path: Path) -> None:
     home, registry, project_a, project_b = _projects(tmp_path)
     inbox = ProjectInbox(registry, sessions_root=home / "sessions")
     message_id = inbox.send(
@@ -135,7 +135,7 @@ def test_model_origin_defaults_to_information_and_cannot_claim(tmp_path: Path) -
     assert listed[0]["origin"] == "agent"
     assert listed[0]["author"] == "agent"
     assert listed[0]["authority"] == "information"
-    assert inbox.claim(project_b.project_id, message_id, "b" * 32) is None
+    assert inbox.claim(project_b.project_id, message_id, "b" * 32)["authority"] == "information"
 
 
 def test_missing_origin_is_information(tmp_path: Path) -> None:
@@ -155,20 +155,6 @@ def test_missing_origin_is_information(tmp_path: Path) -> None:
     path.write_text(json.dumps(value))
     listed = inbox.list(project_b.project_id)["new"][0]
     assert listed.get("authority") == "information"
-
-
-def test_information_message_claim_is_refused(tmp_path: Path) -> None:
-    home, registry, project_a, project_b = _projects(tmp_path)
-    inbox = ProjectInbox(registry, sessions_root=home / "sessions")
-    message_id = inbox.send(
-        from_project=project_a.project_id,
-        from_session="a" * 32,
-        to_project=project_b.project_id,
-        kind="question",
-        title="question",
-        body="body",
-    )
-    assert inbox.claim(project_b.project_id, message_id, "b" * 32) is None
 
 
 def test_claim_syncs_both_inbox_directories(

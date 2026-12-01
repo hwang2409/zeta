@@ -14,6 +14,7 @@ from uuid import uuid4
 from ..core.approval import ApprovalPolicy, ApprovalRequest, child_instance_in_subtree
 from ..core.store import ConversationStore
 from ..protocol.types import StreamEvent, StreamEventType, ToolCall
+from ..storage_format import APPROVAL_RESOLUTION_REASONS
 from . import approval_settlement, event_contract
 from .approval_settlement.approval_grants import (
     ApprovalRecord,
@@ -39,6 +40,19 @@ Offload = Callable[[Callable[[], object]], Awaitable[object]]
 logger = logging.getLogger(__name__)
 
 APPROVAL_SETTLEMENT_CLOSE_TIMEOUT = FRAME_CANCEL_GRACE
+
+
+def _abort_reason(disposition: str) -> str:
+    """Map a record disposition to the stored reason of its abort.
+
+    A close ("abort") or a reconnect grace means the controller is gone, as a
+    controller close writes; "active" or "external" aborts a canceled turn.
+    """
+    if disposition in APPROVAL_RESOLUTION_REASONS:
+        return disposition
+    if disposition in {"abort", "grace", "reclaiming"}:
+        return "controller_disconnected"
+    return "turn_canceled"
 
 
 ApprovalKey = str | tuple[str, str]
@@ -314,7 +328,7 @@ class ApprovalLifecycle:
             await self._terminate_approval_records(
                 foreground_only=False,
                 suppress_write_errors=True,
-                reason="session_closed",
+                reason=_abort_reason("abort"),
             )
             self._swap(self._state.records)
             return None
@@ -627,8 +641,9 @@ class ApprovalLifecycle:
             task = self._start_settlement(record, self._finish_external(record))
             self._change(record, settlement=task)
         elif record.disposition != "active" or self._is_closing():
-            reason = (
-                "turn_canceled" if record.disposition == "abort" else record.disposition
+            # an active record reaches here only because the close began
+            reason = _abort_reason(
+                "abort" if record.disposition == "active" else record.disposition
             )
             self._install_abort(self._reserve_record(record, reason), reason)
 
@@ -768,8 +783,8 @@ class ApprovalLifecycle:
             return None
         record = current
         if record.disposition != "active":
-            record = self._reserve_record(record, record.disposition)
-            await self._install_abort(record, record.disposition)
+            reason = _abort_reason(record.disposition)
+            await self._install_abort(self._reserve_record(record, reason), reason)
             return None
         request = policy.request_from_store(core_key, state[0], label=label)
         record = self._change(record, request=request)
@@ -1211,9 +1226,10 @@ class ApprovalLifecycle:
             self._change(record, settlement=None)
             return
         if record.disposition != "active":
-            record = self._reserve_record(record, record.disposition)
+            reason = _abort_reason(record.disposition)
+            record = self._reserve_record(record, reason)
             settlement = self._start_settlement(
-                record, self._settle_record(record, "abort", record.disposition)
+                record, self._settle_record(record, "abort", reason)
             )
             self._change(record, settlement=settlement)
             # the settlement's owner logs its failure; this publisher only waits
@@ -1228,11 +1244,7 @@ class ApprovalLifecycle:
         if current is None or current.token != record.token:
             return
         record = current
-        reason = (
-            record.disposition
-            if record.disposition not in {"active", "external"}
-            else "turn_canceled"
-        )
+        reason = _abort_reason(record.disposition)
         settlement = self._install_abort(self._reserve_record(record, reason), reason)
         # the settlement's owner logs its failure; this publisher only waits
         await asyncio.wait((settlement,))
