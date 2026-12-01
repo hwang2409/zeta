@@ -12,6 +12,7 @@ from threading import Lock
 from typing import Any
 
 from rich.console import RenderableType
+from rich.text import Text
 
 from ..agent.turn_limit import project_notification_data
 from ..core.checkpoints import BranchInfo, ConversationIntegrityError, load_session_json
@@ -26,6 +27,8 @@ from ..core.checkpoints.workspace import (
 from ..core.context_parts.code_audit import code_projection, nested_call_data
 from ..core.gc_policy import freeze_long_lived_heap
 from ..protocol.types import (
+    ASSISTANT_RESPONSE_ABORTED,
+    ASSISTANT_RESPONSE_STATE,
     FAILED_TURN_ERROR,
     FAILED_TURN_MARKER,
     ErrorInfo,
@@ -43,6 +46,7 @@ from ..protocol.types import (
     is_passive_harness_message,
     is_visible_harness_notice,
 )
+from . import theme
 from .cards.base import strip_terminal_controls
 from .render import (
     is_retryable_error,
@@ -732,6 +736,7 @@ class CheckpointTranscriptMixin:
 
         tool_calls: dict[str, ToolCall] = {}
         last_user: Message | None = None
+        rendered_users: set[str] = set()
         acknowledged_notifications = {
             entry.data["notification_id"]
             for entry in branch
@@ -814,7 +819,10 @@ class CheckpointTranscriptMixin:
                 if message.role is MessageRole.USER:
                     self._failed_turn = None
                     last_user = message
-                    self._print_user(message)
+                    # A failed row can carry its prompt across a page boundary for retry.
+                    if entry.id not in rendered_users:
+                        self._print_user(message)
+                        rendered_users.add(entry.id)
                 elif message.role is MessageRole.ASSISTANT:
                     render_replayed_message(
                         message,
@@ -889,6 +897,8 @@ def render_replayed_message(
         text = assistant_text(message)
         if text:
             print_unit(render_markdown(text))
+        if message.metadata.get(ASSISTANT_RESPONSE_STATE) == ASSISTANT_RESPONSE_ABORTED:
+            print_unit(Text("[aborted]", style=theme.WARNING))
         for block in message.content:
             if isinstance(block, ToolUseContent):
                 tool_calls[block.tool_call.id] = block.tool_call
