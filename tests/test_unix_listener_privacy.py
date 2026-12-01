@@ -21,6 +21,8 @@ import pytest
         pytest.param(0o700, False, 0o777, False, False, id="shared-ancestor"),
         pytest.param(0o755, False, 0o700, True, True, id="public-run-private-home"),
         pytest.param(0o755, False, 0o755, False, True, id="public-run-public-home"),
+        # ancestor_mode None: zeta creates the missing home itself, under a group-write umask.
+        pytest.param(None, False, None, True, True, id="new-home-group-umask"),
         pytest.param(
             0o700, True, 0o700, False, False, id="inheritable-acl",
             marks=pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS ACLs"),
@@ -28,7 +30,7 @@ import pytest
     ],
 )
 def test_unix_socket_privacy(
-    mode: int | None, acl: bool, ancestor_mode: int, private: bool, default_path: bool
+    mode: int | None, acl: bool, ancestor_mode: int | None, private: bool, default_path: bool
 ) -> None:
     script = dedent("""\
         import asyncio
@@ -95,7 +97,10 @@ def test_unix_socket_privacy(
     # Restrict the umask in the child, not in the threaded pytest process.
     with tempfile.TemporaryDirectory(prefix="zeta-", dir="/tmp") as root:
         ancestor = Path(root).resolve()
-        ancestor.chmod(ancestor_mode)
+        if ancestor_mode is None:
+            ancestor /= "home"
+        else:
+            ancestor.chmod(ancestor_mode)
         parent = ancestor / "run"
         if mode is not None:
             parent.mkdir()
@@ -114,14 +119,14 @@ def test_unix_socket_privacy(
         result = subprocess.run(
             [sys.executable, "-c", script, str(parent / "serve.sock"), str(private), str(default_path)],
             env=environment,
-            umask=0o277 if mode is None else 0o022,
+            umask=0o002 if ancestor_mode is None else 0o277 if mode is None else 0o022,
             timeout=10,
             capture_output=True,
             text=True,
             check=False,
         )
         assert result.returncode == 0, result.stderr
-        assert stat.S_IMODE(ancestor.stat().st_mode) == ancestor_mode
+        assert stat.S_IMODE(ancestor.stat().st_mode) == (ancestor_mode or 0o700)
         assert stat.S_IMODE(parent.stat().st_mode) == (0o700 if mode is None else mode)
         if metadata is not None and not private:
             assert parent.stat().st_ctime_ns == metadata.st_ctime_ns
