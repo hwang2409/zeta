@@ -207,6 +207,9 @@ class Desktop(FakeComputer):
     async def verify_windows(self):
         return "unchanged"
 
+    async def foreign_interrupted(self):
+        return False
+
     def stop_input(self):
         self.stopped = True
 
@@ -735,3 +738,279 @@ async def test_helper_refusal_reaches_agent_tool_result(monkeypatch, tmp_path, c
         assert (desktop.unsafe is not None) is fatal
     finally:
         await registry.close()
+
+
+FOREIGN_PID = 27182
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["foreign", "foreign-moved", "other-bundle", "own-browser", "foreign-removed", "mixed"])
+async def test_only_foreign_browser_windows_invalidate_instead_of_abort(monkeypatch, tmp_path, change):
+    # 2026-12-01: another session's Chrome for Testing window aborted a whole sol leg.
+    import os
+    import signal
+
+    from evals.computer_macos.reset import Desktop as GuardedDesktop
+    from evals.computer_macos.reset import UnsafeDesktop
+    from zeta.tools.computer.helper_client import HelperClient
+
+    class Child:
+        pid = 31415
+        returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            signalled.append(self.pid)
+            self.returncode = -9
+
+        def wait(self, *, timeout):
+            assert self.returncode is not None
+
+    signalled = []
+    foreign = {"bundle_id": BROWSER, "pid": FOREIGN_PID, "change": "added"}
+    # other-bundle: a change labeled with another prepared bundle (a TextEdit stage) is never foreign.
+    windows = [row | {"window_number": 7 + i, "layer": 0} for i, row in enumerate({
+        "foreign": [foreign],
+        "foreign-moved": [foreign | {"change": "bounds-changed"}],
+        "other-bundle": [foreign | {"bundle_id": TEXTEDIT}],
+        "own-browser": [foreign | {"pid": Child.pid}],
+        "foreign-removed": [foreign | {"change": "removed"}],
+        "mixed": [foreign, foreign | {"pid": Child.pid}],
+    }[change])]
+
+    def request(_client, op, **args):
+        if op == "hello":
+            return dict.fromkeys(("screen_recording", "accessibility", "kill_switch"), True)
+        if op == "state":
+            return {"locked": False, "secure_input": False, "frontmost_bundle_id": BROWSER}
+        if op == "confine_prepare":
+            return {"has_windows": False}
+        if op == "confine_launch":
+            return {"launch": "isolated-browser"}
+        if op == "confine_claim":
+            return {"claimed": True}
+        if op == "confine_close":
+            child.kill()
+            return {"closed": True}
+        assert op == "confine_verify"
+        return {"window_check": "changed", "window_changes": windows}
+
+    child = Child()
+    monkeypatch.setenv("ZETA_EVAL_BROWSER", str(tmp_path / "browser"))
+    monkeypatch.setattr("evals.computer_macos.reset.subprocess.Popen", lambda *_a, **_k: child)
+    monkeypatch.setattr(HelperClient, "start", lambda _client: None)
+    monkeypatch.setattr(HelperClient, "request", request)
+    monkeypatch.setattr(HelperClient, "kill", lambda _client: signalled.append("helper"))
+    monkeypatch.setattr(HelperClient, "signal", lambda _client, signum: signalled.append(signum))
+    monkeypatch.setattr(os, "kill", lambda pid, signum: signalled.append(pid))
+    monkeypatch.setattr(os, "killpg", lambda pid, signum: signalled.append(pid))
+    backend = GuardedDesktop(["unused-helper"])
+    workspace = tmp_path / "trial"
+    workspace.mkdir()
+    rows = []
+    with eval_home(tmp_path) as home:
+        trial = run_trial("browser-click", 1, ScriptedProvider([]), backend, workspace, home, rows)
+        if change.startswith("foreign") and change != "foreign-removed":
+            row = await asyncio.wait_for(trial, 10)
+            assert row["invalid_reason"] == "foreign window"
+            assert row["success"] is False
+            assert row["window_changes"] == windows
+        else:
+            with pytest.raises(UnsafeDesktop) as stopped:
+                await asyncio.wait_for(trial, 10)
+            assert type(stopped.value) is UnsafeDesktop, "a non-foreign change must stop the suite"
+            assert "invalid_reason" not in rows[0]
+    assert FOREIGN_PID not in signalled
+    assert signal.SIGUSR1 not in signalled, "input stop is only for a running agent"
+    assert child.returncode == -9, "the harness still reaps its own browser"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("scenario", "statuses", "status"), [
+    ("foreign-once", ["invalid", "pass", "pass"], "complete"),
+    ("foreign-twice", ["invalid", "invalid", "pass"], "complete"),
+    ("busy", ["invalid"], "desktop busy"),
+])
+async def test_suite_waits_and_retries_foreign_window_trials(monkeypatch, tmp_path, scenario, statuses, status):
+    from types import SimpleNamespace
+
+    from evals.computer_macos import reset, run
+    from zeta.providers import factory
+
+    invalid = {"foreign-once": [True], "foreign-twice": [True, True], "busy": [True]}[scenario]
+    probes = []
+
+    class SuiteDesktop(Desktop):
+        async def hello(self):
+            return {}
+
+        async def preflight(self, hello=None):
+            pass
+
+        async def browser_windows_still(self, seconds, poll):
+            # Busy: windows keep changing after the first trial. Otherwise the retry gate sees one change.
+            probes.append(seconds)
+            return not (scenario == "busy" and self.trials) and len(probes) != 2
+
+        async def foreign_interrupted(self):
+            self.trials.append(None)
+            return bool(invalid) and invalid.pop(0)
+
+        def close(self):
+            pass
+
+    backend = SuiteDesktop(frontmost_bundle_id=BROWSER)
+    backend.trials = []
+
+    def provider(*_args, **_kwargs):
+        return ScriptedProvider([
+            ScriptedTurn(tool_calls=[ToolCall("shot", "computer", {"action": "screenshot"})]),
+            ScriptedTurn(tool_calls=[ToolCall("click", "computer", {"action": "left_click", "coordinate": [60, 60]})]),
+            ScriptedTurn(content=[TextContent("done")]),
+        ]), DEFAULT_MODEL
+
+    helper = tmp_path / "helper"
+    helper.touch()
+    monkeypatch.setenv("ZETA_COMPUTER_HELPER", str(helper))
+    monkeypatch.setattr(run, "sys", SimpleNamespace(platform="darwin"))
+    # test-contract: seam the suite measures a committed revision; this tree has uncommitted test edits
+    monkeypatch.setattr(run, "_revision", lambda: "0" * 40)
+    monkeypatch.setattr(reset, "Desktop", lambda *_a, **_k: backend)
+    monkeypatch.setattr(factory, "build_backend", provider)
+    monkeypatch.setattr(run, "QUIET_SECONDS", 0.05)
+    monkeypatch.setattr(run, "POLL_SECONDS", 0.01)
+    monkeypatch.setattr(run, "BUSY_SECONDS", 0.3)
+    args = parser().parse_args(["run", "--tasks", "browser-click", "--trials", "2"])
+    output = tmp_path / "results.json"
+    operation = run.suite(args, tmp_path, output)
+    if status == "desktop busy":
+        with pytest.raises(run.DesktopBusy):
+            await asyncio.wait_for(operation, 10)
+    else:
+        await asyncio.wait_for(operation, 10)
+    result = json.loads(output.read_text())
+    assert result["status"] == status
+    assert [row["trial"] for row in result["trials"]] == [1, 1, 2][:len(statuses)]
+    assert ["pass" if row["success"] else row.get("invalid_reason") and "invalid" for row in result["trials"]] == statuses
+    assert all(row.get("invalid_reason") in (None, "foreign window") for row in result["trials"])
+    assert len(probes) > len(statuses), "the retry gate waited for a quiet period"
+    assert probes[:3] == [run.POLL_SECONDS, run.QUIET_SECONDS, run.QUIET_SECONDS], "a retry needs a full quiet period"
+    if status == "complete":
+        passes = statuses.count("pass")
+        assert f"| browser-click | {passes}/{passes} (100%) → {passes}/{passes} (100%) |" in compare(output, output)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("foreign_window", [True, False])
+async def test_not_frontmost_refusal_is_foreign_only_with_a_foreign_window(monkeypatch, foreign_window):
+    from evals.computer_macos.reset import Desktop as GuardedDesktop
+    from zeta.tools.computer.backend import ComputerError
+    from zeta.tools.computer.helper_client import HelperClient, HelperError
+
+    ops = []
+
+    def request(_client, op, **args):
+        if op == "hello":
+            return dict.fromkeys(("screen_recording", "accessibility", "kill_switch"), True)
+        ops.append(op)
+        if op == "key":
+            raise HelperError("action_refused", "claimed window is not frontmost")
+        if op == "confine_prepare":
+            assert args["bundle"] == BROWSER and args["require_no_windows"] is True
+            return {"has_windows": foreign_window}
+        assert op == "confine_verify" and args == {"finish": True}
+        return {"window_check": "changed"}
+
+    monkeypatch.setattr(HelperClient, "start", lambda _client: None)
+    monkeypatch.setattr(HelperClient, "request", request)
+    desktop = GuardedDesktop(["unused-helper"])
+    assert await desktop.foreign_interrupted() is False
+    assert ops == [], "no refusal and no window change needs no probe"
+    with pytest.raises(ComputerError):
+        await desktop._call("key", combo="tab")
+    assert await desktop.foreign_interrupted() is foreign_window
+    assert ops == ["key", "confine_prepare", "confine_verify"]
+    assert await desktop.foreign_interrupted() is False, "a refusal counts for one trial only"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("task_id", "gated"), [("browser-click", True), ("multiapp-browser-summary", True), ("textedit-fill", False)])
+async def test_first_attempt_gate_runs_only_for_browser_tasks(monkeypatch, tmp_path, task_id, gated):
+    import time
+
+    from evals.computer_macos import run
+    from zeta.providers import factory
+
+    probes = []
+
+    class Probe:
+        cleanup_deadline = None
+
+        async def browser_windows_still(self, seconds, poll):
+            probes.append(seconds)
+            return True
+
+    async def trial(task_id, trial, provider, backend, workspace, home, rows):
+        rows.append(row := {"success": True, "estimated_cost_usd": 0})
+        return row
+
+    monkeypatch.setattr(run, "run_trial", trial)
+    monkeypatch.setattr(factory, "build_backend", lambda *_a, **_k: (ScriptedProvider([]), DEFAULT_MODEL))
+    args = parser().parse_args(["run", "--tasks", task_id])
+    budget = run.SuiteBudget(time.monotonic() + 100, run.BUSY_SECONDS)
+    await asyncio.wait_for(run.trial_with_retry(
+        args, task_id, 1, Probe(), tmp_path, tmp_path, {"trials": []}, tmp_path / "results.json", budget), 10)
+    assert probes == ([run.POLL_SECONDS] if gated else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["still", "added"])
+async def test_still_browser_window_probe_blocks_only_on_change(monkeypatch, change):
+    # A Chrome for Testing window that was already open and stays still must not hold the suite.
+    from evals.computer_macos.reset import Desktop as GuardedDesktop
+    from zeta.tools.computer.helper_client import HelperClient
+
+    ops = []
+
+    def request(_client, op, **args):
+        if op == "hello":
+            return dict.fromkeys(("screen_recording", "accessibility", "kill_switch"), True)
+        ops.append((op, args.get("finish")))
+        if op == "confine_prepare":
+            assert args["bundle"] == BROWSER
+            return {"has_windows": True}
+        assert op == "confine_verify"
+        return {"window_check": "unchanged" if change == "still" or args.get("finish") else "changed"}
+
+    monkeypatch.setattr(HelperClient, "start", lambda _client: None)
+    monkeypatch.setattr(HelperClient, "request", request)
+    desktop = GuardedDesktop(["unused-helper"])
+    assert await asyncio.wait_for(desktop.browser_windows_still(0.03, 0.01), 10) is (change == "still")
+    assert ops[0] == ("confine_prepare", None) and ops[-1] == ("confine_verify", True)
+    assert {op for op, _ in ops} == {"confine_prepare", "confine_verify"}, "the probe never acts on windows"
+    assert desktop.window_changes == [], "a probe does not count as a trial's window change"
+
+
+@pytest.mark.asyncio
+async def test_timed_out_trial_keeps_its_failure_even_with_only_foreign_changes(monkeypatch, tmp_path):
+    from evals.computer_macos import run
+    from evals.computer_macos.reset import UnsafeDesktop
+
+    class Stalled(Desktop):
+        async def open_window(self, task, folder, url):
+            self.folder = folder
+            await asyncio.wait_for(asyncio.Event().wait(), 10)
+
+        async def foreign_interrupted(self):
+            return True
+
+    monkeypatch.setattr(run, "TRIAL_SECONDS", 0.05)
+    workspace = tmp_path / "trial"
+    workspace.mkdir()
+    rows = []
+    with eval_home(tmp_path) as home, pytest.raises(UnsafeDesktop, match="exceeded"):
+        await asyncio.wait_for(run_trial(
+            "browser-click", 1, ScriptedProvider([]), Stalled(frontmost_bundle_id=BROWSER), workspace, home, rows), 10)
+    assert "invalid_reason" not in rows[0], "a trial that stops the suite is not a retried foreign-window trial"

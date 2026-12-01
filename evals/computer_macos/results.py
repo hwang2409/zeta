@@ -53,6 +53,8 @@ def _load(path: Path) -> dict[str, list[dict]]:
                 or not all(key in row and (row[key] is None or _number(row[key]))
                            for key in ("input_tokens", "output_tokens"))):
             raise ValueError(f"{path}: invalid trial row {i}")
+        if row.get("invalid_reason"):
+            continue  # a retried trial; its spend stays in the results file, not in pass rates
         key = (row["task"], row["trial"])
         if key in seen:
             raise ValueError(f"{path}: duplicate trial {key}")
