@@ -304,11 +304,11 @@ async def test_capture_safety_stop_resets_and_next_trial_preflights(tmp_path):
             assert self.unsafe is None
             self.preflights += 1
 
-        async def screenshot(self):
+        async def screenshot(self, display=None):
             if self.preflights == 1:
                 self.unsafe = TaskSafetyStop("capture window identity lost")
                 raise self.unsafe
-            return await super().screenshot()
+            return await super().screenshot(display)
 
     backend = CaptureOnce(frontmost_bundle_id=SAFARI)
     workspace = tmp_path / "trial"
