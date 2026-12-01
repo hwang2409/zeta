@@ -79,7 +79,7 @@ class ApprovalGate:
             )
             approval_started = (
                 not already_decided
-                and self.policy.decide(capability) is ApprovalDecision.ASK
+                and await self.policy.decide_async(capability) is ApprovalDecision.ASK
             )
             slot_acquired = False
             decision: ApprovalDecision | None = None

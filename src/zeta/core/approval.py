@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
+import glob
 import os
 import stat
 from collections.abc import Awaitable, Callable, Iterable, Mapping
@@ -164,22 +165,52 @@ def parse_approval_rule(text: str) -> ApprovalRule:
     return ApprovalRule(tool, pattern)
 
 
-def _canonical_path_pattern(pattern: str, parent_cwd: str) -> str:
-    """Resolve a path glob's non-magic prefix without changing glob semantics."""
+def _canonical_path(value: str, cwd: str | None) -> str:
+    """Resolve a file-tool path, allowing only genuinely absent components."""
 
-    expanded = os.path.expanduser(pattern)
+    expanded = os.path.expanduser(value)
+    if not value or "\0" in value or expanded.startswith("~"):
+        raise ValueError("invalid approval path")
     if not os.path.isabs(expanded):
-        expanded = os.path.join(parent_cwd, expanded)
+        cwd = os.getcwd() if cwd is None else cwd
+        if not os.path.isabs(cwd) or not os.path.isdir(cwd):
+            raise ValueError("invalid approval cwd")
+        expanded = os.path.join(cwd, expanded)
+    # File tools normalize lexically before opening the path.
+    candidate = os.path.normpath(expanded)
+    missing: list[str] = []
+    while True:
+        try:
+            canonical = os.path.realpath(candidate, strict=True)
+        except FileNotFoundError:
+            try:
+                os.lstat(candidate)
+            except FileNotFoundError:
+                parent, name = os.path.split(candidate)
+                if parent == candidate:
+                    raise
+                missing.append(name)
+                candidate = parent
+                continue
+            raise  # The name exists but its symlink target is missing.
+        return os.path.join(canonical, *reversed(missing))
+
+
+def _canonical_path_pattern(pattern: str, cwd: str | None) -> str:
+    """Resolve literal directory components, not a partial glob component."""
+
     magic = min(
-        (expanded.find(character) for character in "*?[" if character in expanded),
-        default=len(expanded),
+        (pattern.find(character) for character in "*?[" if character in pattern),
+        default=len(pattern),
     )
-    prefix, suffix = expanded[:magic], expanded[magic:]
-    trailing_separator = prefix.endswith(os.sep)
-    canonical = os.path.realpath(prefix)
-    if trailing_separator and not canonical.endswith(os.sep):
-        canonical += os.sep
-    return canonical + suffix
+    if magic == len(pattern):
+        return glob.escape(_canonical_path(pattern, cwd))
+    split = pattern.rfind(os.sep, 0, magic) + 1
+    prefix, suffix = pattern[:split], pattern[split:]
+    if ".." in suffix.split(os.sep) or "\0" in suffix:
+        raise ValueError("invalid approval path glob")
+    canonical = glob.escape(_canonical_path(prefix or ".", cwd))
+    return os.path.join(canonical, suffix)
 
 
 def _bind_approved_path(target: str) -> ApprovedPathExecution | None:
@@ -286,6 +317,7 @@ class ApprovalCapability(Protocol):
     subject_value: object
     binding: object
     arguments: Mapping[str, object]
+    path_cwd: str | None
 
 
 class _AbortSignal(Protocol):
@@ -327,6 +359,13 @@ async def _poll_approval_resolution(
 
 class ApprovalAbortPolicy(Protocol):
     """Interface shared by top-level and delegated approval policies."""
+
+    def decide(self, capability: ApprovalCapability) -> ApprovalDecision: ...
+
+    async def decide_async(self, capability: ApprovalCapability) -> ApprovalDecision:
+        if str(capability.binding) == "path":
+            return await asyncio.to_thread(self.decide, capability)
+        return self.decide(capability)
 
     async def prepare_rules(self, resolver: Callable[[ApprovalRule], Awaitable[ApprovalRule]]) -> None: ...
 
@@ -600,6 +639,12 @@ class ApprovalPolicy(ApprovalAbortPolicy):
     def decide(self, capability: ApprovalCapability) -> ApprovalDecision:
         """Match one registry-resolved capability against parsed rules."""
 
+        if str(capability.binding) == "path":
+            cwd = capability.path_cwd
+            decision, _ = self._decide_path(
+                capability, rule_cwd=cwd, target_cwd=cwd, preserve_raw_restrictions=True
+            )
+            return decision
         if self._matches(self._always_deny, capability, unreadable=True):
             return ApprovalDecision.DENY
         if self._matches(self._always_ask, capability, unreadable=True):
@@ -633,10 +678,11 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             value = capability.subject_value
             if not isinstance(value, str):
                 return None, True
-            candidate = os.path.expanduser(value)
-            if not os.path.isabs(candidate):
-                candidate = os.path.join(os.fspath(child_cwd), candidate)
-            return _bind_approved_path(os.path.realpath(candidate)), True
+            try:
+                candidate = _canonical_path(value, os.fspath(child_cwd))
+            except (OSError, ValueError, RecursionError):
+                return None, True
+            return _bind_approved_path(candidate), True
         if binding == "cwd":
             return _bind_approved_cwd(os.path.realpath(os.fspath(child_cwd))), True
         return None, False
@@ -652,40 +698,17 @@ class ApprovalPolicy(ApprovalAbortPolicy):
 
         binding_kind = str(capability.binding)
         if binding_kind == "path":
-            value = capability.subject_value
-            resolved = (
-                os.path.realpath(
-                    os.path.join(os.fspath(child_cwd), os.path.expanduser(value))
-                )
-                if isinstance(value, str)
-                else None
+            decision, scoped_target = self._decide_path(
+                capability,
+                rule_cwd=os.fspath(parent_cwd),
+                target_cwd=os.fspath(child_cwd),
             )
-            tiers = (
-                (self._always_deny, ApprovalDecision.DENY, True),
-                (self._always_ask, ApprovalDecision.ASK, True),
-                (self.always_allow, ApprovalDecision.ALLOW, False),
-            )
-            for rules, decision, unreadable in tiers:
-                rule = self._matching_child_path_rule(
-                    rules,
-                    capability,
-                    resolved,
-                    parent_cwd=os.fspath(parent_cwd),
-                    unreadable=unreadable,
-                )
-                if rule is None:
-                    continue
-                binding = None
-                if (
-                    decision is ApprovalDecision.ALLOW
-                    and rule.pattern is not None
-                    and resolved is not None
-                ):
-                    binding = _bind_approved_path(resolved)
-                    if binding is None:
-                        return ApprovalDecision.ASK, None
-                return decision, binding
-            return self.default, None
+            if scoped_target is None:
+                return decision, None
+            binding = _bind_approved_path(scoped_target)
+            if binding is None:
+                return ApprovalDecision.ASK, None
+            return decision, binding
 
         if binding_kind == "cwd":
             if self._matches(self._always_deny, capability, unreadable=True):
@@ -712,30 +735,58 @@ class ApprovalPolicy(ApprovalAbortPolicy):
 
         return self.decide(capability), None
 
-    @staticmethod
-    def _matching_child_path_rule(
-        rules: frozenset[ApprovalRule],
+    def _decide_path(
+        self,
         capability: ApprovalCapability,
-        resolved_path: str | None,
         *,
-        parent_cwd: str,
-        unreadable: bool,
-    ) -> ApprovalRule | None:
-        for rule in sorted(rules, key=lambda candidate: candidate.pattern is not None):
-            if rule.tool != capability.tool or (
-                rule.action is not None and rule.action != capability.action
+        rule_cwd: str | None,
+        target_cwd: str | None,
+        preserve_raw_restrictions: bool = False,
+    ) -> tuple[ApprovalDecision, str | None]:
+        """Return the canonical target only for an allow that needs child binding."""
+
+        value = capability.subject_value
+        try:
+            target = _canonical_path(value, target_cwd) if isinstance(value, str) else None
+        except (OSError, ValueError, RecursionError):
+            target = None
+        for rules, decision in (
+            (self._always_deny, ApprovalDecision.DENY),
+            (self._always_ask, ApprovalDecision.ASK),
+            (self.always_allow, ApprovalDecision.ALLOW),
+        ):
+            # A wildcard can name an alias that disappears on resolution.
+            if (
+                preserve_raw_restrictions
+                and decision is not ApprovalDecision.ALLOW
+                and isinstance(value, str)
+                and self._matches(rules, capability, unreadable=False)
             ):
-                continue
-            if rule.pattern is None:
-                return rule
-            if resolved_path is None:
-                if unreadable:
-                    return rule
-                continue
-            pattern = _canonical_path_pattern(rule.pattern, parent_cwd)
-            if fnmatch.fnmatchcase(resolved_path, pattern):
-                return rule
-        return None
+                return decision, None
+            unsafe_pattern = False
+            for rule in sorted(rules, key=lambda candidate: candidate.pattern is not None):
+                if rule.tool != capability.tool or (
+                    rule.action is not None and rule.action != capability.action
+                ):
+                    continue
+                if target is None:
+                    if rule.pattern is None and decision is ApprovalDecision.DENY:
+                        return decision, None
+                    return ApprovalDecision.ASK, None
+                if rule.pattern is None:
+                    return decision, None
+                try:
+                    pattern = _canonical_path_pattern(rule.pattern, rule_cwd)
+                except (OSError, ValueError, RecursionError):
+                    unsafe_pattern = True
+                    continue
+                if fnmatch.fnmatchcase(target, pattern):
+                    return decision, target if decision is ApprovalDecision.ALLOW else None
+            if unsafe_pattern:
+                return ApprovalDecision.ASK, None
+        if target is None:
+            return ApprovalDecision.ASK, None
+        return self.default, None
 
     @staticmethod
     def _matches(
@@ -1116,7 +1167,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             if state[0] != tool_call:
                 raise ValueError(f"approval request tool call mismatch: {tool_call.id}")
             return None
-        if self.decide(capability) is ApprovalDecision.ASK:
+        if await self.decide_async(capability) is ApprovalDecision.ASK:
             return ApprovalRequest(
                 tool_call.id,
                 tool_call,
@@ -1134,6 +1185,10 @@ class ApprovalPolicy(ApprovalAbortPolicy):
     ) -> ApprovalDecision | None:
         store = self._require_store()
         state = store.approval_state_now(tool_call.id)
+        decision = ApprovalDecision.ASK
+        if state is None:
+            decision = await self.decide_async(capability)
+            state = store.approval_state_now(tool_call.id)
         if state is not None:
             if state[0] != tool_call:
                 raise ValueError(f"approval request tool call mismatch: {tool_call.id}")
@@ -1143,7 +1198,6 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 return ApprovalDecision.DENY
         else:
             action = capability.action
-            decision = self.decide(capability)
             if decision is not ApprovalDecision.ASK:
                 return decision
             if persist_request:
