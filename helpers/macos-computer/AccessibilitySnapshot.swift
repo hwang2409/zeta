@@ -437,17 +437,29 @@ func accessibilityAction(_ req: [String: Any]) throws -> [String: Any] {
         default: throw uncertain
         }
         guard let attribute, operation != "focus" else { return }
-        var readback: CFTypeRef?
-        let read = reader.query { AXUIElementCopyAttributeValue(target.element, attribute as CFString, &readback) }
-        if operation == "set_value" {
-            valueDiffers = read != .success || readback as? String != text
-        } else {
-            // Typing over an unconfirmed selection could edit the wrong text, so a mismatch fails the action.
+        func readsBack() -> Bool {
+            var readback: CFTypeRef?
+            guard reader.query({ AXUIElementCopyAttributeValue(target.element, attribute as CFString, &readback) }) == .success,
+                  let readback else { return false }
+            if operation == "set_value" { return readback as? String == text }
             var range = CFRange()
-            guard read == .success, let readback, CFGetTypeID(readback) == AXValueGetTypeID(),
-                  AXValueGetValue(unsafeDowncast(readback, to: AXValue.self), .cfRange, &range),
-                  range.location == selection.location, range.length == selection.length
-            else { throw uncertain }
+            return CFGetTypeID(readback) == AXValueGetTypeID()
+                && AXValueGetValue(unsafeDowncast(readback, to: AXValue.self), .cfRange, &range)
+                && range.location == selection.location && range.length == selection.length
+        }
+        // Chrome applies the write asynchronously (the selection reads back about 50 ms later), so poll up to ~300 ms.
+        var confirmed = readsBack()
+        var polls = 0
+        while !confirmed, polls < 15, reader.available {
+            usleep(20_000)
+            polls += 1
+            confirmed = readsBack()
+        }
+        if operation == "set_value" {
+            valueDiffers = !confirmed
+        } else if !confirmed {
+            // Typing over an unconfirmed selection could edit the wrong text, so a mismatch fails the action.
+            throw uncertain
         }
     }
     if let claim = generation.claim {
