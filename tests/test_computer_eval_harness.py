@@ -125,8 +125,8 @@ class Desktop(FakeComputer):
     def force_stop(self):
         self.forced = True
 
-    async def click(self, x, y, button, count):
-        await super().click(x, y, button, count)
+    async def click(self, x, y, button, count, modifiers=()):
+        await super().click(x, y, button, count, modifiers)
         await asyncio.to_thread(http, self.url, b"target=confirm")
 
 
@@ -498,6 +498,8 @@ async def test_helper_refusal_reaches_agent_tool_result(monkeypatch, tmp_path, c
             return dict.fromkeys(("screen_recording", "accessibility", "kill_switch"), True)
         if op == "state":
             return {"locked": False, "secure_input": False, "frontmost_bundle_id": BROWSER}
+        if op == "fingerprint":
+            return {"token": 1}
         assert op == "key"
         raise HelperError(code, "test refusal")
 
