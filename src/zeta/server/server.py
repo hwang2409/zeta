@@ -635,9 +635,6 @@ class ZetaServer:
             await attempt(registry.stop_reads())
         for handler in handlers:
             handler.cancel()
-        await drain(handlers)
-        await drain(releases)
-        await attempt(self.account_operations.drain())
 
         # Only the runtime owner may freeze its account home.
         credential_scope = (
@@ -645,6 +642,9 @@ class ZetaServer:
             else credential_shutdown(account_home(self.home))
         )
         async with credential_scope:
+            await drain(handlers)
+            await drain(releases)
+            await attempt(self.account_operations.drain())
             # The record owner waits for setup and transferred read completions.
             await attempt(self.controllers.close(records, approval_settlement_timeout))
         if registry is not None:

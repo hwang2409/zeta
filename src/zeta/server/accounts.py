@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from pathlib import Path
+from threading import Event
 from typing import TYPE_CHECKING, Any, Literal, overload
 
 from ..accounts import (
@@ -150,10 +151,12 @@ async def switch(
     }
 
 
-async def refresh(runtime: ServerRuntime) -> dict[str, object]:
+async def refresh(runtime: ServerRuntime, stop: Event) -> dict[str, object]:
     refreshed = await asyncio.to_thread(
         lambda: asyncio.run(
-            finish_credential_work(AccountUsage(runtime.loop.account_context.store).refresh_stale())
+            finish_credential_work(
+                AccountUsage(runtime.loop.account_context.store, stop=stop).refresh_stale()
+            )
         )
     )
     return await list_accounts(runtime, refreshed)
@@ -172,7 +175,7 @@ class AccountOperations:
         self._legacy_controls = legacy_controls
         self._is_closing = is_closing
         self._lock = asyncio.Lock()
-        self._frozen = False
+        self._frozen = Event()
 
     @overload
     async def run(
@@ -192,7 +195,7 @@ class AccountOperations:
         operation: dict[str, object] | Callable[[], Awaitable[object]],
     ) -> object:
         async with self._lock:
-            if self._frozen:
+            if self._frozen.is_set():
                 raise ProtocolError(ErrorDescriptor.OPERATION_BUSY, "server is closing")
             if kind == "login_publication":
                 assert use is None and callable(operation)
@@ -231,10 +234,10 @@ class AccountOperations:
             if kind == "logout":
                 assert account is not None
                 return await self._finish(logout(use.runtime, account))
-            return await self._finish(refresh(use.runtime))
+            return await self._finish(refresh(use.runtime, self._frozen))
 
     def freeze(self) -> None:
-        self._frozen = True
+        self._frozen.set()
 
     async def drain(self) -> None:
         async with self._lock:

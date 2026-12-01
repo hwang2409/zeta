@@ -320,6 +320,7 @@ class AnthropicCredentialDriver:
                     "refresh_token": refresh_token,
                 },
                 headers={"accept": "application/json"},
+                timeout=None,  # The store owns the total refresh deadline.
             )
         except httpx.HTTPError as exc:
             outcome = classify_oauth_refresh_failure(exception=exc)

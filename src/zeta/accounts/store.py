@@ -766,9 +766,10 @@ class _CredentialDriver(Protocol):
 class _RefreshAdmission:
     stop: threading.Event = field(default_factory=threading.Event)
     sent: bool = False
+    worker_stop: threading.Event | None = None
 
     def check(self) -> None:
-        if self.stop.is_set():
+        if self.stop.is_set() or (self.worker_stop is not None and self.worker_stop.is_set()):
             raise AccountCredentialLockTimeoutError()
 
 
@@ -899,13 +900,14 @@ class AccountCredentials:
         client_factory: Callable[[], httpx.AsyncClient] | None = None,
         *,
         lock_timeout: float | None = None,
+        stop: threading.Event | None = None,
     ) -> str:
         """Return a valid token without letting a cancelled waiter cancel refresh.
 
         A supplied factory must create a fresh client for the store to close.
         """
         timeout = ACCOUNT_LOCK_TURN_WAIT_SECONDS if lock_timeout is None else lock_timeout
-        return await self._token(client_factory, timeout)
+        return await self._token(client_factory, timeout, stop=stop)
 
     async def refresh_token(
         self, client_factory: Callable[[], httpx.AsyncClient] | None = None
@@ -925,15 +927,20 @@ class AccountCredentials:
         *,
         refresh: bool = False,
         existing: bool = False,
+        stop: threading.Event | None = None,
     ) -> str:
         loop = asyncio.get_running_loop()
         key = (loop, self.path.absolute())
         while True:
-            if _token_shutdowns[loop, None] or _token_shutdowns[loop, self.store.home.absolute()]:
+            if (
+                (stop is not None and stop.is_set())
+                or _token_shutdowns[loop, None]
+                or _token_shutdowns[loop, self.store.home.absolute()]
+            ):
                 raise AccountCredentialLockTimeoutError(self.account)
             owner = _token_tasks.get(key)
             if owner is None or owner[0].done():
-                admission = _RefreshAdmission()
+                admission = _RefreshAdmission(worker_stop=stop)
                 context_token = _refresh_admission.set(admission)
                 try:
                     task = asyncio.create_task(

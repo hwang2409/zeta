@@ -11,6 +11,7 @@ from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from threading import Event
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -227,9 +228,11 @@ class AccountUsage:
         *,
         clock: Callable[[], datetime] | None = None,
         client_factory: Callable[[], httpx.AsyncClient] | None = None,
+        stop: Event | None = None,
     ) -> None:
         self.store = store
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._stop = stop
         self._client_factory = (
             partial(httpx.AsyncClient, timeout=REQUEST_TIMEOUT_SECONDS)
             if client_factory is None else client_factory
@@ -239,8 +242,12 @@ class AccountUsage:
         from .store import AccountCredentialLockTimeoutError
 
         results: dict[AccountId, UsageState] = {}
+        if self._stop is not None and self._stop.is_set():
+            return results
         async with self._client_factory() as client:
             for account in await asyncio.to_thread(self.store.list):
+                if self._stop is not None and self._stop.is_set():
+                    break
                 now = _utc(self._clock())
                 state = read_usage(self.store, account, now=now)
                 if state.freshness == "now":
@@ -328,7 +335,9 @@ class AccountUsage:
         )
         credentials = AccountCredentials(self.store, account, driver)
         token = await credentials.access_token(
-            self._client_factory, lock_timeout=credential_wait_timeout_seconds()
+            self._client_factory,
+            lock_timeout=credential_wait_timeout_seconds(),
+            stop=self._stop,
         )
         headers = credentials.auth_headers(token)
         headers["accept"] = "application/json"

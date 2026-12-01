@@ -256,6 +256,7 @@ class CodexCredentialDriver:
                     "client_id": CODEX_CLIENT_ID,
                 },
                 headers={"accept": "application/json"},
+                timeout=None,  # The store owns the total refresh deadline.
             )
         except httpx.HTTPError as exc:
             outcome = classify_oauth_refresh_failure(exception=exc)

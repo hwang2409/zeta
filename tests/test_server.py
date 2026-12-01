@@ -47,6 +47,7 @@ from tests.support.serve_contract import ServeClient
 from tests.support.server_client import (
     assert_event_order,
     event_owner,
+    expect_no_response,
     frames_for_call,
     read_until,
 )
@@ -10995,6 +10996,63 @@ async def test_serve_account_list_runs_store_off_loop_and_includes_usage(
         assert off_loop_reads == 3
     finally:
         await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
+async def test_serve_close_stops_usage_sweep_after_sent_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = named_account_credentials(tmp_path, "codex", "alpha")
+    second = named_account_credentials(tmp_path, "codex", "beta")
+    first.save(OAuthTokens("old-first-access", "old-first-refresh", 1))
+    second.save(OAuthTokens("old-second-access", "old-second-refresh", 1))
+    started = asyncio.Event()
+    frozen = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    posts = []
+
+    async def post(_client, _url, *, data, **_kwargs) -> httpx.Response:
+        token = data["refresh_token"]
+        posts.append(token)
+        if token == "old-first-refresh":
+            loop.call_soon_threadsafe(started.set)
+            assert await await_or_fail(asyncio.to_thread(release.wait, 10), what="release OAuth response")
+        return httpx.Response(
+            200, json={"access_token": "new-access", "refresh_token": "rotated", "expires_in": 3600}
+        )
+
+    async def get(_client, _url, **_kwargs) -> httpx.Response:
+        return httpx.Response(429)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    server = ZetaServer(home=tmp_path, cwd=tmp_path, port=0, provider="codex")
+    freeze = server.account_operations.freeze
+
+    def mark_frozen() -> None:
+        freeze()
+        frozen.set()
+
+    monkeypatch.setattr(server.account_operations, "freeze", mark_frozen)
+    reader, writer, sid = await await_or_fail(_ready_extensions(server), what="open usage session")
+    try:
+        await await_or_fail(
+            _send(reader, writer, 3, "account_refresh", {"session_id": sid}),
+            what="dispatch usage sweep",
+        )
+        expect_no_response(reader, 3)
+        await await_or_fail(started.wait(), what="first OAuth request")
+        closing = asyncio.create_task(server.close())
+        await await_or_fail(frozen.wait(), what="freeze account operations")
+        release.set()
+        await await_or_fail(closing, what="close after first OAuth response")
+        assert posts == ["old-first-refresh"], "the usage sweep sent a second OAuth request during close"
+        assert json.loads(first.path.read_text())["refresh_token"] == "rotated"
+        assert json.loads(second.path.read_text())["refresh_token"] == "old-second-refresh"
+    finally:
+        release.set()
+        await await_or_fail(close_serve(server, writer), what="clean up usage session")
 
 
 @pytest.mark.asyncio
