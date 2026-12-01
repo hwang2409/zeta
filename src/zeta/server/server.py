@@ -11,6 +11,7 @@ import stat
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -18,6 +19,7 @@ from typing import Any
 from ..config.settings import load_settings
 from ..core.session import SessionError
 from ..core.store import ConversationIntegrityError, TranscriptLoadError
+from ..core.thread_call import run_owned_thread_call
 from ..core.transcript_recovery.runtime import TranscriptRepairRequiresUpgrade
 from ..locking import socket_lock
 from ..project_errors import ProjectRegistryBusyError
@@ -26,6 +28,7 @@ from ..runtime.foreground_events import (
     ServeEvent,
     SessionEventSource,
 )
+from ..runtime.offload import await_joined_offload
 from ..session_retention.activation import make_retention_owner
 from ..storage_format import (
     StorageFeature,
@@ -79,7 +82,14 @@ from .session_controllers import (
 )
 from .session_replay import ReplayScopeId
 from .session_visibility import ReadScope, read_scope
-from .transport import WebSocketServer
+from .transport import (
+    WebSocketServer,
+    acquire_connection_lock,
+    new_token,
+    release_connection_lock,
+    token_matches,
+    write_connection_file,
+)
 from .turn_context import PendingTurnContexts
 
 logger = logging.getLogger(__name__)
@@ -257,6 +267,9 @@ class ZetaServer:
             else self.home / "run" / "serve.sock"
         )
         self.port = port
+        self._tcp_discovery: Path | None = None
+        self._tcp_lock_fd: int | None = None
+        self._tcp_token: str | None = None
         self.approval_reconnect_grace = approval_reconnect_grace
         # deadlines for a controller connection lost mid-request (tests override).
         # drain this long once another controller contends, then cancel the holder.
@@ -296,6 +309,13 @@ class ZetaServer:
             if ws_discovery is not None
             else self.home / "run" / "serve.ws.lock"
         )
+        if ws_port is not None and ws_discovery is not None:
+            resolved_discovery = discovery_path.resolve()
+            if (
+                resolved_discovery.parent == self.home / "run"
+                and resolved_discovery.name.startswith("serve.tcp.")
+            ):
+                raise ValueError("WebSocket discovery must not use a reserved TCP discovery path")
         self._websocket = (
             WebSocketServer(
                 port=ws_port,
@@ -544,12 +564,32 @@ class ZetaServer:
                 )
                 self._server = self._unix_listener.server
         else:
-            self._server = await asyncio.start_server(
-                self._accept, "127.0.0.1", self.port, limit=MAX_FRAME_BYTES + 1
-            )
-            bound = self._server.sockets
-            if bound:
-                self.port = int(bound[0].getsockname()[1])
+            try:
+                self._server = await asyncio.start_server(
+                    partial(self._accept, tcp=True),
+                    "127.0.0.1", self.port, limit=MAX_FRAME_BYTES + 1, start_serving=False,
+                )
+                self.port = int(self._server.sockets[0].getsockname()[1])
+                self._tcp_discovery = self.home / "run" / f"serve.tcp.{self.port}.json"
+                self._tcp_lock_fd = await run_owned_thread_call(
+                    partial(
+                        acquire_connection_lock, self._tcp_discovery.with_suffix(".json.lock"),
+                        transport="TCP",
+                    ),
+                    os.close,
+                    close_is_thread_safe=True,
+                )
+                self._tcp_token = new_token()
+                await self._server.start_serving()
+                await await_joined_offload(
+                    write_connection_file,
+                    self._tcp_discovery,
+                    payload={"port": self.port, "token": self._tcp_token, "pid": os.getpid()},
+                    transport="TCP",
+                )
+            except BaseException:
+                await self.close()
+                raise
         if self._websocket is not None:
             try:
                 await self._websocket.start()
@@ -657,6 +697,17 @@ class ZetaServer:
                 self._server.close()
                 await attempt(self._server.wait_closed())
         finally:
+            if self._tcp_lock_fd is not None:
+                assert self._tcp_discovery is not None
+                await attempt(asyncio.to_thread(
+                    release_connection_lock,
+                    self._tcp_discovery,
+                    secure_parent=True,
+                    token=self._tcp_token,
+                    lock_fd=self._tcp_lock_fd,
+                ))
+                self._tcp_lock_fd = None
+                self._tcp_token = None
             self.connections = None
             self._server = None
             self._unix_listener = None
@@ -667,13 +718,13 @@ class ZetaServer:
             raise first
 
     async def _accept(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *, tcp: bool = False
     ) -> None:
         registry = self.connections
         if registry is None:
             writer.close()
             return
-        client = _Client(self, reader, writer)
+        client = _Client(self, reader, writer, tcp=tcp)
         try:
             registry.register(client)
         except RuntimeError:
@@ -700,7 +751,10 @@ class _Client:
         server: ZetaServer,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
+        *,
+        tcp: bool = False,
     ) -> None:
+        self._tcp = tcp
         self.server = server
         self.reader = reader
         self.writer = writer
@@ -748,6 +802,20 @@ class _Client:
             return self._mcp_auth_connection
         return None
 
+    def _authenticate_tcp_hello(self, line: bytes) -> dict[str, Any]:
+        try:
+            request = self.codec.parse_request(line)
+        except ProtocolError:
+            pass
+        else:
+            if request["method"] == "hello" and token_matches(
+                request["params"].pop("token", None), self.server._tcp_token
+            ):
+                return request
+        raise ProtocolError(
+            ErrorDescriptor.AUTHENTICATION_REQUIRED, "missing or invalid TCP serve token"
+        )
+
     async def run(self) -> None:
         graceful = True
         try:
@@ -763,7 +831,10 @@ class _Client:
                     break
                 self._last_frame_at = time.monotonic()
                 try:
-                    request = self.codec.parse_request(line)
+                    if self._tcp and not self.handshaken:
+                        request = self._authenticate_tcp_hello(line)
+                    else:
+                        request = self.codec.parse_request(line)
                 except ProtocolError as exc:
                     await self._write(
                         self.codec.error_response(

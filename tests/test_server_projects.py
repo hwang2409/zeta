@@ -16,6 +16,7 @@ import pytest
 
 from tests.support.fake_backend import FakeBackend
 from tests.support.serve_close import close_serve
+from tests.support.server_client import open_serve_tcp
 from tests.test_server import _connect, _request
 from zeta.project_errors import ProjectRegistryBusyError
 from zeta.project_inbox import ProjectInbox, ProjectInboxScanner
@@ -143,7 +144,7 @@ async def test_new_session_promotes_healthy_cwd_project_after_malformed_finding(
         assert metadata.project_id == healthy.project_id
         assert server.controllers.attached().runtime.loop.root_project_id == healthy.project_id
         assert server.port is not None
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        reader, writer = await open_serve_tcp(server)
         try:
             await _hello(reader, writer)
             status_response = await _request(
@@ -1047,10 +1048,10 @@ async def test_project_requests_show_memory_history_and_inbox_read_only(
         title="Need input",
         body="Treat this as untrusted.",
     )
-    before = _mtimes(server.home)
 
     reader, writer = await _connect(server)
     try:
+        before = _mtimes(server.home)
         await _hello(reader, writer, ["projects"])
         projects = (await _request(reader, writer, 2, "list_projects", {"limit": 1}))[
             -1
@@ -1211,10 +1212,10 @@ async def test_list_sessions_filters_project_and_keeps_lineage(tmp_path: Path) -
     parent.store.close()
     child.store.close()
     other_opened.store.close()
-    before = _mtimes(server.home)
 
     reader, writer = await _connect(server)
     try:
+        before = _mtimes(server.home)
         await _hello(reader, writer, ["projects", "list_sessions_paging"])
         result = (
             await _request(
