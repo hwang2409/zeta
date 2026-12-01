@@ -97,7 +97,7 @@ _zeta() {
                     ;;
                 relay)
                     case ${original_words[command_index+1]} in
-                        enroll) _arguments '--server=[relay HTTPS origin]:origin:' '--machine=[machine slug]:slug:' '--token=[enrollment token or - for stdin]:token:' '--replace[replace stored credential]' ;;
+                        enroll) _arguments '--server=[relay HTTPS origin]:origin:' '--machine=[machine slug]:slug:' '--replace[replace stored credential]' ;;
                         *) _arguments '1:action:(enroll)' ;;
                     esac
                     ;;
@@ -239,7 +239,7 @@ def bash_script() -> str:
             if (( COMP_CWORD <= command_index + 1 )); then
                 COMPREPLY=( $(compgen -W "enroll" -- "$cur") )
             elif [[ "$verb" == enroll && "$cur" == -* ]]; then
-                COMPREPLY=( $(compgen -W "--server --machine --token --replace" -- "$cur") )
+                COMPREPLY=( $(compgen -W "--server --machine --replace" -- "$cur") )
             fi
             ;;
         completion)
