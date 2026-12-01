@@ -418,11 +418,14 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
     def append_blank(self) -> None:
         self._append_unit(None)
 
+    def release_card_sources(self) -> None:
+        for unit in self._card_units.values():
+            unit.card.release_transcript_source()
+
     def clear(self) -> None:
         """Remove all rendered transcript units and release child sources."""
 
-        for unit in self._card_units.values():
-            unit.card.release_transcript_source()
+        self.release_card_sources()
         self._units.clear()
         self._unit_set.clear()
         self._tools.clear()

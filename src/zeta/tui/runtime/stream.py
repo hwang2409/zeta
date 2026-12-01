@@ -106,7 +106,10 @@ class StreamEventMixin:
                 if event.type is StreamEventType.AGENT_NOTIFICATION:
                     self._publish_agent_notification(event, rendered)
                 else:
-                    self._print_unit(rendered)
+                    try:
+                        self._print(rendered)
+                    except (ValueError, BrokenPipeError, OSError):
+                        pass
                 self._invalidate_background_prompt()
             return
         if event.type in {
@@ -169,6 +172,7 @@ class StreamEventMixin:
             self._usage.update(usage)
 
     def _invalidate_prompt(self) -> None:
+        self._root_notices.trim_after_update()
         # Suspended behind a discussion fork: keep working but do not paint over
         # the fork that owns the terminal (output rebuilds from the store later).
         if self._fork_controller is not None and not self._fork_controller.is_visible(

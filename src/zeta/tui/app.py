@@ -805,6 +805,7 @@ class TUIApp(
                 # A later reveal or reset owns the view now.
                 return
         else:
+            generation = pager.generation
             durable = [
                 unit.entry_id
                 for page in pager.pages
@@ -815,6 +816,8 @@ class TUIApp(
                 target = await pager.navigate_user(
                     durable[0 if direction == "older" else -1], direction
                 )
+            if target is None and generation != pager.generation:
+                return
         if path != self._viewed_session_path() or pager is not owner.history_pager:
             return
         if target is not None:
@@ -989,6 +992,8 @@ class TUIApp(
             if self._terminal_restored
             else None
         )
+        self._transcript.release_card_sources()
+        self._agent_navigation.transcript_control.transcript.release_card_sources()
         await self._root_pager.close()
 
     def _restore_closed_history(self) -> None:

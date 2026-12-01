@@ -677,25 +677,30 @@ class CheckpointTranscriptMixin:
             pager.reset(endpoint_id=endpoint)
             if root and not self._agent_navigation.child_view_active:
                 control.prompt_history.bind(path, self._history_source, endpoint)
+        generation, source = pager.generation, pager.source
         page = await pager.load(direction)
-        if self._exit_requested or not (page.units or root and reset):
+        empty_reset = root and reset and generation == pager.generation and source is pager.source
+        if self._exit_requested or not (page.units or empty_reset):
             return
         same_view = path == self._viewed_session_path() and pager is control.history_pager
         if not root and not same_view:
             return
-        # The place shown now, not at the read's start: a move during the read wins.
-        restore_anchor = transcript.durable_scroll_anchor
-        if same_view:
-            self._render_active_resident_history()
-        else:
-            self._render_root_resident_history()
-        if restore_anchor is not None:
-            transcript.restore_durable_scroll_anchor(restore_anchor)
+        self._paint_loaded_history(transcript, active=same_view)
         if then is not None:
             then()
         if self._history_marker_tasks:
             await asyncio.gather(*tuple(self._history_marker_tasks))
         self._invalidate_prompt()
+
+    def _paint_loaded_history(self, transcript, *, active: bool) -> None:
+        # The place shown now, not at the read's start: a move during the read wins.
+        restore_anchor = transcript.durable_scroll_anchor
+        if active:
+            self._render_active_resident_history()
+        else:
+            self._render_root_resident_history()
+        if restore_anchor is not None:
+            transcript.restore_durable_scroll_anchor(restore_anchor)
 
     def _render_resident_history(self) -> None:
         rendered_notifications: list[str] = []

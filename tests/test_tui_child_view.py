@@ -32,11 +32,12 @@ from tests.support.tui_child_view_home import (
     ChildViewHome,
     generate_child_view_home,
 )
-from zeta.core.approval import ApprovalRequest
+from zeta.core.approval import ApprovalPolicy
 from zeta.core.checkpoints.mutation import AppendConversationRows, ConversationRow
 from zeta.core.commands.custom_commands import CustomCommand
 from zeta.core.hooks import HookManager
 from zeta.core.store import ConversationStore
+from zeta.core.store._history_index import StaleHistorySnapshot
 from zeta.protocol.types import (
     ErrorInfo,
     Message,
@@ -53,7 +54,7 @@ from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 from zeta.tools._shared.background_task_types import BackgroundTaskNotice
 from zeta.tui.app import TUIApp
-from zeta.tui.fork_session import OwnedApproval, RuntimeResult
+from zeta.tui.fork_session import RuntimeResult
 
 
 async def _wait_until(check: Callable[[], bool], *, what: str) -> None:
@@ -381,11 +382,14 @@ async def test_running_child_streams_text_in_real_tui(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("producer", [
     "hook", "retry", "account", "notification", "thought", "failure",
-    "cancel", "cancel-partial", "passthrough", "macro", "tool", "nested", "approval", "fork", "parked", "sustained",
+    "cancel", "cancel-partial", "passthrough", "macro", "tool", "nested", "background", "approval", "fork", "parked", "sustained", "stale-page", "shutdown",
 ])
 async def test_root_paint_survives_child_view(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, producer: str,
 ) -> None:
+    if producer in {"stale-page", "shutdown"}:
+        await _run_root_paint_case(tmp_path, monkeypatch, producer, hidden=True)
+        return
     visible = await _run_root_paint_case(tmp_path / "visible", monkeypatch, producer, hidden=False)
     hidden = await _run_root_paint_case(tmp_path / "hidden", monkeypatch, producer, hidden=True)
     assert visible == hidden
@@ -403,9 +407,14 @@ async def _run_root_paint_case(
                 depth=1, agent_type="worker", description="worker 1",
             )
             child.append_message(Message(MessageRole.ASSISTANT, [TextContent("child fixture")]))
+        if producer == "parked":
+            first = store.append_message(Message(MessageRole.USER, [TextContent("historical prompt 000")], metadata={"zeta.origin": "user"}))
+            for index in range(1, 410):
+                store.append_message(Message(MessageRole.USER, [TextContent(f"historical prompt {index:03}")], metadata={"zeta.origin": "user"}))
         hooks = HookManager((), session_id="root")
-        loop = AgentLoop(FakeBackend([]), store, hooks=hooks, skill_catalog=SkillCatalog.empty())
-        app = TUIApp(loop, provider="codex", model="offline", resumed=True, zeta_home=home)
+        policy = ApprovalPolicy(default="ask", store=store) if producer == "approval" else None
+        loop = AgentLoop(FakeBackend([]), store, hooks=hooks, skill_catalog=SkillCatalog.empty(), approval_policy=policy)
+        app = TUIApp(loop, provider="codex", model="offline", resumed=True, zeta_home=home, approval_policy=policy)
 
         async def foreground_turn(*args, **kwargs):
             if producer == "retry":
@@ -457,18 +466,33 @@ async def _run_root_paint_case(
                 with set_app(session.app):
                     if producer != "sustained":
                         notice(rows[0])
-                    if producer in {"tool", "nested"}:
+                    if producer in {"tool", "nested", "background"}:
                         tool_event(StreamEventType.TOOL_EXECUTION_START, call)
                     if producer == "parked":
-                        for index in range(64):
-                            notice(f"parked fixture {index:02}")
-                        await _terminal_text(app)
+                        await app._root_pager.reveal(first.id)
+                        app._render_root_resident_history()
                         app._transcript.scroll_to_top()
                         app._invalidate_prompt()
-                        await _wait_for_screen(app, rows[0], "parked root before switching")
+                        await _wait_for_screen(app, "historical prompt 000", "parked root before switching")
                         anchor = app._transcript.scroll_anchor
+                        assert app._root_pager.can_load_newer
+                        tool_event(StreamEventType.TOOL_EXECUTION_START, call)
+                    if producer == "shutdown":
+                        app._transcript.start_tool(call.id, call, Text("running root card"))
+                        app._transcript.set_tool_child_session_path(call.id, str(store.session_dir / "agents" / "1"))
+                        card = next(iter(app._transcript._card_units.values())).card
+                        assert card.transcript_source is not None
+                        await card.refresh_tail(final=True)
                     if hidden:
                         await _enter_child(app, pipe, child_id="1")
+                    if producer == "stale-page":
+                        await _exercise_stale_page(app, pipe, monkeypatch)
+                        return []
+                    if producer == "shutdown":
+                        app.request_exit()
+                        await await_or_fail(run_task, what="child-focused shutdown")
+                        assert card.transcript_source is None, "shutdown left the parked root card reader attached"
+                        return []
                     if producer == "fork":
                         app.request_open_fork("discussion")
                         assert await await_or_fail(run_task, what="main suspends for discussion") is RuntimeResult.OPEN_CHILD
@@ -497,6 +521,10 @@ async def _run_root_paint_case(
                         await _wait_until(lambda: session.app.is_running and app.interaction_ready(), what="main resumed")
                     elif producer == "parked":
                         width = 100
+                        for batch in range(22):
+                            for index in range(75):
+                                notice(f"parked live output {batch}/{index}")
+                            await asyncio.sleep(0)
                         app._invalidate_prompt()
                     elif producer == "hook":
                         hooks.notice_sink(rows[1])
@@ -518,18 +546,28 @@ async def _run_root_paint_case(
                     elif producer == "macro":
                         command = CustomCommand(rows[1], "", "true", home / "fixture.md", "test", kind="exec")
                         await app.slash_exec_macro(command, "")
-                    elif producer in {"tool", "nested"}:
+                    elif producer in {"tool", "nested", "background"}:
+                        store.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+                        if producer == "background":
+                            running = ToolResult(call.id, "started", structured_content={"status": "running", "task_id": "offline-task"})
+                            store.append_message(Message(MessageRole.TOOL_RESULT, tool_result=running))
+                            tool_event(StreamEventType.TOOL_EXECUTION_END, call, tool_result=running)
                         if producer == "nested":
                             nested = ToolCall("nested", "bash", {"command": "true"})
                             data = {"code_parent_id": call.id}
                             tool_event(StreamEventType.TOOL_EXECUTION_START, nested, data=data)
-                            tool_event(StreamEventType.TOOL_EXECUTION_END, nested, data=data,
-                                       tool_result=ToolResult(nested.id, "root-B5R-inner"))
-                        tool_event(StreamEventType.TOOL_EXECUTION_END, call,
-                                   tool_result=ToolResult(call.id, rows[1]))
+                            store.append_approval_request(nested.id, nested)
+                            inner = ToolResult(nested.id, "root-B5R-inner")
+                            store.append_message(Message(MessageRole.TOOL_RESULT, tool_result=inner))
+                            tool_event(StreamEventType.TOOL_EXECUTION_END, nested, data=data, tool_result=inner)
+                        result = ToolResult(call.id, rows[1])
+                        store.append_message(Message(MessageRole.TOOL_RESULT, tool_result=result))
+                        tool_event(StreamEventType.TOOL_EXECUTION_END, call, tool_result=result)
                     elif producer == "approval":
-                        approval = OwnedApproval(app, ApprovalRequest("fixture", call, label=rows[1]))
-                        app.sync_visible_approvals((approval,))
+                        request = ToolCall("approval-call", "bash", {"command": f"printf {rows[1]}"})
+                        store.append_approval_request(request.id, request)
+                        tool_event(StreamEventType.TOOL_APPROVAL_START, request, data={"inline_shell": True})
+                        await _wait_until(lambda: not app._agent_navigation.child_view_active, what="approval returns to root")
                     elif producer == "sustained":
                         for batch in range(20):
                             for index in range(75):
@@ -551,13 +589,16 @@ async def _run_root_paint_case(
                     app._invalidate_prompt()
 
                 pattern = r"root-B5R-[a-z]+|\[aborted\]"
-                if hidden and producer != "fork":
+                if hidden and producer not in {"fork", "approval"}:
                     assert not re.findall(pattern, await _terminal_text(app))
                     await _return_to_root(app, pipe)
                     assert not app._agent_navigation.transcript_control._child_pager.descriptors
                 if producer == "parked":
-                    await _wait_for_screen(app, rows[0], "parked root after resize")
+                    await _wait_for_screen(app, "historical prompt 000", "parked root after resize")
+                    assert app._root_pager.can_load_newer, "parked history lost its newer edge under live output"
+                    assert len(app._transcript.units) <= app._root_notices.MAX_UNITS
                     assert app._transcript.scroll_anchor == anchor
+                    assert "[unloaded history before live output]" in Text.from_ansi(app._transcript.render(120)).plain
                     with set_app(session.app):
                         app._transcript.scroll_to_bottom()
                         notice(rows[0])
@@ -581,13 +622,48 @@ async def _run_root_paint_case(
                 assert re.findall(pattern, await _terminal_text(app)) == drawn
                 if producer == "approval":
                     with set_app(session.app):
-                        app.sync_visible_approvals(())
-                    assert re.findall(pattern, await _terminal_text(app)) == [rows[0], rows[-1]]
+                        app._answer_first_pending("deny")
+                        await _wait_until(lambda: (store.approval_resolution_now(request.id) or {}).get("decision") == "deny", what="approval resolved")
+                        tool_event(StreamEventType.TOOL_APPROVAL_END, request, data={"inline_shell": True})
+                    await _wait_until(lambda: not app._approval_units, what="approval row removed")
+                    assert "y approve · n deny" not in await _terminal_text(app)
                 return drawn
             finally:
                 with set_app(session.app):
                     app.request_exit()
                 await await_or_fail(run_task, what="root paint regression TUI shutdown")
+
+
+async def _exercise_stale_page(app, pipe, monkeypatch) -> None:
+    pager = app._agent_navigation.transcript_control.history_pager
+    source = pager.source
+    original_page = source.page
+    started, release = asyncio.Event(), asyncio.Event()
+    reads = 0
+
+    async def stale_then_delayed(*args, **kwargs):
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            raise StaleHistorySnapshot("fixture moved")
+        page = await original_page(*args, **kwargs)
+        started.set()
+        try:
+            await await_or_fail(release.wait(), what="release stale recovery")
+        except asyncio.CancelledError:
+            # Model a read that finished just as cancellation arrived.
+            pass
+        return page
+
+    monkeypatch.setattr(source, "page", stale_then_delayed)
+    task = asyncio.create_task(pager.load())
+    try:
+        await await_or_fail(started.wait(), what="stale recovery read in flight")
+        await _return_to_root(app, pipe)
+    finally:
+        release.set()
+        await await_or_fail(task, what="stale read completion")
+    assert not pager.descriptors, "old child recovery repopulated the inactive child pager"
 
 
 @pytest.mark.asyncio

@@ -11,42 +11,56 @@ from typing import TYPE_CHECKING
 
 from rich.text import Text
 
-from .transcript.transcript import _ToolUnit
+from .transcript.transcript import _ToolUnit, _TranscriptUnit
 
 if TYPE_CHECKING:
     from .app import TUIApp
 
 
 class RootNoticeRows:
+    # Completed groups are evictable; pinned history and active handles are not.
+    # Completion schedules another trim even when it only mutates a handle.
     MAX_UNITS = 1024
 
     def __init__(self, app: TUIApp) -> None:
         self._app = app
         self._marker = Text("[older transcript rows omitted]")
+        self._gap = Text("[unloaded history before live output]")
+        self._gap_unit: _TranscriptUnit | None = None
         self._trim_scheduled = False
         app._transcript.bind_insert_owner(self._bind)
 
     def _bind(self, insert):
+        self._insert = insert
+
         def append(value):
+            app = self._app
+            if (
+                not app._rendering_history
+                and app._root_pager.can_load_newer
+                and self._gap_unit not in app._transcript._unit_set
+            ):
+                self._gap_unit = insert(self._gap)
             unit = insert(value)
-            if len(self._app._transcript._units) > self.MAX_UNITS and not self._trim_scheduled:
-                # Let the presenter register any new mutable handles first.
-                try:
-                    loop = asyncio.get_running_loop()
-                except RuntimeError:
-                    self._trim(insert)
-                else:
-                    self._trim_scheduled = True
-                    loop.call_soon(self._trim, insert)
+            self.trim_after_update()
             return unit
         return append
 
-    def _trim(self, insert) -> None:
-        self._trim_scheduled = False
+    def trim_after_update(self) -> None:
+        # Let the presenter register or finish its mutable handles first.
+        if self._trim_scheduled or len(self._app._transcript._units) <= self.MAX_UNITS:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._trim()
+        else:
+            self._trim_scheduled = True
+            loop.call_soon(self._trim)
+
+    def _protected_units(self):
         app = self._app
         widget = app._transcript
-        if len(widget._units) <= self.MAX_UNITS:
-            return
         presenter = app._presenter
         protected = set(presenter._assistant_message_region)
         protected.update((presenter._assistant_unit, presenter._thinking_unit))
@@ -55,11 +69,18 @@ class RootNoticeRows:
         if not widget.follow_tail and anchor in widget._unit_set:
             start = widget._units.index(anchor)
             protected.update(widget._units[start:start + widget._viewport_height + 1])
+        if self._gap_unit in widget._unit_set:
+            end = widget._units.index(self._gap_unit)
+            protected.update(widget._units[:end + 1])
+        return protected
+
+    @staticmethod
+    def _groups(units):
         # Separators belong to the following row; durable entries can own several rows.
         groups = []
         blanks = []
         previous = None
-        for unit in widget._units:
+        for unit in units:
             if unit.value is None:
                 blanks.append(unit)
                 continue
@@ -70,9 +91,17 @@ class RootNoticeRows:
                 groups.append([*blanks, unit])
             blanks.clear()
             previous = entry
+        return groups
+
+    def _trim(self) -> None:
+        self._trim_scheduled = False
+        widget = self._app._transcript
         excess = len(widget._units) - self.MAX_UNITS
+        if excess <= 0:
+            return
+        protected = self._protected_units()
         start = 0
-        for group in groups:
+        for group in self._groups(widget._units):
             if excess <= 0:
                 break
             if any(unit in protected or self._active_tool(unit.value) for unit in group):
@@ -86,7 +115,7 @@ class RootNoticeRows:
             widget.remove_units(group)
             excess -= len(group)
             if not already_marked:
-                insert(self._marker, start)
+                self._insert(self._marker, start)
                 start += 1
                 excess += 1
 
