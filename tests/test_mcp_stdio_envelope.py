@@ -195,7 +195,7 @@ elif {case in {'success-log-spill', 'log-writer-held', 'cancel-close-log-write',
         if mode in ("wait", "peer") and not any(c["params"]["arguments"].get("mode") == "partial" for c in calls):
             print(json.dumps({"jsonrpc": "2.0", "method": "seen/" + mode}), flush=True)
         value = {"jsonrpc": "2.0", "id": request["id"], "result": {"content": [{"type": "text", "text": "ok"}]}}
-        if mode in ("big", "partial", "eof", "unmatched", "matched", "malformed"):
+        if mode in ("big", "partial", "eof", "unmatched", "matched", "matched-line", "malformed"):
             value["result"]["content"][0]["text"] = "x" * 192
         if mode == "log":
             os.write(2, b'before exit\\n')
@@ -206,6 +206,9 @@ elif {case in {'success-log-spill', 'log-writer-held', 'cancel-close-log-write',
                 raise SystemExit
         elif mode == "malformed":
             print(json.dumps(value)[:155], flush=True)
+        elif mode == "matched-line":
+            print(json.dumps(value), flush=True)
+            raise SystemExit
         elif mode in ("unmatched", "matched"):
             if mode == "unmatched":
                 value["id"] += 1000
@@ -355,7 +358,7 @@ class _Lifecycle:
 
         self.patch.setattr(asyncio.StreamWriter, "drain", drain)
 
-    def gate_spill(self, stage, *, fail=False, all_files=False):
+    def gate_spill(self, stage, *, fail=False, all_files=False, hold_release=False):
         gate = self.gate()
         temporary = self.store.temporary_file
         original_reserve = self.store.reserve_transient
@@ -369,8 +372,10 @@ class _Lifecycle:
             return gate
 
         def release(count):
+            if stage == "release" and hold_release and self.handles:
+                gate.hold_worker()
             original_release(count)
-            if stage == "release" and self.handles:
+            if stage == "release" and self.handles and not hold_release:
                 raise OSError("release fixture")
 
         if stage == "release":
@@ -479,6 +484,45 @@ async def test_stdio_generation_lifecycle(case, tmp_path, monkeypatch):
             finally:
                 f.loop.set_exception_handler(previous)
         assert not unhandled
+
+
+_TERMINAL_FAULTS = [
+    *((stage, "complete-eof") for stage in ("append", "parse", "disposal", "release")),
+    *((stage, "malformed-retry") for stage in ("disposal", "release")),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("stage", "trigger"), _TERMINAL_FAULTS)
+async def test_stdio_terminal_settlement_ignores_held_worker(
+    stage, trigger, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("WIKI_AGENT_RUNTIME_DIR", str(tmp_path))
+    case = f"terminal-{stage}-{trigger}"
+    with monkeypatch.context() as patch:
+        f = _Lifecycle(case, tmp_path, patch)
+        try:
+            await _done(f.task(f.client.connect(), "connect"))
+            gate = f.gate_spill(stage, hold_release=True)
+            call = f.call("matched-line" if trigger == "complete-eof" else "malformed")
+            await asyncio.wait_for(gate.entered.wait(), 10)
+
+            if trigger == "malformed-retry":
+                result = await _done(call)
+                assert "invalid MCP JSON" in result["content"][0]["text"]
+                call = f.call("echo")
+
+            result = await _done(call)
+            if trigger == "complete-eof":
+                assert result["content"][0]["text"] == "x" * 192
+            else:
+                assert result["isError"]
+            assert f.client.protocol_version is None, "terminal generation still admitted calls"
+            if trigger == "malformed-retry":
+                await _done(f.task(f.client.connect(), "reconnect after malformed frame"))
+                assert (await _done(f.call("echo")))["content"][0]["text"] == "ok"
+        finally:
+            await f.cleanup()
 
 
 async def _startup_case(f):
