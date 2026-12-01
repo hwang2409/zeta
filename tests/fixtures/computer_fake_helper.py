@@ -66,7 +66,7 @@ def main():
             respond({"id": rid, "ok": True, "token": rid})
         elif op == "settle":
             respond({"id": rid, "ok": True, "elapsed_ms": 0, "samples": 1,
-                     "changed": "token" in req, "timed_out": "token" not in req})
+                     "changed": True, "timed_out": False})
         elif op in ("move", "click", "mouse_down", "mouse_up", "drag", "type", "key", "scroll"):
             respond({"id": rid, "ok": True})
         elif op == "ax_read":

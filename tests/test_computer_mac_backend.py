@@ -67,7 +67,7 @@ async def test_repeated_cancellation_drains_one_cleanup_and_restarts(visual: boo
             if op == "hello":
                 return {"screen_recording": True, "accessibility": True, "kill_switch": True}
             if op == "settle":
-                assert _args["timeout"] == pytest.approx(0.4)
+                assert _args["timeout"] == pytest.approx(0.9)
                 assert type(_args["deadline_ns"]) is int
             self.request_started.set()
             self.release.wait(10)
@@ -83,7 +83,7 @@ async def test_repeated_cancellation_drains_one_cleanup_and_restarts(visual: boo
     client = FakeClient()
     backend = make_backend()
     backend._client = client  # type: ignore[assignment]
-    dispatch = backend.settle("dev.zeta.fake", duration=0.25) if visual else backend.move(1, 2)
+    dispatch = backend.settle("dev.zeta.fake", token=1) if visual else backend.move(1, 2)
     call = asyncio.create_task(dispatch)
     await asyncio.wait_for(asyncio.to_thread(client.request_started.wait, 10), 10)
     call.cancel()
@@ -279,7 +279,7 @@ def _receipt(call: ToolCall, result: dict) -> tuple[str, bytes]:
 @pytest.mark.asyncio
 async def test_settle_evidence_renders_in_tui_and_serve(tmp_path: Path) -> None:
     class UnchangedBackend(FakeBackend):
-        async def settle(self, bundle, *, token=None, duration=0.75):
+        async def settle(self, bundle, *, token):
             return SettleOutcome(230, 3, False, False)
 
     registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty(), computer=ComputerUseConfig(
@@ -311,7 +311,7 @@ async def test_unverified_window_skips_settle_without_retrying_input(tmp_path: P
                 raise ComputerError("settle_unavailable", "settle unavailable")
             return 1
 
-        async def settle(self, bundle, *, token=None, duration=0.75):
+        async def settle(self, bundle, *, token):
             ops.append("settle")
             raise ComputerError("settle_unavailable", "settle unavailable")
 
