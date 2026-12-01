@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
@@ -602,7 +603,10 @@ class StdioMCPClient(MCPClient):
                     task.cancel()
                 await asyncio.gather(*reader_tasks, return_exceptions=True)
             if stderr_task is not None:
-                await stderr_task
+                # An escaped descendant can keep stderr open after the server exits.
+                # wait_for cancels the drain and waits for its cleanup on timeout.
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(stderr_task, timeout=1.0)
         finally:
             if invalidation.accumulator is not None:
                 await invalidation.accumulator.close()

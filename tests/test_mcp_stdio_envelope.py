@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import inspect
 import io
 import json
+import os
+import signal
 import sys
 import threading
 from pathlib import Path
@@ -63,6 +66,38 @@ for line in sys.stdin:
         result = {{}}
     print(json.dumps({{"jsonrpc": "2.0", "id": request["id"], "result": result}}, separators=(",", ":")), flush=True)
 """
+
+
+@pytest.mark.asyncio
+async def test_close_finishes_when_grandchild_keeps_stderr_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("WIKI_AGENT_RUNTIME_DIR", str(tmp_path))
+    pid_path = tmp_path / "grandchild.pid"
+    source = f"""
+import subprocess
+import sys
+from pathlib import Path
+child = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(30)"],
+    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True,
+)
+Path({str(pid_path)!r}).write_text(str(child.pid))
+""" + _server_source("        pass")
+    client = _client("inherited-stderr", source)
+    closing = None
+    try:
+        await asyncio.wait_for(client.connect(), 10)
+        assert pid_path.is_file()
+        closing = asyncio.create_task(client.close())
+        done, _ = await asyncio.wait({closing}, timeout=3)
+        assert closing in done, "close() still blocked after 3s (grandchild holds stderr pipe)"
+        closing.result()
+    finally:
+        if pid_path.is_file():
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(int(pid_path.read_text()), signal.SIGKILL)
+        await asyncio.wait_for(client.close() if closing is None else closing, 10)
 
 
 @pytest.mark.asyncio

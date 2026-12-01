@@ -28,6 +28,7 @@ from tests.support.replay_transport import (
 )
 from zeta.server import ZetaServer
 from zeta.server import control as control_module
+from zeta.server.connections import MAX_CONNECTIONS
 from zeta.server.handlers import registry
 from zeta.server.protocol import EventDescriptor, MethodDescriptor
 
@@ -140,6 +141,32 @@ def _contended(server: ZetaServer) -> bool:
     controller = server.connections.legacy_controller_holder
     event = getattr(controller, "contended", None) if controller is not None else None
     return event is not None and event.is_set()
+
+
+@pytest.mark.asyncio
+async def test_prehello_idle_connections_release_capacity(tmp_path: Path) -> None:
+    server = replay_server(tmp_path, "unix", _backend_factory)
+    server.hello_timeout = 0.25
+    clients: list[ReplayClient] = []
+    try:
+        await asyncio.wait_for(server.start(), 10)
+        for _ in range(MAX_CONNECTIONS):
+            clients.append(await asyncio.wait_for(connect_replay(server, "unix"), 10))
+        try:
+            idle_reads = await asyncio.wait_for(
+                asyncio.gather(*(client.reader.read(1) for client in clients)), 10
+            )
+        except TimeoutError:
+            idle_reads = None
+        assert idle_reads == [b""] * MAX_CONNECTIONS, "idle pre-hello slots did not close"
+
+        client = await asyncio.wait_for(connect_replay(server, "unix"), 10)
+        clients.append(client)
+        assert "result" in await asyncio.wait_for(negotiate(client), 10)
+    finally:
+        for client in clients:
+            await asyncio.wait_for(client.close(), 10)
+        await asyncio.wait_for(server.close(), 10)
 
 
 @pytest.mark.asyncio
