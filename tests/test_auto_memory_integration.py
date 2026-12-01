@@ -363,6 +363,7 @@ async def test_login_required_notice_is_delivered_to_serve_client(
 ) -> None:
     composition, memory_backend = await _login_required_composition(tmp_path)
     control = object.__new__(ServeControl)
+    control.runtime = SimpleNamespace(opened=None)
     controller = SimpleNamespace(features=frozenset({"memory_updated"}))
     control.server = SimpleNamespace(
         connections=SimpleNamespace(controller_metadata=lambda: controller),
@@ -432,6 +433,7 @@ async def test_serve_memory_event_requires_negotiated_feature() -> None:
         registry.register(connection)
         registry.negotiate_role(connection, "controller", "1.2", features)
         control = object.__new__(ServeControl)
+        control.runtime = SimpleNamespace(opened=None)
         control.server = SimpleNamespace(
             connections=registry, controllers=SessionControllers(control)
         )
