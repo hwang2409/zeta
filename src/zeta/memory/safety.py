@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-_KEY_PREFIX = r"\b(?:password|passwd|api[_ -]?key|access[_ -]?token|secret)\s*[:=]\s*"
+_KEY_PREFIX = r"\b(?:\w*_|)(?:password|passwd|api[_ -]?key|access[_ -]?token|secret)\s*[:=]\s*"
 # Token patterns cannot hide a match of their own kind inside one match, so a
 # plain scan finds all of them. Key matches can (`a=x;password=y`), so keys
 # are found by prefix and each one covers to the end of its `\S+` run.
@@ -16,7 +16,13 @@ _TOKEN_PATTERNS = (
         re.IGNORECASE | re.DOTALL,
     ),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"\b(?:sk[-_]|ghp_|github_pat_)[A-Za-z0-9_-]{16,}\b", re.IGNORECASE),
+    # Exempt only short, lowercase scikit-learn slugs, not other sk- keys.
+    re.compile(
+        r"\b(?!(?-i:sk-learn-[a-z]{1,32}-[a-z][a-z-]{0,62}[a-z])(?![\w-]))"
+        r"(?:sk[-_]|ghp_|github_pat_)[A-Za-z0-9_-]{16,}\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b(?:xox[abcprs]-|xapp-|xoxe(?:\.xox[bp])?-)[A-Za-z0-9-]{16,}"),
     # JWT: base64url header (`{"` encodes to `eyJ`), payload, and signature.
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,}"),
     # Only the token after `Bearer ` is masked, so the auth scheme stays readable.
