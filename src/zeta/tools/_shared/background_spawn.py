@@ -10,7 +10,7 @@ import selectors
 import signal
 import subprocess
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from typing import Any
 
 from ...core.process_env import subprocess_env
@@ -376,7 +376,7 @@ async def _kill_and_reap(
     process: asyncio.subprocess.Process,
     process_tasks: Sequence[asyncio.Task[object]],
     *,
-    close_pipes: bool = False,
+    close_pipes: Collection[int] = (),
 ) -> None:
     # A descendant that calls setsid creates a new session and can escape this group.
     _signal_group(process, signal.SIGTERM)
@@ -389,14 +389,13 @@ async def _kill_and_reap(
         if current is not None:
             current.uncancel()
     _signal_group(process, signal.SIGKILL)
-    if close_pipes:
-        # A descendant outside the process group can keep the parent's pipes open.
-        if process.stdin is not None and not process.stdin.is_closing():
-            process.stdin.transport.abort()
-        for fd in (1, 2):
-            pipe = process._transport.get_pipe_transport(fd)
-            if pipe is not None and not pipe.is_closing():
-                pipe.close()
+    # A descendant outside the process group can keep the parent's pipes open.
+    if 0 in close_pipes and process.stdin is not None and not process.stdin.is_closing():
+        process.stdin.transport.abort()
+    for fd in close_pipes:
+        pipe = process._transport.get_pipe_transport(fd) if fd else None
+        if pipe is not None and not pipe.is_closing():
+            pipe.close()
     if process.returncode is None:
         await process.wait()
     for task in process_tasks:

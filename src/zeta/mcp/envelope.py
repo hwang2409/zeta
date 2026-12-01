@@ -126,7 +126,9 @@ class MCPCallEnvelope:
             return
         chunk = bytes(self._spill_buffer)
         self._spill_buffer.clear()
-        await asyncio.to_thread(self._handle.write, chunk)
+        # Close can join a reader that flushes an exit-eligible frame; avoid the default executor.
+        run_blocking = mcp_blocking_io if self._join_spill else asyncio.to_thread
+        await run_blocking(partial(self._handle.write, chunk))
 
     async def finish_json(
         self, run_blocking: Callable[[Callable[[], object]], Awaitable[object]] = asyncio.to_thread

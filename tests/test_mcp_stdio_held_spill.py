@@ -7,11 +7,13 @@ import json
 import sys
 import threading
 import types
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 import pytest
 
 import zeta.mcp.envelope as envelope_module
+import zeta.mcp.stdio as stdio_module
 from tests.support.owned import await_or_fail
 from zeta.core.abort import AbortSignal
 from zeta.mcp import MCPServerConfig, StdioMCPClient
@@ -212,3 +214,136 @@ async def test_terminal_condition_behind_held_spill_job(
         await await_or_fail(client.close(), what="retire test client")
         if calling is not None:
             await asyncio.wait_for(asyncio.gather(calling, return_exceptions=True), 10)
+
+
+# tools/call writes one reply (or a partial frame), then exits when the parent sends a line.
+EXIT_AFTER_REPLY_SERVER = r"""
+import json, os, sys, threading
+size, mode = int(sys.argv[1]), sys.argv[2]
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get("method")
+    if method == "notifications/initialized":
+        continue
+    if method == "initialize":
+        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}}
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}) + "\n")
+        sys.stdout.flush()
+        continue
+    frame = json.dumps({"jsonrpc": "2.0", "id": request["id"],
+                        "result": {"content": [{"type": "text", "text": "q" * size}]}}) + "\n"
+    if mode == "partial":
+        threading.Thread(target=lambda: (sys.stdout.write(frame[:-10]), sys.stdout.flush()),
+                         daemon=True).start()
+        sys.stdin.readline()
+        os._exit(0)
+    sys.stdout.write(frame[:-TAIL])
+    sys.stdout.flush()
+    sys.stdin.readline()
+    sys.stdout.write(frame[-TAIL:])
+    sys.stdout.flush()
+    os._exit(0)
+"""
+TAIL = 4096  # fits any pipe buffer, so the child always finishes writing and exits
+
+
+def _frame_head_bytes(size: int) -> int:
+    frame = json.dumps({"jsonrpc": "2.0", "id": 2,
+                        "result": {"content": [{"type": "text", "text": "q" * size}]}}) + "\n"
+    return len(frame) - TAIL
+
+
+def _exit_after_reply_client(size: int, mode: str, monkeypatch) -> tuple[StdioMCPClient, dict]:
+    source = EXIT_AFTER_REPLY_SERVER.replace("TAIL", str(TAIL))
+    config = MCPServerConfig("exit", "stdio", sys.executable, ("-u", "-c", source, str(size), mode))
+    seen: dict = {"reaped": asyncio.Event()}
+    real_create, real_kill = stdio_module._create_process, stdio_module._kill_and_reap
+
+    async def create(*args, **kwargs):
+        seen["process"], seen["exited"] = await real_create(*args, **kwargs)
+        return seen["process"], seen["exited"]
+
+    async def kill(process, tasks):
+        await real_kill(process, tasks)
+        seen["reaped"].set()
+
+    monkeypatch.setattr(stdio_module, "_create_process", create)
+    monkeypatch.setattr(stdio_module, "_kill_and_reap", kill)
+    return StdioMCPClient(config, capture_stderr=False), seen
+
+
+def _on_reserve(client: StdioMCPClient, monkeypatch, when, then) -> None:
+    """Run coroutine then() on the loop from inside the spill job, once when(reserved) holds."""
+    loop = asyncio.get_running_loop()
+    store = client._spill_store
+    reserve = store.reserve_transient
+    state = {"reserved": 0, "fired": False}
+
+    def held_reserve(n: int) -> None:
+        state["reserved"] += n
+        if not state["fired"] and when(state["reserved"]):
+            state["fired"] = True
+            asyncio.run_coroutine_threadsafe(then(), loop).result(10)
+        reserve(n)
+
+    monkeypatch.setattr(store, "reserve_transient", held_reserve)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [1 << 20, 4 << 20], ids=["1MiB", "4MiB"])
+async def test_reply_tail_still_in_pipe_at_exit_is_delivered(size: int, monkeypatch) -> None:
+    """The reader lags the pipe when the child exits: the tail it wrote must still arrive."""
+    client, seen = _exit_after_reply_client(size, "tail", monkeypatch)
+
+    async def lag_then_exit() -> None:
+        stdout = seen["process"]._transport.get_pipe_transport(1)
+        # the reader lags: the tail stays in the kernel pipe, as when the stream is paused
+        stdout.pause_reading()
+        seen["process"].stdin.write(b"go\n")
+        await await_or_fail(seen["exited"], what="child exit")
+        await await_or_fail(seen["reaped"].wait(), what="retirement reaped the child")
+        if not stdout.is_closing():
+            stdout.resume_reading()
+
+    _on_reserve(client, monkeypatch, lambda reserved: reserved >= _frame_head_bytes(size), lag_then_exit)
+    try:
+        await await_or_fail(client.connect(), what="initialize stdio client")
+        result = await await_or_fail(client.call_tool("echo", {}, AbortSignal()), what="reply")
+        assert _text(result) == "q" * size, _text(result)[:200]
+    finally:
+        await await_or_fail(client.close(), what="close")
+
+
+@pytest.mark.asyncio
+async def test_close_joins_exit_eligible_append_without_default_executor(monkeypatch) -> None:
+    """Close joins the eligible reader's spill writes; they must not need the default executor."""
+    loop = asyncio.get_running_loop()
+    client, seen = _exit_after_reply_client(1 << 20, "partial", monkeypatch)
+    monkeypatch.setattr(envelope_module, "_SPILL_WRITE_SIZE", 1)  # every append flushes
+    release = threading.Event()
+
+    async def exit_child() -> None:
+        seen["process"].stdin.write(b"go\n")
+        await await_or_fail(seen["exited"], what="child exit")
+
+    _on_reserve(client, monkeypatch, lambda _reserved: True, exit_child)
+    calling = None
+    default_executor = loop._default_executor
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        try:
+            await await_or_fail(client.connect(), what="initialize stdio client")
+            loop._default_executor = executor
+            executor.submit(release.wait, 10)
+            calling = asyncio.create_task(client.call_tool("echo", {}, AbortSignal()))
+            await await_or_fail(seen["reaped"].wait(), what="exit retirement")
+            assert client._invalidation is not None and client._invalidation.final_ids
+            closing = asyncio.ensure_future(client.close())
+            done, _ = await asyncio.wait([closing], timeout=5)
+            assert closing in done, "close waited on the default executor"
+            assert EXIT_ERROR in _text(await await_or_fail(calling, what="caller"))
+        finally:
+            release.set()
+            loop._default_executor = default_executor
+            await await_or_fail(client.close(), what="close")
+            if calling is not None:
+                await asyncio.wait_for(asyncio.gather(calling, return_exceptions=True), 10)

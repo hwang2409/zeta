@@ -142,12 +142,20 @@ _OUTCOME_ERRORS = {
 }
 
 
-_kill_and_reap = partial(_reap_process_group, close_pipes=True)
+# Stdout is the reader's: retirement closes it unless an eligible reader still drains it.
+_kill_and_reap = partial(_reap_process_group, close_pipes=(0, 2))
 
 
 def _cancel_reader(task: asyncio.Task[None] | None) -> None:
     if task is not None and not task.done() and not task.cancelling():
         task.cancel()
+
+
+def _close_stdout(process: asyncio.subprocess.Process | None) -> None:
+    """Stop reading; the reader still drains bytes already buffered, then sees EOF."""
+    pipe = process._transport.get_pipe_transport(1) if process is not None else None
+    if pipe is not None and not pipe.is_closing():
+        pipe.close()
 
 
 def _observe_failure(future: asyncio.Future[object]) -> None:
@@ -557,8 +565,10 @@ class StdioMCPClient(MCPClient):
             if key in retired.outcomes and retired.outcomes[key] != "deadline":
                 retired.outcomes[key] = outcome
         # Close keeps an eligible final reply; a tail nobody waits for is only diagnostics.
-        if closing and retired.final_ids is not None and not retired.final_ids:
-            _cancel_reader(retired.reader_task)
+        if closing:
+            _close_stdout(retired.process)
+            if retired.final_ids is not None and not retired.final_ids:
+                _cancel_reader(retired.reader_task)
         if outcomes:
             self._leave_final_reply(retired, outcomes.keys())
         assert retired.task is not None
@@ -569,6 +579,7 @@ class StdioMCPClient(MCPClient):
         if retired.final_ids:
             retired.final_ids.difference_update(ids)
             if not retired.final_ids:
+                _close_stdout(retired.process)
                 _cancel_reader(retired.reader_task)
 
     def _settle_retirement(self, retired: _Invalidation) -> None:
@@ -595,6 +606,9 @@ class StdioMCPClient(MCPClient):
         if retired.final_ids is None:
             _cancel_reader(reader)
         try:
+            if not retired.final_ids:
+                _close_stdout(retired.process)
+            # An eligible reader drains to EOF what the dead child already wrote.
             if retired.process is not None:
                 await _kill_and_reap(retired.process, [])
             if retired.final_ids is not None and reader is not None:
@@ -604,6 +618,7 @@ class StdioMCPClient(MCPClient):
         finally:
             # Settle before joining spill work: a held job must not hold callers.
             self._settle_retirement(retired)
+            _close_stdout(retired.process)
             tasks = [task for task in (reader, retired.stderr_task) if task is not None]
             await asyncio.gather(*tasks, *retired.disposals, return_exceptions=True)
             if retired.accumulator is not None:
