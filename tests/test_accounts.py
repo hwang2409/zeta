@@ -40,6 +40,7 @@ from tests.support.account_processes import (
     hold_account_credential_lock,
     hold_provider_login_lock,
 )
+from tests.support.completion import completion_control
 from tests.support.credentials import named_account_credentials
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.login import isolated_logins, reject_provider_token_exchange
@@ -1225,6 +1226,95 @@ def test_oauth_refresh_deadline_is_transient_http_error(
         assert isinstance(raised.value.__cause__, TimeoutError)
 
     asyncio.run(run())
+
+
+@pytest.mark.asyncio
+async def test_cancelled_refresh_caller_still_persists_rotated_token(tmp_path: Path) -> None:
+    credential = named_account_credentials(tmp_path, "anthropic")
+    credential.save(OAuthTokens("old-access", "old-refresh", 1.0))
+    sent = asyncio.Event()
+    release = asyncio.Event()
+
+    async def refresh(_request: httpx.Request) -> httpx.Response:
+        sent.set()
+        await asyncio.wait_for(release.wait(), 10)
+        return httpx.Response(
+            200,
+            json={
+                "access_token": "new-access",
+                "refresh_token": "new-refresh",
+                "expires_in": 3600,
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(refresh)) as client:
+        backend = anthropic_module.AnthropicBackend(client=client, token_store=credential)
+        run = backend.complete([], [], control=completion_control())
+        caller = asyncio.create_task(anext(run))
+        try:
+            await asyncio.wait_for(sent.wait(), 10)
+            caller.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(caller, 10)
+        finally:
+            release.set()
+            caller.cancel()
+            await asyncio.wait_for(asyncio.gather(caller, return_exceptions=True), 10)
+            # The public read waits for the refresh's lifecycle lock to be released.
+            persisted = await asyncio.wait_for(
+                asyncio.to_thread(credential.read, lock_timeout=10), 11
+            )
+            await asyncio.wait_for(run.aclose(), 10)
+            await asyncio.wait_for(backend.aclose(), 10)
+
+    assert persisted is not None
+    assert persisted.refresh_token == "new-refresh"
+
+
+@pytest.mark.asyncio
+async def test_backend_joins_aborted_refresh_before_closing_transport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    credential = named_account_credentials(tmp_path, "anthropic")
+    credential.save(OAuthTokens("old-access", "old-refresh", 1.0))
+    sent = asyncio.Event()
+    release = asyncio.Event()
+    order: list[str] = []
+
+    async def refresh(_request: httpx.Request) -> httpx.Response:
+        sent.set()
+        try:
+            await asyncio.wait_for(release.wait(), 10)
+            return httpx.Response(500)
+        finally:
+            order.append("refresh ended")
+
+    class Transport(httpx.MockTransport):
+        async def aclose(self) -> None:
+            order.append("transport closed")
+            await asyncio.wait_for(
+                asyncio.to_thread(credential.read, lock_timeout=0), 10
+            )
+
+    client = httpx.AsyncClient(transport=Transport(refresh))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **_: client)
+    backend = anthropic_module.AnthropicBackend(token_store=credential)
+    attempt = backend.create_attempt([], [])
+    caller = asyncio.create_task(attempt.refresh_auth())
+    try:
+        await asyncio.wait_for(sent.wait(), 10)
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(caller, 10)
+        outcome = await asyncio.wait_for(backend.aclose(), 10)
+        assert order == ["refresh ended", "transport closed"]
+        assert not outcome.failures
+    finally:
+        release.set()
+        caller.cancel()
+        await asyncio.wait_for(asyncio.gather(caller, return_exceptions=True), 10)
+        await asyncio.wait_for(attempt.aclose(), 10)
+        await asyncio.wait_for(backend.aclose(), 10)
 
 
 def test_anthropic_email_address_captured_on_refresh(tmp_path: Path) -> None:
