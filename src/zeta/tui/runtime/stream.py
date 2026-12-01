@@ -103,13 +103,10 @@ class StreamEventMixin:
         if event.type in render.BACKGROUND_EVENTS_RENDERED_IMMEDIATELY:
             rendered = self._presenter.render_event(event)
             if rendered is not None:
-                if event.type is StreamEventType.AGENT_NOTIFICATION:
-                    self._publish_agent_notification(event, rendered)
-                else:
-                    try:
-                        self._print(rendered)
-                    except (ValueError, BrokenPipeError, OSError):
-                        pass
+                try:
+                    self._print(rendered)
+                except (ValueError, BrokenPipeError, OSError):
+                    pass
                 self._invalidate_background_prompt()
             return
         if event.type in {

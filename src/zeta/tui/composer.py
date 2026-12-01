@@ -361,34 +361,17 @@ class TurnConsumerMixin:
     ) -> bool:
         if event.type is not StreamEventType.AGENT_NOTIFICATION:
             return False
-        marker = self._publish_agent_notification(event, rendered, blank_before=True)
-        if marker is None:
-            return True
-        cancelled = False
-        while not marker.done():
-            try:
-                await asyncio.shield(marker)
-            except asyncio.CancelledError:
-                cancelled = True
-        marker.result()
-        if cancelled:
-            raise asyncio.CancelledError
-        return True
-
-    def _publish_agent_notification(
-        self, event: StreamEvent, rendered: Any, *, blank_before: bool = False,
-    ) -> asyncio.Task[None] | None:
         notification_id = event.data.get("notification_id")
         if not isinstance(notification_id, str):
-            self._print_unit(rendered, blank_before=blank_before)
-            return None
+            self._print_unit(rendered, blank_before=True)
+            return True
         if (
             event.data.get("tui_presented") is True
             or notification_id in self._presenting_notifications
             or self.loop.store.is_agent_notification_presented_to_tui(notification_id)
         ):
-            return None
-        self._print_unit(rendered, blank_before=blank_before)
+            return True
+        self._print_unit(rendered, blank_before=True)
         self._presenting_notifications.add(notification_id)
 
         async def mark() -> None:
@@ -400,7 +383,16 @@ class TurnConsumerMixin:
         marker = asyncio.create_task(mark())
         self._history_marker_tasks.add(marker)
         marker.add_done_callback(self._history_marker_tasks.discard)
-        return marker
+        cancelled = False
+        while not marker.done():
+            try:
+                await asyncio.shield(marker)
+            except asyncio.CancelledError:
+                cancelled = True
+        marker.result()
+        if cancelled:
+            raise asyncio.CancelledError
+        return True
 
     async def _print_special_event(
         self,

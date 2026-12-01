@@ -802,7 +802,6 @@ class CheckpointTranscriptMixin:
                         entry.type == "notification"
                         and entry.id not in acknowledged_notifications
                         and entry.id not in presented_notifications
-                        and entry.id not in self._presenting_notifications
                     ):
                         data = {
                             "notification_id": entry.id,

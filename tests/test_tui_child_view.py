@@ -53,6 +53,7 @@ from zeta.protocol.types import (
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 from zeta.tools._shared.background_task_types import BackgroundTaskNotice
+from zeta.tui import theme
 from zeta.tui.app import TUIApp
 from zeta.tui.fork_session import RuntimeResult
 
@@ -447,6 +448,7 @@ async def _run_root_paint_case(
         with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
             session = app._make_session()
             run_task = asyncio.create_task(app.run(session))
+            release_marker = asyncio.Event()
             try:
                 await _wait_until(lambda: session.app.is_running and app.interaction_ready(), what="ready TUI")
 
@@ -498,7 +500,16 @@ async def _run_root_paint_case(
                         event = StreamEvent(StreamEventType.AGENT_NOTIFICATION, data={
                             **entry.data, "notification_id": entry.id,
                         })
-                        loop._publish_background_event(event)
+                        marker = store.mark_agent_notifications_presented_to_tui_async
+                        marker_started = asyncio.Event()
+
+                        async def delayed_marker(ids):
+                            if entry.id in ids:
+                                marker_started.set()
+                                await await_or_fail(release_marker.wait(), what="release receipt marker")
+                            await marker(ids)
+
+                        monkeypatch.setattr(store, "mark_agent_notifications_presented_to_tui_async", delayed_marker)
                         loop._publish_background_event(event)
                     elif producer == "passthrough":
                         await app._run_shell_passthrough("printf fixture")
@@ -565,7 +576,12 @@ async def _run_root_paint_case(
                 if producer == "sustained":
                     segments = len(app._root_pager.descriptors)
                     assert 0 < segments <= 4
-                    return len(app._transcript.units), segments
+                    counts = len(app._transcript.units), segments
+                    await _check_sustained_scrollback(app, pipe)
+                    return counts
+                if producer == "notification":
+                    await _repaint_notification(app, monkeypatch, marker_started, release_marker, rows[1])
+                    return drawn
                 if producer != "fork":
                     await _enter_child(app, pipe, child_id="1")
                     await _return_to_root(app, pipe)
@@ -581,6 +597,7 @@ async def _run_root_paint_case(
                     assert "y approve · n deny" not in await _terminal_text(app)
                 return drawn
             finally:
+                release_marker.set()
                 with set_app(session.app):
                     app.request_exit()
                 await await_or_fail(run_task, what="root paint regression TUI shutdown")
@@ -608,6 +625,44 @@ async def _visit_discussion_fork(app, run_task, home, publish_root_notice) -> No
                 fork.request_exit()
                 await await_or_fail(fork_task, what="discussion shutdown")
             await fork.leave_fork()
+
+async def _check_sustained_scrollback(app, pipe) -> None:
+    assert "fixture output 19/74" in await _terminal_text(app), "sustained tail sentinel is missing"
+    for sentinel in ("fixture output 10/36", "fixture output 0/0"):
+        for _ in range(60):
+            previous = await _terminal_text(app)
+            if sentinel in previous:
+                break
+            await _send(pipe, "\x1b[5~")
+            await _wait_until(lambda previous=previous: _drawn_terminal_text(app) != previous, what="Page Up redraw")
+        else:
+            pytest.fail(f"Page Up never reached {sentinel}")
+
+
+async def _repaint_notification(app, monkeypatch, marker_started, release_marker, receipt) -> None:
+    repainted = asyncio.Event()
+    render_resident = app._render_resident_history
+
+    def observe_repaint():
+        render_resident()
+        repainted.set()
+
+    # test-contract: seam wait for the real destructive repaint before releasing the marker
+    monkeypatch.setattr(app, "_render_resident_history", observe_repaint)
+    previous = theme.active_palette()
+    try:
+        palette = next(name for name in theme.list_available() if name != previous.name)
+        with set_app(app._active_session.app):
+            assert app.slash_theme(palette) == f"theme: {palette}"
+        await await_or_fail(repainted.wait(), what="real theme repaint")
+        await await_or_fail(marker_started.wait(), what="receipt marker started")
+        release_marker.set()
+        for task in tuple(app._history_marker_tasks):
+            await await_or_fail(task, what="receipt marker committed")
+        assert (await _terminal_text(app)).count(receipt) == 1, "theme repaint must preserve exactly one durable receipt"
+    finally:
+        theme.set_active_palette(previous)
+
 
 async def _exercise_stale_page(app, pipe, monkeypatch) -> None:
     pager = app._agent_navigation.transcript_control.history_pager

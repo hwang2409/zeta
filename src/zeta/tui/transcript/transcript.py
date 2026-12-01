@@ -387,11 +387,6 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
             previous = self._units[index - 1] if index > 0 else None
             if previous is not None and previous.value is None:
                 self.remove(previous)
-        if isinstance(unit.value, _ToolUnit):
-            for key, card_unit in tuple(self._card_units.items()):
-                if card_unit is unit.value:
-                    card_unit.card.release_transcript_source()
-                    del self._card_units[key]
         self._units.remove(unit)
         if unit not in self._units:
             self._unit_set.remove(unit)
@@ -406,7 +401,6 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         self._unit_locations_cache.pop(unit.key, None)
         self._unit_search_cache.pop(unit.key, None)
         self._height_indexes.clear()
-        self._unit_heights.clear()
         self._bump_revision()
 
     def append_blank(self) -> None:
