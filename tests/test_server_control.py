@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
+import logging
+import threading
 import uuid
 import weakref
 from collections.abc import AsyncIterator, Sequence
@@ -45,6 +47,7 @@ from zeta.protocol.types import (
 from zeta.providers.completion import owned_completion
 from zeta.runtime.loop import AgentLoop
 from zeta.server import ZetaServer
+from zeta.server.approval_settlement.owner import queue_traceback
 from zeta.server.connections import ConnectionRegistry
 from zeta.server.control import ServeControl
 from zeta.server.protocol import EventDescriptor, FrameCodec, FrameWriteCancelled
@@ -140,6 +143,16 @@ async def test_controller_publisher_lifetime(tmp_path, monkeypatch, caplog, sour
     release = asyncio.Event()
     failure = RuntimeError("publisher failed")
     task = None
+    loop, loop_thread = asyncio.get_running_loop(), threading.get_ident()
+    flushed = asyncio.Event()
+    caplog.set_level(logging.ERROR, logger="tests.publisher_flush")
+
+    def observe(entry: logging.LogRecord) -> bool:
+        if entry.name == "tests.publisher_flush":
+            loop.call_soon_threadsafe(flushed.set)
+        return True
+
+    caplog.handler.addFilter(observe)
 
     async def publish(*args, **kwargs):
         started.set_result(asyncio.current_task())
@@ -166,9 +179,16 @@ async def test_controller_publisher_lifetime(tmp_path, monkeypatch, caplog, sour
             await await_or_fail(asyncio.wait((task,)), what="finish publication")
         await await_or_fail(asyncio.shield(server.controllers.retire(record)), what="retire the record")
         assert task.done(), f"{source} publisher outlived controller close"
+        # every traceback queued before this flush record is written before it
+        queue_traceback(logging.getLogger("tests.publisher_flush"), "flush",
+                        exc_info=(Exception, Exception("flush"), None))
+        await await_or_fail(flushed.wait(), what="flush the traceback writer")
         logged = [entry for entry in caplog.records if entry.exc_info and entry.exc_info[1] is failure]
         assert len(logged) == (1 if outcome == "failure" else 0)
+        # a synchronous handler must not run on the serve loop
+        assert all(entry.thread != loop_thread for entry in logged), "publisher failure logged on the loop"
     finally:
+        caplog.handler.removeFilter(observe)
         release.set()
         if task is not None:
             await await_or_fail(asyncio.gather(task, return_exceptions=True), what="clean up publication")

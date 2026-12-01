@@ -769,7 +769,9 @@ class ApprovalLifecycle:
         record = current
         if record.disposition != "active":
             record = self._reserve_record(record, record.disposition)
-            await self._install_abort(record, record.disposition)
+            # the decision lost to this abort either way: the caller sees the
+            # approval as unavailable, and the abort's owner reports its failure
+            await self._task_owner.join(self._install_abort(record, record.disposition))
             return None
         request = policy.request_from_store(core_key, state[0], label=label)
         record = self._change(record, request=request)
@@ -1216,8 +1218,7 @@ class ApprovalLifecycle:
                 record, self._settle_record(record, "abort", record.disposition)
             )
             self._change(record, settlement=settlement)
-            # the settlement's owner logs its failure; this publisher only waits
-            await asyncio.wait((settlement,))
+            await self._task_owner.join(settlement)
             return
         record = self._mark_pending(record)
         self._change(record, settlement=None, published=True)
@@ -1234,8 +1235,7 @@ class ApprovalLifecycle:
             else "turn_canceled"
         )
         settlement = self._install_abort(self._reserve_record(record, reason), reason)
-        # the settlement's owner logs its failure; this publisher only waits
-        await asyncio.wait((settlement,))
+        await self._task_owner.join(settlement)
 
     async def _end_approval(
         self,
@@ -1259,7 +1259,7 @@ class ApprovalLifecycle:
         if settlement is not None:
             # the settlement is the one publisher; return after it admitted
             # approval_end, so the pump publishes this tool's next event after it
-            await asyncio.wait((settlement,))
+            await self._task_owner.join(settlement)
 
     def _end_stale_approvals(self, session_id: str | None) -> None:
         del session_id
