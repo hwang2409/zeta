@@ -9,7 +9,7 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -262,9 +262,13 @@ class AnthropicCredential(Protocol):
     ignorant of which one it was handed.
     """
 
-    async def access_token(self) -> str: ...
+    async def access_token(
+        self, client_factory: Callable[[], httpx.AsyncClient] | None = None
+    ) -> str: ...
 
-    async def refresh_token(self) -> str: ...
+    async def refresh_token(
+        self, client_factory: Callable[[], httpx.AsyncClient] | None = None
+    ) -> str: ...
 
     def auth_headers(self, token: str) -> dict[str, str]: ...
 
@@ -369,10 +373,14 @@ class AnthropicApiKeyCredential:
 
     api_key: str
 
-    async def access_token(self) -> str:
+    async def access_token(
+        self, client_factory: Callable[[], httpx.AsyncClient] | None = None
+    ) -> str:
         return self.api_key
 
-    async def refresh_token(self) -> str:
+    async def refresh_token(
+        self, client_factory: Callable[[], httpx.AsyncClient] | None = None
+    ) -> str:
         raise AnthropicAuthError(
             "Anthropic API key was rejected (HTTP 401); check ANTHROPIC_API_KEY",
             status_code=401,
@@ -487,6 +495,7 @@ class AnthropicBackend(CompletionBackend):
         base_url: str = API_URL,
         token_store: AnthropicCredential | None = None,
         client: httpx.AsyncClient | None = None,
+        client_factory: Callable[[], httpx.AsyncClient] | None = None,
         diagnostics_path: str | Path | None = None,
         stall_seconds: float = TRANSPORT_IDLE_SECONDS,
         stall_retries: int = MAX_STALL_RETRIES,
@@ -511,7 +520,10 @@ class AnthropicBackend(CompletionBackend):
             assert token_store is not None
         self.token_store = token_store
         self.client = client
-        self._lease = HTTPClientLease(client)
+        # A borrowed client is only for completion. Custom OAuth transport settings
+        # must come from a factory that can construct an independent client.
+        self._client_factory = client_factory
+        self._lease = HTTPClientLease(client, client_factory=client_factory)
         self.diagnostics_path = (
             Path(diagnostics_path)
             if diagnostics_path is not None
@@ -574,7 +586,7 @@ class AnthropicBackend(CompletionBackend):
         )
 
     async def _refresh_token(self) -> str:
-        return await self.token_store.refresh_token()
+        return await self.token_store.refresh_token(self._client_factory)
 
     async def _complete_once(
         self,
@@ -608,7 +620,7 @@ class AnthropicBackend(CompletionBackend):
         completed = False
         primary_exception: BaseException | None = None
         try:
-            token = token if token is not None else await self.token_store.access_token()
+            token = token if token is not None else await self.token_store.access_token(self._client_factory)
             payload = {
                 "model": self.model, "messages": [{"role": "user", "content": "x"}],
                 "max_tokens": 1, "stream": True,

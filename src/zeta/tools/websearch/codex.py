@@ -6,6 +6,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -209,7 +210,10 @@ async def _search_with_account(
     timeout = httpx.Timeout(CODEX_SEARCH_TIMEOUT)
     try:
         async with asyncio.timeout(CODEX_SEARCH_DEADLINE):
-            token = await store.access_token(lock_timeout=credential_wait_timeout_seconds())
+            token = await store.access_token(
+                partial(httpx.AsyncClient, timeout=timeout),
+                lock_timeout=credential_wait_timeout_seconds(),
+            )
             headers = store.auth_headers(token)
             payload = {
                 "model": CODEX_SEARCH_MODEL,

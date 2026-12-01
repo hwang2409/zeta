@@ -1141,7 +1141,7 @@ async def test_401_refresh_then_retryable_failure_uses_retry_budget(
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=SSE, request=request)
         return httpx.Response(status_code, json={"error": {"message": "busy"}}, request=request)
 
-    async def refresh_token() -> str:
+    async def refresh_token(_client_factory) -> str:
         refreshes.append("fresh-access")
         return "fresh-access"
 
@@ -2811,24 +2811,18 @@ def test_thinking_tool_turn_replays_assistant_blocks_before_tool_result() -> Non
 
 
 @pytest.mark.asyncio
-async def test_refresh_auth_failure_is_typed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_refresh_auth_failure_is_typed(tmp_path: Path) -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(401, json={"error": {"message": "expired"}}, request=request)
 
     store = anthropic_credentials(tmp_path / "zeta.json")
     store.save(OAuthTokens("access-test", "refresh-test", 4_000_000_000))
-    refresh_token = store.refresh_token
-
-    async def refresh_with_test_endpoint() -> str:
-        return await refresh_token(lambda: client_for(handler))
-
-    monkeypatch.setattr(store, "refresh_token", refresh_with_test_endpoint)
-    client = client_for(handler)
-    with pytest.raises(AnthropicAuthError):
-        await anext(AnthropicBackend(client=client, token_store=store).complete([], [], control=completion_control()))
-    await client.aclose()
+    backend = AnthropicBackend(client_factory=lambda: client_for(handler), token_store=store)
+    try:
+        with pytest.raises(AnthropicAuthError):
+            await anext(backend.complete([], [], control=completion_control()))
+    finally:
+        await backend.aclose()
 
 
 @pytest.mark.asyncio

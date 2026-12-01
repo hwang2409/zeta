@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -229,16 +230,16 @@ class AccountUsage:
     ) -> None:
         self.store = store
         self._clock = clock or (lambda: datetime.now(UTC))
-        self._client_factory = client_factory
+        self._client_factory = (
+            partial(httpx.AsyncClient, timeout=REQUEST_TIMEOUT_SECONDS)
+            if client_factory is None else client_factory
+        )
 
     async def refresh_stale(self) -> dict[AccountId, UsageState]:
         from .store import AccountCredentialLockTimeoutError
 
         results: dict[AccountId, UsageState] = {}
-        async with (
-            httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS)
-            if self._client_factory is None else self._client_factory()
-        ) as client:
+        async with self._client_factory() as client:
             for account in await asyncio.to_thread(self.store.list):
                 now = _utc(self._clock())
                 state = read_usage(self.store, account, now=now)

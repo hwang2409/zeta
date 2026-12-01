@@ -639,12 +639,14 @@ class ZetaServer:
         await drain(releases)
         await attempt(self.account_operations.drain())
 
-        async def close_controllers() -> None:
-            async with credential_shutdown(account_home(self.home)):
-                # The record owner waits for setup and transferred read completions.
-                await self.controllers.close(records, approval_settlement_timeout)
-
-        await attempt(close_controllers())
+        # Only the runtime owner may freeze its account home.
+        credential_scope = (
+            contextlib.nullcontext() if self._borrowed
+            else credential_shutdown(account_home(self.home))
+        )
+        async with credential_scope:
+            # The record owner waits for setup and transferred read completions.
+            await attempt(self.controllers.close(records, approval_settlement_timeout))
         if registry is not None:
             for client in clients:
                 await attempt(registry.flush(client))

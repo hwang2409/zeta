@@ -210,10 +210,19 @@ class HTTPClientLease:
     )
 
     def __init__(
-        self, configured: httpx.AsyncClient | None, *, timeout: object = None
+        self,
+        configured: httpx.AsyncClient | None,
+        *,
+        timeout: object = None,
+        client_factory: Callable[[], httpx.AsyncClient] | None = None,
     ) -> None:
         self.owned = configured is None
-        self.client = configured or httpx.AsyncClient(timeout=timeout)
+        if configured is not None:
+            self.client = configured
+        elif client_factory is not None:
+            self.client = client_factory()
+        else:
+            self.client = httpx.AsyncClient(timeout=timeout)
         self.connection_setup_count = int(self.owned)
         self._borrowers: Counter[str] = Counter()
         self._background_reporter_registered = False

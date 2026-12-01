@@ -139,7 +139,7 @@ async def test_401_refreshes_token_and_retries_once(provider, tmp_path, monkeypa
 
     store, client, backend = _setup(provider, tmp_path, handler)
 
-    async def refresh_token():
+    async def refresh_token(_client_factory):
         refreshes.append(provider.fresh_token)
         return provider.fresh_token
 
@@ -164,7 +164,7 @@ async def test_second_401_fails_loudly_without_a_retry_loop(provider, tmp_path, 
 
     store, client, backend = _setup(provider, tmp_path, handler)
 
-    async def refresh_token():
+    async def refresh_token(_client_factory):
         refreshes.append(provider.fresh_token)
         return provider.fresh_token
 
@@ -187,7 +187,7 @@ async def test_401_refresh_failure_propagates_without_retry(provider, tmp_path, 
 
     store, client, backend = _setup(provider, tmp_path, handler)
 
-    async def refresh_token():
+    async def refresh_token(_client_factory):
         raise RuntimeError("refresh failed")
 
     monkeypatch.setattr(store, "refresh_token", refresh_token)
@@ -208,7 +208,7 @@ async def test_server_error_retries_without_refresh(provider, tmp_path, monkeypa
 
     store, client, backend = _setup(provider, tmp_path, handler)
 
-    async def refresh_token():
+    async def refresh_token(_client_factory):
         refreshes.append(provider.fresh_token)
         return provider.fresh_token
 

@@ -6,7 +6,7 @@ import asyncio
 import json
 import re
 import uuid
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic
@@ -173,6 +173,7 @@ class CodexBackend(CompletionBackend):
         base_url: str = CODEX_API_URL,
         token_store: Any | None = None,
         client: httpx.AsyncClient | None = None,
+        client_factory: Callable[[], httpx.AsyncClient] | None = None,
         diagnostics_path: str | Path | None = None,
         stall_seconds: float = TRANSPORT_IDLE_SECONDS,
         stall_retries: int = MAX_STALL_RETRIES,
@@ -186,7 +187,10 @@ class CodexBackend(CompletionBackend):
             assert token_store is not None
         self.token_store = token_store
         self.client = client
-        self._lease = HTTPClientLease(client)
+        # A borrowed client is only for completion. Custom OAuth transport settings
+        # must come from a factory that can construct an independent client.
+        self._client_factory = client_factory
+        self._lease = HTTPClientLease(client, client_factory=client_factory)
         self.diagnostics_path = (
             Path(diagnostics_path)
             if diagnostics_path is not None
@@ -249,7 +253,7 @@ class CodexBackend(CompletionBackend):
         )
 
     async def _refresh_token(self) -> str:
-        return await self.token_store.refresh_token()
+        return await self.token_store.refresh_token(self._client_factory)
 
     async def _complete_once(
         self,
@@ -286,7 +290,7 @@ class CodexBackend(CompletionBackend):
             access_token = (
                 token
                 if token is not None
-                else await self.token_store.access_token()
+                else await self.token_store.access_token(self._client_factory)
             )
             payload = build_responses_payload(
                 messages,

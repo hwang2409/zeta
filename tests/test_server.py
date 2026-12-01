@@ -485,6 +485,56 @@ async def test_server_close_publishes_inflight_credential_refresh(
 
 
 @pytest.mark.asyncio
+async def test_server_close_stops_refresh_waiting_for_account_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = ZetaServer(home=tmp_path, port=0, provider="codex")
+    credential = named_account_credentials(tmp_path, "codex")
+    credential.save(OAuthTokens("old-access", "old-refresh", 1.0))
+    held = asyncio.Event()
+    waiting = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    requests = []
+    contains = credential.store.contains
+
+    def hold_lock() -> None:
+        with credential.store.lifecycle_guard(credential.account):
+            loop.call_soon_threadsafe(held.set)
+            assert release.wait(10)
+
+    def contains_under_contention(*args, **kwargs) -> bool:
+        loop.call_soon_threadsafe(waiting.set)
+        return contains(*args, **kwargs)
+
+    async def refresh(token: str, _client: httpx.AsyncClient) -> OAuthTokens:
+        requests.append(token)
+        return OAuthTokens("new-access", "rotated-refresh", 4_000_000_000)
+
+    monkeypatch.setattr(credential.store, "contains", contains_under_contention)
+    monkeypatch.setattr(credential, "refresh", refresh)
+    holder = asyncio.create_task(asyncio.to_thread(hold_lock))
+    caller = None
+    closing = None
+    try:
+        await await_or_fail(held.wait(), what="account lock held")
+        caller = asyncio.create_task(credential.access_token(httpx.AsyncClient))
+        await await_or_fail(waiting.wait(), what="credential lookup waiting on lock")
+        closing = asyncio.create_task(server.close())
+        _, pending = await asyncio.wait((caller, closing), timeout=1)
+        assert not pending, "close and credential lookup must finish while the lock is still held"
+        await await_or_fail(closing, what="server close")
+        with pytest.raises(AccountCredentialLockTimeoutError):
+            await await_or_fail(caller, what="stopped credential lookup")
+        assert not requests
+    finally:
+        release.set()
+        tasks = [holder, *(task for task in (caller, closing) if task is not None)]
+        await await_or_fail(asyncio.gather(*tasks, return_exceptions=True), what="task cleanup")
+        await await_or_fail(server.close(), what="server cleanup")
+
+
+@pytest.mark.asyncio
 async def test_server_close_owns_cancellation_resistant_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
