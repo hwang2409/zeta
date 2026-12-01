@@ -2856,12 +2856,9 @@ async def test_cancel_child_with_grandchild_approval_starts_no_new_child_turn(
 
 @pytest.mark.asyncio
 async def test_cancel_child_publishes_grandchild_approval_end_when_child_store_closed(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Regression: when the cancelled grandchild's own store is already torn down
-    # (its close task won the race against the settlement), the one publisher
-    # must still publish approval_end instead of crashing on a closed store and
-    # hanging the root forever. See the 3x-seen flake on this surface.
+    # A closed-store rejection during settlement must not suppress approval_end.
     target = tmp_path / "input.txt"
     target.write_text("data")
     backend = NestedDelegatedApprovalBackend(target)
@@ -2872,7 +2869,6 @@ async def test_cancel_child_publishes_grandchild_approval_end_when_child_store_c
         backend_factory=lambda provider, model, home: (backend, model or "offline"),
     )
     reader, writer = await _ready(server)
-    child_watcher: asyncio.Task[object] | None = None
     try:
         await _request(reader, writer, 3, "send", {"text": "delegate"})
         approval = await _event(reader, "approval_request")
@@ -2881,9 +2877,17 @@ async def test_cancel_child_publishes_grandchild_approval_end_when_child_store_c
         assert server.controllers.attached().runtime.loop is not None
         owner = server.controllers.attached().runtime.loop._background_owner
         child_watcher = owner._watchers[child_id]
-        # Force the losing race deterministically: close the grandchild store
-        # before the cancel, so every settlement write hits a closed store.
-        owner._active_stores[grandchild_id][0].close()
+        grandchild_watcher = owner._watchers[grandchild_id]
+        grandchild_store = owner._active_stores[grandchild_id][0]
+        resolution_rejected = False
+
+        async def reject_resolution(*args: object, **kwargs: object) -> None:
+            nonlocal resolution_rejected
+            resolution_rejected = True
+            raise ValueError("session store is closed")
+
+        # test-contract: seam inject the closed-store write rejection without closing the lease still owned by child cleanup
+        monkeypatch.setattr(grandchild_store, "resolve_approval_async", reject_resolution)
         assert owner.cancel(child_id)
         frames = await _request(reader, writer, 4, "status")
         async with asyncio.timeout(TIMEOUT):
@@ -2894,12 +2898,17 @@ async def test_cancel_child_publishes_grandchild_approval_end_when_child_store_c
                 frames.append(await _read(reader))
         await _request(reader, writer, 5, "status")
         assert len(backend.grandchild.calls) == 1
+        outcomes = await await_or_fail(
+            asyncio.gather(
+                asyncio.shield(child_watcher), asyncio.shield(grandchild_watcher),
+                return_exceptions=True,
+            ),
+            timeout=TIMEOUT,
+            what="child and grandchild cancellation cleanup",
+        )
+        assert outcomes == [None, None], "both child watchers must finish cleanly"
+        assert resolution_rejected
     finally:
-        if child_watcher is not None and not child_watcher.done():
-            child_watcher.cancel()
-            await asyncio.wait_for(
-                asyncio.gather(child_watcher, return_exceptions=True), TIMEOUT
-            )
         await close_serve(server, writer)
 
 
