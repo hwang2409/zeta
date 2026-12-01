@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import re
 from codecs import BOM_UTF8
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Self
@@ -322,7 +322,9 @@ class RelayClient:
             raise RelayProtocolError("sent relay id does not match")
         return Sent(id, _timestamp(data, "expires_at"), status == 201)
 
-    async def stream(self, join: Join) -> AsyncIterator[tuple[int, Message]]:
+    async def stream(
+        self, join: Join, *, on_open: Callable[[], None] | None = None,
+    ) -> AsyncIterator[tuple[int, Message]]:
         try:
             async with self._http.stream("GET", "/relay/api/stream", headers=_auth(join.bearer)) as response:
                 if response.status_code != 200:
@@ -330,6 +332,8 @@ class RelayClient:
                     _check_status(response, 200)
                 if response.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "text/event-stream":
                     raise RelayProtocolError("relay stream must be text/event-stream")
+                if on_open is not None:
+                    on_open()
                 async for frame in _frames(response):
                     yield frame
             return

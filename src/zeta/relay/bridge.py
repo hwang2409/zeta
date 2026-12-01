@@ -163,6 +163,8 @@ class RelayBridge:
         if self._owner is not None:
             try:
                 await _drain(self._owner)
+                if not self._owner.cancelled():
+                    self._owner.result()
             finally:
                 self._owner = None
 
@@ -251,6 +253,7 @@ class RelayBridge:
             self._stop.set()
             cleanup = asyncio.create_task(self._shutdown((*children, *self._requests)))
             await _drain(cleanup)
+            cleanup.result()
 
     async def _shutdown(self, tasks: tuple[asyncio.Task[Any], ...]) -> None:
         for task in tasks:
@@ -259,8 +262,9 @@ class RelayBridge:
         await asyncio.gather(*tasks, return_exceptions=True)
         try:
             if self._join is not None and self._state != "revoked":
-                with suppress(TimeoutError, *_RELAY_ERRORS), asyncio.timeout(2):
-                    await self._client.leave(self._join)
+                with suppress(TimeoutError, *_RELAY_ERRORS):
+                    async with asyncio.timeout(2):
+                        await self._client.leave(self._join)
         finally:
             with suppress(*_RELAY_ERRORS):
                 await self._client.aclose()

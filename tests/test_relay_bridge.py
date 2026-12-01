@@ -207,6 +207,7 @@ async def _notice_after_recovery(h):
     assert h.notices == ["import_degraded", "import_degraded"]
 
 async def _reconnect(h):
+    await h.clock.pending(30)  # Keep renewal parked, separate from capped reconnects.
     h.wire.fake.inject_frame(b"event: unexpected\n\n")
     for delay in (1, 2, 4, 8, 16, 30, 30):
         await h.clock.release(delay)
