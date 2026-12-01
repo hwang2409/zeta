@@ -12,6 +12,7 @@ from evals.computer_macos.fixture import (
     BROWSER,
     TASKS,
     TERMINAL_CHECKS,
+    TEXTEDIT,
     grade_files,
     seed,
     serve,
@@ -261,6 +262,77 @@ async def test_trial_drives_real_loop_and_resets_on_success_or_cancel(tmp_path, 
     assert backend.stopped is cancel
     with pytest.raises(OSError):
         http(backend.url)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["pass", "wrong-file", "wrong-browser", "cancel"])
+async def test_multiapp_grades_both_phases_with_single_window_and_retained_history(tmp_path, outcome):
+    phases = []
+    typing_started = asyncio.Event()
+    release_type = asyncio.Event()
+
+    class HandoffDesktop(Desktop):
+        async def open_window(self, task, folder, url):
+            self.folder = folder
+            phases.append(("open", task.app))
+            if url and outcome != "wrong-browser":
+                await asyncio.to_thread(http, url)
+            elif not url:
+                self.document = folder / task.document
+
+        async def close_window(self):
+            await super().close_window()
+            phases.append(("close",))
+
+        async def verify_windows(self):
+            phases.append(("verify",))
+            return "unchanged"
+
+        async def type_text(self, text):
+            typing_started.set()
+            if outcome == "cancel":
+                await asyncio.wait_for(release_type.wait(), 10)
+            self.document.write_text(text + ("\n" if outcome == "wrong-file" else ""), encoding="utf-8")
+
+    provider = ScriptedProvider([
+        ScriptedTurn(content=[TextContent("The code from the matrix is OPS-L2-W.")]),
+        ScriptedTurn(tool_calls=[ToolCall("type", "computer", {"action": "type", "text": "RQ-52: OPS-L2-W"})]),
+        ScriptedTurn(content=[TextContent("done")]),
+    ])
+    backend = HandoffDesktop(frontmost_bundle_id=TEXTEDIT)
+    workspace = tmp_path / "trial"
+    workspace.mkdir()
+    rows = []
+    with eval_home(tmp_path) as home:
+        operation = asyncio.create_task(run_trial("multiapp-browser-code-note", 1, provider, backend, workspace, home, rows))
+        try:
+            if outcome == "cancel":
+                await asyncio.wait_for(typing_started.wait(), 10)
+                operation.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(operation, 10)
+            else:
+                await asyncio.wait_for(operation, 10)
+        finally:
+            release_type.set()
+            if not operation.done():
+                operation.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(operation, 10)
+
+    assert phases == [("open", BROWSER), ("close",), ("verify",), ("open", TEXTEDIT), ("close",), ("verify",)]
+    assert b"The code from the matrix is OPS-L2-W." in provider.request_bytes[1]
+    assert b"In the open approval.txt" in provider.request_bytes[1]
+    assert rows[0]["window_check"] == "unchanged"
+    assert rows[0]["agent_turns"] == 2
+    assert not backend.folder.exists()
+    assert rows[0]["success"] is (outcome == "pass")
+    assert rows[0]["failure_reason"] == {
+        "pass": None,
+        "wrong-file": "incorrect file contents: approval.txt",
+        "wrong-browser": "did not visit the fixture root",
+        "cancel": "cancelled",
+    }[outcome]
 
 
 @pytest.mark.asyncio

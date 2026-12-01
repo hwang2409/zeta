@@ -11,6 +11,8 @@ uv run python -m evals.computer_macos.run compare "$HOME/.zeta/scratch/cu-improv
 
 the default group is `v2`, the primary suite. use `--group legacy` for the original 12 smoke/regression tasks, `--group all` for both, or `--tasks` for exact ids. v2 tasks are longer and use more tokens; start with one trial per task for fixture checks. use three trials per task for a calibration pilot and 11 per task per revision to evaluate a +15-point success claim, with a 95% interval. use `run --help` for task ids and options. the default provider/model is `codex/gpt-5.6-luna`. the default helper path is the build location above; `ZETA_COMPUTER_HELPER` overrides it. results default to timestamped JSON under `~/.zeta/scratch/cu-improve/results/`. `compare BASE HEAD` shows per-task medians and suite totals; `—` means missing data. input counts include cached input. unreported usage or unknown pricing is null, not zero. screenshots and session transcripts are not included in the result.
 
+browser-to-textedit tasks keep one agent session across two turns. the harness closes the browser window and verifies existing windows before it claims a separate TextEdit window. both the browser request log and the exact file bytes must pass. these two tasks require no final newline.
+
 ## desktop requirements
 
 - use the unlocked console and leave the fixture app alone during the eval. `desktop.lock` prevents concurrent harness runs, not normal desktop use.

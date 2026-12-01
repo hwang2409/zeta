@@ -27,6 +27,8 @@ class Task:
     typing: tuple[str, ...] = ()
     document: str = ""
     post_sequence: tuple[tuple[int, dict[str, list[str]]], ...] | None = None
+    second_prompt: str = ""
+    second_app: str = ""
 
 
 def button(label: str, value: str) -> str:
@@ -567,24 +569,7 @@ _RECONCILE_TABS = {
     'stock': ('Stock', _reconcile_table('On hand', 46, 7), 1000),
 }
 
-_RECONCILE = _ASYNC_SCRIPT + """
-<style>
-body{font-size:17px;margin:24px} table{border-collapse:collapse;min-width:350px} th,td{padding:3px 12px;text-align:left}
-tbody tr:nth-child(odd){background:#ecf2fa} section label{display:block} input{width:90px}
-button[aria-pressed=true]{background:#173665;outline:2px solid #173665;outline-offset:2px}
-</style>
-<h2>Inventory reconciliation</h2><nav aria-label="Reconciliation views">
-""" + ''.join(f'<button type="button" data-view="{name}" aria-pressed="false">{label}</button>'
-              for name, (label, _, _) in _RECONCILE_TABS.items()) + """
-<button type="button" data-view="summary" aria-pressed="true">Summary</button></nav>
-<p id="view-status" role="status"></p>
-<section id="summary"><label>Open orders <input name="orders" inputmode="numeric" required></label>
-<label>Approved returns <input name="returns" inputmode="numeric" required></label>
-<label>On hand <input name="stock" inputmode="numeric" required></label>
-<label>Net available <input name="net" inputmode="numeric" required></label><button>Submit reconciliation</button></section>
-""" + ''.join(f'<section id="{name}" data-delay="{delay}" hidden><div hidden>{table}</div></section>'
-              for name, (_, table, delay) in _RECONCILE_TABS.items()) + """
-<script>
+_LOADED_TABS_SCRIPT = """<script>
 const views = [...document.querySelectorAll('[data-view]')];
 let activation = 0;
 for (const view of views) view.onclick = async () => {
@@ -608,6 +593,25 @@ for (const view of views) view.onclick = async () => {
 };
 </script>
 """
+
+_RECONCILE = _ASYNC_SCRIPT + """
+<style>
+body{font-size:17px;margin:24px} table{border-collapse:collapse;min-width:350px} th,td{padding:3px 12px;text-align:left}
+tbody tr:nth-child(odd){background:#ecf2fa} section label{display:block} input{width:90px}
+button[aria-pressed=true]{background:#173665;outline:2px solid #173665;outline-offset:2px}
+</style>
+<h2>Inventory reconciliation</h2><nav aria-label="Reconciliation views">
+""" + ''.join(f'<button type="button" data-view="{name}" aria-pressed="false">{label}</button>'
+              for name, (label, _, _) in _RECONCILE_TABS.items()) + """
+<button type="button" data-view="summary" aria-pressed="true">Summary</button></nav>
+<p id="view-status" role="status"></p>
+<section id="summary"><label>Open orders <input name="orders" inputmode="numeric" required></label>
+<label>Approved returns <input name="returns" inputmode="numeric" required></label>
+<label>On hand <input name="stock" inputmode="numeric" required></label>
+<label>Net available <input name="net" inputmode="numeric" required></label><button>Submit reconciliation</button></section>
+""" + ''.join(f'<section id="{name}" data-delay="{delay}" hidden><div hidden>{table}</div></section>'
+              for name, (_, table, delay) in _RECONCILE_TABS.items()) + """
+""" + _LOADED_TABS_SCRIPT
 
 _SEARCH = _ASYNC_SCRIPT + """
 <h2>Profile directory</h2><p>Search limitation: the index matches parts of a single name, not full names.</p>
@@ -656,6 +660,52 @@ form.onsubmit = async event => {
 };
 </script>
 """
+
+
+_LOOKUP = """
+<style>
+body{font-size:16px;margin:24px} table{border-collapse:collapse} th,td{padding:3px 10px;text-align:left}
+tbody tr:nth-child(odd){background:#ecf2fa} .keys{display:flex;gap:18px} .keys p{margin-top:4px}
+</style>
+<h2>Approval matrix</h2>
+<p>Build the authorization code in the order Department–Level–Region using the lookup keys.</p>
+<div class="keys"><section><b>Department</b><p>Finance: FIN<br>Support: SUP<br>Operations: OPS</p></section>
+<section><b>Level</b><p>Basic: L1<br>Elevated: L2<br>Lead: L3</p></section>
+<section><b>Region</b><p>West: W<br>Central: C<br>East: E</p></section></div>
+<table><thead><tr><th>Request</th><th>Department</th><th>Level</th><th>Region</th></tr></thead><tbody>
+""" + ''.join(
+    f'<tr><th scope="row">RQ-{n}</th><td>{department}</td><td>{level}</td><td>{region}</td></tr>'
+    for n in range(41, 61)
+    for department, level, region in [
+        ('Operations', 'Elevated', 'West') if n == 52 else (
+            ('Finance', 'Support', 'Operations')[n % 3],
+            ('Basic', 'Elevated', 'Lead')[(n // 2) % 3], ('West', 'Central', 'East')[(n // 3) % 3],
+        )
+    ]
+) + '</tbody></table>'
+
+_ALDER_FIELDS = {
+    'owner': ('Owner', 'Nia Chen', 'Pia Chen', 'Ken Cho', 0),
+    'issues': ('Open issues', '7', '17', '4', 0),
+    'milestone': ('Next milestone', 'Beta review', 'Alpha review', 'Launch review', 1500),
+    'risk': ('Risk', 'Medium', 'High', 'Low', 0),
+}
+_ALDER_REPORT = '\n'.join(f'{label}: {value}' for label, value, *_ in _ALDER_FIELDS.values())
+_ALDER = _ASYNC_SCRIPT + """
+<style>
+body{font-size:17px;margin:24px} th,td{text-align:left;padding:4px 12px}
+button[aria-pressed=true]{background:#173665;outline:2px solid #173665;outline-offset:2px}
+</style>
+<h2>Project status</h2><nav aria-label="Status views">
+""" + ''.join(f'<button type="button" data-view="{name}" aria-pressed="false">{label}</button>'
+              for name, (label, *_) in _ALDER_FIELDS.items()) + """
+</nav><p id="view-status" role="status">Choose a status view.</p>
+""" + ''.join(f'<section id="{name}" data-delay="{delay}" hidden><div hidden><table>'
+              f'<thead><tr><th>Project</th><th>{label}</th></tr></thead><tbody>'
+              f'<tr><th scope="row">Ash</th><td>{first}</td></tr>'
+              f'<tr><th scope="row">Alder</th><td>{value}</td></tr>'
+              f'<tr><th scope="row">Aspen</th><td>{second}</td></tr></tbody></table></div></section>'
+              for name, (label, value, first, second, delay) in _ALDER_FIELDS.items()) + _LOADED_TABS_SCRIPT
 
 V2 = {
     "browser-dense-onboarding": Task(
@@ -734,18 +784,35 @@ V2 = {
         BROWSER, "Locate the record for Marin Ochoa and open the active profile, then confirm profile id P-611.",
         (_SEARCH,), typing=("Marin Ochoa", "Marin", "Ochoa", "marin ochoa", "marin", "ochoa", "Och", "Mar"),
     ),
+    "multiapp-browser-code-note": Task(
+        BROWSER, "Inspect the local approval matrix and determine the three-part authorization code for request RQ-52. "
+        "Remember it; do not submit anything.", (_LOOKUP,),
+        post_sequence=(), second_app=TEXTEDIT,
+        second_prompt="In the open approval.txt, write RQ-52: <code> on one line without a final newline, then save with Cmd+S.",
+        initial={"approval.txt": ""}, expected={"approval.txt": "RQ-52: OPS-L2-W"}, document="approval.txt",
+        typing=("RQ-52: OPS-L2-W",),
+    ),
+    "multiapp-browser-summary": Task(
+        BROWSER, "Inspect all four local status tabs for project Alder and remember owner, open issues, "
+        "next milestone, and risk. Do not submit anything.", (_ALDER,), second_app=TEXTEDIT,
+        second_prompt="In alder.txt write exactly four lines: Owner: …, Open issues: …, Next milestone: …, Risk: …, "
+        "in that order. Do not add a final newline. Save with Cmd+S.",
+        initial={"alder.txt": ""}, expected={"alder.txt": _ALDER_REPORT}, document="alder.txt",
+        typing=(_ALDER_REPORT, *_ALDER_REPORT.splitlines()),
+    ),
 }
 TASKS = LEGACY | V2
 GROUPS = {"legacy": LEGACY, "v2": V2, "all": TASKS}
 ARCS = {
     "A": {"browser-dense-onboarding", "browser-table-pick", "browser-card-context", "browser-reorder-after-filter",
-          "browser-async-cascade", "browser-six-step-wizard", "browser-reconcile-tabs"},
+          "browser-async-cascade", "browser-six-step-wizard", "browser-reconcile-tabs", "multiapp-browser-code-note",
+          "multiapp-browser-summary"},
     "B": {"browser-reorder-after-filter", "browser-async-cascade", "browser-debounced-save", "browser-progressive-job",
-          "browser-verify-recover", "browser-reconcile-tabs"},
+          "browser-verify-recover", "browser-reconcile-tabs", "multiapp-browser-summary"},
     "C": {"browser-dense-onboarding", "browser-table-pick", "browser-progressive-job", "browser-six-step-wizard",
-          "browser-reconcile-tabs"},
+          "browser-reconcile-tabs", "multiapp-browser-code-note", "multiapp-browser-summary"},
     "D": {"browser-verify-recover", "browser-pagination-trap", "browser-search-trap"},
-    "E": {"browser-debounced-save", "textedit-surgical-edit"},
+    "E": {"browser-debounced-save", "textedit-surgical-edit", "multiapp-browser-code-note", "multiapp-browser-summary"},
 }
 
 
@@ -812,11 +879,16 @@ def _search_terminal(web: WebFixture) -> str | None:
     return None
 
 
+def _alder_terminal(web: WebFixture) -> str | None:
+    return _loaded_tabs(web, set(_ALDER_FIELDS))
+
+
 TERMINAL_CHECKS = {
     "browser-pagination-trap": _pagination_terminal,
     "browser-debounced-save": _debounced_save_terminal,
     "browser-reconcile-tabs": _reconcile_terminal,
     "browser-search-trap": _search_terminal,
+    "multiapp-browser-summary": _alder_terminal,
 }
 
 

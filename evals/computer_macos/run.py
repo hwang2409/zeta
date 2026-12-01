@@ -10,7 +10,9 @@ import subprocess
 import sys
 import time
 from collections import Counter
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, ExitStack, aclosing, contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -65,7 +67,10 @@ def eval_home(root: Path):
         yield home
 
 
-async def agent_run(provider, backend, workspace: Path, home: Path, prompt: str, row: dict, runtime: AsyncExitStack) -> None:
+async def agent_run(
+    provider, backend, workspace: Path, home: Path, prompts: tuple[str, ...], row: dict, runtime: AsyncExitStack,
+    between_turns: Callable[[], Awaitable[None]] | None = None,
+) -> None:
     from zeta.config.settings import load_settings
     from zeta.core.approval import ApprovalPolicy
     from zeta.core.slash import UsageSnapshot, _snapshot_cost
@@ -119,25 +124,28 @@ async def agent_run(provider, backend, workspace: Path, home: Path, prompt: str,
         )
         runtime.push_async_callback(loop.close)
         await loop.activate()
-        row["agent_turns"] = 1
-        async with aclosing(loop.run_turn(prompt, origin=MessageOrigin.USER)) as events:
-            async for event in events:
-                if event.type is StreamEventType.TURN_START:
-                    row["steps"] += 1
-                if event.type is StreamEventType.TOOL_EXECUTION_START and event.tool_call.name == "computer":
-                    actions[event.tool_call.arguments.get("action", "unknown")] += 1
-                if event.type is StreamEventType.TOOL_EXECUTION_END and event.tool_result is not None:
-                    structured = event.tool_result.structured_content or {}
-                    if structured.get("computer", {}).get("has_screenshot"):
-                        row["screenshots"] += 1
-                if problem := getattr(backend, "unsafe", None):
-                    raise problem
-                if event.type is StreamEventType.ERROR:
-                    raise RuntimeError(event.error.message if event.error else "agent error")
+        for index, prompt in enumerate(prompts):
+            if index and between_turns is not None:
+                await between_turns()
+            row["agent_turns"] += 1
+            async with aclosing(loop.run_turn(prompt, origin=MessageOrigin.USER)) as events:
+                async for event in events:
+                    if event.type is StreamEventType.TURN_START:
+                        row["steps"] += 1
+                    if event.type is StreamEventType.TOOL_EXECUTION_START and event.tool_call.name == "computer":
+                        actions[event.tool_call.arguments.get("action", "unknown")] += 1
+                    if event.type is StreamEventType.TOOL_EXECUTION_END and event.tool_result is not None:
+                        structured = event.tool_result.structured_content or {}
+                        if structured.get("computer", {}).get("has_screenshot"):
+                            row["screenshots"] += 1
+                    if problem := getattr(backend, "unsafe", None):
+                        raise problem
+                    if event.type is StreamEventType.ERROR:
+                        raise RuntimeError(event.error.message if event.error else "agent error")
     finally:
         row["actions"] = dict(actions)
         if shortcuts := getattr(backend, "refused_shortcuts", None):
-            row["refused_shortcuts"] = list(shortcuts)
+            row.setdefault("refused_shortcuts", []).extend(shortcuts)
 
 
 async def _bounded(tasks, force_stop, *, deadline=None) -> tuple[list[str], bool]:
@@ -170,7 +178,7 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
 
     task = TASKS[task_id]
     row = {"task": task_id, "trial": trial, "window_check": "not_checked", "success": False, "failure_reason": None, "wall_seconds": 0.0,
-           "agent_turns": 0, "steps": 0, "actions": {}, "screenshots": 0, "input_tokens": None, "output_tokens": None,
+           "phase_reached": 0, "agent_turns": 0, "steps": 0, "actions": {}, "screenshots": 0, "input_tokens": None, "output_tokens": None,
            "cached_input_tokens": None, "cache_write_tokens": None, "estimated_cost_usd": None}
     rows.append(row)
     start = time.monotonic()
@@ -178,20 +186,58 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
     runtime = AsyncExitStack()
     setup = None
     web = None
+    window_pending = False
     row["fixture_requests"] = []
 
     async def work():
-        nonlocal setup, web
+        nonlocal setup, web, window_pending
         directory = fixture.enter_context(TemporaryDirectory(dir=workspace.parent, prefix="fixture-"))
         folder = Path(directory) / Path(directory).name
         seed(folder, task)
         web = fixture.enter_context(serve(task, terminal=TERMINAL_CHECKS.get(task_id))) if task.pages else None
         await backend.preflight()
         # If interrupted during launch, let setup identify the one opened window before closing.
-        setup = asyncio.create_task(backend.open_window(task, folder, web.url if web else ""))
+        first = replace(task, typing=()) if task.second_app else task
+        window_pending = True
+        setup = asyncio.create_task(backend.open_window(first, folder, web.url if web else ""))
         row["launch_method"] = await asyncio.shield(setup)
-        await agent_run(provider, backend, workspace, home, task.prompt, row, runtime)
-        row["failure_reason"] = web.grade() if web else grade_files(folder, task)
+        row["phase_reached"] = 1
+
+        async def launch_second():
+            nonlocal window_pending
+            await close_and_verify()
+            await backend.preflight()
+            if execution.cancelling():
+                return None
+            window_pending = True
+            row["window_check"] = "not_checked"
+            return await backend.open_window(replace(task, app=task.second_app), folder, "")
+
+        async def handoff():
+            nonlocal setup
+            # Shield close/verify and second launch as one transaction. Cleanup joins it before closing again.
+            if shortcuts := getattr(backend, "refused_shortcuts", None):
+                row["refused_shortcuts"] = list(shortcuts)
+                shortcuts.clear()
+            setup = asyncio.create_task(launch_second())
+            row["second_launch_method"] = await asyncio.shield(setup)
+            row["phase_reached"] = 2
+
+        prompts = (task.prompt, task.second_prompt) if task.second_prompt else (task.prompt,)
+        await agent_run(provider, backend, workspace, home, prompts, row, runtime,
+                        between_turns=handoff if task.second_app else None)
+        reasons = [web.grade() if web else None, grade_files(folder, task) if web is None or task.second_app else None]
+        row["failure_reason"] = "; ".join(reason for reason in reasons if reason) or None
+
+    async def close_and_verify():
+        nonlocal window_pending
+        if not window_pending:
+            return
+        await backend.close_window()
+        row["window_check"] = await backend.verify_windows()
+        window_pending = False
+        if row["window_check"] == "changed":
+            raise UnsafeDesktop("pre-existing app windows changed; stopping the suite")
 
     async def reset_window():
         if setup is not None:
@@ -200,10 +246,7 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
             except (SkipTask, UnsafeDesktop):
                 pass  # The trial already reports the setup error.
             finally:
-                await backend.close_window()
-                row["window_check"] = await backend.verify_windows()
-                if row["window_check"] == "changed":
-                    raise UnsafeDesktop("pre-existing app windows changed; stopping the suite")
+                await close_and_verify()
 
     async def close_runtime():
         if not execution.done():
