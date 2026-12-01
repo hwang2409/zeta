@@ -25,6 +25,7 @@ from .backend import (
     AccessibilitySnapshot,
     Button,
     ComputerError,
+    ElementAction,
     Modifiers,
     ScreenFrame,
     ScreenState,
@@ -133,6 +134,7 @@ class MacBackend:
         except HelperError as exc:
             raise ComputerError(
                 exc.code, exc.with_stderr(exc.message), show_in_receipt=bool(exc.stderr_tail),
+                completed=op == "ax_action" and exc.completed,
             ) from exc
         except (HelperTimeout, HelperProtocolError, OSError) as exc:
             raise ComputerError("internal", str(exc), show_in_receipt=True) from exc
@@ -170,6 +172,11 @@ class MacBackend:
     async def ax_snapshot(self, frontmost_bundle_id: str) -> AccessibilitySnapshot:
         reply = await self._call("ax_snapshot", frontmost_bundle_id=frontmost_bundle_id)
         return AccessibilitySnapshot(reply["nodes"], reply["partial"], reply["has_window"])
+
+    async def element_action(
+        self, action: ElementAction, element_id: str, frontmost_bundle_id: str, text: str | None = None,
+    ) -> None:
+        await self._call("ax_action", action=action, element_id=element_id, frontmost_bundle_id=frontmost_bundle_id, text=text)
 
     async def move(self, x: int, y: int) -> None:
         await self._call("move", x=x, y=y)

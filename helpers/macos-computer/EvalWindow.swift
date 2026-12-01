@@ -299,8 +299,8 @@ final class EvalWindow {
 
     func allow(_ op: String, _ req: [String: Any]) throws {
         switch op {
-        case "ax_snapshot":
-            throw HelperError.actionRefused("unscoped accessibility observations are disabled in confined mode")
+        case "ax_snapshot", "ax_action":
+            throw HelperError.actionRefused("unscoped accessibility operations are disabled in confined mode")
         case "key":
             let parts = (req["combo"] as? String ?? "").lowercased().components(separatedBy: "+")
             let modifiers = parts.dropLast().map { part in

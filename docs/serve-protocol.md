@@ -2061,7 +2061,10 @@ A successful `computer` `observe` call includes `ax_elements` (0–300) and
 `ax_partial` (boolean) in its `computer` state on `tool_end` and fidelity
 history. The count is the number of accessibility elements shown to the
 model. The live and fidelity-history computer projections do not include
-accessibility labels, values, or element IDs.
+accessibility labels, values, or element IDs from the snapshot. Element action
+calls (`press`, `focus`, `set_value`) expose the selected `element_id` in live
+computer state and fidelity-history call arguments. These projections omit the
+text passed to `set_value`.
 
 ```json
 {"jsonrpc":"2.0","method":"event","params":{"event":"tool_start","session_id":"abc123","tool_call":{"id":"tool-call-1","name":"read","arguments":{"path":"README.md"}},"data":{}}}

@@ -10,8 +10,10 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, NotRequired, Protocol, TypedDict
+from typing import Literal, NotRequired, Protocol, TypedDict, get_args
 
+ElementAction = Literal["press", "focus", "set_value"]
+ELEMENT_ACTIONS = frozenset(get_args(ElementAction))
 Button = Literal["left", "right", "middle"]
 Modifiers = tuple[str, ...]
 
@@ -19,11 +21,13 @@ Modifiers = tuple[str, ...]
 class ComputerError(Exception):
     """A backend refused or failed one operation. ``code`` is a stable reason
     (``locked``, ``secure_input``, ``not_permitted``, ``killed``, ``bad_request``,
-    ``internal``); the ``computer`` tool turns it into a per-action message."""
+    ``internal``); the ``computer`` tool turns it into a per-action message.
+    ``completed`` means the input succeeded but its post-action guard refused capture."""
 
-    def __init__(self, code: str, message: str, *, show_in_receipt: bool = False) -> None:
+    def __init__(self, code: str, message: str, *, completed: bool = False, show_in_receipt: bool = False) -> None:
         self.code = code
         self.message = message
+        self.completed = completed
         self.show_in_receipt = show_in_receipt
         super().__init__(f"{code}: {message}")
 
@@ -82,6 +86,10 @@ class ComputerBackend(Protocol):
     async def screenshot(self, display: int | None = None) -> ScreenFrame: ...
 
     async def ax_snapshot(self, frontmost_bundle_id: str) -> AccessibilitySnapshot: ...
+
+    async def element_action(
+        self, action: ElementAction, element_id: str, frontmost_bundle_id: str, text: str | None = None,
+    ) -> None: ...
 
     async def move(self, x: int, y: int) -> None: ...
 

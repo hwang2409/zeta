@@ -13,8 +13,16 @@ from ...media.image_normalization import normalize_image_bytes
 from ...protocol.types import StructuredToolResult
 from .._results import text_block
 from ..registry import ToolRegistry
-from .backend import Button, ComputerBackend, ComputerError, Modifiers, ScreenState
-from .observation import describe_snapshot
+from .backend import (
+    ELEMENT_ACTIONS,
+    Button,
+    ComputerBackend,
+    ComputerError,
+    ElementAction,
+    Modifiers,
+    ScreenState,
+)
+from .observation import describe_snapshot, valid_element_id
 from .projection import KILL_SHORTCUT, KILL_SWITCH_WARNING
 from .scaling import (
     OutOfBounds,
@@ -29,8 +37,8 @@ _REFUSAL_REASON = {"locked": "the screen is locked", "secure_input": "a password
 
 
 class _GuardError(ComputerError):
-    def __init__(self, code: str, message: str, state: ScreenState) -> None:
-        super().__init__(code, message)
+    def __init__(self, code: str, message: str, state: ScreenState, *, show_in_receipt: bool = False) -> None:
+        super().__init__(code, message, show_in_receipt=show_in_receipt)
         self.state = state
 
 
@@ -43,6 +51,7 @@ class _Handled:
     content: list[dict[str, Any]] | None = None
     structured: dict[str, Any] | None = None
     screenshot: bool = False
+    expected_bundle: str | None = None
 
 
 _ActionHandler = Callable[[ToolRegistry, ComputerBackend, dict[str, Any]], Awaitable[_Handled]]
@@ -119,6 +128,22 @@ async def _capture_frame(
     return _Handled([text_block(receipt), image], screenshot=True)
 
 
+async def _capture_followup(
+    registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any], expected_bundle: str | None,
+) -> tuple[_Handled, ScreenState]:
+    state = await _guard(registry, backend)
+    if expected_bundle is not None and state.frontmost_bundle_id != expected_bundle:
+        raise _GuardError("not_permitted", "frontmost app changed", state)
+    try:
+        return await _capture_frame(registry, backend, args.get("display"), expected_bundle=expected_bundle), state
+    except _GuardError:
+        raise
+    except ComputerError as exc:
+        raise _GuardError(exc.code, exc.message, state, show_in_receipt=exc.show_in_receipt) from exc
+    except (ValueError, OSError) as exc:
+        raise _GuardError("internal", str(exc), state) from exc
+
+
 async def _screenshot(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any]) -> _Handled:
     return await _capture_frame(registry, backend, args.get("display"))
 
@@ -141,6 +166,27 @@ async def _observe(registry: ToolRegistry, backend: ComputerBackend, args: dict[
     budget = max(0, registry.max_output_chars - len(frame.content[0]["text"]))
     text, count, partial = describe_snapshot(snapshot, geometry, text_budget=budget)
     return _Handled([*frame.content, text_block(text)], {"computer": {"ax_elements": count, "ax_partial": partial}}, screenshot=True)
+
+
+def _element_action(action: ElementAction) -> _ActionHandler:
+    async def handle(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any]) -> _Handled:
+        element_id = args.get("element_id")
+        if not valid_element_id(element_id):
+            raise _BadAction(f"{action} requires an element_id from observe")
+        if any(key in args for key in ("coordinate", "start_coordinate", "path", "modifiers")):
+            raise _BadAction("use either an element action or a separate coordinate action")
+        text = args.get("text")
+        if action == "set_value" and (not isinstance(text, str) or len(text.encode("utf-8")) > 16_384):
+            raise _BadAction("set_value requires text of at most 16384 UTF-8 bytes")
+        if action != "set_value" and "text" in args:
+            raise _BadAction(f"{action} does not take text")
+        bundle = (await _guard(registry, backend)).frontmost_bundle_id
+        if not bundle:
+            raise _BadAction("no frontmost app; take a fresh observation with observe")
+        await backend.element_action(action, element_id, bundle, text)
+        return _Handled(expected_bundle=bundle)
+
+    return handle
 
 
 def _click(button: Button, count: int) -> _ActionHandler:
@@ -260,6 +306,9 @@ async def _wait(registry: ToolRegistry, backend: ComputerBackend, args: dict[str
 _ACTION_HANDLERS: dict[str, _ActionSpec] = {
     "screenshot": _ActionSpec(_screenshot),
     "observe": _ActionSpec(_observe),
+    "press": _ActionSpec(_element_action("press"), followup_capture=True),
+    "focus": _ActionSpec(_element_action("focus"), followup_capture=True),
+    "set_value": _ActionSpec(_element_action("set_value"), followup_capture=True),
     "left_click": _ActionSpec(_click("left", 1), followup_capture=True),
     "right_click": _ActionSpec(_click("right", 1), followup_capture=True),
     "middle_click": _ActionSpec(_click("middle", 1), followup_capture=True),
@@ -325,7 +374,6 @@ async def run_action(registry: ToolRegistry, raw_action: object, args: dict[str,
     error = True
     diagnostic = None
     completed = False
-    followup_capture = False
     backend = registry.computer_backend
     spec = _ACTION_HANDLERS.get(action)
 
@@ -336,39 +384,38 @@ async def run_action(registry: ToolRegistry, raw_action: object, args: dict[str,
             raise _BadAction("no computer backend is available on this machine")
         if spec is None:
             raise _BadAction(f"unknown action {action!r}")
+        if "element_id" in args and action not in ELEMENT_ACTIONS:
+            raise _BadAction("element_id is only for press, focus, and set_value")
         state = await _guard(registry, backend)
         handled = await spec.handler(registry, backend, args)
         completed = True
         if spec.followup_capture:
-            followup_capture = True
             state = None
-            state = await _guard(registry, backend)
-            handled = await _capture_frame(registry, backend, args.get("display"))
+            handled, state = await _capture_followup(registry, backend, args, handled.expected_bundle)
         content = handled.content or []
         structured = handled.structured
         screenshot = handled.screenshot
         error = False
-    except _GuardError as exc:
-        state = exc.state
-        control = "denied" if exc.code == "not_allowed" else "killed" if exc.code == "killed" else "idle"
-        prefix = f"{action} done; screenshot failed" if completed and followup_capture else f"{action} failed"
-        content = [text_block(f"{prefix}: {exc.message}")]
-        error = not completed
     except _BadAction as exc:
         content = [text_block(str(exc))]
     except ComputerError as exc:
-        control = "killed" if exc.code == "killed" else "idle"
+        if isinstance(exc, _GuardError):
+            state = exc.state
+        elif exc.completed:
+            state = None
+        control = "denied" if exc.code == "not_allowed" else "killed" if exc.code == "killed" else "idle"
+        completed = completed or exc.completed
         if exc.show_in_receipt:
             diagnostic = message = exc.message
         else:
             message = _REFUSAL_REASON.get(exc.code, exc.message)
-        prefix = f"{action} done; screenshot failed" if completed and followup_capture else f"{action} failed"
+        prefix = f"{action} done; screenshot failed" if completed else f"{action} failed"
+        if completed and action in ELEMENT_ACTIONS:
+            message += "; use observe before another action"
         content = [text_block(f"{prefix}: {message}")]
         error = not completed
     except (ValueError, OSError) as exc:
-        prefix = f"{action} done; screenshot failed" if completed and followup_capture else f"{action} failed"
-        content = [text_block(f"{prefix}: {exc}")]
-        error = not completed
+        content = [text_block(f"{action} failed: {exc}")]
 
     kill_switch_available = backend.kill_switch_available if backend is not None else None
     if kill_switch_available is False:
@@ -393,4 +440,4 @@ async def _computer(registry: ToolRegistry, arguments: dict[str, Any]) -> Struct
 def register(registry: ToolRegistry) -> None:
     if not registry.computer_enabled:
         return
-    registry.register_session_tool("computer", _computer, binding="loop", approval_subject="action", description="Control the desktop. Use observe for a screenshot plus accessibility text, or screenshot for pixels only. Click, type, press keys, drag, or scroll; input returns a fresh screenshot.", parameters={"type": "object", "properties": {"action": {"type": "string", "enum": list(_ACTION_HANDLERS)}, "coordinate": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}, "start_coordinate": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}, "path": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}, "minItems": 1}, "text": {"type": "string"}, "modifiers": {"type": "array", "items": {"type": "string"}}, "repeat": {"type": "integer", "minimum": 1, "maximum": 100}, "hold": {"type": "boolean"}, "release": {"type": "boolean"}, "duration": {"type": "number", "minimum": 0, "maximum": 10}, "scroll_direction": {"type": "string", "enum": list(_SCROLL_UNIT)}, "scroll_amount": {"type": "integer", "minimum": 1}, "display": {"type": "integer", "minimum": 0}}, "required": ["action"], "additionalProperties": False}, validation_error_result=_validation_error_result)
+    registry.register_session_tool("computer", _computer, binding="loop", approval_subject="action", description="Control the desktop. Use observe for a screenshot plus accessibility ids. Use press, focus, or set_value with a fresh element_id; if unsupported, use a separate coordinate action. Input returns a fresh screenshot.", parameters={"type": "object", "properties": {"action": {"type": "string", "enum": list(_ACTION_HANDLERS)}, "element_id": {"type": "string", "maxLength": 40}, "coordinate": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}, "start_coordinate": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}, "path": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}, "minItems": 1}, "text": {"type": "string"}, "modifiers": {"type": "array", "items": {"type": "string"}}, "repeat": {"type": "integer", "minimum": 1, "maximum": 100}, "hold": {"type": "boolean"}, "release": {"type": "boolean"}, "duration": {"type": "number", "minimum": 0, "maximum": 10}, "scroll_direction": {"type": "string", "enum": list(_SCROLL_UNIT)}, "scroll_amount": {"type": "integer", "minimum": 1}, "display": {"type": "integer", "minimum": 0}}, "required": ["action"], "additionalProperties": False}, validation_error_result=_validation_error_result)
