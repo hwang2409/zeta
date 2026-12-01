@@ -295,13 +295,16 @@ final class EventGate {
     private let killed: Flag
     private let poster: (CGEvent) -> Void
     private let validation: (CGPoint?) throws -> pid_t?
-    private let useHIDPointer: () -> Bool
-    private func send(_ event: CGEvent, point: CGPoint? = nil) throws {
-        let hid = point != nil && useHIDPointer()
-        if let pid = try validation(point) {
-            try checkKilled(killed)
-            if hid { poster(event) }
-            else { event.postToPid(pid) }
+    private func send(_ event: CGEvent, point: CGPoint? = nil, browserClick: Bool = false) throws {
+        let pid = try validation(point)
+        try checkKilled(killed)
+        if browserClick {
+            guard point != nil, pid != nil else { throw HelperError.notPermitted("browser click requires a claimed hit") }
+            // Chromium did not dispatch clicks posted directly to its PID. Use the
+            // HID route only for a browser click just checked against the claimed window.
+            poster(event)
+        } else if let pid {
+            event.postToPid(pid)
         } else { poster(event) }
     }
 
@@ -310,18 +313,18 @@ final class EventGate {
     private var cursor = CGPoint.zero
 
     init(killed: Flag, validation: @escaping (CGPoint?) throws -> pid_t? = { _ in nil },
-         useHIDPointer: @escaping () -> Bool = { false }, poster: @escaping (CGEvent) -> Void) {
+         poster: @escaping (CGEvent) -> Void) {
         self.killed = killed
         self.validation = validation
         self.poster = poster
-        self.useHIDPointer = useHIDPointer
     }
 
-    func post(_ event: CGEvent, type: CGEventType, point: CGPoint, button: CGMouseButton) throws {
+    func post(_ event: CGEvent, type: CGEventType, point: CGPoint, button: CGMouseButton,
+              browserClick: Bool = false) throws {
         lock.lock()
         defer { lock.unlock() }
         guard !killed.isSet else { throw HelperError.killed }
-        try send(event, point: point)
+        try send(event, point: point, browserClick: browserClick)
         if type == .mouseMoved || type == .leftMouseDown || type == .leftMouseDragged ||
             type == .leftMouseUp || type == .rightMouseDown || type == .rightMouseDragged ||
             type == .rightMouseUp || type == .otherMouseDown || type == .otherMouseDragged ||
@@ -379,7 +382,7 @@ final class EventGate {
 var eventGate = EventGate(killed: killed, validation: { point in
     guard evalWindow.enabled else { return nil }
     return try evalWindow.scope(point: point).0
-}, useHIDPointer: { evalWindow.usesHIDPointer }) { $0.post(tap: .cghidEventTap) }
+}) { $0.post(tap: .cghidEventTap) }
 var activeKill = killed
 killed.observe { DispatchQueue.global().async { eventGate.kill() } }
 func currentKill() -> Flag { activeKill }
@@ -400,12 +403,13 @@ func modifierFlags(_ raw: Any?) -> CGEventFlags {
     return flags
 }
 
-func postMouse(_ type: CGEventType, _ point: CGPoint, _ button: CGMouseButton, clickState: Int = 1, flags: CGEventFlags = []) throws {
+func postMouse(_ type: CGEventType, _ point: CGPoint, _ button: CGMouseButton, clickState: Int = 1,
+               flags: CGEventFlags = [], browserClick: Bool = false) throws {
     guard let event = CGEvent(mouseEventSource: eventSource, mouseType: type,
                               mouseCursorPosition: point, mouseButton: button) else { return }
     if clickState > 1 { event.setIntegerValueField(.mouseEventClickState, value: Int64(clickState)) }
     event.flags = flags
-    try eventGate.post(event, type: type, point: point, button: button)
+    try eventGate.post(event, type: type, point: point, button: button, browserClick: browserClick)
 }
 
 func moveMouse(_ point: CGPoint) throws {
@@ -429,8 +433,8 @@ func click(_ point: CGPoint, button name: String, count: Int, flags: CGEventFlag
     let b = try mouseButton(name)
     let n = max(1, min(count, 3))
     try runInterruptibleSteps(1...n, killSource: currentKill()) { i in
-        try postMouse(b.down, point, b.button, clickState: i, flags: flags)
-        try postMouse(b.up, point, b.button, clickState: i, flags: flags)
+        try postMouse(b.down, point, b.button, clickState: i, flags: flags, browserClick: evalWindow.isBrowserTrial)
+        try postMouse(b.up, point, b.button, clickState: i, flags: flags, browserClick: evalWindow.isBrowserTrial)
     }
 }
 
@@ -557,7 +561,7 @@ func guardInput() throws {
 func handle(_ op: String, _ req: [String: Any]) throws -> [String: Any] {
     if evalWindow.enabled { try evalWindow.allow(op, req) }
     switch op {
-    case "confine_prepare", "confine_launch", "confine_claim", "confine_close", "confine_verify", "confine_trace_click":
+    case "confine_prepare", "confine_launch", "confine_claim", "confine_close", "confine_verify":
         return try evalWindow.run(op, req)
     case "hello":
         return [
@@ -959,6 +963,21 @@ func selfTestConfinement() throws {
         throw HelperError.internalError("system dialog did not stop the second event")
     } catch HelperError.secureInput {
         guard posts == 1 else { throw HelperError.internalError("posted input under system dialog") }
+    }
+    let point = CGPoint(x: 132, y: 417)
+    var steps: [String] = []
+    let ownedHit = EventGate(killed: Flag(), validation: { candidate in
+        steps.append("check")
+        guard candidate == point, steps.count == 1 else { throw HelperError.secureInput }
+        return 1
+    }) { _ in steps.append("HID") }
+    let click = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left)!
+    try ownedHit.post(click, type: .leftMouseDown, point: point, button: .left, browserClick: true)
+    do {
+        try ownedHit.post(click, type: .leftMouseUp, point: point, button: .left, browserClick: true)
+        throw HelperError.internalError("browser HID route skipped validation")
+    } catch HelperError.secureInput {
+        guard steps == ["check", "HID", "check"] else { throw HelperError.internalError("browser click posted without a claimed hit") }
     }
     print("confinement self-test ok")
 }

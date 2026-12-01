@@ -57,8 +57,6 @@ def eval_home(root: Path):
 
 
 async def agent_run(provider, backend, workspace: Path, home: Path, prompt: str, row: dict, runtime: AsyncExitStack) -> None:
-    from dataclasses import asdict
-
     from zeta.config.settings import load_settings
     from zeta.core.approval import ApprovalPolicy
     from zeta.core.slash import UsageSnapshot, _snapshot_cost
@@ -118,12 +116,7 @@ async def agent_run(provider, backend, workspace: Path, home: Path, prompt: str,
                 if event.type is StreamEventType.TURN_START:
                     row["steps"] += 1
                 if event.type is StreamEventType.TOOL_EXECUTION_START and event.tool_call.name == "computer":
-                    action = event.tool_call.arguments.get("action", "unknown")
-                    actions[action] += 1
-                    if (os.environ.get("ZETA_EVAL_TRACE_CLICK") == "1" and action == "left_click"
-                            and "model_click" not in row and registry.computer_geometry is not None):
-                        row["model_click"] = {"point": event.tool_call.arguments.get("coordinate"),
-                                              "geometry": asdict(registry.computer_geometry)}
+                    actions[event.tool_call.arguments.get("action", "unknown")] += 1
                 if event.type is StreamEventType.TOOL_EXECUTION_END and event.tool_result is not None:
                     structured = event.tool_result.structured_content or {}
                     if structured.get("computer", {}).get("has_screenshot"):
@@ -134,8 +127,6 @@ async def agent_run(provider, backend, workspace: Path, home: Path, prompt: str,
                     raise RuntimeError(event.error.message if event.error else "agent error")
     finally:
         row["actions"] = dict(actions)
-        if trace := getattr(backend, "click_trace", None):
-            row["native_click"] = trace
         if shortcuts := getattr(backend, "refused_shortcuts", None):
             row["refused_shortcuts"] = list(shortcuts)
 
