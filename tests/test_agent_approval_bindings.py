@@ -1199,7 +1199,8 @@ async def test_approval_binding_lifecycle(
 @pytest.mark.parametrize("delegated", [False, True], ids=["foreground", "delegated"])
 @pytest.mark.parametrize("case", [
     "two_edits", "write_then_edit", "two_writes", "final_symlink", "final_hardlink",
-    "parent_symlink", "restricted_scoped", "restricted_manual",
+    "hardlink_read", "parent_symlink", "restricted_scoped", "restricted_manual",
+    "restricted_spill",
 ])
 async def test_approved_file_execution(
     tmp_path: Path, delegated: bool, case: str,
@@ -1233,12 +1234,16 @@ async def test_approved_file_execution(
         else:
             calls.append(ToolCall("overwrite", "write", {"path": path, "content": "second"}))
         expected = "second"
-    elif case == "restricted_manual":
+    elif case in {"restricted_manual", "final_hardlink"}:
+        if case == "final_hardlink":
+            target.write_text("inside", encoding="utf-8")
         calls = [ToolCall("write", "write", {"path": path, "content": "new"})]
         expected = None
     else:
         if not restricted:
             target.write_text("inside", encoding="utf-8")
+        if case == "hardlink_read":
+            os.link(target, cwd / "same-inode")
         calls = [ToolCall("read", "read", {"path": path})]
         expected = None
 
@@ -1257,6 +1262,13 @@ async def test_approved_file_execution(
         )
         registry.set_approval_policy(policy)
         try:
+            if case == "restricted_spill":
+                spill = registry.spills.write_text("read", "large-output", 0, "spilled output")
+                assert not spill.is_relative_to(cwd)
+                calls = [
+                    ToolCall("spill", "read", {"path": str(spill)}),
+                    ToolCall("outside", "read", {"path": str(outside_target)}),
+                ]
             requests = []
             for call in calls:
                 request = await asyncio.wait_for(registry.prepare_approval(call), 10)
@@ -1292,9 +1304,14 @@ async def test_approved_file_execution(
             }.get(case)
             for call in calls:
                 result = await asyncio.wait_for(registry.execute(call), 10)
-                assert result["isError"] is (refusal is not None), result
-                if refusal is not None:
-                    assert refusal in result["content"][0]["text"]
+                error = "path escaped session cwd" if call.id == "outside" else refusal
+                assert result["isError"] is (error is not None), result
+                if error is not None:
+                    assert error in result["content"][0]["text"]
+                elif call.id == "spill":
+                    assert result["content"][0]["text"] == "spilled output"
+                elif case == "hardlink_read":
+                    assert result["content"][0]["text"] == "inside"
             if expected is not None:
                 assert target.read_text(encoding="utf-8") == expected
             elif case == "restricted_manual":

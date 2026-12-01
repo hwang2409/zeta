@@ -473,7 +473,7 @@ def _open_approved_target(
                         "use bash (e.g. `ls`) to list its contents"
                     )
                 raise ValueError(f"not a file: {binding.target}")
-            if target_stat.st_nlink > 1:
+            if flags & (os.O_WRONLY | os.O_RDWR) and target_stat.st_nlink > 1:
                 raise ValueError(
                     "target has multiple hard links; refuse for sandbox integrity"
                 )
@@ -565,6 +565,18 @@ def open_target(
 
     candidate = _resolve_file_path(registry, raw_path)
     approved = execution_context.consume_path_binding(raw_path)
+    if (
+        not flags & (os.O_WRONLY | os.O_RDWR)
+        and (approved is None or candidate == Path(approved.target))
+        and registry.spills.contains(candidate)
+    ):
+        file_descriptor = registry.spills.open_read(candidate)
+        try:
+            yield file_descriptor, candidate
+        finally:
+            os.close(file_descriptor)
+        return
+
     if approved is not None:
         registry.policy.resolve(approved.target)
         with _open_approved_target(
@@ -574,17 +586,6 @@ def open_target(
             create_parents=create_parents,
         ) as target_info:
             yield target_info
-        return
-
-    if (
-        not flags & (os.O_WRONLY | os.O_RDWR)
-        and registry.spills.contains(candidate)
-    ):
-        file_descriptor = registry.spills.open_read(candidate)
-        try:
-            yield file_descriptor, candidate
-        finally:
-            os.close(file_descriptor)
         return
     resolved = registry.policy.resolve(str(candidate))
     if resolved.in_cwd:
