@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import os
@@ -13,6 +14,7 @@ from zeta.memory.entry_views import (
     GENERATED_MIRROR_HEADER,
     inspect_value,
     receipt_touches,
+    redact_entry_state,
     render_all_kinds,
 )
 from zeta.project_errors import ProjectRegistryError
@@ -25,6 +27,11 @@ def _json_size(value: object) -> int:
 
 
 class EntryMemoryViewMixin:
+    def _entry_snapshot_locked(self, directory_fd: int) -> EntryMemorySnapshot:
+        """Read a redacted view with the stored digest for compare-and-swap."""
+        snapshot = self._stored_entry_snapshot_locked(directory_fd)
+        return dataclasses.replace(snapshot, state=redact_entry_state(snapshot.state))
+
     def _refresh_entry_memory_mirror(
         self,
         directory_fd: int,
@@ -157,7 +164,7 @@ class EntryMemoryViewMixin:
         def read(project_fd: int) -> list[dict[str, object]]:
             directory_fd = os.dup(project_fd)
             try:
-                current = self._entry_snapshot_locked(directory_fd)
+                current = self._stored_entry_snapshot_locked(directory_fd)
                 if kind is not None and kind not in {
                     item.key for item in current.state.schema.kinds
                 }:
@@ -233,7 +240,7 @@ class EntryMemoryViewMixin:
         def read(project_fd: int) -> tuple[dict[str, object], EntryMemoryState, EntryMemoryState]:
             directory_fd = os.dup(project_fd)
             try:
-                self._entry_snapshot_locked(directory_fd)
+                self._stored_entry_snapshot_locked(directory_fd)
                 pointer = self._pointer(directory_fd)
                 assert pointer is not None
                 if version not in pointer["history"]:
@@ -258,7 +265,7 @@ class EntryMemoryViewMixin:
                             for item in self._entry_receipts(record)
                         ],
                     }
-                    return public, before, after
+                    return public, redact_entry_state(before), redact_entry_state(after)
                 finally:
                     os.close(versions_fd)
                     os.close(blobs_fd)
