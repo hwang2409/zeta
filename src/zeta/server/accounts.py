@@ -129,6 +129,7 @@ async def switch(
             loop.backend.model,
             context.home,
             account=selected,
+            account_runtime=context.account_runtime,
             token_budget=loop.context_assembler.token_budget,
             use_backend_factory=False,
         )
