@@ -409,7 +409,8 @@ async def test_trial_abort_has_one_cleanup_budget(monkeypatch, tmp_path, stalls)
             blocked.set()
             await asyncio.wait_for(asyncio.Event().wait(), 10)
         monkeypatch.setattr(backend, "close_window", close_window)
-    monkeypatch.setattr(run, "CLEANUP_SECONDS", 0.2)
+    # 2 s gives storage reset the same 1 s floor as production (8 s budget); the 10 s stall still exceeds it.
+    monkeypatch.setattr(run, "CLEANUP_SECONDS", 2)
     workspace = tmp_path / "trial"
     workspace.mkdir()
     rows = []
