@@ -187,7 +187,6 @@ def test_computer_start_end_frame_projection_is_bounded_and_uses_existing_names(
         assert start["computer"] == {
             "action": "type",
             "control": "active",
-            "kill_switch": "ctrl+opt+cmd+esc",
         }
         assert end["computer"] == {
             "action": "type",

@@ -27,6 +27,8 @@ class FakeBackend:
     downscaling and coordinate mapping run against true pixel dimensions.
     """
 
+    kill_switch_available = True
+
     width: int = 100
     height: int = 100
     scale: float = 1.0

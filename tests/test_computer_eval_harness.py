@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from dataclasses import replace
 from pathlib import Path
 from urllib.request import ProxyHandler, build_opener
@@ -343,8 +344,8 @@ async def test_multiapp_grades_both_phases_with_single_window_and_retained_histo
     (False, False, "com.apple.UserNotificationCenter", None, "system dialog is frontmost"),
     (False, True, "com.apple.SecurityAgent", None, "system dialog is frontmost"),
     (False, False, "com.apple.CoreServicesUIAgent", None, "system dialog is frontmost"),
-    (False, False, BROWSER, "screen_recording", "screen_recording"),
-    (False, False, BROWSER, "accessibility", "accessibility"),
+    (False, False, BROWSER, "screen_recording", "Grant Screen & System Audio Recording"),
+    (False, False, BROWSER, "accessibility", "invalid permission flags"),
     (False, False, BROWSER, "kill_switch", "kill_switch"),
 ])
 async def test_preflight_only_checks_hello_and_state(monkeypatch, locked, secure_input, frontmost, missing, reason):
@@ -428,6 +429,20 @@ async def test_trial_abort_has_one_cleanup_budget(monkeypatch, tmp_path, stalls)
 
 
 @pytest.mark.asyncio
+async def test_host_finder_skips_without_starting_helper(monkeypatch, tmp_path):
+    from evals.computer_macos.reset import Desktop, SkipTask
+    from zeta.tools.computer.helper_client import HelperClient
+
+    def unexpected_start(_client):
+        pytest.fail("a host Finder trial must not start window setup")
+
+    monkeypatch.setattr(HelperClient, "start", unexpected_start)
+    desktop = Desktop(["unused-helper"])
+    with pytest.raises(SkipTask, match="^finder runs only in a VM target$"):
+        await desktop.open_window(TASKS["finder-folder"], tmp_path, "")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("strict", [False, True])
 async def test_existing_windows_flag_and_post_launch_snapshot(monkeypatch, tmp_path, strict):
     from evals.computer_macos.reset import Desktop as GuardedDesktop
@@ -438,10 +453,12 @@ async def test_existing_windows_flag_and_post_launch_snapshot(monkeypatch, tmp_p
 
     def request(_client, op, **args):
         commands.append(op)
+        if op == "hello":
+            return dict.fromkeys(("screen_recording", "accessibility", "kill_switch"), True)
         if op == "confine_prepare":
             return {"has_windows": args.get("require_no_windows", False)}
         if op == "confine_launch":
-            return {"launch": "appleevent"}
+            return {"launch": "isolated-textedit"}
         if op == "confine_claim":
             return {"claimed": True}
         assert op == "confine_verify"
@@ -451,12 +468,15 @@ async def test_existing_windows_flag_and_post_launch_snapshot(monkeypatch, tmp_p
     monkeypatch.setattr(HelperClient, "request", request)
     desktop = GuardedDesktop(["unused-helper"], require_no_windows=strict)
     with pytest.raises(SkipTask if strict else UnsafeDesktop, match="close your" if strict else "windows changed"):
-        await desktop.open_window(TASKS["finder-move-two"], tmp_path, "")
-    assert commands == (["confine_prepare"] if strict else ["confine_prepare", "confine_launch", "confine_claim", "confine_verify"])
+        await desktop.open_window(TASKS["textedit-fill"], tmp_path, "")
+    assert commands == [
+        "hello", "confine_prepare",
+        *([] if strict else ["confine_launch", "confine_claim", "confine_verify"]),
+    ]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("refuse_claim", [False, True])
+@pytest.mark.parametrize("refuse_claim", [None, "claim", "registration"])
 async def test_browser_claim_and_cleanup_use_only_the_child(monkeypatch, tmp_path, refuse_claim):
     from evals.computer_macos.reset import Desktop as GuardedDesktop
     from evals.computer_macos.reset import TaskSafetyStop
@@ -475,6 +495,12 @@ async def test_browser_claim_and_cleanup_use_only_the_child(monkeypatch, tmp_pat
         def terminate(self):
             events.append("terminate child")
             self.returncode = -15
+
+        kill = terminate
+
+        def wait(self, *, timeout):
+            assert timeout == 1
+            assert self.returncode is not None
 
     child = Child()
 
@@ -503,7 +529,11 @@ async def test_browser_claim_and_cleanup_use_only_the_child(monkeypatch, tmp_pat
                 raise HelperError("not_permitted", "fixture window not owned")
             return {"claimed": True}
         if op == "confine_close":
-            assert child.poll() is not None
+            assert args == {"pid": child.pid}
+            assert child.poll() is None
+            if refuse_claim == "registration":
+                return {"closed": False, "browser_registration_refused": True}
+            child.terminate()
             return {"closed": True}
         assert op == "confine_verify"
         return {"window_check": "unchanged"}
@@ -523,10 +553,11 @@ async def test_browser_claim_and_cleanup_use_only_the_child(monkeypatch, tmp_pat
     finally:
         await desktop.close_window()
     assert events == [
-        "confine_prepare", "confine_launch", "hello", "state", "launch child", "confine_claim",
-        *([] if refuse_claim else ["confine_verify"]), "terminate child", "confine_close",
+        "hello", "confine_prepare", "confine_launch", "state", "launch child", "confine_claim",
+        *([] if refuse_claim else ["confine_verify"]), "confine_close", "terminate child",
     ]
     assert await desktop.verify_windows() == "unchanged"
+    assert desktop.browser_terminated_pid == (child.pid if refuse_claim == "registration" else None)
 
 
 @pytest.mark.asyncio
@@ -567,6 +598,52 @@ async def test_capture_safety_stop_resets_and_next_trial_preflights(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_cancel_during_chrome_spawn_reaps_late_child(monkeypatch, tmp_path):
+    from evals.computer_macos.reset import Desktop as GuardedDesktop
+
+    entered, release, reaped = threading.Event(), threading.Event(), threading.Event()
+    launch_threads = []
+    killed = []
+    coordinator = threading.get_ident()
+
+    class Child:
+        pid = 31415
+
+        def kill(self):
+            killed.append(self.pid)
+
+        def wait(self, *, timeout):
+            assert timeout == 1
+            reaped.set()
+
+    def popen(*_args, **_kwargs):
+        launch_threads.append(threading.get_ident())
+        entered.set()
+        assert release.wait(timeout=10)
+        return Child()
+
+    monkeypatch.setenv("ZETA_EVAL_BROWSER", str(tmp_path / "browser"))
+    monkeypatch.setattr("evals.computer_macos.reset.subprocess.Popen", popen)
+    desktop = GuardedDesktop(["unused-helper"])
+    launch = asyncio.create_task(desktop._launch_browser(tmp_path / "fixture", "http://127.0.0.1:12345/"))
+    try:
+        assert await asyncio.to_thread(entered.wait, 10)
+        assert launch_threads != [coordinator]
+        launch.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(launch, 10.0)
+        assert not killed
+    finally:
+        release.set()
+        if not launch.done():
+            launch.cancel()
+            await asyncio.wait({launch}, timeout=10.0)
+    assert await asyncio.to_thread(reaped.wait, 10)
+    assert killed == [Child.pid]
+    assert desktop.browser is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("code", "fatal"), [("action_refused", False), ("not_permitted", True)])
 async def test_helper_refusal_reaches_agent_tool_result(monkeypatch, tmp_path, code, fatal):
     from evals.computer_macos.reset import Desktop as GuardedDesktop
@@ -576,6 +653,8 @@ async def test_helper_refusal_reaches_agent_tool_result(monkeypatch, tmp_path, c
     from zeta.tools.computer.helper_client import HelperClient, HelperError
 
     def request(_client, op, **args):
+        if op == "hello":
+            return dict.fromkeys(("screen_recording", "accessibility", "kill_switch"), True)
         if op == "state":
             return {"locked": False, "secure_input": False, "frontmost_bundle_id": BROWSER}
         assert op == "key"

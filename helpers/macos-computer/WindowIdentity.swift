@@ -23,6 +23,11 @@ struct WindowIdentity: Equatable {
     let key: Key
     let bounds: CGRect
     let layer: Int
+    let onscreen: Bool
+
+    var isUserWindow: Bool {
+        layer == 0 && onscreen && bounds.width >= 64 && bounds.height >= 48
+    }
 
     init?(_ row: [String: Any]) {
         guard let pid = row[kCGWindowOwnerPID as String] as? pid_t,
@@ -33,6 +38,7 @@ struct WindowIdentity: Equatable {
         self.key = Key(pid: pid, id: id)
         self.bounds = rect
         self.layer = layer
+        self.onscreen = row[kCGWindowIsOnscreen as String] as? Bool ?? false
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
@@ -53,11 +59,28 @@ struct WindowIdentity: Equatable {
         windows.first { $0.key == key }
     }
 
-    static func snapshot(_ windows: [Self], pids: Set<pid_t>, excluding: Key? = nil,
-                         ownedPIDs: Set<pid_t> = []) -> [Key: Self] {
-        let userPIDs = pids.subtracting(ownedPIDs)
+    struct Ownership {
+        let pid: pid_t
+        let started: Date
+        var windows: Set<Key> = []
+
+        func owns(_ key: Key, currentStart: Date?) -> Bool {
+            currentStart == started && key.pid == pid && windows.contains(key)
+        }
+
+        enum TextEditCleanup { case closeFixture, quitGracefully, leaveRunning }
+
+        func textEditCleanup(_ topLevelWindows: [Key?], currentStart: Date?) -> TextEditCleanup {
+            guard currentStart == started else { return .leaveRunning }
+            if topLevelWindows.isEmpty { return .quitGracefully }
+            if topLevelWindows.contains(where: { $0.map { windows.contains($0) } == true }) { return .closeFixture }
+            return .leaveRunning
+        }
+    }
+
+    static func snapshot(_ windows: [Self], pids: Set<pid_t>, excluding: Set<Key> = []) -> [Key: Self] {
         var result: [Key: Self] = [:]
-        for window in windows where window.layer == 0 && userPIDs.contains(window.key.pid) && window.key != excluding {
+        for window in windows where window.isUserWindow && pids.contains(window.key.pid) && !excluding.contains(window.key) {
             result[window.key] = window
         }
         return result
@@ -80,17 +103,5 @@ struct WindowIdentity: Equatable {
 
     static func isHit(_ claim: Key, pid: pid_t, window: Key?) -> Bool {
         pid == claim.pid && window == claim
-    }
-
-    static func cleanupIndex(_ claim: Key?, before: Set<Key>, candidates: [(key: Key, fixture: Bool)]) throws -> Int? {
-        if let claim, let index = candidates.firstIndex(where: { $0.key == claim && !before.contains($0.key) }) {
-            return index
-        }
-        let matches = candidates.indices.filter { index in
-            let candidate = candidates[index]
-            return candidate.fixture && !before.contains(candidate.key) && (claim == nil || claim?.pid == candidate.key.pid)
-        }
-        guard matches.count <= 1 else { throw HelperError.notPermitted("ambiguous fixture location during cleanup") }
-        return matches.first
     }
 }

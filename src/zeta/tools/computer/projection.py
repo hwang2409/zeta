@@ -6,6 +6,7 @@ from collections.abc import Mapping
 
 CONTROL_STATES = frozenset({"active", "idle", "denied", "killed"})
 KILL_SHORTCUT = "ctrl+opt+cmd+esc"
+KILL_SWITCH_WARNING = "warning: kill switch unavailable"
 _MAX_ACTION = 64
 _MAX_BUNDLE_ID = 255
 _MAX_SHORTCUT = 64
@@ -42,14 +43,15 @@ def computer_state(
         control = "idle"
 
     projected = {"action": action, "control": control}
-    shortcut = (
-        KILL_SHORTCUT
-        if running
-        else _optional_text(state.get("kill_switch"), _MAX_SHORTCUT)
-    )
+    shortcut = None if running else _optional_text(state.get("kill_switch"), _MAX_SHORTCUT)
     bundle = _optional_text(state.get("frontmost_bundle_id"), _MAX_BUNDLE_ID)
-    if shortcut is not None:
+    if not running and state.get("kill_switch_unavailable") is True:
+        projected["warning"] = KILL_SWITCH_WARNING
+    elif shortcut is not None:
         projected["kill_switch"] = shortcut
+    diagnostic = _optional_text(state.get("helper_diagnostic"), 8192)
+    if not running and diagnostic is not None:
+        projected["helper_diagnostic"] = diagnostic
     if bundle is not None:
         projected["frontmost_bundle_id"] = bundle
     return projected

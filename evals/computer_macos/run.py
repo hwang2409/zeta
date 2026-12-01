@@ -206,6 +206,8 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
         async def launch_second():
             nonlocal window_pending
             await close_and_verify()
+            if incomplete := row.get("cleanup_error"):
+                raise UnsafeDesktop(incomplete)
             await backend.preflight()
             if execution.cancelling():
                 return None
@@ -234,12 +236,16 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
         if not window_pending:
             return
         try:
-            await backend.close_window()
+            if incomplete := await backend.close_window():
+                row["cleanup_error"] = incomplete
+                row["failure_reason"] = row["failure_reason"] or incomplete
             row["window_check"] = await backend.verify_windows()
             window_pending = False
             if row["window_check"] == "changed":
                 raise UnsafeDesktop("pre-existing app windows changed; stopping the suite")
         finally:
+            if (pid := getattr(backend, "browser_terminated_pid", None)) is not None:
+                row["browser_terminated_pid"] = pid
             if changes := getattr(backend, "window_changes", None):
                 row["window_check"] = "changed"
                 row["window_changes"] = list(changes)
@@ -247,7 +253,12 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
     async def reset_window():
         if setup is not None:
             try:
+                if task.app == BROWSER and row["phase_reached"] == 0 and not setup.done():
+                    setup.cancel()
                 await asyncio.shield(setup)
+            except asyncio.CancelledError:
+                if not setup.cancelled():
+                    raise
             except (SkipTask, UnsafeDesktop):
                 pass  # The trial already reports the setup error.
             finally:
