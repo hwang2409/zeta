@@ -474,7 +474,7 @@ async def test_valid_large_stdio_frame_parse_allows_event_loop_heartbeat(
         parse_threads.append(threading.get_ident())
         if threading.get_ident() != main_thread:
             loop.call_soon_threadsafe(heartbeat.set)
-            heartbeat.wait()
+            heartbeat.wait(10)
         return real_load(handle)
 
     monkeypatch.setattr(stdio_module.json, "load", observed_load)
@@ -691,24 +691,24 @@ async def test_late_old_generation_frame_cannot_resolve_new_request(
 
     monkeypatch.setattr(client, "_read_messages", observe_reader)
     old_reader = asyncio.create_task(client._read_stdout(client._generation, asyncio.Future()))
-    await reader_started.wait()
+    await asyncio.wait_for(reader_started.wait(), 10)
     client._generation += 1
 
     new_stream = asyncio.StreamReader()
     new_process = Process(new_stream)
     client._process = new_process
     request = asyncio.create_task(client._request("tools/call", {"name": "echo"}))
-    await new_process.stdin.drained.wait()
+    await asyncio.wait_for(new_process.stdin.drained.wait(), 10)
     old_stream.feed_data(
         json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}}).encode() + b"\n"
     )
     old_stream.feed_eof()
-    await old_reader
+    await asyncio.wait_for(old_reader, 10)
     assert not request.done()
 
-    await client.close()
+    await asyncio.wait_for(client.close(), 10)
     with pytest.raises(stdio_module.MCPTransportError):
-        await request
+        await asyncio.wait_for(request, 10)
 
 
 @pytest.mark.asyncio

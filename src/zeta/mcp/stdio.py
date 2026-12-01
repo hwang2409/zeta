@@ -632,7 +632,7 @@ class StdioMCPClient(MCPClient):
                     frame.record(len(part), pending_at_arrival)
                     append_result = await self._spill_work(
                         frame, _append_frame_part(envelope, frame, part),
-                        generation, exited, received=separator >= 0,
+                        generation, exited,
                     )
                     if isinstance(append_result, _FrameInvalidation):
                         self._retire_generation(
@@ -647,7 +647,7 @@ class StdioMCPClient(MCPClient):
                         break
                     frame.value = await self._spill_work(
                         frame, self._finish_frame(envelope, self._parse_pool(frame)),
-                        generation, exited, received=True,
+                        generation, exited,
                     )
                     if not self._finish_read_frame(frame, self._pending):
                         return
@@ -656,7 +656,7 @@ class StdioMCPClient(MCPClient):
                         return
                     if type(frame.value) is dict:
                         await self._spill_work(
-                            frame, envelope.close(), generation, exited, received=False
+                            frame, envelope.close(), generation, exited, published=True
                         )
                     else:
                         self._hand_off_disposal(envelope)
@@ -693,13 +693,15 @@ class StdioMCPClient(MCPClient):
         generation: int,
         exited: asyncio.Future[None],
         *,
-        received: bool,
+        published: bool = False,
     ) -> T:
         """Await one spill job; a child exit while it is held retires the generation now.
 
         The pipe EOF stays unread behind a held job (above the stream high-water mark
-        reads pause), so the direct child exit is the signal. A fully received frame
-        keeps its callers eligible, as an EOF tail does; everyone else settles at once.
+        reads pause), so the direct child exit is the signal. Until the frame is
+        published, callers it is charged to stay eligible for it, as for an EOF tail:
+        the reader may finish it from bytes already buffered. Everyone else settles
+        at once.
         """
         if not self._spilled(frame):
             return await work
@@ -711,7 +713,7 @@ class StdioMCPClient(MCPClient):
             eligible = [
                 key for key in frame.bytes_by_pending_id
                 if key in self._pending and not self._pending[key].future.done()
-            ] if received else []
+            ] if not published else []
             self._retire_generation(
                 self._eof_reason(self._process), final_ids=eligible or None
             )
@@ -803,6 +805,8 @@ class StdioMCPClient(MCPClient):
             return
         self._publish_frame(frame, retired.pending, eligible=eligible)
         eligible.clear()
+        # The final frame is out; its disposal must not hold the callers it did not answer.
+        self._settle_calls(retired)
 
     def _publish_frame(
         self,

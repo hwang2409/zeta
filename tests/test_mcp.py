@@ -826,8 +826,8 @@ async def test_stdio_write_after_server_exit_preserves_protocol_error(
     reader_task = asyncio.create_task(client._read_stdout(client._generation, asyncio.Future()))
     client._reader_task = reader_task
     try:
-        await process.wait()
-        await reader_task
+        await asyncio.wait_for(process.wait(), 10)
+        await asyncio.wait_for(reader_task, 10)
         assert client._reader_task is None
         with pytest.raises(MCPProtocolError, match="invalid MCP JSON"):
             await client._request("initialize", {})

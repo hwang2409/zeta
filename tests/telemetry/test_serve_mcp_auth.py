@@ -96,6 +96,7 @@ async def test_mcp_action_revision_rejects_transport_edit(
     await wire.open()
     try:
         monkeypatch.setattr(asyncio, "start_server", listen)
+        # test-contract: seam every stdio MCP spawn goes through _create_process.
         monkeypatch.setattr("zeta.mcp.stdio._create_process", unexpected_spawn)
         feature = "mcp_action_revision_v1"
         hello = await call("hello", {"protocol_version": "1.2", "features": ["mcp_management_v1", feature]})
@@ -397,6 +398,7 @@ async def test_mcp_stdio_probe_times_out_and_reaps_child(tmp_path, traced, monke
         processes.append(process)
         return process, exited
 
+    # test-contract: seam every stdio MCP spawn goes through _create_process.
     monkeypatch.setattr(stdio_module, "_create_process", capture_process)
     script = '''
 import json, sys
