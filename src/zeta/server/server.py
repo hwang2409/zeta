@@ -42,10 +42,7 @@ from .accounts import AccountOperations
 from .approval_settlement import RequestSettlement, request_settlement
 from .approval_settlement.owner import ExcInfo, queue_traceback
 from .connections import Admission, ConnectionRegistry
-from .control import (
-    NotificationPresentation,
-    ServeControl,
-)
+from .control import ServeControl
 from .diagnostics import capture_peer_identity, log_stuck_holder
 from .handlers.projects import ProjectRequests
 from .handlers.registry import dispatch as _dispatch_request
@@ -340,7 +337,6 @@ class ZetaServer:
         self._frame_writes = FrameWriteOwner()
         self._idle_drain: asyncio.Task[None] | None = None
         self._close_task: asyncio.Task[None] | None = None
-        self.notification_presentations = NotificationPresentation()
         self.turn_contexts = PendingTurnContexts()
         self.foreground_event_publisher = foreground_event_publisher or ForegroundEventPublisher()
         control = ServeControl(self, runtime, self.foreground_event_publisher)
