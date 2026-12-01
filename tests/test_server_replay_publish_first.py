@@ -44,6 +44,7 @@ from zeta.protocol.types import (
 from zeta.providers.completion import owned_completion
 from zeta.server import ZetaServer
 from zeta.server.protocol import EventDescriptor
+from zeta.server.server import _Client
 
 pytest_plugins = ("tests.support.socket_fixtures",)
 
@@ -770,3 +771,88 @@ async def test_pressure_eviction_keeps_a_held_reply_for_a_rejoin_before_its_row(
         assert _count(history, frames, "kept-marker") == 1
     finally:
         await serve.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", TRANSPORTS)
+@pytest.mark.parametrize("source", ["child", "memory"])
+@pytest.mark.parametrize("placement", ["queued", "writer-held"])
+async def test_retire_preserves_admitted_frame_and_receipt(
+    tmp_path, monkeypatch, transport, source, placement,
+) -> None:
+    server = replay_server(tmp_path, transport, lambda _p, m, _h: (FakeBackend([]), m or "offline"))
+    await server.start()
+    client = await connect_replay(server, transport)
+    entered, release, admitted = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    old = None
+    closing = None
+    try:
+        await negotiate(client, replay=False, protocol_version="1.2", extra=("multi_controller", "memory_updated"))
+        created = await client.request(2, "new_session", {"provider": "codex"})
+        session_id = created["result"]["session"]["session_id"]
+        old = server.controllers.resident(session_id)
+        assert old is not None
+        owner = server.controllers.event_owner(old.control.event_source(session_id))
+        event = StreamEvent(StreamEventType.AGENT_NOTIFICATION, data={
+            "notification_id": "publisher-proof", "kind": "agent_completion", "text": "finished",
+        })
+        descriptor = EventDescriptor.SUB_AGENT_RECEIPT if source == "child" else EventDescriptor.MEMORY_UPDATED
+        marker = b"publisher-proof" if source == "child" else b"memory-proof"
+        held = b"queue-blocker" if placement == "queued" else marker
+        write = _Client._write_physical
+        publisher = None
+
+        async def gated_write(connection, payload):
+            if held in payload:
+                entered.set()
+                await await_or_fail(release.wait(), what="release physical write")
+            return await write(connection, payload)
+
+        publish = server.publish_session_event
+
+        def observe_admission(source, name, **fields):
+            nonlocal publisher
+            result = publish(source, name, **fields)
+            if name is descriptor and not admitted.is_set():
+                publisher = asyncio.current_task()
+                admitted.set()
+            return result
+
+        # test-contract: seam hold either the preceding frame or this publisher's frame.
+        monkeypatch.setattr(_Client, "_write_physical", gated_write)
+        # test-contract: seam observe the submission through the real connection registry.
+        monkeypatch.setattr(server, "publish_session_event", observe_admission)
+        if placement == "queued":
+            server.connections.publish_connection(owner, EventDescriptor.ASSISTANT_DELTA, session_id, delta="queue-blocker")
+            await await_or_fail(entered.wait(), what="block the writer ahead of the publication")
+        if source == "child":
+            old.control._publish_background_event(session_id, event)
+        else:
+            old.control._publish_memory_notice(session_id, "memory-proof")
+        await await_or_fail(admitted.wait(), what="retain the frame")
+        await await_or_fail(entered.wait(), what="reach the writer gate")
+        closing = server.controllers.retire(old)
+        await await_or_fail(asyncio.shield(closing), what="retire without waiting for the physical writer")
+        # test-contract: seam the recorded publisher must have settled when close returns.
+        assert publisher is not None and publisher.done(), "publisher outlived controller close"
+        if source == "child":
+            # Another caller cannot enqueue the same receipt while its first copy is retained.
+            assert await server.connections.publish_session(
+                owner, descriptor, session_id, data=event.data,
+            ).delivered()
+        release.set()
+        await client.event(match={"event": descriptor.value})
+        assert "result" in await client.request(3, "resume", {"session_id": session_id})
+        if source == "child":
+            new = server.controllers.resident(session_id)
+            assert new is not None and new is not old
+            await await_or_fail(new.control._event(event, session_id=session_id), what="republish after resume")
+        await client.request(4, "status", {})  # writer barrier: the duplicate would precede this reply
+        count = sum(marker.decode() in str(frame.get("params", {})) for frame in client.wire_received)
+        assert count == 1, client.wire_received
+    finally:
+        release.set()
+        if closing is not None:
+            await await_or_fail(asyncio.shield(closing), what="finish controller retirement")
+        await client.close()
+        await server.close()

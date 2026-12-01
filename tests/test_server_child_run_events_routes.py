@@ -9,6 +9,7 @@ with a real store and the real agent runtime. A wire reducer counts lifecycle fa
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Collection, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, field
@@ -28,6 +29,8 @@ from tests.support.replay_transport import (
     replay_server,
 )
 from zeta.core.checkpoints import load_session_json
+from zeta.core.store import ConversationStore
+from zeta.core.store._async_writes import _AppendApprovalHistoryCommand
 from zeta.protocol.types import (
     Message,
     MessageRole,
@@ -791,6 +794,61 @@ async def test_recovery_that_loses_the_receipt_race_publishes_nothing(
 
 
 # --- delegated child-view approval round trip -------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_close_settles_background_approval_after_history_write(tmp_path, monkeypatch) -> None:
+    write = ToolCall("call-write", "write", {"path": str(tmp_path / "approved.txt"), "content": "written"})
+    backend = Actors({
+        "delegate": [ScriptedTurn(tool_calls=[_agent("agent-1", "child-work", True)]), _text("parent done")],
+        "child-work": [ScriptedTurn(tool_calls=[write]), _text("child done")],
+    }, gate={"child-work"})
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    commit = ConversationStore._run_committed_mutation
+
+    def hold(store, command, *args):
+        if isinstance(command, _AppendApprovalHistoryCommand) and command.payload["event"] == "approval_request":
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(10), "release the approval history writer"
+        return commit(store, command, *args)
+
+    # test-contract: durability hold the submitted history mutation through controller close.
+    monkeypatch.setattr(ConversationStore, "_run_committed_mutation", hold)
+    serve = await _open(tmp_path, "unix", backend)
+    close = None
+    try:
+        controller = serve.server.controllers.attached()
+        control = controller.control
+        await serve.controller.request(serve.request_id(), "send", {"text": "delegate"})
+        await await_or_fail(backend.entered["child-work"].wait(), what="start the background child")
+        await serve.controller.event("agent_end")
+        backend.release_all()
+        await await_or_fail(entered.wait(), what="submit approval history")
+        # test-contract: seam observe the admission gate on the held approval.
+        approval = next(record for record in control._approvals._state.records.values()
+                        if isinstance(record.target.key, tuple))
+        released = asyncio.Event()
+        close_control = control.close
+
+        async def signal_control_closed():
+            await close_control()
+            released.set()
+
+        monkeypatch.setattr(control, "close", signal_control_closed)
+        close = serve.server.controllers.retire(controller)
+        await await_or_fail(released.wait(), what="release the controller")
+        release.set()
+        await await_or_fail(asyncio.shield(close), what="retire the controller")
+        assert approval.admitted.done(), "background approval admission was not settled"
+    finally:
+        release.set()
+        backend.release_all()
+        if close is not None:
+            await await_or_fail(asyncio.shield(close), what="finish controller retirement")
+        await await_or_fail(_close(serve), what="close serve and its client")
+
 
 
 def _consecutive(events: list[dict[str, Any]], stream_id: str) -> None:

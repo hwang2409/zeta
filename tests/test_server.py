@@ -125,7 +125,7 @@ from zeta.server.approval_lifecycle import (
     approval_display_fields,
 )
 from zeta.server.connections import EVENT_FEATURES, Admission
-from zeta.server.control import NotificationPresentation, ServeControl
+from zeta.server.control import ServeControl
 from zeta.server.event_contract import (
     LIVE_NOTIFICATION_KINDS,
     NOTIFICATION_WIRE_EVENTS,
@@ -159,21 +159,6 @@ TIMEOUT = 30
 
 async def _open_session(home: Path, session_id: str):
     return await asyncio.to_thread(SessionManager(home).open, session_id)
-
-
-def _client_notifier(client: _Client):
-    async def notify(
-        event: EventDescriptor,
-        session_id: str | None = None,
-        *,
-        replay_row: object = None,  # replay covers; this raw client has no stream
-        **fields: object,
-    ) -> bool:
-        return await client._write(
-            client.codec.notification(event, session_id, **fields)
-        )
-
-    return notify
 
 
 def _hold_registry_lock_after_start(
@@ -213,115 +198,6 @@ def test_every_stream_event_has_a_wire_mapping() -> None:
 
 
 @pytest.mark.asyncio
-async def test_notification_presentation_retries_failed_send() -> None:
-    presentation = NotificationPresentation()
-    attempts = 0
-
-    async def send(*args: object, **kwargs: object) -> bool:
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            raise ConnectionError("send failed")
-        return True
-
-    notification = {"notification_id": "notification-1"}
-    with pytest.raises(ConnectionError, match="send failed"):
-        await presentation.publish("session-1", notification, "1.0", send)
-    await presentation.publish("session-1", notification, "1.0", send)
-
-    assert attempts == 2
-
-
-@pytest.mark.asyncio
-async def test_notification_presentation_retries_disconnected_codec_write(
-    tmp_path: Path,
-) -> None:
-    class DisconnectedWriter:
-        def write(self, payload: bytes) -> None:
-            raise ConnectionError("disconnected")
-
-        async def drain(self) -> None:
-            raise AssertionError("drain must not run after a failed write")
-
-    class HealthyWriter:
-        def __init__(self) -> None:
-            self.frames: list[bytes] = []
-
-        def write(self, payload: bytes) -> None:
-            self.frames.append(payload)
-
-        async def drain(self) -> None:
-            pass
-
-    server = ZetaServer(home=tmp_path, port=0, provider="codex")
-    client = _Client(server, asyncio.StreamReader(), DisconnectedWriter())
-    notification = {"notification_id": "notification-1"}
-
-    await server.notification_presentations.publish(
-        "session-1", notification, "1.0", _client_notifier(client)
-    )
-    healthy = HealthyWriter()
-    client.writer = healthy
-    await server.notification_presentations.publish(
-        "session-1", notification, "1.0", _client_notifier(client)
-    )
-
-    receipts = [
-        json.loads(frame)
-        for frame in healthy.frames
-        if json.loads(frame)["params"]["event"] == "sub_agent_receipt"
-    ]
-    assert len(receipts) == 1
-    assert receipts[0]["params"]["data"]["notification_id"] == "notification-1"
-
-
-@pytest.mark.asyncio
-async def test_notification_presentation_retries_after_cancel_before_write(
-    tmp_path: Path,
-) -> None:
-    class HealthyWriter:
-        def __init__(self) -> None:
-            self.frames: list[bytes] = []
-
-        def write(self, payload: bytes) -> None:
-            self.frames.append(payload)
-
-        async def drain(self) -> None:
-            pass
-
-    server = ZetaServer(home=tmp_path, port=0, provider="codex")
-    healthy = HealthyWriter()
-    client = _Client(server, asyncio.StreamReader(), healthy)
-    notification = {"notification_id": "notification-1"}
-
-    await client._write_lock.acquire()
-    blocked = asyncio.create_task(
-        server.notification_presentations.publish(
-            "session-1", notification, "1.0", _client_notifier(client)
-        )
-    )
-    while not client._write_lock._waiters:
-        await asyncio.sleep(0)
-    blocked.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await blocked
-    client._write_lock.release()
-    assert healthy.frames == []
-
-    await server.notification_presentations.publish(
-        "session-1", notification, "1.0", _client_notifier(client)
-    )
-
-    receipts = [
-        json.loads(frame)
-        for frame in healthy.frames
-        if json.loads(frame)["params"]["event"] == "sub_agent_receipt"
-    ]
-    assert len(receipts) == 1
-    assert receipts[0]["params"]["data"]["notification_id"] == "notification-1"
-
-
-@pytest.mark.asyncio
 async def test_canceled_write_to_stalled_client_aborts_within_grace(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -339,48 +215,27 @@ async def test_canceled_write_to_stalled_client_aborts_within_grace(
     class StalledWriter:
         def __init__(self) -> None:
             self.transport = StalledTransport()
-            self.frames: list[bytes] = []
+            self.entered = asyncio.Event()
 
         def write(self, payload: bytes) -> None:
-            self.frames.append(payload)
+            self.entered.set()
 
         async def drain(self) -> None:
-            await self.transport.closed.wait()
+            await asyncio.wait_for(self.transport.closed.wait(), TIMEOUT)
             raise ConnectionResetError("aborted")
 
     server = ZetaServer(home=tmp_path, port=0, provider="codex")
     writer = StalledWriter()
     client = _Client(server, asyncio.StreamReader(), writer)
-    notification = {"notification_id": "notification-1"}
-    publish = asyncio.create_task(
-        server.notification_presentations.publish(
-            "session-1", notification, "1.0", _client_notifier(client)
-        )
-    )
-    while not writer.frames:
-        await asyncio.sleep(0)
+    frame = client.codec.notification(EventDescriptor.SUB_AGENT_RECEIPT, "session-1", data={})
+    publish = asyncio.create_task(client._write(frame))
+    await asyncio.wait_for(writer.entered.wait(), TIMEOUT)
     publish.cancel()
 
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(publish, 2)
     assert writer.transport.aborted
     assert not client._write_lock.locked()
-
-    healthy = asyncio.Event()
-    writer.transport.closed = healthy
-    healthy.set()
-    sent: list[str] = []
-
-    async def record(
-        event: str, session_id: str | None = None, **fields: object
-    ) -> bool:
-        sent.append(event)
-        return True
-
-    await server.notification_presentations.publish(
-        "session-1", notification, "1.0", record
-    )
-    assert sent == ["sub_agent_receipt"]
 
 
 @pytest.mark.asyncio

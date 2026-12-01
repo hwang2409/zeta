@@ -57,7 +57,6 @@ from .protocol import (
     ApprovalDecision,
     ErrorDescriptor,
     EventDescriptor,
-    FrameWriteCancelled,
     ProtocolError,
     bound_reconnect_approvals,
     bounded,
@@ -74,57 +73,7 @@ if TYPE_CHECKING:
 USER_MESSAGE_MAX_BYTES = 262_144
 CONTROLLER_HANDOFF_DEADLINE_SECONDS = 10.0
 
-NotificationSender = Callable[..., Awaitable[bool]]
-
-
 logger = logging.getLogger(__name__)
-
-
-class NotificationPresentation:
-    """Publish each durable notification at most once per serve session."""
-
-    def __init__(self) -> None:
-        self._presented: set[tuple[str, str]] = set()
-
-    async def publish(
-        self,
-        session_id: str | None,
-        notification: Mapping[str, object],
-        protocol_version: str,
-        send: NotificationSender,
-        *,
-        row_seq: int | None = None,
-    ) -> None:
-        notification_id = notification.get("notification_id")
-        key = (
-            (session_id, notification_id)
-            if isinstance(session_id, str) and isinstance(notification_id, str)
-            else None
-        )
-        if key is not None and key in self._presented:
-            return
-        if key is not None:
-            self._presented.add(key)
-        event_name = event_contract.notification_wire_event(
-            notification.get("kind", "agent_completion"), protocol_version
-        )
-        try:
-            written = await send(
-                event_name,
-                session_id,
-                data=event_contract.notification_payload(notification),
-                replay_row=RowFacts(seq=row_seq),
-            )
-        except FrameWriteCancelled as cancelled:
-            if not cancelled.written and key is not None:
-                self._presented.discard(key)
-            raise
-        except BaseException:
-            if key is not None:
-                self._presented.discard(key)
-            raise
-        if not written and key is not None:
-            self._presented.discard(key)
 
 
 class ServeControl:
@@ -1267,12 +1216,13 @@ class ServeControl:
             await self._start_approval(event, session_id, wire_event)
             return
         if kind is StreamEventType.AGENT_NOTIFICATION:
-            await self.server.notification_presentations.publish(
+            await self._notify(
+                event_contract.notification_wire_event(
+                    event.data.get("kind", "agent_completion"), self._protocol_version()
+                ),
                 session_id,
-                event.data,
-                self._protocol_version(),
-                self._notify,
-                row_seq=event.row_seq,
+                data=event_contract.notification_payload(event.data),
+                replay_row=RowFacts(seq=event.row_seq),
             )
             return
         if kind is StreamEventType.ERROR:
@@ -1328,10 +1278,12 @@ class ServeControl:
     def _publish_background_event(self, session_id: str, event: StreamEvent) -> None:
         """Schedule child events from the loop's synchronous sink."""
         self._maybe_idle()
-        if not self.server.controllers.is_closing(self):
-            asyncio.create_task(
-                self._event(event, session_id=session_id, background=True)
-            )
+        kind = "approval" if event.type in {
+            StreamEventType.TOOL_APPROVAL_START, StreamEventType.TOOL_APPROVAL_END,
+        } else "child"
+        self.server.controllers.admit_publisher(
+            self, self._event(event, session_id=session_id, background=True), kind,
+        )
 
     def _publish_run_work_event(self, session_id: str, event: EventDescriptor, fields: dict[str, object]) -> None:
         connections = self.server.connections
@@ -1350,15 +1302,11 @@ class ServeControl:
 
     def _publish_memory_notice(self, session_id: str, message: str) -> None:
         """Publish updates only when the client negotiated the optional feature."""
-        if not self.server.controllers.is_closing(self) and self.server.connections is not None:
-            asyncio.create_task(
-                self._notify(
-                    event_contract.AUXILIARY_WIRE_EVENTS[
-                        event_contract.AuxiliaryEvent.MEMORY_UPDATED
-                    ],
-                    session_id,
-                    message=message,
-                )
+        if self.server.connections is not None:
+            self.server.controllers.admit_publisher(
+                self,
+                self._notify(EventDescriptor.MEMORY_UPDATED, session_id, message=message),
+                "memory",
             )
 
     def _admit_controller(
@@ -1383,7 +1331,8 @@ class ServeControl:
         if not self.attached:
             self._maybe_idle()
         return await self.server.publish_session_event(
-            self.event_source(session_id), event, wait_for_write=True, feature_fields=feature_fields, **fields,
+            self.event_source(session_id), event, wait_for_write=True, feature_fields=feature_fields,
+            keep_admitted=self.server.controllers.is_publisher(self), **fields,
         ).delivered()
 
     async def _end_approval(
