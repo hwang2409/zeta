@@ -278,7 +278,9 @@ class StdioMCPClient(MCPClient):
             self._current = None
         g.waiters += 1
         try:
-            await asyncio.shield(g.ready)
+            if not g.ready.done():
+                await asyncio.wait((g.ready,))
+            g.ready.result()
             self._check_live(g)
             g.accepted = True
         finally:
