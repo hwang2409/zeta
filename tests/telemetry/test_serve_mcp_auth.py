@@ -18,6 +18,7 @@ from tests.telemetry.test_serve_propagation import (
 )
 from tests.test_mcp_oauth import _FakeAuthServer, _fire_redirect
 from zeta.mcp import oauth
+from zeta.mcp import stdio as stdio_module
 from zeta.mcp.envelope import MCPCallLimits
 from zeta.mcp.management import MCPManagementService
 from zeta.mcp.oauth_store import MCPCredentialStore, MCPOAuthToken
@@ -95,7 +96,8 @@ async def test_mcp_action_revision_rejects_transport_edit(
     await wire.open()
     try:
         monkeypatch.setattr(asyncio, "start_server", listen)
-        monkeypatch.setattr(asyncio, "create_subprocess_exec", unexpected_spawn)
+        # test-contract: seam every stdio MCP spawn goes through _create_process.
+        monkeypatch.setattr("zeta.mcp.stdio._create_process", unexpected_spawn)
         feature = "mcp_action_revision_v1"
         hello = await call("hello", {"protocol_version": "1.2", "features": ["mcp_management_v1", feature]})
         write_definition({"command": sys.executable})
@@ -389,14 +391,15 @@ async def test_mcp_stdio_probe_times_out_and_reaps_child(tmp_path, traced, monke
     # test-contract: seam idle serve has no session registry; inject limits while driving the real RPC and child.
     monkeypatch.setattr(mcp_management, "_registry", lambda _client: registry)
     processes = []
-    spawn = asyncio.create_subprocess_exec
+    spawn = stdio_module._create_process
 
     async def capture_process(*args, **kwargs):
-        process = await spawn(*args, **kwargs)
+        process, exited = await spawn(*args, **kwargs)
         processes.append(process)
-        return process
+        return process, exited
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture_process)
+    # test-contract: seam every stdio MCP spawn goes through _create_process.
+    monkeypatch.setattr(stdio_module, "_create_process", capture_process)
     script = '''
 import json, sys
 for line in sys.stdin:
