@@ -133,7 +133,17 @@ async def agent_run(
                     if event.type is StreamEventType.TURN_START:
                         row["steps"] += 1
                     if event.type is StreamEventType.TOOL_EXECUTION_START and event.tool_call.name == "computer":
-                        actions[event.tool_call.arguments.get("action", "unknown")] += 1
+                        arguments = event.tool_call.arguments
+                        action = arguments.get("action", "unknown")
+                        row["computer_calls"] += 1
+                        if action == "batch":
+                            members = arguments.get("actions")
+                            if isinstance(members, list):
+                                for member in members:
+                                    if isinstance(member, dict) and isinstance(name := member.get("action"), str) and name != "batch":
+                                        actions[name] += 1
+                        else:
+                            actions[action if isinstance(action, str) else "unknown"] += 1
                     if event.type is StreamEventType.TOOL_EXECUTION_END and event.tool_result is not None:
                         structured = event.tool_result.structured_content or {}
                         if structured.get("computer", {}).get("has_screenshot"):
@@ -144,6 +154,8 @@ async def agent_run(
                         raise RuntimeError(event.error.message if event.error else "agent error")
     finally:
         row["actions"] = dict(actions)
+        if row["steps"]:
+            row["actions_per_turn"] = actions.total() / row["steps"]
         if shortcuts := getattr(backend, "refused_shortcuts", None):
             row.setdefault("refused_shortcuts", []).extend(shortcuts)
 
@@ -178,7 +190,8 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
 
     task = TASKS[task_id]
     row = {"task": task_id, "trial": trial, "window_check": "not_checked", "success": False, "failure_reason": None, "wall_seconds": 0.0,
-           "phase_reached": 0, "agent_turns": 0, "steps": 0, "actions": {}, "screenshots": 0, "input_tokens": None, "output_tokens": None,
+           "phase_reached": 0, "agent_turns": 0, "steps": 0, "actions": {}, "computer_calls": 0, "actions_per_turn": None,
+           "screenshots": 0, "input_tokens": None, "output_tokens": None,
            "cached_input_tokens": None, "cache_write_tokens": None, "estimated_cost_usd": None}
     rows.append(row)
     start = time.monotonic()
