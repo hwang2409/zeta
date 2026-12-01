@@ -142,16 +142,15 @@ class TurnConsumerMixin:
     def _flush_background_invalidation(self) -> None:
         self._background_invalidation_handle = None
         if not getattr(self, "_closed", False):
+            self._presenter.refresh_active_agents()
+            self._agent_navigation.transcript_control.render_live_text()
             self._invalidate_prompt()
 
     def _finish_background_invalidation(self) -> None:
         """Paint an approval or completed child event without waiting."""
 
-        if self._background_invalidation_handle is not None:
-            self._background_invalidation_handle.cancel()
-            self._background_invalidation_handle = None
-        if not getattr(self, "_closed", False):
-            self._invalidate_prompt()
+        self._cancel_background_invalidation()
+        self._flush_background_invalidation()
 
     def _cancel_background_invalidation(self) -> None:
         handle = self._background_invalidation_handle

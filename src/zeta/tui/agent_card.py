@@ -21,6 +21,7 @@ from prompt_toolkit.mouse_events import MouseEvent, MouseEventType
 from rich.console import Console
 from rich.text import Text
 
+from ..agent.child_stream import live_child_text
 from ..core.agent_progress import live_agent_lifecycle, overlay_agent_progress
 from ..core.checkpoints import ConversationIntegrityError
 from ..core.session_files import SessionError
@@ -63,6 +64,7 @@ from .cards.agent_sync import (
     candidate_paths,
     registered_child_markers,
 )
+from .cards.base import strip_terminal_controls
 from .cards.shared import (
     MAX_CARD_COLUMNS,
     MAX_CARD_LINES,
@@ -133,6 +135,8 @@ class AgentTranscriptControl(UIControl):
             self.transcript.append,
         )
         self._tool_calls: dict[str, ToolCall] = {}
+        self._live_text = ""
+        self._live_unit = None
         self._path: Path | None = None
         self._source: Any = None
         self._load_task: asyncio.Task[None] | None = None
@@ -363,6 +367,7 @@ class AgentTranscriptControl(UIControl):
                 self.show_pages(fresh, None if follow_tail else anchor)
             if published and (follow_tail or not stale or anchor is not None):
                 self._source_revision = revision
+        self.render_live_text()
         if self._invalidate is not None:
             self._invalidate()
 
@@ -686,6 +691,8 @@ class AgentTranscriptControl(UIControl):
         follow_tail = self.transcript.follow_tail
         self.presenter.clear()
         self._tool_calls.clear()
+        self._live_text = ""
+        self._live_unit = None
         provider = self._source.replay_provider if self._source is not None else None
         for page in pages:
             for unit in page.units:
@@ -707,8 +714,31 @@ class AgentTranscriptControl(UIControl):
                     )
                 finally:
                     self.transcript.end_history_entry()
+        self.render_live_text()
         if not follow_tail and anchor is not None:
             self.transcript.restore_durable_scroll_anchor(anchor)
+
+    def render_live_text(self) -> None:
+        """Update the transient tail without rebuilding the durable pages."""
+        path = self._path
+        text = (
+            live_child_text(path)
+            if path is not None and path != self._root_path
+            and not self._history_pager.can_load_newer
+            else ""
+        )
+        if text == self._live_text:
+            return
+        self._live_text = text
+        if text:
+            rendered = Text(strip_terminal_controls(text), style=theme.BODY)
+            if self._live_unit is None:
+                self._live_unit = self.transcript.append(rendered)
+            else:
+                self._live_unit = self.transcript.replace(self._live_unit, rendered)
+        elif self._live_unit is not None:
+            self.transcript.remove(self._live_unit)
+            self._live_unit = None
 
     def _print_user(self, message: Message) -> None:
         self.presenter.print_user(

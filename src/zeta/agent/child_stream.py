@@ -1,0 +1,60 @@
+"""Process-local assistant output that has not reached child history yet."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+
+from ..protocol.types import StreamEvent, StreamEventType, TextContent
+
+# Keep only the tail while an assistant message is in flight. The complete
+# message is read from history after the turn commits.
+_MAX_TEXT = 16_384
+_text: dict[Path, str] = {}
+_sinks: list[Callable[[str, StreamEvent, str], None]] = []
+
+
+def live_child_text(path: Path) -> str:
+    return _text.get(path, "")
+
+
+def subscribe_child_stream(sink: Callable[[str, StreamEvent, str], None]) -> Callable[[], None]:
+    _sinks.append(sink)
+
+    def unsubscribe() -> None:
+        if sink in _sinks:
+            _sinks.remove(sink)
+
+    return unsubscribe
+
+
+class ChildStream:
+    def __init__(self, path: str, run_id: str | None) -> None:
+        self._path = Path(path).absolute()
+        self._run_id = run_id
+
+    def observe(self, event: StreamEvent) -> None:
+        run_id = self._run_id
+        if run_id is None:
+            return
+        kind = event.type
+        delta = ""
+        if kind is StreamEventType.MESSAGE_UPDATE:
+            if isinstance(event.content, TextContent):
+                delta = event.content.text
+            elif event.content is None:
+                delta = event.delta or ""
+            if not delta:
+                return
+            _text[self._path] = (live_child_text(self._path) + delta)[-_MAX_TEXT:]
+        elif kind in {StreamEventType.MESSAGE_END, StreamEventType.ASSISTANT_RESET}:
+            if _text.pop(self._path, None) is None:
+                return
+        else:
+            return
+        for sink in tuple(_sinks):
+            sink(run_id, event, delta)
+
+    def close(self) -> None:
+        if self._path in _text:
+            self.observe(StreamEvent(StreamEventType.ASSISTANT_RESET))
