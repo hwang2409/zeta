@@ -1938,6 +1938,11 @@ the committed message object with `role` and `content`.
 `is_error`, and optional result fields). `tool_output` carries the same
 `tool_call`, bounded `output`, and `data`.
 
+For `computer` tool results, `tool_end` projects a bounded `computer` object
+instead of raw action arguments or output. It can include `helper_diagnostic`
+for permission guidance or a helper failure, and `warning` instead of
+`kill_switch` when the helper reports that the keyboard shortcut is unavailable.
+
 ```json
 {"jsonrpc":"2.0","method":"event","params":{"event":"tool_start","session_id":"abc123","tool_call":{"id":"tool-call-1","name":"read","arguments":{"path":"README.md"}},"data":{}}}
 ```

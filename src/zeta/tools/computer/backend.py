@@ -21,9 +21,10 @@ class ComputerError(Exception):
     (``locked``, ``secure_input``, ``not_permitted``, ``killed``, ``bad_request``,
     ``internal``); the ``computer`` tool turns it into a per-action message."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, *, show_in_receipt: bool = False) -> None:
         self.code = code
         self.message = message
+        self.show_in_receipt = show_in_receipt
         super().__init__(f"{code}: {message}")
 
 

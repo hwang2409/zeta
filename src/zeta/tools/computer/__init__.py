@@ -14,6 +14,8 @@ from ...protocol.types import StructuredToolResult
 from .._results import text_block
 from ..registry import ToolRegistry
 from .backend import Button, ComputerBackend, ComputerError, Modifiers, ScreenState
+from .mac import MacBackend
+from .projection import KILL_SHORTCUT, KILL_SWITCH_WARNING
 from .scaling import (
     OutOfBounds,
     ScreenGeometry,
@@ -259,8 +261,20 @@ def _result(
     structured: dict[str, Any] | None = None,
     screenshot: bool = False,
     error: bool = True,
+    diagnostic: str | None = None,
+    kill_switch_unavailable: bool = False,
 ) -> StructuredToolResult:
-    structured_content = {"computer": {"action": action, "control": control, "kill_switch": "ctrl+opt+cmd+esc", "frontmost_bundle_id": state.frontmost_bundle_id if state else None, "has_screenshot": screenshot}}
+    computer: dict[str, Any] = {
+        "action": action, "control": control,
+        "kill_switch": None if kill_switch_unavailable else KILL_SHORTCUT,
+        "frontmost_bundle_id": state.frontmost_bundle_id if state else None,
+        "has_screenshot": screenshot,
+    }
+    if diagnostic is not None:
+        computer["helper_diagnostic"] = diagnostic
+    if kill_switch_unavailable:
+        computer["kill_switch_unavailable"] = True
+    structured_content: dict[str, Any] = {"computer": computer}
     if structured:
         structured_content.update(structured)
     return {"content": content or [], "isError": error, "structuredContent": structured_content}
@@ -282,6 +296,7 @@ async def run_action(registry: ToolRegistry, raw_action: object, args: dict[str,
     structured: dict[str, Any] | None = None
     screenshot = False
     error = True
+    diagnostic = None
     completed = False
     followup_capture = False
     backend = registry.computer_backend
@@ -316,7 +331,10 @@ async def run_action(registry: ToolRegistry, raw_action: object, args: dict[str,
         content = [text_block(str(exc))]
     except ComputerError as exc:
         control = "killed" if exc.code == "killed" else "idle"
-        message = _REFUSAL_REASON.get(exc.code, exc.message)
+        if exc.show_in_receipt:
+            diagnostic = message = exc.message
+        else:
+            message = _REFUSAL_REASON.get(exc.code, exc.message)
         prefix = f"{action} done; screenshot failed" if completed and followup_capture else f"{action} failed"
         content = [text_block(f"{prefix}: {message}")]
         error = not completed
@@ -325,6 +343,9 @@ async def run_action(registry: ToolRegistry, raw_action: object, args: dict[str,
         content = [text_block(f"{prefix}: {exc}")]
         error = not completed
 
+    kill_switch_unavailable = isinstance(backend, MacBackend) and backend.kill_switch_unavailable
+    if kill_switch_unavailable:
+        content.append(text_block(KILL_SWITCH_WARNING))
     return _result(
         action,
         state=state,
@@ -333,6 +354,8 @@ async def run_action(registry: ToolRegistry, raw_action: object, args: dict[str,
         structured=structured,
         screenshot=screenshot,
         error=error,
+        diagnostic=diagnostic,
+        kill_switch_unavailable=kill_switch_unavailable,
     )
 
 

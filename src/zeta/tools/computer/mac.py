@@ -56,17 +56,49 @@ class MacBackend:
 
     def __init__(self, argv: list[str]) -> None:
         self._client = HelperClient(argv)
-        self._started = False
+        self._binary = Path(argv[0]).resolve()
+        self._spawn: asyncio.Task[None] | None = None
+        self._hello: dict | None = None
         self._start_lock = asyncio.Lock()
         self._cleanup_task: asyncio.Task[None] | None = None
 
+    async def _preflight(self) -> dict:
+        async with self._start_lock:
+            if self._cleanup_task is not None and not self._cleanup_task.done():
+                await asyncio.shield(self._cleanup_task)
+            if self._hello is None:
+                if self._spawn is None:
+                    self._spawn = asyncio.create_task(asyncio.to_thread(self._client.start))
+                await asyncio.shield(self._spawn)
+                reply = await asyncio.to_thread(self._client.request, "hello")
+                grants = {
+                    "screen_recording": "Screen & System Audio Recording",
+                    "accessibility": "Accessibility",
+                }
+                if any(type(reply.get(key)) is not bool for key in grants):
+                    raise HelperProtocolError("invalid permission flags in helper hello")
+                missing = [name for key, name in grants.items() if not reply[key]]
+                if missing:
+                    settings = "; ".join(f"System Settings > Privacy & Security > {name}" for name in missing)
+                    raise ComputerError(
+                        "not_permitted",
+                        f"Grant {', '.join(missing)} to {self._binary} in {settings}. "
+                        "A rebuilt helper may need you to re-toggle its grant. "
+                        "If macOS attributes the helper to its launcher, grant it to the launcher instead.",
+                        show_in_receipt=True,
+                    )
+                self._hello = reply
+            return self._hello
+
+    @property
+    def kill_switch_unavailable(self) -> bool:
+        return self._client.kill_switch_unavailable
+
     async def _call(self, op: str, **args: object) -> dict:
-        if not self._started:
-            async with self._start_lock:
-                if not self._started:
-                    await asyncio.to_thread(self._client.start)
-                    self._started = True
         try:
+            hello = await self._preflight()
+            if op == "hello":
+                return hello
             return await asyncio.to_thread(self._client.request, op, **args)
         except asyncio.CancelledError:
             cleanup = self._cleanup_task
@@ -83,13 +115,17 @@ class MacBackend:
             await cleanup
             raise
         except HelperError as exc:
-            raise ComputerError(exc.code, exc.message) from exc
-        except (HelperTimeout, HelperProtocolError) as exc:
-            raise ComputerError("internal", str(exc)) from exc
+            raise ComputerError(
+                exc.code, exc.with_stderr(exc.message), show_in_receipt=bool(exc.stderr_tail),
+            ) from exc
+        except (HelperTimeout, HelperProtocolError, OSError) as exc:
+            raise ComputerError("internal", str(exc), show_in_receipt=True) from exc
 
     async def _cleanup(self) -> None:
         try:
             try:
+                if self._spawn is not None:
+                    await self._spawn
                 await asyncio.to_thread(self._client.cancel)
             except (OSError, RuntimeError, HelperError, HelperTimeout, HelperProtocolError) as exc:
                 _ = exc
@@ -98,7 +134,8 @@ class MacBackend:
             except (OSError, RuntimeError) as exc:
                 _ = exc
         finally:
-            self._started = False
+            self._spawn = None
+            self._hello = None
 
     async def screenshot(self, display: int | None = None) -> ScreenFrame:
         args = {} if display is None else {"display": display}
@@ -154,3 +191,5 @@ class MacBackend:
 
     def close(self) -> None:
         self._client.close()
+        self._spawn = None
+        self._hello = None
