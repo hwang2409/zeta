@@ -93,12 +93,17 @@ class Desktop(MacBackend):
         if reason := launch.get("skip"):
             raise SkipTask(reason)
         method = launch["launch"]
+        launch_detail = ""
         if method == "open":
             try:
-                await asyncio.to_thread(subprocess.run, ["/usr/bin/open", "-b", task.app, target],
-                                        check=True, timeout=4, capture_output=True, text=True)
+                opened = await asyncio.to_thread(subprocess.run, ["/usr/bin/open", "-b", task.app, target],
+                                                 timeout=4, capture_output=True, text=True)
             except (subprocess.SubprocessError, OSError) as exc:
                 raise UnsafeDesktop(f"could not open the local fixture: {exc}") from exc
+            launch_detail = f"open target={target!r}, status={opened.returncode}, stderr={opened.stderr.strip()!r}"
+            print(launch_detail, flush=True)
+            if opened.returncode:
+                raise UnsafeDesktop(launch_detail)
         last_ax_error = None
         diagnostics = "no matching AX window"
         try:
@@ -111,6 +116,7 @@ class Desktop(MacBackend):
                         return method
                     if "new_windows" in claim:
                         diagnostics = f"no matching AX window; new windows={claim['new_windows']}"
+                        diagnostics += f"; isFinishedLaunching={claim['finished_launching']}"
                         if claim["fixture_documents"]:
                             diagnostics += f"; fixture title AXDocument={claim['fixture_documents']!r}"
                     if (code := claim.get("ax_error")) is not None and code != last_ax_error:
@@ -119,6 +125,8 @@ class Desktop(MacBackend):
                     await asyncio.sleep(0.1)
         except TimeoutError as exc:
             detail = f"; last AX error {last_ax_error}" if last_ax_error is not None else ""
+            if launch_detail:
+                detail += f"; {launch_detail}"
             raise UnsafeDesktop(f"could not claim the opened fixture window by its unique marker ({diagnostics}{detail})") from exc
 
     async def close_window(self) -> None:

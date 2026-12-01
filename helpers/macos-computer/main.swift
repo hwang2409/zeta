@@ -882,9 +882,14 @@ func selfTestLifecycle() {
 }
 
 func selfTestConfinement() throws {
-    let path = "/var/folders/fixture space/doc.txt"
-    guard canonicalDocumentPath(path) == canonicalDocumentPath("file:///private/var/folders/fixture%20space/doc.txt"),
-          canonicalDocumentPath(path)?.hasSuffix("/fixture space/doc.txt") == true,
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let doc = folder.appendingPathComponent("fixture space.txt")
+    try Data().write(to: doc)
+    let aliasPath = "/var" + doc.path.components(separatedBy: "/var").last!
+    guard canonicalDocumentPath(aliasPath) == canonicalDocumentPath(doc.absoluteString),
+          canonicalDocumentPath(aliasPath)?.hasSuffix("/fixture space.txt") == true,
           canonicalDocumentPath("https://example.test/doc.txt") == nil else {
         throw HelperError.internalError("fixture path canonicalization failed")
     }

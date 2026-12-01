@@ -80,7 +80,8 @@ final class EvalWindow {
             }
             return value
         }
-        return ["claimed": false, "new_windows": newWindows.count, "fixture_documents": observed]
+        return ["claimed": false, "new_windows": newWindows.count, "fixture_documents": observed,
+                "finished_launching": NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first?.isFinishedLaunching as Any? ?? NSNull()]
     }
 
     private func tabs(_ item: AXUIElement, depth: Int) -> [String] {
