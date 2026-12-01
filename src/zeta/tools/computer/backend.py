@@ -16,9 +16,6 @@ AUTOMATIC_SETTLE_S = 0.75
 MAX_WAIT_S = 10
 MAX_SETTLE_SAMPLES = 125  # 10 seconds at 80 ms per probe
 
-KILL_SHORTCUT = "ctrl+opt+cmd+esc"
-KILL_SWITCH_WARNING = "warning: kill switch unavailable"
-
 ElementAction = Literal["press", "focus", "set_value"]
 ELEMENT_ACTIONS = frozenset(get_args(ElementAction))
 Button = Literal["left", "right", "middle"]
