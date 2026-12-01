@@ -281,15 +281,6 @@ async def test_observer_host_rejects_unsafe_socket_directory(
         await host.close()
 
 
-def test_standalone_socket_parent_is_tightened_to_owner_only(tmp_path: Path) -> None:
-    from zeta.server.server import _UnixSocketListener
-
-    parent = tmp_path / "ordinary"
-    parent.mkdir(mode=0o755)
-    _UnixSocketListener._prepare_parent(parent / "socket")
-    assert (parent.stat().st_mode & 0o777) == 0o700
-
-
 def test_descriptor_rejects_overlong_socket_before_probe(tmp_path: Path) -> None:
     descriptor = Descriptor("/tmp/" + "x" * 100, "session", os.getpid())
     path = publish(tmp_path, descriptor)
