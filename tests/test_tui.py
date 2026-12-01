@@ -152,6 +152,9 @@ PNG = bytes.fromhex(
     "0000000d49444154789c6360f8cf00000004000101a2e0c4b00000000049454e44ae426082"
 )
 from zeta.protocol.types import (
+    ASSISTANT_RESPONSE_ABORTED,
+    ASSISTANT_RESPONSE_FAILED,
+    ASSISTANT_RESPONSE_STATE,
     FAILED_TURN_ERROR,
     FAILED_TURN_MARKER,
     CompletionBackend,
@@ -5050,6 +5053,55 @@ async def test_resumed_failed_turn_renders_and_retries_without_duplication(
         for message in backend.request_messages[0]
         if message.role is not MessageRole.SYSTEM
     ] == [MessageRole.USER]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", [ASSISTANT_RESPONSE_FAILED, ASSISTANT_RESPONSE_ABORTED])
+async def test_resume_replays_interrupted_turn(tmp_path: Path, state: str) -> None:
+    root = tmp_path / "sessions"
+    store = ConversationStore(root)
+    session_id = store.session_id
+    try:
+        store.append_message(
+            with_message_origin(
+                Message(MessageRole.USER, [TextContent("retry this prompt")]),
+                MessageOrigin.USER,
+            )
+        )
+        content = []
+        metadata = {ASSISTANT_RESPONSE_STATE: state}
+        if state == ASSISTANT_RESPONSE_FAILED:
+            metadata[FAILED_TURN_MARKER] = True
+            metadata[FAILED_TURN_ERROR] = ErrorInfo("backend_error", "boom").to_dict()
+        else:
+            content.append(TextContent("unfinished answer"))
+        store.append_message(Message(MessageRole.ASSISTANT, content, metadata=metadata))
+    finally:
+        store.close()
+
+    reopened = ConversationStore(root, session_id=session_id)
+    app = _test_tui_app(reopened, StringIO())
+    async with owned_app(app):
+        app._full_screen_active = lambda: True
+        assert await app._rebuild_transcript_async()
+        rendered = Text.from_ansi(app._transcript.render(120)).plain
+        if state == ASSISTANT_RESPONSE_FAILED:
+            assert rendered.count("retry this prompt") == 1
+            assert "provider failure · backend_error" in rendered
+            assert app.retry_available()
+
+            app._history_finder_open(Buffer())
+            await wait_until(
+                lambda: (finder := app._history_finder.finder_state()) is not None
+                and finder.complete and finder.total > 0
+            )
+            finder = app._history_finder.finder_state()
+            assert finder is not None
+            assert [row.excerpt for row in finder.rows] == ["retry this prompt"]
+        else:
+            assert "unfinished answer" in rendered
+            assert "[aborted]" in rendered
+            assert rendered.index("unfinished answer") < rendered.index("[aborted]")
 
 
 def test_resumed_failure_followed_by_success_is_not_retryable(
