@@ -878,7 +878,7 @@ async def _spill_case(f):
             assert f.handles[0].closed and len(f.failures) == 1
     gate.open()
     await _until(lambda: not f.store._transient_bytes, "transient reservation returned")
-    assert all(file.closed for file in f.handles)
+    await _until(lambda: all(file.closed for file in f.handles), "spill files closed")
 
 
 async def _stop_case(f):
