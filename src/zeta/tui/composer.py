@@ -367,7 +367,11 @@ class TurnConsumerMixin:
             or self.loop.store.is_agent_notification_presented_to_tui(notification_id)
         ):
             return True
-        self._print_root_event_row(rendered, event, blank_before=True)
+        self._root_notices.publish(
+            rendered,
+            receipt_id=notification_id if isinstance(notification_id, str) else None,
+            blank_before=True,
+        )
         if not isinstance(notification_id, str):
             return True
         marker = asyncio.create_task(
