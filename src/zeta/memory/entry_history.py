@@ -829,6 +829,16 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
                     os.close(blobs_fd)
                     os.close(root)
                 if source_version is None:
+                    # Keep the migration authoritative until the legacy files are durable.
+                    memory_fd = self._memory_fd(directory_fd)
+                    try:
+                        for name, content in source_contents.items():
+                            self._publish_mirror_file(
+                                memory_fd, name, content.encode("utf-8")
+                            )
+                        os.fsync(memory_fd)
+                    finally:
+                        os.close(memory_fd)
                     os.unlink(_CURRENT, dir_fd=directory_fd)
                     os.fsync(directory_fd)
                 else:
@@ -841,17 +851,6 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
                         ).encode(),
                         sync_directory=True,
                     )
-                if source_version is None:
-                    memory_fd = self._memory_fd(directory_fd)
-                    try:
-                        for name, content in source_contents.items():
-                            self._publish_mirror_file(
-                                memory_fd, name, content.encode("utf-8")
-                            )
-                        os.fsync(memory_fd)
-                    finally:
-                        os.close(memory_fd)
-                else:
                     self._refresh_memory_mirror(
                         directory_fd,
                         source_contents,
