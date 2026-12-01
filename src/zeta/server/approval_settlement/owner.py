@@ -4,11 +4,52 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable
+import queue
+import threading
+from collections.abc import Callable, Coroutine
+from functools import partial
+from types import TracebackType
+from typing import Any
 
 ApprovalKey = str | tuple[str, str]
 
 logger = logging.getLogger(__name__)
+
+
+_log_queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
+_log_start = threading.Lock()
+_log_worker: threading.Thread | None = None
+
+
+def _write_tracebacks() -> None:
+    while True:
+        write = _log_queue.get()
+        try:
+            write()
+        except Exception:  # noqa: BLE001, S110 - a broken handler must not stop later records
+            pass
+        finally:
+            del write
+
+
+def queue_traceback(
+    target: logging.Logger, message: str, *args: object,
+    error: BaseException, traceback: TracebackType | None,
+    extra: dict[str, object] | None = None,
+) -> None:
+    """Keep synchronous log handlers off the serve loop and its shutdown path."""
+    if not target.isEnabledFor(logging.ERROR):
+        return
+    global _log_worker
+    if _log_worker is None:
+        with _log_start:
+            if _log_worker is None:
+                worker = threading.Thread(target=_write_tracebacks, name="zeta-serve-log", daemon=True)
+                worker.start()
+                _log_worker = worker
+    # Do not include exception messages, chains, or request payloads.
+    exc_info = (Exception, Exception(type(error).__name__), traceback)
+    _log_queue.put(partial(target.error, message, *args, exc_info=exc_info, extra=extra))
 
 
 class TaskOwner:
@@ -21,33 +62,41 @@ class TaskOwner:
     def tasks(self) -> dict[asyncio.Task[object], ApprovalKey]:
         return self._tasks
 
-    def start(
-        self, key: ApprovalKey, operation: Awaitable[object], kind: str
-    ) -> asyncio.Task[object]:
+    def start[T](
+        self, key: ApprovalKey, operation: Coroutine[Any, Any, T], kind: str,
+        *, disposition: asyncio.Future[bool] | None = None,
+    ) -> asyncio.Task[T]:
+        # True transfers the traceback to a caller, not proof that a sink wrote it.
         task = asyncio.create_task(operation)
         self._tasks[task] = key
-        task.add_done_callback(lambda task: self._finished(task, kind))
+        task.add_done_callback(lambda task: self._finished(task, kind, disposition))
         return task
 
-    def _finished(self, task: asyncio.Task[object], kind: str) -> None:
-        key = self._tasks.pop(task, None)
-        if key is None or task.cancelled():
+    def _finished(
+        self, task: asyncio.Task[object], kind: str,
+        disposition: asyncio.Future[bool] | None,
+    ) -> None:
+        key = self._tasks.pop(task)
+        if task.cancelled() or (error := task.exception()) is None:
             return
-        error = task.exception()
-        if error is not None:
-            logger.error(
-                "approval settlement task failed",
-                extra={"approval_key": key, "cause": repr(error), "kind": kind},
-                exc_info=(type(error), error, error.__traceback__),
-            )
+        report = partial(
+            queue_traceback, logger, "approval settlement task failed",
+            error=error, traceback=error.__traceback__,
+            extra={"approval_key": key, "kind": kind},
+        )
+        if disposition is None:
+            report()
+        elif disposition.done():
+            if not disposition.result():
+                report()
+        else:
+            disposition.add_done_callback(lambda reply: None if reply.result() else report())
 
     async def drain(self, timeout: float) -> None:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         while self._tasks and (remaining := deadline - loop.time()) > 0:
-            done, _ = await asyncio.wait(tuple(self._tasks), timeout=remaining)
-            for task in done:
-                self._finished(task, "settlement")
+            await asyncio.wait(tuple(self._tasks), timeout=remaining)
         if not self._tasks:
             return
         stuck = tuple(self._tasks)
