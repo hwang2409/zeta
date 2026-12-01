@@ -143,12 +143,11 @@ def test_profile_tools_preserve_session_and_external_names_and_normalize_aliases
     assert not any("unknown tool name" in notice for notice in catalog.notices)
 
 
-def test_agent_snapshot_round_trip_keeps_project_source_and_depth_limit(tmp_path: Path) -> None:
+def test_agent_snapshot_round_trip_keeps_project_source(tmp_path: Path) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
     _write_agent(
-        project / ".zeta" / "agents" / "custom.md", "custom", "custom", "body",
-        "max_child_depth: 0\n",
+        project / ".zeta" / "agents" / "custom.md", "custom", "custom", "body"
     )
 
     original = discover_session_agents(home=home, project_dir=project).find("custom")
@@ -156,7 +155,6 @@ def test_agent_snapshot_round_trip_keeps_project_source_and_depth_limit(tmp_path
 
     assert original.source == "project"
     assert restored.find("custom").source == "project"
-    assert restored.find("custom").max_child_depth == 0
 
 
 def test_custom_agent_can_accept_follow_ups(tmp_path: Path) -> None:

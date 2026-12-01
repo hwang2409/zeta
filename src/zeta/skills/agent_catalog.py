@@ -94,7 +94,6 @@ class AgentCatalog:
                     "accepts_follow_ups": agent.accepts_follow_ups,
                     "explicit_finish": agent.explicit_finish,
                     "max_turns": agent.max_turns,
-                    "max_child_depth": agent.max_child_depth,
                 }
             )
             if agent.requires_cwd:
@@ -119,7 +118,6 @@ class AgentCatalog:
             accepts_follow_ups = item.get("accepts_follow_ups", False)
             explicit_finish = item.get("explicit_finish", False)
             max_turns = item.get("max_turns")
-            max_child_depth = item.get("max_child_depth")
             requires_cwd = item.get("requires_cwd", False)
             source = item.get("source", "")
             path = item.get("path")
@@ -143,10 +141,6 @@ class AgentCatalog:
                 or type(explicit_finish) is not bool
                 or type(requires_cwd) is not bool
                 or (max_turns is not None and not valid_max_turns(max_turns))
-                or (
-                    max_child_depth is not None
-                    and not _valid_max_child_depth(max_child_depth)
-                )
                 or type(source) is not str
                 or (path is not None and type(path) is not str)
                 or (agents_root is not None and type(agents_root) is not str)
@@ -167,15 +161,10 @@ class AgentCatalog:
                     accepts_follow_ups=accepts_follow_ups,
                     explicit_finish=explicit_finish,
                     max_turns=max_turns,
-                    max_child_depth=max_child_depth,
                     requires_cwd=requires_cwd,
                 )
             )
         return cls(tuple(agents))
-
-
-def _valid_max_child_depth(value: object) -> bool:
-    return type(value) is int and 0 <= value <= HARD_MAX_AGENT_DEPTH
 
 
 def _agents_dir(root: Path) -> Path:
@@ -247,7 +236,10 @@ def build_agent(
             f"agent {document.path} frontmatter max_turns must be a positive integer"
         )
     max_child_depth = metadata.get("max_child_depth")
-    if max_child_depth is not None and not _valid_max_child_depth(max_child_depth):
+    if max_child_depth is not None and (
+        type(max_child_depth) is not int
+        or not 0 <= max_child_depth <= HARD_MAX_AGENT_DEPTH
+    ):
         raise ValueError(
             f"agent {document.path} frontmatter max_child_depth must be "
             f"an integer from 0 to {HARD_MAX_AGENT_DEPTH}"
