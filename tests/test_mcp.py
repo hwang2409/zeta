@@ -370,10 +370,8 @@ def _capture_stdio_call(
     async def write_request(
         process: asyncio.subprocess.Process,
         request: dict[str, object],
-        response: asyncio.Future[dict[str, object]],
-        request_id: int,
     ) -> None:
-        await original_write(process, request, response, request_id)
+        await original_write(process, request)
         if request.get("method") == "tools/call":
             request_written.set()
 
