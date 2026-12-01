@@ -37,6 +37,7 @@ from zeta.tools.computer.backend import (
     SettleOutcome,
 )
 from zeta.tools.computer.fake import FakeBackend
+from zeta.tools.computer.observation import describe_text
 from zeta.tools.computer.scaling import ScreenGeometry
 
 
@@ -1011,3 +1012,69 @@ async def test_visual_verification_orders_guard_input_and_capture(tmp_path: Path
     assert result["structuredContent"]["computer"]["settle"] == {
         "elapsed_ms": 460 if batch else 230, "samples": 6 if batch else 3, "changed": False, "timed_out": batch,
     }
+
+
+@pytest.mark.parametrize(("value", "start", "budget", "expected"), [
+    ("a\nbb\n", 1, 100, ("read_text lines 1-2 of 2, 5 chars total, ends with newline", "a\nbb\n", [1, 2, 2], True)),
+    ("a\nbb", 1, 100, ("read_text lines 1-2 of 2, 4 chars total, no final newline", "a\nbb", [1, 2, 2], True)),
+    ("a\nbb\n", 1, 5, ("read_text lines 1-2 of 2, 5 chars total, ends with newline", "a\nbb\n", [1, 2, 2], True)),
+    ("a\nbb\n", 1, 4, ("read_text line 1 of 2, 5 chars total (partial); continue with start_line=2", "a\n", [1, 1, 2], False)),
+    ("a\nbb\n", 2, 4, ("read_text line 2 of 2, 5 chars total, ends with newline (partial)", "bb\n", [2, 2, 2], False)),
+    ("a\r\nb\r\n", 1, 3, ("read_text line 1 of 2, 6 chars total (partial); continue with start_line=2", "a\r\n", [1, 1, 2], False)),
+    ("🙂🙂🙂\nz", 1, 9, (
+        "read_text line 1 of 2, 5 chars total; line 1 truncated at 8 of 13 bytes (partial); continue with start_line=2",
+        "🙂🙂", [1, 1, 2], False,
+    )),
+    ("", 1, 100, ("read_text: the element text is empty", "", [0, 0, 0], True)),
+], ids=["complete", "no-final-newline", "exact-budget", "over-budget", "continuation", "crlf", "long-line-utf8", "empty"])
+def test_read_text_window_is_whole_lines_within_utf8_budget(value: str, start: int, budget: int, expected: tuple) -> None:
+    assert describe_text(value, start, budget) == expected
+
+
+@pytest.mark.parametrize(("value", "start", "last"), [("a\n", 2, 1), ("", 2, 0)])
+def test_read_text_refuses_start_past_end(value: str, start: int, last: int) -> None:
+    with pytest.raises(ValueError, match=f"start_line {start} is past the last line \\({last}\\)"):
+        describe_text(value, start, 100)
+
+
+@pytest.mark.asyncio
+async def test_read_text_pages_without_spill_and_keeps_element_id(tmp_path: Path) -> None:
+    document = "".join(f"line {index:04d} " + "é" * 40 + "\n" for index in range(1, 301))
+    backend = FakeBackend(snapshot=AccessibilitySnapshot([{"id": "", "role": "AXTextArea", "value": document}]))
+    async with _computer_registry(tmp_path, backend=backend) as registry:
+        observation = await registry.execute(ToolCall("obs", "computer", {"action": "observe"}))
+        element_id = observation["content"][-1]["text"].splitlines()[1].split()[0]
+        pages, start = [], 1
+        while start:
+            result = await registry.execute(ToolCall(f"read-{start}", "computer", {
+                "action": "read_text", "element_id": element_id, "start_line": start,
+            }))
+            assert not result["isError"] and result["structuredContent"]["computer"]["has_screenshot"] is False
+            assert sum(len(block["text"]) for block in result["content"]) <= registry.max_output_chars
+            assert all(block["truncated"] is False and "spill_path" not in block for block in result["content"])
+            first, end, total = result["structuredContent"]["computer"]["text_lines"]
+            assert (first, total) == (start, 300)
+            pages.append(result["content"][1]["text"])
+            start = end + 1 if end < total else 0
+        pressed = await registry.execute(ToolCall("press", "computer", {"action": "press", "element_id": element_id}))
+        stale = await registry.execute(ToolCall("again", "computer", {"action": "read_text", "element_id": element_id}))
+    assert len(pages) > 1 and "".join(pages) == document
+    assert not pressed["isError"]
+    assert stale["isError"] and "take a fresh observation" in stale["content"][0]["text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["secure", "role_changed"])
+async def test_read_text_refuses_secure_or_changed_target(tmp_path: Path, target: str) -> None:
+    node = {"id": "", "role": "AXTextField", "value": "private-data"}
+    if target == "secure":
+        node["subrole"] = "AXSecureTextField"
+    backend = FakeBackend(snapshot=AccessibilitySnapshot([node]))
+    async with _computer_registry(tmp_path, backend=backend) as registry:
+        observation = await registry.execute(ToolCall("obs", "computer", {"action": "observe"}))
+        element_id = observation["content"][-1]["text"].splitlines()[1].split()[0]
+        if target == "role_changed":
+            backend.snapshot = AccessibilitySnapshot([{**node, "subrole": "AXSecureTextField"}])
+        result = await registry.execute(ToolCall("read", "computer", {"action": "read_text", "element_id": element_id}))
+    assert result["isError"] and "stale element id" in result["content"][0]["text"]
+    assert "private-data" not in json.dumps(result)

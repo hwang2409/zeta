@@ -218,6 +218,18 @@ async def test_helper_error_maps_to_computer_error() -> None:
     assert excinfo.value.code == "secure_input"
 
 
+@pytest.mark.asyncio
+async def test_read_text_accepts_only_bounded_string_replies() -> None:
+    backend = make_backend()
+    try:
+        assert await backend.read_text("text", "dev.zeta.fake") == "a\n🙂"
+        for element_id in ("number", "huge"):
+            with pytest.raises(ComputerError, match="invalid AX text reply"):
+                await backend.read_text(element_id, "dev.zeta.fake")
+    finally:
+        backend.close()
+
+
 class _RefusingBackend(FakeBackend):
     """A backend whose click is refused, to check the tool's per-action message."""
 

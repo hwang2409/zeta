@@ -69,3 +69,51 @@ def describe_snapshot(
     if lines:
         title += "; bounds=[x,y,width,height] in screenshot pixels"
     return "\n".join([title[:budget], *lines]), len(lines), partial
+
+
+def text_budget(max_output_chars: int) -> int:
+    """UTF-8 bytes of document text one read may return without spilling to disk."""
+
+    return max(0, min(_MAX_TEXT, max_output_chars) - 2 * _HEADER_RESERVE)
+
+
+def describe_text(value: str, start_line: int, budget: int) -> tuple[str, str, list[int], bool]:
+    """Return a header, the verbatim window of whole lines from ``start_line``, [start, end, total], and completeness.
+
+    The window holds at most ``budget`` UTF-8 bytes. A single longer line is cut at a scalar boundary,
+    and the next read continues with the following line.
+    """
+
+    parts = value.split("\n")
+    lines = [part + "\n" for part in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+    total = len(lines)
+    if not 1 <= start_line <= max(total, 1):
+        raise ValueError(f"start_line {start_line} is past the last line ({total})")
+    if not total:
+        return "read_text: the element text is empty", "", [0, 0, 0], True
+    window: list[str] = []
+    size = 0
+    for line in lines[start_line - 1:]:
+        size += len(line.encode("utf-8"))
+        if size > budget:
+            break
+        window.append(line)
+    end = start_line - 1 + len(window)
+    cut = None
+    if not window:
+        encoded = lines[start_line - 1].encode("utf-8")
+        window = [encoded[:budget].decode("utf-8", "ignore")]
+        end = start_line
+        cut = (len(window[0].encode("utf-8")), len(encoded))
+    complete = start_line == 1 and end == total and cut is None
+    span = f"line {start_line}" if start_line == end else f"lines {start_line}-{end}"
+    header = f"read_text {span} of {total}, {len(value):,} chars total"
+    if cut is not None:
+        header += f"; line {start_line} truncated at {cut[0]:,} of {cut[1]:,} bytes"
+    elif end == total:
+        header += ", ends with newline" if value.endswith("\n") else ", no final newline"
+    if not complete:
+        header += " (partial)"
+        if end < total:
+            header += f"; continue with start_line={end + 1}"
+    return header, "".join(window), [start_line, end, total], complete

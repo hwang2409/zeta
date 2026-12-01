@@ -53,7 +53,8 @@ class FakeBackend:
     snapshot: AccessibilitySnapshot = field(default_factory=lambda: AccessibilitySnapshot(()))
     actions: list[tuple] = field(default_factory=list)
     killed: bool = False
-    _element_ids: set[str] = field(default_factory=set, init=False)
+    # Element id -> observed (role, subrole); secure nodes get no id.
+    _element_ids: dict[str, tuple[str, str | None]] = field(default_factory=dict, init=False)
     _observed_bundle: str | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
@@ -93,7 +94,10 @@ class FakeBackend:
         generation = str(uuid4())
         nodes = [dict(node, id=f"{generation}:{i}") for i, node in enumerate(self.snapshot.nodes, 1)]
         self._observed_bundle = frontmost_bundle_id
-        self._element_ids.update(node["id"] for node in nodes if "AXSecureTextField" not in (node["role"], node.get("subrole")))
+        self._element_ids.update(
+            (node["id"], (node["role"], node.get("subrole")))
+            for node in nodes if "AXSecureTextField" not in (node["role"], node.get("subrole"))
+        )
         return AccessibilitySnapshot(nodes, self.snapshot.partial, self.snapshot.has_window)
 
     def _check_ax_guards(self) -> None:
@@ -106,10 +110,22 @@ class FakeBackend:
     async def element_action(
         self, action: ElementAction, element_id: str, frontmost_bundle_id: str, text: str | None = None,
     ) -> None:
+        self._check_element(element_id, frontmost_bundle_id)
+        self._input((action, element_id, text))
+
+    async def read_text(self, element_id: str, frontmost_bundle_id: str) -> str:
+        """Return the node's ``value``; like the helper, refuse a node whose role changed since observe."""
+        self._check_element(element_id, frontmost_bundle_id)
+        self.actions.append(("read_text", element_id))
+        node = self.snapshot.nodes[int(element_id.rsplit(":", 1)[1]) - 1]
+        if (node["role"], node.get("subrole")) != self._element_ids[element_id]:
+            raise ComputerError("stale_element", "stale element id; take a fresh observation with observe")
+        return node.get("value", "")
+
+    def _check_element(self, element_id: str, frontmost_bundle_id: str) -> None:
         self._check_ax_guards()
         if not self.frontmost_bundle_id == frontmost_bundle_id == self._observed_bundle or element_id not in self._element_ids:
             raise ComputerError("stale_element", "stale element id; take a fresh observation with observe")
-        self._input((action, element_id, text))
 
     def _input(self, action: tuple) -> None:
         self._element_ids.clear()

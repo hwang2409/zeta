@@ -2080,6 +2080,14 @@ calls (`press`, `focus`, `set_value`) expose the selected `element_id` in live
 computer state and fidelity-history call arguments. These projections omit the
 text passed to `set_value`.
 
+A successful `computer` `read_text` call includes `text_lines` (`[start, end,
+total]` line numbers of the returned window; `[0, 0, 0]` for empty text),
+`text_chars` (0–262144, the element's whole text), and `text_complete`
+(boolean) in its `computer` state on `tool_end` and fidelity history, and
+`element_id` like an element action. The read text itself is never in these
+projections, and durable history stores it as `Desktop text omitted.` unless
+`computer.persist_screenshots` is on.
+
 For `computer(batch)`, `computer.batch_total` is the requested member count
 (2–5). On `tool_end` and in fidelity history, `batch_completed` counts the
 members that completed, even when the final screenshot was withheld. When a

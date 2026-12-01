@@ -9,6 +9,7 @@ from . import BATCH_ACTIONS, BATCH_MAX, BATCH_MIN
 from .backend import (
     ELEMENT_ACTIONS,
     KILL_SWITCH_WARNING,
+    MAX_READ_TEXT_BYTES,
     MAX_SETTLE_SAMPLES,
     MAX_WAIT_S,
 )
@@ -35,6 +36,9 @@ class ComputerProjection(TypedDict):
     ax_elements: NotRequired[int]
     ax_partial: NotRequired[bool]
     element_id: NotRequired[str]
+    text_lines: NotRequired[list[int]]  # [start, end, total]; [0, 0, 0] for empty text
+    text_chars: NotRequired[int]
+    text_complete: NotRequired[bool]
     helper_diagnostic: NotRequired[str]
     warning: NotRequired[str]
     batch_total: NotRequired[int]
@@ -102,8 +106,14 @@ def computer_state(
     if not running and action == "observe" and type(count) is int and 0 <= count <= MAX_AX_NODES and type(partial) is bool:
         projected["ax_elements"] = count
         projected["ax_partial"] = partial
+    lines, chars, complete = state.get("text_lines"), state.get("text_chars"), state.get("text_complete")
+    if (not running and action == "read_text" and isinstance(lines, list) and len(lines) == 3
+            and all(type(n) is int for n in lines) and type(complete) is bool
+            and type(chars) is int and 0 <= chars <= MAX_READ_TEXT_BYTES
+            and (lines == [0, 0, 0] if chars == 0 else 1 <= lines[0] <= lines[1] <= lines[2] <= chars)):
+        projected.update(text_lines=list(lines), text_chars=chars, text_complete=complete)
     element_id = args.get("element_id")
-    if action in ELEMENT_ACTIONS and isinstance(element_id, str) and valid_element_id(element_id):
+    if action in (*ELEMENT_ACTIONS, "read_text") and isinstance(element_id, str) and valid_element_id(element_id):
         projected["element_id"] = element_id
     if action == "batch":
         total = state.get("batch_total") if not running else None

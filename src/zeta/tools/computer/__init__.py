@@ -27,7 +27,7 @@ from .backend import (
     ScreenState,
     SettleOutcome,
 )
-from .observation import describe_snapshot, valid_element_id
+from .observation import describe_snapshot, describe_text, text_budget, valid_element_id
 from .scaling import (
     OutOfBounds,
     ScreenGeometry,
@@ -166,6 +166,23 @@ async def _observe(registry: ToolRegistry, backend: ComputerBackend, args: dict[
     budget = max(0, registry.max_output_chars - len(frame.content[0]["text"]))
     text, count, partial = describe_snapshot(snapshot, geometry, text_budget=budget)
     return _Handled([*frame.content, text_block(text)], {"computer": {"ax_elements": count, "ax_partial": partial}}, screenshot=True)
+
+
+async def _read_text(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any]) -> _Handled:
+    element_id = args.get("element_id")
+    if not valid_element_id(element_id):
+        raise _BadAction("read_text requires an element_id from observe")
+    start_line = args.get("start_line", 1)
+    if type(start_line) is not int or not 1 <= start_line <= 1_000_000:
+        raise _BadAction("start_line must be an integer from 1 to 1000000")
+    bundle = (await _guard(registry, backend)).frontmost_bundle_id
+    if not bundle:
+        raise _BadAction("no frontmost app; take a fresh observation with observe")
+    value = await backend.read_text(element_id, bundle)
+    await _guard_observation_app(registry, backend, bundle)
+    header, window, lines, complete = describe_text(value, start_line, text_budget(registry.max_output_chars))
+    structured = {"computer": {"text_lines": lines, "text_chars": len(value), "text_complete": complete}}
+    return _Handled([text_block(header), *([text_block(window)] if window else [])], structured)
 
 
 def _element_action(action: ElementAction) -> _PrepareInput:
@@ -316,7 +333,7 @@ def _wait(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any]
     return partial(asyncio.sleep, duration)
 
 
-_READ_ACTIONS = {"screenshot": _screenshot, "observe": _observe, "cursor_position": _cursor_position}
+_READ_ACTIONS = {"screenshot": _screenshot, "observe": _observe, "read_text": _read_text, "cursor_position": _cursor_position}
 _INPUT_ACTIONS: dict[str, _PrepareInput] = {
     "press": _element_action("press"),
     "focus": _element_action("focus"),
@@ -608,8 +625,10 @@ async def _computer(registry: ToolRegistry, args: dict[str, Any]) -> StructuredT
     try:
         if backend is None:
             raise _BadAction("no computer backend is available on this machine")
-        if "element_id" in args and action not in ELEMENT_ACTIONS:
-            raise _BadAction("element_id is only for press, focus, and set_value")
+        if "element_id" in args and action not in ELEMENT_ACTIONS and action != "read_text":
+            raise _BadAction("element_id is only for press, focus, set_value, and read_text")
+        if "start_line" in args and action != "read_text":
+            raise _BadAction("start_line is only for read_text")
         if action == "batch":
             if "actions" not in args:
                 raise _BadAction("batch requires actions")
@@ -695,6 +714,8 @@ _FIELDS = {
     "scroll_direction": {"type": "string", "enum": list(_SCROLL_UNIT)},
     "scroll_amount": {"type": "integer", "minimum": 1, "maximum": 2**31 - 1},
     "display": {"type": "integer", "minimum": 0},
+    "start_line": {"type": "integer", "minimum": 1, "maximum": 1_000_000,
+                   "description": "For read_text only: first line to return (default 1)."},
 }
 _PARAMETERS = {
     "type": "object", "required": ["action"], "additionalProperties": False,
@@ -707,7 +728,7 @@ _PARAMETERS = {
                 "type": "object", "required": ["action"], "additionalProperties": False,
                 "properties": {
                     "action": {"type": "string", "enum": list(_BATCH_FIELDS)},
-                    **{name: schema for name, schema in _FIELDS.items() if name != "display"},
+                    **{name: schema for name, schema in _FIELDS.items() if name not in ("display", "start_line")},
                 },
             },
         },
@@ -723,6 +744,8 @@ def register(registry: ToolRegistry) -> None:
         description=(
             "Control the desktop. Use observe for a screenshot plus accessibility ids. "
             "Use press, focus, or set_value with a fresh element_id; if unsupported, use a separate coordinate action. "
+            "Use read_text with a text element_id for its exact text, a window of lines; continue with start_line. "
+            "read_text keeps the element_id valid until the next input. "
             "Input returns a fresh screenshot. Use wait with until=change_then_stable and a duration limit "
             "for delayed visible changes. Batch 2–5 discrete actions with one final screenshot; "
             "an element action may only come first. Batch only stable sequences that do not need intermediate inspection. "
