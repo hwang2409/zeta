@@ -301,7 +301,7 @@ async def test_schema_lists_supported_actions(tmp_path: Path) -> None:
     schema_actions = schema["parameters"]["properties"]["action"]["enum"]
     accepted_actions = [arguments["action"] for arguments, _expected in _ACTION_CASES]
     assert len(schema_actions) == len(set(schema_actions))
-    assert {*accepted_actions, "press", "focus", "set_value", "read_text", "batch"} == set(schema_actions)
+    assert {*accepted_actions, "press", "focus", "set_value", "select_text", "read_text", "batch"} == set(schema_actions)
 
 
 def _tool_names(registry: ToolRegistry) -> set[str]:
@@ -733,10 +733,10 @@ async def test_observe_does_not_disclose_snapshot_when_guard_refuses(tmp_path: P
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ("press", "focus", "set_value"))
+@pytest.mark.parametrize("action", ("press", "focus", "set_value", "select_text"))
 async def test_element_action_uses_current_snapshot_once(tmp_path: Path, action: str) -> None:
     backend = FakeBackend(snapshot=AccessibilitySnapshot([{"id": "", "role": "AXTextField"}]))
-    args = {"text": ""} if action == "set_value" else {}
+    args = {"set_value": {"text": ""}, "select_text": {"text": "Status: draft"}}.get(action, {})
     async with _computer_registry(tmp_path, backend=backend) as registry:
         observation = await registry.execute(ToolCall("obs", "computer", {"action": "observe"}))
         element_id = observation["content"][-1]["text"].splitlines()[1].split()[0]
@@ -789,8 +789,8 @@ async def test_element_action_refuses_stale_or_guarded_target(tmp_path: Path, gu
 @pytest.mark.parametrize("switch_during", ["action", "screenshot"])
 async def test_element_action_suppresses_followup_image_on_app_switch(tmp_path: Path, switch_during: str) -> None:
     class SwitchingBackend(FakeBackend):
-        async def element_action(self, action, element_id, frontmost_bundle_id, text=None):
-            await super().element_action(action, element_id, frontmost_bundle_id, text)
+        async def element_action(self, *args):
+            await super().element_action(*args)
             if switch_during == "action":
                 self.frontmost_bundle_id = "com.example.other"
 
@@ -807,6 +807,51 @@ async def test_element_action_suppresses_followup_image_on_app_switch(tmp_path: 
     assert not any(block["type"] == "image" for block in result["content"])
     assert not result["isError"] and "done; screenshot failed" in result["content"][0]["text"]
     assert backend.actions.count(("press", element_id, None)) == 1
+
+
+@pytest.mark.parametrize(("args", "error"), [
+    ({"text": "a" * 4096}, None),
+    ({"text": "🙂" * 1024, "occurrence": 1000}, None),
+    ({"text": ""}, "select_text requires text"),
+    ({"text": "a" * 4097}, "select_text requires text"),
+    ({"text": "é" * 2049}, "select_text requires text"),
+    ({}, "select_text requires text"),
+    ({"text": "a", "occurrence": 1001}, "occurrence is above the maximum"),
+    ({"text": "a", "occurrence": True}, "occurrence must be"),
+    ({"text": "a", "element_id": None}, "select_text requires an element_id"),
+])
+async def test_select_text_validates_anchor_and_occurrence_before_input(tmp_path: Path, args: dict, error: str | None) -> None:
+    backend = FakeBackend(snapshot=AccessibilitySnapshot([{"id": "", "role": "AXTextArea"}]))
+    async with _computer_registry(tmp_path, backend=backend) as registry:
+        observation = await registry.execute(ToolCall("obs", "computer", {"action": "observe"}))
+        element_id = observation["content"][-1]["text"].splitlines()[1].split()[0]
+        arguments = {"action": "select_text", "element_id": element_id, **args}
+        arguments = {key: value for key, value in arguments.items() if value is not None}
+        result = await registry.execute(ToolCall("select", "computer", arguments))
+    selected = [op for op in backend.actions if op[0] == "select_text"]
+    if error is None:
+        assert not result["isError"], result["content"][0]["text"]
+        expected = (element_id, args["text"], *([args["occurrence"]] if "occurrence" in args else []))
+        assert selected == [("select_text", *expected)]
+    else:
+        assert result["isError"] and error in result["content"][0]["text"]
+        assert selected == []
+
+
+@pytest.mark.parametrize("batch", [False, True])
+async def test_set_value_readback_mismatch_completes_with_warning(tmp_path: Path, batch: bool) -> None:
+    backend = FakeBackend(snapshot=AccessibilitySnapshot([{"id": "", "role": "AXTextField"}]), set_value_differs=True)
+    async with _computer_registry(tmp_path, backend=backend) as registry:
+        observation = await registry.execute(ToolCall("obs", "computer", {"action": "observe"}))
+        element_id = observation["content"][-1]["text"].splitlines()[1].split()[0]
+        member = {"action": "set_value", "element_id": element_id, "text": "2.5.0"}
+        arguments = {"action": "batch", "actions": [member, {"action": "key", "text": "tab"}]} if batch else member
+        result = await registry.execute(ToolCall("set", "computer", arguments))
+    assert not result["isError"]
+    assert result["structuredContent"]["computer"]["value_differs"] is True
+    assert result["structuredContent"]["computer"]["has_screenshot"] is True
+    assert "value differs after set_value; read_text to inspect" in [block.get("text") for block in result["content"]]
+    assert ("set_value", element_id, "2.5.0") in backend.actions
 
 
 @pytest.mark.parametrize(("arguments", "combos"), [
@@ -829,7 +874,8 @@ async def test_key_merges_modifiers_into_one_combo(tmp_path: Path, arguments: di
     ({"action": "key", "text": "s", "modifiers": ["hyper"]}, "unknown modifier"),
     ({"action": "key", "text": "s", "modifiers": ["cmd", "cmd"]}, "duplicate modifier"),
     ({"action": "key", "text": "cmd+s", "modifiers": ["CMD"]}, "duplicate modifier"),
-    ({"action": "key", "text": "shift", "modifiers": ["cmd"]}, "invalid key combo"),
+    ({"action": "key", "text": "shift", "modifiers": ["cmd"]}, "key combo needs a key besides modifiers"),
+    ({"action": "key", "text": "cmd+pgdn"}, "unknown key 'pgdn'"),
 ])
 @pytest.mark.parametrize("batch", [False, True])
 async def test_key_refuses_bad_modifiers_before_input(tmp_path: Path, member: dict, message: str, batch: bool) -> None:
@@ -863,6 +909,13 @@ async def test_key_refuses_bad_modifiers_before_input(tmp_path: Path, member: di
         {"action": "scroll", "scroll_amount": 2},
         {"action": "wait", "duration": 11},
         {"action": "focus", "element_id": "10000000-0000-0000-0000-000000000000:1"},
+        {"action": "select_text", "element_id": "10000000-0000-0000-0000-000000000000:1", "text": "a"},
+    ]),
+    *([member, {"action": "type", "text": "second"}] for member in [
+        {"action": "select_text", "text": "a"},
+        {"action": "select_text", "element_id": "10000000-0000-0000-0000-000000000000:1", "text": ""},
+        {"action": "select_text", "element_id": "10000000-0000-0000-0000-000000000000:1", "text": "a", "occurrence": 0},
+        {"action": "press", "element_id": "10000000-0000-0000-0000-000000000000:1", "occurrence": 1},
     ]),
     [{"action": "press", "element_id": "10000000-0000-0000-0000-000000000000:1"}] * 2,
 ])

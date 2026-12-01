@@ -327,18 +327,48 @@ func accessibilityRead(_ req: [String: Any]) throws -> [String: Any] {
     return ["text": text]
 }
 
-func accessibilityAction(_ req: [String: Any]) throws {
-    guard let operation = req["action"] as? String, ["press", "focus", "set_value"].contains(operation),
+/// Returns the UTF-16 range (the unit of AXSelectedTextRange) of one literal, non-overlapping match of `anchor`.
+func anchorRange(_ text: String, _ anchor: String, occurrence: Int?) throws -> NSRange {
+    let value = text as NSString
+    var matches: [NSRange] = []
+    var start = 0
+    while start < value.length {
+        let found = value.range(of: anchor, options: .literal, range: NSRange(location: start, length: value.length - start))
+        if found.location == NSNotFound { break }
+        matches.append(found)
+        start = found.location + max(found.length, 1)
+    }
+    if matches.isEmpty { throw HelperError.actionRefused("text not found in element; read_text to check exact text") }
+    let index = (occurrence ?? 1) - 1
+    guard (occurrence != nil || matches.count == 1), matches.indices.contains(index) else {
+        throw HelperError.actionRefused(
+            "text occurs \(matches.count) times; add surrounding text or pass occurrence (1-\(matches.count))")
+    }
+    return matches[index]
+}
+
+private let axEditableRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox"]
+
+/// Performs one element action. set_value replies `value_differs` when the field does not read back the requested text.
+func accessibilityAction(_ req: [String: Any]) throws -> [String: Any] {
+    guard let operation = req["action"] as? String, ["press", "focus", "set_value", "select_text"].contains(operation),
         let bundle = req["frontmost_bundle_id"] as? String,
         let id = req["element_id"] as? String, id.utf8.count <= 64
     else { throw HelperError.badRequest("ax_action needs action, frontmost_bundle_id and element_id") }
     let text = req["text"] as? String
+    let occurrence = req["occurrence"] as? Int
     if operation == "set_value" {
         guard let text, text.utf8.count <= 16_384 else {
             throw HelperError.badRequest("set_value requires text of at most 16384 UTF-8 bytes")
         }
     }
-    let reader = AXReader()
+    if operation == "select_text" {
+        guard let text, (1...4_096).contains(text.utf8.count), occurrence.map({ (1...1_000).contains($0) }) ?? true else {
+            throw HelperError.badRequest("select_text requires text of 1 to 4096 UTF-8 bytes and occurrence 1-1000")
+        }
+    }
+    // select_text and the readbacks copy a whole AXValue, which can outlast the snapshot's 40 ms query budget.
+    let reader = ["press", "focus"].contains(operation) ? AXReader() : AXReader(deadline: 1, perQuery: 0.5)
     let (generation, target, sameWindow) = try resolveAXTarget(id, bundle, reader)
     let unavailable = "AX \(operation) is unavailable for this element; use a coordinate action if appropriate"
     let fallback = generation.claim != nil ? HelperError.actionRefused(unavailable) : .notPermitted(unavailable)
@@ -350,9 +380,12 @@ func accessibilityAction(_ req: [String: Any]) throws {
         attribute = kAXFocusedAttribute
         value = kCFBooleanTrue
     } else if operation == "set_value", let text {
-        guard ["AXTextField", "AXTextArea", "AXComboBox"].contains(target.role) else { throw fallback }
+        guard axEditableRoles.contains(target.role) else { throw fallback }
         attribute = kAXValueAttribute
         value = text as CFString
+    } else if operation == "select_text" {
+        guard axEditableRoles.contains(target.role) else { throw fallback }
+        attribute = kAXSelectedTextRangeAttribute
     }
     if let attribute {
         var settable = DarwinBoolean(false)
@@ -360,12 +393,30 @@ func accessibilityAction(_ req: [String: Any]) throws {
         if result == .invalidUIElement { throw HelperError.staleElement }
         guard result == .success, settable.boolValue else { throw fallback }
     }
+    var selection = CFRange()
+    var valueDiffers = false
     func write() throws {
         guard let current = reader.classify(target.element), current.role == target.role, current.subrole == target.subrole,
               !secureRole(current.role, current.subrole), try checkedAXFrontmost(bundle) == generation.pid
         else {
             try checkKilled(currentKill())
             throw HelperError.staleElement
+        }
+        if operation == "select_text", let text {
+            // Match the live value, after the secure-role recheck, so the range cannot go stale between a read and the write.
+            var live: CFTypeRef?
+            switch reader.query({ AXUIElementCopyAttributeValue(target.element, kAXValueAttribute as CFString, &live) }) {
+            case .success: break
+            case .invalidUIElement: throw HelperError.staleElement
+            case .cannotComplete:
+                try checkKilled(currentKill())
+                throw HelperError.internalError("AX text read timed out; observe again before retrying")
+            default: throw fallback
+            }
+            guard let live = live as? String else { throw fallback }
+            let match = try anchorRange(live, text, occurrence: occurrence)
+            selection = CFRange(location: match.location, length: match.length)
+            value = AXValueCreate(.cfRange, &selection)
         }
         // A dispatched write consumes the snapshot, even when the OS cannot confirm the result.
         invalidateAXGeneration()
@@ -378,11 +429,25 @@ func accessibilityAction(_ req: [String: Any]) throws {
             }
             return AXUIElementPerformAction(target.element, kAXPressAction as CFString)
         }
+        let uncertain = HelperError.internalError("AX action result is uncertain; observe again before retrying")
         switch result {
-        case .success: return
+        case .success: break
         case .invalidUIElement: throw HelperError.staleElement
         case .actionUnsupported, .attributeUnsupported, .notImplemented: throw fallback
-        default: throw HelperError.internalError("AX action result is uncertain; observe again before retrying")
+        default: throw uncertain
+        }
+        guard let attribute, operation != "focus" else { return }
+        var readback: CFTypeRef?
+        let read = reader.query { AXUIElementCopyAttributeValue(target.element, attribute as CFString, &readback) }
+        if operation == "set_value" {
+            valueDiffers = read != .success || readback as? String != text
+        } else {
+            // Typing over an unconfirmed selection could edit the wrong text, so a mismatch fails the action.
+            var range = CFRange()
+            guard read == .success, let readback, CFGetTypeID(readback) == AXValueGetTypeID(),
+                  AXValueGetValue(unsafeDowncast(readback, to: AXValue.self), .cfRange, &range),
+                  range.location == selection.location, range.length == selection.length
+            else { throw uncertain }
         }
     }
     if let claim = generation.claim {
@@ -405,6 +470,7 @@ func accessibilityAction(_ req: [String: Any]) throws {
     } catch let error as HelperError {
         throw PostAXGuardError(cause: error)
     }
+    return valueDiffers ? ["value_differs": true] : [:]
 }
 
 func selfTestAXSnapshot() {
@@ -456,5 +522,19 @@ func selfTestAXSnapshot() {
     precondition(!axTextReadable("AXTextArea", nil, live: nil))
     var missing = AXError.attributeUnsupported
     precondition(readableSubrole(AXValueCreate(.axError, &missing)))
+    func refusal(_ text: String, _ anchor: String, _ occurrence: Int?) -> String? {
+        do { _ = try anchorRange(text, anchor, occurrence: occurrence); return nil }
+        catch HelperError.actionRefused(let message) { return message }
+        catch { return nil }
+    }
+    precondition(refusal("abc", "x", nil)?.hasPrefix("text not found") == true)
+    precondition(refusal("ab ab", "ab", nil)?.hasPrefix("text occurs 2 times") == true)
+    precondition(try! anchorRange("ab ab", "ab", occurrence: 2) == NSRange(location: 3, length: 2))
+    precondition(refusal("ab ab", "ab", 3)?.hasPrefix("text occurs 2 times") == true)
+    precondition(try! anchorRange("aaa", "aa", occurrence: nil) == NSRange(location: 0, length: 2))
+    precondition(refusal("aaa", "aa", 2) != nil)
+    precondition(try! anchorRange("🙂 Status: draft", "Status: draft", occurrence: nil) == NSRange(location: 3, length: 13))
+    precondition(try! anchorRange("a\r\nEnd of notes\r\nx", "End of notes\r\n", occurrence: nil) == NSRange(location: 3, length: 14))
+    precondition(try! anchorRange("a\r\nb", "\n", occurrence: nil) == NSRange(location: 2, length: 1))
     print("AX snapshot self-test ok")
 }

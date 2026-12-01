@@ -16,7 +16,7 @@ AUTOMATIC_SETTLE_S = 0.75
 MAX_WAIT_S = 10
 MAX_SETTLE_SAMPLES = 125  # 10 seconds at 80 ms per probe
 
-ElementAction = Literal["press", "focus", "set_value"]
+ElementAction = Literal["press", "focus", "set_value", "select_text"]
 ELEMENT_ACTIONS = frozenset(get_args(ElementAction))
 Button = Literal["left", "right", "middle"]
 Modifiers = tuple[str, ...]
@@ -110,7 +110,10 @@ class ComputerBackend(Protocol):
 
     async def element_action(
         self, action: ElementAction, element_id: str, frontmost_bundle_id: str, text: str | None = None,
-    ) -> None: ...
+        occurrence: int | None = None,
+    ) -> bool:
+        """Perform one element action; True means set_value did not read back the requested text."""
+        ...
 
     async def read_text(self, element_id: str, frontmost_bundle_id: str) -> str:
         """Return the exact text of one element; the element id stays valid."""

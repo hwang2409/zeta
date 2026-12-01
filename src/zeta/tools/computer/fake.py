@@ -53,6 +53,7 @@ class FakeBackend:
     snapshot: AccessibilitySnapshot = field(default_factory=lambda: AccessibilitySnapshot(()))
     actions: list[tuple] = field(default_factory=list)
     killed: bool = False
+    set_value_differs: bool = False
     # Element id -> observed (role, subrole); secure nodes get no id.
     _element_ids: dict[str, tuple[str, str | None]] = field(default_factory=dict, init=False)
     _observed_bundle: str | None = field(default=None, init=False)
@@ -109,9 +110,11 @@ class FakeBackend:
 
     async def element_action(
         self, action: ElementAction, element_id: str, frontmost_bundle_id: str, text: str | None = None,
-    ) -> None:
+        occurrence: int | None = None,
+    ) -> bool:
         self._check_element(element_id, frontmost_bundle_id)
-        self._input((action, element_id, text))
+        self._input((action, element_id, text) if occurrence is None else (action, element_id, text, occurrence))
+        return action == "set_value" and self.set_value_differs
 
     async def read_text(self, element_id: str, frontmost_bundle_id: str) -> str:
         """Return the node's ``value``; like the helper, refuse a node whose role changed since observe."""

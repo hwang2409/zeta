@@ -161,6 +161,8 @@ def computer_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     if element_id := state.get("element_id"):
         generation, index = element_id.split(":")
         parts.append(f"element {generation[:8]}:{index}")
+    if state.get("value_differs"):
+        parts.append("value differs")
     parts.extend(_settle_labels(state))
     shortcut = state.get("kill_switch")
     if shortcut:

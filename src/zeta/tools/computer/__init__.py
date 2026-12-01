@@ -58,9 +58,11 @@ class _Handled:
 
 
 _NO_VISIBLE_CHANGE = "no visible change; the action may have missed or the UI may still be updating"
+_VALUE_DIFFERS = "value differs after set_value; read_text to inspect"
 _CHANGE_THEN_STABLE = "change_then_stable"
 
-_Dispatch = Callable[[], Awaitable[None | SettleOutcome]]
+# An element action returns True when set_value read back a different value.
+_Dispatch = Callable[[], Awaitable[None | bool | SettleOutcome]]
 _PrepareInput = Callable[[ToolRegistry, ComputerBackend, dict[str, Any], ScreenState], _Dispatch]
 
 
@@ -195,11 +197,16 @@ def _element_action(action: ElementAction) -> _PrepareInput:
         text = args.get("text")
         if action == "set_value" and (not isinstance(text, str) or len(text.encode("utf-8")) > 16_384):
             raise _BadAction("set_value requires text of at most 16384 UTF-8 bytes")
-        if action != "set_value" and "text" in args:
+        if action == "select_text" and (not isinstance(text, str) or not 1 <= len(text.encode("utf-8")) <= 4_096):
+            raise _BadAction("select_text requires text: the exact existing text to select, 1 to 4096 UTF-8 bytes")
+        if action not in ("set_value", "select_text") and "text" in args:
             raise _BadAction(f"{action} does not take text")
+        occurrence = args.get("occurrence")
+        if occurrence is not None and (action != "select_text" or type(occurrence) is not int or not 1 <= occurrence <= 1_000):
+            raise _BadAction("occurrence must be an integer from 1 to 1000 and is only for select_text")
         if not state.frontmost_bundle_id:
             raise _BadAction("no frontmost app; take a fresh observation with observe")
-        return partial(backend.element_action, action, element_id, state.frontmost_bundle_id, text)
+        return partial(backend.element_action, action, element_id, state.frontmost_bundle_id, text, occurrence)
 
     return prepare
 
@@ -279,8 +286,10 @@ def _key_combo(args: dict[str, Any]) -> str:
     if len(named) != len(set(named)):
         raise _BadAction("duplicate modifier")
     pressed = [part for part in lowered if part not in _MODIFIER_NAMES]
-    if not pressed or not all(part in _KEY_NAMES for part in pressed):
-        raise _BadAction("invalid key combo")
+    if not pressed:
+        raise _BadAction("key combo needs a key besides modifiers")
+    if unknown := [part for part in pressed if part not in _KEY_NAMES]:
+        raise _BadAction(f"unknown key {unknown[0]!r}")
     return "+".join(parts)
 
 
@@ -338,6 +347,7 @@ _INPUT_ACTIONS: dict[str, _PrepareInput] = {
     "press": _element_action("press"),
     "focus": _element_action("focus"),
     "set_value": _element_action("set_value"),
+    "select_text": _element_action("select_text"),
     "left_click": _click("left", 1),
     "right_click": _click("right", 1),
     "middle_click": _click("middle", 1),
@@ -358,6 +368,7 @@ _BATCH_FIELDS = {
     "press": ("element_id",),
     "focus": ("element_id",),
     "set_value": ("element_id", "text"),
+    "select_text": ("element_id", "text", "occurrence"),
     "left_click": _CLICK_FIELDS,
     "right_click": _CLICK_FIELDS,
     "middle_click": _CLICK_FIELDS,
@@ -416,6 +427,7 @@ class _InputRun:
     attempted: bool = False
     completed: bool = False
     unavailable: bool = False
+    value_differs: bool = False
     outcome: SettleOutcome | None = None
     capture_bundle: str | None = None
 
@@ -436,7 +448,9 @@ class _InputRun:
             _check_bundle(await _guard(registry, backend), bundle)
         self.attempted = True
         try:
-            self.outcome = await dispatch()
+            result = await dispatch()
+            self.value_differs = result is True
+            self.outcome = result if isinstance(result, SettleOutcome) else None
         except ComputerError as exc:
             if action != "wait":
                 raise
@@ -487,7 +501,7 @@ async def _batch(registry: ToolRegistry, backend: ComputerBackend, args: dict[st
     frame = _Handled()
     stopped = members[0]["action"]
     run = _InputRun()
-    unavailable = False
+    unavailable = value_differs = False
     settles: list[SettleOutcome] = []
     unchanged: list[int] = []
     try:
@@ -511,6 +525,7 @@ async def _batch(registry: ToolRegistry, backend: ComputerBackend, args: dict[st
                     completed += 1
                     stopped = members[completed]["action"] if completed < total else None
             unavailable |= run.unavailable
+            value_differs |= run.value_differs
             if run.outcome is not None:
                 settles.append(run.outcome)
                 if action != "wait" and _unchanged(run.outcome):
@@ -540,6 +555,8 @@ async def _batch(registry: ToolRegistry, backend: ComputerBackend, args: dict[st
         progress.update(stopped_index=completed, stopped_action=stopped)
     if unavailable:
         progress["settle_unavailable"] = True
+    if value_differs:
+        progress["value_differs"] = True
     if settles:
         progress["settle"] = asdict(SettleOutcome(
             sum(item.elapsed_ms for item in settles), sum(item.samples for item in settles),
@@ -563,7 +580,9 @@ async def _batch(registry: ToolRegistry, backend: ComputerBackend, args: dict[st
     return _result(
         "batch", state=state, control=_control(capture_failure or failure),
         content=[text_block(receipt), *(frame.content or []), *(
-            text_block(note) for enabled, note in ((unavailable, _SETTLE_UNAVAILABLE), (bool(unchanged), _NO_VISIBLE_CHANGE)) if enabled
+            text_block(note) for enabled, note in (
+                (unavailable, _SETTLE_UNAVAILABLE), (bool(unchanged), _NO_VISIBLE_CHANGE), (value_differs, _VALUE_DIFFERS),
+            ) if enabled
         )],
         structured={"computer": progress},
         screenshot=frame.screenshot, error=completed != total, diagnostic=diagnostic,
@@ -626,7 +645,9 @@ async def _computer(registry: ToolRegistry, args: dict[str, Any]) -> StructuredT
         if backend is None:
             raise _BadAction("no computer backend is available on this machine")
         if "element_id" in args and action not in ELEMENT_ACTIONS and action != "read_text":
-            raise _BadAction("element_id is only for press, focus, set_value, and read_text")
+            raise _BadAction("element_id is only for press, focus, set_value, select_text, and read_text")
+        if "occurrence" in args and action != "select_text":
+            raise _BadAction("occurrence is only for select_text")
         if "start_line" in args and action != "read_text":
             raise _BadAction("start_line is only for read_text")
         if action == "batch":
@@ -683,6 +704,9 @@ async def _computer(registry: ToolRegistry, args: dict[str, Any]) -> StructuredT
         structured = {"computer": {"settle": asdict(run.outcome)}}
         if action != "wait" and _unchanged(run.outcome):
             content.append(text_block(_NO_VISIBLE_CHANGE))
+    if run.value_differs:
+        structured = {"computer": {**(structured or {}).get("computer", {}), "value_differs": True}}
+        content.append(text_block(_VALUE_DIFFERS))
     kill_switch_available = backend.kill_switch_available if backend is not None else None
     return _result(
         action,
@@ -714,6 +738,8 @@ _FIELDS = {
     "scroll_direction": {"type": "string", "enum": list(_SCROLL_UNIT)},
     "scroll_amount": {"type": "integer", "minimum": 1, "maximum": 2**31 - 1},
     "display": {"type": "integer", "minimum": 0},
+    "occurrence": {"type": "integer", "minimum": 1, "maximum": 1_000,
+                   "description": "For select_text only: which match to select when the text occurs more than once."},
     "start_line": {"type": "integer", "minimum": 1, "maximum": 1_000_000,
                    "description": "For read_text only: first line to return (default 1)."},
 }
@@ -746,6 +772,9 @@ def register(registry: ToolRegistry) -> None:
             "Use press, focus, or set_value with a fresh element_id; if unsupported, use a separate coordinate action. "
             "Use read_text with a text element_id for its exact text, a window of lines; continue with start_line. "
             "read_text keeps the element_id valid until the next input. "
+            "To edit text, select_text selects exact existing text (pass occurrence if it repeats), then keystrokes edit it: "
+            "replace with batch[select_text, type], delete with batch[select_text, key delete], "
+            "insert after with batch[select_text, key right, type], insert before with batch[select_text, key left, type]. "
             "Input returns a fresh screenshot. Use wait with until=change_then_stable and a duration limit "
             "for delayed visible changes. Batch 2–5 discrete actions with one final screenshot; "
             "an element action may only come first. Batch only stable sequences that do not need intermediate inspection. "
