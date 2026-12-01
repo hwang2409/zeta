@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import signal
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import partial
@@ -14,7 +15,7 @@ from typing import Literal
 from ..core.abort import AbortSignal
 from ..core.process_env import subprocess_env
 from ..protocol.types import StructuredToolResult
-from ..tools._shared.background_spawn import _kill_and_reap
+from ..tools._shared.background_spawn import _signal_group
 from ..tools._spill import SpillStore
 from .client import (
     MCPCanceled,
@@ -110,10 +111,63 @@ _Outcome = Literal[
 ]
 
 
+class _StdioProtocol(asyncio.subprocess.SubprocessStreamProtocol):
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        super().__init__(limit=1 << 16, loop=loop)
+        self.exited = asyncio.Event()
+
+    def process_exited(self) -> None:
+        self.exited.set()
+        super().process_exited()
+
+
+class _StdioProcess(asyncio.subprocess.Process):
+    def __init__(
+        self,
+        transport: asyncio.SubprocessTransport,
+        protocol: _StdioProtocol,
+        loop: asyncio.AbstractEventLoop,
+    ) -> None:
+        super().__init__(transport, protocol, loop)
+        self.transport = transport
+        self.exited = protocol.exited
+
+
+async def _settle_process(
+    process: _StdioProcess,
+    reader_task: asyncio.Task[None] | None,
+    stderr_task: asyncio.Task[None] | None,
+) -> None:
+    try:
+        # Process.wait() can wait for inherited pipe EOF, even after SIGKILL.
+        _signal_group(process, signal.SIGTERM)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(process.exited.wait(), 0.1)
+        _signal_group(process, signal.SIGKILL)
+        try:
+            await asyncio.wait_for(process.exited.wait(), 1.0)
+        except TimeoutError:
+            logger.warning("timed out waiting for MCP stdio child %s to exit", process.pid)
+        if stderr_task is not None:
+            # Allow ordinary EOF to drain the log before closing inherited pipes.
+            await asyncio.wait({stderr_task}, timeout=1.0)
+    finally:
+        if reader_task is not None:
+            reader_task.cancel()
+        if process.stdin is not None and not process.stdin.is_closing():
+            process.stdin.transport.abort()
+        process.transport.close()
+    # Closing the pipes delivers EOF even if a descendant is still alive.
+    tasks = [task for task in (reader_task, stderr_task) if task is not None]
+    if tasks:
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 1.0)
+
+
 @dataclass(slots=True)
 class _Invalidation:
     generation: int
-    process: asyncio.subprocess.Process | None
+    process: _StdioProcess | None
     reader_task: asyncio.Task[None] | None
     stderr_task: asyncio.Task[None] | None
     accumulator: MCPCallEnvelope | None
@@ -150,7 +204,7 @@ class StdioMCPClient(MCPClient):
         self._capture_stderr = capture_stderr
         self.protocol_version: str | None = None
         self.capabilities: dict[str, object] | None = None
-        self._process: asyncio.subprocess.Process | None = None
+        self._process: _StdioProcess | None = None
         self._stderr_task: asyncio.Task[None] | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._write_lock = asyncio.Lock()
@@ -199,7 +253,9 @@ class StdioMCPClient(MCPClient):
         self._reader_error = None
         stderr_log = await self._open_stderr_log() if self._capture_stderr else None
         try:
-            process = await asyncio.create_subprocess_exec(
+            loop = asyncio.get_running_loop()
+            transport, protocol = await loop.subprocess_exec(
+                lambda: _StdioProtocol(loop),
                 self.config.command,
                 *self.config.args,
                 stdin=asyncio.subprocess.PIPE,
@@ -212,15 +268,19 @@ class StdioMCPClient(MCPClient):
             if stderr_log is not None:
                 await stderr_log.close()
             raise
+        process = _StdioProcess(transport, protocol, loop)
+        stderr = process.stderr
+        if stderr_log is not None and stderr is None:
+            try:
+                await _settle_process(process, None, None)
+            finally:
+                await stderr_log.close()
+            raise MCPTransportError("MCP stdio server stderr pipe was not created")
         self._process = process
         generation = self._generation
-        if stderr_log is not None:
-            if process.stderr is None:
-                await stderr_log.close()
-                await _kill_and_reap(process, [])
-                raise MCPTransportError("MCP stdio server stderr pipe was not created")
+        if stderr_log is not None and stderr is not None:
             self._stderr_task = asyncio.create_task(
-                self._drain_stderr(process.stderr, stderr_log, generation)
+                self._drain_stderr(stderr, stderr_log, generation)
             )
         self._reader_task = asyncio.create_task(self._read_stdout(generation))
         try:
@@ -587,26 +647,15 @@ class StdioMCPClient(MCPClient):
                 invalidation.outcomes[request_id] = "deadline"
 
     async def _finish_invalidation(self, invalidation: _Invalidation) -> None:
-        reader_tasks = [
-            task
-            for task in (invalidation.reader_task,)
-            if task is not None and task is not invalidation.initiator
-        ]
+        reader_task = invalidation.reader_task
         stderr_task = invalidation.stderr_task
-        if stderr_task is invalidation.initiator:
-            stderr_task = None
         try:
             if invalidation.process is not None:
-                await _kill_and_reap(invalidation.process, reader_tasks)
-            elif reader_tasks:
-                for task in reader_tasks:
-                    task.cancel()
-                await asyncio.gather(*reader_tasks, return_exceptions=True)
-            if stderr_task is not None:
-                # An escaped descendant can keep stderr open after the server exits.
-                # wait_for cancels the drain and waits for its cleanup on timeout.
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(stderr_task, timeout=1.0)
+                await _settle_process(
+                    invalidation.process,
+                    reader_task if reader_task is not invalidation.initiator else None,
+                    stderr_task if stderr_task is not invalidation.initiator else None,
+                )
         finally:
             if invalidation.accumulator is not None:
                 await invalidation.accumulator.close()

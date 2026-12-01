@@ -69,35 +69,88 @@ for line in sys.stdin:
 
 
 @pytest.mark.asyncio
-async def test_close_finishes_when_grandchild_keeps_stderr_open(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("path", ["close-after-term", "close-after-kill", "abort-reconnect"])
+async def test_stdio_teardown_with_inherited_stderr(
+    path: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("WIKI_AGENT_RUNTIME_DIR", str(tmp_path))
     pid_path = tmp_path / "grandchild.pid"
+    child_source = f"""
+import os
+import time
+from pathlib import Path
+pid_path = Path({str(pid_path)!r})
+tmp = pid_path.with_suffix('.tmp')
+tmp.write_text(str(os.getpid()))
+tmp.replace(pid_path)
+os.setsid()
+print('ready', flush=True)
+time.sleep(60)
+"""
+    # Publish the PID before setsid, so cleanup can find the child even if
+    # startup is interrupted after it leaves the parent's process group.
     source = f"""
+import signal
 import subprocess
 import sys
 from pathlib import Path
-child = subprocess.Popen(
-    [sys.executable, "-c", "import time; time.sleep(30)"],
-    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True,
-)
-Path({str(pid_path)!r}).write_text(str(child.pid))
-""" + _server_source("        pass")
+if {path == 'close-after-kill'!r}:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+if not Path({str(pid_path)!r}).exists():
+    child = subprocess.Popen(
+        [sys.executable, '-c', {child_source!r}],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+    )
+    with child.stdout:
+        assert child.stdout.readline() == b'ready\\n'
+""" + _server_source(
+        """        print(json.dumps({"jsonrpc": "2.0", "method": "notifications/progress"}), flush=True)"""
+    )
     client = _client("inherited-stderr", source)
-    closing = None
+    request_seen = asyncio.Event()
+    client.set_notification_sink(lambda _: request_seen.set())
+    abort = AbortSignal()
+    operation = None
+    call = None
     try:
         await asyncio.wait_for(client.connect(), 10)
         assert pid_path.is_file()
-        closing = asyncio.create_task(client.close())
-        done, _ = await asyncio.wait({closing}, timeout=3)
-        assert closing in done, "close() still blocked after 3s (grandchild holds stderr pipe)"
-        closing.result()
+        if path == "abort-reconnect":
+            old_process = client._process
+            assert old_process is not None
+            old_pipe = old_process._transport.get_pipe_transport(2).get_extra_info("pipe")
+            call = asyncio.create_task(client.call_tool("echo", {}, abort))
+            await asyncio.wait_for(request_seen.wait(), 10)
+            abort.abort()
+
+            async def reconnect() -> None:
+                assert await asyncio.wait_for(call, 10) == canceled_result()
+                await asyncio.wait_for(client.connect(), 10)
+
+            operation = asyncio.create_task(reconnect())
+        else:
+            operation = asyncio.create_task(client.close())
+        done, _ = await asyncio.wait({operation}, timeout=3)
+        assert operation in done, f"{path} still blocked with inherited stderr"
+        operation.result()
+        if path == "abort-reconnect":
+            assert old_pipe.closed, "reconnect left the old stderr pipe open"
     finally:
         if pid_path.is_file():
+            pid = int(pid_path.read_text())
             with contextlib.suppress(ProcessLookupError):
-                os.killpg(int(pid_path.read_text()), signal.SIGKILL)
-        await asyncio.wait_for(client.close() if closing is None else closing, 10)
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    os.kill(pid, signal.SIGKILL)
+        try:
+            if operation is not None:
+                await asyncio.wait_for(operation, 10)
+            elif call is not None:
+                abort.abort()
+                await asyncio.wait_for(call, 10)
+        finally:
+            await asyncio.wait_for(client.close(), 10)
 
 
 @pytest.mark.asyncio
@@ -192,14 +245,15 @@ for line in sys.stdin:
     )
     config = MCPServerConfig("deadline", "stdio", sys.executable, ("-u", "-c", source))
     kill_calls = 0
-    real_kill = stdio_module._kill_and_reap
+    real_kill = stdio_module._settle_process
 
-    async def counted_kill(process, tasks) -> None:
+    async def counted_kill(process, reader_task, stderr_task) -> None:
         nonlocal kill_calls
         kill_calls += 1
-        await real_kill(process, tasks)
+        await real_kill(process, reader_task, stderr_task)
 
-    monkeypatch.setattr(stdio_module, "_kill_and_reap", counted_kill)
+    # test-contract: seam count settlement to verify concurrent deadlines share the old process owner
+    monkeypatch.setattr(stdio_module, "_settle_process", counted_kill)
     notification_seen = asyncio.Event()
     abort_on_base: asyncio.Task[None] | None = None
     signals = (AbortSignal(), AbortSignal())
@@ -218,7 +272,7 @@ for line in sys.stdin:
             nonlocal deadline_waits, clock_offset
             deadline_waits += 1
             if deadline_waits <= 2:
-                await notification_seen.wait()
+                await asyncio.wait_for(notification_seen.wait(), 10)
                 clock_offset = 301.0
                 return
             await real_wait(deadline)
@@ -227,7 +281,7 @@ for line in sys.stdin:
     else:
 
         async def abort_calls_on_base() -> None:
-            await notification_seen.wait()
+            await asyncio.wait_for(notification_seen.wait(), 10)
             for signal in signals:
                 signal.abort()
 
@@ -243,14 +297,17 @@ for line in sys.stdin:
         mount._clients["deadline"].set_notification_sink(
             lambda _method: notification_seen.set()
         )
-        results = await asyncio.gather(
-            mount.call_tool("deadline", "echo", {"call": 1}, signals[0]),
-            mount.call_tool("deadline", "echo", {"call": 2}, signals[1]),
+        results = await asyncio.wait_for(
+            asyncio.gather(
+                mount.call_tool("deadline", "echo", {"call": 1}, signals[0]),
+                mount.call_tool("deadline", "echo", {"call": 2}, signals[1]),
+            ),
+            10,
         )
         assert results == [expected, expected]
         client = mount._clients["deadline"]
         assert client._invalidation is not None
-        await asyncio.shield(client._invalidation.task)
+        await asyncio.wait_for(asyncio.shield(client._invalidation.task), 10)
         clock_offset = 0.0
         follow_up = await mount.call_tool("deadline", "echo", {})
         assert follow_up["content"][0]["text"] == "ok"
@@ -259,7 +316,7 @@ for line in sys.stdin:
         assert kill_calls == 1
     finally:
         if abort_on_base is not None:
-            await abort_on_base
+            await asyncio.wait_for(abort_on_base, 10)
         await mount.close()
         await registry.close()
 
@@ -448,11 +505,11 @@ async def test_simultaneous_stdio_overflows_invalidate_once_and_detach_before_aw
     client = _client("single", source, spill_store=spill)
     failures: list[str] = []
     client.set_failure_sink(failures.append)
-    real_kill = stdio_module._kill_and_reap
+    real_kill = stdio_module._settle_process
     kill_calls = 0
     detached_before_cleanup: list[bool] = []
 
-    async def checked_kill(process, tasks) -> None:
+    async def checked_kill(process, reader_task, stderr_task) -> None:
         nonlocal kill_calls
         kill_calls += 1
         detached_before_cleanup.append(
@@ -461,14 +518,18 @@ async def test_simultaneous_stdio_overflows_invalidate_once_and_detach_before_aw
             and client._stderr_task is None
             and getattr(client, "_active_accumulator", None) is None
         )
-        await real_kill(process, tasks)
+        await real_kill(process, reader_task, stderr_task)
 
-    monkeypatch.setattr(stdio_module, "_kill_and_reap", checked_kill)
+    # test-contract: seam observe detachment before the old process settles
+    monkeypatch.setattr(stdio_module, "_settle_process", checked_kill)
     try:
         await client.connect()
-        results = await asyncio.gather(
-            client.call_tool("echo", {"n": 1}, AbortSignal()),
-            client.call_tool("echo", {"n": 2}, AbortSignal()),
+        results = await asyncio.wait_for(
+            asyncio.gather(
+                client.call_tool("echo", {"n": 1}, AbortSignal()),
+                client.call_tool("echo", {"n": 2}, AbortSignal()),
+            ),
+            10,
         )
         expected = make_error_result(
             f"MCP tool single__echo exceeded the {LIMIT} bytes response limit"
@@ -602,42 +663,42 @@ async def test_cancel_during_stdio_invalidation_observes_pending_future_error(
         cleanup_entered = asyncio.Event()
         allow_cleanup = asyncio.Event()
         write_request = client._write_request
-        real_kill = stdio_module._kill_and_reap
+        real_kill = stdio_module._settle_process
 
         async def observe_write(*args) -> None:
             await write_request(*args)
             if args[1].get("method") == "tools/call":
                 request_written.set()
 
-        async def blocked_cleanup(process, tasks) -> None:
+        async def blocked_cleanup(process, reader_task, stderr_task) -> None:
             cleanup_entered.set()
-            await allow_cleanup.wait()
-            await real_kill(process, tasks)
+            await asyncio.wait_for(allow_cleanup.wait(), 10)
+            await real_kill(process, reader_task, stderr_task)
 
         client._write_request = observe_write
-        stdio_module._kill_and_reap = blocked_cleanup
+        stdio_module._settle_process = blocked_cleanup
         try:
             await client.connect()
             signal = AbortSignal()
             call = asyncio.create_task(client.call_tool("echo", {}, signal))
-            await request_written.wait()
+            await asyncio.wait_for(request_written.wait(), 10)
             signal.abort()
-            await cleanup_entered.wait()
+            await asyncio.wait_for(cleanup_entered.wait(), 10)
             call.cancel()
             allow_cleanup.set()
             with pytest.raises(asyncio.CancelledError):
-                await call
+                await asyncio.wait_for(call, 10)
         finally:
             allow_cleanup.set()
             await client.close()
-            stdio_module._kill_and_reap = real_kill
+            stdio_module._settle_process = real_kill
             del client._write_request
 
     try:
         await cancel_during_cleanup()
         callbacks_drained = loop.create_future()
         loop.call_soon(callbacks_drained.set_result, None)
-        await callbacks_drained
+        await asyncio.wait_for(callbacks_drained, 10)
         gc.collect()
         assert unhandled == []
     finally:
@@ -660,28 +721,29 @@ async def test_stdio_cleanup_cancellation_releases_transient_quota(
     reap_entered = asyncio.Event()
     allow_reap = asyncio.Event()
 
-    async def blocked_cleanup(_process, _tasks) -> None:
+    async def blocked_cleanup(_process, _reader_task, _stderr_task) -> None:
         kill_entered.set()
-        await allow_kill.wait()
+        await asyncio.wait_for(allow_kill.wait(), 10)
         reap_entered.set()
-        await allow_reap.wait()
+        await asyncio.wait_for(allow_reap.wait(), 10)
 
-    monkeypatch.setattr(stdio_module, "_kill_and_reap", blocked_cleanup)
+    # test-contract: seam cancel close at a specific point in process settlement
+    monkeypatch.setattr(stdio_module, "_settle_process", blocked_cleanup)
     close_task = asyncio.create_task(client.close())
-    await kill_entered.wait()
+    await asyncio.wait_for(kill_entered.wait(), 10)
     if stage == "reap":
         allow_kill.set()
-        await reap_entered.wait()
+        await asyncio.wait_for(reap_entered.wait(), 10)
     invalidation = getattr(client, "_invalidation", None)
     cleanup_task = invalidation.task if invalidation is not None else None
 
     close_task.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await close_task
+        await asyncio.wait_for(close_task, 10)
     allow_kill.set()
     allow_reap.set()
     if cleanup_task is not None:
-        await cleanup_task
+        await asyncio.wait_for(cleanup_task, 10)
     assert spill._transient_bytes == 0
     spill.close()
 
@@ -709,10 +771,11 @@ async def test_late_old_generation_frame_cannot_resolve_new_request(
         async def wait(self) -> None:
             pass
 
-    async def cleanup(_process, _tasks) -> None:
+    async def cleanup(_process, _reader_task, _stderr_task) -> None:
         pass
 
-    monkeypatch.setattr(stdio_module, "_kill_and_reap", cleanup)
+    # test-contract: seam replace process settlement for the synthetic streams
+    monkeypatch.setattr(stdio_module, "_settle_process", cleanup)
     client = _client("generation", "unused")
     old_stream = asyncio.StreamReader()
     client._process = Process(old_stream)
@@ -728,24 +791,24 @@ async def test_late_old_generation_frame_cannot_resolve_new_request(
     read_stdout = client._read_stdout
     if "generation" in inspect.signature(read_stdout).parameters:
         old_reader = asyncio.create_task(read_stdout(client._generation))
-        await reader_started.wait()
+        await asyncio.wait_for(reader_started.wait(), 10)
         client._generation += 1
     else:
         old_reader = asyncio.create_task(read_stdout())
-        await reader_started.wait()
+        await asyncio.wait_for(reader_started.wait(), 10)
 
     new_stream = asyncio.StreamReader()
     new_process = Process(new_stream)
     client._process = new_process
     request = asyncio.create_task(client._request("tools/call", {"name": "echo"}))
-    await new_process.stdin.drained.wait()
+    await asyncio.wait_for(new_process.stdin.drained.wait(), 10)
     old_stream.feed_data(
         json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}}).encode() + b"\n"
     )
     old_stream.feed_eof()
-    await old_reader
+    await asyncio.wait_for(old_reader, 10)
     assert not request.done()
 
     await client.close()
     with pytest.raises(stdio_module.MCPTransportError):
-        await request
+        await asyncio.wait_for(request, 10)
