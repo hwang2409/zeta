@@ -574,7 +574,7 @@ class StdioMCPClient(MCPClient):
         """Yield bounded frames with pending-at-arrival byte ownership."""
 
         generation = self._generation if generation is None else generation
-        envelope = MCPCallEnvelope(self._limits, self._spill_store)
+        envelope = MCPCallEnvelope(self._limits, self._spill_store, join_spill=True)
         frame = _Frame()
         self._active_accumulator = envelope
         try:
@@ -609,7 +609,7 @@ class StdioMCPClient(MCPClient):
                     yield frame
                     if generation != self._generation:
                         return
-                    envelope = MCPCallEnvelope(self._limits, self._spill_store)
+                    envelope = MCPCallEnvelope(self._limits, self._spill_store, join_spill=True)
                     frame = _Frame()
                     self._active_accumulator = envelope
             if frame.total_bytes and generation == self._generation:
