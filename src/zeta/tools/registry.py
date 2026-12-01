@@ -9,6 +9,7 @@ import asyncio
 import copy
 import importlib
 import inspect
+import logging
 import os
 import pkgutil
 import uuid
@@ -103,6 +104,8 @@ from ._validation import (
 )
 from ._web_clients import SessionWebClients
 from .approval_gate import ApprovalGate
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from ..runtime.project_registry_state import ProjectRegistryState
@@ -345,6 +348,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         self._mcp_owned: dict[str, tuple[object, int]] = {}
         self._mcp_hidden: set[str] = set()
         self._closed = False
+        self._spill_close: asyncio.Task[None] | None = None
         self.web_clients = SessionWebClients()
         self._cleanup_callbacks: list[Callable[[], Awaitable[None]]] = []
         self.skill_catalog = skill_catalog
@@ -897,7 +901,12 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
                 self.background_tasks.begin_shutdown(background_task_cause)
                 killed = await self.background_tasks.close()
             finally:
-                self.spills.close()
+                if self._spill_close is None:
+                    self.spills.seal_parent()
+                    self._spill_close = asyncio.create_task(asyncio.to_thread(self.spills.close))
+                    self._spill_close.add_done_callback(
+                        lambda done: None if done.cancelled() else done.exception()
+                    )
                 cwd_fd = self._cwd_fd
                 self._cwd_fd = None
                 if cwd_fd is not None:
@@ -916,6 +925,11 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
                     self._tools.pop(name, None)
                 self._mcp_owned.clear()
                 self._mcp_hidden.clear()
+                done, _ = await asyncio.wait({self._spill_close}, timeout=2.5)
+                if done:
+                    self._spill_close.result()
+                else:
+                    logger.warning("tool registry spill cleanup is still pending")
         return killed
 
     def add_cleanup(self, callback: Callable[[], Awaitable[None]]) -> None:

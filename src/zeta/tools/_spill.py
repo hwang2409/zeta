@@ -223,6 +223,7 @@ class SpillStore:
         self._directory_fd: int | None = None
         self._directory_identity: _SpillDirectory | None = None
         self._parent_fd: int | None = None
+        self._parent_lock = threading.Lock()
         self._temporary_root: Path | None = None
         if session_dir is None:
             root = Path(tempfile.gettempdir()) / f"zeta-tool-spill-{uuid.uuid4().hex}"
@@ -548,7 +549,13 @@ class SpillStore:
         artifact_name = _safe_component(artifact, "artifact")
         return f"{tool_name}-{call_name}-{artifact_name}-{uuid.uuid4().hex}.txt"
 
+    def seal_parent(self) -> None:
+        """Stop borrowing the session fd before the session store can close."""
+        with self._parent_lock:
+            self._parent_fd = None
+
     def close(self) -> None:
+        self.seal_parent()
         with self._lock:
             if self._closed:
                 return
@@ -559,7 +566,6 @@ class SpillStore:
             if self._directory_fd is not None:
                 os.close(self._directory_fd)
                 self._directory_fd = None
-            self._parent_fd = None
             if self._temporary_root is not None:
                 shutil.rmtree(self._temporary_root, ignore_errors=True)
                 if self._directory_identity is not None and not self.root.exists():
@@ -579,11 +585,16 @@ class SpillStore:
             raise RuntimeError("spill store is closed")
         if self._directory_fd is not None:
             return self._directory_fd
-        if self._parent_fd is not None:
-            with child_directory(
-                self._parent_fd, SPILL_DIRECTORY, create=True
-            ) as spill_fd:
-                self._directory_fd = os.dup(spill_fd)
+        if self._temporary_root is None:
+            with self._parent_lock:
+                if self._parent_fd is None:
+                    raise RuntimeError("spill store is closed")
+                parent_fd = os.dup(self._parent_fd)
+            try:
+                with child_directory(parent_fd, SPILL_DIRECTORY, create=True) as spill_fd:
+                    self._directory_fd = os.dup(spill_fd)
+            finally:
+                os.close(parent_fd)
         else:
             os.mkdir(self.root, mode=0o700)
             os.chmod(self.root, 0o700)

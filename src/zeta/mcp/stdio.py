@@ -107,7 +107,7 @@ async def _append_frame_part(
 
 
 _Outcome = Literal[
-    "limit", "quota", "deadline", "restart", "canceled", "transport", "closed"
+    "limit", "quota", "deadline", "restart", "canceled", "transport"
 ]
 
 
@@ -163,7 +163,6 @@ class _Generation:
     log: RotatingStderrLog | None = None
     reader: asyncio.Task[None] | None = None
     stderr: asyncio.Task[None] | None = None
-    envelope: MCPCallEnvelope | None = None
     write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     protocol_version: str | None = None
     capabilities: dict[str, object] | None = None
@@ -488,12 +487,14 @@ class StdioMCPClient(MCPClient):
         response = asyncio.get_running_loop().create_future()
         response.add_done_callback(_observe)
         g.pending[request_id] = _PendingCall(response, asyncio.current_task(), abort_signal)
-        request = {
-            "jsonrpc": "2.0", "id": request_id, "method": method,
-            "params": traced_params(method, params, request_id, g.protocol_version),
-        }
-        abort = asyncio.create_task(abort_signal.wait()) if abort_signal is not None else None
+        abort = None
         try:
+            request = {
+                "jsonrpc": "2.0", "id": request_id, "method": method,
+                "params": traced_params(method, params, request_id, g.protocol_version),
+            }
+            if abort_signal is not None:
+                abort = asyncio.create_task(abort_signal.wait())
             try:
                 if abort_signal is None or not abort_signal.is_set():
                     await self._send(g, request, abort, abort_signal)
@@ -519,6 +520,8 @@ class StdioMCPClient(MCPClient):
             if abort is not None:
                 abort.cancel()
                 abort.add_done_callback(_observe)
+            if not response.done():
+                response.cancel()
             g.pending.pop(request_id, None)
 
     def _abort(self, g: _Generation, request_id: int) -> None:
@@ -663,7 +666,7 @@ class StdioMCPClient(MCPClient):
 
     async def _read_messages(self, stream: asyncio.StreamReader, g: _Generation) -> AsyncIterator[_Frame]:
         """Yield bounded frames with pending-at-arrival byte ownership."""
-        envelope = g.envelope = MCPCallEnvelope(self._limits, self._spill_store)
+        envelope = MCPCallEnvelope(self._limits, self._spill_store)
         frame = _Frame()
         try:
             while not g.stopping.done():
@@ -699,14 +702,17 @@ class StdioMCPClient(MCPClient):
                         self._stop(g, MCPTransportError("MCP stdio call exceeded its response limit"),
                                    default="restart", affected=overflow, outcome="limit")
                         return
-                    if eof and isinstance(frame.value, _MalformedMessage):
-                        self._fail_pending(g, _StoppedProtocol(str(frame.value.error)))
+                    if eof:
+                        if isinstance(frame.value, _MalformedMessage):
+                            self._fail_pending(g, _StoppedProtocol(str(frame.value.error)))
+                        else:
+                            yield frame  # deliver the last reply before settling unanswered calls
                         break
                     await envelope.close()
                     if g.stopping.done():
                         return
                     yield frame
-                    envelope = g.envelope = MCPCallEnvelope(self._limits, self._spill_store)
+                    envelope = MCPCallEnvelope(self._limits, self._spill_store)
                     frame = _Frame()
                 if eof:
                     break
@@ -718,10 +724,7 @@ class StdioMCPClient(MCPClient):
         finally:
             if not g.stopping.done():
                 self._stop(g, MCPTransportError(f"MCP stdio server exited with code {g.process.returncode}"))
-            try:
-                await envelope.close()
-            finally:
-                g.envelope = None
+            await envelope.close()
 
     async def _drain_stderr(self, g: _Generation) -> None:
         try:

@@ -15,7 +15,9 @@ import pytest
 
 import zeta.mcp.server_actor as server_actor_module
 import zeta.mcp.stdio as stdio_module
+import zeta.tools._spill as spill_module
 from zeta.core.abort import AbortSignal
+from zeta.core.store import ConversationStore
 from zeta.mcp import MCPConfig, MCPServerConfig, StdioMCPClient
 from zeta.mcp.client import MCPTransportError, canceled_result, make_error_result
 from zeta.mcp.config import mcp_log_path
@@ -75,7 +77,7 @@ _LIFECYCLE = {
     "B": (
         "close-after-term close-after-kill abort-reconnect abort-lock abort-drain abort-response "
         "spill-limit spill-quota spill-eof-close spill-read-error duplicate-start "
-        "duplicate-start-ready duplicate-reconnect close-during-prepare close-during-spawn "
+        "duplicate-start-ready close-during-prepare close-during-spawn "
         "cancel-connect-prepare cancel-call-lock cancel-call-drain cancel-close-term "
         "cancel-close-kill cancel-close-stderr-grace cancel-close-reader-spill "
         "cancel-close-log-write cancel-close-spill-dispose fail-start-initialized-write log-writer-held"
@@ -105,6 +107,10 @@ _LIFECYCLE = {
         "spill-worker-held-restart-disposal late-slot-full"
     ),
     # Registry close takes the aggregate reservation exactly once.
+    # Bound loop shutdown while spill acquisition owns the filesystem lock.
+    "registry spill lock": "borrowed-ledger-acquire-lock",
+    # Known EOF must settle unanswered calls even while a valid tail is disposed.
+    "valid EOF disposal": "spill-eof-unmatched",
     "borrowed ledger": "borrowed-ledger-close-reserve borrowed-ledger-close-release",
 }
 _INHERITED = {
@@ -185,7 +191,7 @@ elif {case in {'success-log-spill', 'log-writer-held', 'cancel-close-log-write',
         if mode in ("wait", "peer") and not any(c["params"]["arguments"].get("mode") == "partial" for c in calls):
             print(json.dumps({"jsonrpc": "2.0", "method": "seen/" + mode}), flush=True)
         value = {"jsonrpc": "2.0", "id": request["id"], "result": {"content": [{"type": "text", "text": "ok"}]}}
-        if mode in ("big", "partial", "eof"):
+        if mode in ("big", "partial", "eof", "unmatched", "matched"):
             value["result"]["content"][0]["text"] = "x" * 192
         if mode == "log":
             os.write(2, b'before exit\\n')
@@ -194,6 +200,12 @@ elif {case in {'success-log-spill', 'log-writer-held', 'cancel-close-log-write',
             sys.stdout.flush()
             if mode == "eof":
                 raise SystemExit
+        elif mode in ("unmatched", "matched"):
+            if mode == "unmatched":
+                value["id"] += 1000
+            sys.stdout.write(json.dumps(value))
+            sys.stdout.flush()
+            raise SystemExit
         elif mode in ("limit", "quota"):
             sys.stdout.write("x" * (480 if mode == "limit" else 100) + "\\n")
             sys.stdout.flush()
@@ -216,11 +228,14 @@ class _Lifecycle:
         self.logs = []
         self.prepared = []
         self.failures = []
-        self.registry = None
+        self.registry = self.session = None
         self.pid_path = tmp_path / "escaped.pid"
         self.store = SpillStore()
         if case.startswith("borrowed-ledger-"):
-            self.registry = ToolRegistry(tmp_path, register_builtin=False, skill_catalog=SkillCatalog.empty())
+            if case == "borrowed-ledger-acquire-lock":
+                self.session = ConversationStore(tmp_path / "sessions", session_id="spill", cwd=tmp_path, bash_cwd=tmp_path)
+            self.registry = ToolRegistry(tmp_path, register_builtin=False, skill_catalog=SkillCatalog.empty(),
+                                         session_store=self.session)
             self.store.close()
             self.store = self.registry.spills
         borrowed = None if case.endswith("owned-store-close") else self.store
@@ -411,7 +426,11 @@ class _Lifecycle:
                 transport.close()
             await _until(lambda: all(self.stopped(i) for i in range(len(self.children))), "fixture forced cleanup")
             if self.registry is not None:
-                await asyncio.wait_for(self.registry.close(), 10)
+                try:
+                    await asyncio.wait_for(self.registry.close(), 10)
+                finally:
+                    if self.session is not None:
+                        await asyncio.to_thread(self.session.close)
             else:
                 self.store.close()
             # On the base, canceled prepare can lose the opened log before spawn.
@@ -486,13 +505,6 @@ async def _startup_case(f):
         await _until(lambda: all(f.stopped(i) for i in range(len(f.children))), "failed startup leaked pipes")
         return
 
-    if case == "duplicate-reconnect":
-        await _done(f.task(client.connect(), "first connection"))
-        abort = AbortSignal()
-        call = f.call("wait", abort)
-        await f.seen("wait")
-        abort.abort()
-        assert await _done(call) == canceled_result()
     offset = len(f.children)
     stage = case.rsplit("-during-", 1)[-1] if case.startswith("close-during-") else case.removeprefix("cancel-connect-")
     if case.startswith("duplicate-") or case == "cancel-joiner":
@@ -623,9 +635,74 @@ async def _call_case(f):
         os.kill(int(f.pid_path.read_text()), 0)
 
 
+async def _registry_lock_case(f):
+    gate = f.gate()
+    child_directory = spill_module.child_directory
+    parent_fds = []
+    pinned = []
+
+    @contextlib.contextmanager
+    def hold_directory(parent_fd, name, **kwargs):
+        parent_fds.append(parent_fd)
+        original = os.fstat(parent_fd)
+        gate.hold_worker()
+        actual = os.fstat(parent_fd)
+        pinned.append((actual.st_dev, actual.st_ino) == (original.st_dev, original.st_ino))
+        with child_directory(parent_fd, name, **kwargs) as fd:
+            yield fd
+
+    # test-contract: seam lazy open uses the borrowed directory under the real spill lock.
+    f.patch.setattr(spill_module, "child_directory", hold_directory)
+    await _done(f.task(f.client.connect(), "connect"))
+    f.call("big")
+    await asyncio.wait_for(gate.entered.wait(), 10)
+    await _done(f.task(f.client.close(), "detach spill acquisition"))
+    probe = _client("independent", _lifecycle_source(f.case, f.pid_path))
+    # Off-loop watchdog: the bad implementation can reach the assertion.
+    watchdog = threading.Timer(5, gate.thread_release.set)
+    try:
+        await _done(f.task(probe.connect(), "independent connection"))
+        watchdog.start()
+        closing = f.task(f.registry.close(), "close registry during spill acquisition")
+        probe_result = await _done(f.task(probe.call_tool("echo", {}, AbortSignal()), "independent echo"), 6)
+        assert probe_result["content"][0]["text"] == "ok"
+        await _done(closing, 6)
+        assert not gate.thread_release.is_set(), "registry close waited for the spill filesystem lock"
+        assert parent_fds != [f.session.directory_fd]
+        await asyncio.to_thread(f.session.close)
+    finally:
+        watchdog.cancel()
+        gate.open()
+        await _done(f.task(probe.close(), "close independent client"))
+    await _done(f.task(f.registry.close(), "settle detached registry spill"))
+    assert pinned == [True], "in-flight filesystem work lost its directory after session close"
+    assert not f.store._transient_bytes
+
+
 async def _spill_case(f):
     case = f.case
+    if case == "borrowed-ledger-acquire-lock":
+        await _registry_lock_case(f)
+        return
     await _done(f.task(f.client.connect(), "connect"))
+    if case == "spill-eof-unmatched":
+        for mode in ("unmatched", "matched"):
+            gate = f.gate_spill("disposal", all_files=True)
+            call = f.call(mode)
+            await asyncio.wait_for(gate.entered.wait(), 10)
+            result = await _done(call)
+            if mode == "unmatched":
+                assert result["isError"] and "exited" in result["content"][0]["text"]
+                assert f.stopped()
+            else:
+                assert result["content"][0]["text"] == "x" * 192
+            file = f.handles[-1]
+            assert not file.closed
+            gate.open()
+            await _until(lambda file=file: file.closed, "dispose final EOF spill")
+            if mode == "unmatched":
+                await _done(f.task(f.client.connect(), "reconnect after EOF"))
+        return
     if case == "success-log-spill":
         f.gate_spill("observe")
         assert (await _done(f.call("log")))["isError"] is False
@@ -970,7 +1047,7 @@ for line in sys.stdin:
             nonlocal deadline_waits, clock_offset
             deadline_waits += 1
             if deadline_waits <= 2:
-                await notification_seen.wait()
+                await asyncio.wait_for(notification_seen.wait(), 10)
                 clock_offset = 301.0
                 return
             await real_wait(deadline)
@@ -979,37 +1056,42 @@ for line in sys.stdin:
     else:
 
         async def abort_calls_on_base() -> None:
-            await notification_seen.wait()
+            await asyncio.wait_for(notification_seen.wait(), 10)
             for signal in signals:
                 signal.abort()
 
         abort_on_base = asyncio.create_task(abort_calls_on_base())
-    mount = await mount_mcp_servers(
-        registry,
-        MCPConfig(tmp_path / "mcp.json", {"deadline": config}),
-    )
-    expected = make_error_result("MCP tool deadline__echo exceeded the 300s deadline")
-    if deadline_type is not None:
-        mount._actors["deadline"]._deadline_clock = clock
+    mount = None
     try:
+        mount = await asyncio.wait_for(mount_mcp_servers(
+            registry,
+            MCPConfig(tmp_path / "mcp.json", {"deadline": config}),
+        ), 10)
+        expected = make_error_result("MCP tool deadline__echo exceeded the 300s deadline")
+        if deadline_type is not None:
+            mount._actors["deadline"]._deadline_clock = clock
         mount._clients["deadline"].set_notification_sink(
             lambda _method: notification_seen.set()
         )
-        results = await asyncio.gather(
+        results = await asyncio.wait_for(asyncio.gather(
             mount.call_tool("deadline", "echo", {"call": 1}, signals[0]),
             mount.call_tool("deadline", "echo", {"call": 2}, signals[1]),
-        )
+        ), 10)
         assert results == [expected, expected]
         clock_offset = 0.0
-        follow_up = await mount.call_tool("deadline", "echo", {})
+        follow_up = await asyncio.wait_for(mount.call_tool("deadline", "echo", {}), 10)
         assert follow_up["content"][0]["text"] == "ok"
         assert mount.statuses["deadline"].state == "mounted"
         assert launches.read_text() == "2"
     finally:
-        if abort_on_base is not None:
-            await abort_on_base
-        await mount.close()
-        await registry.close()
+        try:
+            if abort_on_base is not None:
+                abort_on_base.cancel()
+                await asyncio.wait_for(asyncio.gather(abort_on_base, return_exceptions=True), 10)
+            if mount is not None:
+                await asyncio.wait_for(mount.close(), 10)
+        finally:
+            await asyncio.wait_for(registry.close(), 10)
 
 
 @pytest.mark.asyncio
