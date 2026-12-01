@@ -126,6 +126,7 @@ from zeta.server.approval_lifecycle import (
     approval_display_fields,
 )
 from zeta.server.approval_settlement.approval_grants import GrantPublication
+from zeta.server.approval_settlement.owner import queue_traceback
 from zeta.server.connections import EVENT_FEATURES, Admission
 from zeta.server.control import NotificationPresentation, ServeControl
 from zeta.server.event_contract import (
@@ -3239,19 +3240,23 @@ async def test_resolve_approval_writes_through_detached_writer(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("owner_filtered", "block_reply", "reuse_error", "drop_reply", "grant_failure"),
+    ("request_filtered", "owner_filtered", "block_reply", "reuse_error", "drop_reply", "grant_failure"),
     [
-        (False, True, False, False, False),
-        (False, True, False, False, True),
-        (True, False, False, False, False),
-        (False, False, True, False, False),
-        (True, True, True, False, False),
-        (False, True, False, True, False),
+        (False, False, True, False, False, False),
+        (False, False, True, False, False, True),
+        (False, True, False, False, False, False),
+        (False, False, False, True, False, False),
+        (False, True, True, True, False, False),
+        (False, False, True, False, True, False),
+        # Filtering is not logging: a filtered request logger leaves the owner to report.
+        (True, False, True, False, False, False),
+        (True, True, False, False, False, False),
     ],
 )
 async def test_settlement_traceback_handoff(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
-    owner_filtered: bool, block_reply: bool, reuse_error: bool, drop_reply: bool, grant_failure: bool,
+    request_filtered: bool, owner_filtered: bool, block_reply: bool, reuse_error: bool,
+    drop_reply: bool, grant_failure: bool,
 ) -> None:
     error = OSError("private-test-error") if grant_failure else ConversationIntegrityError("private-test-error")
     call = ToolCall("call-1", "read", {"path": str(tmp_path / "input")})
@@ -3264,7 +3269,9 @@ async def test_settlement_traceback_handoff(
     reader, writer = await _ready(server)
     caplog.set_level(logging.CRITICAL if owner_filtered else logging.ERROR,
                      logger="zeta.server.approval_settlement.owner")
-    caplog.set_level(logging.ERROR, logger="zeta.server.server")
+    caplog.set_level(logging.CRITICAL if request_filtered else logging.ERROR, logger="zeta.server.server")
+    caplog.set_level(logging.ERROR, logger="tests.settlement_flush")
+    flushed = asyncio.Event()
     entered, release = asyncio.Event(), asyncio.Event()
     if not block_reply:
         release.set()
@@ -3288,7 +3295,9 @@ async def test_settlement_traceback_handoff(
         return written
 
     def observe(record: logging.LogRecord) -> bool:
-        if record.exc_info and record.name in {
+        if record.name == "tests.settlement_flush":
+            loop.call_soon_threadsafe(flushed.set)
+        elif record.exc_info and record.name in {
             "zeta.server.server", "zeta.server.approval_settlement.owner",
         }:
             records.append((record, replied.copy()))
@@ -3332,7 +3341,8 @@ async def test_settlement_traceback_handoff(
                     "jsonrpc": "2.0", "id": 4,
                     "error": {"code": -32000, "message": message},
                 }
-            await await_or_fail(observed.get(), what="approval traceback")
+            if not (request_filtered and owner_filtered):
+                await await_or_fail(observed.get(), what="approval traceback")
         if reuse_error:
             control = server.controllers.attached().control
             monkeypatch.setattr(control, "pending_approvals", fail_resolution)
@@ -3342,14 +3352,30 @@ async def test_settlement_traceback_handoff(
             }
             release_sink.set()
             await await_or_fail(observed.get(), what="independent status traceback")
-        expected_replies = [set()] if drop_reply else [{4}, {4, 5}] if reuse_error else [{4}]
+        # Close drains settlement tasks; the flush record follows every queued traceback.
+        await await_or_fail(server.close(), what="serve close")
+        queue_traceback(logging.getLogger("tests.settlement_flush"), "flush",
+                        exc_info=(Exception, Exception("flush"), None))
+        await await_or_fail(flushed.wait(), what="flush settlement log worker")
+        expected_replies = (
+            [] if request_filtered and owner_filtered
+            else [set()] if drop_reply
+            else [{4}, {4, 5}] if reuse_error
+            else [{4}]
+        )
+        owner_reports = drop_reply or request_filtered
         expected_logger = (
-            "zeta.server.approval_settlement.owner" if drop_reply else "zeta.server.server"
+            "zeta.server.approval_settlement.owner" if owner_reports else "zeta.server.server"
         )
         assert [seen for _, seen in records] == expected_replies
         assert all(record.name == expected_logger for record, _ in records)
         assert all(record.thread != loop_thread for record, _ in records)
-        assert all("private-test-error" not in str(record.exc_info[1]) for record, _ in records)
+        # Request records omit the message; owner records keep the settled exception and chain.
+        assert all(
+            (record.exc_info[1] is error) if owner_reports
+            else "private-test-error" not in str(record.exc_info[1])
+            for record, _ in records
+        )
     finally:
         release.set()
         release_sink.set()

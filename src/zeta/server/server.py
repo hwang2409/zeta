@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, TracebackType
 from typing import Any
 
 from ..config.settings import load_settings
@@ -39,7 +39,7 @@ from . import (
 from . import control as control_module
 from .accounts import AccountOperations
 from .approval_settlement import RequestSettlement, request_settlement
-from .approval_settlement.owner import queue_traceback
+from .approval_settlement.owner import ExcInfo, queue_traceback
 from .connections import Admission, ConnectionRegistry
 from .control import (
     NotificationPresentation,
@@ -80,6 +80,12 @@ from .transport import TcpDiscovery, WebSocketServer, token_matches
 from .turn_context import PendingTurnContexts
 
 logger = logging.getLogger(__name__)
+
+
+def _redacted(error: Exception, traceback: TracebackType | None) -> ExcInfo:
+    """Request logs keep the stack and type, not messages, chains, or payloads."""
+    return (Exception, Exception(type(error).__name__), traceback)
+
 
 # A GC finalizer only queues a lease release; an idle serve must still run it,
 # or another process stays refused the session until serve's next lease call.
@@ -1009,15 +1015,18 @@ class _Client:
         message = "serve request failed: %s id=%r"
         if (failure := settlement.failure) is not None:
             assert failure.request_disposition is not None
-            failure.request_disposition.set_result(True)
-            queue_traceback(logger, message, method, request_id,
-                            error=failure.error, traceback=failure.traceback)
+            # Filtering is not logging: a filtered request logger leaves the owner to report.
+            emits = logger.isEnabledFor(logging.ERROR)
+            failure.request_disposition.set_result(emits)
+            if emits:
+                queue_traceback(logger, message, method, request_id,
+                                exc_info=_redacted(failure.error, failure.traceback))
         elif internal is not None and logger.isEnabledFor(logging.ERROR):
             suppressed = self.server._take_log_window(message)
             if suppressed is not None:
                 queue_traceback(logger, message + " (suppressed %d since last error)",
                                 method, request_id, suppressed,
-                                error=internal, traceback=internal.__traceback__)
+                                exc_info=_redacted(internal, internal.__traceback__))
 
     @contextlib.contextmanager
     def _traced(self, request: dict[str, Any]) -> Iterator[None]:

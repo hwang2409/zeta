@@ -32,10 +32,12 @@ def _write_tracebacks() -> None:
             del write
 
 
+ExcInfo = tuple[type[BaseException], BaseException, TracebackType | None]
+
+
 def queue_traceback(
     target: logging.Logger, message: str, *args: object,
-    error: BaseException, traceback: TracebackType | None,
-    extra: dict[str, object] | None = None,
+    exc_info: ExcInfo, extra: dict[str, object] | None = None,
 ) -> None:
     """Keep synchronous log handlers off the serve loop and its shutdown path."""
     if not target.isEnabledFor(logging.ERROR):
@@ -47,8 +49,6 @@ def queue_traceback(
                 worker = threading.Thread(target=_write_tracebacks, name="zeta-serve-log", daemon=True)
                 worker.start()
                 _log_worker = worker
-    # Do not include exception messages, chains, or request payloads.
-    exc_info = (Exception, Exception(type(error).__name__), traceback)
     _log_queue.put(partial(target.error, message, *args, exc_info=exc_info, extra=extra))
 
 
@@ -81,8 +81,8 @@ class TaskOwner:
             return
         report = partial(
             queue_traceback, logger, "approval settlement task failed",
-            error=error, traceback=error.__traceback__,
-            extra={"approval_key": key, "kind": kind},
+            exc_info=(type(error), error, error.__traceback__),
+            extra={"approval_key": key, "cause": repr(error), "kind": kind},
         )
         if disposition is None:
             report()
