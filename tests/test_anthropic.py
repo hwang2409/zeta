@@ -1141,7 +1141,7 @@ async def test_401_refresh_then_retryable_failure_uses_retry_budget(
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=SSE, request=request)
         return httpx.Response(status_code, json={"error": {"message": "busy"}}, request=request)
 
-    async def refresh_token(client: httpx.AsyncClient, *, refresh_borrow: object) -> str:
+    async def refresh_token(client: httpx.AsyncClient) -> str:
         refreshes.append(client)
         return "fresh-access"
 

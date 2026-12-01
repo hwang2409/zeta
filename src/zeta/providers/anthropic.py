@@ -583,11 +583,6 @@ class AnthropicBackend(CompletionBackend):
         return outcome
 
     async def _refresh_token(self) -> str:
-        if isinstance(self.token_store, AccountCredentials):
-            async with self._lease.borrow("token refresh") as client:
-                return await self.token_store.refresh_token(
-                    client, refresh_borrow=self._lease.borrow("OAuth refresh")
-                )
         return await self._lease.refresh(self.token_store.refresh_token)
 
     async def _complete_once(
@@ -623,12 +618,10 @@ class AnthropicBackend(CompletionBackend):
         primary_exception: BaseException | None = None
         try:
             if token is None:
-                if isinstance(self.token_store, AccountCredentials) and not probe:
-                    token = await self.token_store.access_token(
-                        client, refresh_borrow=self._lease.borrow("OAuth refresh")
-                    )
-                else:
+                if probe:
                     token = await self.token_store.access_token(client)
+                else:
+                    token = await self._lease.turn_token(self.token_store.access_token)
             payload = {
                 "model": self.model, "messages": [{"role": "user", "content": "x"}],
                 "max_tokens": 1, "stream": True,
