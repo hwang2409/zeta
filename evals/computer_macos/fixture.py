@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs
 
-SAFARI = "com.apple.Safari"
+BROWSER = "com.google.chrome.for.testing"
 TEXTEDIT = "com.apple.TextEdit"
 FINDER = "com.apple.finder"
 
@@ -32,35 +32,35 @@ def button(label: str, value: str) -> str:
 
 
 TASKS = {
-    "safari-click": Task(SAFARI, "Click the blue Confirm button exactly once.",
+    "browser-click": Task(BROWSER, "Click the blue Confirm button exactly once.",
                          (button("Confirm", "confirm"),), {"target": ["confirm"]}),
-    "safari-choice": Task(SAFARI, "Choose Quartz, not Topaz.",
+    "browser-choice": Task(BROWSER, "Choose Quartz, not Topaz.",
                            (button("Topaz", "topaz") + button("Quartz", "quartz"),),
                            {"target": ["quartz"]}),
-    "safari-form": Task(
-        SAFARI, "Enter Mira Vale as the name, enter `orchid` as the code, and submit.",
+    "browser-form": Task(
+        BROWSER, "Enter Mira Vale as the name, enter `orchid` as the code, and submit.",
         (('<label>Name <input name="name"></label><label>Code <input name="code"></label>'
          '<button>Submit</button>'),), {"name": ["Mira Vale"], "code": ["orchid"]},
         typing=("Mira Vale", "orchid"),
     ),
-    "safari-dropdown": Task(
-        SAFARI, "Choose the Large size from the dropdown and submit.",
+    "browser-dropdown": Task(
+        BROWSER, "Choose the Large size from the dropdown and submit.",
         (('<label>Size <select name="size"><option>Small</option><option>Medium</option>'
          '<option>Large</option></select></label><button>Submit</button>'),), {"size": ["Large"]},
     ),
-    "safari-scroll": Task(
-        SAFARI, "Scroll down to Lantern 24 and select it once.",
+    "browser-scroll": Task(
+        BROWSER, "Scroll down to Lantern 24 and select it once.",
         (''.join(f'<p class="item">{button(f"Lantern {i}", str(i))}</p>' for i in range(1, 31)),),
         {"target": ["24"]},
     ),
-    "safari-navigate": Task(
-        SAFARI, "Open Inventory, then the West wing, then reserve Bay Three.",
+    "browser-navigate": Task(
+        BROWSER, "Open Inventory, then the West wing, then reserve Bay Three.",
         ('<a href="1">Inventory</a>', '<a href="2">West wing</a>',
          button("Reserve Bay Two", "two") + button("Reserve Bay Three", "three")),
         {"target": ["three"]},
     ),
-    "safari-wait": Task(
-        SAFARI, "Click Load, wait for the records to appear, then confirm the Cedar record.",
+    "browser-wait": Task(
+        BROWSER, "Click Load, wait for the records to appear, then confirm the Cedar record.",
         ('<button type="button" id="load">Load</button><div id="records" hidden>'
          + button("Confirm Maple", "maple") + button("Confirm Cedar", "cedar")
          + '</div><script>load.onclick=()=>{load.disabled=true;load.textContent="Loading…";'
@@ -132,6 +132,7 @@ class WebFixture(HTTPServer):
         self.url = f"http://127.0.0.1:{self.server_port}{self.prefix}"
         self.submissions: list[tuple[int, dict[str, list[str]]]] = []
         self.visited: set[int] = set()
+        self.requests: list[dict] = []
 
     def grade(self) -> str | None:
         final = len(self.task.pages) - 1
@@ -176,12 +177,27 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         page = self._page()
         length = self.headers.get("Content-Length", "")
-        if page is None or not length.isdecimal() or not 0 < int(length) <= 4096:
+        if not length.isascii() or not length.isdecimal() or len(length) > 4 or not 0 < int(length) <= 4096:
             self.send_error(400)
             return
-        fields = parse_qs(self.rfile.read(int(length)).decode("ascii", errors="replace"), keep_blank_values=True)
-        self.server.submissions.append((page, fields))
+        self.fields = parse_qs(self.rfile.read(int(length)).decode("ascii", errors="replace"), keep_blank_values=True)
+        if page is None:
+            self.send_error(400)
+            return
+        self.server.submissions.append((page, self.fields))
         self._html("<p>Submission recorded.</p>")
+
+    def handle_one_request(self) -> None:
+        self.fields: dict[str, list[str]] = {}
+        self.command = self.path = None
+        try:
+            super().handle_one_request()
+        finally:
+            if self.command is not None and self.path is not None:
+                path = self.path
+                if path.startswith(self.server.prefix):
+                    path = "/" + path.removeprefix(self.server.prefix)
+                self.server.requests.append({"method": self.command, "path": path, "fields": self.fields})
 
     def log_message(self, *_args) -> None:
         pass

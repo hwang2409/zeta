@@ -9,6 +9,8 @@ final class EvalWindow {
     var claimedWindowID: CGWindowID { ownedKey?.id ?? 0 }
     private var claimFrame = CGRect.null
     private var ownedTextEdit: NSRunningApplication?
+    private var ownedBrowser: NSRunningApplication?
+    private let browser = "com.google.chrome.for.testing"
     private let textEdit = "com.apple.TextEdit"
     private var bundleID = ""
     private var fixtureTarget = ""
@@ -26,6 +28,7 @@ final class EvalWindow {
 
     private func process(_ bundle: String) throws -> NSRunningApplication? {
         if bundle == textEdit { return ownedTextEdit.flatMap { $0.isTerminated ? nil : $0 } }
+        if bundle == browser { return ownedBrowser.flatMap { $0.isTerminated ? nil : $0 } }
         let matches = NSRunningApplication.runningApplications(withBundleIdentifier: bundle)
         guard matches.count <= 1 else { throw refused("multiple instances of fixture app") }
         return matches.first
@@ -72,23 +75,38 @@ final class EvalWindow {
         return children.prefix(16).lazy.compactMap { self.webURL($0, depth: depth - 1) }.first
     }
 
-    private func matchesFixture(_ window: AXUIElement, cleanup: Bool = false) -> Bool {
-        if bundleID == "com.apple.Safari" {
-            func matchesURL(_ url: String?) -> Bool {
-                guard let url else { return false }
-                return cleanup && fixtureTarget.hasSuffix("/") ? url.hasPrefix(fixtureTarget) : url == fixtureTarget
-            }
-            return matchesURL(document(window)) || matchesURL(webURL(window, depth: 10))
-        }
+    private func matchesFixture(_ window: AXUIElement) -> Bool {
+        if bundleID == browser { return webURL(window, depth: 10) == fixtureTarget }
         if let doc = document(window) ?? locator(window), canonicalDocumentPath(doc) == fixtureTarget { return true }
         guard bundleID == "com.apple.finder", let proxy: AXUIElement = attr(window, "AXProxy"),
               let url = locator(proxy) else { return false }
         return canonicalDocumentPath(url) == fixtureTarget
     }
 
-    private func claim() throws -> [String: Any] {
+    private func claim(browserPID: pid_t?) throws -> [String: Any] {
         if ownedKey != nil { return ["claimed": true] }
         guard let before, !bundleID.isEmpty else { throw refused("fixture window was not prepared") }
+        if bundleID == browser {
+            guard let browserPID, browserPID > 1, !before.keys.contains(where: { $0.pid == browserPID }) else {
+                throw refused("invalid owned browser PID")
+            }
+            if let ownedBrowser {
+                guard ownedBrowser.processIdentifier == browserPID, !ownedBrowser.isTerminated else {
+                    throw refused("owned browser process changed or exited")
+                }
+            } else {
+                guard let app = NSRunningApplication(processIdentifier: browserPID) else { return ["claimed": false] }
+                var mib = [CTL_KERN, KERN_PROC, KERN_PROC_PID, browserPID]
+                var info = kinfo_proc()
+                var size = MemoryLayout<kinfo_proc>.size
+                guard app.bundleIdentifier == browser,
+                      sysctl(&mib, UInt32(mib.count), &info, &size, nil, 0) == 0,
+                      size == MemoryLayout<kinfo_proc>.size, info.kp_eproc.e_ppid == getppid() else {
+                    throw refused("browser is not a child of this harness")
+                }
+                ownedBrowser = app
+            }
+        }
         let metadata = try WindowIdentity.list(.optionAll)
         let windows = try windows(bundleID)
         let new = windows.compactMap { window -> (AXUIElement, WindowIdentity)? in
@@ -118,7 +136,8 @@ final class EvalWindow {
 
     private func snapshot(excluding: WindowIdentity.Key? = nil) throws -> [WindowIdentity.Key: WindowIdentity] {
         let pids = Set(NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-            .filter { $0.processIdentifier != ownedTextEdit?.processIdentifier }.map(\.processIdentifier))
+            .map(\.processIdentifier))
+            .subtracting([ownedTextEdit?.processIdentifier, ownedBrowser?.processIdentifier].compactMap { $0 })
         return WindowIdentity.snapshot(try WindowIdentity.list(.optionAll), pids: pids, excluding: excluding)
     }
 
@@ -163,25 +182,23 @@ final class EvalWindow {
     }
 
     private func launch(_ target: String) throws -> [String: Any] {
-        guard before != nil, (bundleID == "com.apple.Safari" ? target : canonicalDocumentPath(target)) == fixtureTarget else {
+        guard before != nil, (bundleID == browser ? target : canonicalDocumentPath(target)) == fixtureTarget else {
             throw refused("window launch target differs from the prepared fixture")
         }
         guard try verify(excludingClaim: false) == "unchanged" else { return ["window_check": "changed"] }
         if bundleID == textEdit { return try launchTextEdit(target) }
-        guard ["com.apple.Safari", "com.apple.finder"].contains(bundleID) else { throw refused("unsupported fixture app") }
+        if bundleID == browser { return ["launch": "isolated-browser"] }
+        guard bundleID == "com.apple.finder" else { throw refused("unsupported fixture app") }
         let address = NSAppleEventDescriptor(bundleIdentifier: bundleID)
         let permission = AEDeterminePermissionToAutomateTarget(address.aeDesc, typeWildCard, typeWildCard, false)
         if permission != noErr {
             if before?.isEmpty == true {
                 return try snapshot().isEmpty ? ["launch": "open"] : ["window_check": "changed"]
             }
-            let app = bundleID == "com.apple.Safari" ? "Safari" : "Finder"
-            return ["skip": "\(app) automation not granted and user \(app) windows open (OSStatus \(permission))"]
+            return ["skip": "Finder automation not granted and user Finder windows open (OSStatus \(permission))"]
         }
         let value = target.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-        let command = bundleID == "com.apple.Safari"
-            ? "make new document with properties {URL:\"\(value)\"}"
-            : "make new Finder window with properties {target:(POSIX file \"\(value)\" as alias)}"
+        let command = "make new Finder window with properties {target:(POSIX file \"\(value)\" as alias)}"
         let source = "with timeout of 3 seconds\n tell application id \"\(bundleID)\" to \(command)\n end timeout"
         try guardSafety()
         var error: NSDictionary?
@@ -309,6 +326,13 @@ final class EvalWindow {
     }
 
     func cleanup() throws -> Bool {
+        if bundleID == browser {
+            // The harness terminates and reaps its own child, even if this helper fails.
+            if let ownedBrowser, !ownedBrowser.isTerminated { return false }
+            claimed = nil
+            ownedBrowser = nil
+            return true
+        }
         if let app = ownedTextEdit {
             if !app.isTerminated {
                 app.forceTerminate()
@@ -332,7 +356,7 @@ final class EvalWindow {
         let keys = windows.map { (key: $0.1, fixture: false) }
         let index = try WindowIdentity.cleanupIndex(ownedKey, before: known, candidates: keys)
         let selected = try index ?? WindowIdentity.cleanupIndex(ownedKey, before: known, candidates: windows.map {
-            (key: $0.1, fixture: matchesFixture($0.0, cleanup: true))
+            (key: $0.1, fixture: matchesFixture($0.0))
         })
         guard let selected else {
             throw refused("could not resolve a newly opened window by claimed id or exact fixture location during cleanup")
@@ -375,18 +399,27 @@ final class EvalWindow {
                   let offsets = req["inset"] as? [Int], offsets.count == 2, offsets.allSatisfy({ $0 >= 0 })
             else { throw refused("invalid window confinement request") }
             bundleID = bundle
-            fixtureTarget = bundle == "com.apple.Safari" ? target : canonicalDocumentPath(target) ?? ""
+            if bundle == browser {
+                guard let url = URLComponents(string: target), url.scheme == "http", url.host == "127.0.0.1",
+                      let port = url.port, (1...65535).contains(port), url.user == nil, url.password == nil,
+                      url.query == nil, url.fragment == nil, url.path.hasSuffix("/") else {
+                    throw refused("browser fixture must be an HTTP loopback URL")
+                }
+                fixtureTarget = target
+            } else {
+                fixtureTarget = canonicalDocumentPath(target) ?? ""
+            }
             keys = Set(shortcuts)
             allowedText = Set(texts)
             inset = CGPoint(x: offsets[0], y: offsets[1])
             before = try snapshot()
-            // LaunchServices may reuse an existing Safari or Finder window.
+            // Finder is shared; the strict flag can also skip isolated launches.
             if req["require_no_windows"] as? Bool == true && before?.isEmpty == false {
                 return ["has_windows": true]
             }
             return ["has_windows": false]
         case "confine_claim":
-            do { return try claim() }
+            do { return try claim(browserPID: (req["pid"] as? Int).flatMap(pid_t.init(exactly:))) }
             catch let error as AXWindowsUnavailable where [AXError.cannotComplete, .noValue, .attributeUnsupported].contains(error.code) {
                 return ["claimed": false, "ax_error": error.code.rawValue]
             }

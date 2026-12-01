@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import signal
 import subprocess
 from pathlib import Path
@@ -9,7 +10,7 @@ from pathlib import Path
 from zeta.tools.computer.backend import ComputerError, ScreenState
 from zeta.tools.computer.mac import MacBackend
 
-from .fixture import FINDER, SAFARI, TEXTEDIT, Task
+from .fixture import BROWSER, FINDER, TEXTEDIT, Task
 
 
 class UnsafeDesktop(RuntimeError):
@@ -26,13 +27,13 @@ class SkipTask(RuntimeError):
 
 _NAV = {"tab", "shift+tab", "escape", "left", "right", "up", "down", "pageup", "pagedown", "home", "end"}
 _KEYS = {
-    SAFARI: _NAV | {"return", "space", "backspace"},
+    BROWSER: _NAV | {"return", "space", "backspace"},
     FINDER: _NAV | {"return", "backspace", "cmd+shift+n"},
     TEXTEDIT: _NAV | {"return", "delete", "backspace", "forwarddelete", "cmd+a", "cmd+s", "cmd+z", "cmd+shift+z"}
     | {f"{modifier}+{arrow}" for modifier in ("shift", "cmd", "cmd+shift", "option", "option+shift")
        for arrow in ("left", "right", "up", "down")},
 }
-_INSET = {SAFARI: [0, 115], FINDER: [182, 85], TEXTEDIT: [0, 35]}
+_INSET = {BROWSER: [0, 115], FINDER: [182, 85], TEXTEDIT: [0, 35]}
 _SYSTEM_DIALOGS = {
     "com.apple.SecurityAgent", "com.apple.LocalAuthentication.UIAgent", "com.apple.UserNotificationCenter",
     "com.apple.CoreServicesUIAgent",
@@ -47,6 +48,7 @@ class Desktop(MacBackend):
 
     def __init__(self, argv: list[str], *, require_no_windows: bool = False):
         self.require_no_windows = require_no_windows
+        self.browser: subprocess.Popen | None = None
         self.refused_shortcuts: list[str] = []
         super().__init__([*argv, "--confine-to-window"], preserve_on_cancel=True)
 
@@ -82,8 +84,28 @@ class Desktop(MacBackend):
             raise UnsafeDesktop("secure input is active; close the security prompt before running the eval")
         return state
 
+    def _start_browser(self, folder: Path, url: str) -> int:
+        relative = "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+        installs = Path.home() / ".zeta/scratch/cu-improve/browsers/chrome"
+        candidates = sorted(installs.glob(f"*/*/{relative}"), reverse=True)
+        override = os.environ.get("ZETA_EVAL_BROWSER")
+        executable = Path(override).expanduser() if override else next(iter(candidates), None)
+        if executable is None:
+            raise SkipTask("install Chrome for Testing (see the eval README)")
+        try:
+            self.browser = subprocess.Popen(
+                [str(executable.resolve()), f"--user-data-dir={folder.parent / 'chrome-profile'}",
+                 "--no-first-run", "--no-default-browser-check", "--new-window", "--use-mock-keychain",
+                 "--disable-background-networking", "--disable-sync", "--force-renderer-accessibility",
+                 "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "--no-proxy-server", url],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            raise UnsafeDesktop(f"could not start isolated Chrome for Testing: {exc}") from exc
+        return self.browser.pid
+
     async def open_window(self, task: Task, folder: Path, url: str) -> str:
-        target = url if task.app == SAFARI else str(folder / task.document) if task.document else str(folder)
+        target = url if task.app == BROWSER else str(folder / task.document) if task.document else str(folder)
         self.refused_shortcuts.clear()
         prepared = await self._call(
             "confine_prepare", bundle=task.app, fixture_target=target,
@@ -99,7 +121,11 @@ class Desktop(MacBackend):
             raise SkipTask(reason)
         method = launch["launch"]
         launch_detail = ""
-        if method == "open":
+        claim_args = {}
+        if method == "isolated-browser":
+            await self.preflight()
+            claim_args["pid"] = self._start_browser(folder, target)
+        elif method == "open":
             try:
                 opened = await asyncio.to_thread(subprocess.run, ["/usr/bin/open", "-b", task.app, target],
                                                  timeout=4, capture_output=True, text=True)
@@ -114,7 +140,9 @@ class Desktop(MacBackend):
         try:
             async with asyncio.timeout(5):
                 while True:
-                    claim = await self._call("confine_claim")
+                    if self.browser is not None and self.browser.poll() is not None:
+                        raise UnsafeDesktop(f"isolated browser exited before claim (status {self.browser.returncode})")
+                    claim = await self._call("confine_claim", **claim_args)
                     if claim["claimed"]:
                         if (await self._call("confine_verify", exclude_claim=True))["window_check"] != "unchanged":
                             raise UnsafeDesktop("pre-existing windows changed during fixture launch")
@@ -133,6 +161,17 @@ class Desktop(MacBackend):
             raise TaskSafetyStop(f"could not claim the opened fixture window by its identity and fixture location ({diagnostics}{detail})") from exc
 
     async def close_window(self) -> None:
+        if self.browser is not None:
+            self.browser.terminate()
+            try:
+                async with asyncio.timeout(2):
+                    while self.browser.poll() is None:
+                        await asyncio.sleep(0.05)
+            except TimeoutError:
+                self.browser.kill()
+                while self.browser.poll() is None:
+                    await asyncio.sleep(0.05)
+            self.browser = None
         if not self._started:
             return
         # This capability survives any failed input or kill-switch activation.
@@ -146,4 +185,6 @@ class Desktop(MacBackend):
         self._client.signal(signal.SIGUSR1)
 
     def force_stop(self) -> None:
+        if self.browser is not None:
+            self.browser.kill()
         self._client.kill()

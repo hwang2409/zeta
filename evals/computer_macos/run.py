@@ -16,7 +16,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from .fixture import FINDER, SAFARI, TASKS, TEXTEDIT, grade_files, seed, serve
+from .fixture import BROWSER, FINDER, TASKS, TEXTEDIT, grade_files, seed, serve
 from .results import SCHEMA, atomic_json, compare
 
 DEFAULT_PROVIDER = "codex"
@@ -28,7 +28,7 @@ SUITE_DOLLARS = 10
 ROOT = Path(__file__).resolve().parents[2]
 POLICY = (
     '[computer]\nenabled = true\nkill_switch = true\ndefault_app_access = "deny"\n'
-    '[computer.macos.bundle_ids]\n' + ''.join(f'"{app}" = "allow"\n' for app in (SAFARI, TEXTEDIT, FINDER))
+    '[computer.macos.bundle_ids]\n' + ''.join(f'"{app}" = "allow"\n' for app in (BROWSER, TEXTEDIT, FINDER))
 )
 
 
@@ -168,9 +168,11 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
     fixture = ExitStack()
     runtime = AsyncExitStack()
     setup = None
+    web = None
+    row["fixture_requests"] = []
 
     async def work():
-        nonlocal setup
+        nonlocal setup, web
         directory = fixture.enter_context(TemporaryDirectory(dir=workspace.parent, prefix="fixture-"))
         folder = Path(directory) / Path(directory).name
         seed(folder, task)
@@ -233,6 +235,8 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
         )
         errors.extend(storage_errors)
         interrupted |= storage_interrupted
+        if web is not None:
+            row["fixture_requests"] = list(web.requests)
         row["wall_seconds"] = round(time.monotonic() - start, 3)
         if errors:
             row["cleanup_error"] = "; ".join(errors)

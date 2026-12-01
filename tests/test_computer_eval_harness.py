@@ -7,7 +7,7 @@ from urllib.request import ProxyHandler, build_opener
 
 import pytest
 
-from evals.computer_macos.fixture import SAFARI, TASKS, grade_files, seed, serve
+from evals.computer_macos.fixture import BROWSER, TASKS, grade_files, seed, serve
 from evals.computer_macos.results import SCHEMA, atomic_json, compare
 from evals.computer_macos.run import (
     DEFAULT_MODEL,
@@ -28,7 +28,7 @@ def http(url, payload=None):
 
 
 def test_http_grader_requires_correct_page_sequence_and_exactly_one_submission():
-    with serve(TASKS["safari-navigate"]) as web:
+    with serve(TASKS["browser-navigate"]) as web:
         http(web.url + "2", b"target=three")
         assert web.grade() == "did not visit all fixture pages"
         for suffix in ("", "1", "2"):
@@ -74,12 +74,12 @@ def test_readme_commands_parse_and_comparison_handles_partial_results(tmp_path):
 
             parser().parse_args(shlex.split(command.removeprefix(prefix)))
     base, head = tmp_path / "base.json", tmp_path / "head.json"
-    trial = {"task": "safari-click", "trial": 1, "success": False, "wall_seconds": 3, "screenshots": 2,
+    trial = {"task": "browser-click", "trial": 1, "success": False, "wall_seconds": 3, "screenshots": 2,
                  "actions": {"left_click": 1}, "input_tokens": None, "output_tokens": None}
     atomic_json(base, {"schema": SCHEMA, "trials": [trial]})
     atomic_json(head, {"schema": SCHEMA, "trials": [dict(trial, success=True, input_tokens=55, output_tokens=5)]})
     table = compare(base, head)
-    assert "| safari-click | 0/1 (0%) → 1/1 (100%) | 3.0 → 3.0 | 1 → 1 | 2 → 2 | — → 60 |" in table
+    assert "| browser-click | 0/1 (0%) → 1/1 (100%) | 3.0 → 3.0 | 1 → 1 | 2 → 2 | — → 60 |" in table
     original = head.read_text()
     with pytest.raises(ValueError, match="Out of range"):
         atomic_json(head, {"bad": float("nan")})
@@ -138,12 +138,12 @@ async def test_trial_drives_real_loop_and_resets_on_success_or_cancel(tmp_path, 
         ScriptedTurn(tool_calls=[ToolCall("click", "computer", {"action": "left_click", "coordinate": [60, 60]})]),
         ScriptedTurn(content=[TextContent("done")], delay=4 if cancel else 0),
     ])
-    backend = Desktop(frontmost_bundle_id=SAFARI)
+    backend = Desktop(frontmost_bundle_id=BROWSER)
     workspace = tmp_path / "trial"
     workspace.mkdir()
     rows = []
     with eval_home(tmp_path) as home:
-        operation = run_trial("safari-click", 1, provider, backend, workspace, home, rows)
+        operation = run_trial("browser-click", 1, provider, backend, workspace, home, rows)
         if cancel:
             loop = asyncio.get_running_loop()
             current = asyncio.current_task()
@@ -165,6 +165,10 @@ async def test_trial_drives_real_loop_and_resets_on_success_or_cancel(tmp_path, 
             assert row["output_tokens"] == 20
             assert row["estimated_cost_usd"] > 0
             assert [schema["name"] for schema in provider.calls[0][1]] == ["computer"]
+    assert rows[0]["fixture_requests"] == [
+        {"method": "GET", "path": "/", "fields": {}},
+        {"method": "POST", "path": "/", "fields": {"target": ["confirm"]}},
+    ]
     assert backend.closed
     assert not backend.folder.exists()
     assert backend.stopped is cancel
@@ -174,15 +178,15 @@ async def test_trial_drives_real_loop_and_resets_on_success_or_cancel(tmp_path, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("locked", "secure_input", "frontmost", "missing", "reason"), [
-    (False, False, SAFARI, None, None),
-    (True, False, SAFARI, None, "screen is locked"),
-    (False, True, SAFARI, None, "secure input is active"),
+    (False, False, BROWSER, None, None),
+    (True, False, BROWSER, None, "screen is locked"),
+    (False, True, BROWSER, None, "secure input is active"),
     (False, False, "com.apple.UserNotificationCenter", None, "system dialog is frontmost"),
     (False, True, "com.apple.SecurityAgent", None, "system dialog is frontmost"),
     (False, False, "com.apple.CoreServicesUIAgent", None, "system dialog is frontmost"),
-    (False, False, SAFARI, "screen_recording", "screen_recording"),
-    (False, False, SAFARI, "accessibility", "accessibility"),
-    (False, False, SAFARI, "kill_switch", "kill_switch"),
+    (False, False, BROWSER, "screen_recording", "screen_recording"),
+    (False, False, BROWSER, "accessibility", "accessibility"),
+    (False, False, BROWSER, "kill_switch", "kill_switch"),
 ])
 async def test_preflight_only_checks_hello_and_state(monkeypatch, locked, secure_input, frontmost, missing, reason):
     from evals.computer_macos.reset import Desktop as GuardedDesktop
@@ -221,7 +225,7 @@ async def test_trial_abort_has_one_cleanup_budget(monkeypatch, tmp_path, stalls)
     from zeta.runtime.loop import AgentLoop
 
     blocked = asyncio.Event()
-    backend = Desktop(frontmost_bundle_id=SAFARI)
+    backend = Desktop(frontmost_bundle_id=BROWSER)
     if stalls == "runtime":
         real_close = AgentLoop.close
         reaped = asyncio.Event()
@@ -245,7 +249,7 @@ async def test_trial_abort_has_one_cleanup_budget(monkeypatch, tmp_path, stalls)
     rows = []
     provider = ScriptedProvider([ScriptedTurn(content=[TextContent("done")])])
     with eval_home(tmp_path) as home:
-        task = asyncio.create_task(run_trial("safari-click", 1, provider, backend, workspace, home, rows))
+        task = asyncio.create_task(run_trial("browser-click", 1, provider, backend, workspace, home, rows))
         try:
             await asyncio.wait_for(blocked.wait(), 10)
             task.cancel()
@@ -288,8 +292,82 @@ async def test_existing_windows_flag_and_post_launch_snapshot(monkeypatch, tmp_p
     monkeypatch.setattr(HelperClient, "request", request)
     desktop = GuardedDesktop(["unused-helper"], require_no_windows=strict)
     with pytest.raises(SkipTask if strict else UnsafeDesktop, match="close your" if strict else "windows changed"):
-        await desktop.open_window(TASKS["safari-click"], tmp_path, "http://127.0.0.1/fixture/")
+        await desktop.open_window(TASKS["finder-move-two"], tmp_path, "")
     assert commands == (["confine_prepare"] if strict else ["confine_prepare", "confine_launch", "confine_claim", "confine_verify"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refuse_claim", [False, True])
+async def test_browser_claim_and_cleanup_use_only_the_child(monkeypatch, tmp_path, refuse_claim):
+    from evals.computer_macos.reset import Desktop as GuardedDesktop
+    from evals.computer_macos.reset import TaskSafetyStop
+    from zeta.tools.computer.helper_client import HelperClient, HelperError
+
+    events = []
+    url = "http://127.0.0.1:12345/fixture/"
+
+    class Child:
+        pid = 31415
+        returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            events.append("terminate child")
+            self.returncode = -15
+
+    child = Child()
+
+    def launch(argv, **_kwargs):
+        assert argv[0] == str(tmp_path / "browser")
+        assert argv[1] == f"--user-data-dir={tmp_path / 'chrome-profile'}"
+        assert {"--no-first-run", "--no-default-browser-check"}.issubset(argv)
+        assert [arg for arg in argv[1:] if not arg.startswith("--")] == [url]
+        events.append("launch child")
+        return child
+
+    def request(_client, op, **args):
+        events.append(op)
+        if op == "hello":
+            return dict.fromkeys(("screen_recording", "accessibility", "kill_switch"), True)
+        if op == "state":
+            return {"locked": False, "secure_input": False, "frontmost_bundle_id": BROWSER}
+        if op == "confine_prepare":
+            assert args["bundle"] == BROWSER and args["fixture_target"] == url
+            return {"has_windows": False}
+        if op == "confine_launch":
+            return {"launch": "isolated-browser"}
+        if op == "confine_claim":
+            assert args == {"pid": child.pid}
+            if refuse_claim:
+                raise HelperError("not_permitted", "fixture window not owned")
+            return {"claimed": True}
+        if op == "confine_close":
+            assert child.poll() is not None
+            return {"closed": True}
+        assert op == "confine_verify"
+        return {"window_check": "unchanged"}
+
+    monkeypatch.setenv("ZETA_EVAL_BROWSER", str(tmp_path / "browser"))
+    monkeypatch.setattr("evals.computer_macos.reset.subprocess.Popen", launch)
+    monkeypatch.setattr(HelperClient, "start", lambda _client: None)
+    monkeypatch.setattr(HelperClient, "request", request)
+    desktop = GuardedDesktop(["unused-helper"])
+    task = TASKS["browser-click"]
+    try:
+        if refuse_claim:
+            with pytest.raises(TaskSafetyStop, match="fixture window not owned"):
+                await desktop.open_window(task, tmp_path / "fixture", url)
+        else:
+            assert await desktop.open_window(task, tmp_path / "fixture", url) == "isolated-browser"
+    finally:
+        await desktop.close_window()
+    assert events == [
+        "confine_prepare", "confine_launch", "hello", "state", "launch child", "confine_claim",
+        *([] if refuse_claim else ["confine_verify"]), "terminate child", "confine_close",
+    ]
+    assert await desktop.verify_windows() == "unchanged"
 
 
 @pytest.mark.asyncio
@@ -310,7 +388,7 @@ async def test_capture_safety_stop_resets_and_next_trial_preflights(tmp_path):
                 raise self.unsafe
             return await super().screenshot(display)
 
-    backend = CaptureOnce(frontmost_bundle_id=SAFARI)
+    backend = CaptureOnce(frontmost_bundle_id=BROWSER)
     workspace = tmp_path / "trial"
     workspace.mkdir()
     rows = []
@@ -321,7 +399,7 @@ async def test_capture_safety_stop_resets_and_next_trial_preflights(tmp_path):
                 ScriptedTurn(tool_calls=[ToolCall("click", "computer", {"action": "left_click", "coordinate": [60, 60]})]),
                 ScriptedTurn(content=[TextContent("done")]),
             ])
-            await asyncio.wait_for(run_trial("safari-click", trial, provider, backend, workspace, home, rows), 10)
+            await asyncio.wait_for(run_trial("browser-click", trial, provider, backend, workspace, home, rows), 10)
             assert not backend.folder.exists()
     assert rows[0]["failure_reason"] == "capture window identity lost"
     assert rows[0]["window_check"] == "unchanged"
@@ -340,7 +418,7 @@ async def test_helper_refusal_reaches_agent_tool_result(monkeypatch, tmp_path, c
 
     def request(_client, op, **args):
         if op == "state":
-            return {"locked": False, "secure_input": False, "frontmost_bundle_id": SAFARI}
+            return {"locked": False, "secure_input": False, "frontmost_bundle_id": BROWSER}
         assert op == "key"
         raise HelperError(code, "test refusal")
 
