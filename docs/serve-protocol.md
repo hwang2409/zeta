@@ -2051,6 +2051,12 @@ the committed message object with `role` and `content`.
 `is_error`, and optional result fields). `tool_output` carries the same
 `tool_call`, bounded `output`, and `data`.
 
+For `computer` tool results, `tool_end` projects a bounded `computer` object
+instead of raw action arguments or output. It can include `helper_diagnostic`
+for permission guidance or a helper failure, and `warning` instead of
+`kill_switch` when the helper cannot confirm that the keyboard shortcut is available.
+`tool_start` does not advertise an unverified shortcut.
+
 A successful `computer` `observe` call includes `ax_elements` (0–300) and
 `ax_partial` (boolean) in its `computer` state on `tool_end` and fidelity
 history. The count is the number of accessibility elements shown to the

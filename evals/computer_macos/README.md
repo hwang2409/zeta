@@ -1,23 +1,29 @@
-# macos computer-use phase 0 and pilot
+# macOS computer-use eval
 
-set `RUN` to a new directory under `~/.zeta/scratch/computer-use/runs/`. the pilot owns its fixture, Safari window, disposable home, and artifacts. do not start a second fixture.
-
-```sh
-RUN="$HOME/.zeta/scratch/computer-use/runs/$(date +%s)"
-mkdir -p "$RUN"
-uv run python -m evals.computer_macos.run phase0 --run-dir "$RUN"
-uv run python -m evals.computer_macos.run pilot --run-dir "$RUN" --trials 3
-uv run python -m evals.computer_macos.grade --run-dir "$RUN"
-uv run python -m evals.computer_macos.reset --run-dir "$RUN" --verify
-```
-
-before any pilot, and only once, run this no-input check. redact output before putting it in the report:
+run from a clean worktree of the revision under test. the suite drives the in-process zeta agent with only the computer tool. it grades 12 local tasks from Chrome for Testing fixture submissions or exact TextEdit/Finder file state.
 
 ```sh
-env ZETA_HOME="$RUN/zeta-home" ZETA_ACCOUNT_HOME="$HOME/.zeta" \
-  uv run zeta accounts status codex --refresh --json
+npx @puppeteer/browsers install chrome@stable --path "$HOME/.zeta/scratch/cu-improve/browsers"
+sh scripts/build-computer-helper.sh "$HOME/.zeta/scratch/cu-improve/helper"
+uv run python -m evals.computer_macos.run run --tasks browser-click --trials 1 --output "$HOME/.zeta/scratch/cu-improve/results/smoke.json"
+uv run python -m evals.computer_macos.run compare "$HOME/.zeta/scratch/cu-improve/results/smoke.json" "$HOME/.zeta/scratch/cu-improve/results/smoke.json"
 ```
 
-phase 0 does not call a provider and does not send input events. it records 20 screenshots and 100 cursor-position calls. stop on any screen-recording, accessibility, or other tcc prompt. all pilot failures still write a truthful atomic `pilot.json` and cleanup artifact. artifacts remain below `RUN`; do not commit them.
+omit `--tasks` for the full suite. use `run --help` for task ids and options. the default provider/model is `codex/gpt-5.6-luna`. the default helper path is the build location above; `ZETA_COMPUTER_HELPER` overrides it. results default to timestamped JSON under `~/.zeta/scratch/cu-improve/results/`. `compare BASE HEAD` shows per-task medians and suite totals; `—` means missing data. input counts include cached input. unreported usage or unknown pricing is null, not zero. screenshots and session transcripts are not included in the result.
 
-`pilot()` makes exactly three sequential `run_trial()` calls. each trial owns its fixture, browser state, backend, and independent zeta session. production uses the Codex `codex`/`gpt-5.6-luna` completion adapter and `MacBackend`; no-desktop tests inject a scripted completion adapter and fake computer backend into the same `AgentLoop.run_turn()` and tool dispatcher. there is no provider subprocess or headless event parser. `--trials 3` is the only accepted pilot value; the scripted test proves 3/3 trials, screenshots, clicks, fixture HTTP, grading, metrics, independent sessions, and observed cleanup without external action.
+## desktop requirements
+
+- use the unlocked console and leave the fixture app alone during the eval. `desktop.lock` prevents concurrent harness runs, not normal desktop use.
+- the helper needs existing Screen Recording and Accessibility grants and an enabled kill switch. preflight checks these, the screen lock, and frontmost system dialogs without capturing. never click a system prompt during a run; stop and ask the operator. Ctrl+Opt+Cmd+Esc kills helper input; Ctrl-C cancels and resets the fixture.
+- each browser trial starts a child Chrome for Testing process with a throwaway profile and one loopback fixture URL. `ZETA_EVAL_BROWSER` can select a specific installed Chrome for Testing executable. the helper claims only a fixture window in that child; cleanup terminates only that process. TextEdit also runs in a separate instance. Finder uses a new-window Apple Event only with an existing Automation grant, otherwise it uses LaunchServices only if Finder has no windows, or skips. `--require-no-existing-windows` makes the check strict for all three apps.
+- the helper compares pre-existing task-app window identities and bounds before opening the fixture, after claim, and after cleanup. no titles or URLs from existing windows appear in artifacts. browser rows include the local fixture's request log (method, path relative to the fixture root when matched, and submitted fields).
+- the harness uses a fresh temporary `ZETA_HOME` with the three app bundle ids allowlisted. it references accounts through `ZETA_ACCOUNT_HOME` without copying credentials. the helper checks ownership and pointer bounds before each event and captures only its claimed window. TextEdit edits disposable files in place; no task needs a file picker. this is not a VM or an OS sandbox; use an idle desktop.
+- exit 0 means all trials passed; 1 means some trials failed; 2 means the suite could not run or aborted. completed trial rows remain in the JSON when a suite aborts. do not run the baseline until approved; stop when a suite reaches the lane's time or spend limits.
+
+focused tests use a scripted provider and fake backend. they never touch the desktop:
+
+```sh
+sh scripts/test-pr.sh tests/test_computer_eval_harness.py
+```
+
+optional live safety check (not CI): `uv run python -m evals.computer_macos.selfcheck` opens two disposable TextEdit documents under the same desktop lock. it uses no model and never contacts a website.

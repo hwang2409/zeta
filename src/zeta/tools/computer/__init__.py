@@ -16,6 +16,8 @@ from .._results import text_block
 from ..registry import ToolRegistry
 from .backend import (
     ELEMENT_ACTIONS,
+    KILL_SHORTCUT,
+    KILL_SWITCH_WARNING,
     Button,
     ComputerBackend,
     ComputerError,
@@ -37,8 +39,8 @@ _REFUSAL_REASON = {"locked": "the screen is locked", "secure_input": "a password
 
 
 class _GuardError(ComputerError):
-    def __init__(self, code: str, message: str, state: ScreenState) -> None:
-        super().__init__(code, message)
+    def __init__(self, code: str, message: str, state: ScreenState, *, show_in_receipt: bool = False) -> None:
+        super().__init__(code, message, show_in_receipt=show_in_receipt)
         self.state = state
 
 
@@ -132,7 +134,7 @@ async def _capture_followup(
     except _GuardError:
         raise
     except ComputerError as exc:
-        raise _GuardError(exc.code, exc.message, state) from exc
+        raise _GuardError(exc.code, exc.message, state, show_in_receipt=exc.show_in_receipt) from exc
     except (ValueError, OSError) as exc:
         raise _GuardError("internal", str(exc), state) from exc
 
@@ -374,7 +376,7 @@ def _control(exc: Exception | None) -> str:
 
 def _failure_message(exc: Exception) -> str:
     if isinstance(exc, ComputerError):
-        return _REFUSAL_REASON.get(exc.code, exc.message)
+        return exc.message if exc.show_in_receipt else _REFUSAL_REASON.get(exc.code, exc.message)
     return str(exc)
 
 
@@ -439,10 +441,13 @@ async def _batch(registry: ToolRegistry, backend: ComputerBackend, args: dict[st
             receipt += "; the stopped member may have partially run"
     if capture_failure is not None:
         receipt += f"; screenshot failed: {_failure_message(capture_failure)}"
+    diagnostic = next((exc.message for exc in (capture_failure, failure)
+                       if isinstance(exc, ComputerError) and exc.show_in_receipt), None)
     return _result(
         "batch", state=state, control=_control(capture_failure or failure),
         content=[text_block(receipt), *(frame.content or [])], structured={"computer": progress},
-        screenshot=frame.screenshot, error=completed != total,
+        screenshot=frame.screenshot, error=completed != total, diagnostic=diagnostic,
+        kill_switch_available=backend.kill_switch_available,
     )
 
 
@@ -455,8 +460,21 @@ def _result(
     structured: dict[str, Any] | None = None,
     screenshot: bool = False,
     error: bool = True,
+    diagnostic: str | None = None,
+    kill_switch_available: bool | None = None,
 ) -> StructuredToolResult:
-    structured_content = {"computer": {"action": action, "control": control, "kill_switch": "ctrl+opt+cmd+esc", "frontmost_bundle_id": state.frontmost_bundle_id if state else None, "has_screenshot": screenshot}}
+    computer: dict[str, Any] = {
+        "action": action, "control": control,
+        "kill_switch": KILL_SHORTCUT if kill_switch_available is True else None,
+        "frontmost_bundle_id": state.frontmost_bundle_id if state else None,
+        "has_screenshot": screenshot,
+    }
+    if diagnostic is not None:
+        computer["helper_diagnostic"] = diagnostic
+    if kill_switch_available is False:
+        computer["kill_switch_unavailable"] = True
+        content = [*(content or []), text_block(KILL_SWITCH_WARNING)]
+    structured_content: dict[str, Any] = {"computer": computer}
     if structured:
         computer = structured.get("computer", {})
         structured_content.update({key: value for key, value in structured.items() if key != "computer"})
@@ -480,6 +498,7 @@ async def _computer(registry: ToolRegistry, args: dict[str, Any]) -> StructuredT
     structured: dict[str, Any] | None = None
     screenshot = False
     error = True
+    diagnostic = None
     completed = False
     backend = registry.computer_backend
 
@@ -521,7 +540,10 @@ async def _computer(registry: ToolRegistry, args: dict[str, Any]) -> StructuredT
             state = None
         control = _control(exc)
         completed = completed or exc.completed
-        message = _REFUSAL_REASON.get(exc.code, exc.message)
+        if exc.show_in_receipt:
+            diagnostic = message = exc.message
+        else:
+            message = _REFUSAL_REASON.get(exc.code, exc.message)
         prefix = f"{action} done; screenshot failed" if completed else f"{action} failed"
         if completed and action in ELEMENT_ACTIONS:
             message += "; use observe before another action"
@@ -530,6 +552,7 @@ async def _computer(registry: ToolRegistry, args: dict[str, Any]) -> StructuredT
     except (ValueError, OSError) as exc:
         content = [text_block(f"{action} failed: {exc}")]
 
+    kill_switch_available = backend.kill_switch_available if backend is not None else None
     return _result(
         action,
         state=state,
@@ -538,6 +561,8 @@ async def _computer(registry: ToolRegistry, args: dict[str, Any]) -> StructuredT
         structured=structured,
         screenshot=screenshot,
         error=error,
+        diagnostic=diagnostic,
+        kill_switch_available=kill_switch_available,
     )
 
 
