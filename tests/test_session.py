@@ -1465,6 +1465,31 @@ def test_continue_requires_a_prior_session(
         create_app(build_parser().parse_args(["--continue"]))
 
 
+def test_session_metadata_dict_fields_can_shrink(tmp_path: Path) -> None:
+    manager = SessionManager(tmp_path / "zeta-home")
+    opened = manager.create(provider="codex", model="offline", cwd=tmp_path)
+    try:
+        metadata = opened.metadata
+        metadata.selected_accounts = {"anthropic": "anthropic:work", "codex": "codex:old"}
+        metadata.account_switch_sequences = {"anthropic": 1, "codex": 2}
+        metadata.native_context_boundaries = {"codex": 5}
+        manager._write(metadata)
+
+        del metadata.selected_accounts["codex"]
+        del metadata.account_switch_sequences["codex"]
+        metadata.native_context_boundaries.clear()
+        manager._write(metadata)
+
+        stored = manager.read_metadata(metadata.session_id)
+        assert (
+            stored.selected_accounts,
+            stored.account_switch_sequences,
+            stored.native_context_boundaries,
+        ) == ({"anthropic": "anthropic:work"}, {"anthropic": 1}, {})
+    finally:
+        opened.store.close()
+
+
 def test_continue_reopens_the_most_recent_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

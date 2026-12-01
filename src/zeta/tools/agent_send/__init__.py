@@ -51,7 +51,8 @@ def register_send(registry: ToolRegistry) -> None:
             "Send a follow-up to an eligible child you started. A running child "
             "receives it after its current tool call, before its next model call. "
             "An idle child receives it at its next turn. When answering ask_parent, "
-            "you can reference its question id in the message."
+            'start the message with the exact prefix "Re <question_id>: ", '
+            "using the question id from the notification."
         ),
         parameters={
             "type": "object",

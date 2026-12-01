@@ -4,6 +4,7 @@ import argparse
 import dataclasses
 import io
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,7 @@ from zeta.memory.entry_store import (
 )
 from zeta.memory.profiles import memory_profile
 from zeta.project_errors import ProjectRegistryError
+from zeta.project_memory_history import PROJECT_MEMORY_FILES
 from zeta.project_registry import ProjectRegistry
 
 
@@ -386,6 +388,57 @@ def test_activation_refuses_consumer_without_format_two_support(
             registry.migrate_memory(project.project_id)
 
     assert registry.memory_format(project.project_id) == 1
+
+
+@pytest.mark.parametrize("crash_at", (*PROJECT_MEMORY_FILES, "sync", "unlink"))
+def test_pointerless_rollback_survives_interrupted_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crash_at: str
+) -> None:
+    registry = ProjectRegistry(tmp_path / "projects")
+    project = registry.create_project("demo", "test", tmp_path / "workspace")
+    project_id = project.project_id
+    memory_path = registry.root / project_id / "memory"
+    (memory_path / "state.md").write_text("# Current state\n\nBefore migration.\n")
+    legacy = dict(registry.load_memory(project_id))
+    migrated = registry.migrate_memory(project_id, migrated_at="2026-10-09T00:00:00Z")
+    memory_stat = memory_path.stat()
+    publish_file = registry._publish_mirror_file
+    fsync = os.fsync
+    unlink = os.unlink
+
+    def publish_or_crash(fd: int, name: str, payload: bytes) -> None:
+        if crash_at == name:
+            raise OSError("interrupted rollback")
+        publish_file(fd, name, payload)
+
+    def sync_or_crash(fd: int) -> None:
+        if crash_at == "sync" and os.path.samestat(os.fstat(fd), memory_stat):
+            raise OSError("interrupted rollback")
+        fsync(fd)
+
+    def unlink_or_crash(name: str, *, dir_fd: int | None = None) -> None:
+        if crash_at == "unlink" and name == "memory-current.json":
+            raise OSError("interrupted rollback")
+        unlink(name, dir_fd=dir_fd)
+
+    with monkeypatch.context() as patch:
+        # test-contract: durability interrupt an individual legacy file replacement
+        patch.setattr(registry, "_publish_mirror_file", publish_or_crash)
+        patch.setattr(os, "fsync", sync_or_crash)
+        patch.setattr(os, "unlink", unlink_or_crash)
+        with pytest.raises(OSError, match="interrupted rollback"):
+            registry.rollback_memory_migration(project_id)
+
+    assert registry.memory_format(project_id) == 2, "the migration remains authoritative"
+    # test-contract: durability load the authoritative entry state, not the Markdown mirror
+    assert registry._entry_memory_state(project_id).state == migrated.state
+    if crash_at == "unlink":
+        assert {name: (memory_path / name).read_text() for name in legacy} == legacy, (
+            "all legacy files must be restored before unlinking the pointer"
+        )
+    registry.rollback_memory_migration(project_id)
+    assert registry.memory_format(project_id) == 1
+    assert dict(registry.load_memory(project_id)) == legacy
 
 
 def test_rollback_target_stays_protected_past_normal_retention(tmp_path: Path) -> None:

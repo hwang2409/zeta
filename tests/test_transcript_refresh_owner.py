@@ -42,6 +42,7 @@ def test_resume_with_registry_path_as_file_warns_once_without_unretrieved_task(
         return await original_close(self, **kwargs)
 
     monkeypatch.setattr(AgentLoop, "close", close_after_refresh)
+    monkeypatch.setenv("ZETA_HOME", str(tmp_path / "home"))
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
