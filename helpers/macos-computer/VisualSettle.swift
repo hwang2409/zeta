@@ -167,7 +167,8 @@ private func pollVisual(
         }
         next = max(at, probeStart + poll)
     }
-    if result.timedOut, now() < deadline { try await pause(deadline - now()) }
+    let end = now()
+    if result.timedOut, end < deadline { try await pause(deadline - end) }
     return result
 }
 
