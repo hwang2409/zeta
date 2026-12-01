@@ -2014,6 +2014,64 @@ def test_bootstrap_writes_credential_registry_row_and_default_together(
     assert registry.default("anthropic") == AccountId("anthropic", "default")
 
 
+def test_cancelled_owner_drain_waits_for_committed_refresh(tmp_path: Path) -> None:
+    store = AccountStore(tmp_path)
+    entered, release = threading.Event(), threading.Event()
+
+    def commit() -> None:
+        with store.commit_send():
+            entered.set()
+            assert release.wait(10)
+
+    thread = threading.Thread(target=commit)
+    thread.start()
+    assert entered.wait(10)
+
+    async def race() -> None:
+        task = asyncio.create_task(store.drain(time.monotonic() + 10))
+        try:
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done(), "caller cancellation interrupted the committed join"
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await await_or_fail(task, what="cancelled committed join")
+        finally:
+            release.set()
+
+    try:
+        asyncio.run(race())
+    finally:
+        release.set()
+        thread.join(10)
+        assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("identity", ["parent-segment", "recreated"])
+def test_frozen_refresh_gate_has_canonical_durable_identity(
+    tmp_path: Path, identity: str
+) -> None:
+    canonical = tmp_path / "accounts"
+    canonical.mkdir()
+    if identity == "parent-segment":
+        freezer = AccountStore(canonical.parent / "alias" / ".." / canonical.name)
+        candidate = AccountStore(canonical)
+    else:
+        AccountStore(canonical).freeze()
+        freezer = None
+        candidate = AccountStore(canonical)
+    if freezer is not None:
+        freezer.freeze()
+
+    try:
+        with candidate.commit_send():
+            admitted = True
+    except AccountCredentialLockTimeoutError:
+        admitted = False
+    assert not admitted, f"{identity} created a second refresh gate"
+
+
 def test_cancelled_caller_does_not_lose_rotated_refresh_token(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

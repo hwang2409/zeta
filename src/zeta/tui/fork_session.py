@@ -88,6 +88,12 @@ class ForkRuntimeMixin:
     def set_fork_controller(self, controller: ForkStackController | None) -> None:
         self._fork_controller = controller
 
+    def _freeze_credentials_for_exit(self) -> None:
+        if self._fork_controller is not None:
+            self._fork_controller.freeze_credentials_for_exit()
+        elif (context := getattr(self.loop, "account_context", None)) is not None:
+            context.store.freeze()
+
     @property
     def local_pending_approvals(self) -> tuple[ApprovalRequest, ...]:
         return self._submissions.pending_approvals
@@ -270,6 +276,10 @@ class ForkStackController:
     def cancel_restart(self) -> None:
         self._restart_when_idle = False
         self._cancel_restart_idle_check()
+
+    def freeze_credentials_for_exit(self) -> None:
+        if self._credential_store is not None:
+            self._credential_store.freeze()
 
     def notify_restart_idle_check(self) -> None:
         if self._restart_when_idle and self._restart_is_idle():

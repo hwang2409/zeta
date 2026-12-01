@@ -26,7 +26,6 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol
-from weakref import WeakValueDictionary
 
 import httpx
 
@@ -90,14 +89,17 @@ class _RefreshGate:
 
 
 _refresh_gates_lock = threading.Lock()
-_refresh_gates: WeakValueDictionary[Path, _RefreshGate] = WeakValueDictionary()
+_refresh_gates: dict[Path, _RefreshGate] = {}
 _refresh_gate_context: ContextVar[_RefreshGate | None] = ContextVar("refresh_gate", default=None)
 
 
+def _refresh_identity(path: Path) -> Path:
+    return Path(os.path.realpath(path))
+
+
 def _refresh_gate(home: Path) -> _RefreshGate:
-    path = home.absolute()
     with _refresh_gates_lock:
-        return _refresh_gates.setdefault(path, _RefreshGate())
+        return _refresh_gates.setdefault(_refresh_identity(home), _RefreshGate())
 
 
 def credential_wait_timeout_seconds() -> float:
@@ -165,7 +167,25 @@ class AccountStore(_AccountRegistry):
                         raise AccountCredentialLockTimeoutError()
                     self._gate.condition.wait(remaining)
 
-        await asyncio.to_thread(wait)
+        worker = asyncio.create_task(asyncio.to_thread(wait))
+        current = asyncio.current_task()
+        cancelled = False
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                cancelled = True
+                if current is not None:
+                    current.uncancel()
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            cancelled = True
+            if current is not None:
+                current.uncancel()
+        worker.result()
+        if cancelled:
+            raise asyncio.CancelledError
 
     @contextmanager
     def _home(self) -> Iterator[int]:
@@ -952,7 +972,7 @@ class AccountCredentials:
         existing: bool = False,
     ) -> str:
         loop = asyncio.get_running_loop()
-        key = (loop, self.path.absolute())
+        key = (loop, _refresh_identity(self.path))
         while True:
             task = _token_tasks.get(key)
             if task is None or task.done():

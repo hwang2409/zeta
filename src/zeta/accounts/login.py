@@ -15,7 +15,7 @@ from ..core.login_flow import (
 )
 from ..core.session import account_home
 from ..providers.login import LOGIN_PROVIDER_ERRORS, build_login_provider, pkce_values
-from .store import AccountError, AccountId, AccountStore, finish_credential_work
+from .store import AccountError, AccountId, AccountStore
 
 
 def no_accounts_message(provider: str | None = None) -> str:
@@ -77,8 +77,5 @@ def login_named_account(
                     f"account {provider}:{label} already exists; use --replace"
                 )
         return asyncio.run(
-            finish_credential_work(
-                store,
-                login(build_login_provider(provider, store.home, account.name), pkce_values),
-            )
+            login(build_login_provider(provider, store.home, account.name), pkce_values)
         )

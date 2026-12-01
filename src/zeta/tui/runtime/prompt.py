@@ -196,6 +196,8 @@ class PromptRuntimeMixin:
                     prompt_task = asyncio.create_task(self._read_prompt(session))
                 return self._run_result
             finally:
+                if self._run_result is RuntimeResult.EXIT:
+                    self._freeze_credentials_for_exit()
                 self._input_loop_active = False
                 # Any exit before startup drained its queue keeps accepted input as
                 # the draft; this runs before cleanup detaches the session.
@@ -236,6 +238,8 @@ class PromptRuntimeMixin:
                         self._active_session = None
                         self._terminal_restored = True
         finally:
+            if self._run_result is RuntimeResult.EXIT:
+                self._freeze_credentials_for_exit()
             # Covers failures before the inner cleanup (a prompt crash during
             # activation); a no-op once the inner cleanup restored the queue.
             self._restore_startup_submissions()

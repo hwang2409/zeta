@@ -453,6 +453,7 @@ class CheckpointTranscriptMixin:
             )
 
     def request_exit(self) -> None:
+        self._freeze_credentials_for_exit()
         self._exit_requested = True
         self.abort_active()
         session = self._active_session

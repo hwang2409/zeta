@@ -595,12 +595,6 @@ class ZetaServer:
         self._close_task.result()
 
     async def _close_all(self, approval_settlement_timeout: float | None) -> None:
-        await self._close_frozen(approval_settlement_timeout)
-
-    async def _close_frozen(
-        self,
-        approval_settlement_timeout: float | None,
-    ) -> None:
         first: BaseException | None = None
 
         async def attempt(operation: Awaitable[object]) -> None:

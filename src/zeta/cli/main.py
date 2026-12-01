@@ -9,6 +9,7 @@ import errno
 import json
 import os
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -506,8 +507,11 @@ def _login_label(args: argparse.Namespace) -> str:
 
 
 def _handle_login(args: argparse.Namespace) -> int:
+    from ..accounts import AccountStore
     from ..accounts.login import login_failure_message
+    from ..oauth import OAUTH_REFRESH_TIMEOUT_SECONDS
 
+    store = AccountStore(account_home(env_home()))
     try:
         handle = _run_login(args.provider, _login_label(args), args.replace)
     except KeyboardInterrupt:
@@ -518,6 +522,9 @@ def _handle_login(args: argparse.Namespace) -> int:
     except Exception as exc:
         print(login_failure_message(exc), file=sys.stderr)
         return 1
+    finally:
+        store.freeze()
+        asyncio.run(store.drain(time.monotonic() + OAUTH_REFRESH_TIMEOUT_SECONDS))
     print(f"logged in as {handle}" if handle else "ok")
     return 0
 

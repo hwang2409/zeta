@@ -81,6 +81,7 @@ from tests.support.processes import open_pty, read_pty_until, reap_process
 from tests.support.tui_render import render_full_screen as _render_full_screen
 from tests.test_agent import CancelledBeforeAnswerBackend, _collect
 from zeta.accounts import (
+    AccountCredentialLockTimeoutError,
     AccountId,
     AccountStore,
     AccountUsage,
@@ -648,16 +649,14 @@ async def _background_event_transcript_count(
 
 @pytest.mark.asyncio
 async def test_request_exit_wakes_active_full_screen_prompt(tmp_path: Path) -> None:
-    app = TUIApp(
-        AgentLoop(
-            FakeBackend([]),
-            ConversationStore(tmp_path),
-            skill_catalog=SkillCatalog.empty(),
-            skip_mcp_mount=True,
-        ),
-        provider="codex",
-        model="offline",
+    loop = AgentLoop(
+        FakeBackend([]),
+        ConversationStore(tmp_path),
+        skill_catalog=SkillCatalog.empty(),
+        skip_mcp_mount=True,
     )
+    loop.account_context = SimpleNamespace(store=AccountStore(tmp_path))  # type: ignore[attr-defined]
+    app = TUIApp(loop, provider="codex", model="offline")
 
     with create_pipe_input() as pipe:
         session = FullScreenPromptSession(input=pipe, output=DummyOutput())
@@ -665,6 +664,12 @@ async def test_request_exit_wakes_active_full_screen_prompt(tmp_path: Path) -> N
         await wait_until(lambda: app._input_loop_active)
         app.request_exit()
         try:
+            try:
+                with app.loop.account_context.store.commit_send():
+                    admitted = True
+            except AccountCredentialLockTimeoutError:
+                admitted = False
+            assert not admitted, "final exit ran cleanup before the credential cutoff"
             assert session.app.future is not None and session.app.future.done()
         finally:
             if session.app.future is not None and not session.app.future.done():
