@@ -6,6 +6,7 @@ import asyncio
 import base64
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any
 
 from ...config.settings import computer_allow_guidance
@@ -50,16 +51,10 @@ class _Handled:
     content: list[dict[str, Any]] | None = None
     structured: dict[str, Any] | None = None
     screenshot: bool = False
-    expected_bundle: str | None = None
 
 
-_ActionHandler = Callable[[ToolRegistry, ComputerBackend, dict[str, Any]], Awaitable[_Handled]]
-
-
-@dataclass(frozen=True, slots=True)
-class _ActionSpec:
-    handler: _ActionHandler
-    followup_capture: bool = False
+_Dispatch = Callable[[], Awaitable[None]]
+_PrepareInput = Callable[[ToolRegistry, ComputerBackend, dict[str, Any], ScreenState], _Dispatch]
 
 
 def _point(geometry: ScreenGeometry | None, args: dict[str, Any], field: str = "coordinate") -> tuple[int, int] | None:
@@ -131,8 +126,7 @@ async def _capture_followup(
     registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any], expected_bundle: str | None,
 ) -> tuple[_Handled, ScreenState]:
     state = await _guard(registry, backend)
-    if expected_bundle is not None and state.frontmost_bundle_id != expected_bundle:
-        raise _GuardError("not_permitted", "frontmost app changed", state)
+    _check_bundle(state, expected_bundle)
     try:
         return await _capture_frame(registry, backend, args.get("display"), expected_bundle=expected_bundle), state
     except _GuardError:
@@ -167,8 +161,8 @@ async def _observe(registry: ToolRegistry, backend: ComputerBackend, args: dict[
     return _Handled([*frame.content, text_block(text)], {"computer": {"ax_elements": count, "ax_partial": partial}}, screenshot=True)
 
 
-def _element_action(action: ElementAction) -> _ActionHandler:
-    async def handle(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any]) -> _Handled:
+def _element_action(action: ElementAction) -> _PrepareInput:
+    def prepare(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any], state: ScreenState) -> _Dispatch:
         element_id = args.get("element_id")
         if not valid_element_id(element_id):
             raise _BadAction(f"{action} requires an element_id from observe")
@@ -179,79 +173,76 @@ def _element_action(action: ElementAction) -> _ActionHandler:
             raise _BadAction("set_value requires text of at most 16384 UTF-8 bytes")
         if action != "set_value" and "text" in args:
             raise _BadAction(f"{action} does not take text")
-        bundle = (await _guard(registry, backend)).frontmost_bundle_id
-        if not bundle:
+        if not state.frontmost_bundle_id:
             raise _BadAction("no frontmost app; take a fresh observation with observe")
-        await backend.element_action(action, element_id, bundle, text)
-        return _Handled(expected_bundle=bundle)
+        return partial(backend.element_action, action, element_id, state.frontmost_bundle_id, text)
 
-    return handle
+    return prepare
 
 
-def _click(button: Button, count: int) -> _ActionHandler:
-    async def handle(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any]) -> _Handled:
+def _click(button: Button, count: int) -> _PrepareInput:
+    def prepare(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any], state: ScreenState) -> _Dispatch:
         point = _point(registry.computer_geometry, args)
-        if point is None:
-            point = await backend.cursor_position()
         modifiers = _modifiers(args)
-        if modifiers:
-            await backend.click(*(point or (None, None)), button, count, modifiers)
-        else:
-            await backend.click(*(point or (None, None)), button, count)
-        return _Handled()
 
-    return handle
+        async def dispatch() -> None:
+            target = point if point is not None else await backend.cursor_position()
+            await backend.click(*target, button, count, modifiers)
+
+        return dispatch
+
+    return prepare
 
 
-async def _move(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any]) -> _Handled:
+def _move(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any], state: ScreenState) -> _Dispatch:
     point = _point(registry.computer_geometry, args)
     if point is None:
         raise _BadAction("mouse_move requires coordinate")
-    await backend.move(*point)
-    return _Handled()
+    return partial(backend.move, *point)
 
 
-async def _drag(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any]) -> _Handled:
+def _drag(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any], state: ScreenState) -> _Dispatch:
     raw_path = args.get("path")
     if raw_path is not None:
         if not isinstance(raw_path, list) or not raw_path:
             raise _BadAction("path must be a nonempty list of coordinates")
-        path = [_point(registry.computer_geometry, {"coordinate": value}) for value in raw_path]
+        path = []
+        for value in raw_path:
+            point = _point(registry.computer_geometry, {"coordinate": value})
+            if point is None:
+                raise _BadAction("path must contain coordinates")
+            path.append(point)
     else:
         start = _point(registry.computer_geometry, args, "start_coordinate")
         end = _point(registry.computer_geometry, args)
         if start is None or end is None:
             raise _BadAction("drag requires start_coordinate and coordinate")
         path = [start, end]
-    await backend.drag(path)
-    return _Handled()
+    return partial(backend.drag, path)
 
 
-async def _mouse_down(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any]) -> _Handled:
+def _mouse_down(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any], state: ScreenState) -> _Dispatch:
     point = _point(registry.computer_geometry, args)
     if point is None:
         raise _BadAction("mouse_down requires coordinate")
-    await backend.mouse_down(*point, "left")
-    return _Handled()
+    return partial(backend.mouse_down, *point, "left")
 
 
-async def _mouse_up(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any]) -> _Handled:
+def _mouse_up(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any], state: ScreenState) -> _Dispatch:
     point = _point(registry.computer_geometry, args)
     if point is None:
         raise _BadAction("mouse_up requires coordinate")
-    await backend.mouse_up(*point, "left")
-    return _Handled()
+    return partial(backend.mouse_up, *point, "left")
 
 
-async def _type_text(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any]) -> _Handled:
+def _type_text(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any], state: ScreenState) -> _Dispatch:
     text = args.get("text")
     if type(text) is not str or not text:
         raise _BadAction("type requires nonempty text")
-    await backend.type_text(text)
-    return _Handled()
+    return partial(backend.type_text, text)
 
 
-async def _key(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any]) -> _Handled:
+def _key(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any], state: ScreenState) -> _Dispatch:
     text = args.get("text")
     if type(text) is not str or not text:
         raise _BadAction("key requires a nonempty key combo in text")
@@ -262,28 +253,25 @@ async def _key(registry: ToolRegistry, backend: ComputerBackend, args: dict[str,
     release = args.get("release", False)
     if type(hold) is not bool or type(release) is not bool or hold and release:
         raise _BadAction("hold and release must be exclusive boolean flags")
-    await backend.key(text, repeat, hold, release)
-    return _Handled()
+    return partial(backend.key, text, repeat, hold, release)
 
 
-async def _scroll(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any]) -> _Handled:
+def _scroll(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any], state: ScreenState) -> _Dispatch:
     point = _point(registry.computer_geometry, args)
-    if point is None:
-        point = await backend.cursor_position()
-    x, y = point
     direction = args.get("scroll_direction")
     amount = args.get("scroll_amount", 1)
     if direction not in _SCROLL_UNIT:
         raise _BadAction("scroll_direction must be up, down, left, or right")
-    if type(amount) is not int or amount < 1:
-        raise _BadAction("scroll_amount must be a positive integer")
+    if type(amount) is not int or not 1 <= amount <= 2**31 - 1:
+        raise _BadAction("scroll_amount must be a positive 32-bit integer")
     dx, dy = _SCROLL_UNIT[direction]
     modifiers = _modifiers(args)
-    if modifiers:
-        await backend.scroll(x, y, dx * amount, dy * amount, modifiers)
-    else:
-        await backend.scroll(x, y, dx * amount, dy * amount)
-    return _Handled()
+
+    async def dispatch() -> None:
+        target = point if point is not None else await backend.cursor_position()
+        await backend.scroll(*target, dx * amount, dy * amount, modifiers)
+
+    return dispatch
 
 
 async def _cursor_position(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any]) -> _Handled:
@@ -294,35 +282,168 @@ async def _cursor_position(registry: ToolRegistry, backend: ComputerBackend, arg
     return _Handled([text_block(f"cursor_position x={x} y={y}")], {"x": x, "y": y})
 
 
-async def _wait(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any]) -> _Handled:
+def _wait(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any], state: ScreenState) -> _Dispatch:
     duration = args.get("duration", 1)
     if type(duration) not in (int, float) or not 0 <= duration <= 10:
         raise _BadAction("duration must be between 0 and 10 seconds")
-    await asyncio.sleep(duration)
-    return _Handled()
+    return partial(asyncio.sleep, duration)
 
 
-_ACTION_HANDLERS: dict[str, _ActionSpec] = {
-    "screenshot": _ActionSpec(_screenshot),
-    "observe": _ActionSpec(_observe),
-    "press": _ActionSpec(_element_action("press"), followup_capture=True),
-    "focus": _ActionSpec(_element_action("focus"), followup_capture=True),
-    "set_value": _ActionSpec(_element_action("set_value"), followup_capture=True),
-    "left_click": _ActionSpec(_click("left", 1), followup_capture=True),
-    "right_click": _ActionSpec(_click("right", 1), followup_capture=True),
-    "middle_click": _ActionSpec(_click("middle", 1), followup_capture=True),
-    "double_click": _ActionSpec(_click("left", 2), followup_capture=True),
-    "triple_click": _ActionSpec(_click("left", 3), followup_capture=True),
-    "mouse_move": _ActionSpec(_move, followup_capture=True),
-    "left_click_drag": _ActionSpec(_drag, followup_capture=True),
-    "left_mouse_down": _ActionSpec(_mouse_down, followup_capture=True),
-    "left_mouse_up": _ActionSpec(_mouse_up, followup_capture=True),
-    "type": _ActionSpec(_type_text, followup_capture=True),
-    "key": _ActionSpec(_key, followup_capture=True),
-    "scroll": _ActionSpec(_scroll, followup_capture=True),
-    "cursor_position": _ActionSpec(_cursor_position),
-    "wait": _ActionSpec(_wait, followup_capture=True),
+_READ_ACTIONS = {"screenshot": _screenshot, "observe": _observe, "cursor_position": _cursor_position}
+_INPUT_ACTIONS: dict[str, _PrepareInput] = {
+    "press": _element_action("press"),
+    "focus": _element_action("focus"),
+    "set_value": _element_action("set_value"),
+    "left_click": _click("left", 1),
+    "right_click": _click("right", 1),
+    "middle_click": _click("middle", 1),
+    "double_click": _click("left", 2),
+    "triple_click": _click("left", 3),
+    "mouse_move": _move,
+    "left_click_drag": _drag,
+    "left_mouse_down": _mouse_down,
+    "left_mouse_up": _mouse_up,
+    "type": _type_text,
+    "key": _key,
+    "scroll": _scroll,
+    "wait": _wait,
 }
+BATCH_MIN, BATCH_MAX = 2, 5
+_CLICK_FIELDS = ("coordinate", "modifiers")
+_BATCH_FIELDS = {
+    "press": ("element_id",),
+    "focus": ("element_id",),
+    "set_value": ("element_id", "text"),
+    "left_click": _CLICK_FIELDS,
+    "right_click": _CLICK_FIELDS,
+    "middle_click": _CLICK_FIELDS,
+    "double_click": _CLICK_FIELDS,
+    "triple_click": _CLICK_FIELDS,
+    "mouse_move": ("coordinate",),
+    "left_click_drag": ("coordinate", "start_coordinate", "path"),
+    "type": ("text",),
+    "key": ("text", "repeat", "hold", "release"),
+    "scroll": (*_CLICK_FIELDS, "scroll_direction", "scroll_amount"),
+    "wait": ("duration",),
+}
+BATCH_ACTIONS = frozenset(_BATCH_FIELDS)
+# The helper's key names, checked here so a bad combo never follows a write.
+_KEY_NAMES = frozenset("abcdefghijklmnopqrstuvwxyz0123456789=-][\';\\,/.`") | frozenset(
+    ["return", "enter", "tab", "space", "delete", "backspace", "escape", "esc", "forwarddelete", "fdelete", "left", "right", "down", "up", "home", "end", "pageup", "pagedown"]
+) | {f"f{i}" for i in range(1, 13)}
+_MODIFIER_NAMES = frozenset(["cmd", "command", "meta", "super", "shift", "ctrl", "control", "opt", "option", "alt", "fn", "function"])
+
+
+def _prepare_batch(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any], state: ScreenState) -> list[tuple[str, _Dispatch]]:
+    prepared = []
+    for index, member in enumerate(args["actions"]):
+        action = member["action"]
+        try:
+            if member.keys() - {"action", *_BATCH_FIELDS[action]}:
+                raise _BadAction("unexpected fields for this action")
+            if "path" in member and ("coordinate" in member or "start_coordinate" in member):
+                raise _BadAction("use path or start/end coordinates, not both")
+            if action in ELEMENT_ACTIONS and index != 0:
+                raise _BadAction("an element action is only allowed as the first member")
+            if member.get("hold") or member.get("release"):
+                raise _BadAction("a batch cannot hold or release a key")
+            if any(name.lower() not in _MODIFIER_NAMES for name in _modifiers(member)):
+                raise _BadAction("unknown modifier")
+            if isinstance(text := member.get("text"), str):
+                text.encode("utf-8")
+                if action == "key":
+                    parts = set(text.lower().split("+")) - {""} - _MODIFIER_NAMES
+                    if not parts or not parts <= _KEY_NAMES:
+                        raise _BadAction("invalid key combo")
+            prepared.append((action, _INPUT_ACTIONS[action](registry, backend, member, state)))
+        except ValueError as exc:
+            raise _BadAction(f"batch member {index + 1} ({action}): {exc}") from exc
+    return prepared
+
+
+def _check_bundle(state: ScreenState, expected_bundle: str | None) -> None:
+    if expected_bundle is not None and state.frontmost_bundle_id != expected_bundle:
+        raise _GuardError("not_permitted", "frontmost app changed", state)
+
+
+def _control(exc: Exception | None) -> str:
+    if isinstance(exc, ComputerError):
+        return {"not_allowed": "denied", "killed": "killed"}.get(exc.code, "idle")
+    return "idle"
+
+
+def _failure_message(exc: Exception) -> str:
+    if isinstance(exc, ComputerError):
+        return _REFUSAL_REASON.get(exc.code, exc.message)
+    return str(exc)
+
+
+async def _batch(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any]) -> StructuredToolResult:
+    members = args["actions"]
+    total = len(members)
+    completed = 0
+    state: ScreenState | None = None
+    failure: Exception | None = None
+    capture_failure: Exception | None = None
+    frame = _Handled()
+    stopped = members[0]["action"]
+    attempted = False
+    try:
+        state = await _guard(registry, backend)
+        bundle = state.frontmost_bundle_id
+        if not bundle:
+            raise _BadAction("no frontmost app to pin")
+        stopped = None
+        prepared = _prepare_batch(registry, backend, args, state)
+        for action, dispatch in prepared:
+            stopped = action
+            attempted = False
+            state = None
+            state = await _guard(registry, backend)
+            _check_bundle(state, bundle)
+            attempted = True
+            await dispatch()
+            completed += 1
+        stopped = None
+    except (ComputerError, ValueError, OSError) as exc:
+        failure = exc
+        if isinstance(exc, _GuardError):
+            state = exc.state
+        if attempted and isinstance(exc, ComputerError) and exc.completed:
+            completed += 1
+            stopped = members[completed]["action"] if completed < total else None
+            state = None
+            attempted = False
+
+    safety_failure = isinstance(failure, ComputerError) and failure.code in {*_REFUSAL_REASON, "not_allowed", "not_permitted"}
+    if completed and (failure is None or (attempted and not safety_failure)):
+        state = None
+        try:
+            frame, state = await _capture_followup(registry, backend, args, bundle)
+        except (ComputerError, ValueError, OSError) as exc:
+            capture_failure = exc
+            if isinstance(exc, _GuardError):
+                state = exc.state
+
+    progress = {"batch_total": total, "batch_completed": completed}
+    if stopped is not None:
+        progress.update(stopped_index=completed, stopped_action=stopped)
+    receipt = f"batch {completed}/{total} completed"
+    if failure is not None:
+        if stopped is not None:
+            receipt += f"; stopped at member {completed + 1} ({stopped})"
+        receipt += f"; {'screenshot withheld' if completed == total else 'failed'}: {_failure_message(failure)}"
+        if completed:
+            receipt += "; do not retry completed members"
+        if attempted:
+            receipt += "; the stopped member may have partially run"
+    if capture_failure is not None:
+        receipt += f"; screenshot failed: {_failure_message(capture_failure)}"
+    return _result(
+        "batch", state=state, control=_control(capture_failure or failure),
+        content=[text_block(receipt), *(frame.content or [])], structured={"computer": progress},
+        screenshot=frame.screenshot, error=completed != total,
+    )
 
 
 def _result(
@@ -351,8 +472,8 @@ def _validation_error_result(
     return _result(action, content=[text_block(message)])
 
 
-async def run_action(registry: ToolRegistry, raw_action: object, args: dict[str, Any]) -> StructuredToolResult:
-    action = raw_action if isinstance(raw_action, str) else "action"
+async def _computer(registry: ToolRegistry, args: dict[str, Any]) -> StructuredToolResult:
+    action = args["action"]
     state: ScreenState | None = None
     control = "idle"
     content: list[dict[str, Any]] = []
@@ -361,23 +482,32 @@ async def run_action(registry: ToolRegistry, raw_action: object, args: dict[str,
     error = True
     completed = False
     backend = registry.computer_backend
-    spec = _ACTION_HANDLERS.get(action)
 
     try:
-        if not isinstance(raw_action, str):
-            raise _BadAction("action must be a string")
         if backend is None:
             raise _BadAction("no computer backend is available on this machine")
-        if spec is None:
-            raise _BadAction(f"unknown action {action!r}")
         if "element_id" in args and action not in ELEMENT_ACTIONS:
             raise _BadAction("element_id is only for press, focus, and set_value")
+        if action == "batch":
+            if "actions" not in args:
+                raise _BadAction("batch requires actions")
+            if args.keys() - {"action", "actions", "display"}:
+                raise _BadAction("put member fields inside actions")
+            return await _batch(registry, backend, args)
+        if "actions" in args:
+            raise _BadAction("actions is only for batch")
         state = await _guard(registry, backend)
-        handled = await spec.handler(registry, backend, args)
-        completed = True
-        if spec.followup_capture:
+        if prepare := _INPUT_ACTIONS.get(action):
+            dispatch = prepare(registry, backend, args, state)
+            await dispatch()
+            completed = True
+            bundle = state.frontmost_bundle_id if action in ELEMENT_ACTIONS else None
             state = None
-            handled, state = await _capture_followup(registry, backend, args, handled.expected_bundle)
+            handled, state = await _capture_followup(registry, backend, args, bundle)
+        elif reader := _READ_ACTIONS.get(action):
+            handled = await reader(registry, backend, args)
+        else:
+            raise _BadAction(f"unknown action {action!r}")
         content = handled.content or []
         structured = handled.structured
         screenshot = handled.screenshot
@@ -389,7 +519,7 @@ async def run_action(registry: ToolRegistry, raw_action: object, args: dict[str,
             state = exc.state
         elif exc.completed:
             state = None
-        control = "denied" if exc.code == "not_allowed" else "killed" if exc.code == "killed" else "idle"
+        control = _control(exc)
         completed = completed or exc.completed
         message = _REFUSAL_REASON.get(exc.code, exc.message)
         prefix = f"{action} done; screenshot failed" if completed else f"{action} failed"
@@ -411,11 +541,53 @@ async def run_action(registry: ToolRegistry, raw_action: object, args: dict[str,
     )
 
 
-async def _computer(registry: ToolRegistry, arguments: dict[str, Any]) -> StructuredToolResult:
-    return await run_action(registry, arguments.get("action"), arguments)
+_POINT_SCHEMA = {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}
+_FIELDS = {
+    "element_id": {"type": "string", "maxLength": 40},
+    "coordinate": _POINT_SCHEMA,
+    "start_coordinate": _POINT_SCHEMA,
+    "path": {"type": "array", "items": _POINT_SCHEMA, "minItems": 1},
+    "text": {"type": "string"},
+    "modifiers": {"type": "array", "items": {"type": "string"}},
+    "repeat": {"type": "integer", "minimum": 1, "maximum": 100},
+    "hold": {"type": "boolean"},
+    "release": {"type": "boolean"},
+    "duration": {"type": "number", "minimum": 0, "maximum": 10},
+    "scroll_direction": {"type": "string", "enum": list(_SCROLL_UNIT)},
+    "scroll_amount": {"type": "integer", "minimum": 1, "maximum": 2**31 - 1},
+    "display": {"type": "integer", "minimum": 0},
+}
+_PARAMETERS = {
+    "type": "object", "required": ["action"], "additionalProperties": False,
+    "properties": {
+        "action": {"type": "string", "enum": [*_READ_ACTIONS, *_INPUT_ACTIONS, "batch"]},
+        **_FIELDS,
+        "actions": {
+            "type": "array", "minItems": BATCH_MIN, "maxItems": BATCH_MAX,
+            "items": {
+                "type": "object", "required": ["action"], "additionalProperties": False,
+                "properties": {
+                    "action": {"type": "string", "enum": list(_BATCH_FIELDS)},
+                    **{name: schema for name, schema in _FIELDS.items() if name != "display"},
+                },
+            },
+        },
+    },
+}
 
 
 def register(registry: ToolRegistry) -> None:
     if not registry.computer_enabled:
         return
-    registry.register_session_tool("computer", _computer, binding="loop", approval_subject="action", description="Control the desktop. Use observe for a screenshot plus accessibility ids. Use press, focus, or set_value with a fresh element_id; if unsupported, use a separate coordinate action. Input returns a fresh screenshot.", parameters={"type": "object", "properties": {"action": {"type": "string", "enum": list(_ACTION_HANDLERS)}, "element_id": {"type": "string", "maxLength": 40}, "coordinate": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}, "start_coordinate": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}, "path": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}, "minItems": 1}, "text": {"type": "string"}, "modifiers": {"type": "array", "items": {"type": "string"}}, "repeat": {"type": "integer", "minimum": 1, "maximum": 100}, "hold": {"type": "boolean"}, "release": {"type": "boolean"}, "duration": {"type": "number", "minimum": 0, "maximum": 10}, "scroll_direction": {"type": "string", "enum": list(_SCROLL_UNIT)}, "scroll_amount": {"type": "integer", "minimum": 1}, "display": {"type": "integer", "minimum": 0}}, "required": ["action"], "additionalProperties": False}, validation_error_result=_validation_error_result)
+    registry.register_session_tool(
+        "computer", _computer, binding="loop", approval_subject="action",
+        description=(
+            "Control the desktop. Use observe for a screenshot plus accessibility ids. "
+            "Use press, focus, or set_value with a fresh element_id; if unsupported, use a separate coordinate action. "
+            "Input returns a fresh screenshot. Batch 2–5 discrete actions with one final screenshot; "
+            "an element action may only come first. Batch only stable sequences that do not need intermediate inspection. "
+            "Use separate calls and fresh observation for app switches, async updates, destructive ambiguity, "
+            "or another element action. Do not batch key holds or releases."
+        ),
+        parameters=_PARAMETERS, validation_error_result=_validation_error_result,
+    )

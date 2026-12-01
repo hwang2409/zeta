@@ -205,6 +205,7 @@ from zeta.tui.render import (
     render_agent_notification,
     render_agent_progress,
     render_agent_receipt,
+    render_approval_card,
     render_code,
     render_event,
     render_line,
@@ -18397,3 +18398,29 @@ def test_child_registry_has_no_computer_tool(tmp_path: Path) -> None:
         asyncio.run(child.close(background_task_cause="test cleanup"))
         asyncio.run(registry.close(background_task_cause="test cleanup"))
         child_store.close()
+
+
+@pytest.mark.parametrize(("completed", "label"), [(None, "batch · 2 actions"), (1, "batch 1/2"), (2, "batch 2/2")])
+def test_computer_batch_cards_hide_member_payloads(completed: int | None, label: str) -> None:
+    call = ToolCall("batch", "computer", {"action": "batch", "actions": [
+        {"action": "type", "text": "private typed string"}, {"action": "key", "text": "TAB"},
+    ]})
+    result = None if completed is None else ToolResult(call.id, "result", completed < 2, structured_content={
+        "computer": {"action": "batch", "batch_total": 2, "batch_completed": completed,
+                     **({"stopped_index": 1, "stopped_action": "key"} if completed == 1 else {})},
+    })
+    event = StreamEvent(
+        StreamEventType.TOOL_EXECUTION_START if result is None else StreamEventType.TOOL_EXECUTION_END,
+        tool_call=call, tool_result=result,
+    )
+    rendered = render_event(event)
+    assert rendered is not None
+    text = renderable_plain(rendered)
+    assert label in text
+    assert ("stopped at key" in text) is (completed == 1)
+    assert "private typed string" not in text
+    if completed is None:
+        approval = renderable_plain(render_approval_card(call.name, call.arguments))
+        assert "batch · 2 actions: type, key" in approval
+        assert "/always grants all computer actions for this session" in approval
+        assert "private typed string" not in approval

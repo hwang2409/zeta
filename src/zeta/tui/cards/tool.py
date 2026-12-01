@@ -123,6 +123,9 @@ def computer_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     if state is None:
         return tool_card(event, running=running)
     action = state["action"]
+    if total := state.get("batch_total"):
+        completed = state.get("batch_completed")
+        action = f"batch {completed}/{total}" if completed is not None else f"batch · {total} actions"
     control = state["control"]
     parts = ["⏺ computer"]
     if control == "denied":
@@ -133,6 +136,8 @@ def computer_tool_card(event: StreamEvent, running: bool) -> RenderableType:
         parts.extend((action, control))
         if result is not None and result.is_error:
             parts.append("error")
+    if stopped := state.get("stopped_action"):
+        parts.append(f"stopped at {stopped}")
     if "ax_elements" in state:
         label = f"AX: {state['ax_elements']} elements"
         parts.append(f"{label} (partial)" if state.get("ax_partial") else label)

@@ -24,6 +24,7 @@ from zeta.protocol.types import (
 )
 from zeta.server.connections import ConnectionRegistry
 from zeta.server.event_contract import (
+    approval_request,
     assistant_message,
     tool_end,
     tool_output,
@@ -143,7 +144,10 @@ def test_live_projection_golden_params_are_byte_exact() -> None:
 
 
 def _computer_event(control: str, *, action: str = "type", bundle: object = "com.example.app", shortcut: object = "ctrl+opt+cmd+esc") -> StreamEvent:
-    call = ToolCall("computer-call", "computer", {"action": action, "text": "secret input"})
+    arguments = {"action": action, "text": "secret input"}
+    if action == "batch":
+        arguments = {"action": "batch", "actions": [{"action": "type", "text": "secret input"}, {"action": "key", "text": "TAB"}]}
+    call = ToolCall("computer-call", "computer", arguments)
     structured = {
         "computer": {
             "action": action,
@@ -153,6 +157,7 @@ def _computer_event(control: str, *, action: str = "type", bundle: object = "com
             "has_screenshot": True,
             "thumbnail": "raw-base64",
             **({"ax_elements": 3, "ax_partial": True} if action == "observe" else {}),
+            **({"batch_total": 2, "batch_completed": 1, "stopped_index": 1, "stopped_action": "key"} if action == "batch" else {}),
         },
         "unrelated": "private result",
     }
@@ -249,7 +254,7 @@ def test_computer_projection_omits_malformed_optional_values_and_extras() -> Non
     assert len(json.dumps(params)) < 1000
 
 
-@pytest.mark.parametrize("action", ["type", "observe"])
+@pytest.mark.parametrize("action", ["type", "observe", "batch"])
 def test_computer_history_matches_live_state_and_stubs_images(action: str) -> None:
     event = _computer_event("idle" if action == "observe" else "denied", action=action, bundle="com.example.app")
     live = _wire(event, start=False)
@@ -283,6 +288,15 @@ def test_computer_history_matches_live_state_and_stubs_images(action: str) -> No
     history_wire = json.dumps(rows)
     assert "raw-base64" not in history_wire
     assert "private result" not in history_wire
+    if action == "batch":
+        assert _wire(event, start=True)["computer"]["batch_total"] == 2
+        assert live["computer"] == {
+            "action": "batch", "control": "denied", "kill_switch": "ctrl+opt+cmd+esc", "frontmost_bundle_id": "com.example.app",
+            "batch_total": 2, "batch_completed": 1, "stopped_index": 1, "stopped_action": "key",
+        }
+        approval = json.loads(_params("approval_request", approval_request({"request_id": "batch", "tool_call": event.tool_call.to_dict()})))
+        assert approval["params"]["tool_call"]["arguments"] == {"action": "batch", "actions": [{"action": "type"}, {"action": "key"}]}
+        assert "secret input" not in history_wire + json.dumps(live) + json.dumps(approval)
     if action == "observe":
         assert live["computer"]["ax_elements"] == 3
         assert live["computer"]["ax_partial"] is True

@@ -2060,6 +2060,17 @@ calls (`press`, `focus`, `set_value`) expose the selected `element_id` in live
 computer state and fidelity-history call arguments. These projections omit the
 text passed to `set_value`.
 
+For `computer(batch)`, `computer.batch_total` is the requested member count
+(2–5). On `tool_end` and in fidelity history, `batch_completed` counts the
+members that completed, even when the final screenshot was withheld. When a
+batch stops, `stopped_index` is the zero-based index of the first uncompleted
+member and `stopped_action` is its action name. Rejected inputs may omit progress
+fields. Live and fidelity-history tool calls omit the nested member arguments.
+Batch approvals expose only the ordered member action names in
+`tool_call.arguments.actions`, never member arguments such as typed text.
+`computer(batch)` is a separate approval subject; an `always` decision through
+the approval interface still grants the whole `computer` tool for the session.
+
 ```json
 {"jsonrpc":"2.0","method":"event","params":{"event":"tool_start","session_id":"abc123","tool_call":{"id":"tool-call-1","name":"read","arguments":{"path":"README.md"}},"data":{}}}
 ```

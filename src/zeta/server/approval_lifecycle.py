@@ -379,7 +379,7 @@ class ApprovalLifecycle:
         """Return the live wire projection for one tracked request."""
         record = self._state.records.get(request.key)
         request_id = record.wire_id if record is not None else self.wire_id(request.key)
-        return {
+        return event_contract.approval_request({
             "request_id": request_id,
             "tool_call": request.tool_call.to_dict(),
             "delegated": request.child_instance_id is not None,
@@ -390,7 +390,7 @@ class ApprovalLifecycle:
             ),
             **({"label": request.label} if request.label is not None else {}),
             **(fields or {}),
-        }
+        })
 
     def core_key(self, request_id: str) -> ApprovalKey:
         for key, record in self._state.records.items():
@@ -411,12 +411,12 @@ class ApprovalLifecycle:
         if record is None or record.request is None:
             return None
         terminal = data or {}
-        return {
+        return event_contract.approval_end({
             "request_id": record.wire_id,
             "tool_call": record.request.tool_call.to_dict(),
             "data": terminal,
             **({"reason": terminal["reason"]} if "reason" in terminal else {}),
-        }
+        })
 
     def active_keys(self) -> tuple[ApprovalKey, ...]:
         return tuple(self._state.records)

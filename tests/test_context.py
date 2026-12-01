@@ -34,6 +34,7 @@ from zeta.core.store import ConversationEntry, ConversationStore
 from zeta.runtime.loop.agent import AgentLoop
 from zeta.skills import SkillCatalog
 from zeta.tools import ToolRegistry
+from zeta.tools.computer.backend import ComputerError
 from zeta.tools.computer.fake import FakeBackend as ComputerFakeBackend
 from zeta.providers.anthropic import build_messages_payload
 from zeta.codex import CodexStreamError
@@ -142,10 +143,14 @@ def owned_context_store(tmp_path: Path):
         store.close()
 
 
-@pytest.mark.asyncio
+@pytest.mark.parametrize("partial_batch", [False, True])
 async def test_registered_computer_receipt_does_not_persist_screenshot(
-    tmp_path: Path,
+    tmp_path: Path, partial_batch: bool,
 ) -> None:
+    class FailingKeyBackend(ComputerFakeBackend):
+        async def key(self, *args):
+            raise ComputerError("internal", "key failed")
+
     store = ConversationStore(tmp_path)
     registry = ToolRegistry(
         tmp_path,
@@ -156,10 +161,13 @@ async def test_registered_computer_receipt_does_not_persist_screenshot(
             persist_screenshots=False,
         ),
     )
-    registry.computer_backend = ComputerFakeBackend()
+    registry.computer_backend = FailingKeyBackend() if partial_batch else ComputerFakeBackend()
+    arguments = {"action": "screenshot"}
+    if partial_batch:
+        arguments = {"action": "batch", "actions": [{"action": "type", "text": "first"}, {"action": "key", "text": "TAB"}]}
     backend = FakeBackend(
         [
-            ScriptedTurn(tool_calls=[ToolCall("shot", "computer", {"action": "screenshot"})]),
+            ScriptedTurn(tool_calls=[ToolCall("shot", "computer", arguments)]),
             ScriptedTurn(content=[TextContent("done")]),
         ]
     )
@@ -176,6 +184,7 @@ async def test_registered_computer_receipt_does_not_persist_screenshot(
             for event in events
             if event.type is StreamEventType.TOOL_EXECUTION_END
         )
+        assert live_result.is_error is partial_batch
         marker = _images_data(live_result)[0]
         session_json = (store.session_dir / "conversation.jsonl").read_text()
         assert marker not in session_json

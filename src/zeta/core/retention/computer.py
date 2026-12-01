@@ -87,12 +87,11 @@ class ComputerScreenshotRetention:
     def remember(self, result: ToolResult) -> None:
         """Replace the live screenshot after its durable row commits."""
 
-        if (
-            _computer_screenshot(result)
-            and not result.is_error
-            and not result.is_canceled
-            and _images(result)
-        ):
+        if not _computer_screenshot(result) or result.is_canceled or not _images(result):
+            return
+        # A partial batch can fail an input and still get a safe follow-up frame.
+        assert result.structured_content is not None
+        if not result.is_error or result.structured_content["computer"].get("action") == "batch":
             self._latest = _RetainedScreenshot(result)
 
     def project(self, messages: Sequence[Message]) -> list[Message]:
