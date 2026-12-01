@@ -3227,8 +3227,12 @@ async def test_resolve_approval_writes_through_detached_writer(
 
 
 @pytest.mark.asyncio
-async def test_status_store_integrity_failure_is_server_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("error_type", [RuntimeError, ConversationIntegrityError])
+async def test_status_internal_error_logs_one_traceback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    error_type: type[Exception],
 ) -> None:
     server = ZetaServer(
         provider="codex",
@@ -3241,16 +3245,30 @@ async def test_status_store_integrity_failure_is_server_error(
     )
     reader, writer = await _ready(server)
 
+    private_message = "store read failed: private-exception-detail"
+    params = {"token": "private-request-token"}
+
     async def fail_read() -> list[dict[str, object]]:
-        raise ConversationIntegrityError("store read failed")
+        cause = OSError("private-cause-detail")
+        raise error_type(private_message) from cause
 
     monkeypatch.setattr(server.controllers.attached().control, "pending_approvals", fail_read)
     try:
-        response = (await _request(reader, writer, 3, "status"))[-1]
-        assert response["error"] == {
-            "code": -32000,
-            "message": "store read failed",
+        response = (await _request(reader, writer, 3, "status", params))[-1]
+        assert response == {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "error": {"code": -32000, "message": private_message},
         }
+        records = [record for record in caplog.records if record.name == "zeta.server.server"]
+        assert len(records) == 1, "expected exactly one internal request failure record"
+        assert records[0].exc_info is not None
+        assert "method='status'" in records[0].getMessage()
+        assert "request_id=3" in records[0].getMessage()
+        assert "Traceback (most recent call last)" in caplog.text
+        assert "in fail_read" in caplog.text
+        assert error_type.__name__ in caplog.text
+        assert "private-" not in caplog.text
     finally:
         await close_serve(server, writer)
 

@@ -102,6 +102,14 @@ async def _drain_released_leases() -> None:
             logger.exception("draining released leases failed")
 
 
+def _log_request_failure(method: str, request_id: str | int, exc: Exception) -> None:
+    # Keep the stack but not the original exception text or chain, which may contain secrets.
+    logger.exception(
+        "internal request failure: method=%r request_id=%r", method, request_id,
+        exc_info=(Exception, Exception(type(exc).__name__), exc.__traceback__),
+    )
+
+
 class ServerAlreadyListeningError(RuntimeError):
     def __init__(self, path: Path) -> None:
         super().__init__(f"a server is already listening on {path}")
@@ -996,6 +1004,7 @@ class _Client:
                 )
             )
         except ConversationIntegrityError as exc:
+            _log_request_failure(request["method"], request_id, exc)
             await self._write(
                 self.codec.error_response(
                     request_id, ErrorDescriptor.INTERNAL_ERROR, str(exc)
@@ -1008,6 +1017,7 @@ class _Client:
                 )
             )
         except Exception as exc:  # noqa: BLE001 - keep the socket alive
+            _log_request_failure(request["method"], request_id, exc)
             await self._write(
                 self.codec.error_response(
                     request_id, ErrorDescriptor.INTERNAL_ERROR, str(exc)
