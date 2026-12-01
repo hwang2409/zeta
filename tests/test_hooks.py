@@ -517,14 +517,16 @@ async def hook_process_group(
         for process in processes:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (PermissionError, ProcessLookupError):
                 pass
-            await process.wait()
         for writer in writers:
             writer.close()
-            await writer.wait_closed()
         server.close()
-        await server.wait_closed()
+        for process in processes:
+            await asyncio.wait_for(process.wait(), timeout=10)
+        for writer in writers:
+            await asyncio.wait_for(writer.wait_closed(), timeout=10)
+        await asyncio.wait_for(server.wait_closed(), timeout=10)
 
 
 @pytest.mark.asyncio
