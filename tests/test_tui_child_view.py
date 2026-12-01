@@ -36,12 +36,15 @@ from zeta.core.checkpoints.mutation import AppendConversationRows, ConversationR
 from zeta.core.hooks import HookManager
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
+    ErrorInfo,
     Message,
     MessageRole,
     StreamEvent,
     StreamEventType,
     TextContent,
     ToolCall,
+    ToolResult,
+    ToolUseContent,
 )
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
@@ -492,7 +495,7 @@ async def test_root_background_rows_arrive_in_order_after_child_view(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("producer", ["hook", "retry"])
+@pytest.mark.parametrize("producer", ["hook", "retry", "passthrough", "failure"])
 async def test_live_root_row_returns_in_order_after_child_view(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, producer: str,
 ) -> None:
@@ -504,10 +507,26 @@ async def test_live_root_row_returns_in_order_after_child_view(
         output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=120), enable_cpr=False)
         rows = ["root-B5C-first", f"root-B5C-{producer}", "root-B5C-last"]
 
-        async def retry_turn(*args, **kwargs):
-            yield StreamEvent(StreamEventType.RETRY, data={"text": rows[1]})
+        async def foreground_turn(*args, **kwargs):
+            if producer == "retry":
+                yield StreamEvent(StreamEventType.RETRY, data={"text": rows[1]})
+                return
+            error = ErrorInfo("backend_error", rows[1])
+            failed_seq = store.active_branch_head_sequence() + 1
+            loop._persist_partial_with_cancelled_tools(
+                [ToolUseContent(ToolCall("partial", "bash", {"command": "true"}))],
+                None,
+                failure=error,
+            )
+            assert store.active_branch_head_sequence() > failed_seq
+            yield StreamEvent(StreamEventType.ERROR, error=error, row_seq=failed_seq)
 
-        monkeypatch.setattr(loop, "run_turn", retry_turn)
+        async def shell_macro(registry, call, log_path, *, lifecycle_sink, **kwargs):
+            lifecycle_sink("execution_start")
+            return ToolResult(call.id, rows[1], structured_content={"exit_code": 0})
+
+        monkeypatch.setattr(loop, "run_turn", foreground_turn)
+        monkeypatch.setattr("zeta.tui.slash_handlers.command_runtime.run_shell_macro", shell_macro)
         with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
             session = app._make_session()
             run_task = asyncio.create_task(app.run(session))
@@ -522,15 +541,26 @@ async def test_live_root_row_returns_in_order_after_child_view(
                     ))
                     if producer == "hook":
                         hooks.notice_sink(rows[1])
+                    elif producer == "passthrough":
+                        await app._run_shell_passthrough("printf fixture")
                     else:
-                        await app._consume_turn("offline retry fixture")
+                        await app._consume_turn("offline foreground fixture")
+                        if producer == "failure":
+                            result = store.tool_result("partial")
+                            assert result is not None and result.is_canceled
                     loop._publish_background_event(StreamEvent(
                         StreamEventType.CONFIG_CHANGED, data={"message": rows[2]},
                     ))
                 assert not re.findall(r"root-B5C-[a-z]+", await _terminal_text(app))
                 await _return_to_root(app, pipe)
                 drawn_rows = re.findall(r"root-B5C-[a-z]+", await _terminal_text(app))
-                assert drawn_rows == rows, f"{producer} row must appear once, in arrival order"
+                expected = [rows[1], rows[0], rows[2]] if producer == "failure" else rows
+                assert drawn_rows == expected, f"{producer} row must appear once in root"
+                if producer == "failure":
+                    with set_app(session.app):
+                        app._render_active_resident_history()
+                        app._invalidate_prompt()
+                    assert re.findall(r"root-B5C-[a-z]+", await _terminal_text(app)) == expected
             finally:
                 with set_app(session.app):
                     app.request_exit()

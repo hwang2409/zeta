@@ -6,10 +6,6 @@ from typing import TYPE_CHECKING
 
 from rich.console import RenderableType
 
-from ..protocol.types import ErrorInfo
-
-RowKey = str | tuple[str, ErrorInfo]
-
 if TYPE_CHECKING:
     from .app import TUIApp
 
@@ -17,20 +13,21 @@ if TYPE_CHECKING:
 class RootNoticeRows:
     """Defer live-only rows in arrival order while a child owns the pager.
 
-    Skip mutable message and tool projections: root history rebuilds them.
-    Keep notices with a receipt and errors with a matching history entry in
-    delivery order instead; history leaves those copies for replay by key.
+    An explicit entry id means history owns the completed row, so do not
+    queue it. Mutable projections are only painted while root is visible.
+    Receipt delivery is separate: its live copy owns presentation because
+    a presentation marker can suppress the persisted notification.
     """
 
     def __init__(self, app: TUIApp) -> None:
         self._app = app
-        self._pending: list[tuple[RenderableType, RowKey | None, bool | None]] = []
+        self._pending: list[tuple[RenderableType, str | None, bool | None]] = []
         self._live_sequence = 0
         self._live_entry_id: str | None = None
         self._live_unit_ordinal = 0
 
     @property
-    def showing_history_projection(self) -> bool:
+    def showing_root(self) -> bool:
         return not self._app._agent_navigation.child_view_active
 
     def hold(
@@ -38,12 +35,14 @@ class RootNoticeRows:
         row: RenderableType,
         *,
         blank_before: bool | None = None,
-        key: RowKey | None = None,
+        entry_id: str | None = None,
+        receipt_id: str | None = None,
     ) -> bool:
-        """Take ownership of a live row if root is hidden."""
-        if self.showing_history_projection:
+        """While root is hidden, queue live rows and leave persisted rows to history."""
+        if self.showing_root:
             return False
-        self._pending.append((row, key, blank_before))
+        if entry_id is None:
+            self._pending.append((row, receipt_id, blank_before))
         return True
 
     def publish(
@@ -51,32 +50,29 @@ class RootNoticeRows:
         row: RenderableType | None,
         *,
         receipt_id: str | None = None,
-        error: ErrorInfo | None = None,
+        entry_id: str | None = None,
         blank_before: bool | None = False,
     ) -> None:
         """Print or hold a notice. None for blank_before keeps raw layout."""
         if row is None:
             return
-        key: RowKey | None = receipt_id
-        if error is not None and not self.showing_history_projection:
-            entry_id = self._app.loop.store.active_branch_head_id()
-            if entry_id is not None:
-                key = (entry_id, error)
-        if not self.hold(row, blank_before=blank_before, key=key):
+        if not self.hold(
+            row, blank_before=blank_before, entry_id=entry_id, receipt_id=receipt_id
+        ):
             self._print(row, blank_before)
 
-    def pending_keys(self) -> set[RowKey]:
+    def pending_receipt_ids(self) -> set[str]:
         """History must leave these copies for live replay in arrival order."""
-        return {key for _, key, _ in self._pending if key is not None}
+        return {receipt_id for _, receipt_id, _ in self._pending if receipt_id is not None}
 
     def replay(self) -> None:
         rows, self._pending = self._pending, []
         seen_receipts: set[str] = set()
-        for row, key, blank_before in rows:
-            if isinstance(key, str):
-                if key in seen_receipts:
+        for row, receipt_id, blank_before in rows:
+            if receipt_id is not None:
+                if receipt_id in seen_receipts:
                     continue
-                seen_receipts.add(key)
+                seen_receipts.add(receipt_id)
             self._print(row, blank_before)
 
     def append(self, row: RenderableType) -> None:

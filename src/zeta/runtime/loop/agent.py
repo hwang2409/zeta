@@ -844,9 +844,11 @@ class AgentLoop(
                 ),
             )
         if setup_error is not None:
-            self._persist_partial_with_cancelled_tools([], None, failure=setup_error)
+            failed_seq = self._persist_partial_with_cancelled_tools(
+                [], None, failure=setup_error
+            )
             yield StreamEvent(StreamEventType.AGENT_START)
-            yield StreamEvent(StreamEventType.ERROR, error=setup_error)
+            yield StreamEvent(StreamEventType.ERROR, error=setup_error, row_seq=failed_seq)
             if self.agent_instance_id is None:
                 await step_delivery.admit_terminal("foreground_end")
             yield StreamEvent(StreamEventType.AGENT_END)
@@ -1024,12 +1026,14 @@ class AgentLoop(
                             yield StreamEvent(StreamEventType.AGENT_END)
                             return
                         if isinstance(disposition, ErrorInfo):
-                            self._persist_partial_with_cancelled_tools(
+                            failed_seq = self._persist_partial_with_cancelled_tools(
                                 [], None, failure=disposition
                             )
                             if disposition.code == NO_PROGRESS_LOOP_CODE and self.agent_instance_id is not None:
                                 await self._background_owner.conversation_channel.publish_not_delivered(self, disposition.message)
-                            yield StreamEvent(StreamEventType.ERROR, error=disposition)
+                            yield StreamEvent(
+                                StreamEventType.ERROR, error=disposition, row_seq=failed_seq
+                            )
                             yield StreamEvent(StreamEventType.AGENT_END)
                             return
                     if (
@@ -1234,7 +1238,7 @@ class AgentLoop(
                             provider_error=getattr(original, "provider_error", True),
                         )
                 self._dispatch_progress.reset()
-                self._persist_partial_with_cancelled_tools(
+                failed_seq = self._persist_partial_with_cancelled_tools(
                     partial_blocks, assistant_message, failure=provider_error
                 )
                 auth_account = None
@@ -1249,6 +1253,7 @@ class AgentLoop(
                     StreamEventType.ERROR,
                     error=provider_error,
                     data=provider_error_data,
+                    row_seq=failed_seq,
                     auth_account=auth_account,
                 )
                 if self.agent_instance_id is None:

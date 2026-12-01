@@ -892,7 +892,7 @@ class StreamEvent:
     tool_result: ToolResult | None = None
     error: ErrorInfo | None = None
     data: dict[str, Any] = field(default_factory=dict)
-    # seq of the committed history row this event presents; serve-internal, never sent
+    # seq of the committed history row this event presents; internal, never sent
     row_seq: int | None = None
     # Live-only projection from the credential adapter, never persisted.
     auth_account: dict[str, str] | None = None

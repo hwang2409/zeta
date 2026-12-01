@@ -102,7 +102,8 @@ class TranscriptPresenter:
         )
 
     def append_blank(self) -> None:
-        self.transcript.append_blank()
+        if self._show_history_projection():
+            self.transcript.append_blank()
 
     def print(self, renderable: RenderableType | None) -> None:
         if renderable is None:
@@ -118,12 +119,10 @@ class TranscriptPresenter:
     ) -> _TranscriptUnit | None:
         if renderable is None:
             return None
-        if self._root_rows is not None:
-            if user:
-                if not self._show_history_projection():
-                    return None
-            elif self._root_rows.hold(renderable, blank_before=blank_before):
-                return None
+        if self._root_rows is not None and self._root_rows.hold(
+            renderable, blank_before=blank_before
+        ):
+            return None
         if self._printed_units:
             if self._full_screen_active():
                 if not blank_before or not (
@@ -144,10 +143,11 @@ class TranscriptPresenter:
         return None
 
     def print_user(self, renderable: RenderableType | None) -> None:
-        self.print_unit(renderable, user=True)
+        if self._show_history_projection():
+            self.print_unit(renderable, user=True)
 
     def _show_history_projection(self) -> bool:
-        return self._root_rows is None or self._root_rows.showing_history_projection
+        return self._root_rows is None or self._root_rows.showing_root
 
     def _remember_assistant_region(self, unit_start: int) -> None:
         self._assistant_message_region.extend(self.transcript._units[unit_start:])
@@ -457,6 +457,8 @@ class TranscriptPresenter:
         return rendered
 
     def update_tool_region(self, event: StreamEvent) -> bool:
+        if not self._show_history_projection():
+            return False
         rendered = self.render_event(event)
         if not isinstance(rendered, Text):
             return False
@@ -525,13 +527,21 @@ class TranscriptPresenter:
         event: StreamEvent,
         *,
         aborted: bool,
+        entry_id: str | None = None,
     ) -> ToolEventPresentation | None:
-        if (
-            event.tool_call is not None
-            and not self._show_history_projection()
-        ):
-            # The call and result cards are reconstructed from model history.
-            return ToolEventPresentation(visible_output=True, stop_after_tool=aborted)
+        if not self._show_history_projection():
+            # Start/update events paint a mutable preview, not a completed row.
+            if event.type is not StreamEventType.TOOL_EXECUTION_END:
+                return ToolEventPresentation()
+            lifecycle_key = _event_tool_lifecycle_key(event)
+            if lifecycle_key is not None:
+                self._active_tool_calls.discard(lifecycle_key)
+                self._background_tool_ids.discard(lifecycle_key)
+            rendered = self.render_event(event)
+            self._root_rows.publish(rendered, entry_id=entry_id)
+            return ToolEventPresentation(
+                visible_output=rendered is not None, stop_after_tool=aborted,
+            )
         if event.type is StreamEventType.TOOL_EXECUTION_START:
             self.reset_assistant_unit()
             lifecycle_key = _event_tool_lifecycle_key(event)
@@ -630,6 +640,9 @@ class TranscriptPresenter:
     def replay_tool_result(self, event: StreamEvent) -> None:
         """Render a persisted tool result with the live card lifecycle."""
 
+        if not self._show_history_projection():
+            return
+
         call = event.tool_call
         if not self._full_screen_active():
             rendered = self.render_event(event)
@@ -654,6 +667,9 @@ class TranscriptPresenter:
 
     def replay_tool_start(self, event: StreamEvent) -> None:
         """Render a persisted tool start without marking it as live."""
+
+        if not self._show_history_projection():
+            return
 
         call = event.tool_call
         if call is None:

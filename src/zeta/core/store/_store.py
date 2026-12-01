@@ -1335,6 +1335,11 @@ class ConversationStore(
             if isinstance(item, ToolUseContent) and item.tool_call.id not in self._delivery_fold.tool_result_seqs
         ))
 
+    def tool_result_row_id(self, tool_call_id: str) -> str | None:
+        """Return the installed result entry id without reading the payload."""
+        seq = self._delivery_fold.tool_result_seqs.get(tool_call_id)
+        return self.row_id_at(seq) if seq is not None else None
+
     def tool_result(self, tool_call_id: str) -> ToolResult | None:
         """Return a strict tool result after waiting for concurrent writers."""
         with self._append_lock():

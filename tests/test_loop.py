@@ -3031,6 +3031,7 @@ async def test_provider_error_event_persists_partial_state_and_ends_turn(
         StreamEventType.ERROR,
         StreamEventType.AGENT_END,
     ]
+    assert events[-2].row_seq == store.active_branch_head_sequence()
     assert StreamEventType.TURN_END not in [event.type for event in events]
     assert [message.content[0].text for message in branch_messages(store)[1:]] == [
         "partial"

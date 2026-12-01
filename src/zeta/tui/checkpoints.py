@@ -54,7 +54,6 @@ from .render import (
     render_markdown,
     render_thought,
 )
-from .root_notices import RowKey
 
 FORCE_FLAGS = frozenset({"--force", "-f", "!"})
 _MAX_DEFERRED_TOOL_UPDATES = 64
@@ -714,11 +713,11 @@ class CheckpointTranscriptMixin:
             for unit in page.units
             if not hasattr(unit.value, "type")
         )
-        held_rows = self._root_notices.pending_keys()
+        held_receipts = self._root_notices.pending_receipt_ids()
         self._rendering_history = True
         try:
             for _ in self._render_history_entries(
-                entries, rendered_notifications, held_rows
+                entries, rendered_notifications, held_receipts
             ):
                 pass
         finally:
@@ -739,7 +738,7 @@ class CheckpointTranscriptMixin:
         self,
         branch: tuple[Any, ...],
         rendered_notifications: list[str],
-        held_rows: Collection[RowKey] = (),
+        held_receipts: Collection[str] = (),
     ) -> Iterator[None]:
         """Render one already bounded, detached history page."""
 
@@ -804,7 +803,7 @@ class CheckpointTranscriptMixin:
                         and entry.id not in acknowledged_notifications
                         and entry.id not in presented_notifications
                     ):
-                        if entry.id in held_rows:
+                        if entry.id in held_receipts:
                             # The live delivery will paint this receipt in arrival order.
                             rendered_notifications.append(entry.id)
                             yield
@@ -859,10 +858,9 @@ class CheckpointTranscriptMixin:
                             self._failed_turn = (assistant_text(last_user), last_user)
                         else:
                             self._failed_turn = None
-                        if (entry.id, error) not in held_rows:
-                            self._print_unit(
-                                render_event(StreamEvent(StreamEventType.ERROR, error=error))
-                            )
+                        self._print_unit(
+                            render_event(StreamEvent(StreamEventType.ERROR, error=error))
+                        )
                 elif (
                     message.role is MessageRole.TOOL_RESULT
                     and message.tool_result is not None

@@ -102,7 +102,7 @@ class TurnPersistenceMixin:
         assistant_message: Message | None,
         *,
         failure: ErrorInfo | None = None,
-    ) -> None:
+    ) -> int | None:
         if assistant_message is None:
             durable_blocks = [
                 block
@@ -112,7 +112,7 @@ class TurnPersistenceMixin:
                 or block.signature
             ]
             if not durable_blocks and failure is None:
-                return
+                return None
             assistant_message = Message(MessageRole.ASSISTANT, durable_blocks)
         assistant_message = self._annotate_current_turn(assistant_message)
         metadata = dict(assistant_message.metadata)
@@ -131,7 +131,7 @@ class TurnPersistenceMixin:
             tool_result=assistant_message.tool_result,
             metadata=metadata,
         )
-        self.store.append_message(durable_message(assistant_message))
+        return self.store.append_message(durable_message(assistant_message)).seq
 
     def _persist_partial_with_cancelled_tools(
         self: AgentLoop,
@@ -139,8 +139,8 @@ class TurnPersistenceMixin:
         assistant_message: Message | None,
         *,
         failure: ErrorInfo | None = None,
-    ) -> None:
-        self._persist_partial(partial_blocks, assistant_message, failure=failure)
+    ) -> int | None:
+        partial_seq = self._persist_partial(partial_blocks, assistant_message, failure=failure)
         blocks = (
             assistant_message.content
             if assistant_message is not None
@@ -150,3 +150,4 @@ class TurnPersistenceMixin:
             block.tool_call for block in blocks if isinstance(block, ToolUseContent)
         ]
         self._finalize_tool_results(calls, [None] * len(calls))
+        return partial_seq

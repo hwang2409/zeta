@@ -22,7 +22,12 @@ from ..transcript import stream_key
 class StreamEventMixin:
     """Render model, tool, and background stream events."""
 
-    def _handle_tool_event(self, event: StreamEvent) -> bool:
+    def _persisted_tool_result_id(self, event: StreamEvent) -> str | None:
+        if event.type is StreamEventType.TOOL_EXECUTION_END and event.tool_result is not None:
+            return self.loop.store.tool_result_row_id(event.tool_result.tool_call_id)
+        return None
+
+    def _handle_tool_event(self, event: StreamEvent, *, entry_id: str | None = None) -> bool:
         self._refresh_decisions_for_event(event)
         if event.type is StreamEventType.TOOL_APPROVAL_START:
             if event.tool_call is not None and not event.data.get("inline_shell"):
@@ -81,6 +86,7 @@ class StreamEventMixin:
         presentation = self._presenter.handle_tool_event(
             event,
             aborted=aborted,
+            entry_id=entry_id,
         )
         if presentation is not None and presentation.visible_output:
             self._turn_had_visible_output = True
@@ -129,7 +135,9 @@ class StreamEventMixin:
         }:
             if event.type is StreamEventType.TOOL_EXECUTION_START:
                 self._agent_navigation.request_refresh()
-            presentation = self._presenter.handle_tool_event(event, aborted=False)
+            presentation = self._presenter.handle_tool_event(
+                event, aborted=False, entry_id=self._persisted_tool_result_id(event)
+            )
             if presentation is not None and presentation.visible_output:
                 if event.type is StreamEventType.TOOL_EXECUTION_END:
                     self._finish_background_invalidation()

@@ -261,7 +261,9 @@ class TurnConsumerMixin:
                     self._update_usage(event)
                     self._usage_tracker.record(event.type, self.model)
                     self._prepare_stream_event(event)
-                    stop_after_tool = self._handle_tool_event(event)
+                    stop_after_tool = self._handle_tool_event(
+                        event, entry_id=self._persisted_tool_result_id(event)
+                    )
                     if self.verbose:
                         self._print(
                             Text(
@@ -403,7 +405,11 @@ class TurnConsumerMixin:
             return False
         if not (suppress_errors and event.type is StreamEventType.ERROR):
             if event.type is StreamEventType.ERROR:
-                self._root_notices.publish(rendered, error=event.error)
+                entry_id = (
+                    self.loop.store.row_id_at(event.row_seq)
+                    if event.row_seq is not None else None
+                )
+                self._root_notices.publish(rendered, entry_id=entry_id)
                 self._turn_had_visible_output = True
             else:
                 self._print_unit(rendered)
