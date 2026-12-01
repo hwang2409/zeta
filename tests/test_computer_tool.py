@@ -301,7 +301,7 @@ async def test_schema_lists_supported_actions(tmp_path: Path) -> None:
     schema_actions = schema["parameters"]["properties"]["action"]["enum"]
     accepted_actions = [arguments["action"] for arguments, _expected in _ACTION_CASES]
     assert len(schema_actions) == len(set(schema_actions))
-    assert {*accepted_actions, "press", "focus", "set_value", "batch"} == set(schema_actions)
+    assert {*accepted_actions, "press", "focus", "set_value", "read_text", "batch"} == set(schema_actions)
 
 
 def _tool_names(registry: ToolRegistry) -> set[str]:
