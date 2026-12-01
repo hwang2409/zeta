@@ -75,6 +75,22 @@ def test_terminal_grader_checks_visits_and_counts_repeats_not_initial_visit():
         assert web.grade() == "repeated page 2 more than three times"
 
 
+@pytest.mark.parametrize(("title_revision", "publish", "passes"), [
+    ("2", b"publish=2&state=saved", True),
+    ("2", b"publish=1&state=saved", False),
+    ("2", b"publish=2&state=invalid", False),
+    ("1", b"publish=2&state=saved", False),
+])
+def test_publish_requires_completed_autosaves_and_latest_revision(title_revision, publish, passes):
+    task_id = "browser-debounced-save"
+    with serve(TASKS[task_id], terminal=TERMINAL_CHECKS[task_id]) as web:
+        http(web.url)
+        http(web.url, b"autosave=days&value=45&revision=1")
+        http(web.url, b"autosave=title&value=North+Harbor+Retention&revision=" + title_revision.encode())
+        http(web.url, publish)
+        assert (web.grade() is None) is passes
+
+
 def test_file_grader_checks_names_contents_extras_and_symlinks(tmp_path):
     task = TASKS["finder-move-two"]
     folder = tmp_path / "files"

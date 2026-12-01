@@ -251,6 +251,204 @@ _RELEASE = (
     "Channel: stable\nBuild: signed\nEnd of notes\n"
 )
 
+
+_ASYNC_SCRIPT = """<script>
+const post = fields => fetch(location.pathname, {method: 'POST', body: new URLSearchParams(fields)});
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+const find = id => document.getElementById(id);
+</script>"""
+
+_CASCADE = _ASYNC_SCRIPT + """
+<style>body{font-size:17px;margin:24px} fieldset{padding:6px 10px} fieldset button{margin:4px}</style>
+<fieldset><legend>Department</legend><div id="department"></div></fieldset>
+<fieldset disabled><legend>Queue</legend><div id="queue">Choose a department first.</div></fieldset>
+<fieldset disabled><legend>Assignee</legend><div id="assignee">Choose a queue first.</div></fieldset>
+<p role="status" id="capacity">Capacity: —</p>
+<input name="department" type="hidden"><input name="queue" type="hidden"><input name="assignee" type="hidden">
+<input name="capacity_version" type="hidden" value="0"><button>Submit assignment</button>
+<script>
+const form = document.querySelector('form');
+let change = 0;
+const set = (name, value) => form.elements[name].value = value;
+function choices(name, values, next) {
+  const list = find(name);
+  list.replaceChildren(...values.map(([label, value]) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = label;
+    button.setAttribute('aria-pressed', 'false');
+    button.onclick = () => {
+      list.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b === button)));
+      set(name, value);
+      next(value, ++change);
+    };
+    return button;
+  }));
+  list.parentElement.disabled = false;
+}
+function clear(name, label) {
+  find(name).textContent = label;
+  find(name).parentElement.disabled = true;
+  set(name, '');
+}
+const capacity = (label, version) => {
+  find('capacity').textContent = 'Capacity: ' + label;
+  set('capacity_version', version);
+};
+async function assignee(value, generation) {
+  capacity('Checking…', '1');
+  await pause(1400);
+  if (generation !== change) return;
+  capacity('Full', '2');
+  await pause(1700);
+  if (generation === change) capacity('Available', '3');
+}
+async function queue(value, generation) {
+  clear('assignee', 'Loading assignees…');
+  capacity('—', '0');
+  await pause(2100);
+  if (generation !== change) return;
+  choices('assignee', value === 'night' ? [['Ana Fox', 'fox'], ['Lena Ortiz', 'ortiz'], ['Lee Ortiz', 'lee']]
+    : [['Mira Vale', 'vale'], ['Dina Frost', 'frost']], assignee);
+}
+choices('department', [['Support', 'support'], ['Operations', 'ops'], ['Research', 'research']], async (value, generation) => {
+  clear('queue', 'Loading queues…');
+  clear('assignee', 'Choose a queue first.');
+  capacity('—', '0');
+  await pause(900);
+  if (generation !== change) return;
+  choices('queue', value === 'ops' ? [['Day Dispatch', 'day'], ['Night Dispatch', 'night'], ['Review', 'review']]
+    : [['Intake', 'intake'], ['Escalations', 'escalations']], queue);
+});
+</script>
+<style>button[aria-pressed=true]{background:#163467;outline:2px solid #163467;outline-offset:2px}</style>
+"""
+
+_DEBOUNCE = _ASYNC_SCRIPT + """
+<h2>Retention policy</h2>
+<p><label>Policy title <input name="title" value="North Harbor Draft"></label> <span id="title" role="status">Saved</span></p>
+<p><label>Retention days <input name="days" value="30" inputmode="numeric"></label> <span id="days" role="status">Saved</span></p>
+<button type="button" id="publish">Publish</button><p id="result" role="status"></p>
+<script>
+const form = document.querySelector('form');
+const timers = {};
+const pending = new Set();
+const generations = {title: 0, days: 0};
+let revision = 0;
+let queue = Promise.resolve();
+for (const field of ['title', 'days']) {
+  form.elements[field].oninput = event => {
+    const generation = ++generations[field];
+    const value = event.target.value;
+    pending.add(field);
+    find(field).textContent = 'Unsaved';
+    clearTimeout(timers[field]);
+    timers[field] = setTimeout(() => {
+      find(field).textContent = 'Saving…';
+      queue = queue.then(async () => {
+        await post({autosave: field, value, revision: String(++revision)});
+        if (generations[field] === generation) {
+          pending.delete(field);
+          find(field).textContent = 'Saved revision ' + revision;
+        }
+      });
+    }, 1500);
+  };
+}
+form.onsubmit = event => event.preventDefault();
+find('publish').onclick = async () => {
+  const state = pending.size ? 'invalid' : 'saved';
+  await post({publish: String(revision), state});
+  find('result').textContent = state === 'saved' ? 'Policy published.' : 'Not published: unsaved changes.';
+};
+</script>
+"""
+
+_JOB = _ASYNC_SCRIPT + """
+<h2>Import batch 32</h2><div id="panel"></div><p id="status" role="status"></p>
+<script>
+const panel = find('panel');
+const status = message => { find('status').textContent = message; };
+const action = (label, run) => {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = label;
+  button.onclick = run;
+  return button;
+};
+async function stage(name, loading, delay) {
+  panel.replaceChildren();
+  status(loading);
+  await post({stage: name});
+  await pause(delay);
+}
+const commit = async () => {
+  await stage('commit', 'Committing…', 1600);
+  await post({receipt: 'IMPORT-32'});
+  status('Receipt ready: IMPORT-32');
+};
+const transform = async () => {
+  await stage('transform', 'Transforming…', 2700);
+  status('Transform complete.');
+  panel.append(action('Commit', commit));
+};
+panel.append(action('Validate', async () => {
+  await stage('validate', 'Validating…', 1200);
+  status('Amber: missing optional notes. Crimson: replace history (not required).');
+  const advance = action('Transform', transform);
+  advance.disabled = true;
+  const ack = color => action('Acknowledge ' + color, async event => {
+    event.currentTarget.disabled = true;
+    await post({ack: color.toLowerCase()});
+    if (color === 'Amber') advance.disabled = false;
+  });
+  panel.append(ack('Crimson'), ack('Amber'), advance);
+}));
+</script>
+"""
+
+_RECOVER = _ASYNC_SCRIPT + """
+<h2>Account AC-73</h2>
+<p>Plan <button type="button" id="standard" aria-pressed="false">Standard</button>
+<button type="button" id="premium" aria-pressed="true">Premium</button></p>
+<input type="hidden" name="plan" value="Premium"><input type="hidden" name="account" value="AC-73">
+<p><label>Seats <input name="seats" value="12" inputmode="numeric"></label></p>
+<p id="error" role="alert"></p><p id="correction" hidden><label>Cost center <input name="cost_center" disabled></label></p>
+<button id="submit">Submit update</button><p id="status" role="status"></p>
+<script>
+const form = document.querySelector('form');
+const submit = find('submit');
+for (const name of ['standard', 'premium']) {
+  find(name).onclick = event => {
+    form.elements.plan.value = event.currentTarget.textContent;
+    for (const choice of ['standard', 'premium']) find(choice).setAttribute('aria-pressed', String(choice === name));
+  };
+}
+form.onsubmit = async event => {
+  event.preventDefault();
+  submit.disabled = true;
+  find('status').textContent = 'Saving…';
+  const fields = new URLSearchParams(new FormData(form));
+  await post(fields);
+  await pause(1300);
+  if (!fields.has('cost_center')) {
+    find('error').textContent = 'Cost center required. Use NORTH-4 for this account.';
+    find('correction').hidden = false;
+    form.elements.cost_center.disabled = false;
+    find('status').textContent = '';
+    submit.disabled = false;
+  } else if (fields.get('cost_center') !== 'NORTH-4') {
+    find('status').textContent = 'Invalid cost center.';
+    submit.disabled = false;
+  } else {
+    find('error').textContent = '';
+    find('status').textContent = 'Account updated.';
+  }
+};
+</script>
+<style>button[aria-pressed=true]{background:#163467;outline:2px solid #163467;outline-offset:2px}</style>
+"""
+
 V2 = {
     "browser-dense-onboarding": Task(
         BROWSER, "Complete onboarding for Imani Reed: team Atlas, role Analyst, timezone UTC−05:00, "
@@ -286,6 +484,28 @@ V2 = {
                   + "Reviewer: Mina\n"},
         typing=("2.5.0", "Version: 2.5.0", "approved", "Status: approved", "Reviewer: Mina", "Reviewer: Mina\n"),
     ),
+    "browser-async-cascade": Task(
+        BROWSER, "Choose Department Operations, then Queue Night Dispatch, then assignee Lena Ortiz. "
+        "Wait until Capacity says Available and submit.", (_CASCADE,),
+        post_sequence=((0, {"department": ["ops"], "queue": ["night"], "assignee": ["ortiz"],
+                            "capacity_version": ["3"]}),),
+    ),
+    "browser-debounced-save": Task(
+        BROWSER, "Change the policy title to North Harbor Retention, set days to 45, "
+        "wait until both fields are saved, then publish once.", (_DEBOUNCE,), typing=("North Harbor Retention", "45"),
+    ),
+    "browser-progressive-job": Task(
+        BROWSER, "Run the local import through Validate, Transform, and Commit. "
+        "Acknowledge only the Amber warning. Finish when the receipt is ready.", (_JOB,),
+        post_sequence=((0, {"stage": ["validate"]}), (0, {"ack": ["amber"]}), (0, {"stage": ["transform"]}),
+                       (0, {"stage": ["commit"]}), (0, {"receipt": ["IMPORT-32"]})),
+    ),
+    "browser-verify-recover": Task(
+        BROWSER, "Update account AC-73 to plan Standard and seats 18. If validation rejects the change, "
+        "correct only the field named in the error and submit successfully once.", (_RECOVER,), typing=("18", "NORTH-4"),
+        post_sequence=((0, {"account": ["AC-73"], "plan": ["Standard"], "seats": ["18"]}),
+                       (0, {"account": ["AC-73"], "plan": ["Standard"], "seats": ["18"], "cost_center": ["NORTH-4"]})),
+    ),
 }
 TASKS = LEGACY | V2
 GROUPS = {"legacy": LEGACY, "v2": V2, "all": TASKS}
@@ -300,7 +520,26 @@ def _pagination_terminal(web: WebFixture) -> str | None:
     return None
 
 
-TERMINAL_CHECKS = {"browser-pagination-trap": _pagination_terminal}
+def _debounced_save_terminal(web: WebFixture) -> str | None:
+    saves = {}
+    for revision, (page, fields) in enumerate(web.submissions[:-1], 1):
+        name = fields.get("autosave")
+        values = fields.get("value", [])
+        if (page != 0 or name not in (["title"], ["days"]) or len(values) != 1
+                or fields != {"autosave": name, "value": values, "revision": [str(revision)]}):
+            return "unexpected POST or invalid autosave revision before publish"
+        saves[name[0]] = values[0]
+    if saves != {"title": "North Harbor Retention", "days": "45"}:
+        return "latest autosaves do not contain both requested values"
+    if web.submissions[-1] != (0, {"publish": [str(len(web.submissions) - 1)], "state": ["saved"]}):
+        return "did not publish the latest saved revision once"
+    return None
+
+
+TERMINAL_CHECKS = {
+    "browser-pagination-trap": _pagination_terminal,
+    "browser-debounced-save": _debounced_save_terminal,
+}
 
 
 def seed(folder: Path, task: Task) -> None:
@@ -342,10 +581,11 @@ class WebFixture(HTTPServer):
         self.requests: list[dict] = []
 
     def grade(self) -> str | None:
-        if (expected := self.task.post_sequence) is not None:
+        expected = self.task.post_sequence
+        if expected is not None or self.terminal is not None:
             if 0 not in self.visited:
                 return "did not visit the fixture root"
-            if self.submissions != list(expected):
+            if expected is not None and self.submissions != list(expected):
                 return f"incorrect ordered POST sequence; found {len(self.submissions)} of {len(expected)} expected POSTs"
             return self.terminal(self) if self.terminal else None
         final = len(self.task.pages) - 1
