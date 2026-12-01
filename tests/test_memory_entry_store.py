@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -334,6 +335,61 @@ def test_old_state_preserves_unknown_expiry_provenance(tmp_path: Path) -> None:
     assert isinstance(updated_entry, MemoryEntry)
     assert updated_entry.expires_at == "2026-11-07T12:00:00.000000Z"
     assert updated_entry.expiry_is_default is None
+
+
+def test_widened_secret_detector_redacts_stored_entries_on_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from zeta.memory import safety
+
+    registry, project_id = _registry(tmp_path)
+    initial = registry._create_entry_memory_for_test(project_id, _schema())
+    text = "gateway credential sentinel-credential-123 for staging"
+    added = registry._compare_and_swap_entries(
+        project_id,
+        expected_digest=initial.digest,
+        operations=(AddOperation("state", text, _source()),),
+        reconciliation_key=_key("add"),
+    )
+    entry_id = next(iter(added.state.entries))
+    pattern = re.compile(r"\bsentinel-credential-123\b")
+    # test-contract: seam simulate a future detector without shipping new patterns
+    monkeypatch.setattr(safety, "_SECRET_PATTERNS", (*safety._SECRET_PATTERNS, pattern))
+    # test-contract: seam apply the same simulated pattern to redaction
+    monkeypatch.setattr(safety, "_TOKEN_PATTERNS", (*safety._TOKEN_PATTERNS, pattern))
+
+    try:
+        loaded = registry._entry_memory_state(project_id)
+    except ProjectRegistryError as exc:
+        pytest.fail(f"widening the detector must not prevent reading memory: {exc}")
+    expected = "gateway credential [secret omitted] for staging"
+    assert loaded.state.entries[entry_id].text == expected
+    assert (loaded.digest, loaded.version) == (added.digest, added.version)
+    projection, error = registry.memory_transactions.read_for_context(project_id)
+    assert error is None
+    assert expected in projection.mirror_files()["state"]
+    assert expected in registry._entry_memory_mirrors(project_id)["state"]
+    mirror = registry.root / project_id / "memory" / "state.md"
+    assert expected in mirror.read_text()
+    assert "sentinel-credential-123" not in mirror.read_text()
+    assert "redacted" in caplog.text
+    assert "sentinel-credential-123" not in caplog.text
+
+    resolved = registry._compare_and_swap_entries(
+        project_id,
+        expected_digest=loaded.digest,
+        operations=(ResolveOperation(entry_id, _source(2)),),
+        reconciliation_key=_key("resolve"),
+    )
+    assert resolved.state.entries[entry_id].status == "resolved"
+    assert resolved.state.entries[entry_id].text == expected
+    _, before, after = registry._entry_memory_version(project_id, resolved.version)
+    assert before.entries[entry_id].text == after.entries[entry_id].text == expected
+    undone = registry._undo_entry_transaction(project_id, resolved.version)
+    assert undone.state.entries[entry_id].status == "active"
+    assert undone.state.entries[entry_id].text == expected
+    monkeypatch.undo()
+    assert registry._entry_memory_state(project_id).state.entries[entry_id].text == text
 
 
 def test_entry_state_is_canonical_bounded_and_uses_shared_secret_safety(
