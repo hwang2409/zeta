@@ -1098,21 +1098,20 @@ async def test_visual_verification_orders_guard_input_and_capture(tmp_path: Path
             self.actions.append(("fingerprint", bundle))
             return 42
 
-        async def settle(self, bundle, *, token=None, duration=0.75):
-            self.actions.append(("settle", bundle, token, duration))
-            return SettleOutcome(230, 3, False, token is None)
+        async def settle(self, bundle, *, token):
+            self.actions.append(("settle", bundle, token))
+            return SettleOutcome(230, 3, False, False)
 
     backend = SettleBackend()
     action = {"action": "type", "text": "first"}
-    wait = {"action": "wait", "until": "change_then_stable", "duration": 0.5}
+    wait = {"action": "wait", "duration": 0}
     args = {"action": "batch", "actions": [action, wait]} if batch else action
     async with _computer_registry(tmp_path, backend=backend) as registry:
         result = await registry.execute(ToolCall("visual", "computer", args))
     bundle = "com.example.app"
     assert _ops(backend) == [
         ("guard",), *([("guard",)] if batch else []), ("fingerprint", bundle), ("guard",),
-        ("type_text", "first"), ("settle", bundle, 42, 0.75),
-        *([("guard",), ("settle", bundle, None, 0.5)] if batch else []),
+        ("type_text", "first"), ("settle", bundle, 42), *([("guard",)] if batch else []),
         ("guard",), ("screenshot", None), ("guard",),
     ]
     assert not result["isError"]
@@ -1120,7 +1119,7 @@ async def test_visual_verification_orders_guard_input_and_capture(tmp_path: Path
     note = "no visible change; the action may have missed or the UI may still be updating"
     assert result["content"][-1]["text"] == note
     assert result["structuredContent"]["computer"]["settle"] == {
-        "elapsed_ms": 460 if batch else 230, "samples": 6 if batch else 3, "changed": False, "timed_out": batch,
+        "elapsed_ms": 230, "samples": 3, "changed": False, "timed_out": False,
     }
 
 

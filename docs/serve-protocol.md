@@ -2066,10 +2066,8 @@ returned or stored. A timeout or lack of visible change is not an action error.
 When a probe cannot prove the focused window's identity or bounds, it captures
 no fallback display pixels. The result sets `computer.settle_unavailable: true`
 without treating the skipped verification as an input error. A batch can have
-both `settle_unavailable` and outcomes from other members.
-`wait` with `until: "change_then_stable"` uses `duration` (0–10 seconds) as
-its polling limit and returns the usual follow-up screenshot. Fixed waits
-omit `settle`.
+both `settle_unavailable` and outcomes from other members. `wait` omits
+`settle`.
 
 A successful `computer` `observe` call includes `ax_elements` (0–300) and
 `ax_partial` (boolean) in its `computer` state on `tool_end` and fidelity

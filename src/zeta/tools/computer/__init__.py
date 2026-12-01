@@ -59,10 +59,9 @@ class _Handled:
 
 _NO_VISIBLE_CHANGE = "no visible change; the action may have missed or the UI may still be updating"
 _VALUE_DIFFERS = "value differs after set_value; read_text to inspect"
-_CHANGE_THEN_STABLE = "change_then_stable"
 
 # An element action returns True when set_value read back a different value.
-_Dispatch = Callable[[], Awaitable[None | bool | SettleOutcome]]
+_Dispatch = Callable[[], Awaitable[None | bool]]
 _PrepareInput = Callable[[ToolRegistry, ComputerBackend, dict[str, Any], ScreenState], _Dispatch]
 
 
@@ -335,10 +334,6 @@ def _wait(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any]
     duration = args.get("duration", 1)
     if type(duration) not in (int, float) or not 0 <= duration <= MAX_WAIT_S:
         raise _BadAction("duration must be between 0 and 10 seconds")
-    if args.get("until") == _CHANGE_THEN_STABLE:
-        if not state.frontmost_bundle_id:
-            raise _BadAction("no frontmost app to pin")
-        return partial(backend.settle, state.frontmost_bundle_id, duration=duration)
     return partial(asyncio.sleep, duration)
 
 
@@ -379,7 +374,7 @@ _BATCH_FIELDS = {
     "type": ("text",),
     "key": ("text", "modifiers", "repeat", "hold", "release"),
     "scroll": (*_CLICK_FIELDS, "scroll_direction", "scroll_amount"),
-    "wait": ("duration", "until"),
+    "wait": ("duration",),
 }
 BATCH_ACTIONS = frozenset(_BATCH_FIELDS)
 # The helper's key names, checked here so a bad combo never follows a write.
@@ -447,18 +442,9 @@ class _InputRun:
                 self.skip_unavailable(exc)
             _check_bundle(await _guard(registry, backend), bundle)
         self.attempted = True
-        try:
-            result = await dispatch()
-            self.value_differs = result is True
-            self.outcome = result if isinstance(result, SettleOutcome) else None
-        except ComputerError as exc:
-            if action != "wait":
-                raise
-            self.skip_unavailable(exc)
+        self.value_differs = await dispatch() is True
         self.completed = True
         self.attempted = False
-        if self.outcome is not None or self.unavailable:
-            self.capture_bundle = bundle
         if token is not None:
             assert bundle is not None
             try:
@@ -528,7 +514,7 @@ async def _batch(registry: ToolRegistry, backend: ComputerBackend, args: dict[st
             value_differs |= run.value_differs
             if run.outcome is not None:
                 settles.append(run.outcome)
-                if action != "wait" and _unchanged(run.outcome):
+                if _unchanged(run.outcome):
                     unchanged.append(completed)
     except (ComputerError, ValueError, OSError) as exc:
         failure = exc
@@ -658,8 +644,6 @@ async def _computer(registry: ToolRegistry, args: dict[str, Any]) -> StructuredT
             return await _batch(registry, backend, args)
         if "actions" in args:
             raise _BadAction("actions is only for batch")
-        if "until" in args and action != "wait":
-            raise _BadAction("until is only for wait")
         state = await _guard(registry, backend)
         if prepare := _INPUT_ACTIONS.get(action):
             dispatch = prepare(registry, backend, args, state)
@@ -702,7 +686,7 @@ async def _computer(registry: ToolRegistry, args: dict[str, Any]) -> StructuredT
         content.append(text_block(_SETTLE_UNAVAILABLE))
     if run.outcome is not None:
         structured = {"computer": {"settle": asdict(run.outcome)}}
-        if action != "wait" and _unchanged(run.outcome):
+        if _unchanged(run.outcome):
             content.append(text_block(_NO_VISIBLE_CHANGE))
     if run.value_differs:
         structured = {"computer": {**(structured or {}).get("computer", {}), "value_differs": True}}
@@ -733,8 +717,6 @@ _FIELDS = {
     "hold": {"type": "boolean"},
     "release": {"type": "boolean"},
     "duration": {"type": "number", "minimum": 0, "maximum": MAX_WAIT_S},
-    "until": {"type": "string", "enum": [_CHANGE_THEN_STABLE],
-              "description": "For wait only: return when a visible change settles, up to duration seconds."},
     "scroll_direction": {"type": "string", "enum": list(_SCROLL_UNIT)},
     "scroll_amount": {"type": "integer", "minimum": 1, "maximum": 2**31 - 1},
     "display": {"type": "integer", "minimum": 0},
@@ -775,8 +757,7 @@ def register(registry: ToolRegistry) -> None:
             "To edit text, select_text selects exact existing text (pass occurrence if it repeats), then keystrokes edit it: "
             "replace with batch[select_text, type], delete with batch[select_text, key delete], "
             "insert after with batch[select_text, key right, type], insert before with batch[select_text, key left, type]. "
-            "Input returns a fresh screenshot. Use wait with until=change_then_stable and a duration limit "
-            "for delayed visible changes. Batch 2–5 discrete actions with one final screenshot; "
+            "Input returns a fresh screenshot. Batch 2–5 discrete actions with one final screenshot; "
             "an element action may only come first. Batch only stable sequences that do not need intermediate inspection. "
             "Use separate calls and fresh observation for app switches, async updates, destructive ambiguity, "
             "or another element action. Do not batch key holds or releases."

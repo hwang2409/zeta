@@ -187,15 +187,13 @@ class MacBackend:
             raise ComputerError("internal", "invalid visual baseline")
         return token
 
-    async def settle(
-        self, bundle: str, *, token: int | None = None, duration: float = AUTOMATIC_SETTLE_S,
-    ) -> SettleOutcome:
-        reply = await self._visual("settle", bundle, duration, **({"token": token} if token is not None else {}))
+    async def settle(self, bundle: str, *, token: int) -> SettleOutcome:
+        reply = await self._visual("settle", bundle, AUTOMATIC_SETTLE_S, token=token)
         elapsed = reply.get("elapsed_ms")
         samples = reply.get("samples")
         changed = reply.get("changed")
         timed_out = reply.get("timed_out")
-        if (type(elapsed) is not int or not 0 <= elapsed <= int(duration * 1000)
+        if (type(elapsed) is not int or not 0 <= elapsed <= int(AUTOMATIC_SETTLE_S * 1000)
                 or type(samples) is not int or not 0 <= samples <= MAX_SETTLE_SAMPLES
                 or type(changed) is not bool or type(timed_out) is not bool):
             raise ComputerError("internal", "invalid visual settle outcome")

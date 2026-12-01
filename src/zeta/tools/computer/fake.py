@@ -8,7 +8,6 @@ from io import BytesIO
 from uuid import uuid4
 
 from .backend import (
-    AUTOMATIC_SETTLE_S,
     AccessibilitySnapshot,
     Button,
     ComputerError,
@@ -80,11 +79,9 @@ class FakeBackend:
             raise ComputerError("not_permitted", "frontmost app changed during visual verification")
         return 1
 
-    async def settle(
-        self, bundle: str, *, token: int | None = None, duration: float = AUTOMATIC_SETTLE_S,
-    ) -> SettleOutcome:
+    async def settle(self, bundle: str, *, token: int) -> SettleOutcome:
         await self.fingerprint(bundle)
-        return SettleOutcome(0, 1, token is not None, token is None)
+        return SettleOutcome(0, 1, True, False)
 
     async def ax_snapshot(self, frontmost_bundle_id: str) -> AccessibilitySnapshot:
         self._check_ax_guards()

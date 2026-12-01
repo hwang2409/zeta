@@ -131,16 +131,13 @@ private struct SettleResult {
 }
 
 private func pollVisual(
-    baseline: [UInt8]?, start: UInt64, deadline: UInt64, now: () -> UInt64,
+    baseline: [UInt8], start: UInt64, deadline: UInt64, now: () -> UInt64,
     pause: (UInt64) async throws -> Void, sample: () async throws -> [UInt8]
 ) async throws -> SettleResult {
-    var baseline = baseline
-    let requireChange = baseline == nil
     var result = SettleResult()
     var quietFrame: [UInt8]?
     var quietSince = start
     var next = start
-    var changedOnce = false
     while next < deadline {
         let before = now()
         if before < next { try await pause(next - before) }
@@ -152,15 +149,12 @@ private func pollVisual(
         let at = now()
         if at > deadline { break }
         result.samples += 1
-        if baseline == nil { baseline = frame }
-        let changed = baseline.map { differs($0, frame) } ?? false
-        changedOnce = changedOnce || changed
-        result.changed = requireChange ? changedOnce : changed
-        if (!requireChange || changedOnce) && (quietFrame == nil || differs(quietFrame ?? frame, frame)) {
+        result.changed = differs(baseline, frame)
+        if quietFrame == nil || differs(quietFrame ?? frame, frame) {
             quietFrame = frame
             quietSince = at
         }
-        if quietFrame != nil && at - quietSince >= quiet && at - start >= quiet {
+        if at - quietSince >= quiet && at - start >= quiet {
             result.timedOut = false
             break
         }
@@ -192,20 +186,18 @@ func visualOperation(_ op: String, _ req: [String: Any]) throws -> [String: Any]
         baseline = (generation, frame)
         return ["token": generation]
     }
-    let before: Fingerprint?
-    if let token = req["token"] as? Int {
-        guard let saved = baseline, token == saved.id else { throw HelperError.badRequest("stale visual baseline") }
-        before = saved.frame
-        baseline = nil
-    } else { before = nil }
-    let limit = before == nil ? 10_000 : automaticSettleMS
-    let deadline = min(absolute, start + UInt64(limit) * 1_000_000)
+    guard let token = req["token"] as? Int, let saved = baseline, token == saved.id else {
+        throw HelperError.badRequest("stale visual baseline")
+    }
+    let before = saved.frame
+    baseline = nil
+    let deadline = min(absolute, start + UInt64(automaticSettleMS) * 1_000_000)
     let result = try captureSynchronously {
         let probe = try Probe(bundle)
-        if let before, before.scope != probe.scope {
+        if before.scope != probe.scope {
             throw HelperError.notPermitted("focused window changed after input")
         }
-        let outcome = try await pollVisual(baseline: before?.pixels, start: start, deadline: deadline,
+        let outcome = try await pollVisual(baseline: before.pixels, start: start, deadline: deadline,
             now: uptime, pause: { try await Task.sleep(nanoseconds: $0) }) {
             try await probe.sample(deadline: deadline).pixels
         }
@@ -241,12 +233,12 @@ func selfTestVisualSettle() throws {
         for mode in 0..<3 {
             var t: UInt64 = 0
             var n = 0
-            let result = try await pollVisual(baseline: mode == 1 ? nil : dark, start: 0,
+            let result = try await pollVisual(baseline: dark, start: 0,
                 deadline: 750_000_000, now: { t }, pause: { t += $0 }) {
                 n += 1
-                return mode == 1 && n > 2 || mode == 2 && n.isMultiple(of: 2) ? light : dark
+                return mode == 1 || mode == 2 && n.isMultiple(of: 2) ? light : dark
             }
-            guard result.samples == [3, 5, 10][mode], result.timedOut == (mode == 2),
+            guard result.samples == [3, 3, 10][mode], result.timedOut == (mode == 2),
                   result.changed == (mode != 0) else { throw HelperError.internalError("settle self-test case \(mode)") }
         }
     }
