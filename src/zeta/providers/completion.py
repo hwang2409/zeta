@@ -840,6 +840,9 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         if self._control.abort and self._control.abort.is_set():
             self._record_failure_decision(error, will_retry=False)
             return False
+        if self._emitted and self._control.reset is ResetPolicy.NO_RESET:
+            self._record_failure_decision(error, will_retry=False)
+            return False
         if self._is_unauthorized(error):
             if self._refreshed or not isinstance(
                 self._attempt, AuthCapableProviderAttempt
@@ -853,6 +856,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 ),
             )
             self._refreshed = True
+            self._reset_emitted_output()
             return True
         retryable = retryable_provider_error(error, event_data)
         plan = self._control.budget.plan(
@@ -870,17 +874,12 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                         max(0, self._control.budget.attempts - 1),
                     )
             return False
-        if self._emitted and self._control.reset is ResetPolicy.NO_RESET:
-            self._record_failure_decision(error, will_retry=False)
-            return False
         notice = self._retry_notice(plan, error)
         if self._retry_usage is not None:
             notice.data["usage"] = self._retry_usage
             self._retry_usage = None
         self._pending.append(notice)
-        if self._emitted:
-            self._pending.append(StreamEvent(StreamEventType.ASSISTANT_RESET))
-            self._emitted = False
+        self._reset_emitted_output()
         if plan.subscription_limit is not None and self._control.account_limit is not None:
             # a suggestion only: the runtime never switches accounts by itself
             suggestion = await self._control.account_limit(error)
@@ -891,6 +890,11 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         if plan.is_rate_limit_hold:
             self._rate_limit_state = self._hold_generation()
         return True
+
+    def _reset_emitted_output(self) -> None:
+        if self._emitted:
+            self._pending.append(StreamEvent(StreamEventType.ASSISTANT_RESET))
+            self._emitted = False
 
     def _hold_generation(self) -> tuple[object, object]:
         account = self._control.account_generation
@@ -1269,8 +1273,8 @@ def retry_error_label(error: BaseException | object) -> str:
         return "provider error (invalid_request_error)"
     if status_code is not None:
         return f"{status_code} server error"
-    if getattr(error, "retryable", False):
-        return "provider overloaded"
     if transient_network_error(error):
         return "network error"
+    if getattr(error, "retryable", False):
+        return "provider overloaded"
     return "provider error"

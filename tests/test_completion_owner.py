@@ -26,6 +26,7 @@ from zeta.providers.completion import (
     TaskDeadlineExceeded,
     TransportActivity,
 )
+from zeta.tui.render import render_event
 
 
 async def _within[T](awaitable: Awaitable[T]) -> T:
@@ -184,6 +185,76 @@ def _control(
         budget=budget or CompletionRetryBudget(),
         task_deadline=None,
     )
+
+
+@pytest.mark.asyncio
+async def test_retryable_refused_connection_renders_network_error() -> None:
+    class RetryableRefusal(ConnectionRefusedError):
+        retryable = True
+        retry_after = 0.0
+
+    backend = _AttemptBackend(
+        [_SequenceAttempt(RetryableRefusal("connection refused"))], _ManualClock()
+    )
+    completion = backend.complete([], [], control=_control())
+    try:
+        retry = await _within(completion.__anext__())
+    finally:
+        await _within(completion.aclose())
+    assert retry.type is StreamEventType.RETRY
+    assert str(render_event(retry)).split(",", 1)[0] == "network error"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reset", [ResetPolicy.NO_RESET, ResetPolicy.ALLOW_ASSISTANT_RESET])
+async def test_401_after_visible_output(reset: ResetPolicy) -> None:
+    class AuthAttempt(_SequenceAttempt):
+        async def refresh_auth(self) -> str:
+            return "new-token"
+
+    first = AuthAttempt(
+        AttemptSignal(
+            TransportActivity.MODEL_PROGRESS,
+            StreamEvent(StreamEventType.MESSAGE_UPDATE, delta="Hello "),
+        ),
+        AttemptSignal(
+            TransportActivity.MODEL_PROGRESS,
+            StreamEvent(
+                StreamEventType.ERROR,
+                error=ErrorInfo("auth_error", "expired token", status_code=401),
+            ),
+        ),
+    )
+    second = _SequenceAttempt(
+        AttemptSignal(
+            TransportActivity.MODEL_PROGRESS,
+            StreamEvent(StreamEventType.MESSAGE_UPDATE, delta="Hello world"),
+        ),
+        AttemptSignal(
+            TransportActivity.MODEL_PROGRESS,
+            StreamEvent(StreamEventType.MESSAGE_END),
+        ),
+    )
+    backend = _AttemptBackend([first, second], _ManualClock())
+    completion = backend.complete([], [], control=_control(reset=reset))
+    try:
+        events = await _within(_collect(completion))
+    finally:
+        await _within(completion.aclose())
+    if reset is ResetPolicy.NO_RESET:
+        assert backend.created == 1
+        assert [event.type for event in events] == [
+            StreamEventType.MESSAGE_UPDATE,
+            StreamEventType.ERROR,
+        ]
+    else:
+        assert backend.created == 2
+        assert [event.type for event in events] == [
+            StreamEventType.MESSAGE_UPDATE,
+            StreamEventType.ASSISTANT_RESET,
+            StreamEventType.MESSAGE_UPDATE,
+            StreamEventType.MESSAGE_END,
+        ]
 
 
 @pytest.mark.asyncio
