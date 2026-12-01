@@ -115,14 +115,14 @@ async def _close_with_refresh(runtime, home, first, second, retirement):
         await asyncio.wait_for(second.aclose(), 10)
         assert order == []
         homes = runtime.account_homes
-        close = asyncio.Task(homes.close(), eager_start=True)
+        close = asyncio.Task(homes.close(), loop=root_loop, eager_start=True)
         with pytest.raises(AccountError, match="account home is closing"):
             await asyncio.to_thread(homes.open, home)
         assert not close.done(), "root close must join admitted refresh work"
         close.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(close, 10)
-        close = asyncio.Task(homes.close(), eager_start=True)
+        close = asyncio.Task(homes.close(), loop=root_loop, eager_start=True)
         assert not close.done(), "a cancelled close waiter must not drop the drain"
     finally:
         if worker_ready.done() and not worker_ready.cancelled():
