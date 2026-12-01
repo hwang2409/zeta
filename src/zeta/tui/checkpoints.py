@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Collection, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -726,12 +726,7 @@ class CheckpointTranscriptMixin:
         if live_values:
             self._transcript.adopt_units(live_values)
         # The root pager is bound again; publish held rows in delivery order.
-        for renderable, notification_id, blank_before in parked_rows:
-            if notification_id is not None:
-                if notification_id not in parked_notifications:
-                    continue
-                parked_notifications.remove(notification_id)
-            self._print_unit(renderable, blank_before=blank_before)
+        self._publish_parked_root_rows(parked_rows)
         marker_write = self._persist_rendered_notifications(
             rendered_notifications, asynchronous=True
         )
@@ -740,11 +735,22 @@ class CheckpointTranscriptMixin:
             self._history_marker_tasks.add(task)
             task.add_done_callback(self._history_marker_tasks.discard)
 
+    def _publish_parked_root_rows(
+        self, rows: list[tuple[RenderableType, str | None, bool]]
+    ) -> None:
+        seen: set[str] = set()
+        for renderable, notification_id, blank_before in rows:
+            if notification_id is not None:
+                if notification_id in seen:
+                    continue
+                seen.add(notification_id)
+            self._print_unit(renderable, blank_before=blank_before)
+
     def _render_history_entries(
         self,
         branch: tuple[Any, ...],
         rendered_notifications: list[str],
-        parked_notifications: set[str],
+        parked_notifications: Collection[str] = (),
     ) -> Iterator[None]:
         """Render one already bounded, detached history page."""
 
