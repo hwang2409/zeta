@@ -707,6 +707,16 @@ button[aria-pressed=true]{background:#173665;outline:2px solid #173665;outline-o
               f'<tr><th scope="row">Aspen</th><td>{second}</td></tr></tbody></table></div></section>'
               for name, (label, value, first, second, delay) in _ALDER_FIELDS.items()) + _LOADED_TABS_SCRIPT
 
+
+_BRIEF_HEADER = "Project Cedar\nOwner: Mina\n"
+_BRIEF_PLAN = "Plan\nConfirm the route by Friday.\nCall the site lead after review.\n\n"
+_BRIEF_RISKS = "Risks\nRain may delay the Friday pickup.\nThe north ramp closes at dusk.\n\n"
+_BRIEF_TRAILER = (
+    "Checks\nVerify seals before departure.\nRecord the truck number.\n\nContact: Nia Chen\nEnd of brief\n"
+)
+_BRIEF_PLAN_FINAL = _BRIEF_PLAN.replace("Friday", "Thursday")
+_BRIEF_RISKS_FINAL = _BRIEF_RISKS.replace("Friday", "Thursday")
+
 V2 = {
     "browser-dense-onboarding": Task(
         BROWSER, "Complete onboarding for Imani Reed: team Atlas, role Analyst, timezone UTC−05:00, "
@@ -784,6 +794,14 @@ V2 = {
         BROWSER, "Locate the record for Marin Ochoa and open the active profile, then confirm profile id P-611.",
         (_SEARCH,), typing=("Marin Ochoa", "Marin", "Ochoa", "marin ochoa", "marin", "ochoa", "Och", "Mar"),
     ),
+    "textedit-restructure": Task(
+        TEXTEDIT, "In the open brief.txt, move the complete Risks section above Plan, change both occurrences of Friday "
+        "to Thursday, delete the INTERNAL DRAFT line, and save with Cmd+S. "
+        "Keep one blank line between sections and do not use the clipboard.",
+        initial={"brief.txt": _BRIEF_HEADER + "INTERNAL DRAFT\n\n" + _BRIEF_PLAN + _BRIEF_RISKS + _BRIEF_TRAILER},
+        expected={"brief.txt": _BRIEF_HEADER + "\n" + _BRIEF_RISKS_FINAL + _BRIEF_PLAN_FINAL + _BRIEF_TRAILER},
+        typing=(*_BRIEF_RISKS_FINAL.splitlines()[:3], _BRIEF_PLAN_FINAL.splitlines()[1]), document="brief.txt",
+    ),
     "multiapp-browser-code-note": Task(
         BROWSER, "Inspect the local approval matrix and determine the three-part authorization code for request RQ-52. "
         "Remember it; do not submit anything.", (_LOOKUP,),
@@ -810,9 +828,10 @@ ARCS = {
     "B": {"browser-reorder-after-filter", "browser-async-cascade", "browser-debounced-save", "browser-progressive-job",
           "browser-verify-recover", "browser-reconcile-tabs", "multiapp-browser-summary"},
     "C": {"browser-dense-onboarding", "browser-table-pick", "browser-progressive-job", "browser-six-step-wizard",
-          "browser-reconcile-tabs", "multiapp-browser-code-note", "multiapp-browser-summary"},
+          "browser-reconcile-tabs", "textedit-restructure", "multiapp-browser-code-note", "multiapp-browser-summary"},
     "D": {"browser-verify-recover", "browser-pagination-trap", "browser-search-trap"},
-    "E": {"browser-debounced-save", "textedit-surgical-edit", "multiapp-browser-code-note", "multiapp-browser-summary"},
+    "E": {"browser-debounced-save", "textedit-surgical-edit", "textedit-restructure", "multiapp-browser-code-note",
+          "multiapp-browser-summary"},
 }
 
 
