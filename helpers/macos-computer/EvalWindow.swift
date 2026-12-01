@@ -348,11 +348,12 @@ final class EvalWindow {
                 guard let window = claimed, let ownedKey,
                       topLevel.contains(where: { CFEqual($0, window) && WindowIdentity.Key($0) == ownedKey }),
                       matchesFixture(window) else { return false }
-                try guardSafety()
-                let sheets: [AXUIElement] = attr(window, kAXSheetsAttribute) ?? []
+                guard let children: [AXUIElement] = attr(window, kAXChildrenAttribute) else { return false }
+                let sheets = children.filter { (attr($0, kAXRoleAttribute) as String?) == kAXSheetRole }
                 if !closeRequested {
-                    guard sheets.isEmpty, let button: AXUIElement = attr(window, kAXCloseButtonAttribute),
-                          AXUIElementPerformAction(button, kAXPressAction as CFString) == .success else { return false }
+                    guard sheets.isEmpty, let button: AXUIElement = attr(window, kAXCloseButtonAttribute) else { return false }
+                    try guardSafety()
+                    guard AXUIElementPerformAction(button, kAXPressAction as CFString) == .success else { return false }
                     closeRequested = true
                 } else if !sheetAnswered, sheets.count == 1, let sheet = sheets.first,
                           let parent: AXUIElement = attr(sheet, kAXParentAttribute), CFEqual(parent, window),
@@ -362,7 +363,9 @@ final class EvalWindow {
                         ["Delete", "Don’t Save", "Don't Save"].contains(attr($0, kAXTitleAttribute) as String? ?? "")
                     }
                     guard discard.count == 1, let button = discard.first,
-                          AXUIElementPerformAction(button, kAXPressAction as CFString) == .success else { return false }
+                          let parent: AXUIElement = attr(button, kAXParentAttribute), CFEqual(parent, sheet) else { return false }
+                    try guardSafety()
+                    guard AXUIElementPerformAction(button, kAXPressAction as CFString) == .success else { return false }
                     sheetAnswered = true
                 }
             }
