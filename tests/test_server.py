@@ -17,6 +17,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 from collections import deque
 from collections.abc import Callable
@@ -4438,6 +4439,32 @@ async def _unix_hello(server: ZetaServer, request_id: str) -> None:
     finally:
         writer.close()
         await writer.wait_closed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing_mode", [0o755, 0o750, None], ids=["public", "group", "new"])
+async def test_unix_socket_parent_mode(tmp_path: Path, existing_mode: int | None) -> None:
+    # Keep the socket path short enough for macOS without using /tmp as its parent.
+    with tempfile.TemporaryDirectory(prefix="zeta-", dir="/tmp") as root:
+        parent = Path(root) / "run"
+        path = parent / "serve.sock"
+        if existing_mode is not None:
+            parent.mkdir()
+            parent.chmod(existing_mode)
+            marker = parent / "keep"
+            marker.touch()
+        expected_mode = 0o700 if existing_mode is None else existing_mode
+        server = ZetaServer(home=tmp_path, cwd=tmp_path, socket_path=path, provider="codex")
+        try:
+            await asyncio.wait_for(server.start(), TIMEOUT)
+            assert stat.S_IMODE(parent.stat().st_mode) == expected_mode
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        finally:
+            await asyncio.wait_for(server.close(), TIMEOUT)
+        assert not path.exists()
+        if existing_mode is not None:
+            assert marker.is_file()
+            assert stat.S_IMODE(parent.stat().st_mode) == existing_mode
 
 
 @pytest.mark.asyncio

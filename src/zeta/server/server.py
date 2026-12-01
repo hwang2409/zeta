@@ -126,7 +126,7 @@ class _UnixSocketListener:
         path: Path,
         accept: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]],
     ) -> _UnixSocketListener:
-        cls._prepare_parent(path)
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         lock_fd = os.open(
             f"{path}.lock",
             os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW,
@@ -145,10 +145,10 @@ class _UnixSocketListener:
                 unix_socket.bind(str(path))
                 socket_stat = path.lstat()
                 identity = (socket_stat.st_dev, socket_stat.st_ino)
+                os.chmod(path, 0o600)
                 server = await asyncio.start_unix_server(
                     accept, sock=unix_socket, limit=MAX_FRAME_BYTES + 1
                 )
-                os.chmod(path, 0o600)
                 return cls(path, server, lock_fd, identity)
             except BaseException:
                 unix_socket.close()
@@ -166,16 +166,6 @@ class _UnixSocketListener:
             self._unlink_if_owned(self.path, self._identity)
         finally:
             os.close(self._lock_fd)
-
-    @staticmethod
-    def _prepare_parent(path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        try:
-            parent_stat = path.parent.stat()
-            if parent_stat.st_uid == os.getuid():
-                os.chmod(path.parent, 0o700)
-        except OSError:
-            pass
 
     @classmethod
     def _prepare_path(cls, path: Path) -> None:
