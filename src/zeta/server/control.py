@@ -698,11 +698,7 @@ class ServeControl:
         *,
         attachment_row: tuple[int, str] | None = None,
     ) -> None:
-        """Echo an accepted user message so observers can rebuild the transcript.
-
-        If the row is not committed yet, ``origin`` (what the caller passes to
-        ``start_turn``) and the mark find it once it installs.
-        """
+        """Echo an accepted user message so observers can rebuild the transcript."""
         fields: dict[str, object] = {
             "text": bounded(text, USER_MESSAGE_MAX_BYTES),
             "mode": mode,
@@ -722,9 +718,7 @@ class ServeControl:
             event_contract.AUXILIARY_WIRE_EVENTS[
                 event_contract.AuxiliaryEvent.USER_MESSAGE
             ],
-            self.runtime.session_id,
-            replay_row=row,
-            **fields,
+            self.runtime.session_id, replay_row=row, **fields,
         )
 
     def _row_mark(self) -> int | None:
