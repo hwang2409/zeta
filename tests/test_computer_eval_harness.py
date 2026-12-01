@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from pathlib import Path
 from urllib.request import ProxyHandler, build_opener
 
@@ -344,7 +345,9 @@ async def test_browser_claim_and_cleanup_use_only_the_child(monkeypatch, tmp_pat
                 raise HelperError("not_permitted", "fixture window not owned")
             return {"claimed": True}
         if op == "confine_close":
-            assert child.poll() is not None
+            assert args == {"pid": child.pid}
+            assert child.poll() is None
+            child.terminate()
             return {"closed": True}
         assert op == "confine_verify"
         return {"window_check": "unchanged"}
@@ -365,7 +368,7 @@ async def test_browser_claim_and_cleanup_use_only_the_child(monkeypatch, tmp_pat
         await desktop.close_window()
     assert events == [
         "confine_prepare", "confine_launch", "hello", "state", "launch child", "confine_claim",
-        *([] if refuse_claim else ["confine_verify"]), "terminate child", "confine_close",
+        *([] if refuse_claim else ["confine_verify"]), "confine_close", "terminate child",
     ]
     assert await desktop.verify_windows() == "unchanged"
 
@@ -405,6 +408,52 @@ async def test_capture_safety_stop_resets_and_next_trial_preflights(tmp_path):
     assert rows[0]["window_check"] == "unchanged"
     assert rows[1]["success"]
     assert backend.preflights == 2
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_chrome_spawn_reaps_late_child(monkeypatch, tmp_path):
+    from evals.computer_macos.reset import Desktop as GuardedDesktop
+
+    entered, release, reaped = threading.Event(), threading.Event(), threading.Event()
+    launch_threads = []
+    killed = []
+    coordinator = threading.get_ident()
+
+    class Child:
+        pid = 31415
+
+        def kill(self):
+            killed.append(self.pid)
+
+        def wait(self, *, timeout):
+            assert timeout == 1
+            reaped.set()
+
+    def popen(*_args, **_kwargs):
+        launch_threads.append(threading.get_ident())
+        entered.set()
+        assert release.wait(timeout=10)
+        return Child()
+
+    monkeypatch.setenv("ZETA_EVAL_BROWSER", str(tmp_path / "browser"))
+    monkeypatch.setattr("evals.computer_macos.reset.subprocess.Popen", popen)
+    desktop = GuardedDesktop(["unused-helper"])
+    launch = asyncio.create_task(desktop._launch_browser(tmp_path / "fixture", "http://127.0.0.1:12345/"))
+    try:
+        assert await asyncio.to_thread(entered.wait, 10)
+        assert launch_threads != [coordinator]
+        launch.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(launch, 10.0)
+        assert not killed
+    finally:
+        release.set()
+        if not launch.done():
+            launch.cancel()
+            await asyncio.wait({launch}, timeout=10.0)
+    assert await asyncio.to_thread(reaped.wait, 10)
+    assert killed == [Child.pid]
+    assert desktop.browser is None
 
 
 @pytest.mark.asyncio

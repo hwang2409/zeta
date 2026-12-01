@@ -53,11 +53,25 @@ struct WindowIdentity: Equatable {
         windows.first { $0.key == key }
     }
 
-    static func snapshot(_ windows: [Self], pids: Set<pid_t>, excluding: Key? = nil,
-                         ownedPIDs: Set<pid_t> = []) -> [Key: Self] {
-        let userPIDs = pids.subtracting(ownedPIDs)
+    struct Ownership {
+        let pid: pid_t
+        let started: Date
+        var windows: Set<Key> = []
+
+        func owns(_ key: Key, currentStart: Date?) -> Bool {
+            currentStart == started && key.pid == pid && windows.contains(key)
+        }
+
+        func canTerminate(_ windows: [WindowIdentity], currentStart: Date?) -> Bool {
+            currentStart == started && windows.allSatisfy {
+                $0.key.pid != pid || $0.layer != 0 || owns($0.key, currentStart: currentStart)
+            }
+        }
+    }
+
+    static func snapshot(_ windows: [Self], pids: Set<pid_t>, excluding: Set<Key> = []) -> [Key: Self] {
         var result: [Key: Self] = [:]
-        for window in windows where window.layer == 0 && userPIDs.contains(window.key.pid) && window.key != excluding {
+        for window in windows where window.layer == 0 && pids.contains(window.key.pid) && !excluding.contains(window.key) {
             result[window.key] = window
         }
         return result

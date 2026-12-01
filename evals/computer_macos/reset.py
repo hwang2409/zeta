@@ -5,6 +5,8 @@ import asyncio
 import os
 import signal
 import subprocess
+import threading
+import time
 from pathlib import Path
 
 from zeta.tools.computer.backend import ComputerError, ScreenState
@@ -85,7 +87,7 @@ class Desktop(MacBackend):
             raise UnsafeDesktop("secure input is active; close the security prompt before running the eval")
         return state
 
-    def _start_browser(self, folder: Path, url: str) -> int:
+    def _start_browser(self, folder: Path, url: str, deadline: float, aborted: threading.Event) -> subprocess.Popen:
         relative = "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
         installs = Path.home() / ".zeta/scratch/cu-improve/browsers/chrome"
         candidates = sorted(installs.glob(f"*/*/{relative}"), reverse=True)
@@ -93,9 +95,12 @@ class Desktop(MacBackend):
         executable = Path(override).expanduser() if override else next(iter(candidates), None)
         if executable is None:
             raise SkipTask("install Chrome for Testing (see the eval README)")
+        executable = executable.resolve()
+        if aborted.is_set() or time.monotonic() >= deadline:
+            raise TimeoutError
         try:
-            self.browser = subprocess.Popen(
-                [str(executable.resolve()), f"--user-data-dir={folder.parent / 'chrome-profile'}",
+            child = subprocess.Popen(
+                [str(executable), f"--user-data-dir={folder.parent / 'chrome-profile'}",
                  "--no-first-run", "--no-default-browser-check", "--new-window", "--use-mock-keychain",
                  "--disable-background-networking", "--disable-sync", "--force-renderer-accessibility",
                  "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "--no-proxy-server", url],
@@ -103,6 +108,38 @@ class Desktop(MacBackend):
             )
         except OSError as exc:
             raise UnsafeDesktop(f"could not start isolated Chrome for Testing: {exc}") from exc
+        return child
+
+    async def _launch_browser(self, folder: Path, url: str) -> int:
+        loop = asyncio.get_running_loop()
+        worker_deadline = time.monotonic() + 4
+        deadline = loop.time() + (worker_deadline - time.monotonic())
+        aborted = threading.Event()
+        handoff = threading.Lock()
+        spawned = None
+
+        def start() -> subprocess.Popen:
+            nonlocal spawned
+            child = self._start_browser(folder, url, worker_deadline, aborted)
+            with handoff:
+                if not aborted.is_set() and time.monotonic() < worker_deadline:
+                    spawned = child
+                    return child
+            child.kill()
+            child.wait(timeout=1)
+            raise TimeoutError
+
+        try:
+            async with asyncio.timeout_at(deadline):
+                self.browser = await asyncio.to_thread(start)
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            with handoff:
+                aborted.set()
+                if spawned is not None:
+                    spawned.kill()
+            if isinstance(exc, TimeoutError):
+                raise UnsafeDesktop("isolated Chrome for Testing launch exceeded its deadline") from exc
+            raise
         return self.browser.pid
 
     def _window_check(self, reply: dict) -> str | None:
@@ -131,7 +168,7 @@ class Desktop(MacBackend):
         claim_args = {}
         if method == "isolated-browser":
             await self.preflight()
-            claim_args["pid"] = self._start_browser(folder, target)
+            claim_args["pid"] = await self._launch_browser(folder, target)
         elif method == "open":
             try:
                 opened = await asyncio.to_thread(subprocess.run, ["/usr/bin/open", "-b", task.app, target],
@@ -168,22 +205,19 @@ class Desktop(MacBackend):
             raise TaskSafetyStop(f"could not claim the opened fixture window by its identity and fixture location ({diagnostics}{detail})") from exc
 
     async def close_window(self) -> None:
-        if self.browser is not None:
-            self.browser.terminate()
-            try:
-                async with asyncio.timeout(2):
-                    while self.browser.poll() is None:
-                        await asyncio.sleep(0.05)
-            except TimeoutError:
-                self.browser.kill()
-                while self.browser.poll() is None:
-                    await asyncio.sleep(0.05)
-            self.browser = None
         if not self._started:
             return
-        # This capability survives any failed input or kill-switch activation.
-        while not (await super()._call("confine_close"))["closed"]:
+        child = self.browser
+        # Only the helper can check the child for new, non-fixture windows before terminating it.
+        while True:
+            args = {"pid": child.pid} if child is not None and child.poll() is None else {}
+            reply = await super()._call("confine_close", **args)
+            if self._window_check(reply) == "changed" or reply["closed"]:
+                break
             await asyncio.sleep(0.05)
+        if child is not None:
+            child.poll()
+            self.browser = None
 
     async def verify_windows(self) -> str:
         return self._window_check(await super()._call("confine_verify", finish=True)) or "not_checked"
@@ -192,6 +226,4 @@ class Desktop(MacBackend):
         self._client.signal(signal.SIGUSR1)
 
     def force_stop(self) -> None:
-        if self.browser is not None:
-            self.browser.kill()
         self._client.kill()

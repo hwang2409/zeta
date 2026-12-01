@@ -187,7 +187,12 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
     async def reset_window():
         if setup is not None:
             try:
+                if task.app == BROWSER and not setup.done():
+                    setup.cancel()
                 await asyncio.shield(setup)
+            except asyncio.CancelledError:
+                if not setup.cancelled():
+                    raise
             except (SkipTask, UnsafeDesktop):
                 pass  # The trial already reports the setup error.
             finally:
