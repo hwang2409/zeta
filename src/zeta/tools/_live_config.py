@@ -40,7 +40,7 @@ class _LiveConfigRegistryMixin:
         owner = ownership[0]
         return ("mcp", getattr(getattr(owner, "config", None), "name", None))
 
-    def remember_approval_definition(
+    async def remember_approval_definition(
         self, tool_call: Any, capability: Any, *, persist: bool
     ) -> None:
         if (
@@ -49,7 +49,7 @@ class _LiveConfigRegistryMixin:
             and self._session_store is not None
             and (
                 self._session_store.approval_state_now(tool_call.id) is not None
-                or self.approval_policy.decide(capability).value == "ask"
+                or (await self.approval_policy.decide_async(capability)).value == "ask"
             )
         ):
             self._session_store.remember_pending_approval_execution(
