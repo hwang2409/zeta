@@ -17,6 +17,7 @@ from zeta.core.approval import (
     ApprovalPolicy,
     ApprovalRequest,
 )
+from zeta.core.session import env_home
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import Message, MessageRole, ToolCall, ToolUseContent
 from zeta.skills import SkillCatalog
@@ -1200,10 +1201,10 @@ async def test_approval_binding_lifecycle(
 @pytest.mark.parametrize("case", [
     "two_edits", "write_then_edit", "two_writes", "final_symlink", "final_hardlink",
     "hardlink_read", "parent_symlink", "restricted_scoped", "restricted_manual",
-    "restricted_spill",
+    "restricted_spill", "restricted_spill_symlink_home",
 ])
 async def test_approved_file_execution(
-    tmp_path: Path, delegated: bool, case: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delegated: bool, case: str,
 ) -> None:
     cwd = tmp_path / "cwd"
     safe = cwd / "safe"
@@ -1247,9 +1248,18 @@ async def test_approved_file_execution(
         calls = [ToolCall("read", "read", {"path": path})]
         expected = None
 
+    store_home = tmp_path
+    if case == "restricted_spill_symlink_home":
+        real_home = tmp_path / "home"
+        real_home.mkdir()
+        linked_home = tmp_path / "linked-home"
+        linked_home.symlink_to(real_home, target_is_directory=True)
+        monkeypatch.setenv("ZETA_HOME", str(linked_home))
+        store_home = env_home() / "sessions"
+
     with (
-        ConversationStore(tmp_path / "parent", cwd=cwd) as parent_store,
-        ConversationStore(tmp_path / "child", cwd=cwd) as child_store,
+        ConversationStore(store_home / "parent", cwd=cwd) as parent_store,
+        ConversationStore(store_home / "child", cwd=cwd) as child_store,
     ):
         store = child_store if delegated else parent_store
         root = ApprovalPolicy(
@@ -1262,7 +1272,7 @@ async def test_approved_file_execution(
         )
         registry.set_approval_policy(policy)
         try:
-            if case == "restricted_spill":
+            if case in {"restricted_spill", "restricted_spill_symlink_home"}:
                 spill = registry.spills.write_text("read", "large-output", 0, "spilled output")
                 assert not spill.is_relative_to(cwd)
                 calls = [

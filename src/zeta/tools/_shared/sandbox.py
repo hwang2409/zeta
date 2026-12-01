@@ -567,7 +567,7 @@ def open_target(
     approved = execution_context.consume_path_binding(raw_path)
     if (
         not flags & (os.O_WRONLY | os.O_RDWR)
-        and (approved is None or candidate == Path(approved.target))
+        and (approved is None or os.path.realpath(candidate) == approved.target)
         and registry.spills.contains(candidate)
     ):
         file_descriptor = registry.spills.open_read(candidate)
