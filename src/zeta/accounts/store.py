@@ -764,6 +764,7 @@ class _CredentialDriver(Protocol):
 # processes still serialize reads and writes through the lifecycle file lock.
 _token_tasks: dict[tuple[asyncio.AbstractEventLoop, Path], asyncio.Task[tuple[str, bool]]] = {}
 
+_token_waiters: Counter[asyncio.Task[tuple[str, bool]]] = Counter()
 _token_shutdowns: Counter[tuple[asyncio.AbstractEventLoop, Path | None]] = Counter()
 
 
@@ -812,7 +813,8 @@ def _token_task_done(
 ) -> None:
     if _token_tasks.get(key) is task:
         del _token_tasks[key]
-    if not task.cancelled() and (error := task.exception()) is not None:
+    error = None if task.cancelled() else task.exception()
+    if error is not None and not _token_waiters[task]:
         # Error text and tracebacks can carry credential material from a driver.
         logger.warning("account credential operation failed (%s)", type(error).__name__)
 
@@ -917,7 +919,13 @@ class AccountCredentials:
                 )
                 _token_tasks[key] = task
                 task.add_done_callback(lambda done: _token_task_done(key, done))
-            token, refreshed = await asyncio.shield(task)
+            _token_waiters[task] += 1
+            try:
+                token, refreshed = await asyncio.shield(task)
+            finally:
+                _token_waiters[task] -= 1
+                if not _token_waiters[task]:
+                    del _token_waiters[task]
             if not refresh or refreshed:
                 return token
             # A forced refresh can join an access lookup that hits the cache.
