@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Any
@@ -561,14 +561,15 @@ class ApprovalLifecycle:
     ) -> None:
         await self._task_owner.drain(timeout)
 
-    def _start_settlement(
+    def _start_settlement[T](
         self,
         record: ApprovalRecord | ApprovalKey,
-        operation: Awaitable[object],
+        operation: Coroutine[Any, Any, T],
         kind: str = "settlement",
-    ) -> asyncio.Task[object]:
+        *, disposition: asyncio.Future[bool] | None = None,
+    ) -> asyncio.Task[T]:
         key = record.target.key if isinstance(record, ApprovalRecord) else record
-        return self._task_owner.start(key, operation, kind)
+        return self._task_owner.start(key, operation, kind, disposition=disposition)
 
     def _install_abort(self, record: ApprovalRecord, reason: str) -> asyncio.Task[object]:
         task = self._start_settlement(record, self._settle_record(record, "abort", reason))
@@ -707,15 +708,23 @@ class ApprovalLifecycle:
         record = (
             self._change(record, grant=pending) if scope == "always_tool" else record
         )
-        settlement = self._start_settlement(record, self._settle_record(record, decision))
+        request = approval_settlement.settlement_request()
+        settlement = self._start_settlement(
+            record, self._settle_record(record, decision),
+            disposition=request.begin() if request is not None else None,
+        )
         self._change(record, settlement=settlement)
         transfer(settlement)
-        try:
-            resolution = await approval_settlement.settlement_outcome(record.admitted, settlement)
-        except OSError as exc:
-            raise ProtocolError(
-                ErrorDescriptor.INTERNAL_ERROR, f"approval persistence failed: {exc}"
-            ) from exc
+        outcome = await approval_settlement.settlement_outcome(
+            record.admitted, settlement, request,
+        )
+        if isinstance(outcome, approval_settlement.SettlementFailure):
+            if isinstance(outcome.error, OSError):
+                raise ProtocolError(
+                    ErrorDescriptor.INTERNAL_ERROR, f"approval persistence failed: {outcome.error}"
+                ) from outcome.error
+            raise outcome.error
+        resolution = outcome.value
         confirmed = resolution["decision"]
         result: dict[str, object] = {
             "accepted": True,
@@ -1037,8 +1046,8 @@ class ApprovalLifecycle:
                     record.grant,
                     record.grant_committed,
                     record.grant_event_published,
-                    start_task=lambda operation, kind: self._start_settlement(
-                        record, operation, kind
+                    start_task=lambda operation, forwarded: self._start_settlement(
+                        record, operation, "grant publication", disposition=forwarded,
                     ),
                 )
                 record = self._change(
@@ -1207,7 +1216,8 @@ class ApprovalLifecycle:
                 record, self._settle_record(record, "abort", record.disposition)
             )
             self._change(record, settlement=settlement)
-            await settlement
+            # the settlement's owner logs its failure; this publisher only waits
+            await asyncio.wait((settlement,))
             return
         record = self._mark_pending(record)
         self._change(record, settlement=None, published=True)
@@ -1223,7 +1233,9 @@ class ApprovalLifecycle:
             if record.disposition not in {"active", "external"}
             else "turn_canceled"
         )
-        await self._install_abort(self._reserve_record(record, reason), reason)
+        settlement = self._install_abort(self._reserve_record(record, reason), reason)
+        # the settlement's owner logs its failure; this publisher only waits
+        await asyncio.wait((settlement,))
 
     async def _end_approval(
         self,

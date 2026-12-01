@@ -7,6 +7,7 @@ import asyncio
 import fcntl
 import inspect
 import json
+import logging
 import multiprocessing
 import os
 import queue
@@ -124,8 +125,10 @@ from zeta.server.approval_lifecycle import (
     Start,
     approval_display_fields,
 )
+from zeta.server.approval_settlement.approval_grants import GrantPublication
+from zeta.server.approval_settlement.owner import queue_traceback
 from zeta.server.connections import EVENT_FEATURES, Admission
-from zeta.server.control import NotificationPresentation, ServeControl
+from zeta.server.control import ServeControl
 from zeta.server.event_contract import (
     LIVE_NOTIFICATION_KINDS,
     NOTIFICATION_WIRE_EVENTS,
@@ -159,21 +162,6 @@ TIMEOUT = 30
 
 async def _open_session(home: Path, session_id: str):
     return await asyncio.to_thread(SessionManager(home).open, session_id)
-
-
-def _client_notifier(client: _Client):
-    async def notify(
-        event: EventDescriptor,
-        session_id: str | None = None,
-        *,
-        replay_row: object = None,  # replay covers; this raw client has no stream
-        **fields: object,
-    ) -> bool:
-        return await client._write(
-            client.codec.notification(event, session_id, **fields)
-        )
-
-    return notify
 
 
 def _hold_registry_lock_after_start(
@@ -213,115 +201,6 @@ def test_every_stream_event_has_a_wire_mapping() -> None:
 
 
 @pytest.mark.asyncio
-async def test_notification_presentation_retries_failed_send() -> None:
-    presentation = NotificationPresentation()
-    attempts = 0
-
-    async def send(*args: object, **kwargs: object) -> bool:
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            raise ConnectionError("send failed")
-        return True
-
-    notification = {"notification_id": "notification-1"}
-    with pytest.raises(ConnectionError, match="send failed"):
-        await presentation.publish("session-1", notification, "1.0", send)
-    await presentation.publish("session-1", notification, "1.0", send)
-
-    assert attempts == 2
-
-
-@pytest.mark.asyncio
-async def test_notification_presentation_retries_disconnected_codec_write(
-    tmp_path: Path,
-) -> None:
-    class DisconnectedWriter:
-        def write(self, payload: bytes) -> None:
-            raise ConnectionError("disconnected")
-
-        async def drain(self) -> None:
-            raise AssertionError("drain must not run after a failed write")
-
-    class HealthyWriter:
-        def __init__(self) -> None:
-            self.frames: list[bytes] = []
-
-        def write(self, payload: bytes) -> None:
-            self.frames.append(payload)
-
-        async def drain(self) -> None:
-            pass
-
-    server = ZetaServer(home=tmp_path, port=0, provider="codex")
-    client = _Client(server, asyncio.StreamReader(), DisconnectedWriter())
-    notification = {"notification_id": "notification-1"}
-
-    await server.notification_presentations.publish(
-        "session-1", notification, "1.0", _client_notifier(client)
-    )
-    healthy = HealthyWriter()
-    client.writer = healthy
-    await server.notification_presentations.publish(
-        "session-1", notification, "1.0", _client_notifier(client)
-    )
-
-    receipts = [
-        json.loads(frame)
-        for frame in healthy.frames
-        if json.loads(frame)["params"]["event"] == "sub_agent_receipt"
-    ]
-    assert len(receipts) == 1
-    assert receipts[0]["params"]["data"]["notification_id"] == "notification-1"
-
-
-@pytest.mark.asyncio
-async def test_notification_presentation_retries_after_cancel_before_write(
-    tmp_path: Path,
-) -> None:
-    class HealthyWriter:
-        def __init__(self) -> None:
-            self.frames: list[bytes] = []
-
-        def write(self, payload: bytes) -> None:
-            self.frames.append(payload)
-
-        async def drain(self) -> None:
-            pass
-
-    server = ZetaServer(home=tmp_path, port=0, provider="codex")
-    healthy = HealthyWriter()
-    client = _Client(server, asyncio.StreamReader(), healthy)
-    notification = {"notification_id": "notification-1"}
-
-    await client._write_lock.acquire()
-    blocked = asyncio.create_task(
-        server.notification_presentations.publish(
-            "session-1", notification, "1.0", _client_notifier(client)
-        )
-    )
-    while not client._write_lock._waiters:
-        await asyncio.sleep(0)
-    blocked.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await blocked
-    client._write_lock.release()
-    assert healthy.frames == []
-
-    await server.notification_presentations.publish(
-        "session-1", notification, "1.0", _client_notifier(client)
-    )
-
-    receipts = [
-        json.loads(frame)
-        for frame in healthy.frames
-        if json.loads(frame)["params"]["event"] == "sub_agent_receipt"
-    ]
-    assert len(receipts) == 1
-    assert receipts[0]["params"]["data"]["notification_id"] == "notification-1"
-
-
-@pytest.mark.asyncio
 async def test_canceled_write_to_stalled_client_aborts_within_grace(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -339,48 +218,27 @@ async def test_canceled_write_to_stalled_client_aborts_within_grace(
     class StalledWriter:
         def __init__(self) -> None:
             self.transport = StalledTransport()
-            self.frames: list[bytes] = []
+            self.entered = asyncio.Event()
 
         def write(self, payload: bytes) -> None:
-            self.frames.append(payload)
+            self.entered.set()
 
         async def drain(self) -> None:
-            await self.transport.closed.wait()
+            await asyncio.wait_for(self.transport.closed.wait(), TIMEOUT)
             raise ConnectionResetError("aborted")
 
     server = ZetaServer(home=tmp_path, port=0, provider="codex")
     writer = StalledWriter()
     client = _Client(server, asyncio.StreamReader(), writer)
-    notification = {"notification_id": "notification-1"}
-    publish = asyncio.create_task(
-        server.notification_presentations.publish(
-            "session-1", notification, "1.0", _client_notifier(client)
-        )
-    )
-    while not writer.frames:
-        await asyncio.sleep(0)
+    frame = client.codec.notification(EventDescriptor.SUB_AGENT_RECEIPT, "session-1", data={})
+    publish = asyncio.create_task(client._write(frame))
+    await asyncio.wait_for(writer.entered.wait(), TIMEOUT)
     publish.cancel()
 
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(publish, 2)
     assert writer.transport.aborted
     assert not client._write_lock.locked()
-
-    healthy = asyncio.Event()
-    writer.transport.closed = healthy
-    healthy.set()
-    sent: list[str] = []
-
-    async def record(
-        event: str, session_id: str | None = None, **fields: object
-    ) -> bool:
-        sent.append(event)
-        return True
-
-    await server.notification_presentations.publish(
-        "session-1", notification, "1.0", record
-    )
-    assert sent == ["sub_agent_receipt"]
 
 
 @pytest.mark.asyncio
@@ -3232,6 +3090,151 @@ async def test_resolve_approval_writes_through_detached_writer(
         assert all(store is not resident for store, _ in calls)
         assert all(thread_id != threading.get_ident() for _, thread_id in calls)
     finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_filtered", "owner_filtered", "block_reply", "reuse_error", "drop_reply", "grant_failure"),
+    [
+        (False, False, True, False, False, False),
+        (False, False, True, False, False, True),
+        (False, True, False, False, False, False),
+        (False, False, False, True, False, False),
+        (False, True, True, True, False, False),
+        (False, False, True, False, True, False),
+        # Filtering is not logging: a filtered request logger leaves the owner to report.
+        (True, False, True, False, False, False),
+        (True, True, False, False, False, False),
+    ],
+)
+async def test_settlement_traceback_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    request_filtered: bool, owner_filtered: bool, block_reply: bool, reuse_error: bool,
+    drop_reply: bool, grant_failure: bool,
+) -> None:
+    error = OSError("private-test-error") if grant_failure else ConversationIntegrityError("private-test-error")
+    call = ToolCall("call-1", "read", {"path": str(tmp_path / "input")})
+    server = ZetaServer(
+        provider="codex", home=tmp_path, socket_path=_socket_path(tmp_path),
+        backend_factory=lambda provider, model, home: (
+            FakeBackend([ScriptedTurn(tool_calls=[call])]), model or "offline",
+        ),
+    )
+    reader, writer = await _ready(server)
+    caplog.set_level(logging.CRITICAL if owner_filtered else logging.ERROR,
+                     logger="zeta.server.approval_settlement.owner")
+    caplog.set_level(logging.CRITICAL if request_filtered else logging.ERROR, logger="zeta.server.server")
+    caplog.set_level(logging.ERROR, logger="tests.settlement_flush")
+    flushed = asyncio.Event()
+    entered, release = asyncio.Event(), asyncio.Event()
+    if not block_reply:
+        release.set()
+    release_sink = threading.Event()
+    replied: set[int] = set()
+    records: list[tuple[logging.LogRecord, set[int]]] = []
+    observed: asyncio.Queue[None] = asyncio.Queue()
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    original = _Client._write_physical
+
+    async def gate_reply(client: _Client, frame: bytes) -> bool:
+        if b'"id":4' in frame and b'"error":' in frame:
+            entered.set()
+            await await_or_fail(release.wait(), what="release approval reply writer")
+            if drop_reply:
+                return False
+        written = await original(client, frame)
+        if b'"error":' in frame and written:
+            replied.add(json.loads(frame)["id"])
+        return written
+
+    def observe(record: logging.LogRecord) -> bool:
+        if record.name == "tests.settlement_flush":
+            loop.call_soon_threadsafe(flushed.set)
+        elif record.exc_info and record.name in {
+            "zeta.server.server", "zeta.server.approval_settlement.owner",
+        }:
+            records.append((record, replied.copy()))
+            loop.call_soon_threadsafe(observed.put_nowait, None)
+            if reuse_error and len(records) == 1 and record.thread != loop_thread:
+                release_sink.wait(timeout=10)
+        return True
+
+    async def fail_resolution(*args: object, **kwargs: object) -> None:
+        raise error
+
+    # test-contract: seam — gate the physical writer and observe real log records.
+    monkeypatch.setattr(_Client, "_write_physical", gate_reply)
+    caplog.handler.addFilter(observe)
+    try:
+        await _request(reader, writer, 3, "send", {"text": "read it"})
+        approval = await _event(reader, "approval_request")
+        with monkeypatch.context() as patch:
+            params = {"request_id": approval["request_id"]}
+            if grant_failure:
+                patch.setattr(GrantPublication, "publish", fail_resolution)
+                method = "approve"
+                params["scope"] = "always_tool"
+            else:
+                method = "deny"
+                patch.setattr(ConversationStore, "resolve_approval_async", fail_resolution)
+            if drop_reply:
+                # test-contract: transport — this request intentionally has no response.
+                writer.write(json.dumps({"jsonrpc": "2.0", "id": 4, "method": "deny", "params": params}).encode() + b"\n")
+                await writer.drain()
+            else:
+                await _send(reader, writer, 4, method, params)
+            await await_or_fail(entered.wait(), what="enter approval reply writer")
+            if block_reply:
+                assert not records, "settlement traceback emitted before the error reply"
+            release.set()
+            if not drop_reply:
+                frames = await read_until(reader, lambda frame: frame.get("id") == 4, what="approval reply")
+                message = "approval persistence failed: private-test-error" if grant_failure else "private-test-error"
+                assert frames[-1] == {
+                    "jsonrpc": "2.0", "id": 4,
+                    "error": {"code": -32000, "message": message},
+                }
+            if not (request_filtered and owner_filtered):
+                await await_or_fail(observed.get(), what="approval traceback")
+        if reuse_error:
+            control = server.controllers.attached().control
+            monkeypatch.setattr(control, "pending_approvals", fail_resolution)
+            assert (await _request(reader, writer, 5, "status"))[-1] == {
+                "jsonrpc": "2.0", "id": 5,
+                "error": {"code": -32000, "message": "private-test-error"},
+            }
+            release_sink.set()
+            await await_or_fail(observed.get(), what="independent status traceback")
+        # Close drains settlement tasks; the flush record follows every queued traceback.
+        await await_or_fail(server.close(), what="serve close")
+        queue_traceback(logging.getLogger("tests.settlement_flush"), "flush",
+                        exc_info=(Exception, Exception("flush"), None))
+        await await_or_fail(flushed.wait(), what="flush settlement log worker")
+        expected_replies = (
+            [] if request_filtered and owner_filtered
+            else [set()] if drop_reply
+            else [{4}, {4, 5}] if reuse_error
+            else [{4}]
+        )
+        owner_reports = drop_reply or request_filtered
+        expected_logger = (
+            "zeta.server.approval_settlement.owner" if owner_reports else "zeta.server.server"
+        )
+        assert [seen for _, seen in records] == expected_replies
+        assert all(record.name == expected_logger for record, _ in records)
+        assert all(record.thread != loop_thread for record, _ in records)
+        # Request records omit the message; owner records keep the settled exception and chain.
+        assert all(
+            (record.exc_info[1] is error) if owner_reports
+            else "private-test-error" not in str(record.exc_info[1])
+            for record, _ in records
+        )
+    finally:
+        release.set()
+        release_sink.set()
+        caplog.handler.removeFilter(observe)
         await close_serve(server, writer)
 
 

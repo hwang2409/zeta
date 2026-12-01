@@ -38,6 +38,7 @@ from zeta.runtime.composition import RuntimeComposition, compose_runtime
 from zeta.server.connections import ConnectionRegistry
 from zeta.server.control import ServeControl
 from zeta.server.protocol import EventDescriptor, FrameCodec
+from zeta.server.session_controllers import SessionControllers
 from zeta.skills import SkillCatalog
 from zeta.skills.agent_catalog import AgentCatalog
 from zeta.transcript_search.index import TranscriptIndex
@@ -362,17 +363,20 @@ async def test_login_required_notice_is_delivered_to_serve_client(
 ) -> None:
     composition, memory_backend = await _login_required_composition(tmp_path)
     control = object.__new__(ServeControl)
+    control.runtime = SimpleNamespace(opened=None)
     controller = SimpleNamespace(features=frozenset({"memory_updated"}))
     control.server = SimpleNamespace(
         connections=SimpleNamespace(controller_metadata=lambda: controller),
-        controllers=SimpleNamespace(is_closing=lambda _control: False),
+        controllers=SessionControllers(control),
     )
     events: list[tuple[str, str | None, dict[str, object]]] = []
+    published = asyncio.Event()
 
     async def notify(
         event: str, session_id: str | None = None, **fields: object
     ) -> None:
         events.append((event, session_id, fields))
+        published.set()
 
     control._notify = notify
     reconciler = composition.memory_reconciler
@@ -389,7 +393,7 @@ async def test_login_required_notice_is_delivered_to_serve_client(
         )
         reconciler.before_eviction(message.seq, message.seq)
         await reconciler.drain()
-        await asyncio.sleep(0)
+        await asyncio.wait_for(published.wait(), 10)
 
         assert memory_backend.calls == 1
         assert len(events) == 1
@@ -429,17 +433,25 @@ async def test_serve_memory_event_requires_negotiated_feature() -> None:
         registry.register(connection)
         registry.negotiate_role(connection, "controller", "1.2", features)
         control = object.__new__(ServeControl)
+        control.runtime = SimpleNamespace(opened=None)
         control.server = SimpleNamespace(
-            connections=registry, controllers=SimpleNamespace(is_closing=lambda _control: False)
+            connections=registry, controllers=SessionControllers(control)
         )
-        control._notify = lambda event, session_id=None, **fields: (
-            registry.publish_session(connection, event, session_id, wait_for_write=True, **fields).delivered()
-        )
+        published = asyncio.Event()
+
+        async def notify(event, session_id=None, **fields):
+            delivered = await registry.publish_session(
+                connection, event, session_id, wait_for_write=True, **fields,
+            ).delivered()
+            published.set()
+            return delivered
+
+        control._notify = notify
         try:
             control._publish_memory_notice(
                 "session", "memory update failed: validation error"
             )
-            await asyncio.sleep(0)
+            await asyncio.wait_for(published.wait(), 10)
             # flush the claimed-buffering queue to the wire with one plain frame
             hello = connection.codec.notification(
                 EventDescriptor.ASSISTANT_DELTA, "session", delta="hello"
