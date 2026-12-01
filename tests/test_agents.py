@@ -250,7 +250,11 @@ async def test_custom_agent_body_and_tool_allowlist_reach_child(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
-async def test_child_inherits_untagged_ollama_model_and_provider(tmp_path: Path) -> None:
+async def test_child_inherits_untagged_ollama_model_and_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # test-contract: supply the context window without contacting a local Ollama server.
+    monkeypatch.setattr("zeta.providers.factory.model_context_window", lambda *_: 8192)
     with ConversationStore(tmp_path) as store:
         parent = OllamaBackend(model="llama3")
         loop = AgentLoop(parent, store, skill_catalog=SkillCatalog.empty())
