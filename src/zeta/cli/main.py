@@ -300,8 +300,8 @@ def build_parser() -> argparse.ArgumentParser:
             "--system-prompt is set"
         ),
     )
-    commands = parser.add_subparsers(dest="command")
-    bridge_parser = commands.add_parser("__remote_bridge", help=argparse.SUPPRESS)
+    commands = parser.add_subparsers(dest="command", metavar="COMMAND")
+    bridge_parser = commands.add_parser("__remote_bridge")
     bridge_parser.set_defaults(_hidden=True)
     bridge_parser.add_argument("bridge_action", choices=("list", "attach"))
     bridge_parser.add_argument("descriptor", nargs="?")
