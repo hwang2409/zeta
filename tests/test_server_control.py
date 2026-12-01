@@ -47,7 +47,7 @@ from zeta.runtime.loop import AgentLoop
 from zeta.server import ZetaServer
 from zeta.server.connections import ConnectionRegistry
 from zeta.server.control import ServeControl
-from zeta.server.protocol import EventDescriptor, FrameCodec
+from zeta.server.protocol import EventDescriptor, FrameCodec, FrameWriteCancelled
 from zeta.server.server import _Client
 from zeta.server.session_controllers import SessionControllers
 from zeta.skills import SkillCatalog
@@ -200,7 +200,10 @@ async def test_receipt_settles_with_frame(monkeypatch, outcome) -> None:
         attempts += 1
         if attempts == 1:
             entered.set()
-            await await_or_fail(release.wait(), what="settle first physical receipt write")
+            try:
+                await await_or_fail(release.wait(), what="settle first physical receipt write")
+            except asyncio.CancelledError:
+                raise FrameWriteCancelled(written=False) from None
             if outcome == "failed":
                 return False
         return await write(frame)
