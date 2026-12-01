@@ -129,7 +129,6 @@ class MCPMount:
         )
         if isinstance(registry, ToolRegistry) and registry.mcp_limits is None:
             registry.mcp_limits = self.limits
-            registry.spills.configure_transient_limit(self.limits.max_wire_bytes)
         if self.registry is not None:
             # The session clone copies this pointer; activation still writes only
             # to the registry performing the discovery call.

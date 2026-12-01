@@ -223,6 +223,7 @@ class SpillStore:
         self._directory_fd: int | None = None
         self._directory_identity: _SpillDirectory | None = None
         self._parent_fd: int | None = None
+        self._parent_lock = threading.Lock()
         self._temporary_root: Path | None = None
         if session_dir is None:
             root = Path(tempfile.gettempdir()) / f"zeta-tool-spill-{uuid.uuid4().hex}"
@@ -249,6 +250,8 @@ class SpillStore:
         if byte_count < 0:
             raise ValueError("byte_count must not be negative")
         with self._transient_lock:
+            if self._closed:
+                raise RuntimeError("spill store is closed")
             if self._transient_bytes + byte_count > self._transient_max_bytes:
                 raise RuntimeError("transient spill budget is full")
             self._byte_budget.reserve(byte_count)
@@ -258,6 +261,8 @@ class SpillStore:
         if byte_count < 0:
             raise ValueError("transient spill release must not be negative")
         with self._transient_lock:
+            if self._closed:
+                return  # close owns the aggregate reservation
             if byte_count > self._transient_bytes:
                 raise ValueError("transient spill release exceeds its reservation")
             self._transient_bytes -= byte_count
@@ -544,22 +549,27 @@ class SpillStore:
         artifact_name = _safe_component(artifact, "artifact")
         return f"{tool_name}-{call_name}-{artifact_name}-{uuid.uuid4().hex}.txt"
 
+    def seal_parent(self) -> None:
+        """Stop borrowing the session fd before the session store can close."""
+        with self._parent_lock:
+            self._parent_fd = None
+
     def close(self) -> None:
+        self.seal_parent()
         with self._lock:
             if self._closed:
                 return
-            self._closed = True
+            with self._transient_lock:
+                self._closed = True
+                self._byte_budget.release(self._transient_bytes)
+                self._transient_bytes = 0
             if self._directory_fd is not None:
                 os.close(self._directory_fd)
                 self._directory_fd = None
-            self._parent_fd = None
             if self._temporary_root is not None:
                 shutil.rmtree(self._temporary_root, ignore_errors=True)
                 if self._directory_identity is not None and not self.root.exists():
                     self._byte_budget.forget_directory(self._directory_identity)
-        with self._transient_lock:
-            self._byte_budget.release(self._transient_bytes)
-            self._transient_bytes = 0
 
     def retained_paths(self) -> tuple[Path, ...]:
         """List retained artifacts from the shared root ledger."""
@@ -575,11 +585,16 @@ class SpillStore:
             raise RuntimeError("spill store is closed")
         if self._directory_fd is not None:
             return self._directory_fd
-        if self._parent_fd is not None:
-            with child_directory(
-                self._parent_fd, SPILL_DIRECTORY, create=True
-            ) as spill_fd:
-                self._directory_fd = os.dup(spill_fd)
+        if self._temporary_root is None:
+            with self._parent_lock:
+                if self._parent_fd is None:
+                    raise RuntimeError("spill store is closed")
+                parent_fd = os.dup(self._parent_fd)
+            try:
+                with child_directory(parent_fd, SPILL_DIRECTORY, create=True) as spill_fd:
+                    self._directory_fd = os.dup(spill_fd)
+            finally:
+                os.close(parent_fd)
         else:
             os.mkdir(self.root, mode=0o700)
             os.chmod(self.root, 0o700)

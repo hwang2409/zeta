@@ -133,8 +133,9 @@ class StreamableHTTPMCPClient(MCPClient):
         self._home = home
         self._spill_store = spill_store or SpillStore()
         self._limits = limits or MCPCallLimits()
-        self._spill_store.configure_transient_limit(self._limits.max_wire_bytes)
         self._owns_spill_store = spill_store is None
+        if self._owns_spill_store:
+            self._spill_store.configure_transient_limit(self._limits.max_wire_bytes)
         self._token_lock = asyncio.Lock()
         self._session_generation = 0
         self._session_needs_initialize = False
