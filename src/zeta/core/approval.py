@@ -1218,6 +1218,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         *,
         persist_request: bool = True,
         capability: ApprovalCapability,
+        on_pending: Callable[[], None] | None = None,
     ) -> ApprovalDecision | None:
         store = self._require_store()
         state = store.approval_state_now(tool_call.id)
@@ -1261,6 +1262,9 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                     ApprovalRequest(tool_call.id, tool_call, action=action),
                     None,
                 )
+
+        if on_pending is not None:
+            on_pending()
 
         async def current() -> tuple[bool, ApprovalDecision | None]:
             ephemeral = self._ephemeral.get(tool_call.id)

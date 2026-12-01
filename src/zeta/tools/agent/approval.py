@@ -281,6 +281,7 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
         *,
         execution_token: str | None = None,
         capability: ApprovalCapability,
+        on_pending: Callable[[], None] | None = None,
     ) -> ApprovalDecision | None:
         state = self.child_store.approval_state_now(tool_call.id)
         decision, binding = ApprovalDecision.ASK, None
@@ -345,6 +346,9 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
             self.child_store,
             child_instance_id=self.child_instance_id,
         )
+
+        if on_pending is not None:
+            on_pending()
 
         async def current() -> tuple[bool, ApprovalDecision | None]:
             state = await self.child_store.approval_state(tool_call.id)
