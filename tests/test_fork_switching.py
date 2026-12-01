@@ -223,6 +223,7 @@ def test_tui_run_replays_transcript_only_on_initial_start(
         app._attach_draft = lambda session: None
         app._stop_child_activity_watch = lambda: None
         app._rebuild_transcript_async = rebuild
+        app._invalidate_prompt = lambda: None
         app._finish_startup_replay = lambda **kwargs: None
         app._present_pending_approvals = lambda: None
         app.start_decisions_poll = lambda: None
