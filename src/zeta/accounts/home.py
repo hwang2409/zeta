@@ -1,0 +1,155 @@
+"""Runtime-scoped account homes; a borrowed home cannot retire its owner."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import threading
+import weakref
+from collections.abc import Coroutine
+from concurrent.futures import Future
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from .registry import AccountError, AccountId
+
+if TYPE_CHECKING:
+    from .store import AccountCredentials, AccountStore
+
+
+def home_identity(fd: int) -> tuple[int, int]:
+    info = os.fstat(fd)
+    return info.st_dev, info.st_ino
+
+
+class _RefreshTasks:
+    """Keep existing protected refreshes on their caller loop; drain by receipt."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._frozen = False
+        self._pending: set[Future[None]] = set()
+        self._tasks: dict[
+            tuple[AccountStore, asyncio.AbstractEventLoop, AccountId], asyncio.Task[str]
+        ] = {}
+
+    def get(self, store: AccountStore, account: AccountId) -> asyncio.Task[str] | None:
+        with self._lock:
+            return self._tasks.get((store, asyncio.get_running_loop(), account))
+
+    def start(
+        self, store: AccountStore, account: AccountId, operation: Coroutine[None, None, str]
+    ) -> asyncio.Task[str]:
+        loop = asyncio.get_running_loop()
+        key = (store, loop, account)
+        receipt: Future[None] = Future()
+        with self._lock:
+            if self._frozen:
+                operation.close()
+                raise AccountError("account home is closing")
+            self._pending.add(receipt)
+        try:
+            # The existing refresh hands off locks and the transport borrow eagerly.
+            task = asyncio.Task(operation, loop=loop, eager_start=True)
+        except BaseException:
+            self._settle(receipt)
+            raise
+        with self._lock:
+            self._tasks[key] = task
+
+        def done(finished: asyncio.Task[str]) -> None:
+            if not finished.cancelled():
+                finished.exception()
+            with self._lock:
+                if self._tasks.get(key) is finished:
+                    del self._tasks[key]
+            self._settle(receipt)
+
+        task.add_done_callback(done)
+        return task
+
+    def _settle(self, receipt: Future[None]) -> None:
+        with self._lock:
+            self._pending.remove(receipt)
+        receipt.set_result(None)
+
+    def freeze(self) -> tuple[Future[None], ...]:
+        with self._lock:
+            self._frozen = True
+            return tuple(self._pending)
+
+
+class AccountHome:
+    """Borrow credential access for one verified home, without shutdown authority."""
+
+    def __init__(self, store: AccountStore) -> None:
+        self.store = store
+
+    def credentials(self, provider: str, account: AccountId | None) -> AccountCredentials:
+        from ..codex import CodexCredentialDriver
+        from ..providers.anthropic import AnthropicCredentialDriver
+        from .store import AccountCredentials
+
+        canonical = "anthropic" if provider == "claude" else provider
+        if canonical not in {"anthropic", "codex"}:
+            raise ValueError("provider has no named account credentials")
+        if account is not None and account.provider != canonical:
+            raise ValueError("account provider does not match")
+        selected = account or self.store.resolve_account(canonical)
+        driver = AnthropicCredentialDriver() if canonical == "anthropic" else CodexCredentialDriver()
+        return AccountCredentials(self.store, selected, driver)
+
+
+class AccountHomes:
+    """Own physical home bindings for one serve or TUI root."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._homes: dict[tuple[int, int], AccountHome] = {}
+        self._pins: list[weakref.finalize] = []
+        self._refreshes = _RefreshTasks()
+        self._drain: tuple[Future[None], ...] | None = None
+        self._close_task: asyncio.Task[None] | None = None
+
+    def open(self, home: str | Path) -> AccountHome:
+        """Bind off-loop using the store's checked directory open, not a leaf resolve."""
+        from .store import AccountStore
+
+        with self._lock:
+            if self._drain is not None:
+                raise AccountError("account home is closing")
+        path = Path(home).expanduser().absolute()
+        candidate = AccountStore(path.parent.resolve() / path.name, refreshes=self._refreshes)
+        with candidate._home() as fd:
+            identity = home_identity(fd)
+            with self._lock:
+                if self._drain is not None:
+                    raise AccountError("account home is closing")
+                existing = self._homes.get(identity)
+                if existing is not None:
+                    return existing
+                candidate._expected_identity = identity
+                # Prevent a deleted inode from being reused while it is an owner key.
+                self._pins.append(weakref.finalize(candidate, os.close, os.dup(fd)))
+                bound = self._homes[identity] = AccountHome(candidate)
+                return bound
+
+    def freeze(self) -> None:
+        with self._lock:
+            if self._drain is None:
+                self._drain = self._refreshes.freeze()
+
+    async def close(self) -> None:
+        """Freeze and join once, on the authoritative root's event loop."""
+        self.freeze()
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close())
+        await asyncio.shield(self._close_task)
+
+    async def _close(self) -> None:
+        assert self._drain is not None
+        await asyncio.gather(*(asyncio.wrap_future(receipt) for receipt in self._drain))
+        for pin in self._pins:
+            pin()
+        self._pins.clear()
+        self._homes.clear()

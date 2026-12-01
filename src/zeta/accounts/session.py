@@ -19,6 +19,7 @@ from ..oauth import OAUTH_REFRESH_TIMEOUT_SECONDS
 from ..protocol.types import is_owned_completion_backend
 from .availability import AccountDisplay
 from .exhaustion import classify_subscription_limit, recovery_alternatives
+from .home import AccountHome
 from .status import AccountStatus, account_status, spawn_hold_refusal
 from .store import AccountError, AccountId, AccountStore
 from .usage import read_usage, record_usage_snapshot
@@ -75,6 +76,7 @@ class SessionAccountContext:
     manager: SessionManager | None
     metadata: SessionMetadata
     _pins: dict[str, AccountId] = field(default_factory=dict)
+    account_runtime: AccountHome | None = None
     _frozen: bool = False
     _active_provider: str | None = None
     _switch_sequences: dict[str, int] = field(default_factory=dict)
@@ -95,6 +97,7 @@ class SessionAccountContext:
         metadata: SessionMetadata,
         *,
         validate: bool = True,
+        account_runtime: AccountHome | None = None,
     ) -> SessionAccountContext:
         path = Path(home)
         pins = {
@@ -103,10 +106,11 @@ class SessionAccountContext:
         }
         context = cls(
             path,
-            AccountStore(account_home(path)),
+            account_runtime.store if account_runtime else AccountStore(account_home(path)),
             manager,
             metadata,
             pins,
+            account_runtime=account_runtime,
             _active_provider=account_provider(metadata.provider),
             _switch_sequences=dict(metadata.account_switch_sequences),
         )
@@ -210,6 +214,8 @@ class SessionAccountContext:
         canonical = account_provider(provider)
         if canonical is not None and not api_key_mode(provider):
             self.resolve(provider)
+            if self.account_runtime is not None:
+                result["account_runtime"] = self.account_runtime
             if (account := self._pins.get(canonical)) is not None:
                 result["account"] = account
         return result
@@ -288,6 +294,7 @@ class SessionAccountContext:
             None,
             self.metadata,
             child_pins,
+            account_runtime=self.account_runtime,
             _frozen=True,
             _active_provider=canonical,
             _switch_sequences=dict(self._switch_sequences),
@@ -298,6 +305,7 @@ class SessionAccountContext:
         canonical = account_provider(provider)
         context = SessionAccountContext(
             self.home, self.store, None, self.metadata,
+            account_runtime=self.account_runtime,
             _frozen=True, _active_provider=canonical,
         )
         if canonical is not None and canonical in pins:

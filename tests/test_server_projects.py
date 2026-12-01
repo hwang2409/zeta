@@ -553,25 +553,26 @@ async def test_serve_shutdown_reports_blocked_setup_reaper(
     assert client is not None
     compose_started = threading.Event()
     compose_release = threading.Event()
-    compositions: list[object] = []
+    stores: list[object] = []
     close_count = 0
     original_compose = server.controllers.attached().runtime._compose
 
     def tracked_compose(**kwargs):
         nonlocal close_count
-        compose_started.set()
-        assert compose_release.wait(10)
-        composition = original_compose(**kwargs)
-        original_close = composition.opened.store.close
+        store = kwargs["opened"].store
+        original_close = store.close
 
         def tracked_close():
             nonlocal close_count
             close_count += 1
             return original_close()
 
-        composition.opened.store.close = tracked_close
-        compositions.append(composition)
-        return composition
+        store.close = tracked_close
+        stores.append(store)
+        compose_started.set()
+        assert compose_release.wait(10)
+        # The frozen root refuses this late setup; its store must still close once.
+        return original_compose(**kwargs)
 
     server.controllers.attached().runtime._compose = tracked_compose
     operation = asyncio.create_task(
@@ -592,7 +593,7 @@ async def test_serve_shutdown_reports_blocked_setup_reaper(
         compose_release.set()
         reaper = next(iter(server.controllers.attached().runtime._setup_reapers))
         await asyncio.wait_for(reaper, 2)
-        assert compositions and compositions[0].opened.store._closed
+        assert stores and stores[0]._closed
         assert close_count == 1
         assert server.controllers.attached().runtime.state is None
     finally:

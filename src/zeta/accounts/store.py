@@ -63,6 +63,7 @@ from .files import (
 from .files import (
     read_optional_bytes as _read_optional_bytes,
 )
+from .home import _RefreshTasks, home_identity
 from .publication import atomic_publish, publish_mapping
 from .registry import (
     _PROVIDERS,
@@ -128,50 +129,24 @@ class AccountLoopThreadLockError(AccountError):
 class AccountStore(_AccountRegistry):
     """Own the durable account catalog, credentials, and process locks."""
 
-    def __init__(self, home: str | Path) -> None:
+    def __init__(self, home: str | Path, *, refreshes: _RefreshTasks | None = None) -> None:
         self.home = Path(home)
         self.registry = self.home / "accounts.json"
         self.accounts = self.home / "accounts"
-        # A usage worker can use the same store from a separate event loop.
-        self._refresh_tasks: dict[
-            tuple[asyncio.AbstractEventLoop, AccountId], asyncio.Task[str]
-        ] = {}
-
-    async def aclose(self) -> None:
-        """Cancel and join refreshes after the caller has stopped using this store."""
-        loop = asyncio.get_running_loop()
-        tasks = tuple(
-            task for (owner, _), task in self._refresh_tasks.copy().items() if owner is loop
-        )
-        for task in tasks:
-            if not task.cancelling():
-                task.cancel()
-        if tasks:
-            joined = asyncio.gather(*tasks, return_exceptions=True)
-            try:
-                await asyncio.shield(joined)
-            except asyncio.CancelledError:
-                await joined
-                raise
-
-    def _refresh_done(
-        self, key: tuple[asyncio.AbstractEventLoop, AccountId], task: asyncio.Task[str]
-    ) -> None:
-        if self._refresh_tasks.get(key) is task:
-            del self._refresh_tasks[key]
-        if not task.cancelled():
-            task.exception()
+        self._expected_identity: tuple[int, int] | None = None
+        self._refreshes = refreshes if refreshes is not None else _RefreshTasks()
 
     @contextmanager
     def _home(self) -> Iterator[int]:
-        lease = open_writer(self.home)
-        os.chmod(self.home, 0o700)
-        fd = os.open(self.home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            yield fd
-        finally:
-            os.close(fd)
-            lease.close()
+        with open_writer(self.home):
+            fd = os.open(self.home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                if self._expected_identity is not None and home_identity(fd) != self._expected_identity:
+                    raise AccountError("account home directory was replaced")
+                os.fchmod(fd, 0o700)
+                yield fd
+            finally:
+                os.close(fd)
 
     @contextmanager
     def _lock_at(
@@ -894,11 +869,9 @@ class AccountCredentials:
         refresh: bool,
         existing: bool = False,
     ) -> str:
-        loop = asyncio.get_running_loop()
-        key = (loop, self.account)
         lending = _refresh_client_borrow.get()
         refresh_borrow = lending[1] if not existing and lending and lending[0] is client else None
-        if refresh_borrow is not None and (task := self.store._refresh_tasks.get(key)):
+        if refresh_borrow is not None and (task := self.store._refreshes.get(self.store, self.account)):
             return await asyncio.shield(task)
         async with AsyncExitStack() as guard:
             await guard.enter_async_context(self._async_lock)
@@ -932,11 +905,7 @@ class AccountCredentials:
                     return await self._refresh_locked(home_fd, tokens, refresh_client)
 
             # Transfer the guards before caller cancellation can unwind this stack.
-            task = asyncio.Task(refresh_and_release(), loop=loop, eager_start=True)
-            self.store._refresh_tasks[key] = task
-            task.add_done_callback(
-                lambda done: self.store._refresh_done(key, done)
-            )
+            task = self.store._refreshes.start(self.store, self.account, refresh_and_release())
             return await asyncio.shield(task)
 
     async def refresh(

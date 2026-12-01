@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from rich.text import Text
 
 from ..accounts import AccountId, AccountStore, account_provider
+from ..accounts.home import AccountHome, AccountHomes
 from ..config.settings import ResolvedConfig, SettingsError
 from ..config.settings import resolve as resolve_settings
 from ..core.project_context import (
@@ -201,6 +202,7 @@ def build_backend(
     ollama_base_url: str | None = None,
     token_budget: int | None = None,
     account: AccountId | None = None,
+    account_runtime: AccountHome | None = None,
 ) -> tuple[CompletionBackend, str]:
     """Build the selected network provider."""
 
@@ -214,6 +216,7 @@ def build_backend(
         ollama_base_url=ollama_base_url,
         token_budget=token_budget,
         account=account,
+        account_runtime=account_runtime,
     )
 
 
@@ -231,7 +234,9 @@ def format_picker_row(index: int, preview: SessionPreview) -> str:
     return f"{index}. {age}  {preview.session_id[:8]}{label}{usage}  {text}"
 
 
-def create_app(args: argparse.Namespace) -> TUIApp:
+def create_app(
+    args: argparse.Namespace, *, account_homes: AccountHomes | None = None
+) -> TUIApp:
     home = env_home()
     account_warnings = AccountStore(account_home(home)).migrate()
     ephemeral = bool(getattr(args, "no_session", False))
@@ -243,7 +248,7 @@ def create_app(args: argparse.Namespace) -> TUIApp:
     try:
         with ExitStack() as cleanup:
             app = _create_app_with_root(
-                args, home, ephemeral_root, cleanup, account_warnings
+                args, home, ephemeral_root, cleanup, account_warnings, account_homes
             )
             cleanup.pop_all()
             return app
@@ -261,6 +266,7 @@ def _create_app_with_root(
     ephemeral_root: Path | None,
     cleanup: ExitStack,
     account_warnings: Sequence[str] = (),
+    account_homes: AccountHomes | None = None,
 ) -> TUIApp:
     # Resolve monkey-patch surface at call time so tests that patch
     # ``zeta.tui.app.<name>`` continue to intercept these lookups.
@@ -536,6 +542,7 @@ def _create_app_with_root(
                 stall_retries=config.stream_stall_retries,
                 token_budget=current.compaction_budget,
                 account=account,
+                account_runtime=context.account_runtime,
             )
             return backend
 
@@ -594,6 +601,7 @@ def _create_app_with_root(
         model=model,
         project_context=project_context,
         backend_builder=_app.build_backend,
+        account_homes=account_homes,
         opened=opened,
         on_completion_success=completion_success,
         on_plan_mode_change=plan_mode_changed,
@@ -704,6 +712,8 @@ def _create_app_with_root(
         voice_engine=config.voice_engine,
         voice_model=config.voice_model,
     )
+    if account_homes is None:
+        app._account_homes = composition.account_homes
     if composition.memory_reconciler is not None:
         composition.memory_reconciler.notice = app._print_system
     subscribe_tui_update_notice(app)

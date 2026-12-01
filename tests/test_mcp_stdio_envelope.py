@@ -714,3 +714,212 @@ async def test_late_old_generation_frame_cannot_resolve_new_request(
     await client.close()
     with pytest.raises(stdio_module.MCPTransportError):
         await request
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome", ["success", "deadline", "cancel", "eof", "close", "close_tail"]
+)
+@pytest.mark.parametrize("spill", [False, True], ids=["inline", "spilled"])
+@pytest.mark.parametrize("waiter", ["normal", "cancelled", "repeated"])
+async def test_stdio_retirement(
+    outcome: str, spill: bool, waiter: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tests.support.owned import await_or_fail
+
+    text = "x" * 128
+    source = _server_source(
+        f'''        import os
+        value = {{"jsonrpc": "2.0", "id": request["id"] + {int(outcome == 'eof')},
+                 "result": {{"content": [{{"type": "text", "text": {text!r}}}]}}}}
+        sys.stdout.write(json.dumps(value) + {chr(10) if outcome == 'close' else ''!r})
+        sys.stdout.flush()
+        os.close(1)
+        sys.stdin.read()'''
+    )
+    config = MCPServerConfig("retirement", "stdio", sys.executable, ("-u", "-c", source))
+    limits = MCPCallLimits(max_wire_bytes=LIMIT, spill_after_bytes=64 if spill else LIMIT)
+    client = StdioMCPClient(config, limits=limits, capture_stderr=False)
+    # test-contract: seam observe parser entry, process reap, and physical store disposal.
+    store = client._spill_store
+    parse_entered = asyncio.Event()
+    parse_release = asyncio.Event()
+    real_parse = MCPCallEnvelope.finish_json
+    armed = False
+
+    async def hold_parse(envelope: MCPCallEnvelope, *args: object) -> object:
+        if armed:
+            parse_entered.set()
+            await asyncio.wait_for(parse_release.wait(), 10)
+        return await real_parse(envelope, *args)
+
+    loop = asyncio.get_running_loop()
+    disposed = asyncio.Event()
+    dispose_release = threading.Event()
+    loop_thread = threading.get_ident()
+    dispose_threads = []
+    real_close = store.close
+
+    def hold_disposal() -> None:
+        dispose_threads.append(threading.get_ident())
+        if threading.get_ident() != loop_thread:
+            loop.call_soon_threadsafe(disposed.set)
+            assert dispose_release.wait(10), "test did not release spill disposal"
+        real_close()
+        if threading.get_ident() == loop_thread:
+            disposed.set()
+
+    monkeypatch.setattr(MCPCallEnvelope, "finish_json", hold_parse)
+    monkeypatch.setattr(store, "close", hold_disposal)
+    abort = AbortSignal()
+    deadline = asyncio.timeout(None)
+    tasks = []
+    executor_release = threading.Event()
+
+    async def call():
+        async with deadline:
+            return await client.call_tool("echo", {}, abort)
+
+    try:
+        await await_or_fail(client.connect(), what="initialize stdio client")
+        child = client._process
+        assert child is not None
+        armed = True
+        calling = asyncio.create_task(call())
+        tasks.append(calling)
+        await await_or_fail(parse_entered.wait(), what="final frame reaches parser")
+        assert bool(store._transient_bytes) is spill
+        first = None
+        if outcome == "close":
+            first = asyncio.create_task(client.close())
+            tasks.append(first)
+        reaping = asyncio.create_task(await_or_fail(child.wait(), what="reap stdio child"))
+        tasks.append(reaping)
+        done, _ = await asyncio.wait([reaping], timeout=3)
+        assert reaping in done, "direct child was not reaped while final parse was held"
+        if outcome == "deadline":
+            deadline.reschedule(loop.time())
+            done, _ = await asyncio.wait([calling], timeout=3)
+            assert calling in done, "call did not settle at its own deadline"
+            with pytest.raises(TimeoutError):
+                calling.result()
+        elif outcome == "close_tail":
+            assert not calling.done(), "final reply settled before close"
+        else:
+            if outcome in {"success", "eof"}:
+                parse_release.set()
+            if outcome == "cancel":
+                abort.abort()
+            result = await await_or_fail(calling, what="settle original call")
+            if outcome == "success":
+                assert result["content"][0]["text"] == text
+            elif outcome == "cancel":
+                assert result == canceled_result()
+            else:
+                assert result["isError"] is True
+
+        with ThreadPoolExecutor(max_workers=1) as executor, monkeypatch.context() as patch:
+            # test-contract: seam starve the default executor without other tests' workers.
+            patch.setattr(loop, "_default_executor", executor)
+            worker_entered = asyncio.Event()
+
+            def occupy_worker() -> None:
+                loop.call_soon_threadsafe(worker_entered.set)
+                assert executor_release.wait(10), "test did not release default executor"
+
+            worker = loop.run_in_executor(None, occupy_worker)
+            try:
+                await await_or_fail(worker_entered.wait(), what="default executor is blocked")
+                if first is None:
+                    first = asyncio.create_task(client.close())
+                    tasks.append(first)
+                if outcome == "close_tail":
+                    # Close joins the eligible tail first, then its parse runs.
+                    async with asyncio.timeout(10):
+                        while client._close_task is None:
+                            await asyncio.sleep(0)
+                    parse_release.set()
+                await await_or_fail(disposed.wait(), what="disposal starts off default executor")
+                assert len(dispose_threads) == 1
+                assert dispose_threads[0] != loop_thread, "spill disposal ran on the event loop"
+                assert not first.done(), "close returned before spill disposal completed"
+                assert store._transient_bytes == 0
+                if waiter != "normal":
+                    if waiter == "cancelled":
+                        first.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await asyncio.wait_for(first, 10)
+                    joining = asyncio.Event()
+
+                    async def join_close() -> None:
+                        joining.set()
+                        await client.close()
+
+                    other = asyncio.create_task(join_close())
+                    tasks.append(other)
+                    await await_or_fail(joining.wait(), what="second waiter joins disposal")
+                    assert not other.done(), "second close did not join disposal"
+                dispose_release.set()
+                await await_or_fail(client.close(), what="close with default executor blocked")
+                assert not executor_release.is_set()
+                assert len(dispose_threads) == 1
+                assert store._closed
+                if outcome == "close_tail":
+                    result = await await_or_fail(calling, what="final reply after close")
+                    assert result["content"][0]["text"] == text
+            finally:
+                executor_release.set()
+                await asyncio.wait_for(worker, 10)
+    finally:
+        parse_release.set()
+        dispose_release.set()
+        executor_release.set()
+        await await_or_fail(client.close(), what="retire test client")
+        await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 10)
+
+
+@pytest.mark.asyncio
+async def test_stdio_close_reaps_with_escaped_stderr_holder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.support.owned import await_or_fail
+
+    monkeypatch.setenv("WIKI_AGENT_RUNTIME_DIR", str(tmp_path))
+    loop = asyncio.get_running_loop()
+    connected = loop.create_future()
+
+    def accept(_reader, writer: asyncio.StreamWriter) -> None:
+        connected.set_result(writer)
+
+    async with await asyncio.start_server(accept, "127.0.0.1", 0) as listener:
+        address = listener.sockets[0].getsockname()
+        descendant = f"import socket; socket.create_connection({address!r}).recv(1)"
+        source = _server_source(
+            f'''        import subprocess
+        subprocess.Popen([sys.executable, "-c", {descendant!r}], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        sys.stdin.read()'''
+        )
+        client = _client("escaped-stderr", source)
+        calling = None
+        try:
+            await await_or_fail(client.connect(), what="initialize stdio server")
+            calling = asyncio.create_task(client.call_tool("echo", {}, AbortSignal()))
+            await asyncio.wait_for(asyncio.shield(connected), 10)
+            # test-contract: seam verify the direct child has been reaped, not the holder.
+            child = client._process
+            assert child is not None
+            await await_or_fail(client.close(), what="close while descendant holds stderr")
+            assert child.returncode is not None
+            result = await await_or_fail(calling, what="settle call on close")
+            assert result["isError"] is True
+        finally:
+            if connected.done():
+                writer = connected.result()
+                writer.close()
+                await asyncio.wait_for(writer.wait_closed(), 10)
+            await await_or_fail(client.close(), what="retire escaped-stderr test server")
+            if calling is not None:
+                await asyncio.wait_for(asyncio.gather(calling, return_exceptions=True), 10)
