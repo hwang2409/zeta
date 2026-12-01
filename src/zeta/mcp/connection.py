@@ -32,10 +32,15 @@ def build_mcp_client(
         raise MCPServerPolicyError(f"{config.name}: skipped by tool policy")
     spill_store = registry.spills if registry is not None else None
     mcp_limits = registry.mcp_limits if registry is not None else None
+    # Registry stores get their cap at binding, not on client replacement.
     if config.transport == "stdio":
-        return StdioMCPClient(config, spill_store=spill_store, limits=mcp_limits, capture_stderr=capture_stderr)
+        return StdioMCPClient(
+            config, spill_store=spill_store, limits=mcp_limits, capture_stderr=capture_stderr,
+            _spill_store_preconfigured=registry is not None,
+        )
     return StreamableHTTPMCPClient(
-        config, home=home, spill_store=spill_store, limits=mcp_limits
+        config, home=home, spill_store=spill_store, limits=mcp_limits,
+        _spill_store_preconfigured=registry is not None,
     )
 
 

@@ -6,6 +6,7 @@ import inspect
 import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,6 +28,7 @@ from zeta.mcp.envelope import MCPCallEnvelope, MCPCallLimits, MCPTransientQuotaE
 from zeta.mcp.http import StreamableHTTPMCPClient, _iter_sse_events, _read_json_body
 from zeta.mcp.mount import MCPMount, mount_mcp_servers
 from zeta.mcp.server_actor import MCPServerActor
+from zeta.mcp.stdio import StdioMCPClient
 from zeta.runtime.loop import AgentLoop
 from zeta.server import ZetaServer
 from zeta.skills import SkillCatalog
@@ -708,6 +710,70 @@ async def test_spill_reservation_rejects_before_cap_and_releases() -> None:
     with pytest.raises(ValueError, match="exceeds its reservation"):
         release(1)
     spill.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_envelope_close_releases_queued_quota(monkeypatch) -> None:
+    budget = SpillByteBudget(max_bytes=100)
+    spill = SpillStore(byte_budget=budget)
+    envelope = MCPCallEnvelope(MCPCallLimits(max_wire_bytes=100, spill_after_bytes=1), spill)
+    loop = asyncio.get_running_loop()
+    queued = asyncio.Event()
+    unblock = threading.Event()
+    to_thread = asyncio.to_thread
+    release = spill.release_transient
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        def hold_worker() -> None:
+            assert unblock.wait(10), "executor gate timed out"
+
+        async def route_release(function, *args):
+            if function != release:
+                return await to_thread(function, *args)
+            work = loop.run_in_executor(worker, function, *args)
+            queued.set()
+            return await asyncio.wait_for(work, 10)
+
+        close = None
+        try:
+            await await_or_fail(envelope.append(b"x" * 100), what="reserve spill quota")
+            loop.run_in_executor(worker, hold_worker)
+            monkeypatch.setattr(asyncio, "to_thread", route_release)
+            close = asyncio.create_task(envelope.close())
+            await await_or_fail(queued.wait(), what="release queued behind executor gate")
+            close.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await await_or_fail(close, what="cancelled close waiter")
+            unblock.set()
+            await await_or_fail(loop.run_in_executor(worker, lambda: None), what="drain release queue")
+            assert budget._used_bytes == 0, "queued release was lost after close cancellation"
+        finally:
+            unblock.set()
+            if close is not None:
+                close.cancel()
+                await await_or_fail(asyncio.gather(close, return_exceptions=True), what="drain close")
+            await await_or_fail(envelope.close(), what="close envelope")
+            spill.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["stdio", "streamable-http"])
+async def test_standalone_mcp_client_caps_borrowed_spill_store(transport) -> None:
+    limits = MCPCallLimits(max_wire_bytes=100, spill_after_bytes=1)
+    spill = SpillStore()
+    try:
+        async with httpx.AsyncClient() as http:
+            if transport == "stdio":
+                StdioMCPClient(MCPServerConfig("stdio", transport, "unused"), spill_store=spill, limits=limits)
+            else:
+                StreamableHTTPMCPClient(
+                    MCPServerConfig("http", transport, url="https://example.test"),
+                    client=http, spill_store=spill, limits=limits,
+                )
+            spill.reserve_transient(100)
+            with pytest.raises(RuntimeError, match="transient spill budget is full"):
+                spill.reserve_transient(1)
+    finally:
+        spill.close()
 
 
 @pytest.mark.asyncio

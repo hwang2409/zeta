@@ -61,6 +61,7 @@ class MCPCallEnvelope:
         self._handle: BinaryIO | None = None
         self._spill_buffer = bytearray()
         self._reserved = 0
+        self._close_task: asyncio.Task[None] | None = None
 
     async def append(self, chunk: bytes) -> None:
         if self.total + len(chunk) > self.limits.max_wire_bytes:
@@ -121,19 +122,29 @@ class MCPCallEnvelope:
         return await asyncio.to_thread(json.load, self._handle)
 
     async def close(self) -> None:
-        temporary = self._temporary
-        reserved = self._reserved
-        self._temporary = None
-        self._handle = None
-        self._reserved = 0
+        if self._close_task is not None:
+            return  # The first close owns cleanup even if its waiter gave up.
         self._parts.clear()
         self._spill_buffer.clear()
+        if self._temporary is None and not self._reserved:
+            return
+        self._close_task = asyncio.create_task(self._dispose_spill())
+        self._close_task.add_done_callback(
+            lambda done: None if done.cancelled() else done.exception()
+        )
+        await asyncio.shield(self._close_task)
+
+    async def _dispose_spill(self) -> None:
+        temporary = self._temporary
+        self._temporary = None
+        self._handle = None
         try:
             if temporary is not None:
                 await asyncio.to_thread(temporary.__exit__, None, None, None)
         finally:
-            if reserved:
-                await asyncio.to_thread(self.spill_store.release_transient, reserved)
+            if self._reserved:
+                await asyncio.to_thread(self.spill_store.release_transient, self._reserved)
+                self._reserved = 0
 
 
 __all__ = [

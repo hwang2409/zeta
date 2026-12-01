@@ -197,6 +197,7 @@ class StdioMCPClient(MCPClient):
         spill_store: SpillStore | None = None,
         limits: MCPCallLimits | None = None,
         capture_stderr: bool = True,
+        _spill_store_preconfigured: bool = False,
     ) -> None:
         self.config = config
         self._capture_stderr = capture_stderr
@@ -207,7 +208,7 @@ class StdioMCPClient(MCPClient):
         self._spill_store = spill_store or SpillStore()
         self._owns_spill_store = spill_store is None
         self._limits = limits or MCPCallLimits()
-        if self._owns_spill_store:
+        if self._owns_spill_store or (limits is not None and not _spill_store_preconfigured):
             self._spill_store.configure_transient_limit(self._limits.max_wire_bytes)
         self._current: _Generation | None = None
         self._late: _Generation | None = None
@@ -737,9 +738,9 @@ class StdioMCPClient(MCPClient):
     async def _drain_stderr(self, g: _Generation) -> None:
         try:
             await g.log.drain(g.process.stderr)
-        except Exception:  # noqa: BLE001 - log failure is transport failure
+        except Exception as exc:  # noqa: BLE001 - log failure is transport failure
             if not g.stopping.done():
-                self._stop(g, MCPTransportError("MCP stderr log failed"))
+                self._stop(g, MCPTransportError(f"MCP stderr log {g.log.path} failed: {_error_text(exc)}"))
             else:
                 self._cleanup_failed("stderr log")
 

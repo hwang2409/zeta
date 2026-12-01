@@ -971,6 +971,8 @@ async def _stop_case(f):
         assert f.stopped()
         if stage in {"term", "kill", "stdin-abort", "pipe-close", "failure-sink"}:
             assert state, "fault was not exercised"
+        if stage == "owned-store-close":
+            assert gate.entered.is_set(), "private spill store close was not exercised"
         return
     closing = asyncio.Event()
 

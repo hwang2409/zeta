@@ -113,6 +113,7 @@ class StreamableHTTPMCPClient(MCPClient):
         home: str | None = None,
         spill_store: SpillStore | None = None,
         limits: MCPCallLimits | None = None,
+        _spill_store_preconfigured: bool = False,
     ) -> None:
         self.config = config
         self._client = client or httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS)
@@ -134,7 +135,7 @@ class StreamableHTTPMCPClient(MCPClient):
         self._spill_store = spill_store or SpillStore()
         self._limits = limits or MCPCallLimits()
         self._owns_spill_store = spill_store is None
-        if self._owns_spill_store:
+        if self._owns_spill_store or not _spill_store_preconfigured:
             self._spill_store.configure_transient_limit(self._limits.max_wire_bytes)
         self._token_lock = asyncio.Lock()
         self._session_generation = 0
