@@ -16,7 +16,7 @@ def short_socket_path(root: Path, tag: str = "") -> Path:
     token = hashlib.sha256(identity).hexdigest()[:20]
     directory = Path("/tmp").resolve() / f"zeta-test-{token}"
     directory.mkdir(mode=0o700, exist_ok=True)
-    socket_path = directory / "serve.sock"
+    socket_path = directory / f"{directory.name}.sock"
     _CREATED_PATHS.update((socket_path, Path(f"{socket_path}.lock")))
     return socket_path
 
