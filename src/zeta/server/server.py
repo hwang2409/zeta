@@ -126,7 +126,7 @@ class _UnixSocketListener:
         path: Path,
         accept: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]],
     ) -> _UnixSocketListener:
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        cls._prepare_parent(path.parent)
         lock_fd = os.open(
             f"{path}.lock",
             os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW,
@@ -166,6 +166,22 @@ class _UnixSocketListener:
             self._unlink_if_owned(self.path, self._identity)
         finally:
             os.close(self._lock_fd)
+
+    @staticmethod
+    def _prepare_parent(parent: Path) -> None:
+        try:
+            parent.mkdir(parents=True, mode=0o700)
+        except FileExistsError:
+            parent_stat = parent.stat()
+            if not stat.S_ISDIR(parent_stat.st_mode):
+                raise
+            mode = stat.S_IMODE(parent_stat.st_mode)
+            # Keep other users from replacing the bound socket before chmod.
+            if parent_stat.st_uid == os.getuid() and mode & 0o022:
+                parent.chmod(0o700)
+                logger.warning("tightened socket parent %s from %04o to 0700", parent, mode)
+        else:
+            parent.chmod(0o700)
 
     @classmethod
     def _prepare_path(cls, path: Path) -> None:

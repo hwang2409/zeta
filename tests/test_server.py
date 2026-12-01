@@ -4441,9 +4441,20 @@ async def _unix_hello(server: ZetaServer, request_id: str) -> None:
         await writer.wait_closed()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("existing_mode", [0o755, 0o750, None], ids=["public", "group", "new"])
-async def test_unix_socket_parent_mode(tmp_path: Path, existing_mode: int | None) -> None:
+@pytest.mark.parametrize(
+    ("existing_mode", "expected_mode", "umask"),
+    [
+        (0o755, 0o755, 0o022),
+        (0o750, 0o750, 0o022),
+        (0o770, 0o700, 0o022),
+        (None, 0o700, 0o022),
+        (None, 0o700, 0o277),
+    ],
+    ids=["public", "group", "group-writable", "new", "new-restrictive-umask"],
+)
+def test_unix_socket_parent_mode(
+    existing_mode: int | None, expected_mode: int, umask: int
+) -> None:
     # Keep the socket path short enough for macOS without using /tmp as its parent.
     with tempfile.TemporaryDirectory(prefix="zeta-", dir="/tmp") as root:
         parent = Path(root) / "run"
@@ -4453,18 +4464,38 @@ async def test_unix_socket_parent_mode(tmp_path: Path, existing_mode: int | None
             parent.chmod(existing_mode)
             marker = parent / "keep"
             marker.touch()
-        expected_mode = 0o700 if existing_mode is None else existing_mode
-        server = ZetaServer(home=tmp_path, cwd=tmp_path, socket_path=path, provider="codex")
-        try:
-            await asyncio.wait_for(server.start(), TIMEOUT)
-            assert stat.S_IMODE(parent.stat().st_mode) == expected_mode
-            assert stat.S_IMODE(path.stat().st_mode) == 0o600
-        finally:
-            await asyncio.wait_for(server.close(), TIMEOUT)
+        # Set the umask only in the child, not in the threaded pytest process.
+        script = dedent("""\
+            import asyncio
+            import stat
+            import sys
+            from pathlib import Path
+            from zeta.server.server import _UnixSocketListener
+
+            async def accept(reader, writer):
+                writer.close()
+
+            async def main():
+                path = Path(sys.argv[1])
+                listener = await _UnixSocketListener.start(path, accept)
+                try:
+                    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+                finally:
+                    await listener.close()
+
+            asyncio.run(main())
+        """)
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(path)],
+            umask=umask,
+            timeout=TIMEOUT,
+            check=False,
+        )
+        assert stat.S_IMODE(parent.stat().st_mode) == expected_mode
+        result.check_returncode()
         assert not path.exists()
         if existing_mode is not None:
             assert marker.is_file()
-            assert stat.S_IMODE(parent.stat().st_mode) == existing_mode
 
 
 @pytest.mark.asyncio
