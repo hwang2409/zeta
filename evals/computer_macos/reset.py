@@ -165,17 +165,33 @@ class Desktop(MacBackend):
         """A foreign browser window spoils the trial; any other change stops the suite."""
         return ForeignWindow(f"foreign window: {message}") if self._foreign_changes_only() else UnsafeDesktop(message)
 
+    async def _browser_snapshot(self) -> dict:
+        # Prepare snapshots every Chrome for Testing user window; the harness's own browser is closed by now.
+        return await self._call(
+            "confine_prepare", bundle=BROWSER, fixture_target="http://127.0.0.1:1/",
+            require_no_windows=True, keys=[], texts=[], inset=[0, 0],
+        )
+
     async def foreign_browser_windows(self) -> bool:
         """Read-only window-list probe between trials; never acts on the windows it sees."""
-        # Prepare snapshots every Chrome for Testing user window; the harness's own browser is closed by now.
         try:
-            reply = await self._call(
-                "confine_prepare", bundle=BROWSER, fixture_target="http://127.0.0.1:1/",
-                require_no_windows=True, keys=[], texts=[], inset=[0, 0],
-            )
+            return (await self._browser_snapshot())["has_windows"]
         finally:
             await self._call("confine_verify", finish=True)
-        return reply["has_windows"]
+
+    async def browser_windows_still(self, seconds: float, poll: float) -> bool:
+        """Read-only probe: whether no Chrome for Testing window appeared, moved, or closed for `seconds`."""
+        try:
+            await self._browser_snapshot()
+            end = time.monotonic() + seconds
+            while True:
+                await asyncio.sleep(poll)
+                if (await self._call("confine_verify"))["window_check"] != "unchanged":
+                    return False
+                if time.monotonic() >= end:
+                    return True
+        finally:
+            await self._call("confine_verify", finish=True)
 
     async def foreign_interrupted(self) -> bool:
         """Whether only a foreign browser window disturbed the finished trial."""
