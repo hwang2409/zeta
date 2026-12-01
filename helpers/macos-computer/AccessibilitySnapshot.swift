@@ -76,12 +76,10 @@ func accessibilitySnapshot(_ req: [String: Any]) throws -> [String: Any] {
     guard let bundle = req["frontmost_bundle_id"] as? String, !bundle.isEmpty else {
         throw HelperError.badRequest("ax_snapshot needs frontmost_bundle_id")
     }
-    let expectedPID = req["pid"] as? Int
     func checkedFrontmost() throws -> pid_t {
         try checkKilled(currentKill())
         try guardInput()
-        guard let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier == bundle,
-            expectedPID == nil || expectedPID == Int(app.processIdentifier)
+        guard let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier == bundle
         else { throw HelperError.notPermitted("frontmost app changed; observe again") }
         return app.processIdentifier
     }
