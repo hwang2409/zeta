@@ -303,8 +303,8 @@ func accessibilitySnapshot(_ req: [String: Any]) throws -> [String: Any] {
             var node = details(element, target)
             guard !axContainerRoles.contains(target.role) || node["label"] != nil else { return !secure }
             if target.role == "AXRow" {
-                // The row has no id: its cells carry the actionable ids, and ~40 bytes per row would push
-                // a 37-row table past the observe text budget. The walk does not enter the read row.
+                // The row has no id: its cells carry the actionable ids, and a row id would cost ~40 bytes
+                // of the observe text budget per row. The walk does not enter the read row.
                 let row = try compactRow(element, ids: &ids, inScope: inScope, classify: classify, text: { cell in
                     axText(reader.attributes(cell, [kAXValueAttribute])[kAXValueAttribute])
                 }, control: { cell, target, number in
