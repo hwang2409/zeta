@@ -152,7 +152,7 @@ func accessibilitySnapshot(_ req: [String: Any]) throws -> [String: Any] {
     guard let bundle = req["frontmost_bundle_id"] as? String, !bundle.isEmpty else {
         throw HelperError.badRequest("ax_snapshot needs frontmost_bundle_id")
     }
-    guard let pid = try checkedAXFrontmost(bundle), req["pid"] == nil || req["pid"] as? Int == Int(pid) else {
+    guard let pid = try checkedAXFrontmost(bundle) else {
         throw HelperError.notPermitted("frontmost app changed; observe again")
     }
     let reader = AXReader()

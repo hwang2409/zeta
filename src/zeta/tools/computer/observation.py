@@ -6,7 +6,7 @@ import json
 import math
 import re
 
-from .backend import AccessibilitySnapshot
+from .backend import AccessibilityNode, AccessibilitySnapshot
 from .scaling import ScreenGeometry
 
 MAX_AX_NODES = 300
@@ -30,6 +30,23 @@ def _image_bounds(geometry: ScreenGeometry, bounds: list[float]) -> str:
     return f" bounds=[{x0},{y0},{x1 - x0},{y1 - y0}]" if x1 > x0 and y1 > y0 else ""
 
 
+def _describe_node(node: AccessibilityNode, geometry: ScreenGeometry) -> str:
+    role, subrole = node["role"], node.get("subrole")
+    secure = "AXSecureTextField" in (role, subrole)
+    line = f"{node['id']} {role}" + (f"/{subrole}" if subrole else "")
+    if not secure:
+        for key in ("label", "value"):
+            if value := node.get(key):
+                line += f" {key}=" + json.dumps(value[:120], ensure_ascii=False)
+    if node.get("enabled") is False:
+        line += " disabled"
+    if node.get("focused") is True:
+        line += " focused"
+    if bounds := node.get("bounds"):
+        line += _image_bounds(geometry, bounds)
+    return line
+
+
 def describe_snapshot(
     snapshot: AccessibilitySnapshot, geometry: ScreenGeometry, *, text_budget: int,
 ) -> tuple[str, int, bool]:
@@ -38,19 +55,7 @@ def describe_snapshot(
     lines: list[str] = []
     size = 0
     for node in snapshot.nodes[:MAX_AX_NODES]:
-        role, subrole = node["role"], node.get("subrole")
-        secure = "AXSecureTextField" in (role, subrole)
-        line = f"{node['id']} {role}" + (f"/{subrole}" if subrole else "")
-        if not secure:
-            for key in ("label", "value"):
-                if value := node.get(key):
-                    line += f" {key}=" + json.dumps(value[:120], ensure_ascii=False)
-        if node.get("enabled") is False:
-            line += " disabled"
-        if node.get("focused") is True:
-            line += " focused"
-        if bounds := node.get("bounds"):
-            line += _image_bounds(geometry, bounds)
+        line = _describe_node(node, geometry)
         size += len(line.encode("utf-8")) + 1
         if size + _HEADER_RESERVE > budget:
             partial = True
