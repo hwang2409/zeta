@@ -474,12 +474,12 @@ async def test_valid_large_stdio_frame_parse_allows_event_loop_heartbeat(
         parse_threads.append(threading.get_ident())
         if threading.get_ident() != main_thread:
             loop.call_soon_threadsafe(heartbeat.set)
-            heartbeat.wait()
+            heartbeat.wait(10)
         return real_load(handle)
 
     monkeypatch.setattr(stdio_module.json, "load", observed_load)
     try:
-        frames = [item async for item in client._read_messages(stream)]
+        frames = [item async for item in client._read_messages(stream, 0, asyncio.Future())]
         assert len(frames) == 1
         assert heartbeat.is_set()
         assert parse_threads != [main_thread]
@@ -538,7 +538,7 @@ async def test_tiny_stdio_reads_keep_spill_writes_and_frame_accounting_bounded(
     )
 
     try:
-        frames = [frame async for frame in client._read_messages(_OneByteReader(data))]
+        frames = [frame async for frame in client._read_messages(_OneByteReader(data), 0, asyncio.Future())]
         assert temporary.handle.write_count == 1
         assert len(frames) == 1
         assert frames[0].total_bytes == len(data)
@@ -609,6 +609,15 @@ async def test_cancel_during_stdio_invalidation_observes_pending_future_error(
         loop.set_exception_handler(old_handler)
 
 
+class _PipelessProcess:
+    """A fake child whose pipes the test owns; retirement finds none to close."""
+
+    class _transport:  # mirrors asyncio.subprocess.Process._transport
+        @staticmethod
+        def get_pipe_transport(_fd: int) -> None:
+            return None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stage", ["kill", "reap"])
 async def test_stdio_cleanup_cancellation_releases_transient_quota(
@@ -619,7 +628,7 @@ async def test_stdio_cleanup_cancellation_releases_transient_quota(
     envelope = MCPCallEnvelope(LIMITS, spill)
     await envelope.append(b"x" * 100)
     client._active_accumulator = envelope
-    client._process = object()
+    client._process = _PipelessProcess()
     kill_entered = asyncio.Event()
     allow_kill = asyncio.Event()
     reap_entered = asyncio.Event()
@@ -627,26 +636,26 @@ async def test_stdio_cleanup_cancellation_releases_transient_quota(
 
     async def blocked_cleanup(_process, _tasks) -> None:
         kill_entered.set()
-        await allow_kill.wait()
+        await asyncio.wait_for(allow_kill.wait(), 10)
         reap_entered.set()
-        await allow_reap.wait()
+        await asyncio.wait_for(allow_reap.wait(), 10)
 
     monkeypatch.setattr(stdio_module, "_kill_and_reap", blocked_cleanup)
     close_task = asyncio.create_task(client.close())
-    await kill_entered.wait()
+    await asyncio.wait_for(kill_entered.wait(), 10)
     if stage == "reap":
         allow_kill.set()
-        await reap_entered.wait()
+        await asyncio.wait_for(reap_entered.wait(), 10)
     invalidation = getattr(client, "_invalidation", None)
     cleanup_task = invalidation.task if invalidation is not None else None
 
     close_task.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await close_task
+        await asyncio.wait_for(close_task, 10)
     allow_kill.set()
     allow_reap.set()
     if cleanup_task is not None:
-        await cleanup_task
+        await asyncio.wait_for(cleanup_task, 10)
     assert spill._transient_bytes == 0
     spill.close()
 
@@ -665,7 +674,7 @@ async def test_late_old_generation_frame_cannot_resolve_new_request(
         async def drain(self) -> None:
             self.drained.set()
 
-    class Process:
+    class Process(_PipelessProcess):
         def __init__(self, stdout: asyncio.StreamReader) -> None:
             self.stdin = Stdin()
             self.stdout = stdout
@@ -690,30 +699,25 @@ async def test_late_old_generation_frame_cannot_resolve_new_request(
             yield frame
 
     monkeypatch.setattr(client, "_read_messages", observe_reader)
-    read_stdout = client._read_stdout
-    if "generation" in inspect.signature(read_stdout).parameters:
-        old_reader = asyncio.create_task(read_stdout(client._generation))
-        await reader_started.wait()
-        client._generation += 1
-    else:
-        old_reader = asyncio.create_task(read_stdout())
-        await reader_started.wait()
+    old_reader = asyncio.create_task(client._read_stdout(client._generation, asyncio.Future()))
+    await asyncio.wait_for(reader_started.wait(), 10)
+    client._generation += 1
 
     new_stream = asyncio.StreamReader()
     new_process = Process(new_stream)
     client._process = new_process
     request = asyncio.create_task(client._request("tools/call", {"name": "echo"}))
-    await new_process.stdin.drained.wait()
+    await asyncio.wait_for(new_process.stdin.drained.wait(), 10)
     old_stream.feed_data(
         json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}}).encode() + b"\n"
     )
     old_stream.feed_eof()
-    await old_reader
+    await asyncio.wait_for(old_reader, 10)
     assert not request.done()
 
-    await client.close()
+    await asyncio.wait_for(client.close(), 10)
     with pytest.raises(stdio_module.MCPTransportError):
-        await request
+        await asyncio.wait_for(request, 10)
 
 
 @pytest.mark.asyncio

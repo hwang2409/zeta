@@ -126,27 +126,29 @@ class MCPCallEnvelope:
             return
         chunk = bytes(self._spill_buffer)
         self._spill_buffer.clear()
-        await asyncio.to_thread(self._handle.write, chunk)
+        # Close can join a reader that flushes an exit-eligible frame; avoid the default executor.
+        run_blocking = mcp_blocking_io if self._join_spill else asyncio.to_thread
+        await run_blocking(partial(self._handle.write, chunk))
 
     async def finish_json(
         self, run_blocking: Callable[[Callable[[], object]], Awaitable[object]] = asyncio.to_thread
     ) -> object:
-        """Decode the response; run_blocking picks the thread pool for the parse."""
-        try:
-            if self._handle is None:
-                return await run_blocking(partial(json.loads, b"".join(self._parts)))
-            handle = self._handle
-            tail = bytes(self._spill_buffer)
-            self._spill_buffer.clear()
+        """Decode the response; run_blocking picks the thread pool for the parse.
 
-            def load() -> object:
-                handle.write(tail)
-                handle.seek(0)
-                return json.load(handle)
+        The caller still owns close(), so it can publish the value before disposal.
+        """
+        if self._handle is None:
+            return await run_blocking(partial(json.loads, b"".join(self._parts)))
+        handle = self._handle
+        tail = bytes(self._spill_buffer)
+        self._spill_buffer.clear()
 
-            return await run_blocking(load)
-        finally:
-            await self.close()
+        def load() -> object:
+            handle.write(tail)
+            handle.seek(0)
+            return json.load(handle)
+
+        return await run_blocking(load)
 
     async def close(self) -> None:
         temporary = self._temporary
