@@ -1198,7 +1198,7 @@ _RM_DENY = {"always_deny": {"bash(rm *)"}}
         pytest.param("echo *.txt ~", {"always_allow": {"bash(echo *)"}}, ALLOW, id="glob-tilde-args"),
         pytest.param("true && echo ok", {"always_allow": {"bash(true)", "bash(echo ok)"}},
                      ALLOW, id="pure-builtins"),
-        pytest.param("[ x = x ] && true", {"always_allow": {"bash('[' x = x ']')", "bash(true)"}},
+        pytest.param("[ x = x ] && true", {"always_allow": {"bash('[[]' x = x ']')", "bash(true)"}},
                      ALLOW, id="pure-bracket"),
         pytest.param("trap 'printf HIDDEN' EXIT; true", {
             "always_allow": {"bash(trap *)", "bash(true)"},
