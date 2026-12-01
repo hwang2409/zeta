@@ -14,7 +14,7 @@ omit `--tasks` for the full suite. use `run --help` for task ids and options. th
 
 - use the unlocked console and leave the fixture app alone during the eval. `desktop.lock` prevents concurrent harness runs, not normal desktop use.
 - grant the helper Screen Recording and Accessibility. the harness does not use Apple Events or request Automation access. close existing Safari and Finder windows before tasks for those apps; the harness refuses to open a fixture into an existing window. do not accept an unexpected prompt mid-run. if the run aborts on a prompt, dismiss it before retrying. Ctrl+Opt+Cmd+Esc kills helper input, and Ctrl-C cancels the run and resets the fixture.
-- the harness uses a fresh temporary `ZETA_HOME` with the three app bundle ids allowlisted. it references accounts through `ZETA_ACCOUNT_HOME` without copying credentials. it limits input and crops screenshots to the owned fixture window. this is not a VM or an OS sandbox; use an idle desktop with no sensitive windows over the fixture.
+- the harness uses a fresh temporary `ZETA_HOME` with the three app bundle ids allowlisted. it references accounts through `ZETA_ACCOUNT_HOME` without copying credentials. the helper checks ownership and pointer bounds before each event and captures only its claimed window. TextEdit edits disposable files in place; no task needs a file picker. this is not a VM or an OS sandbox; use an idle desktop.
 - exit 0 means all trials passed; 1 means some trials failed; 2 means the suite could not run or aborted. completed trial rows remain in the JSON when a suite aborts. do not run the baseline until approved; stop when a suite reaches the lane's time or spend limits.
 
 focused tests use a scripted provider and fake backend. they never touch the desktop:
@@ -22,3 +22,5 @@ focused tests use a scripted provider and fake backend. they never touch the des
 ```sh
 sh scripts/test-pr.sh tests/test_computer_eval_harness.py
 ```
+
+optional live safety check (not CI): `uv run python -m evals.computer_macos.selfcheck` opens two disposable TextEdit documents under the same desktop lock. it uses no model and never contacts a website.

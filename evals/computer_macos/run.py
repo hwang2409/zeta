@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from contextlib import ExitStack, aclosing, contextmanager
+from contextlib import AsyncExitStack, ExitStack, aclosing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -22,6 +22,7 @@ from .results import SCHEMA, atomic_json, compare
 DEFAULT_PROVIDER = "codex"
 DEFAULT_MODEL = "gpt-5.6-luna"
 TRIAL_SECONDS = 480
+CLEANUP_SECONDS = 8
 SUITE_SECONDS = 3500
 SUITE_DOLLARS = 10
 ROOT = Path(__file__).resolve().parents[2]
@@ -55,7 +56,7 @@ def eval_home(root: Path):
         yield home
 
 
-async def agent_run(provider, backend, workspace: Path, home: Path, prompt: str, row: dict) -> None:
+async def agent_run(provider, backend, workspace: Path, home: Path, prompt: str, row: dict, runtime: AsyncExitStack) -> None:
     from zeta.config.settings import load_settings
     from zeta.core.approval import ApprovalPolicy
     from zeta.core.slash import UsageSnapshot, _snapshot_cost
@@ -72,8 +73,7 @@ async def agent_run(provider, backend, workspace: Path, home: Path, prompt: str,
     skills = SkillCatalog.empty()
     settings = load_settings(home=home).settings
     session = await asyncio.to_thread(ConversationStore, workspace / "session", cwd=workspace)
-    registry = None
-    loop = None
+    runtime.push_async_callback(asyncio.to_thread, session.close)
 
     def usage(data):
         sample = UsageSnapshot(
@@ -96,7 +96,9 @@ async def agent_run(provider, backend, workspace: Path, home: Path, prompt: str,
             workspace, session_store=session, skill_catalog=skills, computer=settings.computer,
             approval_policy=approvals, enforce_approvals=True, tool_allow=("computer",), required_tool_names=("computer",),
         )
+        runtime.push_async_callback(registry.close)
         registry.computer_backend = backend
+        runtime.callback(setattr, registry, "computer_backend", None)
         loop = AgentLoop(
             provider, session, registry=registry, skill_catalog=skills, skip_mcp_mount=True,
             approval_policy=approvals, freeze_live_config=True, max_turns=24, usage_sink=usage,
@@ -106,6 +108,7 @@ async def agent_run(provider, backend, workspace: Path, home: Path, prompt: str,
                            "Do not use shortcuts except basic navigation and any given in the task. "
                            "Use single left clicks and do not hold keys. Type exact specified strings in one call."),
         )
+        runtime.push_async_callback(loop.close)
         await loop.activate()
         row["agent_turns"] = 1
         async with aclosing(loop.run_turn(prompt, origin=MessageOrigin.USER)) as events:
@@ -124,50 +127,78 @@ async def agent_run(provider, backend, workspace: Path, home: Path, prompt: str,
                     raise RuntimeError(event.error.message if event.error else "agent error")
     finally:
         row["actions"] = dict(actions)
-        # The suite owns the backend across trials, including its kill switch.
-        if registry is not None:
-            registry.computer_backend = None
+
+
+async def _bounded(tasks, force_stop, *, deadline=None) -> tuple[list[str], bool]:
+    """One wall-clock budget; never wait for a cancelled task to cooperate."""
+    pending = {asyncio.create_task(operation): name for name, operation in tasks.items()}
+    if deadline is None:
+        deadline = asyncio.get_running_loop().time() + CLEANUP_SECONDS
+    interrupted = False
+    while True:
         try:
-            if loop is not None:
-                await loop.close()
-        finally:
-            try:
-                if registry is not None:
-                    await registry.close()
-            finally:
-                session.close()
+            done, stalled = await asyncio.wait(pending, timeout=max(0, deadline - asyncio.get_running_loop().time()))
+            break
+        except asyncio.CancelledError:
+            # Repeated signals must not interrupt or extend cleanup.
+            interrupted = True
+    reasons = []
+    for task in stalled:
+        task.cancel()
+        reasons.append(f"{pending[task]} exceeded cleanup budget")
+    for task in done:
+        if not task.cancelled() and (error := task.exception()) is not None:
+            reasons.append(f"{pending[task]}: {error}")
+    if stalled or reasons:
+        force_stop()
+    return sorted(reasons), interrupted
 
 
-async def run_trial(task_id, trial, provider, backend, workspace, home, window_factory, rows):
+async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
     from .reset import UnsafeDesktop
 
     task = TASKS[task_id]
     row = {"task": task_id, "trial": trial, "success": False, "failure_reason": None, "wall_seconds": 0.0,
-               "agent_turns": 0, "steps": 0, "actions": {}, "screenshots": 0, "input_tokens": None, "output_tokens": None,
-               "cached_input_tokens": None, "cache_write_tokens": None, "estimated_cost_usd": None}
+           "agent_turns": 0, "steps": 0, "actions": {}, "screenshots": 0, "input_tokens": None, "output_tokens": None,
+           "cached_input_tokens": None, "cache_write_tokens": None, "estimated_cost_usd": None}
     rows.append(row)
     start = time.monotonic()
+    fixture = ExitStack()
+    runtime = AsyncExitStack()
+    setup = None
+
+    async def work():
+        nonlocal setup
+        directory = fixture.enter_context(TemporaryDirectory(dir=workspace.parent, prefix="fixture-"))
+        folder = Path(directory) / Path(directory).name
+        seed(folder, task)
+        web = fixture.enter_context(serve(task)) if task.pages else None
+        await backend.preflight()
+        # If interrupted during launch, let setup identify the one opened window before closing.
+        setup = asyncio.create_task(backend.open_window(task, folder, web.url if web else ""))
+        await asyncio.shield(setup)
+        await agent_run(provider, backend, workspace, home, task.prompt, row, runtime)
+        row["failure_reason"] = web.grade() if web else grade_files(folder, task)
+
+    async def reset_window():
+        if setup is not None:
+            try:
+                await asyncio.shield(setup)
+            except UnsafeDesktop:
+                pass  # The trial already reports the setup error.
+            finally:
+                await backend.close_window()
+
+    async def close_runtime():
+        if not execution.done():
+            execution.cancel()
+            await asyncio.wait({execution})
+        await runtime.aclose()
+
+    execution = asyncio.create_task(work())
     try:
         async with asyncio.timeout(TRIAL_SECONDS):
-            with ExitStack() as owned:
-                # Keep model-visible files apart from sessions, settings and telemetry.
-                directory = owned.enter_context(TemporaryDirectory(dir=workspace.parent, prefix="fixture-"))
-                folder = Path(directory) / Path(directory).name
-                seed(folder, task)
-                web = owned.enter_context(serve(task)) if task.pages else None
-                window = window_factory(task, folder, web.url if web else "")
-                await backend.preflight()
-                owned.callback(window.close)
-                window.open()
-                backend.window = window
-                owned.callback(setattr, backend, "window", None)
-                await backend.state()
-                prompt = task.prompt
-                if task_id == "textedit-create":
-                    prompt += f" The exact fixture folder is `{folder}`. Do not save elsewhere."
-                await agent_run(provider, backend, workspace, home, prompt, row)
-                row["failure_reason"] = web.grade() if web else grade_files(folder, task)
-            row["success"] = row["failure_reason"] is None
+            await asyncio.shield(execution)
     except TimeoutError as exc:
         row["failure_reason"] = f"task exceeded {TRIAL_SECONDS}s"
         raise UnsafeDesktop(row["failure_reason"]) from exc
@@ -177,10 +208,32 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, window_f
     except UnsafeDesktop as exc:
         row["failure_reason"] = str(exc)
         raise
-    except Exception as exc:  # noqa: BLE001 - preserve the failed trial and its cleanup evidence
+    except Exception as exc:  # noqa: BLE001 - preserve and grade provider and setup errors
         row["failure_reason"] = f"{type(exc).__name__}: {exc}"
     finally:
+        if setup is not None and setup.done() and not execution.done():
+            backend.stop_input()
+        deadline = asyncio.get_running_loop().time() + CLEANUP_SECONDS
+        backend.cleanup_deadline = deadline
+        errors, interrupted = await _bounded(
+            {"window reset": reset_window(), "runtime close": close_runtime()},
+            backend.force_stop, deadline=deadline - min(1, CLEANUP_SECONDS / 2),
+        )
+        storage_errors, storage_interrupted = await _bounded(
+            {"fixture storage reset": asyncio.to_thread(fixture.close)}, backend.force_stop, deadline=deadline,
+        )
+        errors.extend(storage_errors)
+        interrupted |= storage_interrupted
         row["wall_seconds"] = round(time.monotonic() - start, 3)
+        if errors:
+            row["cleanup_error"] = "; ".join(errors)
+            row["failure_reason"] = row["failure_reason"] or row["cleanup_error"]
+            if not asyncio.current_task().cancelling():
+                raise UnsafeDesktop(row["cleanup_error"])
+        if interrupted:
+            row["failure_reason"] = "cancelled"
+            raise asyncio.CancelledError
+        row["success"] = row["failure_reason"] is None
     return row
 
 
@@ -197,12 +250,9 @@ def _revision() -> str:
 async def suite(args, lane: Path, output: Path) -> dict:
     from zeta.providers.factory import build_backend
 
-    from .reset import Desktop, UnsafeDesktop, Window
+    from .reset import Desktop, UnsafeDesktop
 
     helper = Path(os.environ.get("ZETA_COMPUTER_HELPER", lane / "helper/zeta-computer-helper")).expanduser()
-    def window_factory(task, folder, url):
-        return Window(task, folder, url, helper)
-
     stamp = datetime.now(UTC).isoformat()
     result = {"schema": SCHEMA, "git_sha": _revision(), "helper_hello": None, "provider": args.provider,
                   "model": args.model, "started_at": stamp, "trials": [], "status": "aborted", "failure_reason": None}
@@ -229,6 +279,7 @@ async def suite(args, lane: Path, output: Path) -> dict:
                     cost = 0.0
                     for task_id in args.tasks:
                         for trial in range(1, args.trials + 1):
+                            backend.cleanup_deadline = None
                             remaining = deadline - time.monotonic()
                             if remaining <= 0 or cost >= SUITE_DOLLARS:
                                 raise RuntimeError("suite reached its time or estimated spend limit; ask before continuing")
@@ -239,12 +290,19 @@ async def suite(args, lane: Path, output: Path) -> dict:
                                 raise RuntimeError(f"provider/model resolved to {provider.provider}/{model}, not requested pair")
                             with TemporaryDirectory(dir=root, prefix="trial-") as workspace:
                                 async with asyncio.timeout(remaining):
-                                    row = await run_trial(task_id, trial, provider, backend, Path(workspace), home, window_factory, result["trials"])
+                                    row = await run_trial(task_id, trial, provider, backend, Path(workspace), home, result["trials"])
                             cost += row["estimated_cost_usd"] or 0
                             atomic_json(output, result)
                             print(f"{task_id} {trial}/{args.trials}: {'pass' if row['success'] else row['failure_reason']}", flush=True)
                 finally:
-                    backend.close()
+                    errors, interrupted = await _bounded(
+                        {"helper shutdown": asyncio.to_thread(backend.close)}, backend.force_stop,
+                        deadline=backend.cleanup_deadline,
+                    )
+                    if interrupted:
+                        raise asyncio.CancelledError
+                    if errors:
+                        raise UnsafeDesktop("; ".join(errors))
             result["status"] = "complete"
         except asyncio.CancelledError:
             result["failure_reason"] = "cancelled"
@@ -297,7 +355,13 @@ def main() -> None:
         lane = Path.home() / ".zeta/scratch/cu-improve"
         output = args.output or lane / "results" / datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ.json")
         print(f"results: {output}", flush=True)
-        result = asyncio.run(_interruptible(args, lane, output))
+        # asyncio.run() drains all cancelled tasks without a deadline. An abandoned
+        # runtime on this one-shot CLI must not keep the desktop lane hostage.
+        loop = asyncio.new_event_loop()
+        try:
+            result = loop.run_until_complete(_interruptible(args, lane, output))
+        finally:
+            loop.close()
     except asyncio.CancelledError:
         cli.exit(130, "eval cancelled\n")
     except (RuntimeError, OSError, ValueError) as exc:

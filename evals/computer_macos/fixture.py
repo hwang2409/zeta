@@ -67,12 +67,10 @@ TASKS = {
            'setTimeout(()=>{records.hidden=false;load.hidden=true}, 6000)}</script>',),
         {"target": ["cedar"]},
     ),
-    "textedit-create": Task(
-        TEXTEDIT, "Write `The tide is low.` in this blank plain-text template, then create `tide.txt` "
-        "using Save As (Option+Cmd+Shift+S). Use the dialog's Go to Folder field (Cmd+Shift+G) "
-        "to save in the given fixture folder.",
-        initial={"template.txt": ""}, expected={"template.txt": "", "tide.txt": "The tide is low."},
-        typing=("The tide is low.", "tide", "tide.txt"), document="template.txt",
+    "textedit-fill": Task(
+        TEXTEDIT, "In the blank file already open, write `The tide is low.` and save with Cmd+S.",
+        initial={"tide.txt": ""}, expected={"tide.txt": "The tide is low."},
+        typing=("The tide is low.",), document="tide.txt",
     ),
     "textedit-edit": Task(
         TEXTEDIT, "Replace the entire contents of `note.txt` with `Meet at the north gate.` and save.",

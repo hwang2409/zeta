@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import selectors
+import signal
 import subprocess
 import threading
 import time
@@ -117,7 +118,7 @@ class HelperClient:
             self._write({"id": request_id, "op": op, **args}, deadline)
             return self._parse_response(self._read_line(deadline), request_id)
         except HelperTimeout:
-            self._kill()
+            self.kill()
             raise
         finally:
             self._lock.release()
@@ -155,12 +156,16 @@ class HelperClient:
         try:
             proc.wait(timeout=2.0)
         except subprocess.TimeoutExpired:
-            self._kill()
+            self.kill()
 
-    def _kill(self) -> None:
+    def kill(self) -> None:
+        """Send SIGKILL without waiting for the helper or the request lock."""
+        self.signal(signal.SIGKILL)
+
+    def signal(self, signum: signal.Signals) -> None:
         proc = self._proc
-        if proc is not None and proc.poll() is None:
-            proc.kill()
+        if proc is not None:
+            proc.send_signal(signum)
 
     # framing -------------------------------------------------------------------
 

@@ -97,42 +97,38 @@ class ScriptedProvider(FakeBackend):
     model = DEFAULT_MODEL
 
 
-class FakeWindow:
-    def __init__(self, task, folder, url):
-        self.folder = folder
-        self.url = url
-        self.closed = False
-
-    def open(self):
-        http(self.url)
-
-    def close(self):
-        assert self.folder.exists()
-        self.closed = True
-
-
 class Desktop(FakeComputer):
-    window: FakeWindow | None = None
+    folder = None
+    url = ""
+    closed = False
+    stopped = False
+    forced = False
 
     async def preflight(self):
         pass
 
+    async def open_window(self, task, folder, url):
+        self.folder, self.url = folder, url
+        await asyncio.to_thread(http, url)
+
+    async def close_window(self):
+        assert self.folder.exists()
+        self.closed = True
+
+    def stop_input(self):
+        self.stopped = True
+
+    def force_stop(self):
+        self.forced = True
+
     async def click(self, x, y, button, count):
         await super().click(x, y, button, count)
-        assert self.window is not None
-        await asyncio.to_thread(http, self.window.url, b"target=confirm")
+        await asyncio.to_thread(http, self.url, b"target=confirm")
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel", [False, True])
 async def test_trial_drives_real_loop_and_resets_on_success_or_cancel(tmp_path, cancel):
-    windows = []
-
-    def make_window(*args):
-        window = FakeWindow(*args)
-        windows.append(window)
-        return window
-
     provider = ScriptedProvider([
         ScriptedTurn(tool_calls=[ToolCall("shot", "computer", {"action": "screenshot"})],
                      usage={"input_tokens": 100, "output_tokens": 20}),
@@ -144,7 +140,7 @@ async def test_trial_drives_real_loop_and_resets_on_success_or_cancel(tmp_path, 
     workspace.mkdir()
     rows = []
     with eval_home(tmp_path) as home:
-        operation = run_trial("safari-click", 1, provider, backend, workspace, home, make_window, rows)
+        operation = run_trial("safari-click", 1, provider, backend, workspace, home, rows)
         if cancel:
             loop = asyncio.get_running_loop()
             current = asyncio.current_task()
@@ -166,12 +162,11 @@ async def test_trial_drives_real_loop_and_resets_on_success_or_cancel(tmp_path, 
             assert row["output_tokens"] == 20
             assert row["estimated_cost_usd"] > 0
             assert [schema["name"] for schema in provider.calls[0][1]] == ["computer"]
-    assert len(windows) == 1
-    assert windows[0].closed
-    assert not windows[0].folder.exists()
-    assert backend.window is None
+    assert backend.closed
+    assert not backend.folder.exists()
+    assert backend.stopped is cancel
     with pytest.raises(OSError):
-        http(windows[0].url)
+        http(backend.url)
 
 
 @pytest.mark.asyncio
@@ -180,6 +175,7 @@ async def test_trial_drives_real_loop_and_resets_on_success_or_cancel(tmp_path, 
     (False, True, SAFARI, "secure input is active"),
     (False, False, "com.apple.UserNotificationCenter", "system dialog is frontmost"),
     (False, True, "com.apple.SecurityAgent", "system dialog is frontmost"),
+    (False, False, "com.apple.CoreServicesUIAgent", "system dialog is frontmost"),
 ])
 async def test_preflight_names_why_desktop_is_unsafe(monkeypatch, locked, secure_input, frontmost, reason):
     from evals.computer_macos.reset import Desktop as GuardedDesktop
@@ -193,3 +189,53 @@ async def test_preflight_names_why_desktop_is_unsafe(monkeypatch, locked, secure
     monkeypatch.setattr(MacBackend, "state", state)
     with pytest.raises(UnsafeDesktop, match=reason):
         await GuardedDesktop(["unused-helper"]).preflight()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stalls", ["helper", "runtime"])
+async def test_trial_abort_has_one_cleanup_budget(monkeypatch, tmp_path, stalls):
+    from evals.computer_macos import run
+    from zeta.runtime.loop import AgentLoop
+
+    blocked = asyncio.Event()
+    backend = Desktop(frontmost_bundle_id=SAFARI)
+    if stalls == "runtime":
+        real_close = AgentLoop.close
+        reaped = asyncio.Event()
+
+        async def close(loop):
+            blocked.set()
+            try:
+                await asyncio.wait_for(asyncio.Event().wait(), 10)
+            finally:
+                await real_close(loop)
+                reaped.set()
+        monkeypatch.setattr(AgentLoop, "close", close)
+    else:
+        async def close_window():
+            blocked.set()
+            await asyncio.wait_for(asyncio.Event().wait(), 10)
+        monkeypatch.setattr(backend, "close_window", close_window)
+    monkeypatch.setattr(run, "CLEANUP_SECONDS", 0.2)
+    workspace = tmp_path / "trial"
+    workspace.mkdir()
+    rows = []
+    provider = ScriptedProvider([ScriptedTurn(content=[TextContent("done")])])
+    with eval_home(tmp_path) as home:
+        task = asyncio.create_task(run_trial("safari-click", 1, provider, backend, workspace, home, rows))
+        try:
+            await asyncio.wait_for(blocked.wait(), 10)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 10)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 10)
+    if stalls == "runtime":
+        await asyncio.wait_for(reaped.wait(), 10)
+    assert backend.forced
+    assert rows[0]["success"] is False
+    assert rows[0]["failure_reason"] == "cancelled"
+    assert "exceeded cleanup budget" in rows[0]["cleanup_error"]
+    assert not backend.folder.exists()

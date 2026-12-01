@@ -1,4 +1,4 @@
-// Eval-only AX operations. They never send Apple Events or post keyboard/mouse input.
+// Optional ownership and confinement for the helper’s serialized action queue.
 import AppKit
 import ApplicationServices
 
@@ -8,6 +8,10 @@ final class EvalWindow {
     private var marker = ""
     private var documentRoot = ""
     private var before: [AXUIElement] = []
+    private var keys: Set<String> = []
+    private var allowedText: Set<String> = []
+    private var inset = CGPoint.zero
+    let enabled = CommandLine.arguments.contains("--confine-to-window")
 
     private func attr<T>(_ element: AXUIElement, _ name: String) -> T? {
         var value: CFTypeRef?
@@ -35,10 +39,10 @@ final class EvalWindow {
     private func refused(_ reason: String) -> HelperError { .notPermitted(reason) }
 
     private func matches(_ window: AXUIElement) -> Bool {
-        if bundleID == "com.apple.TextEdit" {
+        if !documentRoot.isEmpty {
             let item: String = attr(window, kAXDocumentAttribute) ?? ""
             guard let url = URL(string: item), url.isFileURL else { return false }
-            return url.standardizedFileURL.path.hasPrefix(documentRoot)
+            return url.standardizedFileURL.resolvingSymlinksInPath().path == documentRoot
         }
         let title: String = attr(window, kAXTitleAttribute) ?? ""
         return title == marker
@@ -47,11 +51,7 @@ final class EvalWindow {
     private func claim() throws -> AXUIElement? {
         if let claimed { return claimed }
         guard !bundleID.isEmpty else { return nil }
-        let candidates = try windows().filter { window in
-            !before.contains(where: { CFEqual($0, window) }) && matches(window)
-        }
-        guard candidates.count <= 1 else { throw refused("ambiguous fixture window") }
-        claimed = candidates.first
+        claimed = try claimNewWindow(try windows(), excluding: before, isSame: CFEqual, matches: matches)
         return claimed
     }
 
@@ -79,53 +79,108 @@ final class EvalWindow {
         }
     }
 
-    private func bounds(_ window: AXUIElement) throws -> [Int] {
-        guard let pos: AXValue = attr(window, kAXPositionAttribute),
-              let size: AXValue = attr(window, kAXSizeAttribute) else { throw refused("fixture window has no bounds") }
-        var point = CGPoint.zero
-        var dim = CGSize.zero
-        guard AXValueGetValue(pos, .cgPoint, &point), AXValueGetValue(size, .cgSize, &dim) else {
-            throw refused("invalid fixture window bounds")
+    func scope(point: CGPoint? = nil) throws -> (pid_t, CGRect, CGRect) {
+        try guardSafety()
+        guard let window = claimed, matches(window),
+              let app = try application(),
+              let focused: AXUIElement = attr(app, kAXFocusedWindowAttribute), CFEqual(window, focused),
+              frontmostBundleID() == bundleID, sheets(window).isEmpty else {
+            throw refused("claimed window is not frontmost or has a dialog")
         }
-        return [Int(point.x), Int(point.y), Int(point.x + dim.width), Int(point.y + dim.height)]
+        guard let pos: AXValue = attr(window, kAXPositionAttribute),
+              let size: AXValue = attr(window, kAXSizeAttribute) else { throw refused("claimed window has no bounds") }
+        var origin = CGPoint.zero
+        var dim = CGSize.zero
+        var pid: pid_t = 0
+        guard AXValueGetValue(pos, .cgPoint, &origin), AXValueGetValue(size, .cgSize, &dim),
+              AXUIElementGetPid(window, &pid) == .success else { throw refused("invalid claimed window geometry") }
+        let frame = CGRect(origin: origin, size: dim)
+        let content = CGRect(x: frame.minX + inset.x, y: frame.minY + inset.y,
+                             width: frame.width - inset.x, height: frame.height - inset.y)
+        guard !content.isEmpty, point.map({ content.contains($0) }) ?? true else {
+            throw refused("point outside claimed window content")
+        }
+        if let point {
+            var hit: AXUIElement?
+            let system = AXUIElementCreateSystemWide()
+            AXUIElementSetMessagingTimeout(system, 0.5)
+            guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success,
+                  let hit, CFEqual(hit, window) || (attr(hit, kAXWindowAttribute) as AXUIElement?)
+                      .map({ CFEqual($0, window) }) == true else { throw refused("point is covered by another window") }
+        }
+        return (pid, frame, content)
+    }
+
+    func allow(_ op: String, _ req: [String: Any]) throws {
+        switch op {
+        case "key":
+            let parts = (req["combo"] as? String ?? "").lowercased().components(separatedBy: "+")
+            let key = (parts.dropLast().sorted() + parts.suffix(1)).joined(separator: "+")
+            if !keys.contains(key) || req["hold"] as? Bool == true || req["release"] as? Bool == true
+                || (req["repeat"] as? Int ?? 1) != 1 { throw refused("shortcut is outside the task allowlist") }
+        case "type":
+            if !allowedText.contains(req["text"] as? String ?? "") { throw refused("text is outside the task allowlist") }
+        case "mouse_down", "mouse_up": throw refused("held pointer buttons are disabled in confined mode")
+        case "click":
+            if (req["button"] as? String ?? "left") != "left" || (req["count"] as? Int ?? 1) != 1 {
+                throw refused("only single left clicks are allowed in confined mode")
+            }
+            fallthrough
+        case "scroll":
+            if !modifierFlags(req["modifiers"]).isEmpty { throw refused("modified pointer actions are disabled") }
+        default: break
+        }
+    }
+
+    func cleanup() throws -> Bool {
+        guard let window = claimed else { return true }
+        if try windows().contains(where: { CFEqual($0, window) }) {
+            try close(window)
+        }
+        let closed = try !windows().contains(where: { CFEqual($0, window) })
+        if closed { claimed = nil; before = []; bundleID = "" }
+        return closed
     }
 
     func run(_ op: String, _ req: [String: Any]) throws -> [String: Any] {
-        guard CommandLine.arguments.contains("--eval-window-control") else { throw refused("eval window control disabled") }
-        try guardSafety()
+        guard enabled else { throw refused("window confinement is not enabled") }
         guard AXIsProcessTrusted() else { throw refused("Accessibility permission is required") }
+        if op == "confine_close" { return ["closed": try cleanup()] }
+        try guardSafety()
         switch op {
-        case "eval_prepare_window":
+        case "confine_prepare":
             guard claimed == nil, let bundle = req["bundle"] as? String,
-                  ["com.apple.Safari", "com.apple.TextEdit", "com.apple.finder"].contains(bundle),
                   let title = req["marker"] as? String, !title.isEmpty,
-                  let root = req["document_root"] as? String else { throw refused("invalid fixture window request") }
+                  let root = req["document_root"] as? String,
+                  let shortcuts = req["keys"] as? [String], let texts = req["texts"] as? [String],
+                  let offsets = req["inset"] as? [Int], offsets.count == 2, offsets.allSatisfy({ $0 >= 0 })
+            else { throw refused("invalid window confinement request") }
             bundleID = bundle
             marker = title
             documentRoot = root
+            keys = Set(shortcuts)
+            allowedText = Set(texts)
+            inset = CGPoint(x: offsets[0], y: offsets[1])
             before = try windows()
             // LaunchServices may reuse a Safari or Finder window instead of opening a new one.
-            if bundle != "com.apple.TextEdit" && !before.isEmpty {
+            if req["require_no_windows"] as? Bool == true && !before.isEmpty {
                 bundleID = ""
                 throw refused("close existing \(bundle) windows before running this task")
             }
             return [:]
-        case "eval_claim_window":
-            return ["claimed": try claim() != nil]
-        case "eval_window_bounds":
-            guard let window = claimed, matches(window),
-                  let app = try application(),
-                  let focused: AXUIElement = attr(app, kAXFocusedWindowAttribute), CFEqual(window, focused),
-                  frontmostBundleID() == bundleID else { throw refused("left the owned fixture window") }
-            return ["bounds": try bounds(window), "sheet": !sheets(window).isEmpty]
-        case "eval_close_window":
-            guard let window = try claim() else { return ["closed": true] }
-            if try windows().contains(where: { CFEqual($0, window) }) {
-                try close(window)
-            }
-            return ["closed": try !windows().contains(where: { CFEqual($0, window) })]
-        default:
-            throw refused("unknown eval window operation")
+        case "confine_claim": return ["claimed": try claim() != nil]
+        default: throw refused("unknown window confinement operation")
         }
     }
+}
+
+func claimNewWindow<Window>(
+    _ windows: [Window], excluding before: [Window],
+    isSame: (Window, Window) -> Bool, matches: (Window) -> Bool
+) throws -> Window? {
+    let candidates = windows.filter { window in
+        !before.contains(where: { isSame($0, window) }) && matches(window)
+    }
+    guard candidates.count <= 1 else { throw HelperError.notPermitted("ambiguous fixture window") }
+    return candidates.first
 }

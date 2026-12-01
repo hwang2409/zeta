@@ -159,7 +159,6 @@ func frontmostBundleID() -> String {
 // Touch ID panel), refuse input. complements IsSecureEventInputEnabled, which cua lacks.
 let securityPromptBundleIDs: Set<String> = [
     "com.apple.SecurityAgent",
-    "com.apple.UserNotificationCenter",
     "com.apple.LocalAuthentication.UIAgent",
 ]
 
@@ -167,7 +166,11 @@ func securityPromptFrontmost() -> Bool {
     guard let bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier else {
         return false
     }
-    return securityPromptBundleIDs.contains(bundleID)
+    return isSecurityPrompt(bundleID, confined: evalWindow.enabled)
+}
+
+func isSecurityPrompt(_ bundleID: String, confined: Bool) -> Bool {
+    securityPromptBundleIDs.contains(bundleID) || (confined && ["com.apple.CoreServicesUIAgent", "com.apple.UserNotificationCenter"].contains(bundleID))
 }
 
 // MARK: - capture
@@ -191,6 +194,8 @@ func captureWithSafety<T>(
 }
 
 func captureDisplay(_ index: Int) throws -> Capture {
+    let confined = evalWindow.enabled
+    if confined { _ = try evalWindow.scope() }
     let sem = DispatchSemaphore(value: 0)
     var result: Capture?
     var failure: Error?
@@ -198,28 +203,50 @@ func captureDisplay(_ index: Int) throws -> Capture {
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(
                 false, onScreenWindowsOnly: true)
-            let displays = content.displays
-            guard index >= 0, index < displays.count else {
-                throw HelperError.badRequest(
-                    "display \(index) out of range (have \(displays.count))")
+            let filter: SCContentFilter
+            let bounds: CGRect
+            let crop: CGRect?
+            if confined {
+                let (pid, frame, target) = try evalWindow.scope()
+                let windows = content.windows.filter {
+                    $0.owningApplication?.processID == pid && $0.frame == frame && $0.windowLayer == 0
+                }
+                guard windows.count == 1 else { throw HelperError.notPermitted("could not identify claimed capture window") }
+                filter = SCContentFilter(desktopIndependentWindow: windows[0])
+                bounds = target
+                crop = CGRect(x: target.minX - frame.minX, y: target.minY - frame.minY,
+                              width: target.width, height: target.height)
+            } else {
+                guard index >= 0, index < content.displays.count else {
+                    throw HelperError.badRequest("display \(index) out of range (have \(content.displays.count))")
+                }
+                let display = content.displays[index]
+                filter = SCContentFilter(display: display, excludingWindows: [])
+                bounds = CGDisplayBounds(display.displayID)
+                crop = nil
             }
-            let display = displays[index]
-            let bounds = CGDisplayBounds(display.displayID)  // origin in global points
-            let filter = SCContentFilter(display: display, excludingWindows: [])
-            // use ScreenCaptureKit's own point->pixel scale for this display; do not assume 2x.
             let scale = Double(filter.pointPixelScale)
             let rect = filter.contentRect
-            let pxWidth = Int((rect.width * CGFloat(scale)).rounded())
-            let pxHeight = Int((rect.height * CGFloat(scale)).rounded())
             let config = SCStreamConfiguration()
-            config.width = pxWidth
-            config.height = pxHeight
+            config.width = Int((rect.width * scale).rounded())
+            config.height = Int((rect.height * scale).rounded())
             config.showsCursor = true
-            // The desktop can become protected while ScreenCaptureKit awaits content or pixels.
-            let cgImage = try await captureWithSafety(guardSafety) {
-                try await SCScreenshotManager.captureImage(
-                    contentFilter: filter, configuration: config)
+            if confined { config.ignoreShadowsSingleWindow = true }
+            let capture = try await captureWithSafety({
+                try guardSafety()
+                if confined, try evalWindow.scope().2 != bounds {
+                    throw HelperError.notPermitted("claimed window moved during capture")
+                }
+            }) {
+                try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
             }
+            let cgImage: CGImage
+            if let crop {
+                let pixels = crop.applying(CGAffineTransform(scaleX: scale, y: scale)).integral
+                guard let cropped = capture.cropping(to: pixels), cropped.width == Int(pixels.width),
+                      cropped.height == Int(pixels.height) else { throw HelperError.notPermitted("invalid claimed capture bounds") }
+                cgImage = cropped
+            } else { cgImage = capture }
             let rep = NSBitmapImageRep(cgImage: cgImage)
             guard let png = rep.representation(using: .png, properties: [:]) else {
                 throw HelperError.internalError("png encode failed")
@@ -259,12 +286,22 @@ final class EventGate {
     private let lock = NSLock()
     private let killed: Flag
     private let poster: (CGEvent) -> Void
+    private let validation: (CGPoint?) throws -> pid_t?
+    private func send(_ event: CGEvent, point: CGPoint? = nil) throws {
+        if let pid = try validation(point) {
+            try checkKilled(killed)
+            event.postToPid(pid)
+        } else { poster(event) }
+    }
+
     private var held: Set<CGMouseButton> = []
     private var heldKeys: [CGKeyCode: CGEventFlags] = [:]
     private var cursor = CGPoint.zero
 
-    init(killed: Flag, poster: @escaping (CGEvent) -> Void) {
+    init(killed: Flag, validation: @escaping (CGPoint?) throws -> pid_t? = { _ in nil },
+         poster: @escaping (CGEvent) -> Void) {
         self.killed = killed
+        self.validation = validation
         self.poster = poster
     }
 
@@ -272,7 +309,7 @@ final class EventGate {
         lock.lock()
         defer { lock.unlock() }
         guard !killed.isSet else { throw HelperError.killed }
-        poster(event)
+        try send(event, point: point)
         if type == .mouseMoved || type == .leftMouseDown || type == .leftMouseDragged ||
             type == .leftMouseUp || type == .rightMouseDown || type == .rightMouseDragged ||
             type == .rightMouseUp || type == .otherMouseDown || type == .otherMouseDragged ||
@@ -290,7 +327,7 @@ final class EventGate {
         lock.lock()
         defer { lock.unlock() }
         guard !killed.isSet else { throw HelperError.killed }
-        poster(event)
+        try send(event)
         if down { heldKeys[keycode] = flags } else { heldKeys.removeValue(forKey: keycode) }
     }
 
@@ -298,9 +335,9 @@ final class EventGate {
         lock.lock()
         defer { lock.unlock() }
         guard !killed.isSet else { throw HelperError.killed }
-        poster(down)
+        try send(down)
         heldKeys[keycode] = flags
-        poster(up)
+        try send(up)
         heldKeys.removeValue(forKey: keycode)
     }
 
@@ -313,21 +350,24 @@ final class EventGate {
             if let event = CGEvent(mouseEventSource: eventSource, mouseType: type,
                                    mouseCursorPosition: cursor, mouseButton: button) {
                 // cleanup is committed under the same lock, at the current cursor position.
-                poster(event)
+                if !evalWindow.enabled { poster(event) }
             }
         }
         held.removeAll()
         for (keycode, flags) in heldKeys {
             if let event = CGEvent(keyboardEventSource: eventSource, virtualKey: keycode, keyDown: false) {
                 event.flags = flags
-                poster(event)
+                if !evalWindow.enabled { poster(event) }
             }
         }
         heldKeys.removeAll()
     }
 }
 
-var eventGate = EventGate(killed: killed) { $0.post(tap: .cghidEventTap) }
+var eventGate = EventGate(killed: killed, validation: { point in
+    guard evalWindow.enabled else { return nil }
+    return try evalWindow.scope(point: point).0
+}) { $0.post(tap: .cghidEventTap) }
 var activeKill = killed
 killed.observe { DispatchQueue.global().async { eventGate.kill() } }
 func currentKill() -> Flag { activeKill }
@@ -503,8 +543,9 @@ func guardInput() throws {
 }
 
 func handle(_ op: String, _ req: [String: Any]) throws -> [String: Any] {
+    if evalWindow.enabled { try evalWindow.allow(op, req) }
     switch op {
-    case "eval_prepare_window", "eval_claim_window", "eval_window_bounds", "eval_close_window":
+    case "confine_prepare", "confine_claim", "confine_close":
         return try evalWindow.run(op, req)
     case "hello":
         return [
@@ -569,6 +610,12 @@ func handle(_ op: String, _ req: [String: Any]) throws -> [String: Any] {
                 throw HelperError.badRequest("drag coord not a number")
             }
             return CGPoint(x: try num(pair[0]), y: try num(pair[1]))
+        }
+        if evalWindow.enabled {
+            let content = try evalWindow.scope().2
+            guard path.allSatisfy({ content.contains($0) }) else {
+                throw HelperError.notPermitted("drag path leaves claimed window content")
+            }
         }
         try drag(path)
         return [:]
@@ -678,6 +725,15 @@ func runRequest(
     id: Int, op: String, request: [String: Any], indicator: Indicator,
     beforeCommit: (() -> Void)? = nil, sink: @escaping ([String: Any]) -> Void
 ) {
+    if op == "confine_close" && evalWindow.enabled {
+        do {
+            var reply = try evalWindow.run(op, request)
+            reply["id"] = id
+            reply["ok"] = true
+            sink(reply)
+        } catch { sink(errorResponse(id, error)) }
+        return
+    }
     if currentKill().isSet {
         sink(errorResponse(id, HelperError.killed))
         return
@@ -825,6 +881,29 @@ func selfTestLifecycle() {
     ])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}")
 }
 
+func selfTestConfinement() throws {
+    let candidate = try claimNewWindow([1, 2], excluding: [1], isSame: ==, matches: { _ in true })
+    let existing = try claimNewWindow([1], excluding: [1], isSame: ==, matches: { _ in true })
+    guard candidate == 2, existing == nil else { throw HelperError.internalError("claimed an existing window") }
+    var frontmost = "com.apple.TextEdit"
+    var posts = 0
+    let gate = EventGate(killed: Flag(), validation: { _ in
+        if isSecurityPrompt(frontmost, confined: true) { throw HelperError.secureInput }
+        return nil
+    }) { _ in
+        posts += 1
+        frontmost = "com.apple.CoreServicesUIAgent"
+    }
+    let event = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)!
+    do {
+        try gate.postKeyPair(event, event, keycode: 0, flags: [])
+        throw HelperError.internalError("system dialog did not stop the second event")
+    } catch HelperError.secureInput {
+        guard posts == 1 else { throw HelperError.internalError("posted input under system dialog") }
+    }
+    print("confinement self-test ok")
+}
+
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let indicator = Indicator()
@@ -841,7 +920,17 @@ if CommandLine.arguments.contains("--selftest-scroll") {
     selfTestScroll()
     exit(0)
 }
+if CommandLine.arguments.contains("--selftest-confinement") {
+    do { try selfTestConfinement(); exit(0) }
+    catch { print(error); exit(1) }
+}
 let killSwitchInstalled = installKillSwitch()
+let confinementStop: DispatchSourceSignal? = evalWindow.enabled ? DispatchSource.makeSignalSource(signal: SIGUSR1) : nil
+if let confinementStop {
+    signal(SIGUSR1, SIG_IGN)
+    confinementStop.setEventHandler { killed.set() }
+    confinementStop.resume()
+}
 
 Thread {
     while let line = readLine(strippingNewline: true) {
@@ -865,6 +954,9 @@ Thread {
         }
     }
     shutdown(eventGate: eventGate, kill: activeKill, queue: actionQueue)
+    if evalWindow.enabled {
+        actionQueue.sync { _ = try? evalWindow.cleanup() }
+    }
     DispatchQueue.main.sync {
         indicator.hide()
         app.terminate(nil)

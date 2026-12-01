@@ -54,8 +54,9 @@ def make_mac_backend(config: ComputerUseConfig | None = None) -> MacBackend | No
 class MacBackend:
     """Implements :class:`ComputerBackend` by talking to the Swift helper."""
 
-    def __init__(self, argv: list[str]) -> None:
+    def __init__(self, argv: list[str], *, preserve_on_cancel: bool = False) -> None:
         self._client = HelperClient(argv)
+        self._preserve_on_cancel = preserve_on_cancel
         self._started = False
         self._start_lock = asyncio.Lock()
         self._cleanup_task: asyncio.Task[None] | None = None
@@ -69,6 +70,8 @@ class MacBackend:
         try:
             return await asyncio.to_thread(self._client.request, op, **args)
         except asyncio.CancelledError:
+            if self._preserve_on_cancel:
+                raise
             cleanup = self._cleanup_task
             if cleanup is None or cleanup.done():
                 cleanup = asyncio.create_task(self._cleanup())
