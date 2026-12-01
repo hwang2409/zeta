@@ -107,7 +107,6 @@ _Outcome = Literal[
 
 
 _STOP_BUDGET = 2.5
-_START_BUDGET = 10.0
 
 
 async def _join(work: asyncio.Future, deadline: float) -> bool:
@@ -148,7 +147,6 @@ class _Generation:
     ready: asyncio.Future[None]
     transport_stopped: asyncio.Future[bool]
     stopping: asyncio.Future[None]
-    start_deadline: float
     setup: asyncio.Task[None] | None = None
     settlement: asyncio.Task[None] | None = None
     stop_deadline: float = 0
@@ -254,7 +252,6 @@ class StdioMCPClient(MCPClient):
             if g is None:
                 g = _Generation(
                     loop.create_future(), loop.create_future(), loop.create_future(),
-                    loop.time() + _START_BUDGET,
                 )
                 g.ready.add_done_callback(_observe)
                 self._current = g
@@ -281,10 +278,7 @@ class StdioMCPClient(MCPClient):
             self._current = None
         g.waiters += 1
         try:
-            if not await _join(g.ready, g.start_deadline):
-                error = MCPTransportError("MCP stdio startup timed out")
-                self._stop(g, error)
-                raise error
+            await asyncio.shield(g.ready)
             self._check_live(g)
             g.accepted = True
         finally:
