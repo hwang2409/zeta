@@ -6,18 +6,22 @@ import asyncio
 import dataclasses
 import sys
 import threading
+from io import StringIO
 from pathlib import Path
 
 import pytest
+from rich.console import Console
 
 from zeta.config.settings import ComputerUseConfig, load_settings, resolve
 from zeta.core.project_context import ProjectContext
 from zeta.core.session import SessionManager
 from zeta.core.slash import UsageTracker, build_slash_status
-from zeta.protocol.types import ToolCall
+from zeta.protocol.types import StreamEvent, StreamEventType, ToolCall, ToolResult
 from zeta.runtime.cleanup import close_session
 from zeta.runtime.composition import compose_runtime
 from zeta.runtime.status import capture_slash_status
+from zeta.server.event_contract import tool_end
+from zeta.server.protocol import EventDescriptor, FrameCodec
 from zeta.server.runtime import ServerRuntime
 from zeta.server.slash_commands import run_command
 from zeta.skills import SkillCatalog
@@ -28,6 +32,7 @@ from zeta.tools.computer.backend import Button, ComputerError, ScreenFrame, Scre
 from zeta.tools.computer.mac import MacBackend
 from zeta.tools.computer.scaling import ScreenGeometry
 from zeta.tui.app import _status_card_lines
+from zeta.tui.render import render_event
 
 FAKE = Path(__file__).parent / "fixtures" / "computer_fake_helper.py"
 
@@ -49,7 +54,9 @@ async def test_repeated_cancellation_drains_one_cleanup_and_restarts() -> None:
         def start(self) -> None:
             self.started += 1
 
-        def request(self, _op: str, **_args: object) -> dict:
+        def request(self, op: str, **_args: object) -> dict:
+            if op == "hello":
+                return {"screen_recording": True, "accessibility": True, "kill_switch": True}
             self.request_started.set()
             self.release.wait(10)
             return {}
@@ -62,7 +69,7 @@ async def test_repeated_cancellation_drains_one_cleanup_and_restarts() -> None:
             self.closed += 1
 
     client = FakeClient()
-    backend = MacBackend([])
+    backend = make_backend()
     backend._client = client  # type: ignore[assignment]
     call = asyncio.create_task(backend._call("move", x=1, y=2))
     await asyncio.wait_for(asyncio.to_thread(client.request_started.wait, 10), 10)
@@ -70,7 +77,7 @@ async def test_repeated_cancellation_drains_one_cleanup_and_restarts() -> None:
     call.cancel()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(call, 10)
-    assert (client.cancelled, client.closed, backend._started) == (1, 1, False)
+    assert (client.cancelled, client.closed, backend._spawn) == (1, 1, None)
 
     await asyncio.wait_for(backend._call("move", x=1, y=2), 10)
     assert client.started == 2
@@ -201,6 +208,8 @@ async def test_helper_error_maps_to_computer_error() -> None:
 class _RefusingBackend:
     """A backend whose click is refused, to check the tool's per-action message."""
 
+    kill_switch_available = True
+
     async def screenshot(self, display: int | None = None) -> ScreenFrame:
         raise AssertionError("not called")
 
@@ -230,3 +239,79 @@ async def test_tool_reports_action_specific_refusal(tmp_path: Path) -> None:
     text = result["content"][0]["text"]
     assert "left_click failed" in text
     assert "screen is locked" in text
+
+
+def _receipt(call: ToolCall, result: dict) -> tuple[str, bytes]:
+    event = StreamEvent(
+        StreamEventType.TOOL_EXECUTION_END,
+        tool_call=call,
+        tool_result=ToolResult(
+            call.id, result["content"][0]["text"], result["isError"],
+            content_blocks=result["content"], structured_content=result["structuredContent"],
+        ),
+    )
+    out = StringIO()
+    Console(file=out, width=140, force_terminal=False).print(render_event(event))
+    wire = FrameCodec().notification(EventDescriptor.TOOL_END, "session", **tool_end(event))
+    return out.getvalue(), wire
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing,grant,granted", [
+    ("screen_recording", "Screen & System Audio Recording", "Accessibility"),
+    ("accessibility", "Accessibility", "Screen & System Audio Recording"),
+])
+async def test_missing_grant_refuses_before_input_and_shows_guidance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str, grant: str, granted: str,
+) -> None:
+    ops = tmp_path / "ops"
+    monkeypatch.setenv("FAKE_COMPUTER_OPS", str(ops))
+    monkeypatch.setenv("FAKE_COMPUTER_MISSING", missing)
+    registry = ToolRegistry(
+        tmp_path, skill_catalog=SkillCatalog.empty(),
+        computer=ComputerUseConfig(enabled=True, default_app_access="allow"),
+    )
+    backend = registry.computer_backend = make_backend()
+    registry.computer_geometry = ScreenGeometry(100, 100, 100, 100, 1.0, 0, 0)
+    call = ToolCall("c", "computer", {"action": "left_click", "coordinate": [1, 2]})
+    try:
+        result = await registry.execute(call)
+    finally:
+        await asyncio.to_thread(backend.close)
+        await registry.close()
+    assert result["isError"] is True, "preflight must refuse input when a grant is missing"
+    assert ops.read_text().splitlines() == ["hello"]
+    tui, wire = _receipt(call, result)
+    for text in (result["content"][0]["text"], " ".join(tui.split()), wire.decode()):
+        assert f"System Settings > Privacy & Security > {grant}" in text
+        assert granted not in text
+        assert str(Path(sys.executable).resolve()) in text
+        assert "re-toggle" in text
+
+
+@pytest.mark.asyncio
+async def test_first_receipt_warns_before_late_kill_switch_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ops = tmp_path / "ops"
+    monkeypatch.setenv("FAKE_COMPUTER_OPS", str(ops))
+    monkeypatch.setenv("FAKE_COMPUTER_KILL_WARNING", "1")
+    registry = ToolRegistry(
+        tmp_path, skill_catalog=SkillCatalog.empty(),
+        computer=ComputerUseConfig(enabled=True, default_app_access="allow"),
+    )
+    backend = registry.computer_backend = make_backend()
+    registry.computer_geometry = ScreenGeometry(100, 100, 100, 100, 1.0, 0, 0)
+    call = ToolCall("c", "computer", {"action": "cursor_position"})
+    try:
+        result = await registry.execute(call)
+        again = await registry.execute(call)
+    finally:
+        await asyncio.to_thread(backend.close)
+        await registry.close()
+    assert result["isError"] is again["isError"] is False
+    tui, wire = _receipt(call, result)
+    for text in (tui, wire.decode()):
+        assert "kill switch unavailable" in text, "first receipt must not depend on stderr arriving"
+        assert "ctrl+opt+cmd+esc" not in text
+    assert ops.read_text().splitlines() == ["hello", "state", "cursor_position", "state", "cursor_position"]
