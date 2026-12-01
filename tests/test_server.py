@@ -9246,10 +9246,7 @@ async def test_slash_wire_pin_matches_origin_main_fixture(tmp_path: Path) -> Non
         "hello",
         {"protocol_version": "1.2", "features": ["serve_observers"]},
     )
-    assert observer_server.port is not None
-    observer_reader, observer_writer = await asyncio.open_connection(
-        "127.0.0.1", observer_server.port
-    )
+    observer_reader, observer_writer = await open_serve_tcp(observer_server)
     try:
         observed.append(
             await _raw_response_line(
