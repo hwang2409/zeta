@@ -917,7 +917,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         if None in allow:
             return ApprovalDecision.ALLOW, False
         if allow_scoped and allow and argvs and all(
-            _bash_argv_supports_allow(argv)
+            (len(argvs) == 1 or _bash_argv_supports_allow(argv))
             and any(fnmatch.fnmatchcase(subject, pattern) for pattern in allow if pattern is not None)
             for argv, subject in zip(argvs, normalized, strict=True)
         ):

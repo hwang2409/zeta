@@ -1169,6 +1169,9 @@ _RM_DENY = {"always_deny": {"bash(rm *)"}}
     ("command", "rules", "expected"),
     [
         pytest.param("git status", _GIT_STATUS, ALLOW, id="simple"),
+        pytest.param("printf foreground", {"always_allow": {"bash(printf foreground)"}},
+                     ALLOW, id="simple-printf"),
+        pytest.param("cd sub", {"always_allow": {"bash(cd *)"}}, ALLOW, id="simple-cd"),
         pytest.param("git status; git diff", _GIT_PAIR, ALLOW, id="semicolon"),
         pytest.param("git status && git diff", _GIT_PAIR, ALLOW, id="and"),
         pytest.param("git status || git diff", _GIT_PAIR, ALLOW, id="or"),
@@ -1267,8 +1270,14 @@ _RM_DENY = {"always_deny": {"bash(rm *)"}}
                 ("subshell", "(git status)"),
                 ("group", "{ git status; }"),
                 ("function-definition", "f() { git status; }"),
-                ("test-expression", "[[ x ]]"),
                 ("arithmetic-expression", "(( 1 ))"),
+                ("find-exec", r"find . -exec rm {} \;"),
+            ]
+        ],
+        *[
+            pytest.param(f"true; {command}", _ANY_BASH_SUBJECT, ASK, id=label)
+            for label, command in [
+                ("test-expression", "[[ x ]]"),
                 ("assignment", "FOO=x git status"),
                 ("assignment-alone", "FOO=x"),
                 ("dynamic-executable", "./g?t status"),
@@ -1277,7 +1286,6 @@ _RM_DENY = {"always_deny": {"bash(rm *)"}}
                 ("sh-c", "sh -c 'git status'"),
                 ("bash-c", "bash -c 'git status'"),
                 ("shell-combined-option", "/bin/zsh -lc 'git status'"),
-                ("find-exec", r"find . -exec rm {} \;"),
                 *[(name, f"{name} git status") for name in (
                     "if", "then", "else", "elif", "fi", "for", "while", "until", "case", "esac",
                     "in", "select", "do", "done", "function", "coproc", "!", "eval", ".", "source",
