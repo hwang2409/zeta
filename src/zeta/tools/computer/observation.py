@@ -9,7 +9,8 @@ from .backend import AccessibilitySnapshot
 from .scaling import ScreenGeometry
 
 MAX_AX_NODES = 300
-_MAX_TEXT = 16_000
+_MAX_TEXT = 10_000
+_HEADER_RESERVE = 120
 
 
 def _image_bounds(geometry: ScreenGeometry, bounds: list[float]) -> str:
@@ -23,7 +24,10 @@ def _image_bounds(geometry: ScreenGeometry, bounds: list[float]) -> str:
     return f" bounds=[{x0},{y0},{x1 - x0},{y1 - y0}]" if x1 > x0 and y1 > y0 else ""
 
 
-def describe_snapshot(snapshot: AccessibilitySnapshot, geometry: ScreenGeometry) -> tuple[str, int, bool]:
+def describe_snapshot(
+    snapshot: AccessibilitySnapshot, geometry: ScreenGeometry, *, text_budget: int,
+) -> tuple[str, int, bool]:
+    budget = min(_MAX_TEXT, text_budget)
     partial = snapshot.partial or len(snapshot.nodes) > MAX_AX_NODES
     lines: list[str] = []
     size = 0
@@ -42,7 +46,7 @@ def describe_snapshot(snapshot: AccessibilitySnapshot, geometry: ScreenGeometry)
         if bounds := node.get("bounds"):
             line += _image_bounds(geometry, bounds)
         size += len(line.encode("utf-8")) + 1
-        if size > _MAX_TEXT:
+        if size + _HEADER_RESERVE > budget:
             partial = True
             break
         lines.append(line)
@@ -53,4 +57,4 @@ def describe_snapshot(snapshot: AccessibilitySnapshot, geometry: ScreenGeometry)
         title += " (partial)"
     if lines:
         title += "; bounds=[x,y,width,height] in screenshot pixels"
-    return "\n".join([title, *lines]), len(lines), partial
+    return "\n".join([title[:budget], *lines]), len(lines), partial

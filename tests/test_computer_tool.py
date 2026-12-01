@@ -680,22 +680,21 @@ async def test_observe_maps_bounds_and_redacts_secure_values_and_durable_snapsho
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value", ["", "x" * 120], ids=["node-cap", "text-cap"])
+@pytest.mark.parametrize("value", ["", "x" * 120], ids=["compact", "long-values"])
 async def test_observe_reports_partial_with_bounded_output(tmp_path: Path, value: str) -> None:
     backend = FakeBackend(snapshot=AccessibilitySnapshot([
         {"id": "", "role": "AXButton", "value": value} for _ in range(301)
     ]))
     async with _computer_registry(tmp_path, backend=backend) as registry:
         result = await registry.execute(ToolCall("obs", "computer", {"action": "observe"}))
-    text = result["content"][-1]["text"]
+    block = result["content"][-1]
+    text = block["text"]
     computer = result["structuredContent"]["computer"]
     assert computer["ax_partial"] is True
-    assert len(text.encode("utf-8")) <= 16_100
+    assert len(text.encode("utf-8")) <= 10_000
+    assert block["truncated"] is False and "spill_path" not in block
     assert computer["ax_elements"] == len(text.splitlines()) - 1
-    if value:
-        assert 0 < computer["ax_elements"] < 300
-    else:
-        assert computer["ax_elements"] == 300
+    assert 0 < computer["ax_elements"] < 300
 
 
 @pytest.mark.asyncio

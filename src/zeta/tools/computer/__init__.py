@@ -136,7 +136,9 @@ async def _observe(registry: ToolRegistry, backend: ComputerBackend, args: dict[
     frame = await _capture_frame(registry, backend, args.get("display"), expected_bundle=bundle)
     geometry = registry.computer_geometry
     assert geometry is not None and frame.content is not None
-    text, count, partial = describe_snapshot(snapshot, geometry)
+    # Keep the snapshot within the registry budget so it never spills to disk.
+    budget = max(0, registry.max_output_chars - len(frame.content[0]["text"]))
+    text, count, partial = describe_snapshot(snapshot, geometry, text_budget=budget)
     return _Handled([*frame.content, text_block(text)], {"computer": {"ax_elements": count, "ax_partial": partial}}, screenshot=True)
 
 
