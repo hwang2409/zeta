@@ -402,9 +402,11 @@ class TurnConsumerMixin:
         if await self._present_agent_notification(event, rendered):
             return False
         if not (suppress_errors and event.type is StreamEventType.ERROR):
-            self._print_unit(rendered)
             if event.type is StreamEventType.ERROR:
+                self._root_notices.publish(rendered, error=event.error)
                 self._turn_had_visible_output = True
+            else:
+                self._print_unit(rendered)
         if event.type is not StreamEventType.ERROR or not is_retryable_error(
             event.error
         ):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
 from rich.live import Live
@@ -34,6 +35,9 @@ from .transcript import (
     _TranscriptUnit,
 )
 
+if TYPE_CHECKING:
+    from ..root_notices import RootNoticeRows
+
 
 @dataclass(frozen=True)
 class ToolEventPresentation:
@@ -61,11 +65,14 @@ class TranscriptPresenter:
         full_screen_active: Callable[[], bool],
         print_callback: Callable[[RenderableType | None], None],
         agent_markers: Callable[[], dict[str, dict[str, object]]] | None = None,
+        *,
+        root_rows: RootNoticeRows | None = None,
     ) -> None:
         self.transcript = transcript
         self.console = console
         self._full_screen_active = full_screen_active
         self._print_callback = print_callback
+        self._root_rows = root_rows
         self._agent_identities = AgentIdentityIndex(agent_markers)
         self._printed_units = False
         self._active_tool_calls: set[ToolLifecycleKey] = set()
@@ -94,9 +101,6 @@ class TranscriptPresenter:
             unit.active_card for unit in self._tool_region_units.values()
         )
 
-    def _append(self, renderable: RenderableType) -> None:
-        self.transcript.append(renderable)
-
     def append_blank(self) -> None:
         self.transcript.append_blank()
 
@@ -114,6 +118,12 @@ class TranscriptPresenter:
     ) -> _TranscriptUnit | None:
         if renderable is None:
             return None
+        if self._root_rows is not None:
+            if user:
+                if not self._show_history_projection():
+                    return None
+            elif self._root_rows.hold(renderable, blank_before=blank_before):
+                return None
         if self._printed_units:
             if self._full_screen_active():
                 if not blank_before or not (
@@ -136,12 +146,17 @@ class TranscriptPresenter:
     def print_user(self, renderable: RenderableType | None) -> None:
         self.print_unit(renderable, user=True)
 
+    def _show_history_projection(self) -> bool:
+        return self._root_rows is None or self._root_rows.showing_history_projection
+
     def _remember_assistant_region(self, unit_start: int) -> None:
         self._assistant_message_region.extend(self.transcript._units[unit_start:])
 
     def append_assistant(self, value: str) -> None:
         """Append a delta without rebuilding the active assistant renderable."""
 
+        if not self._show_history_projection():
+            return
         if self._assistant_stream is None:
             self._assistant_stream = _StreamingText(
                 theme.BODY, palette_role="body"
@@ -162,6 +177,8 @@ class TranscriptPresenter:
     def update_assistant(self, rendered: RenderableType) -> None:
         """Replace the one mutable unit used by an in-flight assistant message."""
 
+        if not self._show_history_projection():
+            return
         if self._full_screen_active():
             if self._assistant_unit is None:
                 unit_start = len(self.transcript._units)
@@ -195,6 +212,8 @@ class TranscriptPresenter:
     ) -> None:
         """Commit the completed assistant message into its existing unit."""
 
+        if not self._show_history_projection():
+            return
         if self._full_screen_active():
             if self._assistant_unit is None:
                 self._assistant_unit = self.print_unit(rendered)
@@ -214,6 +233,8 @@ class TranscriptPresenter:
     def finish_assistant_message(self, rendered: RenderableType | None) -> None:
         """Render the complete assistant message in one transcript unit."""
 
+        if not self._show_history_projection():
+            return
         if self._full_screen_active():
             if rendered is not None:
                 unit = next(
@@ -279,6 +300,8 @@ class TranscriptPresenter:
     def append_thinking(self, value: str) -> None:
         """Append a sanitized thinking delta without rebuilding prior text."""
 
+        if not self._show_history_projection():
+            return
         if self._thinking_stream is None:
             self._thinking_stream = _StreamingText(
                 theme.THOUGHT, palette_role="thought"
@@ -300,6 +323,8 @@ class TranscriptPresenter:
             )
 
     def start_thinking(self, rendered: RenderableType) -> None:
+        if not self._show_history_projection():
+            return
         self.reset_assistant_unit()
         if self._full_screen_active():
             unit_start = len(self.transcript._units)
@@ -315,6 +340,8 @@ class TranscriptPresenter:
             self._thinking_live.start()
 
     def update_thinking(self, rendered: Text) -> None:
+        if not self._show_history_projection():
+            return
         if self._full_screen_active():
             if self._thinking_unit is None:
                 unit_start = len(self.transcript._units)
@@ -330,6 +357,8 @@ class TranscriptPresenter:
             )
 
     def finish_thinking(self, rendered: Text) -> None:
+        if not self._show_history_projection():
+            return
         if self._full_screen_active():
             if self._thinking_unit is None:
                 unit_start = len(self.transcript._units)
@@ -497,6 +526,12 @@ class TranscriptPresenter:
         *,
         aborted: bool,
     ) -> ToolEventPresentation | None:
+        if (
+            event.tool_call is not None
+            and not self._show_history_projection()
+        ):
+            # The call and result cards are reconstructed from model history.
+            return ToolEventPresentation(visible_output=True, stop_after_tool=aborted)
         if event.type is StreamEventType.TOOL_EXECUTION_START:
             self.reset_assistant_unit()
             lifecycle_key = _event_tool_lifecycle_key(event)

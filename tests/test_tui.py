@@ -10943,7 +10943,7 @@ async def test_composer_screen_fill_is_scoped_to_multiline_input(
         handlers = MouseHandlers()
         with set_app(session.app):
             session.default_buffer.set_document(Document(input_text))
-            app._append_transcript(Text("you said: prior transcript"))
+            app._print(Text("you said: prior transcript"))
             session.layout.update_parents_relations()
             session.layout.container.write_to_screen(
                 screen,
@@ -11606,7 +11606,7 @@ def test_full_screen_transcript_preserves_markdown_list_line(
     output = SimpleNamespace(get_size=lambda: Size(rows=24, columns=40))
     monkeypatch.setattr("zeta.tui.app.get_app", lambda: SimpleNamespace(output=output))
 
-    app._append_transcript(render_line("1. first item"))
+    app._print(render_line("1. first item"))
 
     assert app._transcript_lines
     assert Text.from_ansi(app._transcript_lines[0]).plain.strip() == "1. first item"
@@ -11629,7 +11629,7 @@ def test_full_screen_transcript_reflows_logical_text_at_narrow_widths(
     output = SimpleNamespace(get_size=lambda: Size(rows=12, columns=columns))
     monkeypatch.setattr("zeta.tui.app.get_app", lambda: SimpleNamespace(output=output))
 
-    app._append_transcript(Text("abcdefghijk"))
+    app._print(Text("abcdefghijk"))
     wide_lines = app._transcript_lines
     columns = 8
     narrow_lines = app._transcript_lines
@@ -17104,7 +17104,7 @@ async def test_root_tui_resume_keeps_unresolved_lifecycle_history_bounded(
         )
         assert app._agent_navigation.transcript_control.search_index == len(app._agent_navigation.transcript_control.search_results) - 1
 
-        app._append_transcript(Text("live-tail"))
+        app._print(Text("live-tail"))
         page_number = 0
         async with asyncio.timeout(120):
             while app._agent_navigation.transcript_control.history_pager.can_load_newer:

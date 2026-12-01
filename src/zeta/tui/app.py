@@ -297,9 +297,6 @@ class TUIApp(
         self._finder_return: tuple[bool, Any, tuple[str, ...]] | None = None
         self._history_marker_tasks: set[asyncio.Task[None]] = set()
         self._rendering_history = False
-        self._live_sequence = 0
-        self._live_entry_id: str | None = None
-        self._live_unit_ordinal = 0
         prompt_history = SessionPromptHistory(self._history_source)
         storage_lease = self.loop.store._storage_lease if draft_path is None else None
         self._draft = DraftPersistence(
@@ -414,6 +411,7 @@ class TUIApp(
             lambda: app._full_screen_active(),
             lambda renderable: app._print(renderable),
             self.loop.store.agent_children,
+            root_rows=self._root_notices,
         )
         self.loop.set_background_event_sink(
             lambda event: app._handle_background_event(event)
@@ -1231,30 +1229,10 @@ class TUIApp(
     def _focus_agent_list(self) -> None:
         self._agent_navigation.focus_list()
 
-    def _append_transcript(self, renderable: RenderableType | None) -> None:
-        # The shared pager holds the child's pages; root reloads from its anchor on return.
-        if renderable is not None and not self._agent_navigation.child_view_active:
-            self._transcript.append(renderable)
-            if not self._rendering_history:
-                entry_id = self.loop.store.active_branch_head_id()
-                if entry_id is None or entry_id == self._agent_navigation.transcript_control.history_pager.endpoint_id:
-                    self._live_sequence += 1
-                    entry_id = f"live:{self._live_sequence}"
-                    unit_ordinal = 0
-                else:
-                    if entry_id != self._live_entry_id:
-                        self._live_entry_id = entry_id
-                        self._live_unit_ordinal = 0
-                    unit_ordinal = self._live_unit_ordinal
-                    self._live_unit_ordinal += 1
-                self._agent_navigation.transcript_control.history_pager.append_live(
-                    entry_id, renderable, unit_ordinal=unit_ordinal
-                )
-
     def _print(self, renderable: RenderableType | None) -> None:
         if renderable is not None:
             if self._full_screen_active():
-                self._append_transcript(renderable)
+                self._root_notices.append(renderable)
             else:
                 self.console.print(
                     Padding(renderable, (0, CONTENT_MARGIN, 0, CONTENT_MARGIN))

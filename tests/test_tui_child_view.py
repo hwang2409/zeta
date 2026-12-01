@@ -33,6 +33,7 @@ from tests.support.tui_child_view_home import (
     generate_child_view_home,
 )
 from zeta.core.checkpoints.mutation import AppendConversationRows, ConversationRow
+from zeta.core.hooks import HookManager
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
     Message,
@@ -448,7 +449,7 @@ async def test_root_background_rows_arrive_in_order_after_child_view(
                     lambda: session.app.is_running and app.interaction_ready(), what="ready TUI"
                 )
                 await _enter_child(app, pipe, child_id="1")
-                rows = ["root-B5-lifecycle", "root-B5-config", "root-B5-receipt", "root-B5-tail"]
+                rows = ["root-B5-lifecycle", "root-B5-config", "root-B5-receipt", "root-B5-mcp", "root-B5-tail"]
                 with set_app(session.app):
                     loop.tool_registry.background_tasks._notice(BackgroundTaskNotice(
                         message=rows[0], task_id="b5", phase="task_kill", owner="run_background",
@@ -473,8 +474,9 @@ async def test_root_background_rows_arrive_in_order_after_child_view(
                 if exit_via == "picker-after-child-switch":
                     await _enter_child(app, pipe, child_id="2")
                 with set_app(session.app):
+                    loop._mcp_notice_sink(rows[3])
                     loop._publish_background_event(StreamEvent(
-                        StreamEventType.CONFIG_CHANGED, data={"message": rows[3]},
+                        StreamEventType.CONFIG_CHANGED, data={"message": rows[4]},
                     ))
                 assert not re.findall(r"root-B5-[a-z]+", await _terminal_text(app))
                 if exit_via == "picker-after-child-switch":
@@ -487,6 +489,52 @@ async def test_root_background_rows_arrive_in_order_after_child_view(
                 with set_app(session.app):
                     app.request_exit()
                 await await_or_fail(run_task, what="root background row regression TUI shutdown")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("producer", ["hook", "retry"])
+async def test_live_root_row_returns_in_order_after_child_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, producer: str,
+) -> None:
+    fixture = await asyncio.to_thread(generate_child_view_home, tmp_path)
+    with ConversationStore(fixture.home / "sessions", session_id=fixture.session_id) as store:
+        hooks = HookManager((), session_id=fixture.session_id)
+        loop = AgentLoop(FakeBackend([]), store, hooks=hooks, skill_catalog=SkillCatalog.empty())
+        app = TUIApp(loop, provider="codex", model="offline", resumed=True, zeta_home=fixture.home)
+        output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=120), enable_cpr=False)
+        rows = ["root-B5C-first", f"root-B5C-{producer}", "root-B5C-last"]
+
+        async def retry_turn(*args, **kwargs):
+            yield StreamEvent(StreamEventType.RETRY, data={"text": rows[1]})
+
+        monkeypatch.setattr(loop, "run_turn", retry_turn)
+        with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
+            session = app._make_session()
+            run_task = asyncio.create_task(app.run(session))
+            try:
+                await _wait_until(
+                    lambda: session.app.is_running and app.interaction_ready(), what="ready TUI"
+                )
+                await _enter_child(app, pipe)
+                with set_app(session.app):
+                    loop._publish_background_event(StreamEvent(
+                        StreamEventType.CONFIG_CHANGED, data={"message": rows[0]},
+                    ))
+                    if producer == "hook":
+                        hooks.notice_sink(rows[1])
+                    else:
+                        await app._consume_turn("offline retry fixture")
+                    loop._publish_background_event(StreamEvent(
+                        StreamEventType.CONFIG_CHANGED, data={"message": rows[2]},
+                    ))
+                assert not re.findall(r"root-B5C-[a-z]+", await _terminal_text(app))
+                await _return_to_root(app, pipe)
+                drawn_rows = re.findall(r"root-B5C-[a-z]+", await _terminal_text(app))
+                assert drawn_rows == rows, f"{producer} row must appear once, in arrival order"
+            finally:
+                with set_app(session.app):
+                    app.request_exit()
+                await await_or_fail(run_task, what="live root row regression TUI shutdown")
 
 
 @pytest.mark.skipif(
