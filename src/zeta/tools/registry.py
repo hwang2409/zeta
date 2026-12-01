@@ -295,6 +295,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             self.abort_signal = abort_signal
             self._abort_registry = abort_signal.registry
         self.approval_policy = approval_policy
+        self._owns_approval_policy = True
         self._approval_origins: dict[str, str] = {}
         self._approval_gate = ApprovalGate(self.approval_policy, self.pre_execute_hook)
         if self.approval_policy is not None and approval_store is not None:
@@ -735,6 +736,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         if self._cwd_fd is None:
             raise RuntimeError("cannot clone a closed tool registry")
         clone = copy.copy(self)
+        clone._owns_approval_policy = False
         clone._profile_tool_allow = (
             frozenset(profile_tool_allow)
             if profile_tool_allow is not None
@@ -891,6 +893,8 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         """
 
         callbacks, self._cleanup_callbacks = self._cleanup_callbacks, []
+        if self._owns_approval_policy and self.approval_policy is not None:
+            self.approval_policy.close_authorizations()
         try:
             await self.web_clients.close()
             for callback in callbacks:
@@ -945,12 +949,18 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
     def set_approval_policy(self, policy: ApprovalPolicy | None) -> None:
         if self.enforce_approvals and policy is None:
             raise ValueError("cannot remove an enforced approval policy")
+        if policy is not self.approval_policy:
+            self._owns_approval_policy = True
         self.approval_policy = policy
         self._approval_gate.policy = policy
         if policy is not None:
             policy.bind_rule_resolver(self.resolve_approval_rule)
             policy.bind_capability_resolver(self.resolve_tool_call_capability)
             policy.bind_label_resolver(self.approval_label)
+
+    def discard_prepared_approval(self, request_id: str) -> None:
+        if self.approval_policy is not None:
+            self.approval_policy.discard_authorization(request_id)
 
     async def prepare_approval(self, tool_call: ToolCall) -> ApprovalRequest | None:
         if self.approval_policy is None:
@@ -1117,9 +1127,17 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         nested_code = _nested_tool_executor is not None and self.is_code_mode_call(tool_call.name)
         if not nested_code:
             _nested_tool_executor = None
-            await self.remember_approval_definition(
-                tool_call, capability, persist=_persist_approval
-            )
+        store = self._session_store
+        identity = self.approval_definition_identity(tool_call.name)
+        remember_definition = store is not None and _persist_approval and not nested_code
+        if remember_definition and store.approval_state_now(tool_call.id) is not None:
+            store.remember_pending_approval_execution(tool_call.id, identity)
+
+        def approval_lifecycle(event: str) -> None:
+            if event == "approval_start" and remember_definition:
+                store.remember_pending_approval_execution(tool_call.id, identity)
+            if _lifecycle_sink is not None:
+                _lifecycle_sink(event)
         execution_token = uuid.uuid4().hex
         cleanup_binding = (
             self.approval_policy.cleanup_execution_binding
@@ -1132,7 +1150,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
                 arguments,
                 signal_state,
                 lambda current: self._next_abort_generation(current, _scope_signal),
-                _lifecycle_sink,
+                approval_lifecycle,
                 execution_token=execution_token,
                 skip_approval=(
                     nested_code

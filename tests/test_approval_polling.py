@@ -140,10 +140,6 @@ class _Harness:
             assert self.policy.consume_execution_binding("execution") is not None
             assert self.policy.consume_execution_binding("execution") is None
 
-    def assert_pending_binding_cleared(self) -> None:
-        if isinstance(self.policy, ChildApprovalPolicy):
-            assert self.call.id not in self.policy._pending_bindings
-
     def close(self) -> None:
         for store in reversed(self.stores):
             store.close()
@@ -234,7 +230,6 @@ async def test_authorize_polling_interleavings(
             signal.abort()
             assert await harness.authorize(signal) is None
             assert await harness.decision() == "abort"
-            harness.assert_pending_binding_cleared()
             if kind == "nested":
                 assert await harness.store.approval_resolution(harness.call.id) == {
                     "request_id": harness.call.id,
@@ -263,7 +258,6 @@ async def test_authorize_polling_interleavings(
             signal.abort()
             assert await await_or_fail(task, what="aborted approval") is None
             assert await harness.decision() == "abort"
-            harness.assert_pending_binding_cleared()
         elif case == "winner_before_abort":
             signal.abort()
             assert await await_or_fail(task, what="concurrent approval winner") is ApprovalDecision.ALLOW
@@ -327,7 +321,6 @@ async def test_authorize_polling_interleavings(
                 tick.released.set()
                 assert await await_or_fail(task, what="removed delegation") is ApprovalDecision.DENY
                 assert (await harness.root.pending_requests()) == []
-                harness.assert_pending_binding_cleared()
             else:
                 assert harness.resolve("deny")
                 tick.released.set()

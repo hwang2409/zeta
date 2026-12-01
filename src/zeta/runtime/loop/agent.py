@@ -1301,16 +1301,21 @@ class AgentLoop(
                 await self.tool_registry.prepare_tool_calls(assistant_message)
             )
             approval_requests: list[ApprovalAuditRequest] = []
-            for tool_call in calls:
-                if tool_call.id in preparation_errors or not self.plan_mode_allows(tool_call):
-                    continue
-                request = await self.tool_registry.prepare_approval(tool_call)
-                if request is not None:
-                    approval_requests.append(request.audit_record())
-            await self._append_turn_message_with_approvals(
-                durable_message(assistant_message),
-                approval_requests,
-            )
+            try:
+                for tool_call in calls:
+                    if tool_call.id in preparation_errors or not self.plan_mode_allows(tool_call):
+                        continue
+                    request = await self.tool_registry.prepare_approval(tool_call)
+                    if request is not None:
+                        approval_requests.append(request.audit_record())
+                await self._append_turn_message_with_approvals(
+                    durable_message(assistant_message),
+                    approval_requests,
+                )
+            except BaseException:
+                for tool_call in calls:
+                    self.tool_registry.discard_prepared_approval(tool_call.id)
+                raise
             completion.commit()
             provider_retry_budget = None
             provider_budget_prompt_id = None
