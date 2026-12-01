@@ -75,6 +75,43 @@ final class EvalWindow {
         return children.prefix(16).lazy.compactMap { self.webURL($0, depth: depth - 1) }.first
     }
 
+    private func fixtureButton(_ element: AXUIElement, depth: Int) -> AXUIElement? {
+        guard depth > 0 else { return nil }
+        if (attr(element, kAXRoleAttribute) as String?) == "AXButton",
+           (attr(element, kAXTitleAttribute) as String?) == "Confirm" { return element }
+        let children: [AXUIElement] = attr(element, kAXChildrenAttribute) ?? []
+        return children.prefix(16).lazy.compactMap { self.fixtureButton($0, depth: depth - 1) }.first
+    }
+
+    private func traceFrame(_ element: AXUIElement) -> [Double] {
+        guard let pos: AXValue = attr(element, kAXPositionAttribute),
+              let size: AXValue = attr(element, kAXSizeAttribute) else { return [] }
+        var origin = CGPoint.zero
+        var dim = CGSize.zero
+        guard AXValueGetValue(pos, .cgPoint, &origin), AXValueGetValue(size, .cgSize, &dim) else { return [] }
+        return [origin.x, origin.y, dim.width, dim.height]
+    }
+
+    private func traceClick(_ point: CGPoint) throws -> [String: Any] {
+        let (_, frame, content) = try scope()
+        guard bundleID == browser, let claimed, let ownedKey else { throw refused("no claimed fixture browser") }
+        var hit: AXUIElement?
+        let status = AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit)
+        var trace: [String: Any] = ["global_point": [point.x, point.y], "window": [frame.minX, frame.minY, frame.width, frame.height],
+                                    "capture_bounds": [content.minX, content.minY, content.width, content.height], "hit_status": status.rawValue]
+        if let hit {
+            let role = attr(hit, kAXRoleAttribute) as String? ?? "unknown"
+            trace["hit_role"] = role
+            let window: AXUIElement? = role == kAXWindowRole ? hit : attr(hit, kAXWindowAttribute)
+            if window.flatMap(WindowIdentity.Key.init) == ownedKey {
+                trace["hit_title"] = attr(hit, kAXTitleAttribute) as String? ?? ""
+                trace["hit_frame"] = traceFrame(hit)
+            }
+        }
+        if let button = fixtureButton(claimed, depth: 10) { trace["confirm_frame"] = traceFrame(button) }
+        return trace
+    }
+
     private func matchesFixture(_ window: AXUIElement) -> Bool {
         if bundleID == browser { return webURL(window, depth: 10) == fixtureTarget }
         if let doc = document(window) ?? locator(window), canonicalDocumentPath(doc) == fixtureTarget { return true }
@@ -418,6 +455,8 @@ final class EvalWindow {
                 return ["has_windows": true]
             }
             return ["has_windows": false]
+        case "confine_trace_click":
+            return try traceClick(try pointArg(req))
         case "confine_claim":
             do { return try claim(browserPID: (req["pid"] as? Int).flatMap(pid_t.init(exactly:))) }
             catch let error as AXWindowsUnavailable where [AXError.cannotComplete, .noValue, .attributeUnsupported].contains(error.code) {
