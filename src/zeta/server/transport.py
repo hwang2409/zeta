@@ -15,6 +15,7 @@ import stat
 import sys
 import time
 from collections.abc import Awaitable, Callable, Sequence
+from functools import partial
 from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -26,7 +27,9 @@ from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
 from websockets.protocol import State
 
+from ..core.thread_call import run_owned_thread_call
 from ..locking import open_created
+from ..runtime.offload import await_joined_offload
 from .protocol import MAX_FRAME_BYTES
 
 if TYPE_CHECKING:
@@ -87,6 +90,42 @@ def _parse_subprotocol_auth(
     if len(bearers) != 1 or "zeta.v1" not in protocols or not bearers[0]:
         return ("invalid", None)
     return ("bearer", bearers[0])
+
+
+class TcpDiscovery:
+    """Own the per-port lock and publish the token for a bound TCP listener."""
+
+    def __init__(self, home: Path, port: int) -> None:
+        self._path = home / "run" / f"serve.tcp.{port}.json"
+        self._port = port
+        self._lock_fd: int | None = None
+        self.token: str | None = None
+
+    async def start(self, server: asyncio.Server) -> None:
+        self._lock_fd = await run_owned_thread_call(
+            partial(acquire_connection_lock, self._path.with_suffix(".json.lock"), transport="TCP"),
+            os.close,
+            close_is_thread_safe=True,
+        )
+        self.token = new_token()
+        await server.start_serving()
+        await await_joined_offload(
+            write_connection_file,
+            self._path,
+            payload={"port": self._port, "token": self.token, "pid": os.getpid()},
+            transport="TCP",
+        )
+
+    async def close(self) -> None:
+        if self._lock_fd is not None:
+            try:
+                await asyncio.to_thread(
+                    release_connection_lock, self._path, secure_parent=True,
+                    token=self.token, lock_fd=self._lock_fd,
+                )
+            finally:
+                self._lock_fd = None
+                self.token = None
 
 
 class WebSocketServer:
