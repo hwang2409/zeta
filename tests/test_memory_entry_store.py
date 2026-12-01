@@ -627,6 +627,25 @@ def test_sk_lookalikes_are_not_secrets(text: str) -> None:
         pytest.param("xoxe-" + "1-" + "fake" * 5, "", "", id="slack-refresh"),
         pytest.param("xoxe.xoxb-" + "1-" + "fake" * 5, "", "", id="slack-rotating"),
         pytest.param("sk-learn-" + "0" * 20, "use ", ".", id="sk-learn-with-digits"),
+        pytest.param(
+            "sk-learn-pipeline-" + "fakejqwz" * 4, "", "", id="sk-learn-provider-length",
+        ),
+        pytest.param(
+            "sk-learn-prefix-" + "notalive" * 7 + "fakekey", "", "", id="sk-learn-long-key",
+        ),
+        pytest.param(
+            "sk-learn-" + "publications-collection-appendix", "", "", id="sk-learn-above-cap",
+        ),
+        pytest.param(
+            "sk-learn-" + "documentation-draft-notes", "", "", id="sk-learn-long-segment",
+        ),
+        pytest.param(
+            "sk-learn-" + "pipeline-tuning--notes", "", "", id="sk-learn-double-hyphen",
+        ),
+        pytest.param(
+            "sk-learn-" + "pipeline-FAKE0-notes", "", "", id="sk-learn-mixed-case-digit",
+        ),
+        pytest.param(None, "sk-learn-publications-collection-summary", "", id="prose-at-cap"),
         pytest.param(None, "use sk-learn-pipeline-tuning-notes here", "", id="prose-slug"),
         pytest.param(None, "password rotation and token budget", "", id="ordinary-words"),
         pytest.param(None, "token xoxb-example", "", id="short-slack-lookalike"),

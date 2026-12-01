@@ -16,9 +16,10 @@ _TOKEN_PATTERNS = (
         re.IGNORECASE | re.DOTALL,
     ),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    # Exempt only short, lowercase scikit-learn slugs, not other sk- keys.
+    # Limit the prose exception to three short words and 40 characters total.
     re.compile(
-        r"\b(?!(?-i:sk-learn-[a-z]{1,32}-[a-z][a-z-]{0,62}[a-z])(?![\w-]))"
+        r"\b(?!(?-i:sk-learn-(?=[a-z-]{1,31}(?![\w-]))"
+        r"[a-z]{1,12}-[a-z]{1,12}-[a-z]{1,12})(?![\w-]))"
         r"(?:sk[-_]|ghp_|github_pat_)[A-Za-z0-9_-]{16,}\b",
         re.IGNORECASE,
     ),
