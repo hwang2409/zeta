@@ -244,9 +244,10 @@ final class EvalWindow {
         guard let window = claimed, let ownedKey, WindowIdentity.Key(window) == ownedKey,
               let app = application(),
               let focused: AXUIElement = attr(app, kAXFocusedWindowAttribute), WindowIdentity.Key(focused) == ownedKey,
-              frontmostBundleID() == bundleID, sheets(window).isEmpty else {
-            throw refused("claimed window is not frontmost or has a dialog")
+              frontmostBundleID() == bundleID else {
+            throw refused("claimed window is not frontmost")
         }
+        guard sheets(window).isEmpty else { throw refused("claimed window has a dialog") }
         guard let pos: AXValue = attr(window, kAXPositionAttribute),
               let size: AXValue = attr(window, kAXSizeAttribute) else { throw refused("claimed window has no bounds") }
         var origin = CGPoint.zero

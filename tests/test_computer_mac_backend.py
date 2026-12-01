@@ -28,7 +28,8 @@ from zeta.skills import SkillCatalog
 from zeta.skills.agent_catalog import AgentCatalog
 from zeta.tools import ToolRegistry
 from zeta.tools.computer import mac as mac_module
-from zeta.tools.computer.backend import Button, ComputerError, ScreenFrame, ScreenState
+from zeta.tools.computer.backend import Button, ComputerError, Modifiers, ScreenFrame
+from zeta.tools.computer.fake import FakeBackend
 from zeta.tools.computer.mac import MacBackend
 from zeta.tools.computer.scaling import ScreenGeometry
 from zeta.tui.app import _status_card_lines
@@ -210,19 +211,14 @@ async def test_helper_error_maps_to_computer_error() -> None:
     assert excinfo.value.code == "secure_input"
 
 
-class _RefusingBackend:
+class _RefusingBackend(FakeBackend):
     """A backend whose click is refused, to check the tool's per-action message."""
-
-    kill_switch_available = True
 
     async def screenshot(self, display: int | None = None) -> ScreenFrame:
         raise AssertionError("not called")
 
-    async def click(self, x: int, y: int, button: Button, count: int) -> None:
+    async def click(self, x: int, y: int, button: Button, count: int, modifiers: Modifiers = ()) -> None:
         raise ComputerError("locked", "screen is locked")
-
-    async def state(self) -> ScreenState:
-        return ScreenState(False, False, "com.example.app")
 
 
 @pytest.mark.asyncio
