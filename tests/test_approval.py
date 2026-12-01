@@ -1,7 +1,9 @@
 import asyncio
+import re
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from random import Random
 from threading import Event
 from typing import Any
 
@@ -1175,9 +1177,22 @@ _RM_DENY = {"always_deny": {"bash(rm *)"}}
         pytest.param("git show HEAD~1", {"always_allow": {"bash(git show HEAD~1)"}},
                      ALLOW, id="simple-revision"),
         pytest.param("ls *.py", {"always_allow": {"bash(ls *.py)"}}, ALLOW, id="simple-glob"),
+        pytest.param("git log --grep=#123", {"always_allow": {"bash(git log*)"}},
+                     ALLOW, id="simple-hash"),
+        pytest.param("git status # comment", _GIT_STATUS, ALLOW, id="simple-comment"),
+        pytest.param('echo "a', _ANY_BASH_SUBJECT, ALLOW, id="simple-malformed-quote"),
+        pytest.param("'' git status", _ANY_BASH_SUBJECT, ALLOW, id="simple-empty-executable"),
         pytest.param("git show HEAD~1 && ls *.py", {
             "always_allow": {"bash(git show HEAD~1)", "bash(ls *.py)"},
         }, ALLOW, id="compound-revision-and-glob"),
+        pytest.param('true && "git" reset --hard HEAD~3', {
+            "always_allow": {"bash(git *)", "bash(true)"},
+            "always_deny": {"bash(git reset --hard HEAD~*)"},
+        }, DENY, id="deny-compound-allow-spelling"),
+        pytest.param("true && git 'push' origin HEAD~1", {
+            "always_allow": {"bash(git *)", "bash(true)"},
+            "always_ask": {"bash(git push origin HEAD~*)"},
+        }, ASK, id="ask-compound-allow-spelling"),
         pytest.param("git status; git diff", _GIT_PAIR, ALLOW, id="semicolon"),
         pytest.param("git status && git diff", _GIT_PAIR, ALLOW, id="and"),
         pytest.param("git status || git diff", _GIT_PAIR, ALLOW, id="or"),
@@ -1253,15 +1268,16 @@ _RM_DENY = {"always_deny": {"bash(rm *)"}}
             pytest.param(command, _ANY_BASH_SUBJECT, ASK, id=label)
             for label, command in [
                 ("escape", r"git\ status"),
-                ("malformed-quote", 'echo "a'),
+                ("compound-malformed-quote", 'true && echo "a'),
+                ("whitespace-only", " \t\n"),
                 ("quoted-punctuation", 'echo ";"'),
                 ("quoted-newline", 'echo "a\nb"'),
-                ("comment", "git status # comment"),
+                ("compound-comment", "true && git status # comment"),
                 ("background", "git status &"),
                 ("leading-separator", "; git status"),
                 ("trailing-separator", "git status;"),
                 ("repeated-separator", "git status ;; git diff"),
-                ("empty-executable", "'' git status"),
+                ("compound-empty-executable", "true && '' git status"),
                 ("output", "git status > out"),
                 ("append", "git status >> out"),
                 ("input", "git status < in"),
@@ -1324,6 +1340,34 @@ def test_bash_command_policy(
         policy.decide(capability),
         policy.decide_for_child(capability, parent_cwd=tmp_path, child_cwd=tmp_path),
     ) == (expected, expected)
+
+
+def test_bash_scoped_allow_subjects_are_also_veto_subjects() -> None:
+    commands = (
+        ("true", "true"),
+        ('"git" show HEAD~1', "git show HEAD~1"),
+        ('ls "*.py"', "ls *.py"),
+        ("cat 'docs/résumé.md'", "cat docs/résumé.md"),
+        ('echo "a b"', "echo 'a b'"),
+        ("echo ''", "echo ''"),
+        ("/bin/ls [ab].py", "/bin/ls [ab].py"),
+    )
+    rng = Random(7)
+    cases = [(raw, [raw]) for raw, _ in commands]
+    for _ in range(48):
+        parts = rng.choices(commands, k=rng.choice((2, 3)))
+        separator = rng.choice((" && ", " ; ", " || ", " | ", "\n"))
+        cases.append((separator.join(raw for raw, _ in parts), [subject for _, subject in parts]))
+
+    for command, subjects in cases:
+        capability = _capability("bash", {"command": command})
+        rules = {f"bash({re.sub(r'([*?\[])', r'[\1]', subject)})" for subject in subjects}
+        assert ApprovalPolicy(always_allow=rules).decide(capability) is ALLOW, command
+        for rule in rules:
+            deny = ApprovalPolicy(always_allow=rules, always_deny={rule})
+            ask = ApprovalPolicy(always_allow=rules, always_ask={rule})
+            assert deny.decide(capability) is DENY, (command, rule)
+            assert ask.decide(capability) is ASK, (command, rule)
 
 
 def test_bash_command_policy_limits_parsing() -> None:

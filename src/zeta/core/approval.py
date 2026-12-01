@@ -57,24 +57,6 @@ _SHELL_NAMES = {
 }
 
 
-def _bash_restrictive_subjects(command: str, argvs: Iterable[list[str]]) -> Iterable[str]:
-    yield command
-    # Keep the 1a quote-blind vetoes, including on unsupported shell syntax.
-    for part in _BASH_COMMAND_SEPARATORS.split(command):
-        segment = part.strip(" \t")
-        if not segment:
-            continue
-        yield segment
-        argv0 = re.split(r"[ \t]", segment, maxsplit=1)[0]
-        _, slash, name = argv0.rpartition("/")
-        if slash and name:
-            yield name + segment[len(argv0):]
-    for argv in argvs:
-        _, slash, name = argv[0].rpartition("/")
-        if slash:
-            yield shlex.join([name, *argv[1:]])
-
-
 def _bash_quotes_supported(command: str) -> bool:
     if _BASH_UNSUPPORTED_CHARS.search(command):
         return False
@@ -133,19 +115,47 @@ def _parse_bash_commands(command: str) -> list[list[str]] | None:
     return commands
 
 
-def _bash_allow_subjects(command: str, argvs: list[list[str]]) -> list[str]:
-    command = command.strip(" \t\n")
-    if not _BASH_SCOPED_ALLOW_BLOCKERS.search(command):
-        return [command]
-    if not all(_bash_argv_supports_allow(argv) for argv in argvs):
-        return []
-    return [
-        " ".join(
-            word if word and not re.search(r"[\s'\"\\]", word) else shlex.quote(word)
-            for word in argv
-        )
-        for argv in argvs
-    ]
+def _bash_subjects(command: str, *, restrictive: bool) -> tuple[set[str], list[str]]:
+    """Return veto subjects and the subset eligible for scoped allow coverage."""
+    vetoes: set[str] = set()
+    if restrictive:
+        vetoes.add(command)
+        # Keep the 1a quote-blind vetoes, including on unsupported shell syntax.
+        for part in _BASH_COMMAND_SEPARATORS.split(command):
+            segment = part.strip(" \t")
+            if not segment:
+                continue
+            vetoes.add(segment)
+            argv0 = re.split(r"[ \t]", segment, maxsplit=1)[0]
+            _, slash, name = argv0.rpartition("/")
+            if slash and name:
+                vetoes.add(name + segment[len(argv0):])
+    if len(command) > _BASH_PARSE_LIMIT:
+        return vetoes, []
+
+    trimmed = command.strip(" \t\n")
+    shell_syntax = bool(_BASH_SCOPED_ALLOW_BLOCKERS.search(trimmed))
+    argvs = _parse_bash_commands(command) if shell_syntax or restrictive else None
+    parsed: list[str] = []
+    for argv in argvs or ():
+        _, slash, name = argv[0].rpartition("/")
+        spellings = (argv, [name, *argv[1:]]) if restrictive and slash else (argv,)
+        for i, words in enumerate(spellings):
+            subject = " ".join(
+                word if word and not re.search(r"[\s'\"\\]", word) else shlex.quote(word)
+                for word in words
+            )
+            if i == 0:
+                parsed.append(subject)
+            if restrictive:
+                vetoes.update((subject, shlex.join(words)))
+
+    allows = [trimmed] if trimmed and not shell_syntax else []
+    if shell_syntax and argvs and all(_bash_argv_supports_allow(argv) for argv in argvs):
+        allows = parsed
+    if restrictive:
+        vetoes.update(allows)
+    return vetoes, allows
 
 
 def child_instance_in_subtree(candidate: str, root: str) -> bool:
@@ -913,11 +923,10 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             return self.default, False
         value = capability.subject_value  # Legacy cmd alone has no canonical approval subject.
         command = value if isinstance(value, str) and value else None
-        argvs = _parse_bash_commands(command) if command is not None else None
-        subjects: set[str] = set()
-        if command is not None and (deny or ask):
-            subjects.update(shlex.join(argv) for argv in argvs or ())
-            subjects.update(_bash_restrictive_subjects(command, argvs or ()))
+        subjects, allow_subjects = (
+            _bash_subjects(command, restrictive=bool(deny or ask))
+            if command is not None else (set(), [])
+        )
         for patterns, decision in ((deny, ApprovalDecision.DENY), (ask, ApprovalDecision.ASK)):
             if not patterns:
                 continue
@@ -933,13 +942,11 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 return decision, False
         if None in allow:
             return ApprovalDecision.ALLOW, False
-        if allow_scoped and allow and command is not None and argvs:
-            allow_subjects = _bash_allow_subjects(command, argvs)
-            if allow_subjects and all(
-                any(fnmatch.fnmatchcase(subject, pattern) for pattern in allow if pattern is not None)
-                for subject in allow_subjects
-            ):
-                return ApprovalDecision.ALLOW, True
+        if allow_scoped and allow and allow_subjects and all(
+            any(fnmatch.fnmatchcase(subject, pattern) for pattern in allow if pattern is not None)
+            for subject in allow_subjects
+        ):
+            return ApprovalDecision.ALLOW, True
         return self.default, False
 
     def _decide_path(
