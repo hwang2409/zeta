@@ -669,6 +669,26 @@ def open_session_file(directory_fd: int, name: str, flags: int) -> int:
     raise AssertionError("unreachable")
 
 
+def regular_file_exists(directory_fd: int, name: str) -> bool:
+    """Check for a regular file without following symlinks."""
+    _component(name)
+    try:
+        info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return stat.S_ISREG(info.st_mode)
+
+
+def ensure_private_file(directory_fd: int, name: str, *, read_only: bool) -> None:
+    """Set a session file to 0600, creating it only for a writer."""
+    flags = os.O_RDONLY if read_only else os.O_RDWR | os.O_CREAT
+    fd = open_session_file(directory_fd, name, flags)
+    try:
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+
+
 def copy_session_tree(source_fd: int, destination_fd: int) -> None:
     """Copy a tree through pinned descriptors; never follow links in either tree.
 
