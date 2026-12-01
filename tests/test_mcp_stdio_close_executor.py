@@ -34,6 +34,9 @@ for line in sys.stdin:
         sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}) + "\n")
         sys.stdout.flush()
         continue
+    # every call appends to the stderr log, so retirement joins a stderr append
+    sys.stderr.write("tools/call\n")
+    sys.stderr.flush()
     if mode == "quiet":
         continue
     frame = json.dumps({"jsonrpc": "2.0", "id": request["id"],
@@ -59,6 +62,7 @@ for line in sys.stdin:
 PATHS = {
     "idle": ("quiet", None),
     "spawning": ("quiet", None),
+    "spawning_locked": ("quiet", None),
     "pending_call": ("quiet", None),
     "eligible_final_reply": ("reply_exit", "append"),
     "spilled_tail": ("tail", "parse"),
@@ -66,18 +70,37 @@ PATHS = {
 
 
 class _HeldExecutor(ThreadPoolExecutor):
-    """One worker, busy until release: every job submitted after it waits."""
+    """One worker; after hold() it is busy until release, so every later job waits."""
 
     def __init__(self) -> None:
         super().__init__(max_workers=1)
         self.release = threading.Event()
-        super().submit(self.release.wait, 10)
+        self.held = False
         self.queued = asyncio.Event()
+
+    def hold(self) -> None:
+        if not self.held:
+            self.held = True
+            super().submit(self.release.wait, 10)
 
     def submit(self, fn, /, *args, **kwargs):
         future = super().submit(fn, *args, **kwargs)
-        self.queued.set()
+        if self.held:
+            self.queued.set()
         return future
+
+
+class _HoldOnAcquire(asyncio.Lock):
+    """The client's spawn lock: holds the executor once connect is under it."""
+
+    def __init__(self, executor: _HeldExecutor) -> None:
+        super().__init__()
+        self._executor = executor
+
+    async def acquire(self) -> bool:
+        await super().acquire()
+        self._executor.hold()
+        return True
 
 
 @asynccontextmanager
@@ -134,6 +157,19 @@ def _track_spawns(monkeypatch: pytest.MonkeyPatch) -> list[object]:
     return spawned
 
 
+def _hold_spawn(entered: asyncio.Event, release: asyncio.Event, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Park the spawn, which runs under the spawn lock, until release is set."""
+    create = stdio_module._create_process
+
+    async def held(*args, **kwargs):
+        entered.set()
+        await await_or_fail(release.wait(), what="test releases the spawn")
+        return await create(*args, **kwargs)
+
+    # test-contract: seam keep connect under the spawn lock while close starts.
+    monkeypatch.setattr(stdio_module, "_create_process", held)
+
+
 async def _until(condition, what: str) -> None:
     async with asyncio.timeout(10):
         # test-contract: seam wait for client state that has no public signal.
@@ -154,27 +190,36 @@ async def test_close_never_waits_on_default_executor(
         _install_gate(job, gate, client, monkeypatch)
     prepared, closed = _track_stderr_logs(monkeypatch)
     spawned = _track_spawns(monkeypatch)
+    spawn_entered, spawn_release = asyncio.Event(), asyncio.Event()
     connecting = calling = None
     try:
-        if path != "spawning":
-            await await_or_fail(client.connect(), what="initialize stdio client")
-        if path in {"pending_call", "eligible_final_reply", "spilled_tail"}:
-            gate.armed = job is not None
-            calling = asyncio.create_task(client.call_tool("echo", {}, AbortSignal()))
-            if job is None:
-                await _until(lambda: client._pending, "call is pending")
-            else:
-                await await_or_fail(gate.entered.wait(), what=f"{job} job is held")
-                # exit or EOF mid-frame retired the child: its caller stays eligible for the reply
-                await _until(lambda: client._invalidation is not None, "retirement")
-                assert client._invalidation.final_ids
-
         async with _held_default_executor(monkeypatch) as executor:
             if path == "spawning":
+                executor.hold()
                 connecting = asyncio.create_task(client.connect())
                 await await_or_fail(executor.queued.wait(), what="connect waits on the executor")
+            elif path == "spawning_locked":
+                _hold_spawn(spawn_entered, spawn_release, monkeypatch)
+                # test-contract: seam hold the executor from the moment connect takes the spawn lock.
+                monkeypatch.setattr(client, "_spawn_lock", _HoldOnAcquire(executor))
+                connecting = asyncio.create_task(client.connect())
+                await _until(lambda: spawn_entered.is_set() or executor.queued.is_set(), "connect is under the lock")
+            else:
+                await await_or_fail(client.connect(), what="initialize stdio client")
+                executor.hold()  # before the call: a job queued before close must not delay it
+            if path in {"pending_call", "eligible_final_reply", "spilled_tail"}:
+                gate.armed = job is not None
+                calling = asyncio.create_task(client.call_tool("echo", {}, AbortSignal()))
+                if job is None:
+                    await _until(lambda: client._pending, "call is pending")
+                else:
+                    await await_or_fail(gate.entered.wait(), what=f"{job} job is held")
+                    # exit or EOF mid-frame retired the child: its caller stays eligible for the reply
+                    await _until(lambda: client._invalidation is not None, "retirement")
+                    assert client._invalidation.final_ids
             closing = asyncio.ensure_future(client.close())
             gate.release.set()  # close may join a must-complete spill job, never the executor
+            spawn_release.set()  # close may wait for a spawn under the lock, never the executor
             done, _ = await asyncio.wait([closing], timeout=5)
             assert closing in done, "close waited on the default executor"
             closing.result()
@@ -182,6 +227,7 @@ async def test_close_never_waits_on_default_executor(
         if connecting is not None:
             with pytest.raises(MCPTransportError, match="closed"):
                 await await_or_fail(connecting, what="connect after close")
+        if path == "spawning":
             assert spawned == [], "a closed client spawned a child"
         else:
             assert [process.returncode is not None for process in spawned] == [True]
@@ -195,6 +241,7 @@ async def test_close_never_waits_on_default_executor(
         assert closed == prepared, "the stderr log fds were not closed exactly once"
     finally:
         gate.release.set()
+        spawn_release.set()
         await await_or_fail(client.close(), what="retire test client")
         for task in (connecting, calling):
             if task is not None:
