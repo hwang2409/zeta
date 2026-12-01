@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from codecs import BOM_UTF8
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -17,6 +18,7 @@ _MAX_CURSOR = 2**63 - 1
 _MAX_REQUEST = 70 * 1024
 # Even ASCII-escaped JSON control characters expand by at most six bytes each.
 _MAX_LINE = 6 * _MAX_REQUEST
+_LINE_END = re.compile(rb"\r\n?|\n")
 _PROJECT = re.compile(r"(?!\.{1,2}$)[a-zA-Z0-9_.-]{1,128}")
 _NAME = re.compile(r"[a-zA-Z0-9_-]{1,32}")
 _CODES = frozenset({
@@ -149,16 +151,30 @@ def _message(row: dict) -> Message:
 
 
 async def _lines(response: httpx.Response) -> AsyncIterator[bytes]:
-    pending = b""
+    pending = bytearray()
+    first_line = True
+    ended_with_cr = False
     async for chunk in response.aiter_bytes():
-        *lines, pending = (pending + chunk).split(b"\n")
-        for line in lines:
+        if not chunk:
+            continue
+        # A CR already ended the previous line; skip its LF if split across chunks.
+        start = int(ended_with_cr and chunk.startswith(b"\n"))
+        ended_with_cr = chunk.endswith(b"\r")
+        for end in _LINE_END.finditer(chunk, start):
+            pending.extend(chunk[start:end.start()])
+            line = bytes(pending)
+            if first_line:
+                line = line.removeprefix(BOM_UTF8)
+                first_line = False
             if len(line) > _MAX_LINE:
                 raise RelayProtocolError("oversized relay stream line")
-            yield line.removesuffix(b"\r")
-        if len(pending) > _MAX_LINE:
+            pending.clear()
+            start = end.end()
+            yield line
+        pending.extend(chunk[start:])
+        if len(pending) > _MAX_LINE + (len(BOM_UTF8) if first_line else 0):
             raise RelayProtocolError("oversized relay stream line")
-    if pending:
+    if pending and not (first_line and pending == BOM_UTF8):
         raise RelayProtocolError("incomplete relay stream line")
 
 

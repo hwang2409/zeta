@@ -173,11 +173,14 @@ async def test_stream_heartbeat_cursor_replay_and_cumulative_ack():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("id_line", "separator"), [
-    (b"id: 1", b"\r\n"),
-    (b"id:1", b"\n"),
-], ids=["crlf", "no-space-after-id-colon"])
-async def test_stream_accepts_sse_framing_variants(id_line, separator):
+@pytest.mark.parametrize(("id_chunks", "separator"), [
+    ((b"id: 1",), b"\r\n"),
+    ((b"id:1",), b"\n"),
+    ((b"id: 1",), b"\r"),
+    ((b"id: 1\r", b"\n: standalone after id"), b"\r\n"),
+    ((b"\xef", b"\xbb", b"\xbfid: 1"), b"\n"),
+], ids=["crlf", "no-space-after-id-colon", "lone-cr", "split-crlf", "bom"])
+async def test_stream_accepts_sse_framing_variants(id_chunks, separator):
     fake = FakeRelay()
     async with RelayClient(await _enroll(fake), transport=fake.transport) as client:
         join = await client.join("project", SESSION, "receiver")
@@ -187,14 +190,15 @@ async def test_stream_accepts_sse_framing_variants(id_line, separator):
             "in_reply_to": None, "created_at": "2026-01-01T00:00:00Z", "expires_at": "2026-01-02T00:00:00Z",
         }
         frame = separator.join((
-            id_line, b": an inline comment", b"event: message", b"data: " + json.dumps(message).encode(), b"", b"",
+            id_chunks[-1], b": an inline comment", b"event: message", b"data: " + json.dumps(message).encode(), b"", b"",
         ))
         async with (
             asyncio.timeout(10), aclosing(client.stream(join)) as stream, asyncio.TaskGroup() as tasks,
         ):
             first = tasks.create_task(anext(stream))
             await asyncio.wait_for(fake.stream_opened.wait(), 10)
-            fake.inject_frame(frame)
+            for chunk in (*id_chunks[:-1], frame):
+                fake.inject_frame(chunk)
         cursor, received = first.result()
         assert (cursor, received.id) == (1, MESSAGE_ID)
 
