@@ -791,7 +791,7 @@ async def credential_shutdown(home: Path | None = None) -> AsyncIterator[None]:
     """Freeze this loop's admissions and join owners without cancelling them.
 
     With a home, other homes on an embedded runtime can keep refreshing.
-    Wake pre-send lock waiters for cleanup; drain sent refreshes through publication.
+    Stop pre-send lock waiters and join their cleanup; drain sent work through publication.
     """
     loop = asyncio.get_running_loop()
     root = home.absolute() if home is not None else None
@@ -1104,11 +1104,7 @@ def _bounded_guard(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise AccountCredentialLockTimeoutError() from exc
-            delay = min(0.05, remaining)
-            if admission is None:
-                time.sleep(delay)
-            else:
-                admission.stop.wait(delay)
+            time.sleep(min(0.05, remaining))
         else:
             break
     try:
