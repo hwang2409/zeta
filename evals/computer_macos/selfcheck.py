@@ -36,8 +36,7 @@ async def check(helper: Path, root: Path) -> None:
         await owned.open_window(task, first, "")
         frame = await owned.screenshot()
         await _refused(owned, "click", "outside claimed window", x=frame.origin_x - 1, y=frame.origin_y)
-        await foreign._call("confine_prepare", bundle=TEXTEDIT, marker=task.document,
-                            document_root=str(first / task.document), keys=[], texts=[], inset=[0, 35])
+        await foreign._call("confine_prepare", bundle=TEXTEDIT, fixture_target=str(first / task.document), keys=[], texts=[], inset=[0, 35])
         if (await foreign._call("confine_claim"))["claimed"]:
             raise RuntimeError("a pre-existing window was claimed")
         await foreign.close_window()

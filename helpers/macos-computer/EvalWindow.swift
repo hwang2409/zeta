@@ -2,24 +2,17 @@
 import AppKit
 import ApplicationServices
 import Carbon
-import Darwin
 
 final class EvalWindow {
     private var claimed: AXUIElement?
-    private(set) var claimedWindowID: CGWindowID = 0
+    private var ownedKey: WindowIdentity.Key?
+    var claimedWindowID: CGWindowID { ownedKey?.id ?? 0 }
     private var claimFrame = CGRect.null
     private var ownedTextEdit: NSRunningApplication?
-    private var textEditBefore: [Int: [String]] = [:]
     private let textEdit = "com.apple.TextEdit"
     private var bundleID = ""
-    private var marker = ""
-    private var documentRoot = ""
-    private struct Snapshot {
-        let window: AXUIElement
-        let fingerprint: [String]
-    }
-
-    private var before: [Snapshot]?
+    private var fixtureTarget = ""
+    private var before: [WindowIdentity.Key: WindowIdentity]?
     private var keys: Set<String> = []
     private var allowedText: Set<String> = []
     private var inset = CGPoint.zero
@@ -67,89 +60,67 @@ final class EvalWindow {
             ?? (attr(window, kAXDocumentAttribute) as URL?)?.absoluteString
     }
 
-    private func matches(_ window: AXUIElement) -> Bool {
-        if !documentRoot.isEmpty {
-            return document(window).flatMap(canonicalDocumentPath) == documentRoot
+    private func locator(_ element: AXUIElement) -> String? {
+        (attr(element, kAXURLAttribute) as URL?)?.absoluteString ?? (attr(element, kAXURLAttribute) as String?)
+    }
+
+    private func webURL(_ element: AXUIElement, depth: Int) -> String? {
+        guard depth > 0, let role: String = attr(element, kAXRoleAttribute) else { return nil }
+        if role == "AXWebArea" { return locator(element) }
+        guard ["AXWindow", "AXGroup", "AXScrollArea", "AXSplitGroup", "AXTabGroup"].contains(role) else { return nil }
+        let children: [AXUIElement] = attr(element, kAXChildrenAttribute) ?? []
+        return children.prefix(16).lazy.compactMap { self.webURL($0, depth: depth - 1) }.first
+    }
+
+    private func matchesFixture(_ window: AXUIElement) -> Bool {
+        if bundleID == "com.apple.Safari" {
+            func matchesURL(_ url: String?) -> Bool { url == fixtureTarget || url == fixtureTarget + "/" }
+            return matchesURL(document(window)) || matchesURL(webURL(window, depth: 10))
         }
-        let title: String = attr(window, kAXTitleAttribute) ?? ""
-        return title == marker
+        if let doc = document(window) ?? locator(window), canonicalDocumentPath(doc) == fixtureTarget { return true }
+        guard bundleID == "com.apple.finder", let proxy: AXUIElement = attr(window, "AXProxy"),
+              let url = locator(proxy) else { return false }
+        return canonicalDocumentPath(url) == fixtureTarget
     }
 
     private func claim() throws -> [String: Any] {
-        if claimedWindowID != 0 { return ["claimed": true] }
+        if ownedKey != nil { return ["claimed": true] }
         guard let before, !bundleID.isEmpty else { throw refused("fixture window was not prepared") }
-        let excluded = before.map(\.window)
+        let metadata = try WindowIdentity.list(.optionAll)
         let windows = try windows(bundleID)
-        if bundleID == textEdit && windows.contains(where: { !matches($0) }) {
+        let new = windows.compactMap { window -> (AXUIElement, WindowIdentity)? in
+            guard let key = WindowIdentity.Key(window), before[key] == nil,
+                  let identity = WindowIdentity.resolve(key, in: metadata), identity.layer == 0 else { return nil }
+            return (window, identity)
+        }
+        if bundleID == textEdit && windows.contains(where: { !matchesFixture($0) }) {
             throw refused("isolated TextEdit opened a non-fixture window; not sending input")
         }
-        claimed = try claimNewWindow(windows, excluding: excluded, isSame: CFEqual, matches: matches)
-        if let claimed {
-            // Resolve the exact AX element; never substitute a different window with similar geometry.
-            typealias Resolve = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError.RawValue
-            guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow") else {
-                throw refused("macOS does not expose an AX capture window identifier")
+        let candidates = new.filter { matchesFixture($0.0) }
+        guard candidates.count <= 1 else { throw refused("ambiguous fixture window") }
+        if let (window, identity) = candidates.first {
+            claimed = window
+            ownedKey = identity.key
+            claimFrame = identity.bounds
+            if (try? scope()) == nil {
+                try guardSafety()
+                NSRunningApplication(processIdentifier: identity.key.pid)?.activate()
+                _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
             }
-            var id: CGWindowID = 0
-            guard unsafeBitCast(symbol, to: Resolve.self)(claimed, &id) == 0, id != 0 else {
-                throw refused("could not resolve the claimed AX window identifier")
-            }
-            claimFrame = (try? scope().1) ?? .null
-            claimedWindowID = id
             return ["claimed": true]
         }
-        let newWindows = windows.filter { window in !excluded.contains { CFEqual($0, window) } }
-        let observed = newWindows.filter { (attr($0, kAXTitleAttribute) as String?) == marker }.map { window in
-            guard let value = document(window) else { return "<missing>" }
-            guard let path = canonicalDocumentPath(value), !documentRoot.isEmpty,
-                  path.hasPrefix(URL(fileURLWithPath: documentRoot).deletingLastPathComponent().path + "/") else {
-                return "<outside fixture>"
-            }
-            return value
-        }
-        return ["claimed": false, "new_windows": newWindows.count, "fixture_documents": observed,
+        return ["claimed": false, "new_windows": new.count,
                 "finished_launching": (try process(bundleID))?.isFinishedLaunching as Any? ?? NSNull()]
     }
 
-    private func tabs(_ item: AXUIElement, depth: Int) -> [String] {
-        guard depth > 0, let role: String = attr(item, kAXRoleAttribute) else { return [] }
-        if role == "AXRadioButton" || role == "AXTab" {
-            let title: String = attr(item, kAXTitleAttribute) ?? ""
-            let url: URL? = attr(item, kAXURLAttribute)
-            return [title, url?.absoluteString ?? ""]
-        }
-        guard ["AXWindow", "AXGroup", "AXTabGroup"].contains(role) else { return [] }
-        let children: [AXUIElement] = attr(item, kAXChildrenAttribute) ?? []
-        return children.flatMap { tabs($0, depth: depth - 1) }
-    }
-
-    private func snapshot(_ windows: [AXUIElement]) throws -> [Snapshot] {
-        try windows.map { window in
-            guard let title: String = attr(window, kAXTitleAttribute) else { throw refused("could not read window title for safety check") }
-            let document: String = attr(window, kAXDocumentAttribute) ?? ""
-            let tabState = bundleID == "com.apple.Safari" ? tabs(window, depth: 5) : []
-            return Snapshot(window: window, fingerprint: [title, document] + tabState)
-        }
-    }
-
-    private func existingTextEditWindows() throws -> [Int: [String]] {
-        let pids = Set(NSRunningApplication.runningApplications(withBundleIdentifier: textEdit)
-            .filter { $0.processIdentifier != ownedTextEdit?.processIdentifier }.map { Int($0.processIdentifier) })
-        guard let rows = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] else {
-            throw refused("could not read existing TextEdit window metadata")
-        }
-        var snapshot: [Int: [String]] = [:]
-        for row in rows {
-            guard let pid = row[kCGWindowOwnerPID as String] as? Int, pids.contains(pid),
-                  row[kCGWindowLayer as String] as? Int == 0,
-                  let id = row[kCGWindowNumber as String] as? Int else { continue }
-            snapshot[id] = [String(pid), row[kCGWindowName as String] as? String ?? ""]
-        }
-        return snapshot
+    private func snapshot(excluding: WindowIdentity.Key? = nil) throws -> [WindowIdentity.Key: WindowIdentity] {
+        let pids = Set(NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            .filter { $0.processIdentifier != ownedTextEdit?.processIdentifier }.map(\.processIdentifier))
+        return WindowIdentity.snapshot(try WindowIdentity.list(.optionAll), pids: pids, excluding: excluding)
     }
 
     private func launchTextEdit(_ target: String) throws -> [String: Any] {
-        guard !documentRoot.isEmpty, canonicalDocumentPath(target) == documentRoot,
+        guard canonicalDocumentPath(target) == fixtureTarget,
               let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: textEdit) else {
             throw refused("invalid isolated TextEdit fixture target")
         }
@@ -185,19 +156,13 @@ final class EvalWindow {
 
     private func verify(excludingClaim: Bool) throws -> String {
         guard let before else { return "not_checked" }
-        if bundleID == textEdit {
-            return try existingTextEditWindows() == textEditBefore ? "unchanged" : "changed"
-        }
-        let windows = try windows(bundleID).filter { window in
-            !(excludingClaim && (claimed.map { CFEqual($0, window) } ?? false))
-        }
-        let after = try snapshot(windows)
-        return sameWindowState(before.map { ($0.window, $0.fingerprint) },
-                               after.map { ($0.window, $0.fingerprint) }, sameID: CFEqual) ? "unchanged" : "changed"
+        return try snapshot(excluding: excludingClaim ? ownedKey : nil) == before ? "unchanged" : "changed"
     }
 
     private func launch(_ target: String) throws -> [String: Any] {
-        guard before != nil else { throw refused("window launch was not prepared") }
+        guard before != nil, (bundleID == "com.apple.Safari" ? target : canonicalDocumentPath(target)) == fixtureTarget else {
+            throw refused("window launch target differs from the prepared fixture")
+        }
         guard try verify(excludingClaim: false) == "unchanged" else { return ["window_check": "changed"] }
         if bundleID == textEdit { return try launchTextEdit(target) }
         guard ["com.apple.Safari", "com.apple.finder"].contains(bundleID) else { throw refused("unsupported fixture app") }
@@ -205,7 +170,7 @@ final class EvalWindow {
         let permission = AEDeterminePermissionToAutomateTarget(address.aeDesc, typeWildCard, typeWildCard, false)
         if permission != noErr {
             if before?.isEmpty == true {
-                return try windows(bundleID).isEmpty ? ["launch": "open"] : ["window_check": "changed"]
+                return try snapshot().isEmpty ? ["launch": "open"] : ["window_check": "changed"]
             }
             let app = bundleID == "com.apple.Safari" ? "Safari" : "Finder"
             return ["skip": "\(app) automation not granted and user \(app) windows open (OSStatus \(permission))"]
@@ -251,9 +216,9 @@ final class EvalWindow {
 
     func scope(point: CGPoint? = nil) throws -> (pid_t, CGRect, CGRect) {
         try guardSafety()
-        guard let window = claimed, matches(window),
+        guard let window = claimed, let ownedKey, WindowIdentity.Key(window) == ownedKey,
               let app = try application(bundleID),
-              let focused: AXUIElement = attr(app, kAXFocusedWindowAttribute), CFEqual(window, focused),
+              let focused: AXUIElement = attr(app, kAXFocusedWindowAttribute), WindowIdentity.Key(focused) == ownedKey,
               frontmostBundleID() == bundleID, sheets(window).isEmpty else {
             throw refused("claimed window is not frontmost or has a dialog")
         }
@@ -275,26 +240,19 @@ final class EvalWindow {
             throw HelperError.actionRefused("point outside claimed window content")
         }
         if let point {
-            var hit: AXUIElement?
-            let system = AXUIElementCreateSystemWide()
-            AXUIElementSetMessagingTimeout(system, 0.5)
-            guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success,
-                  let hit, CFEqual(hit, window) || (attr(hit, kAXWindowAttribute) as AXUIElement?)
-                      .map({ CFEqual($0, window) }) == true else { throw refused("point is covered by another window") }
+            try WindowIdentity.requireTop(ownedKey, at: point, in: WindowIdentity.list(.optionOnScreenOnly), indicatorPID: getpid())
         }
         return (pid, frame, content)
     }
 
     func captureScope() throws -> (pid_t, CGRect, CGRect) {
         let (pid, axFrame, target) = try scope()
-        let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, claimedWindowID) as? [[String: Any]]
-        guard let row = rows?.first(where: { ($0[kCGWindowNumber as String] as? UInt32) == claimedWindowID }),
-              row[kCGWindowOwnerPID as String] as? Int32 == pid,
-              row[kCGWindowLayer as String] as? Int == 0,
-              let bounds = row[kCGWindowBounds as String] as? NSDictionary,
-              let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary) else {
+        guard let ownedKey, ownedKey.pid == pid,
+              let current = WindowIdentity.resolve(ownedKey, in: try WindowIdentity.list(.optionOnScreenOnly)),
+              current.layer == 0 else {
             throw refused("pinned capture window ID is not visible for the claimed process")
         }
+        let frame = current.bounds
         guard frame == axFrame else {
             throw refused("pinned capture bounds differ: claim=\(claimFrame), AX now=\(axFrame), CG now=\(frame)")
         }
@@ -348,10 +306,12 @@ final class EvalWindow {
             return true
         }
         guard let window = claimed else { return true }
-        if try windows(bundleID).contains(where: { CFEqual($0, window) }) {
+        guard let ownedKey else { throw refused("cleanup has no claimed window identity") }
+        if WindowIdentity.resolve(ownedKey, in: try WindowIdentity.list(.optionAll)) != nil {
+            guard WindowIdentity.Key(window) == ownedKey else { throw refused("cleanup AX window identity changed") }
             try close(window)
         }
-        let closed = try !windows(bundleID).contains(where: { CFEqual($0, window) })
+        let closed = WindowIdentity.resolve(ownedKey, in: try WindowIdentity.list(.optionAll)) == nil
         if closed { claimed = nil }
         return closed
     }
@@ -370,7 +330,7 @@ final class EvalWindow {
         switch op {
         case "confine_close":
             let closed = try cleanup()
-            if closed { claimedWindowID = 0; claimFrame = .null }
+            if closed { ownedKey = nil; claimFrame = .null }
             return ["closed": closed]
         case "confine_verify":
             let status = try verify(excludingClaim: req["exclude_claim"] as? Bool == true)
@@ -381,25 +341,18 @@ final class EvalWindow {
             return try launch(target)
         case "confine_prepare":
             guard claimed == nil, ownedTextEdit == nil, let bundle = req["bundle"] as? String,
-                  let title = req["marker"] as? String, !title.isEmpty,
-                  let root = req["document_root"] as? String,
+                  let target = req["fixture_target"] as? String, !target.isEmpty,
                   let shortcuts = req["keys"] as? [String], let texts = req["texts"] as? [String],
                   let offsets = req["inset"] as? [Int], offsets.count == 2, offsets.allSatisfy({ $0 >= 0 })
             else { throw refused("invalid window confinement request") }
             bundleID = bundle
-            marker = title
-            documentRoot = root.isEmpty ? "" : URL(fileURLWithPath: root).standardizedFileURL.resolvingSymlinksInPath().path
+            fixtureTarget = bundle == "com.apple.Safari" ? target : canonicalDocumentPath(target) ?? ""
             keys = Set(shortcuts)
             allowedText = Set(texts)
             inset = CGPoint(x: offsets[0], y: offsets[1])
-            if bundle == textEdit {
-                textEditBefore = try existingTextEditWindows()
-                before = []
-            } else {
-                before = try snapshot(windows(bundleID))
-            }
-            // LaunchServices may reuse a Safari or Finder window instead of opening a new one.
-            if req["require_no_windows"] as? Bool == true && (bundle == textEdit ? !textEditBefore.isEmpty : before?.isEmpty == false) {
+            before = try snapshot()
+            // LaunchServices may reuse an existing Safari or Finder window.
+            if req["require_no_windows"] as? Bool == true && before?.isEmpty == false {
                 return ["has_windows": true]
             }
             return ["has_windows": false]
@@ -410,23 +363,6 @@ final class EvalWindow {
             }
         default: throw refused("unknown window confinement operation")
         }
-    }
-}
-
-func claimNewWindow<Window>(
-    _ windows: [Window], excluding before: [Window],
-    isSame: (Window, Window) -> Bool, matches: (Window) -> Bool
-) throws -> Window? {
-    let candidates = windows.filter { window in
-        !before.contains(where: { isSame($0, window) }) && matches(window)
-    }
-    guard candidates.count <= 1 else { throw HelperError.notPermitted("ambiguous fixture window") }
-    return candidates.first
-}
-
-func sameWindowState<ID>(_ before: [(ID, [String])], _ after: [(ID, [String])], sameID: (ID, ID) -> Bool) -> Bool {
-    before.count == after.count && before.allSatisfy { id, values in
-        after.contains { sameID(id, $0.0) && values == $0.1 }
     }
 }
 

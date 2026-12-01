@@ -902,15 +902,34 @@ func selfTestConfinement() throws {
           canonicalDocumentPath("https://example.test/doc.txt") == nil else {
         throw HelperError.internalError("fixture path canonicalization failed")
     }
-    let snapshot = [(1, ["title", "url"]), (2, ["other"])]
-    guard sameWindowState(snapshot, Array(snapshot.reversed()), sameID: ==),
-          !sameWindowState(snapshot, [(1, ["title", "different-url"]), (2, ["other"])], sameID: ==),
-          !sameWindowState(snapshot, [(3, ["title", "url"]), (2, ["other"])], sameID: ==) else {
-        throw HelperError.internalError("window snapshot missed an identity or content change")
+    func row(_ pid: Int, _ id: Int, _ title: String? = nil) -> WindowIdentity {
+        var fields: [String: Any] = [
+            kCGWindowOwnerPID as String: pid, kCGWindowNumber as String: id, kCGWindowLayer as String: 0,
+            kCGWindowBounds as String: CGRect(x: 0, y: 0, width: 200, height: 200).dictionaryRepresentation,
+        ]
+        fields[kCGWindowName as String] = title
+        return WindowIdentity(fields)!
     }
-    let candidate = try claimNewWindow([1, 2], excluding: [1], isSame: ==, matches: { _ in true })
-    let existing = try claimNewWindow([1], excluding: [1], isSame: ==, matches: { _ in true })
-    guard candidate == 2, existing == nil else { throw HelperError.internalError("claimed an existing window") }
+    let claimed = row(1, 2, "fixture")
+    let cases: [(String, [WindowIdentity], Bool, Bool)] = [
+        ("claimed", [claimed], true, true),
+        ("title changed", [row(1, 2, "next page")], true, true),
+        ("untitled", [row(1, 2)], true, true),
+        ("gone", [], false, false),
+        ("foreign on top", [row(2, 3), claimed], true, false),
+        ("same pid second window", [row(1, 3), claimed], false, false),
+        ("own indicator", [row(3, 4), claimed], true, true),
+    ]
+    let snapshot = WindowIdentity.snapshot([claimed], pids: [1])
+    for (name, windows, same, actionable) in cases {
+        let unchanged = WindowIdentity.snapshot(windows, pids: [1]) == snapshot
+        let resolved = WindowIdentity.resolve(claimed.key, in: windows) != nil
+        let canAct = (try? WindowIdentity.requireTop(claimed.key, at: CGPoint(x: 50, y: 50),
+                                                     in: windows, indicatorPID: 3)) != nil
+        guard unchanged == same, resolved == (name != "gone"), canAct == actionable else {
+            throw HelperError.internalError("window identity table failed: \(name)")
+        }
+    }
     var frontmost = "com.apple.TextEdit"
     var posts = 0
     let gate = EventGate(killed: Flag(), validation: { _ in

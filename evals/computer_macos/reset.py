@@ -83,16 +83,10 @@ class Desktop(MacBackend):
         return state
 
     async def open_window(self, task: Task, folder: Path, url: str) -> str:
-        if task.app == SAFARI:
-            marker, target = f"Zeta fixture {url.rstrip('/').rsplit('/', 1)[1]}", url
-        elif task.app == TEXTEDIT:
-            marker, target = task.document, str(folder / task.document)
-        else:
-            marker, target = folder.name, str(folder)
+        target = url if task.app == SAFARI else str(folder / task.document) if task.document else str(folder)
         self.refused_shortcuts.clear()
         prepared = await self._call(
-            "confine_prepare", bundle=task.app, marker=marker,
-            document_root=str(folder / task.document) if task.document else "",
+            "confine_prepare", bundle=task.app, fixture_target=target,
             require_no_windows=self.require_no_windows,
             keys=sorted(_KEYS[task.app]), texts=list(task.typing), inset=_INSET[task.app],
         )
@@ -128,8 +122,6 @@ class Desktop(MacBackend):
                     if "new_windows" in claim:
                         diagnostics = f"no matching AX window; new windows={claim['new_windows']}"
                         diagnostics += f"; isFinishedLaunching={claim['finished_launching']}"
-                        if claim["fixture_documents"]:
-                            diagnostics += f"; fixture title AXDocument={claim['fixture_documents']!r}"
                     if (code := claim.get("ax_error")) is not None and code != last_ax_error:
                         print(f"waiting for {task.app} fixture window (AX error {code})", flush=True)
                         last_ax_error = code
@@ -138,7 +130,7 @@ class Desktop(MacBackend):
             detail = f"; last AX error {last_ax_error}" if last_ax_error is not None else ""
             if launch_detail:
                 detail += f"; {launch_detail}"
-            raise TaskSafetyStop(f"could not claim the opened fixture window by its unique marker ({diagnostics}{detail})") from exc
+            raise TaskSafetyStop(f"could not claim the opened fixture window by its identity and fixture location ({diagnostics}{detail})") from exc
 
     async def close_window(self) -> None:
         if not self._started:
