@@ -11,6 +11,7 @@ from .backend import (
     AccessibilitySnapshot,
     Button,
     ComputerError,
+    ElementAction,
     ScreenFrame,
     ScreenState,
 )
@@ -47,6 +48,9 @@ class FakeBackend:
     frontmost_bundle_id: str | None = "com.example.app"
     snapshot: AccessibilitySnapshot = field(default_factory=lambda: AccessibilitySnapshot(()))
     actions: list[tuple] = field(default_factory=list)
+    killed: bool = False
+    _element_ids: set[str] = field(default_factory=set, init=False)
+    _observed_bundle: str | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
         if self.image is None:
@@ -65,46 +69,69 @@ class FakeBackend:
         )
 
     async def ax_snapshot(self, frontmost_bundle_id: str) -> AccessibilitySnapshot:
+        self._check_ax_guards()
+        self._element_ids.clear()
         self.actions.append(("ax_snapshot", frontmost_bundle_id))
         if self.frontmost_bundle_id != frontmost_bundle_id:
             raise ComputerError("not_permitted", "frontmost app changed; observe again")
-        generation = uuid4().hex
+        generation = str(uuid4())
         nodes = [dict(node, id=f"{generation}:{i}") for i, node in enumerate(self.snapshot.nodes, 1)]
+        self._observed_bundle = frontmost_bundle_id
+        self._element_ids.update(node["id"] for node in nodes if "AXSecureTextField" not in (node["role"], node.get("subrole")))
         return AccessibilitySnapshot(nodes, self.snapshot.partial, self.snapshot.has_window)
 
+    def _check_ax_guards(self) -> None:
+        if self.killed:
+            raise ComputerError("killed", "kill switch engaged")
+        if self.locked or self.secure_input:
+            code = "locked" if self.locked else "secure_input"
+            raise ComputerError(code, code)
+
+    async def element_action(
+        self, action: ElementAction, element_id: str, frontmost_bundle_id: str, text: str | None = None,
+    ) -> None:
+        self._check_ax_guards()
+        if not self.frontmost_bundle_id == frontmost_bundle_id == self._observed_bundle or element_id not in self._element_ids:
+            raise ComputerError("stale_element", "stale element id; take a fresh observation with observe")
+        self._input((action, element_id, text))
+
+    def _input(self, action: tuple) -> None:
+        self._element_ids.clear()
+        self.actions.append(action)
+
     async def move(self, x: int, y: int) -> None:
-        self.actions.append(("move", x, y))
+        self._input(("move", x, y))
         self.cursor = (x, y)
 
     async def click(self, x: int | None, y: int | None, button: Button, count: int, modifiers: tuple[str, ...] = ()) -> None:
         if x is None or y is None:
             x, y = self.cursor
-        self.actions.append(("click", x, y, button, count) if not modifiers else ("click", x, y, button, count, modifiers))
+        self._input(("click", x, y, button, count) if not modifiers else ("click", x, y, button, count, modifiers))
         self.cursor = (x, y)
 
     async def mouse_down(self, x: int, y: int, button: Button) -> None:
-        self.actions.append(("mouse_down", x, y, button))
+        self._input(("mouse_down", x, y, button))
         self.cursor = (x, y)
 
     async def mouse_up(self, x: int, y: int, button: Button) -> None:
-        self.actions.append(("mouse_up", x, y, button))
+        self._input(("mouse_up", x, y, button))
         self.cursor = (x, y)
 
     async def drag(self, path: Sequence[tuple[int, int]]) -> None:
-        self.actions.append(("drag", list(path)))
+        self._input(("drag", list(path)))
         if path:
             self.cursor = tuple(path[-1])
 
     async def type_text(self, text: str) -> None:
-        self.actions.append(("type_text", text))
+        self._input(("type_text", text))
 
     async def key(self, combo: str, repeat: int = 1, hold: bool = False, release: bool = False) -> None:
-        self.actions.append(("key", combo) if (repeat, hold, release) == (1, False, False) else ("key", combo, repeat, hold, release))
+        self._input(("key", combo) if (repeat, hold, release) == (1, False, False) else ("key", combo, repeat, hold, release))
 
     async def scroll(self, x: int | None, y: int | None, dx: int, dy: int, modifiers: tuple[str, ...] = ()) -> None:
         if x is None or y is None:
             x, y = self.cursor
-        self.actions.append(("scroll", x, y, dx, dy) if not modifiers else ("scroll", x, y, dx, dy, modifiers))
+        self._input(("scroll", x, y, dx, dy) if not modifiers else ("scroll", x, y, dx, dy, modifiers))
         self.cursor = (x, y)
 
     async def cursor_position(self) -> tuple[int, int]:

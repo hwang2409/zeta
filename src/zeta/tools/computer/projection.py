@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import NotRequired, TypedDict
 
-from .observation import MAX_AX_NODES
+from .backend import ELEMENT_ACTIONS
+from .observation import MAX_AX_NODES, valid_element_id
 
 CONTROL_STATES = frozenset({"active", "idle", "denied", "killed"})
 KILL_SHORTCUT = "ctrl+opt+cmd+esc"
@@ -21,6 +22,7 @@ class ComputerProjection(TypedDict):
     frontmost_bundle_id: NotRequired[str]
     ax_elements: NotRequired[int]
     ax_partial: NotRequired[bool]
+    element_id: NotRequired[str]
 
 
 def _optional_text(value: object, limit: int) -> str | None:
@@ -68,4 +70,7 @@ def computer_state(
     if not running and action == "observe" and type(count) is int and 0 <= count <= MAX_AX_NODES and type(partial) is bool:
         projected["ax_elements"] = count
         projected["ax_partial"] = partial
+    element_id = args.get("element_id")
+    if action in ELEMENT_ACTIONS and isinstance(element_id, str) and valid_element_id(element_id):
+        projected["element_id"] = element_id
     return projected

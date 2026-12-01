@@ -19,6 +19,7 @@ from ...protocol.types import (
     is_passive_harness_message,
     is_visible_harness_notice,
 )
+from ...tools.computer.backend import ELEMENT_ACTIONS
 from ...tools.computer.projection import computer_state
 from .. import event_contract
 from ..protocol import MAX_FRAME_BYTES, MAX_REQUEST_ID_BYTES, FrameCodec, bounded
@@ -460,6 +461,12 @@ def _project_tool_call_arguments(
     arguments = call.get("arguments", {})
     if not fidelity:
         return {"arguments": {}}
+    computer = computer_state(call.get("name"), arguments, running=False)
+    if computer is not None and computer["action"] in ELEMENT_ACTIONS:
+        public_args = {"action": computer["action"]}
+        if element_id := computer.get("element_id"):
+            public_args["element_id"] = element_id
+        return {"arguments": public_args, "arguments_truncated": arguments != public_args}
     projected, truncated = event_contract.project_tool_value(arguments)
     return {"arguments": projected, "arguments_truncated": truncated}
 

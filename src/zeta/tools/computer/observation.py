@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 
 from .backend import AccessibilitySnapshot
 from .scaling import ScreenGeometry
@@ -11,6 +12,11 @@ from .scaling import ScreenGeometry
 MAX_AX_NODES = 300
 _MAX_TEXT = 10_000
 _HEADER_RESERVE = 120
+_ELEMENT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:[1-9][0-9]{0,2}")
+
+
+def valid_element_id(value: object) -> bool:
+    return isinstance(value, str) and len(value) <= 40 and _ELEMENT_ID.fullmatch(value) is not None
 
 
 def _image_bounds(geometry: ScreenGeometry, bounds: list[float]) -> str:

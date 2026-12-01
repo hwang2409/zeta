@@ -20,6 +20,7 @@ enum HelperError: Error {
     case secureInput
     case notPermitted(String)
     case killed
+    case staleElement
     case badRequest(String)
     case internalError(String)
 
@@ -29,6 +30,7 @@ enum HelperError: Error {
         case .secureInput: return "secure_input"
         case .notPermitted: return "not_permitted"
         case .killed: return "killed"
+        case .staleElement: return "stale_element"
         case .badRequest: return "bad_request"
         case .internalError: return "internal"
         }
@@ -40,6 +42,7 @@ enum HelperError: Error {
         case .secureInput: return "secure input is enabled"
         case .notPermitted(let m): return m
         case .killed: return "kill switch engaged; restart the helper"
+        case .staleElement: return "stale element id; take a fresh observation with observe"
         case .badRequest(let m): return m
         case .internalError(let m): return m
         }
@@ -493,6 +496,11 @@ func guardInput() throws {
     if !AXIsProcessTrusted() { throw HelperError.notPermitted("Accessibility permission is required") }
 }
 
+func guardCoordinateInput() throws {
+    try guardInput()
+    invalidateAXGeneration()
+}
+
 func handle(_ op: String, _ req: [String: Any]) throws -> [String: Any] {
     switch op {
     case "hello":
@@ -526,28 +534,31 @@ func handle(_ op: String, _ req: [String: Any]) throws -> [String: Any] {
         ]
     case "ax_snapshot":
         return try accessibilitySnapshot(req)
+    case "ax_action":
+        try accessibilityAction(req)
+        return [:]
     case "move":
-        try guardInput()
+        try guardCoordinateInput()
         try moveMouse(try pointArg(req))
         return [:]
     case "click":
-        try guardInput()
+        try guardCoordinateInput()
         let button = (req["button"] as? String) ?? "left"
         let count = (req["count"] as? Int) ?? 1
         try click(try pointArg(req), button: button, count: count, flags: modifierFlags(req["modifiers"]))
         return [:]
     case "mouse_down":
-        try guardInput()
+        try guardCoordinateInput()
         let b = try mouseButton((req["button"] as? String) ?? "left")
         try postMouse(b.down, try pointArg(req), b.button)
         return [:]
     case "mouse_up":
-        try guardInput()
+        try guardCoordinateInput()
         let b = try mouseButton((req["button"] as? String) ?? "left")
         try postMouse(b.up, try pointArg(req), b.button)
         return [:]
     case "drag":
-        try guardInput()
+        try guardCoordinateInput()
         guard let raw = req["path"] as? [[Any]] else {
             throw HelperError.badRequest("drag needs path:[[x,y],...]")
         }
@@ -563,14 +574,14 @@ func handle(_ op: String, _ req: [String: Any]) throws -> [String: Any] {
         try drag(path)
         return [:]
     case "type":
-        try guardInput()
+        try guardCoordinateInput()
         guard let text = req["text"] as? String else {
             throw HelperError.badRequest("type needs text")
         }
         try typeText(text)
         return [:]
     case "key":
-        try guardInput()
+        try guardCoordinateInput()
         guard let combo = req["combo"] as? String else {
             throw HelperError.badRequest("key needs combo")
         }
@@ -581,7 +592,7 @@ func handle(_ op: String, _ req: [String: Any]) throws -> [String: Any] {
         try keyCombo(combo, repeatCount: repeatCount, hold: hold, release: release)
         return [:]
     case "scroll":
-        try guardInput()
+        try guardCoordinateInput()
         try scroll(at: try pointArg(req), dx: try intArg(req, "dx"), dy: try intArg(req, "dy"), flags: modifierFlags(req["modifiers"]))
         return [:]
     default:

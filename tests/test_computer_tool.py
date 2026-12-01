@@ -21,6 +21,7 @@ from zeta.config.settings import (
     load_settings,
     resolve,
 )
+from zeta.core.approval import ApprovalPolicy
 from zeta.core.retention.computer import ComputerScreenshotRetention
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import Message, MessageRole, ToolCall
@@ -289,7 +290,7 @@ async def test_schema_actions_have_one_reachable_handler(tmp_path: Path) -> None
     accepted_actions = [arguments["action"] for arguments, _expected in _ACTION_CASES]
     assert schema_actions == list(computer_module._ACTION_HANDLERS)
     assert len(schema_actions) == len(set(schema_actions))
-    assert set(accepted_actions) == set(schema_actions)
+    assert {*accepted_actions, "press", "focus", "set_value"} == set(schema_actions)
     assert all(callable(spec.handler) for spec in computer_module._ACTION_HANDLERS.values())
 
 
@@ -719,3 +720,52 @@ async def test_observe_does_not_disclose_snapshot_when_guard_refuses(tmp_path: P
     assert not any(op[0] == "screenshot" for op in backend.actions)
     if guard in {"not_allowed", "secure_input", "locked"}:
         assert backend.actions == [("state",)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ("press", "focus", "set_value"))
+async def test_element_action_uses_current_snapshot_once(tmp_path: Path, action: str) -> None:
+    backend = FakeBackend(snapshot=AccessibilitySnapshot([{"id": "", "role": "AXTextField"}]))
+    args = {"text": ""} if action == "set_value" else {}
+    async with _computer_registry(tmp_path, backend=backend) as registry:
+        observation = await registry.execute(ToolCall("obs", "computer", {"action": "observe"}))
+        element_id = observation["content"][-1]["text"].splitlines()[1].split()[0]
+        call = ToolCall("element", "computer", {"action": action, "element_id": element_id, **args})
+        rejected = await registry.execute(ToolCall("ambiguous", "computer", {**call.arguments, "coordinate": [1, 2]}))
+        result = await registry.execute(call)
+        replay = await registry.execute(call)
+    assert rejected["isError"] and "separate coordinate" in rejected["content"][0]["text"]
+    assert not result["isError"] and any(block["type"] == "image" for block in result["content"])
+    assert replay["isError"] and "take a fresh observation" in replay["content"][0]["text"]
+    assert backend.actions.count((action, element_id, args.get("text"))) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guard", ["next_snapshot", "coordinate_input", "different_app", "locked", "secure_input", "killed", "not_allowed", "denied_approval"])
+async def test_element_action_refuses_stale_or_guarded_target(tmp_path: Path, guard: str) -> None:
+    backend = FakeBackend(snapshot=AccessibilitySnapshot([{"id": "", "role": "AXButton"}]))
+    with ConversationStore(tmp_path / "sessions") as store:
+        async with _computer_registry(tmp_path, backend=backend) as registry:
+            observe = ToolCall("obs", "computer", {"action": "observe"})
+            observation = await registry.execute(observe)
+            element_id = observation["content"][-1]["text"].splitlines()[1].split()[0]
+            if guard == "next_snapshot":
+                await registry.execute(observe)
+            elif guard == "coordinate_input":
+                await registry.execute(ToolCall("move", "computer", {"action": "mouse_move", "coordinate": [1, 1]}))
+            elif guard == "different_app":
+                backend.frontmost_bundle_id = "com.example.other"
+            elif guard == "not_allowed":
+                registry.computer_config = ComputerUseConfig(enabled=True)
+            elif guard == "denied_approval":
+                registry.set_approval_policy(ApprovalPolicy(always_deny={"computer(press)"}, default="allow", store=store))
+            else:
+                setattr(backend, guard, True)
+            result = await registry.execute(ToolCall("press", "computer", {"action": "press", "element_id": element_id}))
+    assert result["isError"]
+    text = result["content"][0]["text"].lower()
+    if guard in {"next_snapshot", "coordinate_input", "different_app"}:
+        assert "stale element id" in text and "take a fresh observation" in text
+    elif guard == "denied_approval":
+        assert "denied" in text
+    assert not any(op[0] == "press" for op in backend.actions)

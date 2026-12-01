@@ -10,8 +10,10 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, NotRequired, Protocol, TypedDict
+from typing import Literal, NotRequired, Protocol, TypedDict, get_args
 
+ElementAction = Literal["press", "focus", "set_value"]
+ELEMENT_ACTIONS = frozenset(get_args(ElementAction))
 Button = Literal["left", "right", "middle"]
 Modifiers = tuple[str, ...]
 
@@ -76,6 +78,10 @@ class ComputerBackend(Protocol):
     async def screenshot(self, display: int | None = None) -> ScreenFrame: ...
 
     async def ax_snapshot(self, frontmost_bundle_id: str) -> AccessibilitySnapshot: ...
+
+    async def element_action(
+        self, action: ElementAction, element_id: str, frontmost_bundle_id: str, text: str | None = None,
+    ) -> None: ...
 
     async def move(self, x: int, y: int) -> None: ...
 

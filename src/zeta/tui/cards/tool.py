@@ -136,6 +136,9 @@ def computer_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     if "ax_elements" in state:
         label = f"AX: {state['ax_elements']} elements"
         parts.append(f"{label} (partial)" if state.get("ax_partial") else label)
+    if element_id := state.get("element_id"):
+        generation, index = element_id.split(":")
+        parts.append(f"element {generation[:8]}:{index}")
     shortcut = state.get("kill_switch")
     if shortcut:
         parts.append(f"kill {shortcut}")

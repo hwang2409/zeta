@@ -223,10 +223,13 @@ def _computer_event_state(
 
 def _computer_tool_call(event: StreamEvent, state: ComputerProjection) -> dict[str, object]:
     assert event.tool_call is not None
+    arguments = {"action": state["action"]}
+    if element_id := state.get("element_id"):
+        arguments["element_id"] = element_id
     return {
         "id": event.tool_call.id,
         "name": event.tool_call.name,
-        "arguments": {"action": state["action"]},
+        "arguments": arguments,
     }
 
 
