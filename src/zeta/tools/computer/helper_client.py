@@ -7,7 +7,7 @@ as :class:`HelperError` with the protocol ``code`` (``locked``, ``secure_input``
 ``not_permitted``, ``killed``, ``bad_request``, ``internal``). A slow or crashed helper raises
 :class:`HelperTimeout` or :class:`HelperProtocolError` instead of hanging.
 
-The real ``MacBackend`` (added once slice 1 lands) wraps this client; the client itself knows
+``MacBackend`` wraps this client; the client itself knows
 nothing about the ``ComputerBackend`` protocol so it stays small and directly testable against a
 fake helper process.
 """
@@ -15,18 +15,82 @@ fake helper process.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import selectors
+import signal
 import subprocess
 import threading
 import time
-from typing import Self
+from typing import BinaryIO, Self
 
 DEFAULT_TIMEOUT = 10.0
 _READ_CHUNK = 65536
+_STDERR_LIMIT = 4096
+_logger = logging.getLogger(__name__)
 
 
-class HelperError(Exception):
+class _Stderr:
+    """Drain continuously, retaining only a tail."""
+
+    def __init__(self, pipe: BinaryIO) -> None:
+        self._pipe = pipe
+        self._fd = pipe.fileno()
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._tail = b""
+        os.set_blocking(self._fd, False)
+        self._reader = threading.Thread(target=self._read, name="computer-helper-stderr", daemon=True)
+        self._reader.start()
+
+    def _drain(self) -> bool:
+        with self._lock:
+            try:
+                chunk = os.read(self._fd, _READ_CHUNK)
+            except BlockingIOError:
+                return True
+            if not chunk:
+                return False
+            self._tail = (self._tail + chunk)[-_STDERR_LIMIT:]
+            return True
+
+    def _read(self) -> None:
+        with selectors.DefaultSelector() as sel:
+            sel.register(self._fd, selectors.EVENT_READ)
+            while not self._stop.is_set():
+                if sel.select(0.1) and not self._drain():
+                    break
+
+    def log_tail(self) -> str:
+        self._drain()
+        with self._lock:
+            decoded = self._tail.decode("utf-8", errors="replace")
+        tail = "".join(c for c in decoded if c.isprintable() or c in "\n\t").strip()
+        if tail:
+            _logger.warning("computer helper stderr: %r", tail)
+        return tail
+
+    def close(self) -> None:
+        self._stop.set()
+        self._reader.join()
+        try:
+            self.log_tail()
+        finally:
+            self._pipe.close()
+
+
+class _HelperFailure(Exception):
+    stderr_tail = ""
+
+    def __str__(self) -> str:
+        message = super().__str__()
+        return self.with_stderr(message)
+
+    def with_stderr(self, message: str) -> str:
+        return f"{message}\nHelper stderr (tail):\n{self.stderr_tail}" if self.stderr_tail else message
+
+
+class HelperError(_HelperFailure):
     """The helper returned ``ok: false``. ``code`` is the protocol error code."""
 
     def __init__(self, code: str, message: str) -> None:
@@ -35,11 +99,11 @@ class HelperError(Exception):
         super().__init__(f"{code}: {message}")
 
 
-class HelperTimeout(Exception):
+class HelperTimeout(_HelperFailure):
     """The helper did not answer a request within the timeout."""
 
 
-class HelperProtocolError(Exception):
+class HelperProtocolError(_HelperFailure):
     """The helper closed early or emitted output that is not a valid response line."""
 
 
@@ -55,6 +119,7 @@ class HelperClient:
         self._proc: subprocess.Popen[bytes] | None = None
         self._sel: selectors.BaseSelector | None = None
         self._buf = b""
+        self._stderr: _Stderr | None = None
 
     # lifecycle -----------------------------------------------------------------
 
@@ -65,8 +130,10 @@ class HelperClient:
             self._argv,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
         )
+        assert self._proc.stderr is not None
+        self._stderr = _Stderr(self._proc.stderr)
         self._sel = selectors.DefaultSelector()
         self._sel.register(self._proc.stdout, selectors.EVENT_READ)
 
@@ -92,6 +159,12 @@ class HelperClient:
         if self._sel is not None:
             self._sel.close()
             self._sel = None
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if self._stderr is not None:
+            self._stderr.close()
+            self._stderr = None
+        self._buf = b""
         self._proc = None
 
     def __enter__(self) -> Self:
@@ -116,8 +189,11 @@ class HelperClient:
             self._next_id += 1
             self._write({"id": request_id, "op": op, **args}, deadline)
             return self._parse_response(self._read_line(deadline), request_id)
-        except HelperTimeout:
-            self._kill()
+        except _HelperFailure as exc:
+            if isinstance(exc, HelperTimeout):
+                self.kill()
+            if self._stderr is not None:
+                exc.stderr_tail = self._stderr.log_tail()
             raise
         finally:
             self._lock.release()
@@ -127,18 +203,18 @@ class HelperClient:
         try:
             response = json.loads(line)
         except json.JSONDecodeError as exc:
-            raise HelperProtocolError(f"invalid response line: {line!r}") from exc
+            raise HelperProtocolError("invalid helper response JSON") from exc
         if not isinstance(response, dict):
-            raise HelperProtocolError(f"response not an object: {line!r}")
+            raise HelperProtocolError("helper response is not an object")
         if type(response.get("id")) is not int or response["id"] != request_id:
-            raise HelperProtocolError(f"response id does not match request: {line!r}")
+            raise HelperProtocolError("helper response id does not match request")
         if type(response.get("ok")) is not bool:
-            raise HelperProtocolError(f"response ok is not boolean: {line!r}")
+            raise HelperProtocolError("helper response ok is not boolean")
         if not response["ok"]:
             error = response.get("error")
             if (not isinstance(error, dict) or not isinstance(error.get("code"), str)
                     or not isinstance(error.get("message"), str)):
-                raise HelperProtocolError(f"invalid error response: {line!r}")
+                raise HelperProtocolError("invalid helper error response")
             raise HelperError(error["code"], error["message"])
         return {k: v for k, v in response.items() if k not in ("id", "ok")}
 
@@ -155,12 +231,16 @@ class HelperClient:
         try:
             proc.wait(timeout=2.0)
         except subprocess.TimeoutExpired:
-            self._kill()
+            self.kill()
 
-    def _kill(self) -> None:
+    def kill(self) -> None:
+        """Send SIGKILL without waiting for the helper or the request lock."""
+        self.signal(signal.SIGKILL)
+
+    def signal(self, signum: signal.Signals) -> None:
         proc = self._proc
-        if proc is not None and proc.poll() is None:
-            proc.kill()
+        if proc is not None:
+            proc.send_signal(signum)
 
     # framing -------------------------------------------------------------------
 

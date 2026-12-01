@@ -58,24 +58,65 @@ def make_mac_backend(config: ComputerUseConfig | None = None) -> MacBackend | No
     return MacBackend([str(path)])
 
 
+def _missing_grants(reply: dict) -> list[str]:
+    grants = {
+        "screen_recording": "Screen & System Audio Recording",
+        "accessibility": "Accessibility",
+    }
+    if any(type(reply.get(key)) is not bool for key in grants):
+        raise HelperProtocolError("invalid permission flags in helper hello")
+    return [name for key, name in grants.items() if not reply[key]]
+
+
 class MacBackend:
     """Implements :class:`ComputerBackend` by talking to the Swift helper."""
 
-    def __init__(self, argv: list[str]) -> None:
+    def __init__(self, argv: list[str], *, preserve_on_cancel: bool = False) -> None:
         self._client = HelperClient(argv)
-        self._started = False
+        self._preserve_on_cancel = preserve_on_cancel
+        self._binary = Path(argv[0]).resolve()
+        self._spawn: asyncio.Task[None] | None = None
+        self._hello: dict | None = None
+        self._kill_switch_available: bool | None = None
         self._start_lock = asyncio.Lock()
         self._cleanup_task: asyncio.Task[None] | None = None
 
+    async def _preflight(self) -> dict:
+        async with self._start_lock:
+            if self._cleanup_task is not None and not self._cleanup_task.done():
+                await asyncio.shield(self._cleanup_task)
+            if self._hello is None:
+                if self._spawn is None:
+                    self._spawn = asyncio.create_task(asyncio.to_thread(self._client.start))
+                await asyncio.shield(self._spawn)
+                reply = await asyncio.to_thread(self._client.request, "hello")
+                missing = _missing_grants(reply)
+                self._kill_switch_available = reply.get("kill_switch") is True
+                if missing:
+                    settings = "; ".join(f"System Settings > Privacy & Security > {name}" for name in missing)
+                    raise ComputerError(
+                        "not_permitted",
+                        f"Grant {', '.join(missing)} to {self._binary} in {settings}. "
+                        "A rebuilt helper may need you to re-toggle its grant. "
+                        "If macOS attributes the helper to its launcher, grant it to the launcher instead.",
+                        show_in_receipt=True,
+                    )
+                self._hello = reply
+            return self._hello
+
+    @property
+    def kill_switch_available(self) -> bool | None:
+        return self._kill_switch_available
+
     async def _call(self, op: str, **args: object) -> dict:
-        if not self._started:
-            async with self._start_lock:
-                if not self._started:
-                    await asyncio.to_thread(self._client.start)
-                    self._started = True
         try:
+            hello = await self._preflight()
+            if op == "hello":
+                return hello
             return await asyncio.to_thread(self._client.request, op, **args)
         except asyncio.CancelledError:
+            if self._preserve_on_cancel:
+                raise
             cleanup = self._cleanup_task
             if cleanup is None or cleanup.done():
                 cleanup = asyncio.create_task(self._cleanup())
@@ -90,13 +131,17 @@ class MacBackend:
             await cleanup
             raise
         except HelperError as exc:
-            raise ComputerError(exc.code, exc.message) from exc
-        except (HelperTimeout, HelperProtocolError) as exc:
-            raise ComputerError("internal", str(exc)) from exc
+            raise ComputerError(
+                exc.code, exc.with_stderr(exc.message), show_in_receipt=bool(exc.stderr_tail),
+            ) from exc
+        except (HelperTimeout, HelperProtocolError, OSError) as exc:
+            raise ComputerError("internal", str(exc), show_in_receipt=True) from exc
 
     async def _cleanup(self) -> None:
         try:
             try:
+                if self._spawn is not None:
+                    await self._spawn
                 await asyncio.to_thread(self._client.cancel)
             except (OSError, RuntimeError, HelperError, HelperTimeout, HelperProtocolError) as exc:
                 _ = exc
@@ -105,7 +150,9 @@ class MacBackend:
             except (OSError, RuntimeError) as exc:
                 _ = exc
         finally:
-            self._started = False
+            self._spawn = None
+            self._hello = None
+            self._kill_switch_available = None
 
     async def screenshot(self, display: int | None = None) -> ScreenFrame:
         args = {} if display is None else {"display": display}
@@ -165,3 +212,6 @@ class MacBackend:
 
     def close(self) -> None:
         self._client.close()
+        self._spawn = None
+        self._hello = None
+        self._kill_switch_available = None

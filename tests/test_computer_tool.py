@@ -167,7 +167,7 @@ async def test_computer_exit_acceptance_table(tmp_path: Path, case: str, argumen
     assert result["structuredContent"]["computer"] == {
         "action": action,
         "control": control,
-        "kill_switch": "ctrl+opt+cmd+esc",
+        "kill_switch": "ctrl+opt+cmd+esc" if backend is not None else None,
         "frontmost_bundle_id": frontmost,
         "has_screenshot": bool(expected_actions) and case != "capture_failure" and expected_actions[-1][0] == "screenshot",
     }
@@ -199,7 +199,7 @@ async def test_schema_rejects_irrelevant_malformed_fields_before_desktop(
     assert result["structuredContent"]["computer"] == {
         "action": arguments["action"] if isinstance(arguments["action"], str) else "action",
         "control": "idle",
-        "kill_switch": "ctrl+opt+cmd+esc",
+        "kill_switch": None,
         "frontmost_bundle_id": None,
         "has_screenshot": False,
     }
@@ -421,20 +421,20 @@ async def test_screenshot_reaches_provider_payloads_as_image(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
-async def test_click_maps_through_downscaled_retina_frame(tmp_path: Path) -> None:
-    # A 2x retina display downscaled to the WXGA box; the physical/image ratio
-    # (2.0) and the point scale (2.0) cancel, so model coords land at origin+xy.
-    backend = FakeBackend(width=2560, height=1600, scale=2.0, origin_x=100, origin_y=50)
+async def test_click_maps_through_downscaled_retina_window_crop(tmp_path: Path) -> None:
+    # Crop at (300, 425) global points; the 3x image downscale and 2x
+    # backing-store scale do not cancel. Neither may be treated as identity.
+    backend = FakeBackend(width=2880, height=2400, scale=2.0, origin_x=300, origin_y=425)
     async with _computer_registry(tmp_path, backend=backend) as registry:
         await registry.execute(ToolCall("s", "computer", {"action": "screenshot"}))
         geometry = registry.computer_geometry
-        assert (geometry.image_width, geometry.image_height) == (1280, 800)
+        assert (geometry.image_width, geometry.image_height) == (960, 800)
         result = await registry.execute(
-            ToolCall("c", "computer", {"action": "left_click", "coordinate": [640, 400]})
+            ToolCall("c", "computer", {"action": "left_click", "coordinate": [240, 200]})
         )
 
     assert result["isError"] is False
-    assert ("click", 740, 450, "left", 1) in _ops(backend)
+    assert ("click", 660, 725, "left", 1) in _ops(backend)
 
 
 @pytest.mark.asyncio

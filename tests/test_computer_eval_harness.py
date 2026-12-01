@@ -2,516 +2,515 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import threading
 from pathlib import Path
+from urllib.request import ProxyHandler, build_opener
 
 import pytest
 
-from evals.computer_macos import run as computer_eval
-from evals.computer_macos.fixture import FixtureServer, trial_state
-from evals.computer_macos.reset import reset
+from evals.computer_macos.fixture import BROWSER, TASKS, grade_files, seed, serve
+from evals.computer_macos.results import SCHEMA, atomic_json, compare
 from evals.computer_macos.run import (
-    EXPECTED_MODEL,
-    EXPECTED_PROVIDER,
-    MacSafari,
-    SafariOwnership,
-    _cleanup_trial,
-    phase0,
-    pilot,
+    DEFAULT_MODEL,
+    DEFAULT_PROVIDER,
+    desktop_lock,
+    eval_home,
+    parser,
+    run_trial,
 )
-from tests.support.fake_backend import FakeBackend as ProviderBackend
-from tests.support.fake_backend import ScriptedTurn
+from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from zeta.protocol.types import TextContent, ToolCall
-from zeta.tools.computer.backend import ScreenFrame, ScreenState
-from zeta.tools.computer.fake import _solid_png
+from zeta.tools.computer.fake import FakeBackend as FakeComputer
 
 
-class ComputerBackend:
-    def __init__(self, url: str | None = None) -> None:
-        self.url = url
-        self.nonce = ""
-        self.closed = False
-        self.actions: list[str] = []
+def http(url, payload=None):
+    with build_opener(ProxyHandler({})).open(url, data=payload, timeout=3) as response:
+        return response.read()
 
-    async def screenshot(self, display=None):
-        self.actions.append("screenshot")
-        return ScreenFrame(_solid_png(1280, 800), "image/png", 1280, 800, 1.0, 0, 0)
 
-    async def state(self):
-        self.actions.append("state")
-        return ScreenState(False, False, "com.apple.Safari")
+def test_http_grader_requires_correct_page_sequence_and_exactly_one_submission():
+    with serve(TASKS["browser-navigate"]) as web:
+        http(web.url + "2", b"target=three")
+        assert web.grade() == "did not visit all fixture pages"
+        for suffix in ("", "1", "2"):
+            http(web.url + suffix)
+        assert web.grade() is None
+        http(web.url + "2", b"target=three")
+        assert "2 submissions" in web.grade()
+
+
+def test_file_grader_checks_names_contents_extras_and_symlinks(tmp_path):
+    task = TASKS["finder-move-two"]
+    folder = tmp_path / "files"
+    seed(folder, task)
+    assert "missing" in grade_files(folder, task)
+    (folder / "Reports").mkdir()
+    for name in ("north.txt", "south.txt"):
+        (folder / name).rename(folder / "Reports" / name)
+    assert grade_files(folder, task) is None
+    (folder / "index.txt").write_text("changed")
+    assert grade_files(folder, task) == "incorrect file contents: index.txt"
+    (folder / "index.txt").unlink()
+    (tmp_path / "other").write_text("index\n")
+    (folder / "index.txt").symlink_to(tmp_path / "other")
+    assert grade_files(folder, task) == "incorrect file type: index.txt"
+
+
+def test_lock_fails_fast_and_reuses_same_inode(tmp_path):
+    path = tmp_path / "desktop.lock"
+    with desktop_lock(path):
+        inode = path.stat().st_ino
+        with pytest.raises(RuntimeError, match="already held"), desktop_lock(path):
+            pytest.fail("the desktop lock allowed a second owner")
+    with desktop_lock(path):
+        assert path.stat().st_ino == inode
+
+
+def test_readme_commands_parse_and_comparison_handles_partial_results(tmp_path):
+    commands = (Path(__file__).parents[1] / "evals/computer_macos/README.md").read_text().splitlines()
+    for command in commands:
+        prefix = "uv run python -m evals.computer_macos.run "
+        if command.startswith(prefix):
+            import shlex
+
+            parser().parse_args(shlex.split(command.removeprefix(prefix)))
+    base, head = tmp_path / "base.json", tmp_path / "head.json"
+    trial = {"task": "browser-click", "trial": 1, "success": False, "wall_seconds": 3, "screenshots": 2,
+                 "actions": {"left_click": 1}, "input_tokens": None, "output_tokens": None}
+    atomic_json(base, {"schema": SCHEMA, "trials": [trial]})
+    atomic_json(head, {"schema": SCHEMA, "trials": [dict(trial, success=True, input_tokens=55, output_tokens=5)]})
+    table = compare(base, head)
+    assert "| browser-click | 0/1 (0%) → 1/1 (100%) | 3.0 → 3.0 | 1 → 1 | 2 → 2 | — → 60 |" in table
+    original = head.read_text()
+    with pytest.raises(ValueError, match="Out of range"):
+        atomic_json(head, {"bad": float("nan")})
+    assert head.read_text() == original
+    atomic_json(head, {"schema": SCHEMA, "trials": [trial, trial]})
+    with pytest.raises(ValueError, match="duplicate trial"):
+        compare(base, head)
+    head.write_text("truncated")
+    with pytest.raises(json.JSONDecodeError):
+        compare(base, head)
+
+
+class ScriptedProvider(FakeBackend):
+    provider = DEFAULT_PROVIDER
+    model = DEFAULT_MODEL
+
+
+class Desktop(FakeComputer):
+    folder = None
+    url = ""
+    closed = False
+    stopped = False
+    forced = False
+
+    async def preflight(self):
+        pass
+
+    async def open_window(self, task, folder, url):
+        self.folder, self.url = folder, url
+        await asyncio.to_thread(http, url)
+
+    async def close_window(self):
+        assert self.folder.exists()
+        self.closed = True
+
+    async def verify_windows(self):
+        return "unchanged"
+
+    def stop_input(self):
+        self.stopped = True
+
+    def force_stop(self):
+        self.forced = True
 
     async def click(self, x, y, button, count):
-        self.actions.append("click")
-        import urllib.request
-        payload = json.dumps({"nonce": self.nonce, "x": x, "y": y, "viewport": [1280, 800], "device_pixel_ratio": 1}).encode()
-        request = urllib.request.Request(self.url + "/event", data=payload, method="POST", headers={"content-type": "application/json"})
-        response = await asyncio.to_thread(urllib.request.urlopen, request)
-        response.close()
-
-    async def cursor_position(self):
-        return (0, 0)
-
-    def close(self):
-        self.closed = True
+        await super().click(x, y, button, count)
+        await asyncio.to_thread(http, self.url, b"target=confirm")
 
 
-class FixtureHandle:
-    def __init__(self, state_dir: Path, trial: int) -> None:
-        self.server = FixtureServer(("127.0.0.1", 0), state_dir, trial)
-        self.url = f"http://127.0.0.1:{self.server.server_port}"
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-        trial_state(state_dir, trial)
-        self.closed = False
-
-    async def close_and_verify(self) -> bool:
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=5)
-        self.closed = True
-        return not self.thread.is_alive()
-
-
-class Browser:
-    def __init__(self):
-        self.before = {"frontmost": "com.apple.Safari", "tabs": [{"wid": "1", "tid": "1", "u": "about:blank"}]}
-        self.after = dict(self.before)
-        self.cleaned = False
-        self.open_tokens = []
-        self.cleanup_tokens = []
-
-    async def open_owned(self, url):
-        self.after = {"frontmost": "com.apple.Safari", "tabs": [*self.before["tabs"], {"wid": "2", "tid": "2", "u": url}]}
-        token = SafariOwnership("2", "2")
-        self.open_tokens.append(token)
-        return token
-
-    async def cleanup_owned(self, ownership):
-        self.cleaned = True
-        self.cleanup_tokens.append(ownership)
-        self.after = self.before
-        return {"owned_browser_state_removed": True, "owned_window_missing": False, "owned_window_tabs_changed": False, "close_failed": False, "other_app_frontmost": False, "errors": []}
-
-
-def provider(x: int = 301, y: int = 201) -> ProviderBackend:
-    return ProviderBackend([
-        ScriptedTurn(tool_calls=[ToolCall("shot", "computer", {"action": "screenshot"})]),
-        ScriptedTurn(tool_calls=[ToolCall("click", "computer", {"action": "left_click", "coordinate": [x + 1, y + 1]})]),
-        ScriptedTurn(content=[TextContent("done")]),
-        ScriptedTurn(content=[TextContent("done")]),
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_trial_drives_real_loop_and_resets_on_success_or_cancel(tmp_path, cancel):
+    provider = ScriptedProvider([
+        ScriptedTurn(tool_calls=[ToolCall("shot", "computer", {"action": "screenshot"})],
+                     usage={"input_tokens": 100, "output_tokens": 20}),
+        ScriptedTurn(tool_calls=[ToolCall("click", "computer", {"action": "left_click", "coordinate": [60, 60]})]),
+        ScriptedTurn(content=[TextContent("done")], delay=4 if cancel else 0),
     ])
-
-
-@pytest.mark.asyncio
-async def test_phase0_has_exact_capture_counts_and_no_input(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    backend = ComputerBackend()
-    monkeypatch.setenv("ZETA_HOME", str(tmp_path / "old"))
-    result = await phase0(tmp_path, backend)
-    assert len(result["events"]) == 120
-    assert result["input_events"] == []
+    backend = Desktop(frontmost_bundle_id=BROWSER)
+    workspace = tmp_path / "trial"
+    workspace.mkdir()
+    rows = []
+    with eval_home(tmp_path) as home:
+        operation = run_trial("browser-click", 1, provider, backend, workspace, home, rows)
+        if cancel:
+            loop = asyncio.get_running_loop()
+            current = asyncio.current_task()
+            assert current is not None
+            interrupt = loop.call_later(0.4, current.cancel)
+            try:
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(operation, 10)
+            finally:
+                interrupt.cancel()
+            assert rows[0]["failure_reason"] == "cancelled"
+        else:
+            row = await asyncio.wait_for(operation, 10)
+            assert row["success"], row["failure_reason"]
+            assert row["steps"] == 3
+            assert row["screenshots"] == 2
+            assert row["actions"] == {"screenshot": 1, "left_click": 1}
+            assert row["input_tokens"] >= 100
+            assert row["output_tokens"] == 20
+            assert row["estimated_cost_usd"] > 0
+            assert [schema["name"] for schema in provider.calls[0][1]] == ["computer"]
+    assert rows[0]["fixture_requests"] == [
+        {"method": "GET", "path": "/", "fields": {}},
+        {"method": "POST", "path": "/", "fields": {"target": ["confirm"]}},
+    ]
     assert backend.closed
+    assert not backend.folder.exists()
+    assert backend.stopped is cancel
+    with pytest.raises(OSError):
+        http(backend.url)
 
 
 @pytest.mark.asyncio
-async def test_phase0_restores_environment_when_artifact_write_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("ZETA_HOME", str(tmp_path / "outer-home"))
-    monkeypatch.delenv("ZETA_ACCOUNT_HOME", raising=False)
-    before = dict(os.environ)
+@pytest.mark.parametrize(("locked", "secure_input", "frontmost", "missing", "reason"), [
+    (False, False, BROWSER, None, None),
+    (True, False, BROWSER, None, "screen is locked"),
+    (False, True, BROWSER, None, "secure input is active"),
+    (False, False, "com.apple.UserNotificationCenter", None, "system dialog is frontmost"),
+    (False, True, "com.apple.SecurityAgent", None, "system dialog is frontmost"),
+    (False, False, "com.apple.CoreServicesUIAgent", None, "system dialog is frontmost"),
+    (False, False, BROWSER, "screen_recording", "Grant Screen & System Audio Recording"),
+    (False, False, BROWSER, "accessibility", "invalid permission flags"),
+    (False, False, BROWSER, "kill_switch", "kill_switch"),
+])
+async def test_preflight_only_checks_hello_and_state(monkeypatch, locked, secure_input, frontmost, missing, reason):
+    from evals.computer_macos.reset import Desktop as GuardedDesktop
+    from evals.computer_macos.reset import UnsafeDesktop
+    from zeta.tools.computer.helper_client import HelperClient
 
-    class FailingBackend:
-        async def screenshot(self):
-            raise OSError("artifact write failed")
+    ops = []
 
-        def close(self):
-            return None
+    def call(_client, op, **_args):
+        ops.append(op)
+        if op == "hello":
+            hello = {"accessibility": True, "screen_recording": True, "kill_switch": True}
+            if missing == "screen_recording":
+                hello[missing] = False
+            elif missing is not None:
+                del hello[missing]
+            return hello
+        assert op == "state", f"unexpected preflight operation: {op}"
+        return {"locked": locked, "secure_input": secure_input, "frontmost_bundle_id": frontmost}
 
-    with pytest.raises(OSError, match="artifact write failed"):
-        await phase0(tmp_path, FailingBackend())
-    assert dict(os.environ) == before
-
-
-@pytest.mark.asyncio
-async def test_fake_provider_crosses_public_loop_three_trials_and_cleans_each_trial(tmp_path: Path) -> None:
-    backends: list[ComputerBackend] = []
-    fixtures: list[FixtureHandle] = []
-    browsers: list[Browser] = []
-
-    def make_fixture(state_dir, trial):
-        fixture = FixtureHandle(state_dir, trial)
-        fixtures.append(fixture)
-        return fixture
-
-    def make_backend(_trial):
-        backend = ComputerBackend()
-        backend.nonce = ""
-        backends.append(backend)
-        return backend
-
-    def make_provider(trial):
-        target = trial_state(tmp_path / "fixture", trial)["target"]
-        adapter = provider(target["x"], target["y"])
-        adapter.provider = EXPECTED_PROVIDER
-        adapter.model = EXPECTED_MODEL
-        return adapter
-
-    result = await pilot(tmp_path, provider_factory=make_provider, backend_factory=make_backend, fixture_factory=make_fixture, browser_factory=lambda: browsers.append(Browser()) or browsers[-1])
-    assert result["status"] == "complete"
-    assert len(result["trials"]) == 3
-    assert all(row["grade"]["pass"] for row in result["trials"])
-    assert all(row["provider"] == EXPECTED_PROVIDER and row["model"] == EXPECTED_MODEL for row in result["trials"])
-    assert all(backend.actions.count("click") == 1 for backend in backends)
-    assert all(backend.closed for backend in backends)
-    assert all(fixture.closed for fixture in fixtures)
-    assert all(browser.cleaned for browser in browsers)
-    assert all(browser.cleanup_tokens == browser.open_tokens for browser in browsers)
-    artifact = json.loads((tmp_path / "pilot.json").read_text())
-    assert artifact["cleanup"]["disposable_home_removed"]
-    assert artifact["cleanup"]["owned_browser_state_removed"]
-    assert artifact["cleanup"]["owned_browser_state_removed"]
+    monkeypatch.setattr(HelperClient, "start", lambda _client: None)
+    monkeypatch.setattr(HelperClient, "request", call)
+    desktop = GuardedDesktop(["unused-helper"])
+    if reason is None:
+        await desktop.preflight()
+    else:
+        with pytest.raises(UnsafeDesktop, match=reason):
+            await desktop.preflight()
+    assert ops == (["hello"] if missing else ["hello", "state"])
 
 
 @pytest.mark.asyncio
-async def test_provider_failure_writes_terminal_truth_and_cleanup(tmp_path: Path) -> None:
-    fixture = FixtureHandle(tmp_path / "fixture", 1)
-    backend = ComputerBackend()
+@pytest.mark.parametrize("stalls", ["helper", "runtime"])
+async def test_trial_abort_has_one_cleanup_budget(monkeypatch, tmp_path, stalls):
+    from evals.computer_macos import run
+    from zeta.runtime.loop import AgentLoop
 
-    def failing(_trial):
-        adapter = ProviderBackend([])
-        adapter.provider = EXPECTED_PROVIDER
-        adapter.model = EXPECTED_MODEL
-        async def complete(*args, **kwargs):
-            raise RuntimeError("provider failed")
-            yield
-        adapter.complete = complete
-        return adapter
+    blocked = asyncio.Event()
+    backend = Desktop(frontmost_bundle_id=BROWSER)
+    if stalls == "runtime":
+        real_close = AgentLoop.close
+        reaped = asyncio.Event()
 
-    with pytest.raises(RuntimeError):
-        await pilot(tmp_path, provider_factory=failing, backend_factory=lambda _trial: backend, fixture_factory=lambda *_: fixture, browser_factory=lambda: Browser())
-    artifact = json.loads((tmp_path / "pilot.json").read_text())
-    assert artifact["status"] == "failed"
-    assert artifact["cleanup"]["disposable_home_removed"]
-    assert backend.closed and fixture.closed
+        async def close(loop):
+            blocked.set()
+            try:
+                await asyncio.wait_for(asyncio.Event().wait(), 10)
+            finally:
+                await real_close(loop)
+                reaped.set()
+        monkeypatch.setattr(AgentLoop, "close", close)
+    else:
+        async def close_window():
+            blocked.set()
+            await asyncio.wait_for(asyncio.Event().wait(), 10)
+        monkeypatch.setattr(backend, "close_window", close_window)
+    monkeypatch.setattr(run, "CLEANUP_SECONDS", 0.2)
+    workspace = tmp_path / "trial"
+    workspace.mkdir()
+    rows = []
+    provider = ScriptedProvider([ScriptedTurn(content=[TextContent("done")])])
+    with eval_home(tmp_path) as home:
+        task = asyncio.create_task(run_trial("browser-click", 1, provider, backend, workspace, home, rows))
+        try:
+            await asyncio.wait_for(blocked.wait(), 10)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 10)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 10)
+    if stalls == "runtime":
+        await asyncio.wait_for(reaped.wait(), 10)
+    assert backend.forced
+    assert rows[0]["success"] is False
+    assert rows[0]["failure_reason"] == "cancelled"
+    assert "exceeded cleanup budget" in rows[0]["cleanup_error"]
+    assert not backend.folder.exists()
 
 
-def test_prepare_home_restores_set_and_unset_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from evals.computer_macos.run import prepare_home
+@pytest.mark.asyncio
+async def test_host_finder_skips_without_starting_helper(monkeypatch, tmp_path):
+    from evals.computer_macos.reset import Desktop, SkipTask
+    from zeta.tools.computer.helper_client import HelperClient
 
-    monkeypatch.setenv("ZETA_HOME", str(tmp_path / "outer-home"))
-    monkeypatch.delenv("ZETA_ACCOUNT_HOME", raising=False)
-    before = dict(os.environ)
+    def unexpected_start(_client):
+        pytest.fail("a host Finder trial must not start window setup")
+
+    monkeypatch.setattr(HelperClient, "start", unexpected_start)
+    desktop = Desktop(["unused-helper"])
+    with pytest.raises(SkipTask, match="^finder runs only in a VM target$"):
+        await desktop.open_window(TASKS["finder-folder"], tmp_path, "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strict", [False, True])
+async def test_existing_windows_flag_and_post_launch_snapshot(monkeypatch, tmp_path, strict):
+    from evals.computer_macos.reset import Desktop as GuardedDesktop
+    from evals.computer_macos.reset import SkipTask, UnsafeDesktop
+    from zeta.tools.computer.helper_client import HelperClient
+
+    commands = []
+
+    def request(_client, op, **args):
+        commands.append(op)
+        if op == "hello":
+            return dict.fromkeys(("screen_recording", "accessibility", "kill_switch"), True)
+        if op == "confine_prepare":
+            return {"has_windows": args.get("require_no_windows", False)}
+        if op == "confine_launch":
+            return {"launch": "isolated-textedit"}
+        if op == "confine_claim":
+            return {"claimed": True}
+        assert op == "confine_verify"
+        return {"window_check": "changed"}
+
+    monkeypatch.setattr(HelperClient, "start", lambda _client: None)
+    monkeypatch.setattr(HelperClient, "request", request)
+    desktop = GuardedDesktop(["unused-helper"], require_no_windows=strict)
+    with pytest.raises(SkipTask if strict else UnsafeDesktop, match="close your" if strict else "windows changed"):
+        await desktop.open_window(TASKS["textedit-fill"], tmp_path, "")
+    assert commands == [
+        "hello", "confine_prepare",
+        *([] if strict else ["confine_launch", "confine_claim", "confine_verify"]),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refuse_claim", [None, "claim", "registration"])
+async def test_browser_claim_and_cleanup_use_only_the_child(monkeypatch, tmp_path, refuse_claim):
+    from evals.computer_macos.reset import Desktop as GuardedDesktop
+    from evals.computer_macos.reset import TaskSafetyStop
+    from zeta.tools.computer.helper_client import HelperClient, HelperError
+
+    events = []
+    url = "http://127.0.0.1:12345/fixture/"
+
+    class Child:
+        pid = 31415
+        returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            events.append("terminate child")
+            self.returncode = -15
+
+        kill = terminate
+
+        def wait(self, *, timeout):
+            assert timeout == 1
+            assert self.returncode is not None
+
+    child = Child()
+
+    def launch(argv, **_kwargs):
+        assert argv[0] == str(tmp_path / "browser")
+        assert argv[1] == f"--user-data-dir={tmp_path / 'chrome-profile'}"
+        assert {"--no-first-run", "--no-default-browser-check"}.issubset(argv)
+        assert [arg for arg in argv[1:] if not arg.startswith("--")] == [url]
+        events.append("launch child")
+        return child
+
+    def request(_client, op, **args):
+        events.append(op)
+        if op == "hello":
+            return dict.fromkeys(("screen_recording", "accessibility", "kill_switch"), True)
+        if op == "state":
+            return {"locked": False, "secure_input": False, "frontmost_bundle_id": BROWSER}
+        if op == "confine_prepare":
+            assert args["bundle"] == BROWSER and args["fixture_target"] == url
+            return {"has_windows": False}
+        if op == "confine_launch":
+            return {"launch": "isolated-browser"}
+        if op == "confine_claim":
+            assert args == {"pid": child.pid}
+            if refuse_claim:
+                raise HelperError("not_permitted", "fixture window not owned")
+            return {"claimed": True}
+        if op == "confine_close":
+            assert args == {"pid": child.pid}
+            assert child.poll() is None
+            if refuse_claim == "registration":
+                return {"closed": False, "browser_registration_refused": True}
+            child.terminate()
+            return {"closed": True}
+        assert op == "confine_verify"
+        return {"window_check": "unchanged"}
+
+    monkeypatch.setenv("ZETA_EVAL_BROWSER", str(tmp_path / "browser"))
+    monkeypatch.setattr("evals.computer_macos.reset.subprocess.Popen", launch)
+    monkeypatch.setattr(HelperClient, "start", lambda _client: None)
+    monkeypatch.setattr(HelperClient, "request", request)
+    desktop = GuardedDesktop(["unused-helper"])
+    task = TASKS["browser-click"]
     try:
-        with prepare_home(tmp_path) as home:
-            assert os.environ["ZETA_HOME"] == str(home)
-            assert os.environ["ZETA_ACCOUNT_HOME"] == str(Path.home() / ".zeta")
-            raise OSError("artifact write failed")
-    except OSError as exc:
-        assert str(exc) == "artifact write failed"
-    except TypeError:
-        pytest.fail("prepare_home must be an exception-safe environment context manager")
-    assert dict(os.environ) == before
-
-    monkeypatch.setenv("ZETA_ACCOUNT_HOME", str(tmp_path / "outer-account"))
-    before = dict(os.environ)
-    with pytest.raises(OSError, match="artifact write failed"), prepare_home(tmp_path):
-        assert os.environ["ZETA_HOME"] == str(tmp_path / "zeta-home")
-        assert os.environ["ZETA_ACCOUNT_HOME"] == str(Path.home() / ".zeta")
-        raise OSError("artifact write failed")
-    assert dict(os.environ) == before
-
+        if refuse_claim:
+            with pytest.raises(TaskSafetyStop, match="fixture window not owned"):
+                await desktop.open_window(task, tmp_path / "fixture", url)
+        else:
+            assert await desktop.open_window(task, tmp_path / "fixture", url) == "isolated-browser"
+    finally:
+        await desktop.close_window()
+    assert events == [
+        "hello", "confine_prepare", "confine_launch", "state", "launch child", "confine_claim",
+        *([] if refuse_claim else ["confine_verify"]), "confine_close", "terminate child",
+    ]
+    assert await desktop.verify_windows() == "unchanged"
+    assert desktop.browser_terminated_pid == (child.pid if refuse_claim == "registration" else None)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("outcome", "fact"),
-    [
-        ("closed", "owned_browser_state_removed"),
-        ("owned_window_missing", "owned_window_missing"),
-        ("owned_window_tabs_changed", "owned_window_tabs_changed"),
-        (RuntimeError("close failed"), "close_failed"),
-    ],
-)
-async def test_safari_cleanup_production_path(outcome, fact, monkeypatch):
-    token = SafariOwnership("42", "99")
-    scripts = []
+async def test_capture_safety_stop_resets_and_next_trial_preflights(tmp_path):
+    from evals.computer_macos.reset import TaskSafetyStop
 
-    async def fake_osascript(source):
-        scripts.append(source)
-        if len(scripts) == 1:
-            return "true\tcom.apple.Safari\n"
-        if isinstance(outcome, Exception):
-            raise outcome
-        return outcome + "\n"
+    class CaptureOnce(Desktop):
+        unsafe = None
+        preflights = 0
 
-    # test-contract: seam replaces the subprocess boundary; no live Safari is allowed.
-    monkeypatch.setattr(MacSafari, "_osascript", staticmethod(fake_osascript))
-    result = await MacSafari().cleanup_owned(token)
-    assert result[fact]
-    assert result["owned_browser_state_removed"] is (fact == "owned_browser_state_removed")
-    assert result["errors"] == (["close failed"] if fact == "close_failed" else [])
-    assert len(scripts) == 2
-    assert 'tell application "Safari"' not in scripts[0]
+        async def preflight(self):
+            assert self.unsafe is None
+            self.preflights += 1
 
+        async def screenshot(self, display=None):
+            if self.preflights == 1:
+                self.unsafe = TaskSafetyStop("capture window identity lost")
+                raise self.unsafe
+            return await super().screenshot(display)
 
-@pytest.mark.asyncio
-async def test_safari_cleanup_preserves_a_user_tab_added_before_close(monkeypatch):
-    windows = {42: [99]}
-
-    async def fake_osascript(source):
-        if 'tell application "System Events"' in source:
-            return "true\tcom.apple.Safari\n"
-        if "close " not in source:
-            return f"42\t{','.join(map(str, windows[42]))}\n"
-        # A user opens a tab between the preceding call and the call that can close.
-        windows[42].append(100)
-        before_close = source.partition("close ")[0]
-        if 'then return "owned_window_tabs_changed"' in before_close and windows[42] != [99]:
-            return "owned_window_tabs_changed\n"
-        del windows[42]
-        return "closed\n"
-
-    # test-contract: seam models Safari at the subprocess boundary.
-    monkeypatch.setattr(MacSafari, "_osascript", staticmethod(fake_osascript))
-    result = await MacSafari().cleanup_owned(SafariOwnership("42", "99"))
-    # test-contract: seam checks the retained window and user tab in the Safari model.
-    assert windows.get(42) == [99, 100]
-    assert result["owned_window_tabs_changed"]
-    assert not result["owned_browser_state_removed"]
+    backend = CaptureOnce(frontmost_bundle_id=BROWSER)
+    workspace = tmp_path / "trial"
+    workspace.mkdir()
+    rows = []
+    with eval_home(tmp_path) as home:
+        for trial in (1, 2):
+            provider = ScriptedProvider([
+                ScriptedTurn(tool_calls=[ToolCall("shot", "computer", {"action": "screenshot"})]),
+                ScriptedTurn(tool_calls=[ToolCall("click", "computer", {"action": "left_click", "coordinate": [60, 60]})]),
+                ScriptedTurn(content=[TextContent("done")]),
+            ])
+            await asyncio.wait_for(run_trial("browser-click", trial, provider, backend, workspace, home, rows), 10)
+            assert not backend.folder.exists()
+    assert rows[0]["failure_reason"] == "capture window identity lost"
+    assert rows[0]["window_check"] == "unchanged"
+    assert rows[1]["success"]
+    assert backend.preflights == 2
 
 
 @pytest.mark.asyncio
-async def test_cleanup_trial_preserves_browser_and_backend_errors(monkeypatch):
-    async def fake_osascript(source):
-        if 'tell application "System Events"' in source:
-            return "true\tcom.apple.Safari\n"
-        if "close " in source:
-            raise RuntimeError("Safari close failed")
-        return "42\t99\n"
+async def test_cancel_during_chrome_spawn_reaps_late_child(monkeypatch, tmp_path):
+    from evals.computer_macos.reset import Desktop as GuardedDesktop
 
-    class Backend:
-        def close(self):
-            raise RuntimeError("backend close failed")
+    entered, release, reaped = threading.Event(), threading.Event(), threading.Event()
+    launch_threads = []
+    killed = []
+    coordinator = threading.get_ident()
 
-    # test-contract: seam exercises real browser and trial cleanup with no live Safari.
-    monkeypatch.setattr(MacSafari, "_osascript", staticmethod(fake_osascript))
-    evidence = await _cleanup_trial(Backend(), None, MacSafari(), SafariOwnership("42", "99"))
-    # test-contract: seam checks ordered cleanup evidence on both revisions.
-    assert evidence.get("errors", [evidence.get("error")]) == ["Safari close failed", "backend close failed"]
-    assert evidence["close_failed"]
-
-
-@pytest.mark.asyncio
-async def test_safari_not_running_is_reported_without_targeting_safari(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[str] = []
-    fake_model = {"safari_targeted": False}
-
-    async def fake_osascript(source: str) -> str:
-        calls.append(source)
-        if len(calls) > 1:
-            fake_model["safari_targeted"] = True
-        return "false\tcom.apple.Terminal\n"
-
-    # test-contract: seam replaces the subprocess boundary; no live Safari is allowed.
-    monkeypatch.setattr(MacSafari, "_osascript", staticmethod(fake_osascript))
-    result = await MacSafari().cleanup_owned(SafariOwnership("42", "99"))
-    assert result["owned_window_missing"]
-    assert not result["owned_browser_state_removed"]
-    assert len(calls) == 1
-    assert not fake_model["safari_targeted"]
-
-
-@pytest.mark.asyncio
-async def test_cleanup_trial_preserves_browser_close_error() -> None:
-    class BrowserWithCloseError:
-        async def cleanup_owned(self, ownership):
-            return {
-                "owned_browser_state_removed": False,
-                "owned_window_missing": False,
-                "owned_window_tabs_changed": False,
-                "close_failed": True,
-                "other_app_frontmost": False,
-                "errors": ["close failed"],
-            }
-
-    class Backend:
-        closed = False
-
-        def close(self):
-            self.closed = True
-
-    evidence = await _cleanup_trial(Backend(), None, BrowserWithCloseError(), object())
-    assert evidence["errors"] == ["close failed"]
-    assert evidence["close_failed"]
-
-
-@pytest.mark.asyncio
-async def test_timeout_persists_false_terminal_cleanup_evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    class HangingProcess:
-        def __init__(self) -> None:
-            self.returncode = None
-            self.killed = False
-            self.waited = False
-            self.released = asyncio.Event()
-
-        async def communicate(self):
-            await asyncio.wait_for(self.released.wait(), 10)
-            return b"", b""
+    class Child:
+        pid = 31415
 
         def kill(self):
-            self.killed = True
-            self.returncode = -9
-            self.released.set()
+            killed.append(self.pid)
 
-        async def wait(self):
-            self.waited = True
+        def wait(self, *, timeout):
+            assert timeout == 1
+            reaped.set()
 
-    process = HangingProcess()
+    def popen(*_args, **_kwargs):
+        launch_threads.append(threading.get_ident())
+        entered.set()
+        assert release.wait(timeout=10)
+        return Child()
 
-    async def create(*args, **kwargs):
-        return process
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
-    safari = MacSafari()
-
-    class ProductionBrowser:
-        async def open_owned(self, url):
-            return SafariOwnership("42", "99")
-
-        async def cleanup_owned(self, ownership):
-            return await safari.cleanup_owned(ownership)
-
-    fixture = FixtureHandle(tmp_path / "fixture", 1)
-    backend = ComputerBackend()
-    target = trial_state(tmp_path / "fixture", 1)["target"]
-    adapter = provider(target["x"], target["y"])
-    adapter.provider = EXPECTED_PROVIDER
-    adapter.model = EXPECTED_MODEL
-    trial_timeout = asyncio.timeout(None)
-    grade_trial = computer_eval.grade_trial
-
-    def grade_then_expire(state):
-        grade = grade_trial(state)
-        # Make cancellation due just as trial cleanup starts.
-        trial_timeout.reschedule(asyncio.get_running_loop().time())
-        return grade
-
-    # test-contract: seam controls when the trial deadline expires.
-    monkeypatch.setattr(computer_eval, "grade_trial", grade_then_expire)
-
-    def timeout_factory(seconds):
-        return trial_timeout if seconds == computer_eval.TRIAL_DEADLINE else asyncio.timeout(seconds)
-
-    with pytest.raises(TimeoutError):
-        await pilot(tmp_path, provider_factory=lambda _: adapter, backend_factory=lambda _: backend, fixture_factory=lambda *_: fixture, browser_factory=ProductionBrowser, timeout_factory=timeout_factory)
-    artifact = json.loads((tmp_path / "pilot.json").read_text())
-    assert process.killed and process.waited and process.returncode is not None
-    assert artifact["status"] == "timeout"
-    assert artifact["cleanup"]["owned_browser_state_removed"] is False
-    assert artifact["cleanup"]["errors"]
+    monkeypatch.setenv("ZETA_EVAL_BROWSER", str(tmp_path / "browser"))
+    monkeypatch.setattr("evals.computer_macos.reset.subprocess.Popen", popen)
+    desktop = GuardedDesktop(["unused-helper"])
+    launch = asyncio.create_task(desktop._launch_browser(tmp_path / "fixture", "http://127.0.0.1:12345/"))
+    try:
+        assert await asyncio.to_thread(entered.wait, 10)
+        assert launch_threads != [coordinator]
+        launch.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(launch, 10.0)
+        assert not killed
+    finally:
+        release.set()
+        if not launch.done():
+            launch.cancel()
+            await asyncio.wait({launch}, timeout=10.0)
+    assert await asyncio.to_thread(reaped.wait, 10)
+    assert killed == [Child.pid]
+    assert desktop.browser is None
 
 
 @pytest.mark.asyncio
-async def test_external_cancel_persists_cancelled_pilot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    cleanup_started = asyncio.Event()
-    release_cleanup = asyncio.Event()
-    browser = Browser()
+@pytest.mark.parametrize(("code", "fatal"), [("action_refused", False), ("not_permitted", True)])
+async def test_helper_refusal_reaches_agent_tool_result(monkeypatch, tmp_path, code, fatal):
+    from evals.computer_macos.reset import Desktop as GuardedDesktop
+    from zeta.config.settings import ComputerUseConfig
+    from zeta.skills import SkillCatalog
+    from zeta.tools import ToolRegistry
+    from zeta.tools.computer.helper_client import HelperClient, HelperError
 
-    async def run_loop(*args):
-        return {}
+    def request(_client, op, **args):
+        if op == "hello":
+            return dict.fromkeys(("screen_recording", "accessibility", "kill_switch"), True)
+        if op == "state":
+            return {"locked": False, "secure_input": False, "frontmost_bundle_id": BROWSER}
+        assert op == "key"
+        raise HelperError(code, "test refusal")
 
-    async def clean_browser(ownership):
-        cleanup_started.set()
-        await asyncio.wait_for(release_cleanup.wait(), 10)
-        return await Browser.cleanup_owned(browser, ownership)
-
-    # test-contract: seam holds browser cleanup open so the caller cancels it, not a deadline.
-    monkeypatch.setattr(computer_eval, "_run_zeta_loop", run_loop)
-    monkeypatch.setattr(computer_eval, "grade_trial", lambda _: {"pass": True, "clicks": 1, "valid_clicks": 1})
-    monkeypatch.setattr(browser, "cleanup_owned", clean_browser)
-    adapter = provider()
-    adapter.provider = EXPECTED_PROVIDER
-    adapter.model = EXPECTED_MODEL
-    task = asyncio.create_task(pilot(tmp_path, provider_factory=lambda _: adapter, backend_factory=lambda _: ComputerBackend(), fixture_factory=lambda *_: None, browser_factory=lambda: browser))
+    monkeypatch.setattr(HelperClient, "start", lambda _client: None)
+    monkeypatch.setattr(HelperClient, "request", request)
+    desktop = GuardedDesktop(["unused-helper"])
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty(),
+                            computer=ComputerUseConfig(enabled=True, default_app_access="allow"))
+    registry.computer_backend = desktop
     try:
-        await asyncio.wait_for(cleanup_started.wait(), 10)
-        task.cancel("external stop")
+        result = await registry.execute(ToolCall("key", "computer", {"action": "key", "text": "cmd+o"}))
+        assert result["isError"] is True
+        assert "test refusal" in result["content"][0]["text"]
+        assert (desktop.unsafe is not None) is fatal
     finally:
-        release_cleanup.set()
-        done, _ = await asyncio.wait({task}, timeout=10)
-    assert task in done, "pilot did not finish cleanup"
-    with pytest.raises((asyncio.CancelledError, TimeoutError)) as caught:
-        task.result()
-    artifact = json.loads((tmp_path / "pilot.json").read_text())
-    assert artifact["status"] == "cancelled"
-    assert isinstance(caught.value, asyncio.CancelledError)
-    assert caught.value.args == ("external stop",)
-    assert artifact["cleanup"]["owned_browser_state_removed"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("blocked_close", ["loop", "registry"])
-async def test_cancel_during_close_propagates_within_bound(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocked_close: str) -> None:
-    from zeta import tools
-    from zeta.runtime import loop as runtime_loop
-
-    close_started = asyncio.Event()
-    release_close = asyncio.Event()
-    closed = []
-
-    async def close(name):
-        closed.append(name)
-        if name == blocked_close:
-            close_started.set()
-            await asyncio.wait_for(release_close.wait(), 10)
-
-    class Loop:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def activate(self):
-            pass
-
-        async def run_turn(self, *args, **kwargs):
-            for event in ():
-                yield event
-
-        async def close(self):
-            await close("loop")
-
-    class Registry:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def close(self):
-            await close("registry")
-
-    # test-contract: seam controls the close interleaving without a provider or a sleep.
-    monkeypatch.setattr(runtime_loop, "AgentLoop", Loop)
-    monkeypatch.setattr(tools, "ToolRegistry", Registry)
-    if hasattr(computer_eval, "CLOSE_TIMEOUT"):
-        monkeypatch.setattr(computer_eval, "CLOSE_TIMEOUT", 0.01)
-    task = asyncio.create_task(computer_eval._run_zeta_loop(provider(), ComputerBackend(), tmp_path))
-    try:
-        await asyncio.wait_for(close_started.wait(), 10)
-        task.cancel("stop during close")
-        done, _ = await asyncio.wait({task}, timeout=1)
-        assert task in done and task.cancelled(), "close must propagate cancellation within the bound"
-        with pytest.raises(asyncio.CancelledError, match="stop during close"):
-            task.result()
-        assert closed == ["loop", "registry"]
-    finally:
-        release_close.set()
-        await asyncio.wait({task}, timeout=10)
-        if task.done() and not task.cancelled():
-            task.exception()
-
-
-def test_reset_removes_only_run_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("ZETA_HOME", str(tmp_path / "outer-home"))
-    from evals.computer_macos.run import prepare_home
-    with prepare_home(tmp_path) as home:
-        (home / "settings.toml").write_text("safe")
-    result = reset(tmp_path, verify=True)
-    assert result["pass"]
-    assert not home.exists()
+        await registry.close()
