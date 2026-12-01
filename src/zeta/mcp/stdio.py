@@ -57,11 +57,6 @@ MAX_LIST_ITEMS = 10_000
 MAX_LIST_PAGES = 1_000
 
 
-@dataclass(frozen=True, slots=True)
-class _MalformedMessage:
-    error: MCPProtocolError
-
-
 @dataclass(slots=True)
 class _Frame:
     total_bytes: int = 0
@@ -157,6 +152,7 @@ class _Generation:
     setup: asyncio.Task[None] | None = None
     settlement: asyncio.Task[None] | None = None
     stop_deadline: float = 0
+    final_frame: asyncio.Future[None] | None = None
     waiters: int = 0
     accepted: bool = False
     process: _StdioProcess | None = None
@@ -211,7 +207,7 @@ class StdioMCPClient(MCPClient):
         self._spill_store = spill_store or SpillStore()
         self._owns_spill_store = spill_store is None
         self._limits = limits or MCPCallLimits()
-        if spill_store is None or limits is not None:
+        if self._owns_spill_store:
             self._spill_store.configure_transient_limit(self._limits.max_wire_bytes)
         self._current: _Generation | None = None
         self._late: _Generation | None = None
@@ -595,6 +591,10 @@ class StdioMCPClient(MCPClient):
         await asyncio.sleep(0)
         if not g.ready.done() and (g.reader is None or not g.report_failure):
             g.ready.set_exception(g.reason)
+        # Stop the process now; only a final reply can use the remaining budget.
+        transport = asyncio.create_task(self._stop_process(g)) if g.final_frame is not None else None
+        if g.final_frame is not None:
+            await _join(g.final_frame, g.stop_deadline)
         errors = {"limit": _StdioCallLimit, "quota": _StdioSpillQuota,
                   "canceled": MCPCanceled, "restart": _StdioRestart}
         for i, pending in g.pending.items():
@@ -610,10 +610,12 @@ class StdioMCPClient(MCPClient):
         if g.report_failure:
             self._report_failure(g.reason)
         await g.setup
-        if g.process is None:
-            g.transport_stopped.set_result(True)
-        else:
+        if transport is not None:
+            await transport
+        elif g.process is not None:
             await self._stop_process(g)
+        else:
+            g.transport_stopped.set_result(True)
         for stage, work in (("reader", g.reader), ("stderr", g.stderr)):
             if work is not None:
                 try:
@@ -674,6 +676,9 @@ class StdioMCPClient(MCPClient):
                 if g.stopping.done():
                     return
                 eof = not chunk
+                if eof:
+                    g.final_frame = asyncio.get_running_loop().create_future()
+                    self._stop(g, MCPTransportError(f"MCP stdio server exited with code {g.process.returncode}"))
                 pending_at_arrival = tuple(g.pending)
                 remaining = chunk
                 while remaining or (eof and frame.total_bytes):
@@ -691,31 +696,32 @@ class StdioMCPClient(MCPClient):
                             return
                     if separator < 0 and not eof:
                         break
+                    malformed = None
                     try:
                         frame.value = await envelope._parse_json()
                     except json.JSONDecodeError as exc:
-                        frame.value = _MalformedMessage(MCPProtocolError(f"invalid MCP JSON: {exc.msg}"))
-                    if g.stopping.done():
+                        malformed = MCPProtocolError(f"invalid MCP JSON: {exc.msg}")
+                    if (eof and asyncio.get_running_loop().time() >= g.stop_deadline) or (not eof and g.stopping.done()):
                         return
                     overflow = self._charge_frame(g, frame)
                     if overflow:
                         self._stop(g, MCPTransportError("MCP stdio call exceeded its response limit"),
                                    default="restart", affected=overflow, outcome="limit")
                         return
+                    if malformed is not None:
+                        self._fail_pending(g, _StoppedProtocol(str(malformed)) if eof else malformed)
+                    elif type(frame.value) is not dict:
+                        self._fail_pending(g, MCPProtocolError("MCP message must be an object"))
+                    if not eof:
+                        await envelope.close()
+                        if g.stopping.done():
+                            return
+                    if type(frame.value) is dict and (not eof or type(frame.value.get("id")) is int):
+                        yield frame
                     if eof:
-                        if isinstance(frame.value, _MalformedMessage):
-                            self._fail_pending(g, _StoppedProtocol(str(frame.value.error)))
-                        else:
-                            yield frame  # deliver the last reply before settling unanswered calls
                         break
-                    await envelope.close()
-                    if g.stopping.done():
-                        return
-                    yield frame
                     envelope = MCPCallEnvelope(self._limits, self._spill_store)
                     frame = _Frame()
-                if eof:
-                    break
         except Exception as exc:  # noqa: BLE001 - settle before disposing the frame
             if not g.stopping.done():
                 self._stop(g, MCPTransportError(f"MCP stdio reader failed: {_error_text(exc)}"))
@@ -724,6 +730,8 @@ class StdioMCPClient(MCPClient):
         finally:
             if not g.stopping.done():
                 self._stop(g, MCPTransportError(f"MCP stdio server exited with code {g.process.returncode}"))
+            if g.final_frame is not None:
+                g.final_frame.set_result(None)
             await envelope.close()
 
     async def _drain_stderr(self, g: _Generation) -> None:
@@ -739,15 +747,11 @@ class StdioMCPClient(MCPClient):
         async with aclosing(self._read_messages(g.process.stdout, g)) as frames:
             async for frame in frames:
                 value = frame.value
-                if isinstance(value, _MalformedMessage):
-                    self._fail_pending(g, value.error)
-                elif type(value) is not dict:
-                    self._fail_pending(g, MCPProtocolError("MCP message must be an object"))
-                elif type(response_id := value.get("id")) is int and response_id in g.pending:
+                if type(response_id := value.get("id")) is int and response_id in g.pending:
                     future = g.pending[response_id].future
                     if not future.done():
                         future.set_result(value)
-                elif type(method := value.get("method")) is str:
+                elif not g.stopping.done() and type(method := value.get("method")) is str:
                     logger.debug("MCP %s notification: %s", self.config.name, method)
                     if self._notification_sink is not None:
                         try:

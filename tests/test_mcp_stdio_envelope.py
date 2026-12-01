@@ -111,6 +111,10 @@ _LIFECYCLE = {
     "registry spill lock": "borrowed-ledger-acquire-lock",
     # Known EOF must settle unanswered calls even while a valid tail is disposed.
     "valid EOF disposal": "spill-eof-unmatched",
+    # A terminal parse cannot prevent stop; a known protocol error cannot wait on disposal.
+    "terminal frame settlement": "spill-eof-parse-held spill-malformed-disposal-held",
+    # Actor replacement cannot take the reservation lock while a worker reclaims storage.
+    "replacement during reclaim": "borrowed-ledger-reclaim-reconnect",
     "borrowed ledger": "borrowed-ledger-close-reserve borrowed-ledger-close-release",
 }
 _INHERITED = {
@@ -191,7 +195,7 @@ elif {case in {'success-log-spill', 'log-writer-held', 'cancel-close-log-write',
         if mode in ("wait", "peer") and not any(c["params"]["arguments"].get("mode") == "partial" for c in calls):
             print(json.dumps({"jsonrpc": "2.0", "method": "seen/" + mode}), flush=True)
         value = {"jsonrpc": "2.0", "id": request["id"], "result": {"content": [{"type": "text", "text": "ok"}]}}
-        if mode in ("big", "partial", "eof", "unmatched", "matched"):
+        if mode in ("big", "partial", "eof", "unmatched", "matched", "malformed"):
             value["result"]["content"][0]["text"] = "x" * 192
         if mode == "log":
             os.write(2, b'before exit\\n')
@@ -200,6 +204,8 @@ elif {case in {'success-log-spill', 'log-writer-held', 'cancel-close-log-write',
             sys.stdout.flush()
             if mode == "eof":
                 raise SystemExit
+        elif mode == "malformed":
+            print(json.dumps(value)[:155], flush=True)
         elif mode in ("unmatched", "matched"):
             if mode == "unmatched":
                 value["id"] += 1000
@@ -235,7 +241,9 @@ class _Lifecycle:
             if case == "borrowed-ledger-acquire-lock":
                 self.session = ConversationStore(tmp_path / "sessions", session_id="spill", cwd=tmp_path, bash_cwd=tmp_path)
             self.registry = ToolRegistry(tmp_path, register_builtin=False, skill_catalog=SkillCatalog.empty(),
-                                         session_store=self.session)
+                                         session_store=self.session,
+                                         mcp_limits=MCPCallLimits(max_wire_bytes=LIMIT, spill_after_bytes=200)
+                                         if case == "borrowed-ledger-reclaim-reconnect" else None)
             self.store.close()
             self.store = self.registry.spills
         borrowed = None if case.endswith("owned-store-close") else self.store
@@ -679,12 +687,69 @@ async def _registry_lock_case(f):
     assert not f.store._transient_bytes
 
 
+async def _reclaim_reconnect_case(f):
+    gate = f.gate()
+    config = f.client.config
+    mount = await asyncio.wait_for(mount_mcp_servers(
+        f.registry, MCPConfig(f.pid_path.with_suffix(".json"), {config.name: config}),
+    ), 10)
+    watchdog = threading.Timer(6, gate.thread_release.set)
+    try:
+        assert mount.statuses[config.name].state == "mounted"
+        await asyncio.to_thread(f.store.write_bytes, "fixture", "retained", 0, b"x" * 200)
+        budget = f.store._byte_budget
+        budget.max_bytes = 350
+        reclaim = budget._reclaim
+
+        def held_reclaim(*args, **kwargs):
+            gate.hold_worker()
+            return reclaim(*args, **kwargs)
+
+        # test-contract: seam hold real reclamation inside the reservation lock.
+        f.patch.setattr(budget, "_reclaim", held_reclaim)
+        f.task(mount.call_tool(config.name, "echo", {"mode": "big"}, AbortSignal()), "spilled actor call")
+        await asyncio.wait_for(gate.entered.wait(), 10)
+        watchdog.start()
+        reconnecting = f.task(mount.reconnect(config.name), "actor replacement")
+        progressed = asyncio.Event()
+        f.loop.call_soon(progressed.set)
+        await asyncio.wait_for(progressed.wait(), 10)
+        status = await _done(reconnecting, 8)
+        assert not gate.thread_release.is_set(), "actor replacement waited on the reservation lock"
+        assert status.state == "mounted"
+    finally:
+        watchdog.cancel()
+        gate.open()
+        await asyncio.wait_for(mount.close(), 10)
+
+
 async def _spill_case(f):
     case = f.case
     if case == "borrowed-ledger-acquire-lock":
         await _registry_lock_case(f)
         return
+    if case == "borrowed-ledger-reclaim-reconnect":
+        await _reclaim_reconnect_case(f)
+        return
     await _done(f.task(f.client.connect(), "connect"))
+    if case in {"spill-eof-parse-held", "spill-malformed-disposal-held"}:
+        eof = case == "spill-eof-parse-held"
+        gate = f.gate_spill("parse" if eof else "disposal")
+        peer = f.call("peer")
+        await asyncio.wait_for(f.note("seen/peer").wait(), 10)
+        call = f.call("matched" if eof else "malformed")
+        await asyncio.wait_for(gate.entered.wait(), 10)
+        for pending in (peer, call):
+            result = await _done(pending)
+            assert result["isError"]
+            assert ("exited" if eof else "invalid MCP JSON") in result["content"][0]["text"]
+        assert not f.handles[-1].closed
+        if eof:
+            assert f.stopped(), "terminal parse delayed transport teardown"
+        gate.open()
+        if not eof:
+            assert (await _done(f.call("echo")))["content"][0]["text"] == "ok"
+        return
     if case == "spill-eof-unmatched":
         for mode in ("unmatched", "matched"):
             gate = f.gate_spill("disposal", all_files=True)

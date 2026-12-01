@@ -795,6 +795,8 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             directory_fd=store.directory_fd,
             byte_budget=clone._spill_byte_budget,
         )
+        if clone.mcp_limits is not None:
+            clone.spills.configure_transient_limit(clone.mcp_limits.max_wire_bytes)
         clone.policy = SandboxPolicy(
             clone.cwd,
             allow_outside=not clone.tool_policy.restricted,
@@ -859,6 +861,8 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             directory_fd=store.directory_fd,
             byte_budget=self._spill_byte_budget,
         )
+        if self.mcp_limits is not None:
+            self.spills.configure_transient_limit(self.mcp_limits.max_wire_bytes)
         self.policy = SandboxPolicy(
             self.cwd,
             allow_outside=not self.tool_policy.restricted,
