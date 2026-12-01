@@ -47,7 +47,7 @@ _BASH_BUILTINS_AND_KEYWORDS = frozenset({
     "if", "then", "else", "elif", "fi", "case", "esac", "for", "select", "while", "until",
     "do", "done", "in", "function", "time", "{", "}", "!", "[[", "]]", "coproc",
 })
-_BASH_PURE_BUILTINS = frozenset({":", "true", "false", "echo", "pwd", "test", "["})
+_BASH_PURE_BUILTINS = frozenset({":", "true", "false", "echo", "pwd"})
 _BASH_EXTERNAL_WRAPPERS = {"sudo", "env", "nohup", "xargs", "find"}
 _SHELL_NAMES = {
     "ash", "bash", "busybox", "csh", "dash", "fish", "ksh", "ksh93", "mksh", "nu",
@@ -88,14 +88,11 @@ def _bash_quotes_supported(command: str) -> bool:
     return not quote
 
 
-def _bash_argv_supported(argv: list[str]) -> bool:
-    if not argv or not argv[0]:
-        return False
+def _bash_argv_supports_allow(argv: list[str]) -> bool:
     executable = argv[0]
-    name = executable.rsplit("/", 1)[-1]
-    # A final lone `[` in the basename is literal; still check its directory.
-    if _BASH_DYNAMIC_EXECUTABLE.search(executable[:-1] if name == "[" else executable):
+    if _BASH_DYNAMIC_EXECUTABLE.search(executable):
         return False
+    name = executable.rsplit("/", 1)[-1]
     if name in _BASH_EXTERNAL_WRAPPERS or (
         name in _BASH_BUILTINS_AND_KEYWORDS and name not in _BASH_PURE_BUILTINS
     ):
@@ -120,7 +117,7 @@ def _parse_bash_commands(command: str) -> list[list[str]] | None:
     try:
         for token in lexer:
             if token and token[0] in _BASH_PUNCTUATION:
-                if token not in _BASH_SEPARATORS or not _bash_argv_supported(argv):
+                if token not in _BASH_SEPARATORS or not argv or not argv[0]:
                     return None
                 commands.append(argv)
                 argv = []
@@ -128,7 +125,7 @@ def _parse_bash_commands(command: str) -> list[list[str]] | None:
                 argv.append(token)
     except ValueError:
         return None
-    if not _bash_argv_supported(argv):
+    if not argv or not argv[0]:
         return None
     commands.append(argv)
     return commands
@@ -919,9 +916,10 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 return decision, False
         if None in allow:
             return ApprovalDecision.ALLOW, False
-        if allow_scoped and normalized and all(
-            any(fnmatch.fnmatchcase(subject, pattern) for pattern in allow if pattern is not None)
-            for subject in normalized
+        if allow_scoped and allow and argvs and all(
+            _bash_argv_supports_allow(argv)
+            and any(fnmatch.fnmatchcase(subject, pattern) for pattern in allow if pattern is not None)
+            for argv, subject in zip(argvs, normalized, strict=True)
         ):
             return ApprovalDecision.ALLOW, True
         return self.default, False

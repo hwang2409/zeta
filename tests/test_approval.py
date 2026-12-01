@@ -1176,7 +1176,7 @@ _RM_DENY = {"always_deny": {"bash(rm *)"}}
         pytest.param("git status\ngit diff", _GIT_PAIR, ALLOW, id="newline"),
         pytest.param("git status; git diff", _GIT_STATUS, ASK, id="uncovered"),
         pytest.param("git status | rm -rf /", _GIT_STATUS | _RM_DENY, DENY, id="deny-stage"),
-        pytest.param('true; "/bin/rm" -rf x', _ANY_BASH_SUBJECT | _RM_DENY, DENY,
+        pytest.param('cd /; "/bin/rm" -rf x', _BARE_BASH | _RM_DENY, DENY,
                      id="deny-parsed-basename"),
         pytest.param("cd / && rm -rf x $(true)", _RM_DENY, DENY, id="deny-fallback"),
         pytest.param("rm -rf x $(true)", _RM_DENY | {"default": ALLOW}, DENY, id="deny-yolo"),
@@ -1198,8 +1198,18 @@ _RM_DENY = {"always_deny": {"bash(rm *)"}}
         pytest.param("echo *.txt ~", {"always_allow": {"bash(echo *)"}}, ALLOW, id="glob-tilde-args"),
         pytest.param("true && echo ok", {"always_allow": {"bash(true)", "bash(echo ok)"}},
                      ALLOW, id="pure-builtins"),
-        pytest.param("[ x = x ] && true", {"always_allow": {"bash('[[]' x = x ']')", "bash(true)"}},
-                     ALLOW, id="pure-bracket"),
+        pytest.param("test -v 'a[PATH=0]'; git status", {
+            "always_allow": {"bash(test *)", "bash(git status)"},
+        }, ASK, id="test-quoted-subscript"),
+        pytest.param("test -v a[PATH=0]; git status", {
+            "always_allow": {"bash(test *)", "bash(git status)"},
+        }, ASK, id="test-unquoted-subscript"),
+        pytest.param("[ -v 'a[PATH=0]' ]; git status", {
+            "always_allow": {"bash('[[]' *)", "bash(git status)"},
+        }, ASK, id="bracket-quoted-subscript"),
+        pytest.param("[ -v a[PATH=0] ]; git status", {
+            "always_allow": {"bash('[[]' *)", "bash(git status)"},
+        }, ASK, id="bracket-unquoted-subscript"),
         pytest.param("trap 'printf HIDDEN' EXIT; true", {
             "always_allow": {"bash(trap *)", "bash(true)"},
         }, ASK, id="trap-exit"),
