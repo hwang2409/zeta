@@ -461,15 +461,19 @@ class ZetaServer:
             legacy_observers=self.controllers.legacy_observers_of(source), **fields,
         )
 
-    def _publish_child_lifecycle(
+    def _publish_child_event(
         self, event: EventDescriptor, scope: ReplayScopeId, session_id: str,
         fields: dict[str, object], covers: int | None,
     ) -> None:
         if self.connections is None:
             return
         owner = None
-        # Legacy child lifecycle remains a replay-only feed.
-        if self.controllers.controller_mode == "multi":
+        # Assistant output is exclusive to the selected child replay scope.
+        if self.controllers.controller_mode == "multi" and event in {
+            EventDescriptor.CHILD_STARTED,
+            EventDescriptor.CHILD_PROGRESS,
+            EventDescriptor.CHILD_ENDED,
+        }:
             record = self.controllers.resident(session_id)
             if record is not None:
                 owner = self.controllers.event_owner(record.control.event_source(session_id))
@@ -533,7 +537,7 @@ class ZetaServer:
         except ProtocolError:
             self._read_scope = None  # unresolved: by-id reads fail closed
         self.connections = ConnectionRegistry(
-            asyncio.get_running_loop(), self._publish_child_lifecycle
+            asyncio.get_running_loop(), self._publish_child_event
         )
         if self.port is None:
             if self._prebound_socket is not None:
@@ -718,7 +722,7 @@ class _Client:
         self.writer = writer
         if server.connections is None:
             server.connections = ConnectionRegistry(
-                asyncio.get_running_loop(), server._publish_child_lifecycle
+                asyncio.get_running_loop(), server._publish_child_event
             )
             server.connections.register(self)
         self.connections = server.connections

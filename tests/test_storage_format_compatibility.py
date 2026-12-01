@@ -56,7 +56,7 @@ def _commit(repo: Path, filename: str, content: str, message: str) -> str:
 def _history(tmp_path: Path) -> tuple[Path, str, str]:
     repo = tmp_path / "repo"
     repo.mkdir()
-    _git(repo, "init", "-q")
+    _git(repo, "init", "-q", "-b", "master")
     _git(repo, "config", "user.email", "test@example.com")
     _git(repo, "config", "user.name", "test")
     root = _commit(repo, "README", "root\n", "root")

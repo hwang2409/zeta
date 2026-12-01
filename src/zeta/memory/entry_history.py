@@ -29,6 +29,7 @@ from zeta.memory.entry_store import (
     new_operation_id,
     receipt_from_dict,
     receipt_to_dict,
+    refuse_new_entry_secrets,
     resolve_entries,
     state_digest,
     state_from_bytes,
@@ -39,6 +40,7 @@ from zeta.memory.entry_store import (
 )
 from zeta.memory.entry_sync import EntryMemoryExport
 from zeta.memory.entry_undo import plan_entry_transaction_undo
+from zeta.memory.entry_views import redact_entry_state
 from zeta.memory.migration import MigrationPlan, migrate_format_one
 from zeta.memory.profiles import memory_profile
 from zeta.memory.version_store import (
@@ -253,7 +255,7 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
         finally:
             os.close(fd)
 
-    def _entry_snapshot_locked(self, directory_fd: int) -> EntryMemorySnapshot:
+    def _stored_entry_snapshot_locked(self, directory_fd: int) -> EntryMemorySnapshot:
         require_memory_format(
             directory_fd,
             2,
@@ -343,7 +345,7 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
         if not isinstance(published.snapshot, str):
             raise TypeError("format-2 publication returned a non-scalar snapshot")
         snapshot = EntryMemorySnapshot(
-            published.value, published.snapshot, published.version
+            redact_entry_state(published.value), published.snapshot, published.version
         )
         self._refresh_entry_memory_mirror(
             directory_fd,
@@ -353,7 +355,7 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
         return snapshot
 
     def _export_entry_memory(self, project_id: str) -> EntryMemoryExport:
-        """Export one format-2 fixture without exposing storage layout."""
+        """Export exact format-2 state and digests for trusted store-to-store sync."""
 
         def read(project_fd: int) -> EntryMemoryExport:
             return self._export_entry_memory_locked(project_fd, project_id)
@@ -366,7 +368,7 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
     ) -> EntryMemoryExport:
         directory_fd = os.dup(project_fd)
         try:
-            snapshot = self._entry_snapshot_locked(directory_fd)
+            snapshot = self._stored_entry_snapshot_locked(directory_fd)
             pointer = self._pointer(directory_fd)
             assert pointer is not None
             root, blobs_fd, versions_fd = self._version_handles(
@@ -448,7 +450,7 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
             raise ProjectRegistryError("format-2 memory export history is too large")
         directory_fd = os.dup(project_fd)
         try:
-            current = self._entry_snapshot_locked(directory_fd)
+            current = self._stored_entry_snapshot_locked(directory_fd)
             require_memory_digest(current.digest, expected_digest)
             actual_changed = tuple(
                 sorted(
@@ -465,12 +467,16 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
                     "format-2 memory import changed-entry receipt is invalid"
                 )
             if current.digest == exported.digest:
+                current = dataclasses.replace(
+                    current, state=redact_entry_state(current.state)
+                )
                 self._refresh_entry_memory_mirror(
                     directory_fd,
                     current.state,
                     mirror_path=self.root / project_id / "memory",
                 )
                 return current
+            refuse_new_entry_secrets(exported.state, before=current.state)
             receipt = OperationReceipt(
                 operation_id=new_operation_id(),
                 type="sync",
@@ -567,7 +573,7 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
         with self._project_lock(project_id, "memory", exclusive=True) as project_fd:
             directory_fd = os.dup(project_fd)
             try:
-                current = self._entry_snapshot_locked(directory_fd)
+                current = self._stored_entry_snapshot_locked(directory_fd)
                 source_state = current.state
                 target_keys = {kind.key for kind in selected.kinds}
                 source_keys = {kind.key for kind in source_state.schema.kinds}
@@ -659,7 +665,7 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
         with self._project_lock(project_id, "memory", exclusive=True) as project_fd:
             directory_fd = os.dup(project_fd)
             try:
-                current = self._entry_snapshot_locked(directory_fd)
+                current = self._stored_entry_snapshot_locked(directory_fd)
                 pointer = self._pointer(directory_fd)
                 assert pointer is not None
                 root, blobs_fd, versions_fd = self._version_handles(
@@ -749,6 +755,7 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
                     migrated_at=migrated_at,
                     automatic_files=frozenset(automatic_files),
                 )
+                refuse_new_entry_secrets(plan.state)
                 published = publish_version(
                     directory_fd,
                     adapter=_MigrationPayloadAdapter(plan),
@@ -829,6 +836,16 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
                     os.close(blobs_fd)
                     os.close(root)
                 if source_version is None:
+                    # Keep the migration authoritative until the legacy files are durable.
+                    memory_fd = self._memory_fd(directory_fd)
+                    try:
+                        for name, content in source_contents.items():
+                            self._publish_mirror_file(
+                                memory_fd, name, content.encode("utf-8")
+                            )
+                        os.fsync(memory_fd)
+                    finally:
+                        os.close(memory_fd)
                     os.unlink(_CURRENT, dir_fd=directory_fd)
                     os.fsync(directory_fd)
                 else:
@@ -841,17 +858,6 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
                         ).encode(),
                         sync_directory=True,
                     )
-                if source_version is None:
-                    memory_fd = self._memory_fd(directory_fd)
-                    try:
-                        for name, content in source_contents.items():
-                            self._publish_mirror_file(
-                                memory_fd, name, content.encode("utf-8")
-                            )
-                        os.fsync(memory_fd)
-                    finally:
-                        os.close(memory_fd)
-                else:
                     self._refresh_memory_mirror(
                         directory_fd,
                         source_contents,
@@ -871,7 +877,7 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
         with self._project_lock(project_id, "memory", exclusive=True) as project_fd:
             directory_fd = os.dup(project_fd)
             try:
-                current = self._entry_snapshot_locked(directory_fd)
+                current = self._stored_entry_snapshot_locked(directory_fd)
                 require_memory_digest(current.digest, expected_digest)
                 return self._publish_entry_version(
                     directory_fd,
@@ -963,7 +969,7 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
                             False,
                             self._entry_receipts(duplicate),
                         )
-                current = self._entry_snapshot_locked(directory_fd)
+                current = self._stored_entry_snapshot_locked(directory_fd)
                 require_memory_digest(current.digest, expected_digest)
                 if operations:
                     state, receipts = apply_operations(
@@ -1003,7 +1009,7 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
         with self._project_lock(project_id, "memory", exclusive=True) as project_fd:
             directory_fd = os.dup(project_fd)
             try:
-                current = self._entry_snapshot_locked(directory_fd)
+                current = self._stored_entry_snapshot_locked(directory_fd)
                 require_memory_digest(current.digest, expected_digest)
                 state, receipt = accept_entry(current.state, entry_id)
                 published = self._publish_entry_version(
@@ -1034,7 +1040,7 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
         with self._project_lock(project_id, "memory", exclusive=True) as project_fd:
             directory_fd = os.dup(project_fd)
             try:
-                current = self._entry_snapshot_locked(directory_fd)
+                current = self._stored_entry_snapshot_locked(directory_fd)
                 require_memory_digest(current.digest, expected_digest)
                 state, receipt = resolve_entries(
                     current.state, entry_ids, reason=reason
@@ -1063,7 +1069,7 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
         with self._project_lock(project_id, "memory", exclusive=True) as project_fd:
             directory_fd = os.dup(project_fd)
             try:
-                current = self._entry_snapshot_locked(directory_fd)
+                current = self._stored_entry_snapshot_locked(directory_fd)
                 require_memory_digest(current.digest, expected_digest)
                 active_ids = tuple(
                     entry.id
@@ -1122,7 +1128,7 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
         with self._project_lock(project_id, "memory", exclusive=True) as project_fd:
             directory_fd = os.dup(project_fd)
             try:
-                current = self._entry_snapshot_locked(directory_fd)
+                current = self._stored_entry_snapshot_locked(directory_fd)
                 require_memory_digest(current.digest, expected_digest)
                 pointer = self._pointer(directory_fd)
                 assert pointer is not None
@@ -1173,6 +1179,7 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
                     os.close(versions_fd)
                     os.close(blobs_fd)
                     os.close(root)
+                # Compare exact retained states so detector changes cannot alter undo.
                 plan = plan_entry_transaction_undo(
                     current=current.state,
                     before=before,

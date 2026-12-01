@@ -323,8 +323,6 @@ def _validate_entry(entry: MemoryEntry, state: MemoryState, kinds: set[str]) -> 
         ),
         label="entry text",
     )
-    if contains_secret(entry.text):
-        raise MemorySecretError("memory entry text contains a secret")
     if not isinstance(entry.status, str) or entry.status not in {
         "active", "superseded", "resolved", "expired"
     }:
@@ -640,6 +638,21 @@ def state_from_bytes(payload: bytes) -> MemoryState:
     # Canonical reserialization also enforces the byte bound and all invariants.
     canonical_state_bytes(state)
     return state
+
+
+def refuse_new_entry_secrets(
+    state: MemoryState, *, before: MemoryState | None = None
+) -> None:
+    """Reject new or changed text after structural validation."""
+    prior = before.entries if before is not None else {}
+    for entry_id, entry in state.entries.items():
+        old = prior.get(entry_id)
+        if (
+            isinstance(entry, MemoryEntry)
+            and (not isinstance(old, MemoryEntry) or entry.text != old.text)
+            and contains_secret(entry.text)
+        ):
+            raise MemorySecretError("memory entry text contains a secret")
 
 
 def receipt_to_dict(receipt: OperationReceipt) -> dict[str, object]:
@@ -977,6 +990,7 @@ def apply_operations(
         receipts.append(receipt)
     result = replace(state, generation=state.generation + 1, entries=entries)
     canonical_state_bytes(result)
+    refuse_new_entry_secrets(result, before=state)
     return result, tuple(receipts)
 
 

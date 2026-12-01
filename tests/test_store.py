@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -102,6 +103,30 @@ def test_history_index_tracks_durable_rows_and_reopens(tmp_path: Path) -> None:
         ] == ["0", "1", "2"]
     finally:
         reopened.close()
+
+
+@pytest.mark.parametrize("legacy_mode", [False, True], ids=["new", "reopen"])
+def test_history_index_file_is_private(tmp_path: Path, legacy_mode: bool) -> None:
+    previous_umask = os.umask(0o022)
+    try:
+        store = ConversationStore(tmp_path, session_id="history-index-mode")
+        index_path = store.session_dir / "history-index.sqlite3"
+        try:
+            store.append_message(message(MessageRole.USER, "indexed message"))
+            if not legacy_mode:
+                assert stat.S_IMODE(index_path.stat().st_mode) == 0o600
+        finally:
+            store.close()
+    finally:
+        os.umask(previous_umask)
+
+    if legacy_mode:
+        index_path.chmod(0o644)
+        reopened = ConversationStore(tmp_path, session_id="history-index-mode")
+        try:
+            assert stat.S_IMODE(index_path.stat().st_mode) == 0o600
+        finally:
+            reopened.close()
 
 
 def test_large_fork_load_trims_payloads_in_linear_work(

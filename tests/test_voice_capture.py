@@ -115,6 +115,7 @@ async def test_record_exists_before_ffmpeg_runs(tmp_path: Path, monkeypatch: pyt
     assert probe.read_text() == "recorded", "ffmpeg ran before its pid record existed"
 
 
+@pytest.mark.skipif(not hasattr(os, "waitid"), reason="requires os.waitid")
 def test_owned_process_reaps_child_that_exits_before_group_signal(monkeypatch: pytest.MonkeyPatch) -> None:
     killpg = os.killpg
     with subprocess.Popen(

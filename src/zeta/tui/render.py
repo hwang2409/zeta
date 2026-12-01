@@ -29,10 +29,10 @@ from .cards.agent import AgentCard
 from .cards.agent_message import (
     AgentIdentityIndex,
     _notification_stats,
-    answer_question_id,
     render_agent_message,
     render_agent_notification_message,
     render_agent_tool_message,
+    short_answer_id,
 )
 from .cards.agent_message import (
     _completion_state as _notification_state,
@@ -695,7 +695,7 @@ def render_event(
         preview = event.data.get("preview", "")
         if not isinstance(preview, str):
             return Text("delivered child message unavailable", style=theme.ERROR)
-        answer_to = answer_question_id(preview)
+        answer_to = short_answer_id(preview)
         if answer_to is None:
             label = event.data.get("child_label", "child")
             return Text(f"delivered to {label}: {preview}", style=theme.DIM)
