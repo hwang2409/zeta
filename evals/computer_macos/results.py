@@ -62,12 +62,17 @@ def _load(path: Path) -> dict[str, list[dict]]:
 def _metrics(rows: list[dict], *, totals: bool) -> list[str]:
     if not rows:
         return ["—"] * 5
+    measured = [r for r in rows if not r.get("skip_reason")]
+    if not measured:
+        return ["skipped", "—", "—", "—", "—"]
+    skipped = len(rows) - len(measured)
+    rows = measured
     n = len(rows)
     wins = sum(r["success"] for r in rows)
     measure = sum if totals else median
     tokens = [r["input_tokens"] + r["output_tokens"] for r in rows
               if r["input_tokens"] is not None and r["output_tokens"] is not None]
-    return [f"{wins}/{n} ({wins / n:.0%})", f"{measure(r['wall_seconds'] for r in rows):.1f}",
+    return [f"{wins}/{n} ({wins / n:.0%})" + (f"; {skipped} skipped" if skipped else ""), f"{measure(r['wall_seconds'] for r in rows):.1f}",
             f"{measure(sum(r['actions'].values()) for r in rows):g}",
             f"{measure(r['screenshots'] for r in rows):g}",
             f"{measure(tokens):g}" if len(tokens) == n else "—"]

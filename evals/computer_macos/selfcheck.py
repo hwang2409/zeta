@@ -40,6 +40,7 @@ async def check(helper: Path, root: Path) -> None:
         if (await owned._call("confine_claim"))["claimed"]:
             raise RuntimeError("a pre-existing window was claimed")
         await owned.close_window()
+        await owned.verify_windows()
         await foreign.screenshot()
         print("pre-existing disposable window: not claimed or closed", flush=True)
         await owned.open_window(task, second, "")

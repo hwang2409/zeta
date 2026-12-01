@@ -1,13 +1,19 @@
 // Optional ownership and confinement for the helper’s serialized action queue.
 import AppKit
 import ApplicationServices
+import Carbon
 
 final class EvalWindow {
     private var claimed: AXUIElement?
     private var bundleID = ""
     private var marker = ""
     private var documentRoot = ""
-    private var before: [AXUIElement] = []
+    private struct Snapshot {
+        let window: AXUIElement
+        let fingerprint: [String]
+    }
+
+    private var before: [Snapshot]?
     private var keys: Set<String> = []
     private var allowedText: Set<String> = []
     private var inset = CGPoint.zero
@@ -19,8 +25,8 @@ final class EvalWindow {
         return value as? T
     }
 
-    private func application() throws -> AXUIElement? {
-        let matches = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+    private func application(_ bundle: String) throws -> AXUIElement? {
+        let matches = NSRunningApplication.runningApplications(withBundleIdentifier: bundle)
         guard matches.count <= 1 else { throw refused("multiple instances of fixture app") }
         guard let process = matches.first else { return nil }
         let app = AXUIElementCreateApplication(process.processIdentifier)
@@ -28,10 +34,17 @@ final class EvalWindow {
         return app
     }
 
-    private func windows() throws -> [AXUIElement] {
-        guard let app = try application() else { return [] }
-        guard let windows: [AXUIElement] = attr(app, kAXWindowsAttribute) else {
-            throw refused("could not enumerate fixture app windows")
+    private struct AXWindowsUnavailable: Error {
+        let code: AXError
+    }
+
+    private func windows(_ bundle: String) throws -> [AXUIElement] {
+        guard let app = try application(bundle) else { return [] }
+        var value: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value)
+        if status != .success { throw AXWindowsUnavailable(code: status) }
+        guard let windows = value as? [AXUIElement] else {
+            throw refused("invalid AXWindows response")
         }
         return windows
     }
@@ -51,8 +64,68 @@ final class EvalWindow {
     private func claim() throws -> AXUIElement? {
         if let claimed { return claimed }
         guard !bundleID.isEmpty else { return nil }
-        claimed = try claimNewWindow(try windows(), excluding: before, isSame: CFEqual, matches: matches)
+        claimed = try claimNewWindow(try windows(bundleID), excluding: before?.map(\.window) ?? [], isSame: CFEqual, matches: matches)
         return claimed
+    }
+
+    private func tabs(_ item: AXUIElement, depth: Int) -> [String] {
+        guard depth > 0, let role: String = attr(item, kAXRoleAttribute) else { return [] }
+        if role == "AXRadioButton" || role == "AXTab" {
+            let title: String = attr(item, kAXTitleAttribute) ?? ""
+            let url: URL? = attr(item, kAXURLAttribute)
+            return [title, url?.absoluteString ?? ""]
+        }
+        guard ["AXWindow", "AXGroup", "AXTabGroup"].contains(role) else { return [] }
+        let children: [AXUIElement] = attr(item, kAXChildrenAttribute) ?? []
+        return children.flatMap { tabs($0, depth: depth - 1) }
+    }
+
+    private func snapshot(_ windows: [AXUIElement]) throws -> [Snapshot] {
+        try windows.map { window in
+            guard let title: String = attr(window, kAXTitleAttribute) else { throw refused("could not read window title for safety check") }
+            let document: String = attr(window, kAXDocumentAttribute) ?? ""
+            let tabState = bundleID == "com.apple.Safari" ? tabs(window, depth: 5) : []
+            return Snapshot(window: window, fingerprint: [title, document] + tabState)
+        }
+    }
+
+    private func verify(excludingClaim: Bool) throws -> String {
+        guard let before else { return "not_checked" }
+        let windows = try windows(bundleID).filter { window in
+            !(excludingClaim && (claimed.map { CFEqual($0, window) } ?? false))
+        }
+        let after = try snapshot(windows)
+        return sameWindowState(before.map { ($0.window, $0.fingerprint) },
+                               after.map { ($0.window, $0.fingerprint) }, sameID: CFEqual) ? "unchanged" : "changed"
+    }
+
+    private func launch(_ target: String) throws -> [String: Any] {
+        guard before != nil else { throw refused("window launch was not prepared") }
+        guard try verify(excludingClaim: false) == "unchanged" else { return ["window_check": "changed"] }
+        if bundleID == "com.apple.TextEdit" { return ["launch": "open"] }
+        guard ["com.apple.Safari", "com.apple.finder"].contains(bundleID) else { throw refused("unsupported fixture app") }
+        let address = NSAppleEventDescriptor(bundleIdentifier: bundleID)
+        let permission = AEDeterminePermissionToAutomateTarget(address.aeDesc, typeWildCard, typeWildCard, false)
+        if permission != noErr {
+            if before?.isEmpty == true {
+                return try windows(bundleID).isEmpty ? ["launch": "open"] : ["window_check": "changed"]
+            }
+            let app = bundleID == "com.apple.Safari" ? "Safari" : "Finder"
+            return ["skip": "\(app) automation not granted and user \(app) windows open (OSStatus \(permission))"]
+        }
+        let value = target.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        let command = bundleID == "com.apple.Safari"
+            ? "make new document with properties {URL:\"\(value)\"}"
+            : "make new Finder window with properties {target:(POSIX file \"\(value)\" as alias)}"
+        let source = "with timeout of 3 seconds\n tell application id \"\(bundleID)\" to \(command)\n end timeout"
+        try guardSafety()
+        var error: NSDictionary?
+        guard NSAppleScript(source: source)?.executeAndReturnError(&error) != nil, error == nil else {
+            let code = error?[NSAppleScript.errorNumber] as? Int ?? 0
+            throw refused("explicit fixture window AppleEvent failed (error \(code)); not retrying")
+        }
+        NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first?.activate()
+        return ["launch": "appleevent"]
     }
 
     private func sheets(_ window: AXUIElement) -> [AXUIElement] {
@@ -82,7 +155,7 @@ final class EvalWindow {
     func scope(point: CGPoint? = nil) throws -> (pid_t, CGRect, CGRect) {
         try guardSafety()
         guard let window = claimed, matches(window),
-              let app = try application(),
+              let app = try application(bundleID),
               let focused: AXUIElement = attr(app, kAXFocusedWindowAttribute), CFEqual(window, focused),
               frontmostBundleID() == bundleID, sheets(window).isEmpty else {
             throw refused("claimed window is not frontmost or has a dialog")
@@ -134,20 +207,34 @@ final class EvalWindow {
 
     func cleanup() throws -> Bool {
         guard let window = claimed else { return true }
-        if try windows().contains(where: { CFEqual($0, window) }) {
+        if try windows(bundleID).contains(where: { CFEqual($0, window) }) {
             try close(window)
         }
-        let closed = try !windows().contains(where: { CFEqual($0, window) })
-        if closed { claimed = nil; before = []; bundleID = "" }
+        let closed = try !windows(bundleID).contains(where: { CFEqual($0, window) })
+        if closed { claimed = nil }
         return closed
     }
 
     func run(_ op: String, _ req: [String: Any]) throws -> [String: Any] {
         guard enabled else { throw refused("window confinement is not enabled") }
         guard AXIsProcessTrusted() else { throw refused("Accessibility permission is required") }
-        if op == "confine_close" { return ["closed": try cleanup()] }
-        try guardSafety()
+        if !["confine_close", "confine_verify"].contains(op) { try guardSafety() }
+        do { return try control(op, req) }
+        catch let error as AXWindowsUnavailable {
+            throw refused("could not enumerate fixture app windows (AX error \(error.code.rawValue))")
+        }
+    }
+
+    private func control(_ op: String, _ req: [String: Any]) throws -> [String: Any] {
         switch op {
+        case "confine_close": return ["closed": try cleanup()]
+        case "confine_verify":
+            let status = try verify(excludingClaim: req["exclude_claim"] as? Bool == true)
+            if req["finish"] as? Bool == true && claimed == nil { before = nil; bundleID = "" }
+            return ["window_check": status]
+        case "confine_launch":
+            guard let target = req["target"] as? String else { throw refused("missing launch target") }
+            return try launch(target)
         case "confine_prepare":
             guard claimed == nil, let bundle = req["bundle"] as? String,
                   let title = req["marker"] as? String, !title.isEmpty,
@@ -161,14 +248,17 @@ final class EvalWindow {
             keys = Set(shortcuts)
             allowedText = Set(texts)
             inset = CGPoint(x: offsets[0], y: offsets[1])
-            before = try windows()
+            before = try snapshot(windows(bundleID))
             // LaunchServices may reuse a Safari or Finder window instead of opening a new one.
-            if req["require_no_windows"] as? Bool == true && !before.isEmpty {
-                bundleID = ""
-                throw refused("close existing \(bundle) windows before running this task")
+            if req["require_no_windows"] as? Bool == true && before?.isEmpty == false {
+                return ["has_windows": true]
             }
-            return [:]
-        case "confine_claim": return ["claimed": try claim() != nil]
+            return ["has_windows": false]
+        case "confine_claim":
+            do { return ["claimed": try claim() != nil] }
+            catch let error as AXWindowsUnavailable where [AXError.cannotComplete, .noValue, .attributeUnsupported].contains(error.code) {
+                return ["claimed": false, "ax_error": error.code.rawValue]
+            }
         default: throw refused("unknown window confinement operation")
         }
     }
@@ -183,4 +273,10 @@ func claimNewWindow<Window>(
     }
     guard candidates.count <= 1 else { throw HelperError.notPermitted("ambiguous fixture window") }
     return candidates.first
+}
+
+func sameWindowState<ID>(_ before: [(ID, [String])], _ after: [(ID, [String])], sameID: (ID, ID) -> Bool) -> Bool {
+    before.count == after.count && before.allSatisfy { id, values in
+        after.contains { sameID(id, $0.0) && values == $0.1 }
+    }
 }

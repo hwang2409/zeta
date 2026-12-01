@@ -16,6 +16,10 @@ class UnsafeDesktop(RuntimeError):
     """Abort the suite after cleanup rather than trying the next trial."""
 
 
+class SkipTask(RuntimeError):
+    """This app cannot open a dedicated fixture window under current policy."""
+
+
 _NAV = {"tab", "shift+tab", "escape", "left", "right", "up", "down", "pageup", "pagedown", "home", "end"}
 _KEYS = {
     SAFARI: _NAV | {"return", "space", "backspace"},
@@ -35,7 +39,8 @@ class Desktop(MacBackend):
     unsafe: UnsafeDesktop | None = None
     cleanup_deadline: float | None = None
 
-    def __init__(self, argv: list[str]):
+    def __init__(self, argv: list[str], *, require_no_windows: bool = False):
+        self.require_no_windows = require_no_windows
         super().__init__([*argv, "--confine-to-window"], preserve_on_cancel=True)
 
     async def _call(self, op: str, **args: object) -> dict:
@@ -67,27 +72,49 @@ class Desktop(MacBackend):
             raise UnsafeDesktop("secure input is active; close the security prompt before running the eval")
         return state
 
-    async def open_window(self, task: Task, folder: Path, url: str) -> None:
+    async def open_window(self, task: Task, folder: Path, url: str) -> str:
         if task.app == SAFARI:
             marker, target = f"Zeta fixture {url.rstrip('/').rsplit('/', 1)[1]}", url
         elif task.app == TEXTEDIT:
             marker, target = task.document, str(folder / task.document)
         else:
             marker, target = folder.name, str(folder)
-        await self._call("confine_prepare", bundle=task.app, marker=marker,
-                         document_root=str(folder / task.document) if task.document else "",
-                         require_no_windows=task.app != TEXTEDIT, keys=sorted(_KEYS[task.app]),
-                         texts=list(task.typing), inset=_INSET[task.app])
+        prepared = await self._call(
+            "confine_prepare", bundle=task.app, marker=marker,
+            document_root=str(folder / task.document) if task.document else "",
+            require_no_windows=self.require_no_windows,
+            keys=sorted(_KEYS[task.app]), texts=list(task.typing), inset=_INSET[task.app],
+        )
+        if prepared["has_windows"]:
+            raise SkipTask(f"close your {task.app} windows or remove --require-no-existing-windows")
+        launch = await self._call("confine_launch", target=target)
+        if launch.get("window_check") == "changed":
+            raise UnsafeDesktop("pre-existing windows changed before fixture launch")
+        if reason := launch.get("skip"):
+            raise SkipTask(reason)
+        method = launch["launch"]
+        if method == "open":
+            try:
+                await asyncio.to_thread(subprocess.run, ["/usr/bin/open", "-b", task.app, target],
+                                        check=True, timeout=4, capture_output=True, text=True)
+            except (subprocess.SubprocessError, OSError) as exc:
+                raise UnsafeDesktop(f"could not open the local fixture: {exc}") from exc
+        last_ax_error = None
         try:
-            await asyncio.to_thread(subprocess.run, ["/usr/bin/open", "-b", task.app, target],
-                                    check=True, timeout=4, capture_output=True, text=True)
-        except (subprocess.SubprocessError, OSError) as exc:
-            raise UnsafeDesktop(f"could not open the local fixture: {exc}") from exc
-        deadline = asyncio.get_running_loop().time() + 4
-        while not (await self._call("confine_claim"))["claimed"]:
-            if asyncio.get_running_loop().time() >= deadline:
-                raise UnsafeDesktop("could not claim the opened fixture window by its unique marker")
-            await asyncio.sleep(0.1)
+            async with asyncio.timeout(5):
+                while True:
+                    claim = await self._call("confine_claim")
+                    if claim["claimed"]:
+                        if (await self._call("confine_verify", exclude_claim=True))["window_check"] != "unchanged":
+                            raise UnsafeDesktop("pre-existing windows changed during fixture launch")
+                        return method
+                    if (code := claim.get("ax_error")) is not None and code != last_ax_error:
+                        print(f"waiting for {task.app} fixture window (AX error {code})", flush=True)
+                        last_ax_error = code
+                    await asyncio.sleep(0.1)
+        except TimeoutError as exc:
+            detail = f" (last AX error {last_ax_error})" if last_ax_error is not None else " (no matching AX window)"
+            raise UnsafeDesktop(f"could not claim the opened fixture window by its unique marker{detail}") from exc
 
     async def close_window(self) -> None:
         if not self._started:
@@ -95,6 +122,9 @@ class Desktop(MacBackend):
         # This capability survives any failed input or kill-switch activation.
         while not (await super()._call("confine_close"))["closed"]:
             await asyncio.sleep(0.05)
+
+    async def verify_windows(self) -> str:
+        return (await super()._call("confine_verify", finish=True))["window_check"]
 
     def stop_input(self) -> None:
         self._client.signal(signal.SIGUSR1)

@@ -545,7 +545,7 @@ func guardInput() throws {
 func handle(_ op: String, _ req: [String: Any]) throws -> [String: Any] {
     if evalWindow.enabled { try evalWindow.allow(op, req) }
     switch op {
-    case "confine_prepare", "confine_claim", "confine_close":
+    case "confine_prepare", "confine_launch", "confine_claim", "confine_close", "confine_verify":
         return try evalWindow.run(op, req)
     case "hello":
         return [
@@ -725,7 +725,7 @@ func runRequest(
     id: Int, op: String, request: [String: Any], indicator: Indicator,
     beforeCommit: (() -> Void)? = nil, sink: @escaping ([String: Any]) -> Void
 ) {
-    if op == "confine_close" && evalWindow.enabled {
+    if ["confine_close", "confine_verify"].contains(op) && evalWindow.enabled {
         do {
             var reply = try evalWindow.run(op, request)
             reply["id"] = id
@@ -882,6 +882,12 @@ func selfTestLifecycle() {
 }
 
 func selfTestConfinement() throws {
+    let snapshot = [(1, ["title", "url"]), (2, ["other"])]
+    guard sameWindowState(snapshot, Array(snapshot.reversed()), sameID: ==),
+          !sameWindowState(snapshot, [(1, ["title", "different-url"]), (2, ["other"])], sameID: ==),
+          !sameWindowState(snapshot, [(3, ["title", "url"]), (2, ["other"])], sameID: ==) else {
+        throw HelperError.internalError("window snapshot missed an identity or content change")
+    }
     let candidate = try claimNewWindow([1, 2], excluding: [1], isSame: ==, matches: { _ in true })
     let existing = try claimNewWindow([1], excluding: [1], isSame: ==, matches: { _ in true })
     guard candidate == 2, existing == nil else { throw HelperError.internalError("claimed an existing window") }

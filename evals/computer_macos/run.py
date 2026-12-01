@@ -155,10 +155,10 @@ async def _bounded(tasks, force_stop, *, deadline=None) -> tuple[list[str], bool
 
 
 async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
-    from .reset import UnsafeDesktop
+    from .reset import SkipTask, UnsafeDesktop
 
     task = TASKS[task_id]
-    row = {"task": task_id, "trial": trial, "success": False, "failure_reason": None, "wall_seconds": 0.0,
+    row = {"task": task_id, "trial": trial, "window_check": "not_checked", "success": False, "failure_reason": None, "wall_seconds": 0.0,
            "agent_turns": 0, "steps": 0, "actions": {}, "screenshots": 0, "input_tokens": None, "output_tokens": None,
            "cached_input_tokens": None, "cache_write_tokens": None, "estimated_cost_usd": None}
     rows.append(row)
@@ -176,7 +176,7 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
         await backend.preflight()
         # If interrupted during launch, let setup identify the one opened window before closing.
         setup = asyncio.create_task(backend.open_window(task, folder, web.url if web else ""))
-        await asyncio.shield(setup)
+        row["launch_method"] = await asyncio.shield(setup)
         await agent_run(provider, backend, workspace, home, task.prompt, row, runtime)
         row["failure_reason"] = web.grade() if web else grade_files(folder, task)
 
@@ -184,10 +184,13 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
         if setup is not None:
             try:
                 await asyncio.shield(setup)
-            except UnsafeDesktop:
+            except (SkipTask, UnsafeDesktop):
                 pass  # The trial already reports the setup error.
             finally:
                 await backend.close_window()
+                row["window_check"] = await backend.verify_windows()
+                if row["window_check"] == "changed":
+                    raise UnsafeDesktop("pre-existing app windows changed; stopping the suite")
 
     async def close_runtime():
         if not execution.done():
@@ -205,6 +208,8 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
     except asyncio.CancelledError:
         row["failure_reason"] = "cancelled"
         raise
+    except SkipTask as exc:
+        row["skip_reason"] = row["failure_reason"] = str(exc)
     except UnsafeDesktop as exc:
         row["failure_reason"] = str(exc)
         raise
@@ -266,7 +271,7 @@ async def suite(args, lane: Path, output: Path) -> dict:
         root = Path(directory).resolve()
         try:
             with eval_home(root) as home:
-                backend = Desktop([str(helper)])
+                backend = Desktop([str(helper)], require_no_windows=args.require_no_existing_windows)
                 try:
                     result["helper_hello"] = hello = await backend.hello()
                     await backend.preflight(hello)
@@ -315,6 +320,8 @@ def parser() -> argparse.ArgumentParser:
     commands = cli.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="run the suite on the local macOS desktop")
     run.add_argument("--tasks", nargs="+", choices=tuple(TASKS), default=list(TASKS))
+    run.add_argument("--require-no-existing-windows", action="store_true",
+                     help="skip if the task app already has windows")
     run.add_argument("--trials", type=int, default=1)
     run.add_argument("--provider", default=DEFAULT_PROVIDER)
     run.add_argument("--model", default=DEFAULT_MODEL)
@@ -361,7 +368,7 @@ def main() -> None:
         cli.exit(130, "eval cancelled\n")
     except (RuntimeError, OSError, ValueError) as exc:
         cli.exit(2, f"eval: {exc}\n")
-    if not all(row["success"] for row in result["trials"]):
+    if not all(row["success"] or row.get("skip_reason") for row in result["trials"]):
         cli.exit(1, "one or more trials failed grading or execution\n")
 
 

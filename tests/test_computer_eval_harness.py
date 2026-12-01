@@ -115,6 +115,9 @@ class Desktop(FakeComputer):
         assert self.folder.exists()
         self.closed = True
 
+    async def verify_windows(self):
+        return "unchanged"
+
     def stop_input(self):
         self.stopped = True
 
@@ -259,3 +262,31 @@ async def test_trial_abort_has_one_cleanup_budget(monkeypatch, tmp_path, stalls)
     assert rows[0]["failure_reason"] == "cancelled"
     assert "exceeded cleanup budget" in rows[0]["cleanup_error"]
     assert not backend.folder.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strict", [False, True])
+async def test_existing_windows_flag_and_post_launch_snapshot(monkeypatch, tmp_path, strict):
+    from evals.computer_macos.reset import Desktop as GuardedDesktop
+    from evals.computer_macos.reset import SkipTask, UnsafeDesktop
+    from zeta.tools.computer.helper_client import HelperClient
+
+    commands = []
+
+    def request(_client, op, **args):
+        commands.append(op)
+        if op == "confine_prepare":
+            return {"has_windows": args.get("require_no_windows", False)}
+        if op == "confine_launch":
+            return {"launch": "appleevent"}
+        if op == "confine_claim":
+            return {"claimed": True}
+        assert op == "confine_verify"
+        return {"window_check": "changed"}
+
+    monkeypatch.setattr(HelperClient, "start", lambda _client: None)
+    monkeypatch.setattr(HelperClient, "request", request)
+    desktop = GuardedDesktop(["unused-helper"], require_no_windows=strict)
+    with pytest.raises(SkipTask if strict else UnsafeDesktop, match="close your" if strict else "windows changed"):
+        await desktop.open_window(TASKS["safari-click"], tmp_path, "http://127.0.0.1/fixture/")
+    assert commands == (["confine_prepare"] if strict else ["confine_prepare", "confine_launch", "confine_claim", "confine_verify"])
