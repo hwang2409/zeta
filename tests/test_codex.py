@@ -3815,10 +3815,19 @@ async def test_auth_failure_and_transport_failure_are_typed(
             request=request,
         )
 
+    store = store_for(tmp_path / "codex.json")
+    refresh_token = store.refresh_token
+
+    async def refresh_with_test_endpoint() -> str:
+        return await refresh_token(
+            lambda: httpx.AsyncClient(transport=httpx.MockTransport(http_handler))
+        )
+
+    monkeypatch.setattr(store, "refresh_token", refresh_with_test_endpoint)
     client = httpx.AsyncClient(transport=httpx.MockTransport(http_handler))
     with pytest.raises(CodexAuthError) as raised:
         await anext(
-            CodexBackend(client=client, token_store=store_for(tmp_path / "codex.json")).complete([], [], control=completion_control())
+            CodexBackend(client=client, token_store=store).complete([], [], control=completion_control())
         )
     assert "access-token-secret-value" not in str(raised.value)
     await client.aclose()
