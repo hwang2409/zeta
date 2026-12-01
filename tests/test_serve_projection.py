@@ -451,17 +451,21 @@ def test_bounded_tool_output_golden_matches_origin_main() -> None:
     assert _params("tool_output", tool_output(event)) == expected
 
 
-def test_element_action_renders_target_without_disclosing_set_value_text() -> None:
+@pytest.mark.parametrize("action", ["set_value", "select_text"])
+def test_element_action_renders_target_without_disclosing_text(action: str) -> None:
     element_id = "10000000-0000-0000-0000-000000000000:12"
-    call = ToolCall("element", "computer", {"action": "set_value", "element_id": element_id, "text": "private input"})
+    call = ToolCall("element", "computer", {"action": action, "element_id": element_id, "text": "private input"})
+    # Only set_value reads back a value; a stray flag on select_text is not projected.
+    computer = {"action": action, "value_differs": True}
     event = StreamEvent(
         StreamEventType.TOOL_EXECUTION_END,
         tool_call=call,
-        tool_result=ToolResult(call.id, "private result", structured_content={"computer": {"action": "set_value"}}),
+        tool_result=ToolResult(call.id, "private result", structured_content={"computer": computer}),
     )
     live = _wire(event, start=False)
     assert live["computer"]["element_id"] == element_id
-    assert live["tool_call"]["arguments"] == {"action": "set_value", "element_id": element_id}
+    assert live["computer"].get("value_differs") is (True if action == "set_value" else None)
+    assert live["tool_call"]["arguments"] == {"action": action, "element_id": element_id}
     entry = SimpleNamespace(
         id="entry", type="message", data={"message": {"role": "assistant", "content": [
             {"type": "tool_use", "tool_call": call.to_dict()}
@@ -474,7 +478,8 @@ def test_element_action_renders_target_without_disclosing_set_value_text() -> No
     output = StringIO()
     Console(file=output, width=80, force_terminal=False).print(render_event(event))
     terminal = output.getvalue()
-    assert "set_value · idle · element 10000000:12" in terminal
+    label = "set_value · idle · element 10000000:12 · value differs" if action == "set_value" else "select_text · idle · element 10000000:12"
+    assert label in terminal
     assert "private input" not in json.dumps((live, history, terminal))
 
 

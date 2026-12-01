@@ -2076,9 +2076,12 @@ A successful `computer` `observe` call includes `ax_elements` (0–300) and
 history. The count is the number of accessibility elements shown to the
 model. The live and fidelity-history computer projections do not include
 accessibility labels, values, or element IDs from the snapshot. Element action
-calls (`press`, `focus`, `set_value`) expose the selected `element_id` in live
-computer state and fidelity-history call arguments. These projections omit the
-text passed to `set_value`.
+calls (`press`, `focus`, `set_value`, `select_text`) expose the selected
+`element_id` in live computer state and fidelity-history call arguments. These
+projections omit the text passed to `set_value` and `select_text`. When a
+completed `set_value` (alone or as the first batch member) reads back a
+different field value, `tool_end` and fidelity history set
+`computer.value_differs: true`; the action is not an error.
 
 A successful `computer` `read_text` call includes `text_lines` (`[start, end,
 total]` line numbers of the returned window; `[0, 0, 0]` for empty text),

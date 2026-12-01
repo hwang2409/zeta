@@ -47,6 +47,7 @@ class ComputerProjection(TypedDict):
     stopped_action: NotRequired[str]
     settle: NotRequired[SettleProjection]
     settle_unavailable: NotRequired[bool]
+    value_differs: NotRequired[bool]
 
 
 def _optional_text(value: object, limit: int) -> str | None:
@@ -133,6 +134,8 @@ def computer_state(
             projected["settle"] = settle
         if state.get("settle_unavailable") is True:
             projected["settle_unavailable"] = True
+        if action in ("set_value", "batch") and state.get("value_differs") is True:
+            projected["value_differs"] = True
     return projected
 
 

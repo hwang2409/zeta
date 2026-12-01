@@ -207,8 +207,12 @@ class MacBackend:
 
     async def element_action(
         self, action: ElementAction, element_id: str, frontmost_bundle_id: str, text: str | None = None,
-    ) -> None:
-        await self._call("ax_action", action=action, element_id=element_id, frontmost_bundle_id=frontmost_bundle_id, text=text)
+        occurrence: int | None = None,
+    ) -> bool:
+        reply = await self._call(
+            "ax_action", action=action, element_id=element_id, frontmost_bundle_id=frontmost_bundle_id, text=text, occurrence=occurrence,
+        )
+        return reply.get("value_differs") is True
 
     async def read_text(self, element_id: str, frontmost_bundle_id: str) -> str:
         reply = await self._call("ax_read", element_id=element_id, frontmost_bundle_id=frontmost_bundle_id)

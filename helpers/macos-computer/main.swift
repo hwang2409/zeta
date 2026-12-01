@@ -754,8 +754,7 @@ func handle(_ op: String, _ req: [String: Any]) throws -> [String: Any] {
     case "ax_snapshot":
         return try accessibilitySnapshot(req)
     case "ax_action":
-        try accessibilityAction(req)
-        return [:]
+        return try accessibilityAction(req)
     case "ax_read":
         return try accessibilityRead(req)
     case "move":
@@ -1088,6 +1087,12 @@ func selfTestConfinement() throws {
         try evalWindow.allow("ax_action", ["action": "set_value", "text": "outside task"])
         throw HelperError.internalError("unlisted AX text allowed in confinement")
     } catch HelperError.actionRefused(_) {}
+    do {
+        try evalWindow.allow("type", ["text": "outside task"])
+        throw HelperError.internalError("unlisted typed text allowed in confinement")
+    } catch HelperError.actionRefused(_) {}
+    // An anchor selects existing text and types nothing, so it needs no allow-list entry.
+    try evalWindow.allow("ax_action", ["action": "select_text", "text": "outside task"])
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: folder) }
