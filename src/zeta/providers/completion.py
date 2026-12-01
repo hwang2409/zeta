@@ -144,6 +144,10 @@ class CompletionRetryBudget:
     attempt_started_at: float | None = None
     committed: bool = False
 
+    def _attempt_limit_reached(self) -> bool:
+        # lock waits have their own bound in _plan_account_lock
+        return self.attempts - self.account_lock_attempts >= self.max_attempts
+
     def start_attempt(
         self,
         owner: str,
@@ -159,8 +163,7 @@ class CompletionRetryBudget:
                 {"attempt": self.attempts, "owner": owner, "probe": True}
             )
             return True
-        # lock waits have their own bound in _plan_account_lock; they do not use provider attempts
-        if self.attempts - self.account_lock_attempts >= self.max_attempts:
+        if self._attempt_limit_reached():
             self.exhausted = True
             self.records.append({"decision": "budget-exhausted"})
             return False
@@ -215,7 +218,7 @@ class CompletionRetryBudget:
             self.account_lock_exclusion_started_at = None
         generic_attempts = self.attempts - self.account_lock_attempts
         explicit_retry_after = retry_after_seconds(source, event_data)
-        if generic_attempts >= self.max_attempts:
+        if self._attempt_limit_reached():
             self.exhausted = True
             self.records.append({"decision": "budget-exhausted"})
             return None
@@ -636,7 +639,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         self._attempt_salvaged = False
         self._pending: deque[StreamEvent] = deque()
         self._pending_retry: RetryPlan | None = None
-        self._transport_deadline = 0.0
+        self._transport_deadline: float | None = None
         self._model_deadline = 0.0
         self._last_model_progress: float | None = None
         self._maximum_progress_gap = 0.0
@@ -662,8 +665,9 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 self._pending_retry = None
                 await self._wait_for_retry(plan.delay)
                 self._control.budget.record_retry(plan)
-            if self._attempt is None:
-                await self._open_attempt()
+            if self._attempt is None and not self._open_attempt():
+                self._closed = True
+                raise RuntimeError("provider retry budget exhausted")
             assert self._attempt is not None
             try:
                 signal = await self._read_signal(self._attempt)
@@ -737,24 +741,28 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 self._closed = True
             return event
 
-    async def _open_attempt(self) -> None:
+    def _open_attempt(self) -> bool:
         now = self._clock.now()
         if not self._control.budget.start_attempt(
             self._adapter.provider,
             now,
             is_rate_limit_hold=self._rate_limit_hold,
         ):
-            self._closed = True
-            raise RuntimeError("provider retry budget exhausted")
+            return False
         self._rate_limit_hold = False
         self._attempt_salvaged = False
         self._attempt = self._adapter.create_attempt(
             self._messages, self._tool_schemas, self._token
         )
-        self._transport_deadline = now + self._transport_idle
-        self._model_deadline = now + self._model_idle
+        self._transport_deadline = None
+        return True
 
     async def _read_signal(self, attempt: ProviderAttempt) -> AttemptSignal:
+        if self._transport_deadline is None:
+            # The producer starts on first read, not when the attempt is admitted.
+            now = self._clock.now()
+            self._transport_deadline = now + self._transport_idle
+            self._model_deadline = now + self._model_idle
         task_deadline = self._control.task_deadline
         deadline = min(
             self._transport_deadline,
@@ -818,16 +826,54 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         error: BaseException | object,
         event_data: Mapping[str, Any] | None = None,
     ) -> bool:
+        if self._is_unauthorized(error):
+            return await self._retry_unauthorized(error)
         try:
-            return await self._retry(error, event_data)
+            return self._retry_allowed(error) and await self._retry(error, event_data)
         finally:
             await self._finish_attempt(error)
 
-    async def _retry(
-        self,
-        error: BaseException | object,
-        event_data: Mapping[str, Any] | None = None,
-    ) -> bool:
+    async def _retry_unauthorized(self, error: object) -> bool:
+        try:
+            try:
+                if (
+                    not self._retry_allowed(error)
+                    or self._refreshed
+                    or self._control.budget._attempt_limit_reached()
+                    or not isinstance(self._attempt, AuthCapableProviderAttempt)
+                ):
+                    return False
+                # A turn abort must not interrupt refresh after the provider rotates the token.
+                self._token = await self._await_step(
+                    self._attempt.refresh_auth(),
+                    deadline=self._control.task_deadline,
+                    deadline_error=TaskDeadlineExceeded(
+                        "finish-gate task safety bound expired"
+                    ),
+                )
+                self._refreshed = True
+                self._check_auth_replay_control()
+            finally:
+                await self._finish_attempt(error)
+            self._check_auth_replay_control()
+            # Admission must succeed before the reset discards visible output.
+            if not self._open_attempt():
+                return False
+            self._retry_usage = None
+            self._reset_emitted_output()
+            return True
+        except BaseException:
+            self._closed = True
+            raise
+
+    def _check_auth_replay_control(self) -> None:
+        deadline = self._control.task_deadline
+        if deadline is not None and self._clock.now() >= deadline:
+            raise TaskDeadlineExceeded("finish-gate task safety bound expired")
+        if self._control.abort and self._control.abort.is_set():
+            raise asyncio.CancelledError
+
+    def _retry_allowed(self, error: object) -> bool:
         if self._committed or self._control.budget.committed:
             self._control.budget.records.append(
                 {
@@ -840,20 +886,16 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         if self._control.abort and self._control.abort.is_set():
             self._record_failure_decision(error, will_retry=False)
             return False
-        if self._is_unauthorized(error):
-            if self._refreshed or not isinstance(
-                self._attempt, AuthCapableProviderAttempt
-            ):
-                return False
-            self._token = await self._await_step(
-                self._attempt.refresh_auth(),
-                deadline=self._control.task_deadline,
-                deadline_error=TaskDeadlineExceeded(
-                    "finish-gate task safety bound expired"
-                ),
-            )
-            self._refreshed = True
-            return True
+        if self._emitted and self._control.reset is ResetPolicy.NO_RESET:
+            self._record_failure_decision(error, will_retry=False)
+            return False
+        return True
+
+    async def _retry(
+        self,
+        error: BaseException | object,
+        event_data: Mapping[str, Any] | None = None,
+    ) -> bool:
         retryable = retryable_provider_error(error, event_data)
         plan = self._control.budget.plan(
             error, self._clock.now(), event_data=event_data
@@ -870,17 +912,12 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                         max(0, self._control.budget.attempts - 1),
                     )
             return False
-        if self._emitted and self._control.reset is ResetPolicy.NO_RESET:
-            self._record_failure_decision(error, will_retry=False)
-            return False
         notice = self._retry_notice(plan, error)
         if self._retry_usage is not None:
             notice.data["usage"] = self._retry_usage
             self._retry_usage = None
         self._pending.append(notice)
-        if self._emitted:
-            self._pending.append(StreamEvent(StreamEventType.ASSISTANT_RESET))
-            self._emitted = False
+        self._reset_emitted_output()
         if plan.subscription_limit is not None and self._control.account_limit is not None:
             # a suggestion only: the runtime never switches accounts by itself
             suggestion = await self._control.account_limit(error)
@@ -891,6 +928,11 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         if plan.is_rate_limit_hold:
             self._rate_limit_state = self._hold_generation()
         return True
+
+    def _reset_emitted_output(self) -> None:
+        if self._emitted:
+            self._pending.append(StreamEvent(StreamEventType.ASSISTANT_RESET))
+            self._emitted = False
 
     def _hold_generation(self) -> tuple[object, object]:
         account = self._control.account_generation
@@ -1269,8 +1311,8 @@ def retry_error_label(error: BaseException | object) -> str:
         return "provider error (invalid_request_error)"
     if status_code is not None:
         return f"{status_code} server error"
-    if getattr(error, "retryable", False):
-        return "provider overloaded"
     if transient_network_error(error):
         return "network error"
+    if getattr(error, "retryable", False):
+        return "provider overloaded"
     return "provider error"
