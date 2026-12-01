@@ -213,7 +213,8 @@ async def test_close_never_waits_on_default_executor(
                 if job is None:
                     await _until(lambda: client._pending, "call is pending")
                 else:
-                    await await_or_fail(gate.entered.wait(), what=f"{job} job is held")
+                    # a job queued on the held executor instead also stops the reader: close must not wait on it
+                    await _until(lambda: gate.entered.is_set() or executor.queued.is_set(), f"{job} job is held")
                     # exit or EOF mid-frame retired the child: its caller stays eligible for the reply
                     await _until(lambda: client._invalidation is not None, "retirement")
                     assert client._invalidation.final_ids
