@@ -4994,8 +4994,10 @@ async def test_serve_maps_tool_output_limit_recovery_and_error() -> None:
     client.runtime = SimpleNamespace(state=None)
     notifications: list[tuple[str, dict[str, object]]] = []
 
-    async def notify(event: str, session_id: str | None, **fields: object) -> None:
-        del session_id
+    async def notify(
+        event: str, session_id: str | None, *, keep_admitted: bool = False, **fields: object,
+    ) -> None:
+        del session_id, keep_admitted
         notifications.append((event, fields))
 
     def ignore_stale_approvals(_session_id: str | None) -> None:
