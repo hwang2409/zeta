@@ -1,8 +1,8 @@
 """Builds the native macOS helper with swiftc and checks a read-only hello round-trip.
 
-Skipped where swiftc is unavailable (so Ubuntu CI skips and macOS CI builds). Only ``hello`` is
-sent: it reads permission state via CGPreflightScreenCaptureAccess / AXIsProcessTrusted without
-prompting and performs no capture or input, so it is safe on a headless CI runner.
+Skipped where swiftc is unavailable (so Ubuntu CI skips and macOS CI builds). The helper
+requests never capture or post input: ``hello`` reads permission state without prompting, and
+malformed requests test refusal without a desktop fixture.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from zeta.tools.computer.helper_client import HelperClient
+from zeta.tools.computer.helper_client import HelperClient, HelperError
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BUILD_SCRIPT = REPO_ROOT / "scripts" / "build-computer-helper.sh"
@@ -86,9 +86,12 @@ def test_helper_builds_and_answers_hello() -> None:
 def test_selftest_confinement_excludes_existing_windows_and_checks_each_event() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         subprocess.run(["sh", str(BUILD_SCRIPT), tmp], check=True, capture_output=True, timeout=300)
-        output = subprocess.check_output(
-            [str(Path(tmp) / "zeta-computer-helper"), "--selftest-confinement"], text=True, timeout=15,
-        )
+        binary = str(Path(tmp) / "zeta-computer-helper")
+        with HelperClient([binary, "--confine-to-window"], timeout=15.0) as client:
+            with pytest.raises(HelperError) as exc:
+                client.request("ax_action", action="set_value", text="unlisted café")
+            assert exc.value.code == "bad_request", str(exc.value)  # No destination was supplied.
+        output = subprocess.check_output([binary, "--selftest-confinement"], text=True, timeout=15)
     assert output.strip() == "confinement self-test ok"
 
 

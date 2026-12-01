@@ -17,7 +17,6 @@ final class EvalWindow {
     private var fixtureTarget = ""
     private var before: [WindowIdentity.Key: WindowIdentity]?
     private var keys: Set<String> = []
-    private var allowedText: Set<String> = []
     private var inset = CGPoint.zero
     let enabled = CommandLine.arguments.contains("--confine-to-window")
 
@@ -313,11 +312,6 @@ final class EvalWindow {
 
     func allow(_ op: String, _ req: [String: Any]) throws {
         switch op {
-        case "ax_action":
-            if req["action"] as? String == "set_value",
-               !allowedText.contains(req["text"] as? String ?? "") {
-                throw HelperError.actionRefused("text is outside the task allowlist")
-            }
         case "key":
             let parts = (req["combo"] as? String ?? "").lowercased().components(separatedBy: "+")
             let modifiers = parts.dropLast().map { part in
@@ -334,8 +328,6 @@ final class EvalWindow {
             }
             if !keys.contains(key) || req["hold"] as? Bool == true || req["release"] as? Bool == true
                 || (req["repeat"] as? Int ?? 1) != 1 { throw HelperError.actionRefused("shortcut is outside the task allowlist") }
-        case "type":
-            if !allowedText.contains(req["text"] as? String ?? "") { throw HelperError.actionRefused("text is outside the task allowlist") }
         case "mouse_down", "mouse_up": throw HelperError.actionRefused("held pointer buttons are disabled in confined mode")
         case "click":
             if (req["button"] as? String ?? "left") != "left" || (req["count"] as? Int ?? 1) != 1 {
@@ -450,7 +442,7 @@ final class EvalWindow {
         case "confine_prepare":
             guard claimed == nil, let bundle = req["bundle"] as? String, [browser, textEdit].contains(bundle),
                   let target = req["fixture_target"] as? String, !target.isEmpty,
-                  let shortcuts = req["keys"] as? [String], let texts = req["texts"] as? [String],
+                  let shortcuts = req["keys"] as? [String],
                   let offsets = req["inset"] as? [Int], offsets.count == 2, offsets.allSatisfy({ $0 >= 0 })
             else { throw refused("invalid window confinement request") }
             bundleID = bundle
@@ -465,7 +457,6 @@ final class EvalWindow {
                 fixtureTarget = canonicalDocumentPath(target) ?? ""
             }
             keys = Set(shortcuts)
-            allowedText = Set(texts)
             inset = CGPoint(x: offsets[0], y: offsets[1])
             before = try prepareSnapshot()
             if req["require_no_windows"] as? Bool == true && before?.isEmpty == false {
