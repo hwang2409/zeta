@@ -16,7 +16,17 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from .fixture import BROWSER, FINDER, GROUPS, TASKS, TERMINAL_CHECKS, TEXTEDIT, grade_files, seed, serve
+from .fixture import (
+    BROWSER,
+    FINDER,
+    GROUPS,
+    TASKS,
+    TERMINAL_CHECKS,
+    TEXTEDIT,
+    grade_files,
+    seed,
+    serve,
+)
 from .results import SCHEMA, atomic_json, compare
 
 DEFAULT_PROVIDER = "codex"

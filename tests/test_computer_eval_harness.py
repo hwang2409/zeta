@@ -8,7 +8,14 @@ from urllib.request import ProxyHandler, build_opener
 
 import pytest
 
-from evals.computer_macos.fixture import BROWSER, TASKS, TERMINAL_CHECKS, grade_files, seed, serve
+from evals.computer_macos.fixture import (
+    BROWSER,
+    TASKS,
+    TERMINAL_CHECKS,
+    grade_files,
+    seed,
+    serve,
+)
 from evals.computer_macos.results import SCHEMA, atomic_json, compare
 from evals.computer_macos.run import (
     DEFAULT_MODEL,

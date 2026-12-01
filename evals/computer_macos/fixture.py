@@ -99,13 +99,15 @@ LEGACY = {
 }
 
 
+# Native popup menus leave the claimed window. Use in-page listboxes for v2 choices.
 _DENSE = """
 <style>
 body { font-size: 16px; margin: 24px; }
 form { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; max-width: 950px; }
 label { display: block; margin: 5px 0; }
 fieldset { min-width: 0; border: 1px solid #9aa7b6; }
-input:not([type]) { width: 90%; }
+input:not([type]), select { width: 90%; }
+select { display: block; }
 button { justify-self: start; margin: 0; }
 </style>
 <fieldset><legend>Identity</legend>
@@ -117,8 +119,8 @@ button { justify-self: start; margin: 0; }
 </fieldset>
 <fieldset><legend>Assignment</legend>
 <label>Team <input name="team"></label>
-<label>Role <select name="role"><option>Associate</option><option>Analyst</option><option>Manager</option></select></label>
-<label>Timezone <select name="zone"><option>UTC+00:00</option><option>UTC−05:00</option><option>UTC−05:30</option></select></label>
+<label>Role <select size="3" name="role"><option selected>Associate</option><option>Analyst</option><option>Manager</option></select></label>
+<label>Timezone <select size="3" name="zone"><option selected>UTC+00:00</option><option>UTC−05:00</option><option>UTC−05:30</option></select></label>
 <p>Notifications</p>
 <label><input type="radio" name="notifications" value="Daily" checked> Daily</label>
 <label><input type="radio" name="notifications" value="Weekly"> Weekly</label>
@@ -141,8 +143,9 @@ _REORDER = """
 body { font-size: 16px; margin: 24px; }
 th, td { padding: 2px 14px; text-align: left; }
 td button { padding: 2px 8px; margin: 0; }
+select { vertical-align: middle; }
 </style>
-<label>Case status <select id="filter"><option>All</option><option>Pending</option></select></label>
+<label>Case status <select size="2" id="filter"><option selected>All</option><option>Pending</option></select></label>
 <p id="status" role="status">All cases</p>
 <table><thead><tr><th>Case</th><th>Office</th><th>Status</th><th>Action</th></tr></thead>
 <tbody id="cases"></tbody></table>
@@ -175,26 +178,26 @@ filter.onchange = async () => {
 """
 
 _WIZARD = """
-<style>body{font-size:18px;margin:28px} label{display:block} h2{margin-bottom:12px}</style>
+<style>body{font-size:18px;margin:28px} label{display:block} select{vertical-align:middle;min-width:140px} h2{margin-bottom:12px}</style>
 <section><h2>Shipment identity</h2>
 <label>Shipment ID <input name="shipment" required></label>
-<label>Dock <select name="dock" required><option value="">Choose dock</option>
+<label>Dock <select size="4" name="dock" required><option selected value="">Choose dock</option>
 <option>Dock 1</option><option>Dock 2</option><option>Dock 3</option></select></label></section>
 <section hidden><h2>Carrier</h2>
-<label>Carrier <select name="carrier" required><option value="">Choose carrier</option>
+<label>Carrier <select size="4" name="carrier" required><option selected value="">Choose carrier</option>
 <option>Birch Transit</option><option>Pine Freight</option><option>Cedar Cargo</option></select></label>
-<label>Priority <select name="priority" required><option value="">Choose priority</option>
+<label>Priority <select size="4" name="priority" required><option selected value="">Choose priority</option>
 <option>Express</option><option>Normal</option><option>Deferred</option></select></label></section>
 <section hidden><h2>Cargo</h2>
 <label>Crates <input name="crates" required inputmode="numeric" pattern="[1-9][0-9]*"></label>
 <label><input type="checkbox" name="inspection" value="yes"> Inspection required</label></section>
 <section hidden><h2>Route</h2>
-<label>First leg <select name="first" required><option value="">Choose</option>
+<label>First leg <select size="4" name="first" required><option selected value="">Choose</option>
 <option>North</option><option>South</option><option>East</option></select></label>
-<label>Second leg <select name="second" required><option value="">Choose</option>
+<label>Second leg <select size="4" name="second" required><option selected value="">Choose</option>
 <option>North</option><option>South</option><option>East</option></select></label></section>
 <section hidden><h2>Delivery</h2>
-<label>Delivery window <select name="window" required><option value="">Choose window</option>
+<label>Delivery window <select size="4" name="window" required><option selected value="">Choose window</option>
 <option>12:00–14:00</option><option>14:00–16:00</option><option>16:00–18:00</option></select></label></section>
 <section hidden><h2>Review shipment</h2><p>Alternative priority: Express (not applied)</p>
 <table id="summary"></table><button name="reviewed" value="1">Confirm shipment</button></section>
