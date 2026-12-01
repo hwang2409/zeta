@@ -49,7 +49,7 @@ from .diagnostics import capture_peer_identity, log_stuck_holder
 from .handlers.projects import ProjectRequests
 from .handlers.registry import dispatch as _dispatch_request
 from .handlers.registry import state_read_available
-from .handlers.request_errors import request_error
+from .handlers.request_errors import request_error_frame
 from .handlers.resources._mcp_auth import MCPAuth, MCPAuthConnection
 from .parking import ParkedPairs
 from .protocol import (
@@ -968,12 +968,8 @@ class _Client:
                 if not self.handshaken:
                     self.connections.release(self)
         except Exception as exc:  # noqa: BLE001 - keep the socket alive
-            descriptor, message, data = request_error(exc)
-            await self._reply_error(
-                settlement,
-                self.codec.error_response(request_id, descriptor, message, data),
-                internal=exc if descriptor is ErrorDescriptor.INTERNAL_ERROR else None,
-            )
+            frame, unexpected = request_error_frame(self.codec, request_id, exc)
+            await self._reply_error(settlement, frame, internal=exc if unexpected else None)
         else:
             if request["method"] in {"session_history_and_subscribe", "child_run_events"}:
                 baseline_builder = (
