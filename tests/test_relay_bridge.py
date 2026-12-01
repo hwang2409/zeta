@@ -13,8 +13,8 @@ import pytest_asyncio
 
 from tests.support.fake_relay import ORIGIN, FakeRelay
 from tests.test_project_inbox import _projects
-from zeta.project_inbox import ProjectInbox
-from zeta.relay.bridge import RelayBridge
+from zeta.project_inbox import InboxError, ProjectInbox
+from zeta.relay.bridge import RelayBridge, RelayNotEnrolled
 from zeta.relay.client import RelayError, exchange_enrollment
 from zeta.relay.credential import save_credential
 
@@ -97,6 +97,7 @@ class _Harness:
         self.owner_loop = asyncio.get_running_loop()
         self.wakes = asyncio.Queue()
         self.tasks = []
+        self.notices = []
         self.now = _NOW
         self.project = project
         self.address = f"runner/{project}/receiver"
@@ -106,7 +107,7 @@ class _Harness:
         return RelayBridge(
             home, self.inbox, project_id=self.project, session_id=session,
             notify=lambda: self.owner_loop.call_soon_threadsafe(self.wakes.put_nowait, True),
-            now=lambda: self.now, sleep=self.clock.sleep, transport=self.wire, start_task=self.start_task,
+            notice=self.notices.append, now=lambda: self.now, sleep=self.clock.sleep, transport=self.wire, start_task=self.start_task,
         )
 
     def start_task(self, coroutine):
@@ -184,7 +185,26 @@ async def _conflict(h):
     status = h.bridge.status()
     assert status["state"] == "reconnecting"
     assert "different content" in status["last_error"]
+    assert h.notices == ["import_degraded"]
 
+
+async def _notice_after_recovery(h):
+    def reject(_):
+        raise InboxError("temporary import failure")
+
+    h.inbox.before_publish = reject
+    await h.send()
+    await h.clock.release(1)
+    await h.wire.next("stream")
+    gate = await h.clock.pending(2)
+    assert h.notices == ["import_degraded"]
+    h.inbox.before_publish = lambda _: None
+    gate.set()
+    assert await h.wire.next("ack") == {"cursor": 1}
+    h.inbox.before_publish = reject
+    await h.send()
+    await h.clock.pending(1)
+    assert h.notices == ["import_degraded", "import_degraded"]
 
 async def _reconnect(h):
     h.wire.fake.inject_frame(b"event: unexpected\n\n")
@@ -246,6 +266,7 @@ async def _rejoin_then_revoke(h, route):
     assert h.wire.calls["join"] == 2
     assert h.wire.calls[route] == (3 if route == "stream" else 2)
     assert h.wire.calls["leave"] == 0
+    assert h.notices == ["rejoined", "revoked"]
     status = h.bridge.status()
     assert status["state"] == "revoked" and "authorization" in status["last_error"]
     with pytest.raises(RuntimeError, match="authorization"):
@@ -320,6 +341,18 @@ async def _close_drains(h):
         await replay.aclose()
 
 
+async def _not_enrolled(h):
+    missing = h.make_bridge(h.home / "not-enrolled")
+    try:
+        with pytest.raises(RelayNotEnrolled) as error:
+            await missing.join("receiver")
+        assert str(error.value) == "this machine is not enrolled; henry runs `zeta relay enroll ...`"
+        assert missing.status()["state"] == "off"
+        assert h.wire.calls["join"] == 1
+    finally:
+        await missing.aclose()
+
+
 async def _join_conflict(h):
     assert await h.bridge.join("receiver") == h.address
     assert h.wire.calls["join"] == 1
@@ -338,9 +371,9 @@ async def _join_conflict(h):
 
 @pytest.mark.parametrize("scenario,args", [
     (_lease_and_busy_inbox, ()), (_conflict, ()), (_reconnect, ()), (_lost_ack, ()),
-    (_expired, ()), (_send_retry, ()), (_close_drains, ()), (_join_conflict, ()),
+    (_notice_after_recovery, ()), (_not_enrolled, ()), (_expired, ()), (_send_retry, ()), (_close_drains, ()), (_join_conflict, ()),
     *[(_rejoin_then_revoke, (route,)) for route in ("send", "ack", "renew", "stream")],
-], ids=["lease-and-wake", "conflict", "backoff", "ack-replay", "expired", "send-retry", "close-drains",
+], ids=["lease-and-wake", "conflict", "backoff", "ack-replay", "notices-reset", "not-enrolled", "expired", "send-retry", "close-drains",
         "join-conflict", "send-401", "ack-401", "renew-401", "stream-401"])
 @pytest.mark.asyncio
 async def test_bridge(harness, scenario, args):

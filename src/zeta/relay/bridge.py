@@ -27,6 +27,12 @@ _RELAY_ERRORS = (RelayError, RelayProtocolError, RelayTransportError)
 _RECONNECT_ERRORS = (*_RELAY_ERRORS, InboxError)
 _REVOKED = "relay authorization failed after rejoin; check machine enrollment"
 
+RelayNotice = Literal["revoked", "import_degraded", "rejoined"]
+
+
+class RelayNotEnrolled(CredentialError):
+    """No relay credential exists for this machine."""
+
 
 def _inbox_message(message: Message) -> dict[str, Any]:
     return {
@@ -60,7 +66,7 @@ class RelayBridge:
 
     def __init__(
         self, home: Path, inbox: ProjectInbox, *, project_id: str, session_id: str,
-        notify: Callable[[], None],
+        notify: Callable[[], None], notice: Callable[[RelayNotice], None],
         start_task: Callable[[Coroutine[Any, Any, None]], asyncio.Task[None]] = asyncio.create_task,
         transport: httpx.AsyncBaseTransport | None = None,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
@@ -71,6 +77,7 @@ class RelayBridge:
         self._project_id = project_id
         self._session_id = session_id
         self._notify = notify
+        self._notice = notice
         self._start_task = start_task
         self._transport = transport
         self._now = now
@@ -87,6 +94,7 @@ class RelayBridge:
         self._state: Literal["off", "joining", "live", "reconnecting", "revoked", "closed"] = "off"
         self._last_error: str | None = None
         self._backoff = 1
+        self._degraded_cursor: int | None = None
 
     def status(self) -> dict[str, str | None]:
         return {
@@ -106,6 +114,7 @@ class RelayBridge:
             self._stop.clear()
             self._started.clear()
             self._state, self._last_error = "joining", None
+            self._degraded_cursor = None
             try:
                 self._join = await self._initial_join(name)
             except (*_RELAY_ERRORS, CredentialError) as exc:
@@ -129,7 +138,7 @@ class RelayBridge:
     async def _initial_join(self, name: str) -> Join:
         credential = await asyncio.to_thread(load_credential, self._home)
         if credential is None:
-            raise CredentialError("relay is not enrolled; run zeta relay enroll")
+            raise RelayNotEnrolled("this machine is not enrolled; henry runs `zeta relay enroll ...`")
         self._client = RelayClient(credential, transport=self._transport)
         try:
             return await self._client.join(self._project_id, self._session_id, name)
@@ -217,11 +226,15 @@ class RelayBridge:
                 if exc.status == 401:
                     self._revoke()
                 raise
+            self._notice("rejoined")
             return self._join
 
     def _revoke(self) -> None:
+        if self._state == "revoked":
+            return
         self._state, self._last_error = "revoked", _REVOKED
         self._stop.set()
+        self._notice("revoked")
 
     async def _supervise(self) -> None:
         children = (
@@ -278,7 +291,7 @@ class RelayBridge:
                 opened = True
                 if not pending_ack:
                     replacement = None
-                if not self._stop.is_set() and current is self._join:
+                if not self._stop.is_set() and current is self._join and self._degraded_cursor is None:
                     self._state, self._last_error = "live", None
 
             try:
@@ -287,10 +300,12 @@ class RelayBridge:
                         if self._stop.is_set() or join is not self._join:
                             break
                         if message.expires_at > self._now():
-                            await self._import(message)
+                            await self._import(cursor, message)
                         if self._stop.is_set() or join is not self._join:
                             break
                         await self._client.ack(join, cursor)
+                        if self._degraded_cursor is not None and cursor >= self._degraded_cursor:
+                            self._degraded_cursor = None
                         replacement = None
                         retrying_ack = False
                         self._backoff = 1
@@ -320,10 +335,15 @@ class RelayBridge:
             return None
         return await self._reauthenticate(failed)
 
-    async def _import(self, message: Message) -> None:
+    async def _import(self, cursor: int, message: Message) -> None:
         worker = asyncio.create_task(asyncio.to_thread(self._publish, message))
         try:
             await asyncio.shield(worker)
+        except InboxError:
+            if self._degraded_cursor is None:
+                self._degraded_cursor = cursor
+                self._notice("import_degraded")
+            raise
         except asyncio.CancelledError:
             await _drain(worker)
             raise
