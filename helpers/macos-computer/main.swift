@@ -882,6 +882,12 @@ func selfTestLifecycle() {
 }
 
 func selfTestConfinement() throws {
+    let path = "/var/folders/fixture space/doc.txt"
+    guard canonicalDocumentPath(path) == canonicalDocumentPath("file:///private/var/folders/fixture%20space/doc.txt"),
+          canonicalDocumentPath(path)?.hasSuffix("/fixture space/doc.txt") == true,
+          canonicalDocumentPath("https://example.test/doc.txt") == nil else {
+        throw HelperError.internalError("fixture path canonicalization failed")
+    }
     let snapshot = [(1, ["title", "url"]), (2, ["other"])]
     guard sameWindowState(snapshot, Array(snapshot.reversed()), sameID: ==),
           !sameWindowState(snapshot, [(1, ["title", "different-url"]), (2, ["other"])], sameID: ==),

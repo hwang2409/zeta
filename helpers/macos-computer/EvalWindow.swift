@@ -51,21 +51,36 @@ final class EvalWindow {
 
     private func refused(_ reason: String) -> HelperError { .notPermitted(reason) }
 
+    private func document(_ window: AXUIElement) -> String? {
+        (attr(window, kAXDocumentAttribute) as String?)
+            ?? (attr(window, kAXDocumentAttribute) as URL?)?.absoluteString
+    }
+
     private func matches(_ window: AXUIElement) -> Bool {
         if !documentRoot.isEmpty {
-            let item: String = attr(window, kAXDocumentAttribute) ?? ""
-            guard let url = URL(string: item), url.isFileURL else { return false }
-            return url.standardizedFileURL.resolvingSymlinksInPath().path == documentRoot
+            return document(window).flatMap(canonicalDocumentPath) == documentRoot
         }
         let title: String = attr(window, kAXTitleAttribute) ?? ""
         return title == marker
     }
 
-    private func claim() throws -> AXUIElement? {
-        if let claimed { return claimed }
-        guard !bundleID.isEmpty else { return nil }
-        claimed = try claimNewWindow(try windows(bundleID), excluding: before?.map(\.window) ?? [], isSame: CFEqual, matches: matches)
-        return claimed
+    private func claim() throws -> [String: Any] {
+        if claimed != nil { return ["claimed": true] }
+        guard let before, !bundleID.isEmpty else { throw refused("fixture window was not prepared") }
+        let excluded = before.map(\.window)
+        let windows = try windows(bundleID)
+        claimed = try claimNewWindow(windows, excluding: excluded, isSame: CFEqual, matches: matches)
+        if claimed != nil { return ["claimed": true] }
+        let newWindows = windows.filter { window in !excluded.contains { CFEqual($0, window) } }
+        let observed = newWindows.filter { (attr($0, kAXTitleAttribute) as String?) == marker }.map { window in
+            guard let value = document(window) else { return "<missing>" }
+            guard let path = canonicalDocumentPath(value), !documentRoot.isEmpty,
+                  path.hasPrefix(URL(fileURLWithPath: documentRoot).deletingLastPathComponent().path + "/") else {
+                return "<outside fixture>"
+            }
+            return value
+        }
+        return ["claimed": false, "new_windows": newWindows.count, "fixture_documents": observed]
     }
 
     private func tabs(_ item: AXUIElement, depth: Int) -> [String] {
@@ -244,7 +259,7 @@ final class EvalWindow {
             else { throw refused("invalid window confinement request") }
             bundleID = bundle
             marker = title
-            documentRoot = root
+            documentRoot = root.isEmpty ? "" : URL(fileURLWithPath: root).standardizedFileURL.resolvingSymlinksInPath().path
             keys = Set(shortcuts)
             allowedText = Set(texts)
             inset = CGPoint(x: offsets[0], y: offsets[1])
@@ -255,7 +270,7 @@ final class EvalWindow {
             }
             return ["has_windows": false]
         case "confine_claim":
-            do { return ["claimed": try claim() != nil] }
+            do { return try claim() }
             catch let error as AXWindowsUnavailable where [AXError.cannotComplete, .noValue, .attributeUnsupported].contains(error.code) {
                 return ["claimed": false, "ax_error": error.code.rawValue]
             }
@@ -279,4 +294,10 @@ func sameWindowState<ID>(_ before: [(ID, [String])], _ after: [(ID, [String])], 
     before.count == after.count && before.allSatisfy { id, values in
         after.contains { sameID(id, $0.0) && values == $0.1 }
     }
+}
+
+func canonicalDocumentPath(_ value: String) -> String? {
+    let url = value.hasPrefix("/") ? URL(fileURLWithPath: value) : URL(string: value)
+    guard let url, url.isFileURL, url.host == nil || url.host == "" || url.host == "localhost" else { return nil }
+    return url.standardizedFileURL.resolvingSymlinksInPath().path
 }

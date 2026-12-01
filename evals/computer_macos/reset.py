@@ -100,6 +100,7 @@ class Desktop(MacBackend):
             except (subprocess.SubprocessError, OSError) as exc:
                 raise UnsafeDesktop(f"could not open the local fixture: {exc}") from exc
         last_ax_error = None
+        diagnostics = "no matching AX window"
         try:
             async with asyncio.timeout(5):
                 while True:
@@ -108,13 +109,17 @@ class Desktop(MacBackend):
                         if (await self._call("confine_verify", exclude_claim=True))["window_check"] != "unchanged":
                             raise UnsafeDesktop("pre-existing windows changed during fixture launch")
                         return method
+                    if "new_windows" in claim:
+                        diagnostics = f"no matching AX window; new windows={claim['new_windows']}"
+                        if claim["fixture_documents"]:
+                            diagnostics += f"; fixture title AXDocument={claim['fixture_documents']!r}"
                     if (code := claim.get("ax_error")) is not None and code != last_ax_error:
                         print(f"waiting for {task.app} fixture window (AX error {code})", flush=True)
                         last_ax_error = code
                     await asyncio.sleep(0.1)
         except TimeoutError as exc:
-            detail = f" (last AX error {last_ax_error})" if last_ax_error is not None else " (no matching AX window)"
-            raise UnsafeDesktop(f"could not claim the opened fixture window by its unique marker{detail}") from exc
+            detail = f"; last AX error {last_ax_error}" if last_ax_error is not None else ""
+            raise UnsafeDesktop(f"could not claim the opened fixture window by its unique marker ({diagnostics}{detail})") from exc
 
     async def close_window(self) -> None:
         if not self._started:
