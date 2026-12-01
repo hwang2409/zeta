@@ -199,22 +199,30 @@ class Desktop(MacBackend):
         if self._spawn is None:
             return None
         child = self.browser
-        while True:
-            args = {"pid": child.pid} if child is not None and child.poll() is None else {}
-            reply = await super()._call("confine_close", **args)
-            if child is not None and reply.get("browser_registration_refused"):
-                # This handle is the process we spawned with a disposable profile, not a PID from AX.
-                child.kill()
-                self.browser_terminated_pid = child.pid
-                await asyncio.to_thread(child.wait, timeout=1)
-                break
-            if self._window_check(reply) == "changed" or reply["closed"]:
-                break
-            await asyncio.sleep(0.05)
-        if child is not None:
-            child.poll()
-            self.browser = None
+        try:
+            while True:
+                args = {"pid": child.pid} if child is not None and child.poll() is None else {}
+                reply = await super()._call("confine_close", **args)
+                if child is not None and reply.get("browser_registration_refused"):
+                    break
+                if self._window_check(reply) == "changed" or reply["closed"]:
+                    break
+                await asyncio.sleep(0.05)
+        finally:
+            self._reap_browser()
         return reply.get("cleanup_incomplete")
+
+    def _reap_browser(self) -> None:
+        """Kill the Chrome for Testing child we spawned, on every exit path; it is never a PID from AX."""
+        child, self.browser = self.browser, None
+        if child is None or child.poll() is not None:
+            return
+        child.kill()
+        self.browser_terminated_pid = child.pid
+        try:
+            child.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass  # SIGKILL was sent; do not hold cleanup longer.
 
     async def verify_windows(self) -> str:
         return self._window_check(await super()._call("confine_verify", finish=True)) or "not_checked"
@@ -224,3 +232,4 @@ class Desktop(MacBackend):
 
     def force_stop(self) -> None:
         self._client.kill()
+        self._reap_browser()

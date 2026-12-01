@@ -564,6 +564,63 @@ async def test_browser_claim_and_cleanup_use_only_the_child(monkeypatch, tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_abort_past_cleanup_budget_kills_owned_browser(monkeypatch, tmp_path):
+    # Smoke retention-k1-dbb3130e3: launch saw changed windows, the close loop outran the budget,
+    # and the harness's own Chrome for Testing child kept running.
+    from evals.computer_macos import run
+    from evals.computer_macos.reset import Desktop as GuardedDesktop
+    from evals.computer_macos.reset import UnsafeDesktop
+    from zeta.tools.computer.helper_client import HelperClient
+
+    class Child:
+        pid = 31415
+        returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            self.returncode = -9
+
+        def wait(self, *, timeout):
+            assert self.returncode is not None
+
+    child = Child()
+
+    def request(_client, op, **args):
+        if op == "hello":
+            return dict.fromkeys(("screen_recording", "accessibility", "kill_switch"), True)
+        if op == "state":
+            return {"locked": False, "secure_input": False, "frontmost_bundle_id": BROWSER}
+        if op == "confine_prepare":
+            return {"has_windows": False}
+        if op == "confine_launch":
+            return {"launch": "isolated-browser"}
+        if op == "confine_claim":
+            return {"claimed": True}
+        if op == "confine_verify":
+            return {"window_check": "changed", "window_changes": [{"pid": 1}]}
+        assert op == "confine_close"
+        return {"closed": False}  # the helper never settles the browser
+
+    monkeypatch.setenv("ZETA_EVAL_BROWSER", str(tmp_path / "browser"))
+    monkeypatch.setattr("evals.computer_macos.reset.subprocess.Popen", lambda *_a, **_k: child)
+    monkeypatch.setattr(HelperClient, "start", lambda _client: None)
+    monkeypatch.setattr(HelperClient, "request", request)
+    monkeypatch.setattr(HelperClient, "kill", lambda _client: None)
+    monkeypatch.setattr(run, "CLEANUP_SECONDS", 0.3)
+    backend = GuardedDesktop(["unused-helper"])
+    workspace = tmp_path / "trial"
+    workspace.mkdir()
+    rows = []
+    with eval_home(tmp_path) as home, pytest.raises(UnsafeDesktop, match="window reset exceeded cleanup budget"):
+        await asyncio.wait_for(run_trial("browser-click", 1, ScriptedProvider([]), backend, workspace, home, rows), 10)
+    assert rows[0]["failure_reason"] == "pre-existing windows changed during fixture launch"
+    assert child.returncode == -9, "the harness's own browser child outlived the aborted trial"
+    assert backend.browser is None
+
+
+@pytest.mark.asyncio
 async def test_capture_safety_stop_resets_and_next_trial_preflights(tmp_path):
     from evals.computer_macos.reset import TaskSafetyStop
 
