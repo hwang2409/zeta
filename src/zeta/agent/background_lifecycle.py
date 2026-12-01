@@ -35,6 +35,7 @@ from .receipt import (
     build_agent_receipt,
     build_explicit_finish_receipt,
     child_cleanup_details,
+    killed_task_notice,
     lifecycle_tool_result,
     receipt_tool_result,
 )
@@ -661,12 +662,8 @@ async def finish_background_child(
         killed_task_ids_truncated = len(killed_tasks) > len(
             killed_task_metadata
         ) or any(len(task_id) > 64 for task_id in killed_tasks)
-        killed_task_notice = (
-            f"\nbackground tasks killed on {close_event}; cause: {close_cause}: "
-            + ", ".join(
-                f"{task_id} (background command; archive: {child_path}/background-output.archive)"
-                for task_id in killed_tasks
-            )
+        kill_notice = (
+            killed_task_notice(close_event, killed_tasks, child_path)
             if killed_tasks
             else None
         )
@@ -706,7 +703,7 @@ async def finish_background_child(
             if "stats" in build_parameters:
                 build_kwargs["stats"] = terminal_stats
             if "notice" in build_parameters:
-                build_kwargs["notice"] = killed_task_notice
+                build_kwargs["notice"] = kill_notice
             if "notice_items" in build_parameters:
                 build_kwargs["notice_items"] = killed_tasks or None
             if build_kwargs:

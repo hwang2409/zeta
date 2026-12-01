@@ -317,13 +317,22 @@ class ProjectRegistry(
         finally:
             os.close(root_fd)
 
-    def state_projects_read_only(self) -> list[tuple[Project, int]]:
-        """Read project records and count links without touching transcripts."""
+    def _read_unlocked[T](self, operation: Callable[[int], list[T]]) -> list[T]:
+        """Run one read on the root without the identity lock. Safe because every
+        project directory and project.json is published whole by a rename."""
         try:
             root_fd, _ = self._open_root()
         except ProjectNotFoundError:
             return []
         try:
+            return operation(root_fd)
+        finally:
+            os.close(root_fd)
+
+    def state_projects_read_only(self) -> list[tuple[Project, int]]:
+        """Read project records and count links without touching transcripts."""
+
+        def read(root_fd: int) -> list[tuple[Project, int]]:
             rows = []
             for project in self._list_locked(root_fd):
                 fd = self._project_dir(root_fd, project.project_id)
@@ -333,8 +342,12 @@ class ProjectRegistry(
                 finally:
                     os.close(fd)
             return rows
-        finally:
-            os.close(root_fd)
+
+        return self._read_unlocked(read)
+
+    def list_projects_read_only(self) -> list[Project]:
+        """Validated project records, so a busy registry does not block a read."""
+        return self._read_unlocked(self._list_locked)
 
     def state_project_paths(self) -> tuple[Path, ...]:
         return tuple(path for path in sorted(self.root.glob("p_*")) if _PROJECT_ID.fullmatch(path.name))

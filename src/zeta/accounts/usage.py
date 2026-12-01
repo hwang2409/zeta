@@ -389,7 +389,7 @@ def _token_failure_label(exc: RuntimeError) -> str:
 
     if isinstance(exc, (CodexHTTPError, AnthropicHTTPError)):
         # the token endpoint was unreachable or answered 429/5xx/another 4xx;
-        # 401 and 400 invalid_grant raise the login-required auth errors instead
+        # 401 and recognized 400 refresh rejections raise login-required errors instead
         if exc.status_code is None:
             return _NETWORK_ERROR
         return "rate limited; retry later" if exc.status_code == 429 else "provider error; retry later"

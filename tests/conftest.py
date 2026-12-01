@@ -450,6 +450,8 @@ def isolate_zeta_home(
             "ANTHROPIC_API_KEY",
             "CLAUDE_CONFIG_DIR",
             "CODEX_HOME",
+            "EDITOR",
+            "VISUAL",
             "WIKI_AGENT_RUNTIME_DIR",
             # A test that inherits TMUX/TMUX_TMPDIR from the agent shell could
             # drive (and kill) the agent's live tmux server; keep every test

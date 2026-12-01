@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Collection, Sequence
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -27,8 +28,15 @@ from tests.support.replay_transport import (
     replay_server,
 )
 from zeta.core.checkpoints import load_session_json
-from zeta.protocol.types import Message, MessageRole, TextContent, ToolCall
+from zeta.protocol.types import (
+    Message,
+    MessageRole,
+    StreamEventType,
+    TextContent,
+    ToolCall,
+)
 from zeta.providers.completion import owned_completion
+from zeta.runtime.loop import AgentLoop
 from zeta.server import ZetaServer
 
 pytest_plugins = ("tests.support.socket_fixtures",)
@@ -213,6 +221,49 @@ def _agent(call_id: str, prompt: str, background: bool) -> ToolCall:
 
 def _text(text: str) -> ScriptedTurn:
     return ScriptedTurn([TextContent(text)])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", TRANSPORTS)
+async def test_child_assistant_delta_is_live_and_scoped(tmp_path, transport, monkeypatch):
+    text = "live child reply"
+    observed, finish = asyncio.Event(), asyncio.Event()
+    run_turn = AgentLoop.run_turn
+
+    async def gated_turn(loop, *args, **kwargs):
+        async with aclosing(run_turn(loop, *args, **kwargs)) as events:
+            async for event in events:
+                yield event
+                if loop.agent_instance_id and event.type is StreamEventType.MESSAGE_UPDATE:
+                    observed.set()
+                    await await_or_fail(finish.wait(), what="release child completion")
+
+    monkeypatch.setattr(AgentLoop, "run_turn", gated_turn)
+    backend = Actors({
+        "delegate": [ScriptedTurn(tool_calls=[_agent("spawn", "child-work", True)]), _text("parent done")],
+        "child-work": [_text(text)],
+    }, gate={"child-work"})
+    serve = await _open(tmp_path, transport, backend)
+    try:
+        run_id = f"{serve.session_id}:1"
+        parent = await serve.observer()
+        await serve.join(parent, None)
+        await serve.controller.request(serve.request_id(), "send", {"text": "delegate"})
+        await await_or_fail(backend.entered["child-work"].wait(), what="child model reached gate")
+        child = await serve.observer()
+        joined = await serve.join(child, run_id)
+        backend.release["child-work"].set()
+        await await_or_fail(observed.wait(), what="child delta reached its consumer")
+        child_events = await serve.drain(child)
+        deltas = [event for event in child_events if event.get("event") == "assistant_delta"]
+        assert [event["delta"] for event in deltas] == [text], child_events
+        assert deltas[0]["agent_instance_id"] == run_id
+        assert deltas[0]["stream_id"] == joined["replay"]["stream_id"]
+        assert not any(event.get("delta") == text for event in await serve.drain(parent))
+    finally:
+        finish.set()
+        backend.release_all()
+        await _close(serve)
 
 
 # --- live terminal routes --------------------------------------------------------

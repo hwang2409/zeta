@@ -117,6 +117,11 @@ def test_pre_recipe_resume_without_project_memory_keeps_session_readable(
             asyncio.run(app.close())
     else:
         frame = asyncio.run(_serve_resume(home, tmp_path, session_id))
+        if trigger == "registry_unavailable":
+            # serve cannot resolve its launch scope, so resume fails closed (session visibility)
+            assert frame.get("error", {}).get("data", {}).get("code") == "state_unavailable", frame
+            assert frame["error"]["code"] == -32005
+            return
         assert "error" not in frame, frame
         assert frame["result"]["session"]["session_id"] == session_id
         prompt = json.loads(meta.read_text())["system_prompt"]

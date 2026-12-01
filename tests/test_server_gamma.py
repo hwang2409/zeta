@@ -1288,7 +1288,7 @@ def test_documented_session_metadata_matches_the_serializer() -> None:
     assert required == set(plain)
     assert set(layered) - set(plain) <= optional
     assert optional == (set(layered) - set(plain)) | {
-        "first_message_preview", "in_use", "owner_pid", "resident"
+        "first_message_preview", "in_use", "owner_pid", "resident", "in_scope"
     }
 
 
@@ -2459,6 +2459,19 @@ async def test_session_host_commands_replacement_failure_matches_runtime_state(
             {"host_commands": _host_binding("failure-a")},
         )
         session_id = created[-1]["result"]["session"]["session_id"]
+        manager = server.controllers.attached().runtime.manager
+
+        def stored_session() -> str:
+            # a real session in the launch scope, so resume reaches the runtime
+            opened = manager.create(
+                provider="codex", model="offline", cwd=server.controllers.attached().runtime.cwd,
+                project_id=created[-1]["result"]["session"]["project_id"], auto_project=False,
+            )
+            opened.store.close()
+            return opened.metadata.session_id
+
+        different = await asyncio.to_thread(stored_session)
+        replacement_id = await asyncio.to_thread(stored_session)
         binding_a = server.controllers.attached().control._active_host_commands
         real_resume = server.controllers.attached().runtime.resume_session
         monkeypatch.setattr(
@@ -2479,7 +2492,7 @@ async def test_session_host_commands_replacement_failure_matches_runtime_state(
             writer,
             3,
             "resume",
-            {"session_id": "different-session", "host_commands": _host_binding("b")},
+            {"session_id": different, "host_commands": _host_binding("b")},
         )
         assert failed[-1]["error"]["code"] == -32000
         assert server.controllers.attached().runtime.state is not None
@@ -2515,7 +2528,7 @@ async def test_session_host_commands_replacement_failure_matches_runtime_state(
         server.controllers.attached().control._active_host_commands = binding_a
 
         async def fail_replacement_after_close(requested, *, force=False):
-            assert requested == "replacement-session" and not force
+            assert requested == replacement_id and not force
             await server.controllers.attached().runtime.close()
             raise RuntimeError("replacement failed after close")
 
@@ -2528,7 +2541,7 @@ async def test_session_host_commands_replacement_failure_matches_runtime_state(
             5,
             "resume",
             {
-                "session_id": "replacement-session",
+                "session_id": replacement_id,
                 "host_commands": _host_binding("d"),
             },
         )

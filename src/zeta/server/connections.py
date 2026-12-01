@@ -11,6 +11,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from ..agent.child_stream import subscribe_child_stream
 from ..core.agent_progress import register_child_run_sink
 from ..core.session_files import descend_directory
 from ..core.store import ConversationStore, ObserverSnapshotChanged, TranscriptLoadError
@@ -224,6 +225,7 @@ class ConnectionRegistry(ReplayOutput):
         self.replay = SessionReplay()
         self.child_runs = ChildRunProjection(loop, publish_child_lifecycle)
         self._unregister_child_run_sink = register_child_run_sink(self.child_runs.sink)
+        self._unsubscribe_child_stream = subscribe_child_stream(self.child_runs.stream)
         self._child_reader: tuple[tuple[str, str], ConversationStore] | None = None
         self._child_reader_lock = threading.Lock()
         self._reads = ThreadCallWorkers(loop, workers=2, name="zeta-read")
@@ -1252,6 +1254,7 @@ class ConnectionRegistry(ReplayOutput):
         self._closed = True
 
     async def stop_producers(self) -> None:
+        self._unsubscribe_child_stream()
         self._unregister_child_run_sink()
 
     async def stop_reads(self) -> None:
