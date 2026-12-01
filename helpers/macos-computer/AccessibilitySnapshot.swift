@@ -147,6 +147,18 @@ private final class AXReader {
     deinit { AXUIElementSetMessagingTimeout(systemWide, 0) }
 }
 
+func focusedWindowGeometry(_ pid: pid_t) throws -> (AXUIElement?, CGRect?) {
+    let reader = AXReader()
+    guard let window = reader.related(AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute) else {
+        if reader.partial { throw HelperError.notPermitted("focused window lookup timed out") }
+        return (nil, nil)
+    }
+    let attrs = reader.attributes(window, [kAXPositionAttribute, kAXSizeAttribute])
+    if reader.partial { throw HelperError.notPermitted("focused window bounds lookup timed out") }
+    guard let bounds = axBounds(attrs[kAXPositionAttribute], attrs[kAXSizeAttribute]) else { return (window, nil) }
+    return (window, CGRect(x: bounds[0], y: bounds[1], width: bounds[2], height: bounds[3]))
+}
+
 func accessibilitySnapshot(_ req: [String: Any]) throws -> [String: Any] {
     invalidateAXGeneration()
     guard let bundle = req["frontmost_bundle_id"] as? String, !bundle.isEmpty else {

@@ -12,6 +12,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, NotRequired, Protocol, TypedDict, get_args
 
+AUTOMATIC_SETTLE_S = 0.75
+MAX_WAIT_S = 10
+
 KILL_SHORTCUT = "ctrl+opt+cmd+esc"
 KILL_SWITCH_WARNING = "warning: kill switch unavailable"
 
@@ -78,6 +81,14 @@ class AccessibilitySnapshot:
     has_window: bool = True
 
 
+@dataclass(frozen=True, slots=True)
+class SettleOutcome:
+    elapsed_ms: int
+    samples: int
+    changed: bool
+    timed_out: bool
+
+
 class ComputerBackend(Protocol):
     """Capture and input on one desktop. Coordinates are backend points."""
 
@@ -87,6 +98,12 @@ class ComputerBackend(Protocol):
         ...
 
     async def screenshot(self, display: int | None = None) -> ScreenFrame: ...
+
+    async def fingerprint(self, bundle: str) -> int: ...
+
+    async def settle(
+        self, bundle: str, *, token: int | None = None, duration: float = AUTOMATIC_SETTLE_S,
+    ) -> SettleOutcome: ...
 
     async def ax_snapshot(self, frontmost_bundle_id: str) -> AccessibilitySnapshot: ...
 

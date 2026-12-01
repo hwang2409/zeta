@@ -16,6 +16,7 @@ mkdir -p "$out"
 swiftc -O \
 	-o "$bin" \
 	"$src/main.swift" "$src/AccessibilitySnapshot.swift" "$src/EvalWindow.swift" "$src/WindowIdentity.swift" \
+	"$src/VisualSettle.swift" \
 	-framework ScreenCaptureKit \
 	-framework AppKit \
 	-framework Carbon \

@@ -198,85 +198,90 @@ func captureWithSafety<T>(
     return value
 }
 
-func captureDisplay(_ index: Int) throws -> Capture {
-    let confined = evalWindow.enabled
-    if confined { _ = try evalWindow.captureScope() }
+func shareableContent() async throws -> SCShareableContent {
+    try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+}
+
+func rawCaptureImage(_ filter: SCContentFilter, _ config: SCStreamConfiguration) async throws -> CGImage {
+    try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+}
+
+func captureSynchronously<T>(_ capture: @escaping () async throws -> T) throws -> T {
     let sem = DispatchSemaphore(value: 0)
-    var result: Capture?
-    var failure: Error?
+    var result: Result<T, Error>!
     Task {
-        do {
-            let content = try await SCShareableContent.excludingDesktopWindows(
-                false, onScreenWindowsOnly: true)
-            let filter: SCContentFilter
-            let bounds: CGRect
-            let crop: CGRect?
-            if confined {
-                let (pid, frame, target) = try evalWindow.captureScope()
-                let windows = content.windows.filter {
-                    $0.windowID == evalWindow.claimedWindowID && $0.owningApplication?.processID == pid && $0.windowLayer == 0
-                }
-                guard windows.count == 1 else { throw HelperError.notPermitted("could not identify claimed capture window") }
-                guard windows[0].frame == frame else {
-                    throw HelperError.notPermitted("pinned capture bounds differ: AX/CG=\(frame), ScreenCaptureKit=\(windows[0].frame)")
-                }
-                filter = SCContentFilter(desktopIndependentWindow: windows[0])
-                bounds = target
-                crop = CGRect(x: target.minX - frame.minX, y: target.minY - frame.minY,
-                              width: target.width, height: target.height)
-            } else {
-                guard index >= 0, index < content.displays.count else {
-                    throw HelperError.badRequest("display \(index) out of range (have \(content.displays.count))")
-                }
-                let display = content.displays[index]
-                filter = SCContentFilter(display: display, excludingWindows: [])
-                bounds = CGDisplayBounds(display.displayID)
-                crop = nil
-            }
-            let scale = Double(filter.pointPixelScale)
-            let rect = filter.contentRect
-            let config = SCStreamConfiguration()
-            config.width = Int((rect.width * scale).rounded())
-            config.height = Int((rect.height * scale).rounded())
-            config.showsCursor = true
-            if confined { config.ignoreShadowsSingleWindow = true }
-            let capture = try await captureWithSafety({
-                try guardSafety()
-                if confined, try evalWindow.captureScope().2 != bounds {
-                    throw HelperError.notPermitted("claimed window moved during capture")
-                }
-            }) {
-                try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-            }
-            let cgImage: CGImage
-            if let crop {
-                let pixels = crop.applying(CGAffineTransform(scaleX: scale, y: scale)).integral
-                guard let cropped = capture.cropping(to: pixels), cropped.width == Int(pixels.width),
-                      cropped.height == Int(pixels.height) else { throw HelperError.notPermitted("invalid claimed capture bounds") }
-                cgImage = cropped
-            } else { cgImage = capture }
-            let rep = NSBitmapImageRep(cgImage: cgImage)
-            guard let png = rep.representation(using: .png, properties: [:]) else {
-                throw HelperError.internalError("png encode failed")
-            }
-            // Refuse bytes if protection began during encoding as well.
-            try guardSafety()
-            if confined, try evalWindow.captureScope().2 != bounds {
-                throw HelperError.notPermitted("claimed window moved during screenshot encoding")
-            }
-            result = Capture(
-                pngBase64: png.base64EncodedString(),
-                width: cgImage.width, height: cgImage.height, scale: scale,
-                originX: Int(bounds.origin.x), originY: Int(bounds.origin.y))
-        } catch {
-            failure = error
-        }
+        do { result = .success(try await capture()) }
+        catch { result = .failure(error) }
         sem.signal()
     }
     sem.wait()
-    if let failure { throw failure }
-    guard let result else { throw HelperError.internalError("capture produced no image") }
-    return result
+    return try result.get()
+}
+
+func captureDisplay(_ index: Int) throws -> Capture {
+    let confined = evalWindow.enabled
+    if confined { _ = try evalWindow.captureScope() }
+    return try captureSynchronously {
+        let content = try await shareableContent()
+        let filter: SCContentFilter
+        let bounds: CGRect
+        let crop: CGRect?
+        if confined {
+            let (pid, frame, target) = try evalWindow.captureScope()
+            let windows = content.windows.filter {
+                $0.windowID == evalWindow.claimedWindowID && $0.owningApplication?.processID == pid && $0.windowLayer == 0
+            }
+            guard windows.count == 1 else { throw HelperError.notPermitted("could not identify claimed capture window") }
+            guard windows[0].frame == frame else {
+                throw HelperError.notPermitted("pinned capture bounds differ: AX/CG=\(frame), ScreenCaptureKit=\(windows[0].frame)")
+            }
+            filter = SCContentFilter(desktopIndependentWindow: windows[0])
+            bounds = target
+            crop = CGRect(x: target.minX - frame.minX, y: target.minY - frame.minY,
+                          width: target.width, height: target.height)
+        } else {
+            guard index >= 0, index < content.displays.count else {
+                throw HelperError.badRequest("display \(index) out of range (have \(content.displays.count))")
+            }
+            let display = content.displays[index]
+            filter = SCContentFilter(display: display, excludingWindows: [])
+            bounds = CGDisplayBounds(display.displayID)
+            crop = nil
+        }
+        let scale = Double(filter.pointPixelScale)
+        let rect = filter.contentRect
+        let config = SCStreamConfiguration()
+        config.width = Int((rect.width * scale).rounded())
+        config.height = Int((rect.height * scale).rounded())
+        config.showsCursor = true
+        if confined { config.ignoreShadowsSingleWindow = true }
+        let capture = try await captureWithSafety({
+            try guardSafety()
+            if confined, try evalWindow.captureScope().2 != bounds {
+                throw HelperError.notPermitted("claimed window moved during capture")
+            }
+        }) { try await rawCaptureImage(filter, config) }
+        let cgImage: CGImage
+        if let crop {
+            let pixels = crop.applying(CGAffineTransform(scaleX: scale, y: scale)).integral
+            guard let cropped = capture.cropping(to: pixels), cropped.width == Int(pixels.width),
+                  cropped.height == Int(pixels.height) else { throw HelperError.notPermitted("invalid claimed capture bounds") }
+            cgImage = cropped
+        } else { cgImage = capture }
+        let rep = NSBitmapImageRep(cgImage: cgImage)
+        guard let png = rep.representation(using: .png, properties: [:]) else {
+            throw HelperError.internalError("png encode failed")
+        }
+        // Refuse bytes if protection began during encoding as well.
+        try guardSafety()
+        if confined, try evalWindow.captureScope().2 != bounds {
+            throw HelperError.notPermitted("claimed window moved during screenshot encoding")
+        }
+        return Capture(
+            pngBase64: png.base64EncodedString(),
+            width: cgImage.width, height: cgImage.height, scale: scale,
+            originX: Int(bounds.origin.x), originY: Int(bounds.origin.y))
+    }
 }
 
 // MARK: - input
@@ -700,6 +705,8 @@ func handle(_ op: String, _ req: [String: Any]) throws -> [String: Any] {
             "png_b64": cap.pngBase64, "width": cap.width, "height": cap.height,
             "scale": cap.scale, "origin_x": cap.originX, "origin_y": cap.originY,
         ]
+    case "fingerprint", "settle":
+        return try visualOperation(op, req)
     case "ax_snapshot":
         return try accessibilitySnapshot(req)
     case "ax_action":
@@ -1241,6 +1248,10 @@ if CommandLine.arguments.contains("--selftest-scroll") {
 if CommandLine.arguments.contains("--selftest-ax-snapshot") {
     selfTestAXSnapshot()
     exit(0)
+}
+if CommandLine.arguments.contains("--selftest-visual-settle") {
+    do { try selfTestVisualSettle(); exit(0) }
+    catch { print(error); exit(1) }
 }
 if CommandLine.arguments.contains("--selftest-confinement") {
     do { try selfTestConfinement(); exit(0) }

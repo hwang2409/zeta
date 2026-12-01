@@ -17,11 +17,13 @@ import asyncio
 import base64
 import os
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
 from ...config.settings import ComputerUseConfig
 from .backend import (
+    AUTOMATIC_SETTLE_S,
     AccessibilitySnapshot,
     Button,
     ComputerError,
@@ -29,6 +31,7 @@ from .backend import (
     Modifiers,
     ScreenFrame,
     ScreenState,
+    SettleOutcome,
 )
 from .helper_client import HelperClient, HelperError, HelperProtocolError, HelperTimeout
 
@@ -168,6 +171,33 @@ class MacBackend:
             origin_x=int(reply["origin_x"]),
             origin_y=int(reply["origin_y"]),
         )
+
+    async def _visual(self, op: str, bundle: str, duration: float, **args: object) -> dict:
+        # On macOS, monotonic_ns and DispatchTime use mach_absolute_time.
+        deadline = time.monotonic_ns() + int(duration * 1_000_000_000)
+        # The helper starts no probe after deadline; allow an in-flight capture to return.
+        return await self._call(op, frontmost_bundle_id=bundle, deadline_ns=deadline, timeout=duration + 0.15, **args)
+
+    async def fingerprint(self, bundle: str) -> int:
+        reply = await self._visual("fingerprint", bundle, AUTOMATIC_SETTLE_S)
+        token = reply.get("token")
+        if type(token) is not int or token < 1:
+            raise ComputerError("internal", "invalid visual baseline")
+        return token
+
+    async def settle(
+        self, bundle: str, *, token: int | None = None, duration: float = AUTOMATIC_SETTLE_S,
+    ) -> SettleOutcome:
+        reply = await self._visual("settle", bundle, duration, **({"token": token} if token is not None else {}))
+        elapsed = reply.get("elapsed_ms")
+        samples = reply.get("samples")
+        changed = reply.get("changed")
+        timed_out = reply.get("timed_out")
+        if (type(elapsed) is not int or not 0 <= elapsed <= int(duration * 1000)
+                or type(samples) is not int or not 0 <= samples <= 125
+                or type(changed) is not bool or type(timed_out) is not bool):
+            raise ComputerError("internal", "invalid visual settle outcome")
+        return SettleOutcome(elapsed, samples, changed, timed_out)
 
     async def ax_snapshot(self, frontmost_bundle_id: str) -> AccessibilitySnapshot:
         reply = await self._call("ax_snapshot", frontmost_bundle_id=frontmost_bundle_id)

@@ -42,7 +42,8 @@ def make_backend() -> MacBackend:
 
 
 @pytest.mark.asyncio
-async def test_repeated_cancellation_drains_one_cleanup_and_restarts() -> None:
+@pytest.mark.parametrize("visual", [False, True])
+async def test_repeated_cancellation_drains_one_cleanup_and_restarts(visual: bool) -> None:
     class FakeClient:
         def __init__(self) -> None:
             self.release = threading.Event()
@@ -57,6 +58,9 @@ async def test_repeated_cancellation_drains_one_cleanup_and_restarts() -> None:
         def request(self, op: str, **_args: object) -> dict:
             if op == "hello":
                 return {"screen_recording": True, "accessibility": True, "kill_switch": True}
+            if op == "settle":
+                assert _args["timeout"] == pytest.approx(0.4)
+                assert type(_args["deadline_ns"]) is int
             self.request_started.set()
             self.release.wait(10)
             return {}
@@ -71,7 +75,8 @@ async def test_repeated_cancellation_drains_one_cleanup_and_restarts() -> None:
     client = FakeClient()
     backend = make_backend()
     backend._client = client  # type: ignore[assignment]
-    call = asyncio.create_task(backend._call("move", x=1, y=2))
+    dispatch = backend.settle("dev.zeta.fake", duration=0.25) if visual else backend.move(1, 2)
+    call = asyncio.create_task(dispatch)
     await asyncio.wait_for(asyncio.to_thread(client.request_started.wait, 10), 10)
     call.cancel()
     call.cancel()

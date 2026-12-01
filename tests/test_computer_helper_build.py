@@ -67,6 +67,9 @@ def test_helper_builds_and_answers_hello() -> None:
         output = subprocess.check_output([str(binary), "--selftest-ax-snapshot"], text=True, timeout=15)
         assert output.strip() == "AX snapshot self-test ok"
 
+        output = subprocess.check_output([str(binary), "--selftest-visual-settle"], text=True, timeout=15)
+        assert output.strip() == "visual settle self-test ok"
+
         with HelperClient([str(binary)], timeout=15.0) as client:
             reply = client.request("hello")
     assert reply["version"] == "0.1.0"
