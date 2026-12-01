@@ -97,6 +97,11 @@ _KEYS = {
 }
 
 
+_SYSTEM_DIALOGS = frozenset({
+    "com.apple.SecurityAgent", "com.apple.LocalAuthentication.UIAgent", "com.apple.UserNotificationCenter",
+})
+
+
 class Desktop(MacBackend):
     """Use the real backend, with the trial window as a second allowlist."""
 
@@ -106,10 +111,15 @@ class Desktop(MacBackend):
     async def hello(self) -> dict:
         return await super()._call("hello")
 
-    async def preflight(self) -> None:
+    async def preflight(self) -> ScreenState:
         state = await super().state()
-        if state.locked or state.secure_input or state.frontmost_bundle_id == "com.apple.SecurityAgent":
-            raise UnsafeDesktop("desktop is locked, has secure input, or shows a security prompt")
+        if state.locked:
+            raise UnsafeDesktop("the Mac screen is locked; unlock it before running the eval")
+        if state.frontmost_bundle_id in _SYSTEM_DIALOGS:
+            raise UnsafeDesktop(f"system dialog is frontmost ({state.frontmost_bundle_id}); clear it before running the eval")
+        if state.secure_input:
+            raise UnsafeDesktop("secure input is active; close the security prompt before running the eval")
+        return state
 
     async def _scope(self) -> tuple[tuple[int, int, int, int], bool]:
         if self.unsafe is not None:
@@ -124,8 +134,7 @@ class Desktop(MacBackend):
         window = self.window
         if window is None:
             raise UnsafeDesktop("no fixture window")
-        await self.preflight()
-        if (await super().state()).frontmost_bundle_id != window.task.app:
+        if (await self.preflight()).frontmost_bundle_id != window.task.app:
             raise UnsafeDesktop("fixture app lost focus")
         return window.bounds()
 

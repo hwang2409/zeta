@@ -172,3 +172,24 @@ async def test_trial_drives_real_loop_and_resets_on_success_or_cancel(tmp_path, 
     assert backend.window is None
     with pytest.raises(OSError):
         http(windows[0].url)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("locked", "secure_input", "frontmost", "reason"), [
+    (True, False, SAFARI, "screen is locked"),
+    (False, True, SAFARI, "secure input is active"),
+    (False, False, "com.apple.UserNotificationCenter", "system dialog is frontmost"),
+    (False, True, "com.apple.SecurityAgent", "system dialog is frontmost"),
+])
+async def test_preflight_names_why_desktop_is_unsafe(monkeypatch, locked, secure_input, frontmost, reason):
+    from evals.computer_macos.reset import Desktop as GuardedDesktop
+    from evals.computer_macos.reset import UnsafeDesktop
+    from zeta.tools.computer.backend import ScreenState
+    from zeta.tools.computer.mac import MacBackend
+
+    async def state(_backend):
+        return ScreenState(locked, secure_input, frontmost)
+
+    monkeypatch.setattr(MacBackend, "state", state)
+    with pytest.raises(UnsafeDesktop, match=reason):
+        await GuardedDesktop(["unused-helper"]).preflight()
