@@ -171,11 +171,11 @@ def test_background_repaint_coalescing_keeps_trailing_and_immediate_paths(
     loop.call_later.side_effect = lambda _delay, callback: (
         callbacks.append(callback) or Mock()
     )
-    monkeypatch.setattr(composer_module.asyncio, "get_running_loop", lambda: loop)
     app, transcript = _streaming_app()
     store = ConversationStore(tmp_path / "sessions")
     request.addfinalizer(store.close)
     app._agent_navigation = AgentNavigation(store)
+    monkeypatch.setattr(composer_module.asyncio, "get_running_loop", lambda: loop)
     app._fork_controller = None
     paints: list[str] = []
     app._invalidate_prompt = lambda: paints.append(
