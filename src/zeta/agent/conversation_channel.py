@@ -13,6 +13,7 @@ from ..accounts.session import SessionAccountContext, account_provider
 from ..accounts.status import AccountStatus, account_status_text
 from ..core.agent_progress import publish_child_ended
 from ..core.checkpoints import ConversationEntry
+from ..core.child_questions import reply_prefix
 from ..core.store import MAX_AGENT_NOTIFICATION_TEXT, ConversationStore
 from ..core.store._child_runs import child_run_segments
 from ..core.store._step_delivery import TerminalTargetSealedError
@@ -594,8 +595,8 @@ class ConversationChannel:
                 "status": "pending",
                 "text": (
                     f"child {child_instance_id} asks: {question}\n"
-                    f"Answer with agent_send to {child_instance_id}; you can reference "
-                    f"question id {question_id} in the message."
+                    f'Answer with agent_send to {child_instance_id}; start the message '
+                    f'with "{reply_prefix(question_id)}".'
                 ),
             }
             if options is not None:

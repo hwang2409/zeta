@@ -13,7 +13,10 @@ import weakref
 from collections.abc import Callable
 from typing import Any
 
-from ..protocol import EventDescriptor
+from ...core.child_runs import run_row_identity
+from ...protocol.types import StreamEvent, StreamEventType
+from ..event_contract import STREAM_EVENT_WIRE_EVENTS, assistant_message
+from ..protocol import EventDescriptor, bounded
 from . import ReplayScopeId
 
 
@@ -89,6 +92,26 @@ class ChildRunProjection:
             session_id,
             {"run_id": run_id, "sequence": number, "child": row},
             number,
+        )
+
+    def stream(self, run_id: str, event: StreamEvent, delta: str) -> None:
+        # Enqueue on the same loop as the lifecycle rows, including in borrowed serve.
+        try:
+            self._loop.call_soon_threadsafe(self._publish_stream, run_id, event, delta)
+        except RuntimeError:
+            if not self._loop.is_closed():
+                raise
+
+    def _publish_stream(self, run_id: str, event: StreamEvent, delta: str) -> None:
+        session_id, _ = run_row_identity(run_id)
+        fields: dict[str, object] = {"agent_instance_id": run_id}
+        if event.type is StreamEventType.MESSAGE_UPDATE:
+            fields.update(delta=bounded(delta), kind="assistant")
+        elif event.type is StreamEventType.MESSAGE_END:
+            fields.update(assistant_message(event))
+        self._publish(
+            STREAM_EVENT_WIRE_EVENTS[event.type], ReplayScopeId.child(run_id),
+            session_id, fields, None,
         )
 
     def live_store(self, run_id: str) -> object | None:
