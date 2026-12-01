@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 from urllib.request import ProxyHandler, build_opener
 
 import pytest
 
-from evals.computer_macos.fixture import BROWSER, TASKS, grade_files, seed, serve
+from evals.computer_macos.fixture import BROWSER, TASKS, TERMINAL_CHECKS, grade_files, seed, serve
 from evals.computer_macos.results import SCHEMA, atomic_json, compare
 from evals.computer_macos.run import (
     DEFAULT_MODEL,
@@ -36,6 +37,35 @@ def test_http_grader_requires_correct_page_sequence_and_exactly_one_submission()
         assert web.grade() is None
         http(web.url + "2", b"target=three")
         assert "2 submissions" in web.grade()
+
+
+@pytest.mark.parametrize(("posts", "passes"), [
+    ([b"filter=Pending", b"refresh=complete", b"approve=C-417"], True),
+    ([b"filter=Pending", b"approve=C-417", b"refresh=complete"], False),
+    ([b"filter=Pending", b"refresh=complete", b"approve=C-418"], False),
+    ([b"filter=Pending", b"refresh=complete", b"approve=C-417&approve=C-417"], False),
+    ([b"filter=Pending", b"refresh=complete", b"approve=C-417", b"approve=C-417"], False),
+])
+def test_ordered_post_grader_requires_refresh_and_exact_fields(posts, passes):
+    with serve(TASKS["browser-reorder-after-filter"]) as web:
+        http(web.url)
+        for payload in posts:
+            http(web.url, payload)
+        assert (web.grade() is None) is passes
+
+
+def test_terminal_grader_checks_visits_and_counts_repeats_not_initial_visit():
+    task_id = "browser-pagination-trap"
+    task = replace(TASKS[task_id], post_sequence=())
+    with serve(task, terminal=TERMINAL_CHECKS[task_id]) as web:
+        for suffix in ("", "3"):
+            http(web.url + suffix)
+        assert web.grade() == "did not visit pages 1, 2 and 4"
+        for _ in range(4):
+            http(web.url + "1")
+        assert web.grade() is None
+        http(web.url + "1")
+        assert web.grade() == "repeated page 2 more than three times"
 
 
 def test_file_grader_checks_names_contents_extras_and_symlinks(tmp_path):

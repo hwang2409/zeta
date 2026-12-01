@@ -1,6 +1,6 @@
 # macOS computer-use eval
 
-run from a clean worktree of the revision under test. the suite drives the in-process zeta agent with only the computer tool. it grades 12 local tasks from Chrome for Testing fixture submissions or exact TextEdit/Finder file state.
+run from a clean worktree of the revision under test. the suite drives the in-process zeta agent with only the computer tool. it grades local tasks from Chrome for Testing fixture requests or exact TextEdit/Finder file state.
 
 ```sh
 npx @puppeteer/browsers install chrome@stable --path "$HOME/.zeta/scratch/cu-improve/browsers"
@@ -9,7 +9,7 @@ uv run python -m evals.computer_macos.run run --tasks browser-click --trials 1 -
 uv run python -m evals.computer_macos.run compare "$HOME/.zeta/scratch/cu-improve/results/smoke.json" "$HOME/.zeta/scratch/cu-improve/results/smoke.json"
 ```
 
-omit `--tasks` for the full suite. use `run --help` for task ids and options. the default provider/model is `codex/gpt-5.6-luna`. the default helper path is the build location above; `ZETA_COMPUTER_HELPER` overrides it. results default to timestamped JSON under `~/.zeta/scratch/cu-improve/results/`. `compare BASE HEAD` shows per-task medians and suite totals; `—` means missing data. input counts include cached input. unreported usage or unknown pricing is null, not zero. screenshots and session transcripts are not included in the result.
+the default group is `v2`, the primary suite. use `--group legacy` for the original 12 smoke/regression tasks, `--group all` for both, or `--tasks` for exact ids. v2 tasks are longer and use more tokens; start with one trial per task for fixture checks. use three trials per task for a calibration pilot and 11 per task per revision to evaluate a +15-point success claim, with a 95% interval. use `run --help` for task ids and options. the default provider/model is `codex/gpt-5.6-luna`. the default helper path is the build location above; `ZETA_COMPUTER_HELPER` overrides it. results default to timestamped JSON under `~/.zeta/scratch/cu-improve/results/`. `compare BASE HEAD` shows per-task medians and suite totals; `—` means missing data. input counts include cached input. unreported usage or unknown pricing is null, not zero. screenshots and session transcripts are not included in the result.
 
 ## desktop requirements
 

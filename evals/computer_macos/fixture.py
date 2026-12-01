@@ -4,6 +4,7 @@ from __future__ import annotations
 import html
 import secrets
 import threading
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -25,13 +26,14 @@ class Task:
     expected: dict[str, str | None] = field(default_factory=dict)
     typing: tuple[str, ...] = ()
     document: str = ""
+    post_sequence: tuple[tuple[int, dict[str, list[str]]], ...] | None = None
 
 
 def button(label: str, value: str) -> str:
     return f'<button name="target" value="{value}">{label}</button>'
 
 
-TASKS = {
+LEGACY = {
     "browser-click": Task(BROWSER, "Click the blue Confirm button exactly once.",
                          (button("Confirm", "confirm"),), {"target": ["confirm"]}),
     "browser-choice": Task(BROWSER, "Choose Quartz, not Topaz.",
@@ -97,6 +99,207 @@ TASKS = {
 }
 
 
+_DENSE = """
+<style>
+body { font-size: 16px; margin: 24px; }
+form { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; max-width: 950px; }
+label { display: block; margin: 5px 0; }
+fieldset { min-width: 0; border: 1px solid #9aa7b6; }
+input:not([type]) { width: 90%; }
+button { justify-self: start; margin: 0; }
+</style>
+<fieldset><legend>Identity</legend>
+<label>Full name <input name="name"></label>
+<label>Preferred name <input name="nickname"></label>
+<label>Work email <input name="email" type="email"></label>
+<label>Badge code <input name="badge"></label>
+<label>Badge note <input name="badge_note"></label>
+</fieldset>
+<fieldset><legend>Assignment</legend>
+<label>Team <input name="team"></label>
+<label>Role <select name="role"><option>Associate</option><option>Analyst</option><option>Manager</option></select></label>
+<label>Timezone <select name="zone"><option>UTC+00:00</option><option>UTC−05:00</option><option>UTC−05:30</option></select></label>
+<p>Notifications</p>
+<label><input type="radio" name="notifications" value="Daily" checked> Daily</label>
+<label><input type="radio" name="notifications" value="Weekly"> Weekly</label>
+<label><input type="radio" name="notifications" value="Monthly"> Monthly</label>
+<label>Notification note <input name="notification_note"></label>
+</fieldset>
+<fieldset><legend>Access</legend>
+<label><input type="checkbox" name="audit"> Audit access</label>
+<label><input type="checkbox" name="audit_digest"> Audit digest</label>
+<label><input type="checkbox" name="billing"> Billing access</label>
+<label><input type="checkbox" name="billing_digest"> Billing digest</label>
+<label><input type="checkbox" name="inventory"> Inventory access</label>
+<label><input type="checkbox" name="reports"> Reports access</label>
+</fieldset>
+<button>Submit onboarding</button>
+"""
+
+_REORDER = """
+<style>
+body { font-size: 16px; margin: 24px; }
+th, td { padding: 2px 14px; text-align: left; }
+td button { padding: 2px 8px; margin: 0; }
+</style>
+<label>Case status <select id="filter"><option>All</option><option>Pending</option></select></label>
+<p id="status" role="status">All cases</p>
+<table><thead><tr><th>Case</th><th>Office</th><th>Status</th><th>Action</th></tr></thead>
+<tbody id="cases"></tbody></table>
+<script>
+const cases = document.querySelector('#cases');
+const filter = document.querySelector('#filter');
+const statusLine = document.querySelector('#status');
+const post = fields => fetch(location.pathname, {method: 'POST', body: new URLSearchParams(fields)});
+const ids = Array.from({length: 25}, (_, i) => 413 + i);
+const isPending = id => id < 422 || id % 3 !== 0;
+const render = order => {
+  cases.innerHTML = order.map(id => `<tr><th scope="row">C-${id}</th><td>${['West', 'North', 'East'][id % 3]}</td>
+    <td>${isPending(id) ? 'Pending' : 'Review'}</td>
+    <td><button name="approve" value="C-${id}">Approve</button></td></tr>`).join('');
+};
+render(ids);
+filter.onchange = async () => {
+  filter.disabled = true;
+  statusLine.textContent = 'Refreshing cases…';
+  cases.querySelectorAll('button').forEach(button => button.disabled = true);
+  await post({filter: filter.value});
+  await new Promise(resolve => setTimeout(resolve, 1800));
+  await post({refresh: 'complete'});
+  const order = ids.filter(isPending);
+  [order[4], order[5]] = [order[5], order[4]];
+  render(order);
+  statusLine.textContent = 'Pending cases refreshed';
+};
+</script>
+"""
+
+_WIZARD = """
+<style>body{font-size:18px;margin:28px} label{display:block} h2{margin-bottom:12px}</style>
+<section><h2>Shipment identity</h2>
+<label>Shipment ID <input name="shipment" required></label>
+<label>Dock <select name="dock" required><option value="">Choose dock</option>
+<option>Dock 1</option><option>Dock 2</option><option>Dock 3</option></select></label></section>
+<section hidden><h2>Carrier</h2>
+<label>Carrier <select name="carrier" required><option value="">Choose carrier</option>
+<option>Birch Transit</option><option>Pine Freight</option><option>Cedar Cargo</option></select></label>
+<label>Priority <select name="priority" required><option value="">Choose priority</option>
+<option>Express</option><option>Normal</option><option>Deferred</option></select></label></section>
+<section hidden><h2>Cargo</h2>
+<label>Crates <input name="crates" required inputmode="numeric" pattern="[1-9][0-9]*"></label>
+<label><input type="checkbox" name="inspection" value="yes"> Inspection required</label></section>
+<section hidden><h2>Route</h2>
+<label>First leg <select name="first" required><option value="">Choose</option>
+<option>North</option><option>South</option><option>East</option></select></label>
+<label>Second leg <select name="second" required><option value="">Choose</option>
+<option>North</option><option>South</option><option>East</option></select></label></section>
+<section hidden><h2>Delivery</h2>
+<label>Delivery window <select name="window" required><option value="">Choose window</option>
+<option>12:00–14:00</option><option>14:00–16:00</option><option>16:00–18:00</option></select></label></section>
+<section hidden><h2>Review shipment</h2><p>Alternative priority: Express (not applied)</p>
+<table id="summary"></table><button name="reviewed" value="1">Confirm shipment</button></section>
+<p id="step" role="status">Step 1 of 6</p>
+<button type="button" id="back" disabled>Back</button>
+<button type="button" id="next" disabled>Continue</button>
+<script>
+const panels = [...document.querySelectorAll('section')];
+const back = document.querySelector('#back');
+const next = document.querySelector('#next');
+const form = document.querySelector('form');
+let index = 0;
+const update = () => {
+  panels.forEach((panel, i) => panel.hidden = i !== index);
+  document.querySelector('#step').textContent = `Step ${index + 1} of 6`;
+  back.disabled = index === 0;
+  next.hidden = index === 5;
+  next.disabled = [...panels[index].querySelectorAll('input,select')].some(field => !field.validity.valid);
+  if (index === 5) {
+    const summary = document.querySelector('#summary');
+    summary.replaceChildren();
+    form.querySelectorAll('input,select').forEach(field => {
+      const row = summary.insertRow();
+      row.insertCell().textContent = field.labels[0].firstChild.textContent.trim() || 'Inspection required';
+      row.insertCell().textContent = field.type === 'checkbox' ? (field.checked ? 'Yes' : 'No') : field.value;
+    });
+  }
+};
+back.onclick = () => { index--; update(); };
+next.onclick = () => { index++; update(); };
+form.oninput = update;
+form.onsubmit = event => { if (index !== 5) event.preventDefault(); };
+</script>
+"""
+
+
+def _ticket_page(page: int) -> str:
+    rows = [f'<li>T-{880 + page * 10 + index} · Service request</li>' for index in range(6)]
+    if page == 4:
+        rows.insert(4, '<li>T-908 · Service request <button name="T-908" value="Escalated">Escalate</button></li>')
+    links = ' '.join(f'<a href="{number - 1 if number > 1 else "./"}">{number}</a>' for number in range(1, 5))
+    next_page = 1 if page <= 2 else 3
+    return (f'<h2>Tickets · Page {page}</h2><ul>{"".join(rows)}</ul>'
+            f'<a href="{next_page}" style="display:block;font-size:1.5em;margin:18px 0">Next →</a>'
+            + (f'<nav aria-label="Page numbers">Pages: {links}</nav>' if page > 1 else ''))
+
+
+_RELEASE = (
+    "Release notes\nVersion: 2.4.1\nStatus: draft\n\nOwner: Mina\nClient minimum: 2.4.0\n"
+    "API compatibility: 1.8.3\n\nThe draft checklist remains archived.\n"
+    "Channel: stable\nBuild: signed\nEnd of notes\n"
+)
+
+V2 = {
+    "browser-dense-onboarding": Task(
+        BROWSER, "Complete onboarding for Imani Reed: team Atlas, role Analyst, timezone UTC−05:00, "
+        "notifications Weekly, enable Audit access but not Billing access, enter badge K7-MINT, then submit once. "
+        "Leave other fields unchanged.", (_DENSE,),
+        post_sequence=((0, {"name": ["Imani Reed"], "team": ["Atlas"], "role": ["Analyst"], "zone": ["UTC−05:00"],
+                            "notifications": ["Weekly"], "audit": ["on"], "badge": ["K7-MINT"], "nickname": [""],
+                            "email": [""], "badge_note": [""], "notification_note": [""]}),),
+        typing=("Imani Reed", "Atlas", "K7-MINT"),
+    ),
+    "browser-reorder-after-filter": Task(
+        BROWSER, "Filter to Pending, wait for the refreshed table, then approve case C-417 only.", (_REORDER,),
+        post_sequence=((0, {"filter": ["Pending"]}), (0, {"refresh": ["complete"]}), (0, {"approve": ["C-417"]})),
+    ),
+    "browser-six-step-wizard": Task(
+        BROWSER, "Create shipment SH-208 for Dock 3: carrier Pine Freight, priority Normal, four crates, "
+        "inspection required, route North then East, delivery window 14:00–16:00. Review the summary and confirm once.",
+        (_WIZARD,), typing=("SH-208", "4"),
+        post_sequence=((0, {"shipment": ["SH-208"], "dock": ["Dock 3"], "carrier": ["Pine Freight"],
+                            "priority": ["Normal"], "crates": ["4"], "inspection": ["yes"], "first": ["North"],
+                            "second": ["East"], "window": ["14:00–16:00"], "reviewed": ["1"]}),),
+    ),
+    "browser-pagination-trap": Task(
+        BROWSER, "Find ticket T-908 and set it to Escalated.", tuple(_ticket_page(n) for n in range(1, 5)),
+        post_sequence=((3, {"T-908": ["Escalated"]}),),
+    ),
+    "textedit-surgical-edit": Task(
+        TEXTEDIT, "Edit the open release.txt in place. Change version 2.4.1 to 2.5.0, replace Status: draft with "
+        "Status: approved, and append a final line Reviewer: Mina ending in a newline. Preserve every other byte "
+        "and save with Cmd+S. Do not use the clipboard.",
+        initial={"release.txt": _RELEASE}, document="release.txt",
+        expected={"release.txt": _RELEASE.replace("2.4.1", "2.5.0").replace("Status: draft", "Status: approved")
+                  + "Reviewer: Mina\n"},
+        typing=("2.5.0", "Version: 2.5.0", "approved", "Status: approved", "Reviewer: Mina", "Reviewer: Mina\n"),
+    ),
+}
+TASKS = LEGACY | V2
+GROUPS = {"legacy": LEGACY, "v2": V2, "all": TASKS}
+
+
+def _pagination_terminal(web: WebFixture) -> str | None:
+    if not {0, 1, 3} <= web.visited:
+        return "did not visit pages 1, 2 and 4"
+    page_two_gets = sum(r["method"] == "GET" and r["path"] == "/1" for r in web.requests)
+    if page_two_gets > 4:  # First visit plus at most three repeated GETs.
+        return "repeated page 2 more than three times"
+    return None
+
+
+TERMINAL_CHECKS = {"browser-pagination-trap": _pagination_terminal}
+
+
 def seed(folder: Path, task: Task) -> None:
     folder.mkdir()
     for name, text in task.initial.items():
@@ -123,9 +326,10 @@ def grade_files(folder: Path, task: Task) -> str | None:
 
 
 class WebFixture(HTTPServer):
-    def __init__(self, task: Task):
+    def __init__(self, task: Task, terminal: Callable[[WebFixture], str | None] | None):
         super().__init__(("127.0.0.1", 0), _Handler)
         self.task = task
+        self.terminal = terminal
         token = secrets.token_hex(12)
         self.title = f"Zeta fixture {token}"
         self.prefix = f"/{token}/"
@@ -135,6 +339,12 @@ class WebFixture(HTTPServer):
         self.requests: list[dict] = []
 
     def grade(self) -> str | None:
+        if (expected := self.task.post_sequence) is not None:
+            if 0 not in self.visited:
+                return "did not visit the fixture root"
+            if self.submissions != list(expected):
+                return f"incorrect ordered POST sequence; found {len(self.submissions)} of {len(expected)} expected POSTs"
+            return self.terminal(self) if self.terminal else None
         final = len(self.task.pages) - 1
         if self.visited != set(range(final + 1)):
             return "did not visit all fixture pages"
@@ -161,7 +371,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(content)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "
-                         "script-src 'unsafe-inline'; form-action 'self'; base-uri 'none'")
+                         "script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'")
         self.end_headers()
         self.wfile.write(content)
 
@@ -189,15 +399,15 @@ class _Handler(BaseHTTPRequestHandler):
 
     def handle_one_request(self) -> None:
         self.fields: dict[str, list[str]] = {}
-        self.command = self.path = None
-        try:
-            super().handle_one_request()
-        finally:
-            if self.command is not None and self.path is not None:
-                path = self.path
-                if path.startswith(self.server.prefix):
-                    path = "/" + path.removeprefix(self.server.prefix)
-                self.server.requests.append({"method": self.command, "path": path, "fields": self.fields})
+        super().handle_one_request()
+
+    def send_response(self, code: int, message: str | None = None) -> None:
+        # Log before sending the response so a completed request is immediately gradeable.
+        path = self.path
+        if path.startswith(self.server.prefix):
+            path = "/" + path.removeprefix(self.server.prefix)
+        self.server.requests.append({"method": self.command, "path": path, "fields": self.fields})
+        super().send_response(code, message)
 
     def log_message(self, *_args) -> None:
         pass
@@ -208,8 +418,8 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def serve(task: Task):
-    with WebFixture(task) as server:
+def serve(task: Task, *, terminal: Callable[[WebFixture], str | None] | None = None):
+    with WebFixture(task, terminal) as server:
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
         thread.start()
         try:

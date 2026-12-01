@@ -16,14 +16,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from .fixture import BROWSER, FINDER, TASKS, TEXTEDIT, grade_files, seed, serve
+from .fixture import BROWSER, FINDER, GROUPS, TASKS, TERMINAL_CHECKS, TEXTEDIT, grade_files, seed, serve
 from .results import SCHEMA, atomic_json, compare
 
 DEFAULT_PROVIDER = "codex"
 DEFAULT_MODEL = "gpt-5.6-luna"
 TRIAL_SECONDS = 480
 CLEANUP_SECONDS = 8
-SUITE_SECONDS = 3500
 SUITE_DOLLARS = 10
 ROOT = Path(__file__).resolve().parents[2]
 POLICY = (
@@ -176,7 +175,7 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
         directory = fixture.enter_context(TemporaryDirectory(dir=workspace.parent, prefix="fixture-"))
         folder = Path(directory) / Path(directory).name
         seed(folder, task)
-        web = fixture.enter_context(serve(task)) if task.pages else None
+        web = fixture.enter_context(serve(task, terminal=TERMINAL_CHECKS.get(task_id))) if task.pages else None
         await backend.preflight()
         # If interrupted during launch, let setup identify the one opened window before closing.
         setup = asyncio.create_task(backend.open_window(task, folder, web.url if web else ""))
@@ -267,6 +266,7 @@ async def suite(args, lane: Path, output: Path) -> dict:
 
     from .reset import Desktop, UnsafeDesktop
 
+    task_ids = args.tasks or GROUPS[args.group or "v2"]
     helper = Path(os.environ.get("ZETA_COMPUTER_HELPER", lane / "helper/zeta-computer-helper")).expanduser()
     stamp = datetime.now(UTC).isoformat()
     result = {"schema": SCHEMA, "git_sha": _revision(), "helper_hello": None, "provider": args.provider,
@@ -285,9 +285,9 @@ async def suite(args, lane: Path, output: Path) -> dict:
                 try:
                     result["helper_hello"] = hello = await backend.hello()
                     await backend.preflight(hello)
-                    deadline = time.monotonic() + SUITE_SECONDS
+                    deadline = time.monotonic() + len(task_ids) * args.trials * (TRIAL_SECONDS + CLEANUP_SECONDS)
                     cost = 0.0
-                    for task_id in args.tasks:
+                    for task_id in task_ids:
                         for trial in range(1, args.trials + 1):
                             backend.cleanup_deadline = None
                             remaining = deadline - time.monotonic()
@@ -329,7 +329,9 @@ def parser() -> argparse.ArgumentParser:
     cli = argparse.ArgumentParser(description=__doc__)
     commands = cli.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="run the suite on the local macOS desktop")
-    run.add_argument("--tasks", nargs="+", choices=tuple(TASKS), default=list(TASKS))
+    selection = run.add_mutually_exclusive_group()
+    selection.add_argument("--group", choices=tuple(GROUPS), help="task group (default: v2)")
+    selection.add_argument("--tasks", nargs="+", choices=tuple(TASKS), help="exact task ids")
     run.add_argument("--require-no-existing-windows", action="store_true",
                      help="skip if the task app already has windows")
     run.add_argument("--trials", type=int, default=1)
@@ -362,7 +364,7 @@ def main() -> None:
         if args.command == "compare":
             print(compare(args.base, args.head))
             return
-        if args.trials < 1 or len(set(args.tasks)) != len(args.tasks):
+        if args.trials < 1 or (args.tasks and len(set(args.tasks)) != len(args.tasks)):
             cli.error("--trials must be positive and --tasks must not contain duplicates")
         lane = Path.home() / ".zeta/scratch/cu-improve"
         output = args.output or lane / "results" / datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ.json")
