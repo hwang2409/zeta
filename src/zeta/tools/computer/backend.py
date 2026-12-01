@@ -20,6 +20,7 @@ ElementAction = Literal["press", "focus", "set_value"]
 ELEMENT_ACTIONS = frozenset(get_args(ElementAction))
 Button = Literal["left", "right", "middle"]
 Modifiers = tuple[str, ...]
+MAX_READ_TEXT_BYTES = 262_144  # the helper refuses longer AX text
 KILL_SHORTCUT = "ctrl+opt+cmd+esc"
 KILL_SWITCH_WARNING = "warning: kill switch unavailable"
 
@@ -110,6 +111,10 @@ class ComputerBackend(Protocol):
     async def element_action(
         self, action: ElementAction, element_id: str, frontmost_bundle_id: str, text: str | None = None,
     ) -> None: ...
+
+    async def read_text(self, element_id: str, frontmost_bundle_id: str) -> str:
+        """Return the exact text of one element; the element id stays valid."""
+        ...
 
     async def move(self, x: int, y: int) -> None: ...
 

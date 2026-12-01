@@ -1,4 +1,4 @@
-"""Keep native-computer screenshots live and AX observation text out of history by default."""
+"""Keep native-computer screenshots and read text live, and out of history by default."""
 
 from __future__ import annotations
 
@@ -9,13 +9,29 @@ from typing import Any
 from ...protocol.types import Message, TextContent, ToolContentBlock, ToolResult
 
 _OBSERVATION_OMITTED = "Desktop observation omitted."
+_TEXT_OMITTED = "Desktop text omitted."
+
+
+def _computer(result: ToolResult | None) -> Mapping[str, Any]:
+    if result is None or not isinstance(result.structured_content, Mapping):
+        return {}
+    computer = result.structured_content.get("computer")
+    return computer if isinstance(computer, Mapping) else {}
 
 
 def _computer_screenshot(result: ToolResult | None) -> bool:
-    if result is None or not isinstance(result.structured_content, Mapping):
-        return False
-    computer = result.structured_content.get("computer")
-    return isinstance(computer, Mapping) and computer.get("has_screenshot") is True
+    return _computer(result).get("has_screenshot") is True
+
+
+def _text_read(result: ToolResult | None) -> bool:
+    """A successful read_text result; its content is document text."""
+
+    computer = _computer(result)
+    return computer.get("action") == "read_text" and "text_lines" in computer
+
+
+def _desktop(result: ToolResult | None) -> bool:
+    return _computer_screenshot(result) or _text_read(result)
 
 
 def _images(result: ToolResult) -> list[ToolContentBlock]:
@@ -41,6 +57,10 @@ def _image_stub(block: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _without_images(result: ToolResult) -> ToolResult:
+    if _text_read(result):
+        if result.content == _TEXT_OMITTED and not result.content_blocks:
+            return result
+        return replace(result, content=_TEXT_OMITTED, content_blocks=None)
     if not _computer_screenshot(result):
         return result
     blocks = list(result.content_blocks or ())
@@ -62,20 +82,25 @@ def _without_images(result: ToolResult) -> ToolResult:
 
 
 def _with_result(message: Message, result: ToolResult) -> Message:
-    if result.content == _OBSERVATION_OMITTED:
-        # Older receipts may also hold the original AX text in Message.content.
-        content = [TextContent(_OBSERVATION_OMITTED)]
+    if result.content in (_OBSERVATION_OMITTED, _TEXT_OMITTED):
+        # Older receipts may also hold the original desktop text in Message.content.
+        content = [TextContent(result.content)]
         if result is not message.tool_result or message.content != content:
             return replace(message, tool_result=result, content=content)
     return message if result is message.tool_result else replace(message, tool_result=result)
 
 
 class ComputerScreenshotRetention:
-    """Own durable screenshot stripping and latest-only provider projection."""
+    """Own durable screenshot and read-text stripping and latest-only provider projection.
+
+    The newest screenshot and the newest read_text stay live independently, so a read survives
+    the fresh frames of the edits that follow it. ``persist_screenshots`` also persists read text.
+    """
 
     def __init__(self, *, persist_screenshots: bool = False) -> None:
         self.persist_screenshots = persist_screenshots
         self._latest: ToolResult | None = None
+        self._latest_text: ToolResult | None = None
 
     def durable(self, result: ToolResult) -> ToolResult:
         """Return the result shape allowed in the conversation store."""
@@ -87,13 +112,16 @@ class ComputerScreenshotRetention:
         """Return a message safe for durable compaction views."""
 
         result = message.tool_result
-        if result is None or not _computer_screenshot(result):
+        if result is None or not _desktop(result):
             return message
         return _with_result(message, _without_images(result))
 
     def remember(self, result: ToolResult) -> None:
-        """Replace the live screenshot after its durable row commits."""
+        """Replace the live screenshot or read text after its durable row commits."""
 
+        if _text_read(result) and not result.is_error and not result.is_canceled:
+            self._latest_text = result
+            return
         if not _computer_screenshot(result) or result.is_canceled or not _images(result):
             return
         # A partial batch can fail an input and still get a safe follow-up frame.
@@ -102,15 +130,15 @@ class ComputerScreenshotRetention:
             self._latest = result
 
     def project(self, messages: Sequence[Message]) -> list[Message]:
-        """Restore the latest live screenshot if its receipt is visible in this context."""
+        """Restore the latest live screenshot and read text if their receipts are visible in this context."""
 
-        latest = self._latest
         projected = []
         for message in messages:
             result = message.tool_result
-            if result is None or not _computer_screenshot(result):
+            if result is None or not _desktop(result):
                 projected.append(message)
                 continue
+            latest = self._latest_text if _text_read(result) else self._latest
             replacement = (
                 latest if latest is not None and result.tool_call_id == latest.tool_call_id
                 else _without_images(result)

@@ -246,6 +246,40 @@ async def test_computer_context_prunes_images_and_ax_together(tmp_path: Path, pe
         assert any(user_image in message.content for message in assembled.messages)
 
 
+@pytest.mark.parametrize("persist", [False, True], ids=["default", "opt-in"])
+async def test_computer_context_keeps_newest_read_text_and_frame_independently(tmp_path: Path, persist: bool) -> None:
+    def read(call_id: str, marker: str, *, error: bool = False) -> ToolResult:
+        blocks = [{"type": "text", "text": "read_text line 1 of 1", "truncated": False, "full_size": 21}]
+        computer = {"action": "read_text", "control": "idle", "has_screenshot": False}
+        if not error:
+            blocks.append({"type": "text", "text": marker, "truncated": False, "full_size": len(marker)})
+            computer.update(text_lines=[1, 1, 1], text_chars=len(marker), text_complete=True)
+        return ToolResult(call_id, "\n".join(block["text"] for block in blocks), is_error=error,
+                          content_blocks=blocks, structured_content={"computer": computer})
+
+    loop = _computer_loop(tmp_path, persist=persist)
+    try:
+        for result in (read("read-1", "DOC-private-1"), _computer_result("shot-1"), read("read-2", "DOC-private-2"),
+                       _computer_result("shot-2"), read("read-failed", "", error=True)):
+            _append_computer_result(loop, result)
+        assembled = await loop.context_assembler.assemble_context()
+        wire = json.dumps([message.to_dict() for message in assembled.messages])
+        live_frames = [message.tool_result.tool_call_id for message in assembled.messages
+                       if message.tool_result and _images_data(message.tool_result)]
+        assert live_frames == ["shot-2"]
+        assert "DOC-private-2" in wire and "DOC-private-1" not in wire
+        assert "Desktop text omitted." in wire and "read_text line 1 of 1" in wire
+        stored = {message.tool_result.tool_call_id: message for message in branch_messages(loop.store) if message.tool_result}
+        for call_id in ("read-1", "read-2"):
+            durable = json.dumps(stored[call_id].to_dict())
+            assert ("DOC-private-" in durable) is persist
+            assert ("Desktop text omitted." in durable) is not persist
+            assert stored[call_id].tool_result.structured_content["computer"]["text_lines"] == [1, 1, 1]
+    finally:
+        await loop.close()
+        loop.store.close()
+
+
 @pytest.mark.parametrize(
     "value",
     [

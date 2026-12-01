@@ -104,8 +104,14 @@ private func checkedAXFrontmost(_ bundle: String) throws -> pid_t? {
 
 private final class AXReader {
     private let systemWide = AXUIElementCreateSystemWide()
-    private let deadline = DispatchTime.now().uptimeNanoseconds + 300_000_000
+    private let deadline: UInt64
+    private let perQuery: Float
     var partial = false
+
+    init(deadline seconds: Double = 0.3, perQuery: Float = 0.04) {
+        deadline = DispatchTime.now().uptimeNanoseconds + UInt64(seconds * 1_000_000_000)
+        self.perQuery = perQuery
+    }
 
     var available: Bool { !currentKill().isSet && DispatchTime.now().uptimeNanoseconds < deadline }
 
@@ -114,7 +120,7 @@ private final class AXReader {
         guard now < deadline, !currentKill().isSet else { partial = true; return .cannotComplete }
         // The system-wide timeout supplies the default for our new element proxies.
         let remaining = Float(deadline - now) / 1_000_000_000
-        guard AXUIElementSetMessagingTimeout(systemWide, min(0.04, remaining)) == .success else {
+        guard AXUIElementSetMessagingTimeout(systemWide, min(perQuery, remaining)) == .success else {
             partial = true
             return .cannotComplete
         }
@@ -240,6 +246,87 @@ func accessibilitySnapshot(_ req: [String: Any]) throws -> [String: Any] {
     return ["nodes": nodes, "partial": partial || reader.partial, "has_window": window != nil]
 }
 
+/// Resolves an element id of the current generation while its observed window is still focused and holds it.
+private func resolveAXTarget(
+    _ id: String, _ bundle: String, _ reader: AXReader
+) throws -> (AXGeneration, AXTarget, () -> Bool) {
+    let pid = try checkedAXFrontmost(bundle)
+    guard let generation = latestAXGeneration, pid == generation.pid, let target = generation.targets[id] else {
+        throw HelperError.staleElement
+    }
+    let application = AXUIElementCreateApplication(generation.pid)
+    func sameWindow() -> Bool {
+        guard let focused = reader.related(application, kAXFocusedWindowAttribute) else { return false }
+        return CFEqual(focused, generation.window)
+    }
+    guard sameWindow() else { throw HelperError.staleElement }
+    guard reader.descends(target.element, from: generation.window) else { throw HelperError.staleElement }
+    return (generation, target, sameWindow)
+}
+
+private let axReadRoles: Set<String> = ["AXStaticText", "AXTextField", "AXTextArea", "AXComboBox"]
+private let axReadMaxBytes = 262_144
+
+/// read_text reads a text role only while the live element keeps the non-secure role it had at observe time.
+private func axTextReadable(_ role: String, _ subrole: String?, live: AXTarget?) -> Bool {
+    guard let live else { return false }
+    return axReadRoles.contains(role) && live.role == role && live.subrole == subrole && !secureRole(live.role, live.subrole)
+}
+
+private func axReadTooLarge(_ size: Int) -> HelperError {
+    .notPermitted("text too large (\(size) characters); read_text supports up to 256 KiB")
+}
+
+/// Returns the exact AXValue text of one element. A read posts no input, so it skips EventGate and
+/// keeps the generation; it rechecks the claim, window, and role before and after the copy instead.
+func accessibilityRead(_ req: [String: Any]) throws -> [String: Any] {
+    guard let bundle = req["frontmost_bundle_id"] as? String,
+        let id = req["element_id"] as? String, id.utf8.count <= 64
+    else { throw HelperError.badRequest("ax_read needs frontmost_bundle_id and element_id") }
+    // A long AXValue copy can outlast the snapshot's 40 ms query budget.
+    let reader = AXReader(deadline: 1, perQuery: 0.5)
+    let (generation, target, sameWindow) = try resolveAXTarget(id, bundle, reader)
+    guard axReadRoles.contains(target.role) else {
+        throw HelperError.notPermitted("read_text supports AXTextArea, AXTextField, AXComboBox, and AXStaticText elements")
+    }
+    func checkScope() throws {
+        if let claim = generation.claim {
+            guard try evalWindow.scope().target == claim else { throw HelperError.staleElement }
+        } else if evalWindow.enabled {
+            throw HelperError.staleElement
+        }
+        guard try checkedAXFrontmost(bundle) == generation.pid, sameWindow(),
+              reader.descends(target.element, from: generation.window),
+              axTextReadable(target.role, target.subrole, live: reader.classify(target.element))
+        else {
+            try checkKilled(currentKill())
+            throw HelperError.staleElement
+        }
+    }
+    try checkScope()
+    var count: CFTypeRef?
+    if reader.query({ AXUIElementCopyAttributeValue(target.element, kAXNumberOfCharactersAttribute as CFString, &count) }) == .success,
+       let size = count as? Int, size > axReadMaxBytes {
+        throw axReadTooLarge(size)
+    }
+    var value: CFTypeRef?
+    switch reader.query({ AXUIElementCopyAttributeValue(target.element, kAXValueAttribute as CFString, &value) }) {
+    case .success: break
+    case .noValue: value = nil
+    case .invalidUIElement: throw HelperError.staleElement
+    case .cannotComplete:
+        try checkKilled(currentKill())
+        throw HelperError.internalError("AX text read timed out; observe again before retrying")
+    default: throw HelperError.notPermitted("AX text read is unavailable for this element")
+    }
+    guard value == nil || value is String else { throw HelperError.notPermitted("element has no text value") }
+    let text = value as? String ?? ""
+    guard text.utf8.count <= axReadMaxBytes else { throw axReadTooLarge(text.utf16.count) }
+    // Discard the copy if the claim, window, or role changed while it was read.
+    try checkScope()
+    return ["text": text]
+}
+
 func accessibilityAction(_ req: [String: Any]) throws {
     guard let operation = req["action"] as? String, ["press", "focus", "set_value"].contains(operation),
         let bundle = req["frontmost_bundle_id"] as? String,
@@ -251,18 +338,8 @@ func accessibilityAction(_ req: [String: Any]) throws {
             throw HelperError.badRequest("set_value requires text of at most 16384 UTF-8 bytes")
         }
     }
-    let pid = try checkedAXFrontmost(bundle)
-    guard let generation = latestAXGeneration, pid == generation.pid, let target = generation.targets[id] else {
-        throw HelperError.staleElement
-    }
     let reader = AXReader()
-    let application = AXUIElementCreateApplication(generation.pid)
-    func sameWindow() -> Bool {
-        guard let focused = reader.related(application, kAXFocusedWindowAttribute) else { return false }
-        return CFEqual(focused, generation.window)
-    }
-    guard sameWindow() else { throw HelperError.staleElement }
-    guard reader.descends(target.element, from: generation.window) else { throw HelperError.staleElement }
+    let (generation, target, sameWindow) = try resolveAXTarget(id, bundle, reader)
     let unavailable = "AX \(operation) is unavailable for this element; use a coordinate action if appropriate"
     let fallback = generation.claim != nil ? HelperError.actionRefused(unavailable) : .notPermitted(unavailable)
     let status = reader.attributes(target.element, [kAXEnabledAttribute])[kAXEnabledAttribute]
@@ -368,6 +445,15 @@ func selfTestAXSnapshot() {
     precondition(axText(String(repeating: "🙂", count: 121))?.utf8.count == 480)
     precondition(secureRole("AXTextField", "AXSecureTextField") && secureRole("AXSecureTextField", nil))
     precondition(!readableSubrole(nil))
+    let element = AXUIElementCreateSystemWide()
+    func live(_ role: String, _ subrole: String?) -> AXTarget { AXTarget(element: element, role: role, subrole: subrole) }
+    precondition(axTextReadable("AXTextArea", nil, live: live("AXTextArea", nil)))
+    precondition(axTextReadable("AXStaticText", nil, live: live("AXStaticText", nil)))
+    precondition(!axTextReadable("AXTextField", nil, live: live("AXTextField", "AXSecureTextField")))
+    precondition(!axTextReadable("AXTextField", nil, live: live("AXSecureTextField", nil)))
+    precondition(!axTextReadable("AXTextArea", nil, live: live("AXStaticText", nil)))
+    precondition(!axTextReadable("AXButton", nil, live: live("AXButton", nil)))
+    precondition(!axTextReadable("AXTextArea", nil, live: nil))
     var missing = AXError.attributeUnsupported
     precondition(readableSubrole(AXValueCreate(.axError, &missing)))
     print("AX snapshot self-test ok")
