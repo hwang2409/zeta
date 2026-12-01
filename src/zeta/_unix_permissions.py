@@ -60,7 +60,12 @@ def make_private_directory(directory: Path) -> None:
         except FileExistsError:
             continue
         # mkdir applies the umask; set the exact mode only on directories this call created.
-        created.chmod(0o700)
+        # O_NOFOLLOW: a path swapped for a symlink after mkdir must not redirect the chmod.
+        fd = os.open(created, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
 
 
 def _refusal(directory: Path, info: os.stat_result, socket_parent: bool) -> str | None:
