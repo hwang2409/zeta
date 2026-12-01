@@ -1005,10 +1005,11 @@ func selfTestConfinement() throws {
           canonicalDocumentPath("https://example.test/doc.txt") == nil else {
         throw HelperError.internalError("fixture path canonicalization failed")
     }
-    func row(_ pid: pid_t, _ id: CGWindowID, _ title: String? = nil, x: CGFloat = 0) throws -> WindowIdentity {
+    func row(_ pid: pid_t, _ id: CGWindowID, _ title: String? = nil, x: CGFloat = 0, onscreen: Bool = true, height: CGFloat = 200) throws -> WindowIdentity {
         var fields: [String: Any] = [
             kCGWindowOwnerPID as String: pid, kCGWindowNumber as String: id, kCGWindowLayer as String: 0,
-            kCGWindowBounds as String: CGRect(x: x, y: 0, width: 200, height: 200).dictionaryRepresentation,
+            kCGWindowBounds as String: CGRect(x: x, y: 0, width: 200, height: height).dictionaryRepresentation,
+            kCGWindowIsOnscreen as String: onscreen,
         ]
         fields[kCGWindowName as String] = title
         guard let window = WindowIdentity(fields) else {
@@ -1045,9 +1046,12 @@ func selfTestConfinement() throws {
     }
     let start = Date(timeIntervalSince1970: 100)
     let owner = WindowIdentity.Ownership(pid: 1, started: start, windows: [claimed.key])
+    let offscreen = try row(1, 5, onscreen: false)
+    let menuSurface = try row(1, 6, height: 30)
     for (name, windows, birth, wanted, terminates) in [
         ("fixture only", [claimed], start, Set<WindowIdentity.Key>(), true),
-        ("user window in owned pid", [claimed, otherWindow], start, [otherWindow.key], false),
+        ("internal surfaces only", [claimed, offscreen, menuSurface], start, [], true),
+        ("unclaimed onscreen window", [claimed, offscreen, menuSurface, otherWindow], start, [otherWindow.key], false),
         ("reused pid and window number", [claimed], start.addingTimeInterval(1), [claimed.key], false),
     ] {
         let excluded = owner.windows.filter { owner.owns($0, currentStart: birth) }

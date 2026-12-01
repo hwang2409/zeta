@@ -23,6 +23,11 @@ struct WindowIdentity: Equatable {
     let key: Key
     let bounds: CGRect
     let layer: Int
+    let onscreen: Bool
+
+    var isUserWindow: Bool {
+        layer == 0 && onscreen && bounds.width >= 64 && bounds.height >= 48
+    }
 
     init?(_ row: [String: Any]) {
         guard let pid = row[kCGWindowOwnerPID as String] as? pid_t,
@@ -33,6 +38,7 @@ struct WindowIdentity: Equatable {
         self.key = Key(pid: pid, id: id)
         self.bounds = rect
         self.layer = layer
+        self.onscreen = row[kCGWindowIsOnscreen as String] as? Bool ?? false
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
@@ -64,14 +70,14 @@ struct WindowIdentity: Equatable {
 
         func canTerminate(_ windows: [WindowIdentity], currentStart: Date?) -> Bool {
             currentStart == started && windows.allSatisfy {
-                $0.key.pid != pid || $0.layer != 0 || owns($0.key, currentStart: currentStart)
+                $0.key.pid != pid || !$0.isUserWindow || owns($0.key, currentStart: currentStart)
             }
         }
     }
 
     static func snapshot(_ windows: [Self], pids: Set<pid_t>, excluding: Set<Key> = []) -> [Key: Self] {
         var result: [Key: Self] = [:]
-        for window in windows where window.layer == 0 && pids.contains(window.key.pid) && !excluding.contains(window.key) {
+        for window in windows where window.isUserWindow && pids.contains(window.key.pid) && !excluding.contains(window.key) {
             result[window.key] = window
         }
         return result

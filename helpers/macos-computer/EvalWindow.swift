@@ -98,7 +98,7 @@ final class EvalWindow {
         let windows = try windows(bundleID)
         let new = windows.compactMap { window -> (AXUIElement, WindowIdentity)? in
             guard let key = WindowIdentity.Key(window), before[key] == nil,
-                  let identity = WindowIdentity.resolve(key, in: metadata), identity.layer == 0 else { return nil }
+                  let identity = WindowIdentity.resolve(key, in: metadata), identity.isUserWindow else { return nil }
             return (window, identity)
         }
         if bundleID == textEdit && windows.contains(where: { !matchesFixture($0) }) {
@@ -112,11 +112,6 @@ final class EvalWindow {
                     throw refused("fixture process changed during claim")
                 }
                 self.owner?.windows.insert(identity.key)
-                if bundleID == browser && windows.count == 1 {
-                    // Chrome's fresh disposable profile also creates WindowServer surfaces without AX windows.
-                    // Freeze this set at the first successful claim; never adopt later windows.
-                    self.owner?.windows.formUnion(metadata.lazy.filter { $0.key.pid == owner.pid && $0.layer == 0 }.map(\.key))
-                }
             }
             claimed = window
             ownedKey = identity.key
