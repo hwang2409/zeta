@@ -142,7 +142,7 @@ async def test_computer_exit_acceptance_table(tmp_path: Path, case: str, argumen
                 self.frontmost_bundle_id = "com.denied.app" if case == "focus_change" else "com.changed.app"
             return ScreenState(self.locked, self.secure_input, self.frontmost_bundle_id)
 
-        async def click(self, x: int, y: int, button: str, count: int) -> None:
+        async def click(self, x: int, y: int, button: str, count: int, modifiers: tuple[str, ...] = ()) -> None:
             self.actions.append(("click", x, y, button, count))
             if case == "killed":
                 raise ComputerError("killed", "kill switch engaged")
@@ -283,15 +283,13 @@ async def test_wait_yields_before_capture(tmp_path: Path, monkeypatch: pytest.Mo
 
 
 @pytest.mark.asyncio
-async def test_schema_actions_have_one_reachable_handler(tmp_path: Path) -> None:
+async def test_schema_lists_supported_actions(tmp_path: Path) -> None:
     async with _computer_registry(tmp_path, backend=FakeBackend()) as registry:
         schema = next(schema for schema in registry.schemas if schema["name"] == "computer")
     schema_actions = schema["parameters"]["properties"]["action"]["enum"]
     accepted_actions = [arguments["action"] for arguments, _expected in _ACTION_CASES]
-    assert schema_actions == list(computer_module._ACTION_HANDLERS)
     assert len(schema_actions) == len(set(schema_actions))
-    assert {*accepted_actions, "press", "focus", "set_value"} == set(schema_actions)
-    assert all(callable(spec.handler) for spec in computer_module._ACTION_HANDLERS.values())
+    assert {*accepted_actions, "press", "focus", "set_value", "batch"} == set(schema_actions)
 
 
 def _tool_names(registry: ToolRegistry) -> set[str]:
@@ -797,3 +795,138 @@ async def test_element_action_suppresses_followup_image_on_app_switch(tmp_path: 
     assert not any(block["type"] == "image" for block in result["content"])
     assert not result["isError"] and "done; screenshot failed" in result["content"][0]["text"]
     assert backend.actions.count(("press", element_id, None)) == 1
+
+
+@pytest.mark.parametrize("members", [
+    None,
+    [],
+    [{"action": "type", "text": "first"}],
+    [{"action": "wait"}] * 6,
+    *([
+        {"action": "type", "text": "first"}, second,
+    ] for second in [
+        "key", {}, {"action": "observe"}, {"action": "screenshot"},
+        {"action": "cursor_position"}, {"action": "batch"},
+        {"action": "left_mouse_down"}, {"action": "left_mouse_up"},
+        {"action": "key", "text": "a", "hold": True},
+        {"action": "key", "text": "a", "release": True},
+        {"action": "key", "text": "cmd+made_up"},
+        {"action": "type", "text": ""},
+        {"action": "left_click", "modifiers": ["invalid"]},
+        {"action": "mouse_move", "coordinate": [100, 0]},
+        {"action": "left_click_drag", "path": [[0, 0], [100, 0]]},
+        {"action": "scroll", "scroll_amount": 2},
+        {"action": "wait", "duration": 11},
+        {"action": "focus", "element_id": "10000000-0000-0000-0000-000000000000:1"},
+    ]),
+    [{"action": "press", "element_id": "10000000-0000-0000-0000-000000000000:1"}] * 2,
+])
+async def test_batch_prevalidates_before_input(tmp_path: Path, members: object) -> None:
+    backend = FakeBackend()
+    async with _computer_registry(tmp_path, backend=backend) as registry:
+        registry.computer_geometry = ScreenGeometry(100, 100, 100, 100, 1, 0, 0)
+        args = {"action": "batch"}
+        if members is not None:
+            args["actions"] = members
+        result = await registry.execute(ToolCall("batch", "computer", args))
+    assert result["isError"]
+    assert _ops(backend) == []
+
+
+@pytest.mark.parametrize("stop", ["none", "switched", "denied", "locked", "secure_input", "killed", "input_error", "capture_switch"])
+async def test_batch_guards_stop_and_capture(tmp_path: Path, stop: str) -> None:
+    class BatchBackend(FakeBackend):
+        async def type_text(self, text):
+            await super().type_text(text)
+            if stop == "switched":
+                self.frontmost_bundle_id = "com.example.other"
+            elif stop == "denied":
+                self.frontmost_bundle_id = "com.denied.app"
+            elif stop in ("locked", "secure_input", "killed"):
+                setattr(self, stop, True)
+
+        async def state(self):
+            state = await super().state()
+            if self.killed:
+                raise ComputerError("killed", "killed")
+            return state
+
+        async def key(self, *args):
+            if stop == "input_error":
+                raise ComputerError("internal", "key failed", show_in_receipt=True)
+            await super().key(*args)
+
+        async def screenshot(self, display=None):
+            frame = await super().screenshot(display)
+            if stop == "capture_switch":
+                self.frontmost_bundle_id = "com.example.other"
+            return frame
+
+    backend = BatchBackend()
+    backend.kill_switch_available = stop != "input_error"
+    async with _computer_registry(tmp_path, backend=backend) as registry:
+        registry.computer_config = ComputerUseConfig(enabled=True, bundle_ids={"com.example.app": "allow", "com.example.other": "allow"})
+        result = await registry.execute(ToolCall("batch", "computer", {"action": "batch", "actions": [
+            {"action": "type", "text": "first"}, {"action": "key", "text": "TAB"}, {"action": "type", "text": "last"},
+        ]}))
+    complete = stop in {"none", "capture_switch"}
+    capture = complete or stop == "input_error"
+    state = result["structuredContent"]["computer"]
+    assert result["isError"] is not complete
+    assert state["batch_total"] == 3
+    if stop == "input_error":
+        assert state["kill_switch_unavailable"] is True
+        assert state["helper_diagnostic"] == "key failed"
+        assert result["content"][-1]["text"] == "warning: kill switch unavailable"
+    else:
+        assert state["kill_switch"] == "ctrl+opt+cmd+esc"
+    assert state["batch_completed"] == (3 if complete else 1)
+    assert state["has_screenshot"] is (stop in {"none", "input_error"})
+    assert backend.actions == [
+        ("state",), ("state",), ("type_text", "first"), ("state",),
+        *([("key", "TAB"), ("state",), ("type_text", "last")] if complete else []),
+        *([("state",), ("screenshot", None), ("state",)] if capture else []),
+    ]
+    if not complete:
+        assert (state["stopped_index"], state["stopped_action"]) == (1, "key")
+        assert "do not retry completed members" in result["content"][0]["text"]
+    elif stop == "capture_switch":
+        assert "screenshot failed: frontmost app changed" in result["content"][0]["text"]
+
+
+@pytest.mark.parametrize("stale", [False, True])
+async def test_batch_ax_checks_and_counts_dispatched_member(tmp_path: Path, stale: bool) -> None:
+    class PostGuardBackend(FakeBackend):
+        async def element_action(self, *args):
+            await super().element_action(*args)
+            raise ComputerError("secure_input", "capture blocked", completed=True)
+
+    backend = PostGuardBackend(snapshot=AccessibilitySnapshot([{"id": "", "role": "AXButton"}]))
+    async with _computer_registry(tmp_path, backend=backend) as registry:
+        observation = await registry.execute(ToolCall("obs", "computer", {"action": "observe"}))
+        element_id = observation["content"][-1]["text"].splitlines()[1].split()[0]
+        if stale:
+            await registry.execute(ToolCall("move", "computer", {"action": "mouse_move", "coordinate": [1, 1]}))
+        backend.actions.clear()
+        result = await registry.execute(ToolCall("batch", "computer", {"action": "batch", "actions": [
+            {"action": "press", "element_id": element_id}, {"action": "type", "text": "never sent"},
+        ]}))
+    assert result["isError"]
+    assert _ops(backend) == ([] if stale else [("press", element_id, None)])
+    state = result["structuredContent"]["computer"]
+    assert (state["batch_completed"], state["stopped_action"]) == ((0, "press") if stale else (1, "type"))
+    assert state["has_screenshot"] is False
+
+
+@pytest.mark.parametrize(("rule", "allowed"), [("computer(left_click)", False), ("computer(batch)", True), ("computer", True)])
+async def test_batch_has_own_approval_subject(tmp_path: Path, rule: str, allowed: bool) -> None:
+    backend = FakeBackend()
+    with ConversationStore(tmp_path / "sessions") as store:
+        async with _computer_registry(tmp_path, backend=backend) as registry:
+            registry.set_approval_policy(ApprovalPolicy(always_allow={rule}, default="deny", store=store))
+            call = ToolCall("batch", "computer", {"action": "batch", "actions": [
+                {"action": "left_click"}, {"action": "type", "text": "second"},
+            ]})
+            result = await registry.execute(call)
+    assert result["isError"] is not allowed
+    assert bool(_ops(backend)) is allowed

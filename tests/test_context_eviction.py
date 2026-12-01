@@ -61,17 +61,20 @@ async def test_computer_screenshot_does_not_resurrect_across_evictions(
 ) -> None:
     store = ConversationStore(tmp_path)
     retention = ComputerScreenshotRetention()
+    ax_text = "private AX observation"
     result = ToolResult(
         "shot",
-        "screenshot 1x1",
+        ax_text,
         content_blocks=[
-            {"type": "image", "data": _COMPUTER_IMAGE, "mimeType": "image/png", "width": 1, "height": 1}
+            {"type": "image", "data": _COMPUTER_IMAGE, "mimeType": "image/png", "width": 1, "height": 1},
+            {"type": "text", "text": ax_text, "truncated": False, "full_size": len(ax_text)},
         ],
-        structured_content={"computer": {"has_screenshot": True}},
+        structured_content={"computer": {"action": "observe", "has_screenshot": True}},
     )
-    store.append_message(
-        Message(MessageRole.TOOL_RESULT, [], tool_result=retention.durable(result))
-    )
+    # Simulate older receipts that kept an AX copy outside ToolResult.
+    store.append_message(Message(
+        MessageRole.TOOL_RESULT, [TextContent(ax_text)], tool_result=retention.durable(result)
+    ))
     retention.remember(result)
     assembler = ContextAssembler(
         store,
@@ -96,8 +99,11 @@ async def test_computer_screenshot_does_not_resurrect_across_evictions(
             )
             sizes.append(len(encoded))
             image_counts.append(encoded.count(_COMPUTER_IMAGE))
+            if cycle:
+                assert ax_text not in encoded
             marker = ContextAssembler._active_markers(branch_entries(store))[0]
             retained_floor = marker.data["view"]
+            assert ax_text not in json.dumps(retained_floor)
             retained_floor_rows.append(len(retained_floor))
             retained_floor_bytes.append(
                 len(

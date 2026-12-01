@@ -6,7 +6,11 @@ from enum import Enum, auto
 from ..core.checkpoints import ConversationEntry
 from ..core.retention.computer import public_tool_result
 from ..protocol.types import Message, StreamEvent, StreamEventType
-from ..tools.computer.projection import ComputerProjection, computer_state
+from ..tools.computer.projection import (
+    ComputerProjection,
+    batch_action_names,
+    computer_state,
+)
 from .handlers.resources.account_list import FEATURE as ACCOUNT_FEATURE
 from .protocol import TOOL_OUTPUT_MAX_BYTES, EventDescriptor, bounded
 
@@ -274,11 +278,17 @@ def tool_output(event: StreamEvent, *, fidelity: bool = False) -> dict[str, obje
 
 
 def approval_request(payload: Mapping[str, object]) -> dict[str, object]:
+    call = payload.get("tool_call")
+    if isinstance(call, Mapping):
+        args = call.get("arguments")
+        if call.get("name") == "computer" and isinstance(args, Mapping) and args.get("action") == "batch":
+            arguments = {"action": "batch", "actions": [{"action": name} for name in batch_action_names(args)]}
+            return {**payload, "tool_call": {**call, "arguments": arguments}}
     return dict(payload)
 
 
 def approval_end(payload: Mapping[str, object]) -> dict[str, object]:
-    return dict(payload)
+    return approval_request(payload)
 
 
 def approval_end_for_features(

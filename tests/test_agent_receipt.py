@@ -10,7 +10,7 @@ from zeta.core.retention.computer import ComputerScreenshotRetention
 from zeta.protocol.types import ToolCall, ToolResult
 
 
-def test_failed_screenshot_append_preserves_previous_retained_owner() -> None:
+def test_failed_screenshot_append_preserves_previous_live_image() -> None:
     class FailingSecondStore:
         def __init__(self) -> None:
             self.messages = []
@@ -45,14 +45,12 @@ def test_failed_screenshot_append_preserves_previous_retained_owner() -> None:
     _append_tool_result(
         owner, ToolCall("shot-1", "computer", {"action": "screenshot"}), first
     )
-    first_owner = owner.computer_screenshot_retention._latest
     with pytest.raises(OSError, match="append failed"):
         _append_tool_result(
             owner, ToolCall("shot-2", "computer", {"action": "screenshot"}), second
         )
 
     projected = owner.computer_screenshot_retention.project(owner.store.messages)
-    assert owner.computer_screenshot_retention._latest is first_owner
     assert len(owner.store.messages) == 1
     assert projected[0].tool_result.content_blocks[-1]["data"] == first_marker
 

@@ -940,16 +940,18 @@ class ContextAssembler(ContextMarkerMixin):
         previous_floor = _fact_floor.previous_fact_floor(
             eviction_markers, invalid_markers
         )
+        # Eviction can turn tool output into plain text. Strip desktop captures first.
+        durable_message = self._computer_screenshot_retention.durable_message
         record_rows = sorted(
             (
-                (int(item.message.metadata.get("source_seq", item.entry.seq)), item.message)
+                (int(item.message.metadata.get("source_seq", item.entry.seq)), durable_message(item.message))
                 for item in candidates
                 if item.entry is not None
             ),
             key=lambda record: record[0],
         )
         source_messages = {
-            entry.seq: Message.from_dict(entry.data["message"])
+            entry.seq: durable_message(Message.from_dict(entry.data["message"]))
             for entry in branch
             if entry.type == "message"
         }

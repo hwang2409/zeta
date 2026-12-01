@@ -5,12 +5,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import NotRequired, TypedDict
 
-from .backend import ELEMENT_ACTIONS
+from . import BATCH_ACTIONS, BATCH_MAX, BATCH_MIN
+from .backend import ELEMENT_ACTIONS, KILL_SWITCH_WARNING
 from .observation import MAX_AX_NODES, valid_element_id
 
 CONTROL_STATES = frozenset({"active", "idle", "denied", "killed"})
-KILL_SHORTCUT = "ctrl+opt+cmd+esc"
-KILL_SWITCH_WARNING = "warning: kill switch unavailable"
 _MAX_ACTION = 64
 _MAX_BUNDLE_ID = 255
 _MAX_SHORTCUT = 64
@@ -24,12 +23,27 @@ class ComputerProjection(TypedDict):
     ax_elements: NotRequired[int]
     ax_partial: NotRequired[bool]
     element_id: NotRequired[str]
+    batch_total: NotRequired[int]
+    batch_completed: NotRequired[int]
+    stopped_index: NotRequired[int]
+    stopped_action: NotRequired[str]
     warning: NotRequired[str]
     helper_diagnostic: NotRequired[str]
 
 
 def _optional_text(value: object, limit: int) -> str | None:
     return value if isinstance(value, str) and value and len(value) <= limit else None
+
+
+def batch_action_names(arguments: Mapping[str, object]) -> tuple[str, ...]:
+    members = arguments.get("actions")
+    if not isinstance(members, list) or not BATCH_MIN <= len(members) <= BATCH_MAX:
+        return ()
+    names = []
+    for member in members:
+        action = member.get("action") if isinstance(member, Mapping) else None
+        names.append(action if isinstance(action, str) and action in BATCH_ACTIONS else "invalid")
+    return tuple(names)
 
 
 def computer_state(
@@ -77,4 +91,17 @@ def computer_state(
     element_id = args.get("element_id")
     if action in ELEMENT_ACTIONS and isinstance(element_id, str) and valid_element_id(element_id):
         projected["element_id"] = element_id
+    if action == "batch":
+        total = state.get("batch_total") if not running else None
+        completed = state.get("batch_completed")
+        if not (type(total) is int and BATCH_MIN <= total <= BATCH_MAX):
+            total = len(batch_action_names(args))
+            completed = None
+        if total:
+            projected["batch_total"] = total
+        if type(completed) is int and 0 <= completed <= total:
+            projected["batch_completed"] = completed
+            index, stopped = state.get("stopped_index"), state.get("stopped_action")
+            if type(index) is int and index == completed < total and isinstance(stopped, str) and stopped in BATCH_ACTIONS:
+                projected.update(stopped_index=index, stopped_action=stopped)
     return projected

@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from typing import Any
 
-from ...protocol.types import Message, ToolContentBlock, ToolResult
+from ...protocol.types import Message, TextContent, ToolContentBlock, ToolResult
+
+_LOW_WATER = 2
+_HIGH_WATER = 6
+_OBSERVATION_OMITTED = "Desktop observation omitted."
 
 
 def _computer_screenshot(result: ToolResult | None) -> bool:
@@ -43,86 +48,79 @@ def _without_images(result: ToolResult) -> ToolResult:
         return result
     blocks = list(result.content_blocks or ())
     images = [block for block in blocks if block.get("type") == "image"]
-    if not images:
-        return result
     structured = dict(result.structured_content or {})
-    computer = dict(structured["computer"])
-    computer["screenshot"] = _image_stub(images[-1])
-    structured["computer"] = computer
-    # The AX text can reveal the same desktop data as the image.
+    computer = structured["computer"]
+    # An orphaned AX snapshot can reveal the same desktop data as its image.
     observation = computer.get("action") == "observe"
+    if not images and (not observation or (result.content == _OBSERVATION_OMITTED and not blocks)):
+        return result
+    if images:
+        structured["computer"] = {**computer, "screenshot": _image_stub(images[-1])}
     return replace(
         result,
-        content="Desktop observation omitted." if observation else result.content,
+        content=_OBSERVATION_OMITTED if observation else result.content,
         content_blocks=None if observation else [block for block in blocks if block.get("type") != "image"],
         structured_content=structured,
     )
 
 
-@dataclass(frozen=True, slots=True, weakref_slot=True)
-class _RetainedScreenshot:
-    result: ToolResult
+def _with_result(message: Message, result: ToolResult) -> Message:
+    if result.content == _OBSERVATION_OMITTED:
+        # Older receipts may also hold the original AX text in Message.content.
+        content = [TextContent(_OBSERVATION_OMITTED)]
+        if result is not message.tool_result or message.content != content:
+            return replace(message, tool_result=result, content=content)
+    return message if result is message.tool_result else replace(message, tool_result=result)
 
 
 class ComputerScreenshotRetention:
-    """Own durable screenshot stripping and latest-only provider projection."""
+    """Own durable screenshot stripping and stepped provider projection."""
 
     def __init__(self, *, persist_screenshots: bool = False) -> None:
         self.persist_screenshots = persist_screenshots
-        self._latest: _RetainedScreenshot | None = None
+        self._live: deque[ToolResult] = deque()
 
     def durable(self, result: ToolResult) -> ToolResult:
         """Return the result shape allowed in the conversation store."""
 
         return result if self.persist_screenshots else _without_images(result)
 
-    def durable_message(self, message: Message) -> Message:
+    @staticmethod
+    def durable_message(message: Message) -> Message:
         """Return a message safe for durable compaction views."""
 
-        if message.tool_result is None:
+        result = message.tool_result
+        if result is None or not _computer_screenshot(result):
             return message
-        result = self.durable(message.tool_result)
-        return message if result is message.tool_result else replace(message, tool_result=result)
+        return _with_result(message, _without_images(result))
 
     def remember(self, result: ToolResult) -> None:
-        """Replace the live screenshot after its durable row commits."""
+        """Retain a live screenshot after its durable row commits."""
 
-        if (
-            _computer_screenshot(result)
-            and not result.is_error
-            and not result.is_canceled
-            and _images(result)
-        ):
-            self._latest = _RetainedScreenshot(result)
+        if not _computer_screenshot(result) or result.is_canceled or not _images(result):
+            return
+        # A partial batch can fail an input and still get a safe follow-up frame.
+        assert result.structured_content is not None
+        if not result.is_error or result.structured_content["computer"].get("action") == "batch":
+            self._live.append(result)
+            if len(self._live) == _HIGH_WATER:
+                for _ in range(_HIGH_WATER - _LOW_WATER):
+                    self._live.popleft()
 
     def project(self, messages: Sequence[Message]) -> list[Message]:
-        """Return provider messages with at most the newest computer image."""
+        """Restore only live screenshots whose receipts are visible in this context."""
 
-        newest = next(
-            (
-                message.tool_result
-                for message in reversed(messages)
-                if _computer_screenshot(message.tool_result)
-            ),
-            None,
-        )
-        if newest is None:
-            return list(messages)
-        latest = self._latest.result if self._latest is not None else None
-        if latest is None or latest.tool_call_id != newest.tool_call_id:
-            latest = newest if _images(newest) else None
-        projected: list[Message] = []
+        live = {result.tool_call_id: result for result in self._live}
+        projected = []
         for message in messages:
             result = message.tool_result
-            if not _computer_screenshot(result):
+            if result is None or not _computer_screenshot(result):
                 projected.append(message)
                 continue
-            replacement = (
-                latest
-                if latest is not None and result.tool_call_id == newest.tool_call_id
-                else _without_images(result)
-            )
-            projected.append(replace(message, tool_result=replacement))
+            replacement = live.get(result.tool_call_id)
+            if replacement is None:
+                replacement = _without_images(result)
+            projected.append(_with_result(message, replacement))
         return projected
 
 

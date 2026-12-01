@@ -213,8 +213,8 @@ class Desktop(FakeComputer):
     def force_stop(self):
         self.forced = True
 
-    async def click(self, x, y, button, count):
-        await super().click(x, y, button, count)
+    async def click(self, x, y, button, count, modifiers=()):
+        await super().click(x, y, button, count, modifiers)
         await asyncio.to_thread(http, self.url, b"target=confirm")
 
 
@@ -224,7 +224,9 @@ async def test_trial_drives_real_loop_and_resets_on_success_or_cancel(tmp_path, 
     provider = ScriptedProvider([
         ScriptedTurn(tool_calls=[ToolCall("shot", "computer", {"action": "screenshot"})],
                      usage={"input_tokens": 100, "output_tokens": 20}),
-        ScriptedTurn(tool_calls=[ToolCall("click", "computer", {"action": "left_click", "coordinate": [60, 60]})]),
+        ScriptedTurn(tool_calls=[ToolCall("batch", "computer", {"action": "batch", "actions": [
+            {"action": "left_click", "coordinate": [60, 60]}, {"action": "wait", "duration": 0},
+        ]})]),
         ScriptedTurn(content=[TextContent("done")], delay=4 if cancel else 0),
     ])
     backend = Desktop(frontmost_bundle_id=BROWSER)
@@ -249,7 +251,8 @@ async def test_trial_drives_real_loop_and_resets_on_success_or_cancel(tmp_path, 
             assert row["success"], row["failure_reason"]
             assert row["steps"] == 3
             assert row["screenshots"] == 2
-            assert row["actions"] == {"screenshot": 1, "left_click": 1}
+            assert row["computer_calls"] == 2
+            assert row["actions"] == {"screenshot": 1, "left_click": 1, "wait": 1}
             assert row["input_tokens"] >= 100
             assert row["output_tokens"] == 20
             assert row["estimated_cost_usd"] > 0
