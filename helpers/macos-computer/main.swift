@@ -902,10 +902,10 @@ func selfTestConfinement() throws {
           canonicalDocumentPath("https://example.test/doc.txt") == nil else {
         throw HelperError.internalError("fixture path canonicalization failed")
     }
-    func row(_ pid: pid_t, _ id: CGWindowID, _ title: String? = nil) throws -> WindowIdentity {
+    func row(_ pid: pid_t, _ id: CGWindowID, _ title: String? = nil, x: CGFloat = 0) throws -> WindowIdentity {
         var fields: [String: Any] = [
             kCGWindowOwnerPID as String: pid, kCGWindowNumber as String: id, kCGWindowLayer as String: 0,
-            kCGWindowBounds as String: CGRect(x: 0, y: 0, width: 200, height: 200).dictionaryRepresentation,
+            kCGWindowBounds as String: CGRect(x: x, y: 0, width: 200, height: 200).dictionaryRepresentation,
         ]
         fields[kCGWindowName as String] = title
         guard let window = WindowIdentity(fields) else {
@@ -914,22 +914,29 @@ func selfTestConfinement() throws {
         return window
     }
     let claimed = try row(1, 2, "fixture")
-    let cases: [(String, [WindowIdentity], Bool, Bool)] = [
-        ("claimed", [claimed], true, true),
-        ("title changed", [try row(1, 2, "next page")], true, true),
-        ("untitled", [try row(1, 2)], true, true),
-        ("gone", [], false, false),
-        ("foreign on top", [try row(2, 3), claimed], true, false),
-        ("same pid second window", [try row(1, 3), claimed], false, false),
-        ("own indicator", [try row(3, 4), claimed], true, true),
+    let otherApp = try row(2, 3)
+    let otherWindow = try row(1, 4)
+    let before: Set<WindowIdentity.Key> = [otherWindow.key]
+    let cases: [(String, [WindowIdentity], WindowIdentity.Key?, WindowIdentity.Key?, Bool, Bool, Int?)] = [
+        ("claimed", [claimed], claimed.key, nil, true, true, 0),
+        ("title changed", [try row(1, 2, "next page")], claimed.key, nil, true, true, 0),
+        ("untitled", [try row(1, 2)], claimed.key, nil, true, true, 0),
+        ("bounds changed", [try row(1, 2, x: 5)], claimed.key, nil, false, true, 0),
+        ("gone", [], nil, nil, false, false, nil),
+        ("foreign hit", [otherApp, claimed], otherApp.key, otherApp.key, true, false, 1),
+        ("same-pid second window", [otherWindow, claimed], otherWindow.key, otherWindow.key, false, false, 1),
+        ("overlay not returned by AX", [otherApp, claimed], claimed.key, nil, true, true, 1),
+        ("new id at fixture location", [otherWindow, try row(1, 6)], nil, .init(pid: 1, id: 6), false, false, 1),
+        ("never fall back to pre-existing window", [otherWindow], nil, otherWindow.key, false, false, nil),
     ]
     let snapshot = WindowIdentity.snapshot([claimed], pids: [1])
-    for (name, windows, same, actionable) in cases {
+    for (name, windows, hit, fixture, same, actionable, expectedClose) in cases {
         let unchanged = WindowIdentity.snapshot(windows, pids: [1]) == snapshot
-        let resolved = WindowIdentity.resolve(claimed.key, in: windows) != nil
-        let canAct = (try? WindowIdentity.requireTop(claimed.key, at: CGPoint(x: 50, y: 50),
-                                                     in: windows, indicatorPID: 3)) != nil
-        guard unchanged == same, resolved == (name != "gone"), canAct == actionable else {
+        let canAct = WindowIdentity.isHit(claimed.key, pid: hit?.pid ?? 0, window: hit)
+        let close = try WindowIdentity.cleanupIndex(claimed.key, before: before, candidates: windows.map {
+            (key: $0.key, fixture: $0.key == fixture)
+        })
+        guard unchanged == same, canAct == actionable, close == expectedClose else {
             throw HelperError.internalError("window identity table failed: \(name)")
         }
     }

@@ -63,12 +63,19 @@ struct WindowIdentity: Equatable {
         return result
     }
 
-    static func requireTop(_ key: Key, at point: CGPoint, in windows: [Self], indicatorPID: pid_t) throws {
-        guard let top = windows.first(where: { $0.key.pid != indicatorPID && $0.bounds.contains(point) }) else {
-            throw HelperError.notPermitted("no visible window at pointer")
+    static func isHit(_ claim: Key, pid: pid_t, window: Key?) -> Bool {
+        pid == claim.pid && window == claim
+    }
+
+    static func cleanupIndex(_ claim: Key?, before: Set<Key>, candidates: [(key: Key, fixture: Bool)]) throws -> Int? {
+        if let claim, let index = candidates.firstIndex(where: { $0.key == claim && !before.contains($0.key) }) {
+            return index
         }
-        guard top.key == key else {
-            throw HelperError.notPermitted("point is covered by \(top.owner) (pid \(top.key.pid), layer \(top.layer), bounds \(top.bounds))")
+        let matches = candidates.indices.filter { index in
+            let candidate = candidates[index]
+            return candidate.fixture && !before.contains(candidate.key) && (claim == nil || claim?.pid == candidate.key.pid)
         }
+        guard matches.count <= 1 else { throw HelperError.notPermitted("ambiguous fixture location during cleanup") }
+        return matches.first
     }
 }

@@ -72,9 +72,12 @@ final class EvalWindow {
         return children.prefix(16).lazy.compactMap { self.webURL($0, depth: depth - 1) }.first
     }
 
-    private func matchesFixture(_ window: AXUIElement) -> Bool {
+    private func matchesFixture(_ window: AXUIElement, cleanup: Bool = false) -> Bool {
         if bundleID == "com.apple.Safari" {
-            func matchesURL(_ url: String?) -> Bool { url == fixtureTarget || url == fixtureTarget + "/" }
+            func matchesURL(_ url: String?) -> Bool {
+                guard let url else { return false }
+                return cleanup && fixtureTarget.hasSuffix("/") ? url.hasPrefix(fixtureTarget) : url == fixtureTarget
+            }
             return matchesURL(document(window)) || matchesURL(webURL(window, depth: 10))
         }
         if let doc = document(window) ?? locator(window), canonicalDocumentPath(doc) == fixtureTarget { return true }
@@ -240,7 +243,17 @@ final class EvalWindow {
             throw HelperError.actionRefused("point outside claimed window content")
         }
         if let point {
-            try WindowIdentity.requireTop(ownedKey, at: point, in: WindowIdentity.list(.optionOnScreenOnly), indicatorPID: getpid())
+            var element: AXUIElement?
+            let status = AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &element)
+            guard status == .success, let element else { throw refused("AX hit test failed (AX error \(status.rawValue))") }
+            var hitPID: pid_t = 0
+            let role: String = attr(element, kAXRoleAttribute) ?? "unknown"
+            let hitWindow: AXUIElement? = role == kAXWindowRole ? element : attr(element, kAXWindowAttribute)
+            guard AXUIElementGetPid(element, &hitPID) == .success,
+                  WindowIdentity.isHit(ownedKey, pid: hitPID, window: hitWindow.flatMap(WindowIdentity.Key.init)) else {
+                let app = NSRunningApplication(processIdentifier: hitPID)?.localizedName ?? "unknown"
+                throw refused("point hits \(app) (pid \(hitPID), role \(role)), not the claimed window")
+            }
         }
         return (pid, frame, content)
     }
@@ -305,13 +318,29 @@ final class EvalWindow {
             ownedTextEdit = nil
             return true
         }
-        guard let window = claimed else { return true }
-        guard let ownedKey else { throw refused("cleanup has no claimed window identity") }
-        if WindowIdentity.resolve(ownedKey, in: try WindowIdentity.list(.optionAll)) != nil {
-            guard WindowIdentity.Key(window) == ownedKey else { throw refused("cleanup AX window identity changed") }
-            try close(window)
+        guard let before, !bundleID.isEmpty else { return true }
+        let extras = try snapshot().filter { before[$0.key] == nil }
+        if extras.isEmpty {
+            claimed = nil
+            return true
         }
-        let closed = WindowIdentity.resolve(ownedKey, in: try WindowIdentity.list(.optionAll)) == nil
+        let windows = try windows(bundleID).compactMap { window -> (AXUIElement, WindowIdentity.Key)? in
+            guard let key = WindowIdentity.Key(window), extras[key] != nil else { return nil }
+            return (window, key)
+        }
+        let known = Set(before.keys)
+        let keys = windows.map { (key: $0.1, fixture: false) }
+        let index = try WindowIdentity.cleanupIndex(ownedKey, before: known, candidates: keys)
+        let selected = try index ?? WindowIdentity.cleanupIndex(ownedKey, before: known, candidates: windows.map {
+            (key: $0.1, fixture: matchesFixture($0.0, cleanup: true))
+        })
+        guard let selected else {
+            throw refused("could not resolve a newly opened window by claimed id or exact fixture location during cleanup")
+        }
+        let (window, key) = windows[selected]
+        guard WindowIdentity.Key(window) == key else { throw refused("cleanup window identity changed before close") }
+        try close(window)
+        let closed = WindowIdentity.resolve(key, in: try WindowIdentity.list(.optionAll)) == nil
         if closed { claimed = nil }
         return closed
     }
