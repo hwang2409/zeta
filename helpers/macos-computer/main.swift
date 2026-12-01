@@ -1083,16 +1083,15 @@ func selfTestLifecycle() {
 
 func selfTestConfinement() throws {
     selfTestMode = true
-    do {
-        try evalWindow.allow("ax_action", ["action": "set_value", "text": "outside task"])
-        throw HelperError.internalError("unlisted AX text allowed in confinement")
-    } catch HelperError.actionRefused(_) {}
-    do {
-        try evalWindow.allow("type", ["text": "outside task"])
-        throw HelperError.internalError("unlisted typed text allowed in confinement")
-    } catch HelperError.actionRefused(_) {}
-    // An anchor selects existing text and types nothing, so it needs no allow-list entry.
-    try evalWindow.allow("ax_action", ["action": "select_text", "text": "outside task"])
+    let text = "unlisted café"
+    var refusedText: [String] = []
+    for (op, request) in [("type", ["text": text]), ("ax_action", ["action": "set_value", "text": text])] {
+        do { try evalWindow.allow(op, request) }
+        catch HelperError.actionRefused(let reason) { refusedText.append("\(request["action"] ?? op): \(reason)") }
+    }
+    guard refusedText.isEmpty else {
+        throw HelperError.internalError("confinement refused unlisted UTF-8: \(refusedText.joined(separator: "; "))")
+    }
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: folder) }

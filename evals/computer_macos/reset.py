@@ -169,7 +169,7 @@ class Desktop(MacBackend):
         # Prepare snapshots every Chrome for Testing user window; the harness's own browser is closed by now.
         return await self._call(
             "confine_prepare", bundle=BROWSER, fixture_target="http://127.0.0.1:1/",
-            require_no_windows=True, keys=[], texts=[], inset=[0, 0],
+            require_no_windows=True, keys=[], inset=[0, 0],
         )
 
     async def foreign_browser_windows(self) -> bool:
@@ -215,7 +215,7 @@ class Desktop(MacBackend):
         prepared = await self._call(
             "confine_prepare", bundle=task.app, fixture_target=target,
             require_no_windows=self.require_no_windows,
-            keys=sorted(_KEYS[task.app]), texts=list(task.typing), inset=_INSET[task.app],
+            keys=sorted(_KEYS[task.app]), inset=_INSET[task.app],
         )
         if prepared["has_windows"]:
             raise SkipTask(f"close your {task.app} windows or remove --require-no-existing-windows")

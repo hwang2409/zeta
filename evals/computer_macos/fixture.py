@@ -24,7 +24,6 @@ class Task:
     submission: dict[str, list[str]] = field(default_factory=dict)
     initial: dict[str, str | None] = field(default_factory=dict)
     expected: dict[str, str | None] = field(default_factory=dict)
-    typing: tuple[str, ...] = ()
     document: str = ""
     post_sequence: tuple[tuple[int, dict[str, list[str]]], ...] | None = None
     second_prompt: str = ""
@@ -45,7 +44,6 @@ LEGACY = {
         BROWSER, "Enter Mira Vale as the name, enter `orchid` as the code, and submit.",
         (('<label>Name <input name="name"></label><label>Code <input name="code"></label>'
          '<button>Submit</button>'),), {"name": ["Mira Vale"], "code": ["orchid"]},
-        typing=("Mira Vale", "orchid"),
     ),
     "browser-dropdown": Task(
         BROWSER, "Choose the Large size from the dropdown and submit.",
@@ -74,29 +72,28 @@ LEGACY = {
     "textedit-fill": Task(
         TEXTEDIT, "In the blank file already open, write `The tide is low.` and save with Cmd+S.",
         initial={"tide.txt": ""}, expected={"tide.txt": "The tide is low."},
-        typing=("The tide is low.",), document="tide.txt",
+        document="tide.txt",
     ),
     "textedit-edit": Task(
         TEXTEDIT, "Replace the entire contents of `note.txt` with `Meet at the north gate.` and save.",
         initial={"note.txt": "Meet at the south gate."}, expected={"note.txt": "Meet at the north gate."},
-        typing=("Meet at the north gate.",), document="note.txt",
+        document="note.txt",
     ),
     "finder-rename": Task(
         FINDER, "Rename `draft.txt` to `final.txt`. Keep its contents unchanged.",
         initial={"draft.txt": "draft evidence\n"}, expected={"final.txt": "draft evidence\n"},
-        typing=("final", "final.txt"),
     ),
     "finder-folder": Task(
         FINDER, "Create a folder named `Archive` and move `memo.txt` into it by dragging.",
         initial={"memo.txt": "memo evidence\n"},
-        expected={"Archive": None, "Archive/memo.txt": "memo evidence\n"}, typing=("Archive",),
+        expected={"Archive": None, "Archive/memo.txt": "memo evidence\n"},
     ),
     "finder-move-two": Task(
         FINDER, "Create a folder named `Reports`. Move `north.txt` and `south.txt` into it by "
         "dragging, but leave `index.txt` where it is.",
         initial={"north.txt": "north\n", "south.txt": "south\n", "index.txt": "index\n"},
         expected={"Reports": None, "Reports/north.txt": "north\n", "Reports/south.txt": "south\n",
-                  "index.txt": "index\n"}, typing=("Reports",),
+                  "index.txt": "index\n"},
     ),
 }
 
@@ -723,7 +720,6 @@ V2 = {
         post_sequence=((0, {"name": ["Imani Reed"], "team": ["Atlas"], "role": ["Analyst"], "zone": ["UTC−05:00"],
                             "notifications": ["Weekly"], "audit": ["on"], "badge": ["K7-MINT"], "nickname": [""],
                             "email": [""], "badge_note": [""], "notification_note": [""]}),),
-        typing=("Imani Reed", "Atlas", "K7-MINT"),
     ),
     "browser-reorder-after-filter": Task(
         BROWSER, "Filter to Pending, wait for the refreshed table, then approve case C-417 only.", (_REORDER,),
@@ -732,7 +728,7 @@ V2 = {
     "browser-six-step-wizard": Task(
         BROWSER, "Create shipment SH-208 for Dock 3: carrier Pine Freight, priority Normal, four crates, "
         "inspection required, route North then East, delivery window 14:00–16:00. Review the summary and confirm once.",
-        (_WIZARD,), typing=("SH-208", "4"),
+        (_WIZARD,),
         post_sequence=((0, {"shipment": ["SH-208"], "dock": ["Dock 3"], "carrier": ["Pine Freight"],
                             "priority": ["Normal"], "crates": ["4"], "inspection": ["yes"], "first": ["North"],
                             "second": ["East"], "window": ["14:00–16:00"], "reviewed": ["1"]}),),
@@ -748,7 +744,6 @@ V2 = {
         initial={"release.txt": _RELEASE}, document="release.txt",
         expected={"release.txt": _RELEASE.replace("2.4.1", "2.5.0").replace("Status: draft", "Status: approved")
                   + "Reviewer: Mina\n"},
-        typing=("2.5.0", "Version: 2.5.0", "approved", "Status: approved", "Reviewer: Mina", "Reviewer: Mina\n"),
     ),
     "browser-async-cascade": Task(
         BROWSER, "Choose Department Operations, then Queue Night Dispatch, then assignee Lena Ortiz. "
@@ -758,7 +753,7 @@ V2 = {
     ),
     "browser-debounced-save": Task(
         BROWSER, "Change the policy title to North Harbor Retention, set days to 45, "
-        "wait until both fields are saved, then publish once.", (_DEBOUNCE,), typing=("North Harbor Retention", "45"),
+        "wait until both fields are saved, then publish once.", (_DEBOUNCE,),
     ),
     "browser-progressive-job": Task(
         BROWSER, "Run the local import through Validate, Transform, and Commit. "
@@ -768,7 +763,7 @@ V2 = {
     ),
     "browser-verify-recover": Task(
         BROWSER, "Update account AC-73 to plan Standard and seats 18. If validation rejects the change, "
-        "correct only the field named in the error and submit successfully once.", (_RECOVER,), typing=("18", "NORTH-4"),
+        "correct only the field named in the error and submit successfully once.", (_RECOVER,),
         post_sequence=((0, {"account": ["AC-73"], "plan": ["Standard"], "seats": ["18"]}),
                        (0, {"account": ["AC-73"], "plan": ["Standard"], "seats": ["18"], "cost_center": ["NORTH-4"]})),
     ),
@@ -786,11 +781,10 @@ V2 = {
         BROWSER, "Use the Orders, Returns, and Stock tabs to reconcile item Lumen-8. In Summary, enter Open orders, "
         "Approved returns, On hand, and Net available, then submit. "
         "Net available = On hand minus Open orders plus Approved returns.", (_RECONCILE,),
-        typing=("17", "3", "46", "32"),
     ),
     "browser-search-trap": Task(
         BROWSER, "Locate the record for Marin Ochoa and open the active profile, then confirm profile id P-611.",
-        (_SEARCH,), typing=("Marin Ochoa", "Marin", "Ochoa", "marin ochoa", "marin", "ochoa", "Och", "Mar"),
+        (_SEARCH,),
     ),
     "textedit-restructure": Task(
         TEXTEDIT, "In the open brief.txt, move the complete Risks section above Plan, change both occurrences of Friday "
@@ -798,7 +792,7 @@ V2 = {
         "Keep one blank line between sections and do not use the clipboard.",
         initial={"brief.txt": _BRIEF_HEADER + "INTERNAL DRAFT\n\n" + _BRIEF_PLAN + _BRIEF_RISKS + _BRIEF_TRAILER},
         expected={"brief.txt": _BRIEF_HEADER + "\n" + _BRIEF_RISKS_FINAL + _BRIEF_PLAN_FINAL + _BRIEF_TRAILER},
-        typing=(*_BRIEF_RISKS_FINAL.splitlines()[:3], _BRIEF_PLAN_FINAL.splitlines()[1]), document="brief.txt",
+        document="brief.txt",
     ),
     "multiapp-browser-code-note": Task(
         BROWSER, "Inspect the local approval matrix and determine the three-part authorization code for request RQ-52. "
@@ -806,7 +800,6 @@ V2 = {
         post_sequence=(), second_app=TEXTEDIT,
         second_prompt="In the open approval.txt, write RQ-52: <code> on one line without a final newline, then save with Cmd+S.",
         initial={"approval.txt": ""}, expected={"approval.txt": "RQ-52: OPS-L2-W"}, document="approval.txt",
-        typing=("RQ-52: OPS-L2-W",),
     ),
     "multiapp-browser-summary": Task(
         BROWSER, "Inspect all four local status tabs for project Alder and remember owner, open issues, "
@@ -814,7 +807,6 @@ V2 = {
         second_prompt="In alder.txt write exactly four lines: Owner: …, Open issues: …, Next milestone: …, Risk: …, "
         "in that order. Do not add a final newline. Save with Cmd+S.",
         initial={"alder.txt": ""}, expected={"alder.txt": _ALDER_REPORT}, document="alder.txt",
-        typing=(_ALDER_REPORT, *_ALDER_REPORT.splitlines()),
     ),
 }
 TASKS = LEGACY | V2

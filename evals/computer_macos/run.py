@@ -235,9 +235,8 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
         web = fixture.enter_context(serve(task, terminal=TERMINAL_CHECKS.get(task_id))) if task.pages else None
         await backend.preflight()
         # If interrupted during launch, let setup identify the one opened window before closing.
-        first = replace(task, typing=()) if task.second_app else task
         window_pending = True
-        setup = asyncio.create_task(backend.open_window(first, folder, web.url if web else ""))
+        setup = asyncio.create_task(backend.open_window(task, folder, web.url if web else ""))
         row["launch_method"] = await asyncio.shield(setup)
         row["phase_reached"] = 1
 

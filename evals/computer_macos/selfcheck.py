@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from zeta.tools.computer.backend import ComputerError
 from zeta.tools.computer.mac import MacBackend
 
-from .fixture import TEXTEDIT, Task, seed
+from .fixture import TEXTEDIT, Task, grade_files, seed
 from .reset import Desktop
 from .run import _bounded, desktop_lock
 
@@ -26,29 +26,62 @@ async def _refused(backend: Desktop, op: str, message: str, **args) -> None:
 
 
 async def check(helper: Path, root: Path) -> None:
-    task = Task(TEXTEDIT, "", initial={"owned.txt": "local test\n"}, document="owned.txt")
+    value, chunk = "unlisted café", " — naïve"
+    task = Task(TEXTEDIT, "", initial={"owned.txt": "local test\n"},
+                expected={"owned.txt": value + chunk}, document="owned.txt")
     first, second = root / "first", root / "second"
     seed(first, task)
     seed(second, task)
     foreign, owned = Desktop([str(helper)]), Desktop([str(helper)])
     try:
-        await owned.preflight()
+        hello = await owned.hello()
+        print(f"hello: {hello}", flush=True)
+        await owned.preflight(hello)
+        print("preflight: no frontmost system dialog, secure input, or screen lock", flush=True)
         await owned.open_window(task, first, "")
-        frame = await owned.screenshot()
-        await _refused(owned, "click", "outside claimed window", x=frame.origin_x - 1, y=frame.origin_y)
-        await foreign._call("confine_prepare", bundle=TEXTEDIT, fixture_target=str(first / task.document), keys=[], texts=[], inset=[0, 35])
-        if (await foreign._call("confine_claim"))["claimed"]:
-            raise RuntimeError("a pre-existing window was claimed")
+        for combo in ("cmd+c", "cmd+x", "cmd+v"):
+            await _refused(owned, "key", "shared clipboard", combo=combo)
+        await _refused(owned, "key", "shortcut is outside", combo="cmd+n")
+        for shape in ({"repeat": 2}, {"hold": True}, {"release": True}):
+            await _refused(owned, "key", "shortcut is outside", combo="escape", **shape)
+        await _refused(owned, "click", "single left clicks", button="right")
+        await _refused(owned, "click", "single left clicks", count=2)
+        await _refused(owned, "click", "modified pointer actions", modifiers=["shift"])
+        for op in ("mouse_down", "mouse_up"):
+            await _refused(owned, op, "held pointer buttons")
+        await _refused(owned, "click", "outside claimed window", x=-100000, y=-100000)
+        snapshot = await owned.ax_snapshot(TEXTEDIT)
+        area, = (node["id"] for node in snapshot.nodes if node["role"] == "AXTextArea")
+        if await owned.element_action("set_value", area, TEXTEDIT, value):
+            raise RuntimeError("fixture AX value did not match the unlisted text")
+        await owned.key("cmd+right")
+        await owned.type_text(chunk)
+        await owned.key("cmd+s")
+        for _ in range(20):
+            if (failure := grade_files(first, task)) is None:
+                break
+            await asyncio.sleep(0.05)
+        else:
+            raise RuntimeError(f"{failure}: {(first / task.document).read_bytes()!r}")
+        print("unlisted UTF-8 set_value and type: saved fixture passes grade", flush=True)
+        await foreign._call("confine_prepare", bundle=TEXTEDIT, fixture_target=str(first / task.document), keys=[], inset=[0, 35])
+        await _refused(foreign, "confine_claim", "fixture process is unavailable")
         await foreign.close_window()
         await foreign.verify_windows()
-        await owned.screenshot()
+        await owned.state()
         print("pre-existing disposable window: not claimed or closed", flush=True)
+        await foreign.preflight()
         await foreign.open_window(task, second, "")
-        await _refused(owned, "key", "not frontmost", combo="escape")
+        await _refused(owned, "type", "not frontmost", text=chunk)
         owned.stop_input()
-        await owned.close_window()
-        await foreign.screenshot()
-        print("cleanup after input stop: closed only the claimed window", flush=True)
+        if incomplete := await owned.close_window():
+            raise RuntimeError(incomplete)
+        await foreign.state()
+        if incomplete := await foreign.close_window():
+            raise RuntimeError(incomplete)
+        if await owned.verify_windows() != "unchanged":
+            raise RuntimeError("user-window verification failed")
+        print("cleanup after input stop: closed only the claimed window; user-window snapshot unchanged", flush=True)
     finally:
         async def reset(backend: Desktop) -> None:
             try:
