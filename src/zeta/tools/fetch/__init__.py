@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from functools import partial
 from html.parser import HTMLParser
 from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, NamedTuple
 from urllib.parse import urljoin, urlsplit
 
 import httpx
@@ -45,7 +45,34 @@ _PRIVATE_NETWORKS = (
     ip_network("fc00::/7"),
     ip_network("fe80::/10"),
 )
-_CLOUD_METADATA_ADDRESS = ip_address("169.254.169.254")
+_CLOUD_METADATA_ADDRESSES = frozenset(
+    ip_address(address).packed for address in (
+        "169.254.169.254",  # EC2 and Compute Engine instance metadata
+        "fd00:ec2::254",  # EC2 instance metadata
+        "169.254.170.2",  # Amazon ECS task metadata
+        "169.254.170.23",  # EKS Pod Identity
+        "fd00:ec2::23",  # EKS Pod Identity
+        "100.100.100.200",  # Alibaba ECS instance metadata
+        "fd20:ce::254",  # Compute Engine instance metadata
+    )
+)
+_CLOUD_METADATA_HOSTNAMES = {b"metadata.google.internal", b"metadata.goog"}
+_CLOUD_METADATA_REFUSAL = "refusing cloud metadata target"
+# Prefix, whether to dial as IPv4, and the embedded IPv4 fields in network byte order.
+_IPV4_EMBEDDINGS = (
+    (ip_network("::ffff:0:0/96"), True, lambda data: (data[12:16],)),  # RFC 4291
+    (ip_network("::/96"), True, lambda data: (data[12:16],)),  # RFC 4291, deprecated
+    (ip_network("::ffff:0:0:0/96"), False, lambda data: (data[12:16],)),  # RFC 2765
+    (ip_network("64:ff9b::/96"), False, lambda data: (data[12:16],)),  # RFC 6052
+    (  # RFC 8215; RFC 6052 /48 layout skips the reserved octet at byte 8.
+        ip_network("64:ff9b:1::/48"), False, lambda data: (data[6:8] + data[9:11],),
+    ),
+    (ip_network("2002::/16"), False, lambda data: (data[2:6],)),  # RFC 3056
+    (  # RFC 4380: server IPv4 and the client's obfuscated IPv4.
+        ip_network("2001::/32"), False,
+        lambda data: (data[4:8], bytes(byte ^ 0xFF for byte in data[12:16])),
+    ),
+)
 _PRIVATE_TARGET_EXTENSION = "zeta_private_target"
 _PARTIAL_BODY_NOTICE_EXTENSION = "zeta_partial_body_notice"
 
@@ -93,31 +120,35 @@ async def _raw_response_chunks(response: httpx.Response) -> AsyncIterator[bytes]
         yield chunk
 
 
-def _normalize_address(
-    address: IPv4Address | IPv6Address,
-) -> IPv4Address | IPv6Address:
-    if not isinstance(address, IPv6Address):
-        return address
-    if address.ipv4_mapped is not None:
-        return address.ipv4_mapped
-    if address.packed[:12] == b"\x00" * 12 and address not in {
-        IPv6Address("::"),
-        IPv6Address("::1"),
-    }:
-        return IPv4Address(int(address))
-    return address
+class _TargetAddress(NamedTuple):
+    dial: IPv4Address | IPv6Address
+    embedded_ipv4: tuple[bytes, ...] = ()
+
+
+def _normalize_address(address: IPv4Address | IPv6Address) -> _TargetAddress:
+    # Unspecified and loopback IPv6 are not IPv4-compatible addresses.
+    if isinstance(address, IPv6Address) and int(address) > 1:
+        for prefix, dial_as_ipv4, extract in _IPV4_EMBEDDINGS:
+            if address in prefix:
+                embedded = extract(address.packed)
+                if dial_as_ipv4:
+                    return _TargetAddress(IPv4Address(embedded[0]))
+                return _TargetAddress(address, embedded)
+    return _TargetAddress(address)
 
 
 async def _target_addresses(
     url: str,
-) -> tuple[IPv4Address | IPv6Address, ...]:
-    hostname = urlsplit(url).hostname
+) -> tuple[_TargetAddress, ...]:
+    parsed = urlsplit(url)
+    hostname = parsed.hostname
     if hostname is None:
         raise ValueError("URL must use http or https and include a host")
     try:
         return (_normalize_address(ip_address(hostname)),)
     except ValueError:
-        parsed = urlsplit(url)
+        if hostname.encode("idna").lower().removesuffix(b".") in _CLOUD_METADATA_HOSTNAMES:
+            raise ValueError(_CLOUD_METADATA_REFUSAL) from None
         try:
             async with asyncio.timeout(HTTP_TIMEOUT_SECONDS):
                 infos = await asyncio.get_running_loop().getaddrinfo(
@@ -134,13 +165,17 @@ async def _target_addresses(
         return tuple(_normalize_address(ip_address(info[4][0])) for info in infos)
 
 
-def _classify_target(
-    addresses: tuple[IPv4Address | IPv6Address, ...],
-) -> bool:
-    if _CLOUD_METADATA_ADDRESS in addresses:
-        raise ValueError("refusing cloud metadata target 169.254.169.254")
+def _classify_target(addresses: tuple[_TargetAddress, ...]) -> bool:
+    # Packed addresses omit scope IDs; scopes must not bypass the refusal.
+    if any(
+        not _CLOUD_METADATA_ADDRESSES.isdisjoint(
+            (address.dial.packed, *address.embedded_ipv4)
+        )
+        for address in addresses
+    ):
+        raise ValueError(_CLOUD_METADATA_REFUSAL)
     return any(
-        address in network for address in addresses for network in _PRIVATE_NETWORKS
+        address.dial in network for address in addresses for network in _PRIVATE_NETWORKS
     )
 
 
@@ -284,7 +319,7 @@ async def _request_and_decode(
             _validate_url(current_url)
             addresses = await _target_addresses(current_url)
             private_target = _classify_target(addresses)
-            address = addresses[0]
+            address = addresses[0].dial
             parsed = urlsplit(current_url)
             port = parsed.port or (443 if parsed.scheme == "https" else 80)
             origin = f"{parsed.scheme}://{parsed.hostname}:{port}"
@@ -878,7 +913,7 @@ def register(registry: ToolRegistry) -> None:
             "Fetch a URL and return readable text. Network access requires approval; "
             "HTTP URLs are allowed with a notice. Private, loopback, link-local, "
             "and RFC1918 targets are allowed with a notice for local-first use; "
-            "the cloud metadata address 169.254.169.254 is refused. Except when "
+            "known cloud metadata targets are refused. Except when "
             "the fetch safety ceiling stops network intake, large bodies are saved "
             "in full; use spill_path with read, or call again with "
             "offset=next_offset to continue paging."
