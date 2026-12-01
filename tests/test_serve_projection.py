@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sys
 from io import StringIO
 from types import SimpleNamespace
 from typing import Self
@@ -7,6 +8,8 @@ from typing import Self
 import pytest
 from rich.console import Console
 
+from zeta.agent.tool_results import validated_tool_result
+from zeta.config.settings import ComputerUseConfig
 from zeta.core.retention.computer import ComputerScreenshotRetention
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
@@ -30,6 +33,9 @@ from zeta.server.handlers.history_projection import _history_entry_rows
 from zeta.server.handlers.registry import session_history
 from zeta.server.protocol import EventDescriptor, FrameCodec
 from zeta.server.session_replay.in_flight import InFlightReply
+from zeta.skills import SkillCatalog
+from zeta.tools import ToolRegistry
+from zeta.tools.computer.mac import MacBackend
 from zeta.tui.render import render_event
 
 
@@ -416,3 +422,41 @@ def test_element_action_renders_target_without_disclosing_set_value_text() -> No
     terminal = output.getvalue()
     assert "set_value · idle · element 10000000:12" in terminal
     assert "private input" not in json.dumps((live, history, terminal))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("code", "message"), [
+    ("secure_input", "secure input is enabled"),
+    ("not_permitted", "frontmost app changed during AX action"),
+])
+async def test_ax_write_completed_even_when_helper_blocks_capture(tmp_path, code: str, message: str) -> None:
+    helper = """
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if req["op"] == "state":
+        reply = {"ok": True, "frontmost_bundle_id": "dev.zeta.fake", "locked": False, "secure_input": False}
+    elif req["op"] == "ax_action":
+        reply = {"ok": False, "error": {"code": sys.argv[1], "message": sys.argv[2], "completed": True}}
+    else:
+        raise AssertionError(req["op"])
+    print(json.dumps({"id": req["id"], **reply}), flush=True)
+"""
+    registry = ToolRegistry(
+        tmp_path, skill_catalog=SkillCatalog.empty(), computer=ComputerUseConfig(enabled=True, default_app_access="allow"),
+    )
+    registry.computer_backend = MacBackend([sys.executable, "-c", helper, code, message])
+    call = ToolCall("press", "computer", {"action": "press", "element_id": "10000000-0000-0000-0000-000000000000:12"})
+    try:
+        result = validated_tool_result(await registry.execute(call), call.id)
+    finally:
+        await registry.close()
+    assert not result.is_error, result.content
+    assert "press done; screenshot failed" in result.content and "observe" in result.content
+    assert not any(block["type"] == "image" for block in result.content_blocks or ())
+    event = StreamEvent(StreamEventType.TOOL_EXECUTION_END, tool_call=call, tool_result=result)
+    live = _wire(event, start=False)
+    assert live["tool_result"] == {"tool_call_id": "press", "is_error": False}
+    output = StringIO()
+    Console(file=output, width=100, force_terminal=False).print(render_event(event))
+    assert "press · idle · element 10000000:12" in output.getvalue()

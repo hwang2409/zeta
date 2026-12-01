@@ -21,11 +21,13 @@ Modifiers = tuple[str, ...]
 class ComputerError(Exception):
     """A backend refused or failed one operation. ``code`` is a stable reason
     (``locked``, ``secure_input``, ``not_permitted``, ``killed``, ``bad_request``,
-    ``internal``); the ``computer`` tool turns it into a per-action message."""
+    ``internal``); the ``computer`` tool turns it into a per-action message.
+    ``completed`` means the input succeeded but its post-action guard refused capture."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, *, completed: bool = False) -> None:
         self.code = code
         self.message = message
+        self.completed = completed
         super().__init__(f"{code}: {message}")
 
 

@@ -271,8 +271,12 @@ func accessibilityAction(_ req: [String: Any]) throws {
         }
         return AXUIElementPerformAction(target.element, kAXPressAction as CFString)
     }
-    guard try checkedAXFrontmost(bundle) == generation.pid else {
-        throw HelperError.notPermitted("frontmost app changed during AX action; observe again before retrying")
+    do {
+        guard try checkedAXFrontmost(bundle) == generation.pid else {
+            throw HelperError.notPermitted("frontmost app changed during AX action")
+        }
+    } catch let error as HelperError where result == .success {
+        throw PostAXGuardError(cause: error)
     }
     switch result {
     case .success: return

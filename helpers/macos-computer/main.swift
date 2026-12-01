@@ -670,9 +670,16 @@ func writeResponse(_ dict: [String: Any]) {
     responseLock.unlock()
 }
 
+struct PostAXGuardError: Error {
+    let cause: HelperError
+}
+
 func errorResponse(_ id: Int, _ error: Error) -> [String: Any] {
-    let he = (error as? HelperError) ?? .internalError("\(error)")
-    return ["id": id, "ok": false, "error": ["code": he.code, "message": he.message]]
+    let postAXGuard = error as? PostAXGuardError
+    let he = postAXGuard?.cause ?? (error as? HelperError) ?? .internalError("\(error)")
+    var detail: [String: Any] = ["code": he.code, "message": he.message]
+    if postAXGuard != nil { detail["completed"] = true }
+    return ["id": id, "ok": false, "error": detail]
 }
 
 func runRequest(
@@ -689,7 +696,13 @@ func runRequest(
         payload["id"] = id
         payload["ok"] = true
         beforeCommit?()
-        sink(currentKill().commitReply() ? payload : errorResponse(id, HelperError.killed))
+        if currentKill().commitReply() {
+            sink(payload)
+        } else if op == "ax_action" {
+            sink(errorResponse(id, PostAXGuardError(cause: .killed)))
+        } else {
+            sink(errorResponse(id, HelperError.killed))
+        }
     } catch {
         sink(errorResponse(id, error))
     }

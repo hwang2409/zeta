@@ -127,6 +127,22 @@ async def _capture_frame(
     return _Handled([text_block(receipt), image], screenshot=True)
 
 
+async def _capture_followup(
+    registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any], expected_bundle: str | None,
+) -> tuple[_Handled, ScreenState]:
+    state = await _guard(registry, backend)
+    if expected_bundle is not None and state.frontmost_bundle_id != expected_bundle:
+        raise _GuardError("not_permitted", "frontmost app changed", state)
+    try:
+        return await _capture_frame(registry, backend, args.get("display"), expected_bundle=expected_bundle), state
+    except _GuardError:
+        raise
+    except ComputerError as exc:
+        raise _GuardError(exc.code, exc.message, state) from exc
+    except (ValueError, OSError) as exc:
+        raise _GuardError("internal", str(exc), state) from exc
+
+
 async def _screenshot(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any]) -> _Handled:
     return await _capture_frame(registry, backend, args.get("display"))
 
@@ -344,7 +360,6 @@ async def run_action(registry: ToolRegistry, raw_action: object, args: dict[str,
     screenshot = False
     error = True
     completed = False
-    followup_capture = False
     backend = registry.computer_backend
     spec = _ACTION_HANDLERS.get(action)
 
@@ -361,35 +376,29 @@ async def run_action(registry: ToolRegistry, raw_action: object, args: dict[str,
         handled = await spec.handler(registry, backend, args)
         completed = True
         if spec.followup_capture:
-            followup_capture = True
             state = None
-            state = await _guard(registry, backend)
-            expected_bundle = handled.expected_bundle
-            if expected_bundle is not None and state.frontmost_bundle_id != expected_bundle:
-                raise ComputerError("not_permitted", "frontmost app changed; observe again")
-            handled = await _capture_frame(registry, backend, args.get("display"), expected_bundle=expected_bundle)
+            handled, state = await _capture_followup(registry, backend, args, handled.expected_bundle)
         content = handled.content or []
         structured = handled.structured
         screenshot = handled.screenshot
         error = False
-    except _GuardError as exc:
-        state = exc.state
-        control = "denied" if exc.code == "not_allowed" else "killed" if exc.code == "killed" else "idle"
-        prefix = f"{action} done; screenshot failed" if completed and followup_capture else f"{action} failed"
-        content = [text_block(f"{prefix}: {exc.message}")]
-        error = not completed
     except _BadAction as exc:
         content = [text_block(str(exc))]
     except ComputerError as exc:
-        control = "killed" if exc.code == "killed" else "idle"
+        if isinstance(exc, _GuardError):
+            state = exc.state
+        elif exc.completed:
+            state = None
+        control = "denied" if exc.code == "not_allowed" else "killed" if exc.code == "killed" else "idle"
+        completed = completed or exc.completed
         message = _REFUSAL_REASON.get(exc.code, exc.message)
-        prefix = f"{action} done; screenshot failed" if completed and followup_capture else f"{action} failed"
+        prefix = f"{action} done; screenshot failed" if completed else f"{action} failed"
+        if completed and action in ELEMENT_ACTIONS:
+            message += "; use observe before another action"
         content = [text_block(f"{prefix}: {message}")]
         error = not completed
     except (ValueError, OSError) as exc:
-        prefix = f"{action} done; screenshot failed" if completed and followup_capture else f"{action} failed"
-        content = [text_block(f"{prefix}: {exc}")]
-        error = not completed
+        content = [text_block(f"{action} failed: {exc}")]
 
     return _result(
         action,

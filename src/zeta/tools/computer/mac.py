@@ -91,7 +91,7 @@ class MacBackend:
             await cleanup
             raise
         except HelperError as exc:
-            raise ComputerError(exc.code, exc.message) from exc
+            raise ComputerError(exc.code, exc.message, completed=op == "ax_action" and exc.completed) from exc
         except (HelperTimeout, HelperProtocolError) as exc:
             raise ComputerError("internal", str(exc)) from exc
 

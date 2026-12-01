@@ -29,9 +29,10 @@ _READ_CHUNK = 65536
 class HelperError(Exception):
     """The helper returned ``ok: false``. ``code`` is the protocol error code."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, *, completed: bool = False) -> None:
         self.code = code
         self.message = message
+        self.completed = completed
         super().__init__(f"{code}: {message}")
 
 
@@ -139,7 +140,7 @@ class HelperClient:
             if (not isinstance(error, dict) or not isinstance(error.get("code"), str)
                     or not isinstance(error.get("message"), str)):
                 raise HelperProtocolError(f"invalid error response: {line!r}")
-            raise HelperError(error["code"], error["message"])
+            raise HelperError(error["code"], error["message"], completed=error.get("completed") is True)
         return {k: v for k, v in response.items() if k not in ("id", "ok")}
 
     def cancel(self) -> None:
