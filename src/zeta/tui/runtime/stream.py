@@ -103,7 +103,7 @@ class StreamEventMixin:
         if event.type in render.BACKGROUND_EVENTS_RENDERED_IMMEDIATELY:
             rendered = self._presenter.render_event(event)
             if rendered is not None:
-                self._print_unit(rendered)
+                self._print_root_event_row(rendered, event)
                 self._invalidate_background_prompt()
             return
         if event.type in {

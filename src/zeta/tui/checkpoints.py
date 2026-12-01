@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Collection, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -713,14 +713,20 @@ class CheckpointTranscriptMixin:
             for unit in page.units
             if not hasattr(unit.value, "type")
         )
+        parked_rows, self._parked_root_rows = self._parked_root_rows, []
+        parked_notifications = {key for _, key, _ in parked_rows if key is not None}
         self._rendering_history = True
         try:
-            for _ in self._render_history_entries(entries, rendered_notifications):
+            for _ in self._render_history_entries(
+                entries, rendered_notifications, parked_notifications
+            ):
                 pass
         finally:
             self._rendering_history = False
         if live_values:
             self._transcript.adopt_units(live_values)
+        # The root pager is bound again; publish held rows in delivery order.
+        self._publish_parked_root_rows(parked_rows)
         marker_write = self._persist_rendered_notifications(
             rendered_notifications, asynchronous=True
         )
@@ -729,8 +735,22 @@ class CheckpointTranscriptMixin:
             self._history_marker_tasks.add(task)
             task.add_done_callback(self._history_marker_tasks.discard)
 
+    def _publish_parked_root_rows(
+        self, rows: list[tuple[RenderableType, str | None, bool]]
+    ) -> None:
+        seen: set[str] = set()
+        for renderable, notification_id, blank_before in rows:
+            if notification_id is not None:
+                if notification_id in seen:
+                    continue
+                seen.add(notification_id)
+            self._print_unit(renderable, blank_before=blank_before)
+
     def _render_history_entries(
-        self, branch: tuple[Any, ...], rendered_notifications: list[str]
+        self,
+        branch: tuple[Any, ...],
+        rendered_notifications: list[str],
+        parked_notifications: Collection[str] = (),
     ) -> Iterator[None]:
         """Render one already bounded, detached history page."""
 
@@ -795,6 +815,11 @@ class CheckpointTranscriptMixin:
                         and entry.id not in acknowledged_notifications
                         and entry.id not in presented_notifications
                     ):
+                        if entry.id in parked_notifications:
+                            # The live delivery will paint this receipt in arrival order.
+                            rendered_notifications.append(entry.id)
+                            yield
+                            continue
                         data = {
                             "notification_id": entry.id,
                             **project_notification_data(entry.data),
