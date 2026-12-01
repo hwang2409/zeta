@@ -958,6 +958,10 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             policy.bind_capability_resolver(self.resolve_tool_call_capability)
             policy.bind_label_resolver(self.approval_label)
 
+    def discard_prepared_approval(self, request_id: str) -> None:
+        if self.approval_policy is not None:
+            self.approval_policy.discard_authorization(request_id)
+
     async def prepare_approval(self, tool_call: ToolCall) -> ApprovalRequest | None:
         if self.approval_policy is None:
             return None

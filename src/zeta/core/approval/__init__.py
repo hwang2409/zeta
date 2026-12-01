@@ -1194,6 +1194,24 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         abort_or_winner: Callable[[], Awaitable[ApprovalDecision | None]],
         label: str | None = None, abort_child: Callable[[], None] | None = None,
     ) -> ApprovalDecision | None:
+        def current_decision(value: str) -> ApprovalDecision | None:
+            if value == "abort" and abort_child is not None and not abort_signal.is_set():
+                abort_child()
+            return _resolved_decision(value)
+
+        request_id = tool_call.id
+        state = store.approval_state_now(request_id)
+        if state is None and persist_request:
+            state = await store.approval_state(request_id)
+            state = store.approval_state_now(request_id) or state
+        # Already-settled unbound calls use the store's execution owner, not the
+        # pending authorization owner. Live and recovery can both reach here.
+        if state is not None and state[1] is not None and not self._binding_required(key, capability):
+            if state[0] != tool_call:
+                raise ValueError(f"approval request tool call mismatch: {request_id}")
+            if on_resolved is not None:
+                on_resolved()
+            return current_decision(state[1])
         active = self._authorizing.get(key)
         if active is not None:
             if active != tool_call:
@@ -1206,13 +1224,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         self._denial_reasons.pop(key, None)
         slot = False
         published = False
-        request_id = tool_call.id
         delegated = isinstance(key, tuple)
-
-        def current_decision(value: str) -> ApprovalDecision | None:
-            if value == "abort" and abort_child is not None:
-                abort_child()
-            return _resolved_decision(value)
 
         async def current() -> tuple[bool, ApprovalDecision | None]:
             ephemeral = self._ephemeral.get(request_id) if not delegated else None
@@ -1224,9 +1236,6 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             return store.closed, None
 
         try:
-            # Read durable winners from other store instances before using a rule.
-            state = (await store.approval_state(request_id) if persist_request
-                     else store.approval_state_now(request_id))
             if state is None:
                 authorization = await self.authorize_capability(
                     tool_call, capability, request_key=key, rule_cwd=rule_cwd, target_cwd=target_cwd,
@@ -1250,16 +1259,9 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                     decision = current_decision(state[1])
                     return (self.finish_approval(key, capability, execution_token)
                             if decision is ApprovalDecision.ALLOW else decision)
-            if self._binding_required(key, capability) and not self._has_ask_binding(key):
-                if state is not None:
-                    store.resolve_approval(request_id, ApprovalDecision.DENY.value)
-                self._denial_reasons[key] = _BINDING_UNAVAILABLE
-                return ApprovalDecision.DENY
             if self._serve_control is not None:
                 await self._approval_slots.acquire()
                 slot = True
-            if self._binding_required(key, capability) and not self._has_ask_binding(key):
-                return None
             request = self._bound_request(key, tool_call, action=capability.action, label=label)
             # From here on, even a publish that raises after writing must
             # leave no usable approval behind.

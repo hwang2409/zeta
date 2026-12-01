@@ -95,6 +95,9 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
     def cleanup_execution_binding(self, execution_token: str) -> None:
         self.root.cleanup_execution_binding(execution_token)
 
+    def discard_authorization(self, request_id: str) -> None:
+        self.root.discard_authorization((self.child_instance_id, request_id))
+
     def close_authorizations(self) -> None:
         self.root.close_authorizations(self.child_instance_id)
 
@@ -143,7 +146,7 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
             persist_request=True, execution_token=execution_token, on_pending=on_pending,
             on_resolved=on_resolved, label=f"{self.description}: {tool_call.name}",
             abort_or_winner=lambda: self._resolve_abort_or_winner(tool_call.id, capability=capability),
-            abort_child=abort_signal.abort,
+            abort_child=lambda: abort_signal.abort(),
         )
 
     def abort(self, request_id: str) -> bool:
