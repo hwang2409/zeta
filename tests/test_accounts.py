@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 import fcntl
@@ -14,12 +15,14 @@ import stat
 import subprocess
 import sys
 import threading
-from collections.abc import AsyncIterator
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryFile
 from types import SimpleNamespace
+from typing import Self
 from unittest.mock import Mock
 
 import httpx
@@ -2054,6 +2057,195 @@ def test_cancelled_caller_does_not_lose_rotated_refresh_token(
     assert stored is not None
     assert stored.refresh_token == rotated.refresh_token
     assert len(clients) == 1 and clients[0].is_closed
+
+
+@pytest.mark.parametrize(
+    "driver_path",
+    [Path("src/zeta/codex.py"), Path("src/zeta/providers/anthropic.py")],
+)
+def test_account_oauth_refresh_post_uses_store_commit_gate(driver_path: Path) -> None:
+    driver_tree = ast.parse(driver_path.read_text())
+    refresh = next(
+        node
+        for node in ast.walk(driver_tree)
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "refresh"
+    )
+    post_sites = [
+        node.lineno
+        for node in ast.walk(refresh)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "post"
+    ]
+    assert post_sites, f"{driver_path}: no account OAuth refresh POST found"
+
+    store_path = Path("src/zeta/accounts/store.py")
+    store_tree = ast.parse(store_path.read_text())
+    refresh_locked = next(
+        node
+        for node in ast.walk(store_tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == "_refresh_locked"
+    )
+    gated = any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "commit_send"
+        for node in ast.walk(refresh_locked)
+    )
+    assert gated, (
+        f"{driver_path}:{post_sites[0]} account OAuth refresh POST is reachable "
+        "without AccountStore.commit_send()"
+    )
+
+
+@contextmanager
+def _freeze_store_for_test(store: AccountStore) -> Iterator[Callable[[], Awaitable[None]]]:
+    freeze = getattr(store, "freeze", None)
+    if freeze is not None:
+        freeze()
+
+        async def drain() -> None:
+            await store.drain(time.monotonic() + 10)
+
+        yield drain
+        return
+    with account_store.credential_freeze(store.home) as drain:
+        yield drain
+
+
+@pytest.mark.parametrize("caller", ["same_loop", "other_loop", "other_thread"])
+@pytest.mark.parametrize(
+    "freeze_at", ["before_lock", "during_lock", "before_send", "after_send"]
+)
+def test_credential_store_freeze_commit_table(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caller: str,
+    freeze_at: str,
+) -> None:
+    credential = named_account_credentials(tmp_path, "codex")
+    credential.save(OAuthTokens("old-access", "old-refresh", 1.0))
+    rotated = OAuthTokens("new-access", "rotated-refresh", 4_000_000_000)
+    reached = threading.Event()
+    release = threading.Event()
+    calls = 0
+
+    async def refresh(_refresh_token: str, _client: httpx.AsyncClient) -> OAuthTokens:
+        nonlocal calls
+        calls += 1
+        if freeze_at == "after_send":
+            reached.set()
+            assert await asyncio.to_thread(release.wait, 10)
+        return rotated
+
+    monkeypatch.setattr(credential, "refresh", refresh)
+
+    if freeze_at == "during_lock":
+        original_guard = credential.store.lifecycle_guard
+
+        @contextmanager
+        def waiting_guard(*args: object, **kwargs: object) -> Iterator[int]:
+            reached.set()
+            assert release.wait(10)
+            with original_guard(*args, **kwargs) as home_fd:  # type: ignore[arg-type]
+                yield home_fd
+
+        monkeypatch.setattr(credential.store, "lifecycle_guard", waiting_guard)
+
+    class WaitingClient:
+        async def __aenter__(self) -> Self:
+            if freeze_at == "before_send":
+                reached.set()
+                assert await asyncio.to_thread(release.wait, 10)
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+    def run_caller() -> BaseException | None:
+        async def access() -> None:
+            await credential.refresh_token(WaitingClient)  # type: ignore[arg-type]
+
+        try:
+            if caller == "other_loop":
+                loop = asyncio.new_event_loop()
+                try:
+                    loop.run_until_complete(access())
+                finally:
+                    loop.close()
+            else:
+                asyncio.run(access())
+        except BaseException as exc:  # noqa: BLE001 - the rejected unit is the result
+            return exc
+        return None
+
+    async def race() -> BaseException | None:
+        thread: threading.Thread | None = None
+        result: list[BaseException | None] = []
+
+        async def same_loop_access() -> BaseException | None:
+            try:
+                await credential.refresh_token(WaitingClient)  # type: ignore[arg-type]
+            except BaseException as exc:  # noqa: BLE001 - the rejected unit is the result
+                return exc
+            return None
+
+        if freeze_at == "before_lock":
+            with _freeze_store_for_test(AccountStore(tmp_path)) as drain:
+                if caller == "same_loop":
+                    error = await same_loop_access()
+                else:
+                    thread = threading.Thread(target=lambda: result.append(run_caller()))
+                    thread.start()
+                    assert await asyncio.to_thread(thread.join, 10) is None
+                    assert not thread.is_alive()
+                    error = result[0]
+                await await_or_fail(drain(), what="frozen credential drain")
+            return error
+
+        if caller == "same_loop":
+            task = asyncio.create_task(same_loop_access())
+        else:
+            thread = threading.Thread(target=lambda: result.append(run_caller()))
+            thread.start()
+        try:
+            assert await asyncio.to_thread(reached.wait, 10), (
+                f"{caller}/{freeze_at} did not reach the freeze point"
+            )
+            with _freeze_store_for_test(AccountStore(tmp_path)) as drain:
+                release.set()
+                if caller == "same_loop":
+                    error = await await_or_fail(task, what=f"{caller}/{freeze_at} caller")
+                else:
+                    assert thread is not None
+                    await asyncio.to_thread(thread.join, 10)
+                    assert not thread.is_alive()
+                    error = result[0]
+                await await_or_fail(drain(), what="credential refresh drain")
+            return error
+        finally:
+            release.set()
+            if caller == "same_loop" and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            if thread is not None and thread.is_alive():
+                await asyncio.to_thread(thread.join, 10)
+
+    error = asyncio.run(race())
+    stored = credential.read()
+    if freeze_at == "after_send":
+        assert error is None
+        assert calls == 1
+        assert stored is not None
+        assert stored.refresh_token == rotated.refresh_token
+    else:
+        assert isinstance(error, AccountCredentialLockTimeoutError), (
+            f"{caller}/{freeze_at} started a refresh after freeze: {error!r}"
+        )
+        assert calls == 0, f"{caller}/{freeze_at} sent {calls} refresh POST(s) after freeze"
+        assert stored is not None
+        assert stored.refresh_token == "old-refresh"
 
 
 def test_refresh_racing_replacement_login_keeps_replacement(
