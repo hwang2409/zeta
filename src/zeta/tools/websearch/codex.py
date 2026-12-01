@@ -211,7 +211,7 @@ async def _search_with_account(
     try:
         async with asyncio.timeout(CODEX_SEARCH_DEADLINE):
             token = await store.access_token(
-                partial(httpx.AsyncClient, timeout=timeout),
+                client_factory=partial(httpx.AsyncClient, timeout=timeout),
                 lock_timeout=credential_wait_timeout_seconds(),
             )
             headers = store.auth_headers(token)
