@@ -704,6 +704,7 @@ class CheckpointTranscriptMixin:
 
     def _render_resident_history(self) -> None:
         rendered_notifications: list[str] = []
+        detached = self._root_notices.detached_live_rows()
         self._presenter.clear()
         self._failed_turn = None
         pages = self._root_pager.pages
@@ -725,6 +726,8 @@ class CheckpointTranscriptMixin:
                 pass
         finally:
             self._rendering_history = False
+        if detached:
+            self._root_notices.restore_detached_live_rows(detached, {entry.id for entry in entries})
         if live_values:
             self._transcript.adopt_units(live_values)
         marker_write = self._persist_rendered_notifications(

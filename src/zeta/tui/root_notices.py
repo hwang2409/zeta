@@ -1,8 +1,4 @@
-"""Own insertion and bounded retention for the full-screen root transcript.
-
-A parked root paints the same live rows as a visible root. History-only rows
-(such as compaction markers) still come from explicit history navigation.
-"""
+"""Bound the painted root transcript."""
 
 from __future__ import annotations
 
@@ -18,6 +14,11 @@ if TYPE_CHECKING:
 
 
 class RootNoticeRows:
+    """Paint the same live rows whether the root is visible or parked.
+
+    History-only rows such as compaction markers still come from explicit navigation.
+    """
+
     # Completed groups are evictable; pinned history and active handles are not.
     # Completion schedules another trim even when it only mutates a handle.
     MAX_UNITS = 1024
@@ -45,6 +46,16 @@ class RootNoticeRows:
             self.trim_after_update()
             return unit
         return append
+
+    def detached_live_rows(self) -> tuple[_TranscriptUnit, ...]:
+        """Reuse rows across explicit repaints without a second retained buffer."""
+        return tuple(unit for unit in self._app._transcript._units if unit.detached_live_identity)
+
+    def restore_detached_live_rows(self, rows: tuple[_TranscriptUnit, ...], durable_ids: set[str]) -> None:
+        for unit in rows:
+            identity, value = unit.detached_live_identity, unit.value
+            if identity is not None and identity[0] not in durable_ids and value is not None:
+                self._app._transcript.append(value).detached_live_identity = identity
 
     def trim_after_update(self) -> None:
         # Let the presenter register or finish its mutable handles first.
