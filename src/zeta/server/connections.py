@@ -47,6 +47,8 @@ from .session_replay.rows import RowFacts
 
 logger = logging.getLogger(__name__)
 
+_RECEIPT_EVENTS = frozenset(event_contract.NOTIFICATION_WIRE_EVENTS.values())
+
 CONNECTION_FLUSH_DEADLINE_SECONDS = 1.0
 
 OBSERVER_REQUESTS = frozenset(
@@ -210,6 +212,7 @@ class ConnectionRegistry(ReplayOutput):
     ) -> None:
         self.loop = loop
         self._connections: dict[Any, _Connection] = {}
+        self._receipts: set[tuple[str, str]] = set()
         # Writers of unregistered clients, held until they finish so shutdown can join them.
         self._retired_writers: set[asyncio.Task[None]] = set()
         # Rate-limit state for the contended-slot refusal log: the holder a
@@ -222,7 +225,7 @@ class ConnectionRegistry(ReplayOutput):
         self._refusal_suppressed = 0
         self._observers: list[_Connection] = []
         self._closed = False
-        self.replay = SessionReplay()
+        self.replay = SessionReplay(self._receipts)
         self.child_runs = ChildRunProjection(loop, publish_child_lifecycle)
         self._unregister_child_run_sink = register_child_run_sink(self.child_runs.sink)
         self._unsubscribe_child_stream = subscribe_child_stream(self.child_runs.stream)
@@ -496,6 +499,7 @@ class ConnectionRegistry(ReplayOutput):
         covers: int | None = None,
         legacy_observers: bool = False,
         wait_for_write: bool = False,
+        keep_admitted: bool = False,
         finalizer: bool = False,
         **fields: object,
     ) -> Admission:
@@ -505,6 +509,9 @@ class ConnectionRegistry(ReplayOutput):
         route = EVENT_FEATURES.get(event)
         if route is None or route.destination != "session":
             return Admission("feature_rejected")
+        receipt = self._receipt_key(event, session_id, fields)
+        if receipt is not None and receipt in self._receipts:
+            return Admission("admitted", owner)
         coverage = (self._replay_covers(event, session_id, fields, replay_row, required_feature)
                     if replay_scope is None else covers)
         state = self._connections.get(owner)
@@ -526,25 +533,35 @@ class ConnectionRegistry(ReplayOutput):
         elif self._publish_replay(
             state, event, session_id,
             self._fields_for_connection(state, event, fields, feature_fields=feature_fields),
-            coverage, scope=replay_scope, replay_row=replay_row,
+            coverage, scope=replay_scope, replay_row=replay_row, receipt=receipt,
         ):
             return outcome
-        return self._publish_local(state, output, frame, wait_for_write=wait_for_write)
+        return self._publish_local(
+            state, output, frame, wait_for_write=wait_for_write,
+            keep_admitted=keep_admitted, receipt=receipt,
+        )
+
+    @staticmethod
+    def _receipt_key(
+        event: EventDescriptor, session_id: str | None, fields: dict[str, object],
+    ) -> tuple[str, str] | None:
+        if session_id is None or event not in _RECEIPT_EVENTS:
+            return None
+        data = fields.get("data")
+        notification_id = data.get("notification_id") if isinstance(data, dict) else None
+        return (session_id, notification_id) if isinstance(notification_id, str) else None
 
     def _publish_local(
-        self, state: _Connection, output: _OutputState, frame: _Frame, *, wait_for_write: bool
+        self, state: _Connection, output: _OutputState, frame: _Frame, *, wait_for_write: bool,
+        keep_admitted: bool = False, receipt: tuple[str, str] | None = None,
     ) -> Admission:
-        if wait_for_write and output.phase == "ready":
-            return Admission("admitted", state.connection, self._write_event(state, output, frame))
         if not self._admit(state, frame):
             return Admission("capacity_rejected")
-        self._enqueue(output, _OutputFrame(frame), wake=self._phase_allows_writes(output))
-        return Admission("admitted", state.connection)
-
-    async def _write_event(self, state: _Connection, output: _OutputState, frame: _Frame) -> bool:
-        if output.phase != "ready" or state.paused or not self._admit(state, frame):
-            return False
-        return await self._send_frame(output, frame)
+        future = self.loop.create_future() if wait_for_write and output.phase == "ready" else None
+        item = _OutputFrame(frame, future, receipt=receipt)
+        self._enqueue(output, item, wake=self._phase_allows_writes(output))
+        write = None if future is None else self._await_frame(output, item, keep_admitted=keep_admitted)
+        return Admission("admitted", state.connection, write)
 
     def publish_connection(
         self, connection: Any, event: EventDescriptor, session_id: str | None,
@@ -643,10 +660,22 @@ class ConnectionRegistry(ReplayOutput):
         future = self.loop.create_future()
         item = _OutputFrame(frame, future)
         self._enqueue(output, item)
+        return await self._await_frame(output, item)
+
+    async def _await_frame(
+        self, output: _OutputState, item: _OutputFrame, *, keep_admitted: bool = False,
+    ) -> bool:
+        future = item.future
+        assert future is not None
         self._begin_caller(output)
         try:
             return await asyncio.shield(future)
         except asyncio.CancelledError:
+            if keep_admitted:
+                if future.done() and not future.cancelled():
+                    return future.result()
+                future.add_done_callback(self._observe_detached_write)
+                raise
             result, cancelled = await self._cancel_frame(output, item)
             if cancelled is not None:
                 raise cancelled
@@ -657,6 +686,11 @@ class ConnectionRegistry(ReplayOutput):
             raise
         finally:
             self._finish_caller(output)
+
+    @staticmethod
+    def _observe_detached_write(future: asyncio.Future[bool]) -> None:
+        if not future.cancelled() and (error := future.exception()) is not None:
+            logger.error("serve retained event write failed", exc_info=error)
 
     async def flush(
         self,
@@ -696,6 +730,8 @@ class ConnectionRegistry(ReplayOutput):
         self, output: _OutputState, frame: _OutputFrame, *, wake: bool = True
     ) -> None:
         output.drained.clear()
+        if frame.receipt is not None:
+            self._receipts.add(frame.receipt)
         output.queue.append(frame)
         self._charge(output, frame)
         if wake:
@@ -774,7 +810,7 @@ class ConnectionRegistry(ReplayOutput):
             if output.phase == "flushing":
                 self._reset_flush(output, error=exc)
             return
-        self._end_frame_write(output, item)
+        self._end_frame_write(output, item, written=result)
         self._finish_future(item.future, result)
         if not result:
             self._fail_replay_frame(state, item)
@@ -917,15 +953,19 @@ class ConnectionRegistry(ReplayOutput):
         output.retained_bytes += len(item.payload)
         output.retained_frames += 1
 
-    def _end_frame_write(self, output: _OutputState, item: _OutputFrame) -> None:
+    def _end_frame_write(
+        self, output: _OutputState, item: _OutputFrame, *, written: bool = False,
+    ) -> None:
         """The frame left the writer: it is no longer in flight, then uncharge it."""
         output.current_frame = None
         output.current_write = None
-        self._finish_frame_accounting(output, item)
+        self._finish_frame_accounting(output, item, written=written)
 
     def _finish_frame_accounting(
-        self, output: _OutputState, item: _OutputFrame
+        self, output: _OutputState, item: _OutputFrame, *, written: bool = False,
     ) -> None:
+        if not written and item.receipt is not None:
+            self._receipts.discard(item.receipt)
         output.retained_bytes -= len(item.payload)
         output.retained_frames -= 1
         assert output.retained_bytes >= 0

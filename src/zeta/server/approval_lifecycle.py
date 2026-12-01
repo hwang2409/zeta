@@ -1216,7 +1216,8 @@ class ApprovalLifecycle:
                 record, self._settle_record(record, "abort", record.disposition)
             )
             self._change(record, settlement=settlement)
-            await settlement
+            # the settlement's owner logs its failure; this publisher only waits
+            await asyncio.wait((settlement,))
             return
         record = self._mark_pending(record)
         self._change(record, settlement=None, published=True)
@@ -1232,7 +1233,9 @@ class ApprovalLifecycle:
             if record.disposition not in {"active", "external"}
             else "turn_canceled"
         )
-        await self._install_abort(self._reserve_record(record, reason), reason)
+        settlement = self._install_abort(self._reserve_record(record, reason), reason)
+        # the settlement's owner logs its failure; this publisher only waits
+        await asyncio.wait((settlement,))
 
     async def _end_approval(
         self,

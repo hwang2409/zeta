@@ -47,8 +47,9 @@ from zeta.runtime.loop import AgentLoop
 from zeta.server import ZetaServer
 from zeta.server.connections import ConnectionRegistry
 from zeta.server.control import ServeControl
-from zeta.server.protocol import EventDescriptor, FrameCodec
+from zeta.server.protocol import EventDescriptor, FrameCodec, FrameWriteCancelled
 from zeta.server.server import _Client
+from zeta.server.session_controllers import SessionControllers
 from zeta.skills import SkillCatalog
 
 pytest_plugins = ("tests.support.socket_fixtures",)
@@ -128,10 +129,114 @@ class _ControllerConnection:
         pass
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["child", "memory"])
+@pytest.mark.parametrize("outcome", ["success", "failure", "close"])
+async def test_controller_publisher_lifetime(tmp_path, monkeypatch, caplog, source, outcome) -> None:
+    server = ZetaServer(home=tmp_path, provider="codex")
+    record = server.controllers.attached()
+    control = record.control
+    started = asyncio.get_running_loop().create_future()
+    release = asyncio.Event()
+    failure = RuntimeError("publisher failed")
+    task = None
+
+    async def publish(*args, **kwargs):
+        started.set_result(asyncio.current_task())
+        await await_or_fail(release.wait(), what="release the injected publisher")
+        if outcome == "failure":
+            raise failure
+
+    try:
+        if source == "child":
+            # test-contract: seam hold the child publisher before transport admission.
+            monkeypatch.setattr(control, "_event", publish)
+            # test-contract: seam invoke the child sink, which schedules without awaiting.
+            control._publish_background_event("session", StreamEvent(StreamEventType.AGENT_END))
+        else:
+            # test-contract: seam hold the memory publisher before transport admission.
+            monkeypatch.setattr(control, "_notify", publish)
+            with monkeypatch.context() as patch:
+                patch.setattr(server, "connections", object())
+                # test-contract: seam invoke the memory sink without a socket.
+                control._publish_memory_notice("session", "updated")
+        task = await await_or_fail(started, what="start the publisher")
+        if outcome != "close":
+            release.set()
+            await await_or_fail(asyncio.wait((task,)), what="finish publication")
+        await await_or_fail(asyncio.shield(server.controllers.retire(record)), what="retire the record")
+        assert task.done(), f"{source} publisher outlived controller close"
+        logged = [entry for entry in caplog.records if entry.exc_info and entry.exc_info[1] is failure]
+        assert len(logged) == (1 if outcome == "failure" else 0)
+    finally:
+        release.set()
+        if task is not None:
+            await await_or_fail(asyncio.gather(task, return_exceptions=True), what="clean up publication")
+        await await_or_fail(server.close(), what="close serve")
+
+
 def _frame(connection: _ControllerConnection, label: str) -> bytes:
     return connection.codec.notification(
         EventDescriptor.ASSISTANT_DELTA, "session", delta=label
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["failed", "canceled", "written"])
+async def test_receipt_settles_with_frame(monkeypatch, outcome) -> None:
+    registry = ConnectionRegistry(asyncio.get_running_loop(), lambda *_: None)
+    connection = _ControllerConnection()
+    registry.register(connection)
+    registry.negotiate_role(connection, "controller", "1.2", frozenset())
+    entered, release = asyncio.Event(), asyncio.Event()
+    write = connection._write_physical
+    attempts = 0
+    attempt = None
+
+    async def gated_write(frame):
+        nonlocal attempts
+        if b"receipt-proof" not in frame:
+            return await write(frame)
+        attempts += 1
+        if attempts == 1:
+            entered.set()
+            try:
+                await await_or_fail(release.wait(), what="settle first physical receipt write")
+            except asyncio.CancelledError:
+                raise FrameWriteCancelled(written=False) from None
+            if outcome == "failed":
+                return False
+        return await write(frame)
+
+    async def publish():
+        return await registry.publish_session(
+            connection, EventDescriptor.SUB_AGENT_RECEIPT, "session", wait_for_write=True,
+            data={"notification_id": "receipt-proof"},
+        ).delivered()
+
+    # test-contract: seam hold or reject the first physical receipt write.
+    monkeypatch.setattr(connection, "_write_physical", gated_write)
+    try:
+        assert await registry.send(connection, _frame(connection, "hello"))
+        attempt = asyncio.create_task(publish())
+        await await_or_fail(entered.wait(), what="start first receipt write")
+        assert await await_or_fail(publish(), what="suppress the overlapping receipt")
+        if outcome == "canceled":
+            attempt.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await await_or_fail(attempt, what="cancel original delivery")
+        else:
+            release.set()
+            assert await await_or_fail(attempt, what="settle original delivery") == (outcome == "written")
+        assert await await_or_fail(publish(), what="retry only an unwritten receipt")
+        assert attempts == (1 if outcome == "written" else 2)
+        assert sum(b"receipt-proof" in frame for frame in connection.frames) == 1
+    finally:
+        release.set()
+        if attempt is not None:
+            await await_or_fail(asyncio.gather(attempt, return_exceptions=True), what="join receipt caller")
+        registry.release(connection)
+        await registry.aclose()
 
 
 @pytest.mark.asyncio
@@ -143,9 +248,8 @@ async def test_memory_updated_during_pre_hello_claim_is_delivered_after_hello() 
         connection, "controller", "1.2", frozenset({"memory_updated"})
     )
     control = object.__new__(ServeControl)
-    control.server = SimpleNamespace(
-        connections=registry, controllers=SimpleNamespace(is_closing=lambda _control: False)
-    )
+    control.runtime = SimpleNamespace(opened=None)
+    control.server = SimpleNamespace(connections=registry, controllers=SessionControllers(control))
     control._notify = lambda event, session_id=None, **fields: (
         registry.publish_session(connection, event, session_id, wait_for_write=True, **fields).delivered()
     )
