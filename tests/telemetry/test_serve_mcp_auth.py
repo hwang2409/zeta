@@ -389,14 +389,15 @@ async def test_mcp_stdio_probe_times_out_and_reaps_child(tmp_path, traced, monke
     # test-contract: seam idle serve has no session registry; inject limits while driving the real RPC and child.
     monkeypatch.setattr(mcp_management, "_registry", lambda _client: registry)
     processes = []
-    spawn = asyncio.create_subprocess_exec
+    loop = asyncio.get_running_loop()
+    spawn = loop.subprocess_exec
 
     async def capture_process(*args, **kwargs):
-        process = await spawn(*args, **kwargs)
-        processes.append(process)
-        return process
+        transport, protocol = await spawn(*args, **kwargs)
+        processes.append(transport)
+        return transport, protocol
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture_process)
+    monkeypatch.setattr(loop, "subprocess_exec", capture_process)
     script = '''
 import json, sys
 for line in sys.stdin:
@@ -416,13 +417,13 @@ for line in sys.stdin:
         reply = json.loads(await wire.rpc("test", "mcp_server_test", {"name": "example"}))
         assert reply["result"] == {"data": {"status": "failed", "tool_count": 0}}
         [process] = processes
-        assert process.returncode is not None
+        assert process.get_returncode() is not None
     finally:
         # A regression must not leave the fixture child behind.
         for process in processes:
-            if process.returncode is None:
+            if process.get_returncode() is None:
                 process.kill()
-                await await_or_fail(process.wait(), what="reap probe fixture")
+                process.close()
         await close_serve(wire.server, wire.writer)
         await registry.close()
 

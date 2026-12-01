@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-import gc
+import contextlib
 import inspect
 import io
 import json
+import os
+import signal
 import sys
 import threading
 from pathlib import Path
@@ -15,10 +17,12 @@ import zeta.mcp.server_actor as server_actor_module
 import zeta.mcp.stdio as stdio_module
 from zeta.core.abort import AbortSignal
 from zeta.mcp import MCPConfig, MCPServerConfig, StdioMCPClient
-from zeta.mcp.client import canceled_result, make_error_result
+from zeta.mcp.client import MCPTransportError, canceled_result, make_error_result
+from zeta.mcp.config import mcp_log_path
 from zeta.mcp.connection import build_mcp_client
 from zeta.mcp.envelope import MCPCallEnvelope, MCPCallLimits
 from zeta.mcp.mount import mount_mcp_servers
+from zeta.mcp.stderr_log import RotatingStderrLog
 from zeta.skills import SkillCatalog
 from zeta.tools._spill import SpillStore
 from zeta.tools.registry import ToolRegistry
@@ -63,6 +67,798 @@ for line in sys.stdin:
         result = {{}}
     print(json.dumps({{"jsonrpc": "2.0", "id": request["id"], "result": result}}, separators=(",", ":")), flush=True)
 """
+
+
+# B rows reproduce a base regression. The G groups retain a specific oracle
+# for resource hand-back, isolated cancellation, or independent cleanup.
+_LIFECYCLE = {
+    "B": (
+        "close-after-term close-after-kill abort-reconnect abort-lock abort-drain abort-response "
+        "spill-limit spill-quota spill-eof-close spill-read-error duplicate-start "
+        "duplicate-start-ready duplicate-reconnect close-during-prepare close-during-spawn "
+        "cancel-connect-prepare cancel-call-lock cancel-call-drain cancel-close-term "
+        "cancel-close-kill cancel-close-stderr-grace cancel-close-reader-spill "
+        "cancel-close-log-write cancel-close-spill-dispose fail-start-initialized-write log-writer-held"
+    ),
+    # Normal drain and transient reservation behavior must survive the ownership move.
+    "normal drain": "success-log-spill",
+    # The now-uncancelled setup must neither publish late nor strand resources.
+    "startup hand-back": (
+        "close-during-initialize close-during-initialized-drain cancel-connect-spawn "
+        "cancel-connect-initialize cancel-connect-initialized-drain fail-start-prepare "
+        "fail-start-spawn fail-start-missing-stdin fail-start-missing-stdout "
+        "fail-start-missing-stderr fail-start-initialize"
+    ),
+    # A canceled waiter must not cancel shared work or leak its response exception.
+    "waiter isolation": (
+        "cancel-joiner cancel-call-response cancel-call-abort-join cancel-call-failure-join "
+        "cancel-reconnect-old-join cancel-close-owned-store-close"
+    ),
+    # A secondary error cannot mask the pending outcome or skip independent steps.
+    "cleanup faults": (
+        "fail-stop-term fail-stop-kill fail-stop-stdin-abort fail-stop-pipe-close "
+        "fail-stop-log fail-stop-spill-release fail-stop-owned-store-close fail-stop-failure-sink"
+    ),
+    # A live worker must retain its descriptors and cannot publish into a new epoch.
+    "late owners": (
+        "spill-worker-held-restart-append spill-worker-held-restart-parse "
+        "spill-worker-held-restart-disposal late-slot-full"
+    ),
+    # Registry close takes the aggregate reservation exactly once.
+    "borrowed ledger": "borrowed-ledger-close-reserve borrowed-ledger-close-release",
+}
+_INHERITED = {
+    "close-after-term", "close-after-kill", "abort-reconnect", "abort-response",
+    "cancel-call-lock", "cancel-call-drain", "fail-stop-pipe-close",
+}
+
+
+class _Gate:
+    def __init__(self, loop):
+        self.loop = loop
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.thread_release = threading.Event()
+
+    async def hold(self):
+        self.entered.set()
+        await asyncio.wait_for(self.release.wait(), 10)
+
+    def hold_worker(self):
+        self.loop.call_soon_threadsafe(self.entered.set)
+        assert self.thread_release.wait(10), "worker gate not released"
+
+    def open(self):
+        self.release.set()
+        self.thread_release.set()
+
+
+async def _done(task, seconds=3):
+    done, _ = await asyncio.wait({task}, timeout=seconds)
+    assert task in done, f"{task.get_name()} still blocked at {seconds}s"
+    return task.result()
+
+
+async def _until(predicate, reason):
+    now = asyncio.get_running_loop().time
+    deadline = now() + 4
+    while not predicate() and now() < deadline:
+        # test-contract: latency observe real fd/reap completion with a bounded check.
+        await asyncio.sleep(0.001)
+    assert predicate(), reason
+
+
+def _lifecycle_source(case, pid_path):
+    source = ""
+    if case in _INHERITED:
+        escaped = f"""
+import os, signal
+from pathlib import Path
+pid_path = Path({str(pid_path)!r})
+tmp = pid_path.with_suffix('.tmp')
+tmp.write_text(str(os.getpid()))
+tmp.replace(pid_path)
+os.setsid()
+print('ready', flush=True)
+signal.pause()
+"""
+        source = f"""
+import subprocess, sys
+from pathlib import Path
+if not Path({str(pid_path)!r}).exists():
+    child = subprocess.Popen([sys.executable, '-c', {escaped!r}],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    with child.stdout:
+        assert child.stdout.readline() == b'ready\\n'
+"""
+    source += f"""
+import os, signal, sys
+if {case in {'close-after-kill', 'cancel-close-kill'}!r}:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+elif {case in {'success-log-spill', 'log-writer-held', 'cancel-close-log-write', 'fail-stop-log'}!r}:
+    def on_term(*_):
+        os.write(2, b'final partial')
+        raise SystemExit
+    signal.signal(signal.SIGTERM, on_term)
+"""
+    rpc = _server_source('''        mode = request["params"]["arguments"].get("mode", "echo")
+        if mode in ("wait", "peer") and not any(c["params"]["arguments"].get("mode") == "partial" for c in calls):
+            print(json.dumps({"jsonrpc": "2.0", "method": "seen/" + mode}), flush=True)
+        value = {"jsonrpc": "2.0", "id": request["id"], "result": {"content": [{"type": "text", "text": "ok"}]}}
+        if mode in ("big", "partial", "eof"):
+            value["result"]["content"][0]["text"] = "x" * 192
+        if mode == "log":
+            os.write(2, b'before exit\\n')
+        if mode in ("partial", "eof"):
+            sys.stdout.write(json.dumps(value)[:155])
+            sys.stdout.flush()
+            if mode == "eof":
+                raise SystemExit
+        elif mode in ("limit", "quota"):
+            sys.stdout.write("x" * (480 if mode == "limit" else 100) + "\\n")
+            sys.stdout.flush()
+        elif mode not in ("wait", "peer"):
+            print(json.dumps(value), flush=True)''')
+    if case == "fail-start-initialize":
+        rpc = rpc.replace('"protocolVersion": "2025-06-18"', '"protocolVersion": None')
+    return source + rpc
+
+
+class _Lifecycle:
+    def __init__(self, case, tmp_path, patch):
+        self.case, self.patch = case, patch
+        self.loop = asyncio.get_running_loop()
+        self.children = []
+        self.tasks = []
+        self.gates = []
+        self.pending_notes = {}
+        self.handles = []
+        self.logs = []
+        self.prepared = []
+        self.failures = []
+        self.registry = None
+        self.pid_path = tmp_path / "escaped.pid"
+        self.store = SpillStore()
+        if case.startswith("borrowed-ledger-"):
+            self.registry = ToolRegistry(tmp_path, register_builtin=False, skill_catalog=SkillCatalog.empty())
+            self.store.close()
+            self.store = self.registry.spills
+        borrowed = None if case.endswith("owned-store-close") else self.store
+        config = MCPServerConfig("lifecycle", "stdio", sys.executable, ("-u", "-c", _lifecycle_source(case, self.pid_path)))
+        self.client = StdioMCPClient(config, spill_store=borrowed,
+                                     limits=MCPCallLimits(max_wire_bytes=LIMIT, spill_after_bytes=128))
+        self.client.set_notification_sink(lambda method: self.note(method).set())
+        self.client.set_failure_sink(self.failures.append)
+        self.last_write = {}
+        self.stderr_eof_gate = None
+        self.spawn = self.loop.subprocess_exec
+        self.write = asyncio.StreamWriter.write
+        self.drain = asyncio.StreamWriter.drain
+        self.patch.setattr(self.loop, "subprocess_exec", self.capture)
+        self.patch.setattr(asyncio.StreamWriter, "write", lambda writer, data: self.write_at(writer, data))
+
+    def note(self, method):
+        return self.pending_notes.setdefault(method, asyncio.Event())
+
+    def gate(self):
+        gate = _Gate(self.loop)
+        self.gates.append(gate)
+        return gate
+
+    def task(self, coro, name):
+        task = asyncio.create_task(coro, name=name)
+        self.tasks.append(task)
+        return task
+
+    def call(self, mode, signal=None):
+        return self.task(self.client.call_tool("echo", {"mode": mode}, signal or AbortSignal()), mode)
+
+    async def seen(self, mode):
+        await asyncio.wait_for(self.note("seen/" + mode).wait(), 10)
+
+    def write_at(self, writer, data):
+        rpc = json.loads(data)
+        method = rpc["method"]
+        self.last_write[writer] = rpc
+        self.note("write/" + method).set()
+        if self.case == "fail-start-initialized-write" and method == "notifications/initialized":
+            raise BrokenPipeError("initialized write fixture")
+        self.write(writer, data)
+
+    async def capture(self, *args, **kwargs):
+        transport, protocol = await self.spawn(*args, **kwargs)
+        pipes = [transport.get_pipe_transport(fd).get_extra_info("pipe") for fd in range(3)]
+        self.children.append((transport, pipes))
+        if self.stderr_eof_gate is not None and len(self.children) == 1:
+            gate = self.stderr_eof_gate
+            read = protocol.stderr.read
+
+            async def read_to_eof(size):
+                data = await read(size)
+                if not data:
+                    await gate.hold()
+                return data
+
+            self.patch.setattr(protocol.stderr, "read", read_to_eof)
+        return transport, protocol
+
+    def stopped(self, index=0):
+        transport, pipes = self.children[index]
+        return transport.get_returncode() is not None and all(pipe.closed for pipe in pipes)
+
+    async def setup_gate(self, stage):
+        gate = self.gate()
+        if stage == "prepare":
+            real = RotatingStderrLog._prepare
+
+            def prepare(cls, path):
+                log = real(path)
+                self.logs.append((log._directory_fd, log._lock_fd))
+                self.prepared.append(log)
+                gate.hold_worker()
+                return log
+
+            # test-contract: seam hold real log descriptors at worker hand-back.
+            self.patch.setattr(RotatingStderrLog, "_prepare", classmethod(prepare))
+        elif stage in {"spawn", "initialize"}:
+            async def spawn(*args, **kwargs):
+                transport, protocol = await self.capture(*args, **kwargs)
+                if not gate.entered.is_set():
+                    if stage == "spawn":
+                        await gate.hold()
+                    else:
+                        read = protocol.stdout.read
+
+                        async def held_read(size):
+                            data = await read(size)
+                            if not gate.entered.is_set():
+                                await gate.hold()
+                            return data
+
+                        self.patch.setattr(protocol.stdout, "read", held_read)
+                return transport, protocol
+
+            self.patch.setattr(self.loop, "subprocess_exec", spawn)
+        elif stage == "initialized-drain":
+            self.hold_write(gate, "notifications/initialized")
+        return gate
+
+    def hold_write(self, gate, method, mode=None):
+        async def drain(writer):
+            rpc = self.last_write.get(writer, {})
+            if rpc.get("method") == method and (mode is None or rpc["params"]["arguments"]["mode"] == mode):
+                await gate.hold()
+            await self.drain(writer)
+
+        self.patch.setattr(asyncio.StreamWriter, "drain", drain)
+
+    def gate_spill(self, stage, *, fail=False, all_files=False):
+        gate = self.gate()
+        temporary = self.store.temporary_file
+        original_reserve = self.store.reserve_transient
+        original_release = self.store.release_transient
+        if stage == "reserve":
+            def reserve(count):
+                gate.hold_worker()
+                return original_reserve(count)
+
+            self.patch.setattr(self.store, "reserve_transient", reserve)
+            return gate
+
+        def release(count):
+            original_release(count)
+            if stage == "release" and self.handles:
+                raise OSError("release fixture")
+
+        if stage == "release":
+            self.patch.setattr(self.store, "release_transient", release)
+
+        @contextlib.contextmanager
+        def tracked():
+            with temporary() as file:
+                # The initialize reply also spills; it is not the tested response.
+                if not self.note("write/notifications/initialized").is_set():
+                    yield file
+                    return
+                self.handles.append(file)
+                armed = all_files or len(self.handles) == 1
+                if stage == "append" and armed:
+                    real_write = file.write
+
+                    def write(data):
+                        gate.hold_worker()
+                        return real_write(data)
+
+                    file.write = write
+                if stage == "parse" and armed:
+                    real_read = file.read
+
+                    def read(*args):
+                        if fail:
+                            raise OSError("parse fixture")
+                        gate.hold_worker()
+                        return real_read(*args)
+
+                    file.read = read
+                try:
+                    yield file
+                finally:
+                    if stage == "disposal" and armed:
+                        gate.hold_worker()
+
+        self.patch.setattr(self.store, "temporary_file", tracked)
+        return gate
+
+    async def cleanup(self):
+        for gate in self.gates:
+            gate.open()
+        if await asyncio.to_thread(self.pid_path.exists):
+            pid = int(await asyncio.to_thread(self.pid_path.read_text))
+            with contextlib.suppress(ProcessLookupError):
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    os.kill(pid, signal.SIGKILL)  # published, but not yet escaped
+        try:
+            await asyncio.wait_for(self.client.close(), 10)
+            if self.tasks:
+                await asyncio.wait_for(asyncio.gather(*self.tasks, return_exceptions=True), 10)
+        finally:
+            for transport, _ in self.children:
+                if transport.get_returncode() is None:
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(transport.get_pid(), signal.SIGKILL)
+                transport.close()
+            await _until(lambda: all(self.stopped(i) for i in range(len(self.children))), "fixture forced cleanup")
+            if self.registry is not None:
+                await asyncio.wait_for(self.registry.close(), 10)
+            else:
+                self.store.close()
+            # On the base, canceled prepare can lose the opened log before spawn.
+            if not self.children:
+                for log in self.prepared:
+                    await asyncio.wait_for(log.close(), 10)
+
+
+def _fd_open(fd):
+    try:
+        os.fstat(fd)
+    except OSError:
+        return False
+    return True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [case for group in _LIFECYCLE.values() for case in group.split()])
+async def test_stdio_generation_lifecycle(case, tmp_path, monkeypatch):
+    monkeypatch.setenv("WIKI_AGENT_RUNTIME_DIR", str(tmp_path))
+    with monkeypatch.context() as patch:
+        f = _Lifecycle(case, tmp_path, patch)
+        unhandled = []
+        previous = f.loop.get_exception_handler()
+        f.loop.set_exception_handler(lambda _, context: unhandled.append(context))
+        try:
+            if case.startswith(("duplicate-", "close-during-", "cancel-connect-", "cancel-joiner", "fail-start-")):
+                await _startup_case(f)
+            elif case.startswith(("cancel-close-", "fail-stop-", "log-writer-held")):
+                await _stop_case(f)
+            elif case.startswith(("spill-", "borrowed-ledger-", "late-slot-", "success-")):
+                await _spill_case(f)
+            else:
+                await _call_case(f)
+        finally:
+            try:
+                await f.cleanup()
+            finally:
+                f.loop.set_exception_handler(previous)
+        assert not unhandled
+
+
+async def _startup_case(f):
+    case = f.case
+    client = f.client
+    if case.startswith("fail-start-"):
+        stage = case.removeprefix("fail-start-")
+        if stage == "prepare":
+            async def no_log(*_):
+                raise OSError("prepare fixture")
+
+            f.patch.setattr(RotatingStderrLog, "prepare", no_log)
+        elif stage == "spawn":
+            async def no_spawn(*_, **__):
+                raise OSError("spawn fixture")
+
+            f.patch.setattr(f.loop, "subprocess_exec", no_spawn)
+        elif stage.startswith("missing-"):
+            async def incomplete(*args, **kwargs):
+                transport, proto = await f.capture(*args, **kwargs)
+                setattr(proto, stage.removeprefix("missing-"), None)
+                return transport, proto
+
+            f.patch.setattr(f.loop, "subprocess_exec", incomplete)
+        startup = f.task(client.connect(), case)
+        await asyncio.wait({startup}, timeout=10)
+        assert startup.done() and startup.exception() is not None, "failed startup published ready"
+        assert client.protocol_version is None
+        if stage in {"initialize", "initialized-write"}:
+            with pytest.raises(MCPTransportError, match="closed"):
+                await _done(f.task(client.connect(), "terminal reconnect"))
+        await _until(lambda: all(f.stopped(i) for i in range(len(f.children))), "failed startup leaked pipes")
+        return
+
+    if case == "duplicate-reconnect":
+        await _done(f.task(client.connect(), "first connection"))
+        abort = AbortSignal()
+        call = f.call("wait", abort)
+        await f.seen("wait")
+        abort.abort()
+        assert await _done(call) == canceled_result()
+    offset = len(f.children)
+    stage = case.rsplit("-during-", 1)[-1] if case.startswith("close-during-") else case.removeprefix("cancel-connect-")
+    if case.startswith("duplicate-") or case == "cancel-joiner":
+        stage = "initialize" if case == "duplicate-start-ready" else "spawn"
+    gate = await f.setup_gate(stage)
+    first = f.task(client.connect(), "first connect")
+    await asyncio.wait_for(gate.entered.wait(), 10)
+    if case.startswith("duplicate-") or case == "cancel-joiner":
+        second = f.task(client.connect(), "second connect")
+        if case == "cancel-joiner":
+            await asyncio.sleep(0)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await _done(first)
+        else:
+            done, _ = await asyncio.wait({second}, timeout=0.01)
+            assert not done, "duplicate connect returned before initialize completed"
+        gate.open()
+        await _done(second)
+        if case != "cancel-joiner":
+            await _done(first)
+        assert len(f.children) == offset + 1, "duplicate connect launched another child"
+        assert (await _done(f.task(client.list_tools(), "list after join")))[0].name == "echo"
+    else:
+        if case.startswith("close-during-"):
+            close = f.task(client.close(), "close during startup")
+            duplicate = f.task(client.close(), "duplicate close during startup")
+            await _done(close)
+            await _done(duplicate)
+        else:
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await _done(first)
+        gate.open()
+        if case.startswith("close-during-"):
+            await asyncio.wait({first}, timeout=10)
+            assert first.done() and first.exception() is not None, "closed startup published ready"
+        await _until(lambda: all(not _fd_open(fd) for pair in f.logs for fd in pair), "prepared log not closed")
+        await _until(lambda: all(f.stopped(i) for i in range(len(f.children))), "startup child not disposed")
+        assert client.protocol_version is None
+        if stage != "initialized-drain":
+            assert not f.note("write/notifications/initialized").is_set()
+
+
+async def _call_case(f):
+    case = f.case
+    if case == "cancel-reconnect-old-join":
+        f.stderr_eof_gate = f.gate()
+    await _done(f.task(f.client.connect(), "connect"))
+    if case.startswith("close-after-"):
+        await _done(f.task(f.client.close(), case))
+    elif case == "cancel-reconnect-old-join":
+        gate = f.stderr_eof_gate
+        abort = AbortSignal()
+        call = f.call("wait", abort)
+        await f.seen("wait")
+        abort.abort()
+        await asyncio.wait_for(gate.entered.wait(), 10)
+        rejoin = f.task(f.client.connect(), "cancel reconnect join")
+        assert not (await asyncio.wait({rejoin}, timeout=0.01))[0]
+        rejoin.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await _done(rejoin)
+        gate.open()
+        assert await _done(call) == canceled_result()
+        await _done(f.task(f.client.connect(), "replacement"))
+        assert len(f.children) == 2
+        assert f.stopped()
+    else:
+        stage = case.rsplit("-", 1)[-1]
+        abort = AbortSignal()
+        peer = None
+        if stage in {"lock", "drain"}:
+            gate = f.gate()
+            f.hold_write(gate, "tools/call", "peer" if stage == "lock" else "wait")
+            if stage == "lock":
+                peer = f.call("peer")
+                await asyncio.wait_for(gate.entered.wait(), 10)
+            lock_waiting = asyncio.Event()
+            if stage == "lock":
+                acquire = asyncio.Lock.acquire
+
+                async def observe_lock(lock):
+                    if lock.locked():
+                        lock_waiting.set()
+                    return await acquire(lock)
+
+                f.patch.setattr(asyncio.Lock, "acquire", observe_lock)
+            call = f.call("wait", abort)
+            if stage == "drain":
+                await asyncio.wait_for(gate.entered.wait(), 10)
+            else:
+                await asyncio.wait_for(lock_waiting.wait(), 10)
+        elif case == "cancel-call-failure-join":
+            gate = f.gate_spill("disposal")
+            call = f.call("eof", abort)
+            await asyncio.wait_for(gate.entered.wait(), 10)
+        elif case == "cancel-call-abort-join":
+            gate = f.gate_spill("parse")
+            call = f.call("big", abort)
+            await asyncio.wait_for(gate.entered.wait(), 10)
+            abort.abort()
+            await _until(lambda: bool(f.failures), "abort did not start")
+        else:
+            if case == "abort-response":
+                peer = f.call("peer")
+                await f.seen("peer")
+            call = f.call("wait", abort)
+            await f.seen("wait")
+        if case.startswith("cancel-call-"):
+            call.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await _done(call, 0.3)
+            if case == "cancel-call-response":
+                assert (await _done(f.call("echo")))["content"][0]["text"] == "ok"
+                assert not f.failures
+            return
+        abort.abort()
+        assert await _done(call) == canceled_result()
+        if peer is not None:
+            assert "restarted" in (await _done(peer))["content"][0]["text"]
+        assert f.stopped()
+        await _done(f.task(f.client.connect(), "reconnect"))
+        assert len(f.children) == 2
+        assert (await _done(f.call("echo")))["content"][0]["text"] == "ok"
+    assert f.stopped()
+    if case in _INHERITED:
+        os.kill(int(f.pid_path.read_text()), 0)
+
+
+async def _spill_case(f):
+    case = f.case
+    await _done(f.task(f.client.connect(), "connect"))
+    if case == "success-log-spill":
+        f.gate_spill("observe")
+        assert (await _done(f.call("log")))["isError"] is False
+        assert (await _done(f.call("big")))["content"][0]["text"] == "x" * 192
+        assert f.handles and all(file.closed for file in f.handles)
+        assert not f.store._transient_bytes
+        await _done(f.task(f.client.close(), "normal close"))
+        assert f.stopped()
+        assert await asyncio.to_thread(mcp_log_path("lifecycle").read_bytes) == b"before exit\nfinal partial"
+        with pytest.raises(MCPTransportError, match="closed"):
+            await _done(f.task(f.client.connect(), "terminal reconnect"))
+        return
+    if case in {"spill-limit", "spill-quota", "spill-eof-close", "spill-read-error"}:
+        gate = f.gate_spill("disposal")
+        if case == "spill-read-error":
+            def read_failure(_):
+                raise OSError("spill read fixture")
+
+            f.patch.setattr(json, "load", read_failure)
+            call = f.call("big")
+        elif case == "spill-eof-close":
+            call = f.call("eof")
+        else:
+            mode = case.removeprefix("spill-")
+            if mode == "quota":
+                f.store.configure_transient_limit(200)
+            call = f.call("partial")
+            await _until(lambda: bool(f.handles), "partial frame never spilled")
+            # Hold the overflow append before admitting the unaffected peer.
+            appended = f.gate()
+            append = MCPCallEnvelope.append
+
+            async def hold(envelope, data):
+                if data.startswith(b"x" * 20):
+                    await appended.hold()
+                return await append(envelope, data)
+
+            f.patch.setattr(MCPCallEnvelope, "append", hold)
+            overflow = f.call(mode)
+            await asyncio.wait_for(appended.entered.wait(), 10)
+            peer = f.call("peer")
+            await asyncio.sleep(0)
+            appended.open()
+        await asyncio.wait_for(gate.entered.wait(), 10)
+        result = await _done(call)
+        text = result["content"][0]["text"]
+        expected = {"spill-limit": "response limit", "spill-quota": "spill budget",
+                    "spill-eof-close": "invalid MCP JSON", "spill-read-error": "reader failed"}
+        assert expected[case] in text
+        if case in {"spill-limit", "spill-quota"}:
+            assert expected[case] in (await _done(overflow))["content"][0]["text"]
+            assert "restarted" in (await _done(peer))["content"][0]["text"]
+        await _done(f.task(f.client.close(), "close with held spill"))
+        assert f.store._transient_bytes > 0 and not f.handles[0].closed
+    elif case.startswith("borrowed-ledger-"):
+        reserve = case.endswith("reserve")
+        gate = f.gate_spill("reserve" if reserve else "disposal")
+        call = f.call("big")
+        await asyncio.wait_for(gate.entered.wait(), 10)
+        before = f.store._byte_budget._used_bytes
+        assert before > 0 if not reserve else before == 0
+        await _done(f.task(f.client.close(), "close borrowed client"))
+        await _done(f.task(f.registry.close(), "close real registry"))
+        assert f.store._byte_budget._used_bytes == 0
+        gate.open()
+        await _done(call)
+        with pytest.raises(RuntimeError, match="closed"):
+            f.store.reserve_transient(1)
+        f.store.release_transient(1)
+        assert f.store._byte_budget._used_bytes == 0
+    else:
+        full = case == "late-slot-full"
+        if full:
+            f.store.configure_transient_limit(1024)
+        gate = f.gate_spill("disposal" if full else case.rsplit("-", 1)[-1])
+        abort = AbortSignal()
+        call = f.call("big", abort)
+        await asyncio.wait_for(gate.entered.wait(), 10)
+        abort.abort()
+        assert await _done(call) == canceled_result()
+        assert f.stopped()
+        assert f.store._transient_bytes > 0 and not f.handles[0].closed
+        # The same limits apply, but the new generation does not use the old file.
+        await _done(f.task(f.client.connect(), "replacement while old spill held"))
+        assert (await _done(f.call("echo")))["content"][0]["text"] == "ok"
+        if full:
+            second = f.gate_spill("disposal", all_files=True)
+            abort = AbortSignal()
+            call = f.call("big", abort)
+            await asyncio.wait_for(second.entered.wait(), 10)
+            abort.abort()
+            assert await _done(call) == canceled_result()
+            assert f.stopped(1)
+            with pytest.raises(MCPTransportError, match="cleanup"):
+                await _done(f.task(f.client.connect(), "late slot full"))
+            assert len(f.children) == 2
+            gate.open()
+            # The old worker owns its charge until disposal ends.
+            await _until(lambda: f.handles[0].closed, "first late handle")
+            await _until(lambda: f.store._transient_bytes < 500, "first late reservation")
+            await _done(f.task(f.client.connect(), "retry after late slot freed"))
+            assert len(f.children) == 3 and not f.handles[-1].closed
+            second.open()
+            await _until(lambda: not f.store._transient_bytes, "both late reservations")
+        else:
+            gate.open()
+            await _until(lambda: not f.store._transient_bytes, "late file reservation")
+            assert f.handles[0].closed and len(f.failures) == 1
+    gate.open()
+    await _until(lambda: not f.store._transient_bytes, "transient reservation returned")
+    assert all(file.closed for file in f.handles)
+
+
+async def _stop_case(f):
+    case = f.case
+    stage = case.removeprefix("cancel-close-").removeprefix("fail-stop-")
+    gate = f.gate()
+    close_store = SpillStore.close
+    if stage == "owned-store-close":
+        def store_close(store):
+            if store is not f.store:
+                if case.startswith("fail-"):
+                    f.loop.call_soon_threadsafe(gate.entered.set)
+                    close_store(store)
+                    raise OSError("store close fixture")
+                gate.hold_worker()
+            close_store(store)
+
+        f.patch.setattr(SpillStore, "close", store_close)
+    if stage == "stderr-grace":
+        f.stderr_eof_gate = gate
+    await _done(f.task(f.client.connect(), "connect"))
+    child, _ = f.children[0]
+    protocol = child.get_protocol()
+    if stage in {"term", "kill"} and case.startswith("cancel-close-"):
+        real_exit = protocol.process_exited
+
+        async def exit_later():
+            await gate.hold()
+            real_exit()
+
+        f.patch.setattr(protocol, "process_exited", lambda: f.task(exit_later(), "watcher exit"))
+    if stage in {"log-write", "log-writer-held", "log"}:
+        write = RotatingStderrLog._append
+
+        def append(log, data, dropped):
+            f.logs.append((log._directory_fd, log._lock_fd))
+            if case.startswith("fail-"):
+                f.loop.call_soon_threadsafe(gate.entered.set)
+                raise OSError("log writer fixture")
+            if not gate.thread_release.is_set():
+                gate.hold_worker()
+            return write(log, data, dropped)
+
+        # test-contract: seam hold or fault a real stderr writer with fds open.
+        f.patch.setattr(RotatingStderrLog, "_append", append)
+        call = f.call("log")
+        await asyncio.wait_for(gate.entered.wait(), 10)
+        assert await _done(call) is not None
+    elif stage in {"reader-spill", "spill-dispose", "spill-release"}:
+        gate = f.gate_spill({"reader-spill": "parse", "spill-dispose": "disposal",
+                             "spill-release": "release"}[stage])
+        call = f.call("big")
+        if stage != "spill-release":
+            await asyncio.wait_for(gate.entered.wait(), 10)
+        else:
+            assert (await _done(call))["isError"] is True
+    if case.startswith("fail-stop-"):
+        abort = AbortSignal()
+        call = f.call("wait", abort)
+        if stage not in {"log", "spill-release"}:
+            await f.seen("wait")
+        state = []
+
+        def fail_once(real):
+            def fail(*args):
+                if not state:
+                    state.append(True)
+                    raise OSError("stop fixture")
+                return real(*args)
+            return fail
+
+        if stage in {"term", "kill"}:
+            send = os.killpg
+            signum = signal.SIGTERM if stage == "term" else signal.SIGKILL
+            inject = fail_once(send)
+            f.patch.setattr(os, "killpg", lambda pid, sig: inject(pid, sig) if sig == signum else send(pid, sig))
+        elif stage == "stdin-abort":
+            pipe = child.get_pipe_transport(0)
+            f.patch.setattr(pipe, "abort", fail_once(pipe.abort))
+        elif stage == "pipe-close":
+            f.patch.setattr(child, "close", fail_once(child.close))
+        elif stage == "failure-sink":
+            f.client.set_failure_sink(fail_once(f.failures.append))
+        abort.abort()
+        result = await _done(call)
+        assert result["isError"]
+        if stage not in {"log", "spill-release"}:
+            assert result == canceled_result()
+        await _done(f.task(f.client.close(), case))
+        assert f.stopped()
+        if stage in {"term", "kill", "stdin-abort", "pipe-close", "failure-sink"}:
+            assert state, "fault was not exercised"
+        return
+    closing = asyncio.Event()
+
+    async def begin_close():
+        closing.set()
+        await f.client.close()
+
+    close = f.task(begin_close(), case)
+    await asyncio.wait_for(closing.wait(), 10)
+    await asyncio.wait_for(gate.entered.wait(), 10)
+    if case == "log-writer-held":
+        await _done(close)
+        await _done(f.task(f.client.close(), "expired duplicate close"), 0.3)
+        assert f.stopped()
+        assert all(_fd_open(fd) for fd in f.logs[0]), "close revoked fds from a live writer"
+    else:
+        close.cancel()
+        if not close.done():
+            with pytest.raises(asyncio.CancelledError):
+                await _done(close)
+        duplicate = f.task(f.client.close(), "duplicate close")
+        assert not (await asyncio.wait({duplicate}, timeout=0.01))[0], "duplicate close returned before the active stop finished"
+    gate.open()
+    if case != "log-writer-held":
+        await _done(duplicate)
+    if f.logs:
+        await _until(lambda: all(not _fd_open(fd) for pair in f.logs for fd in pair), "worker log still open")
+        assert await asyncio.to_thread(mcp_log_path("lifecycle").read_bytes) == b"before exit\nfinal partial"
+    await _until(f.stopped, "stop did not dispose pipes")
+    await _until(lambda: not f.store._transient_bytes, "cleanup did not release spill")
 
 
 @pytest.mark.asyncio
@@ -156,15 +952,6 @@ for line in sys.stdin:
         mcp_limits=limits,
     )
     config = MCPServerConfig("deadline", "stdio", sys.executable, ("-u", "-c", source))
-    kill_calls = 0
-    real_kill = stdio_module._kill_and_reap
-
-    async def counted_kill(process, tasks) -> None:
-        nonlocal kill_calls
-        kill_calls += 1
-        await real_kill(process, tasks)
-
-    monkeypatch.setattr(stdio_module, "_kill_and_reap", counted_kill)
     notification_seen = asyncio.Event()
     abort_on_base: asyncio.Task[None] | None = None
     signals = (AbortSignal(), AbortSignal())
@@ -213,15 +1000,11 @@ for line in sys.stdin:
             mount.call_tool("deadline", "echo", {"call": 2}, signals[1]),
         )
         assert results == [expected, expected]
-        client = mount._clients["deadline"]
-        assert client._invalidation is not None
-        await asyncio.shield(client._invalidation.task)
         clock_offset = 0.0
         follow_up = await mount.call_tool("deadline", "echo", {})
         assert follow_up["content"][0]["text"] == "ok"
         assert mount.statuses["deadline"].state == "mounted"
         assert launches.read_text() == "2"
-        assert kill_calls == 1
     finally:
         if abort_on_base is not None:
             await abort_on_base
@@ -299,10 +1082,10 @@ async def test_stdio_valid_frames_charge_only_the_matching_call(
     client = _client("owned", source)
     try:
         await client.connect()
-        results = await asyncio.gather(
+        results = await asyncio.wait_for(asyncio.gather(
             client.call_tool("echo", {"n": 1}, AbortSignal()),
             client.call_tool("echo", {"n": 2}, AbortSignal()),
-        )
+        ), 10)
         assert results == [
             make_error_result(
                 f"MCP tool owned__echo exceeded the {LIMIT} bytes response limit"
@@ -333,10 +1116,10 @@ async def test_stdio_unowned_notification_flood_charges_every_pending_call(
     client = _client("notifications", source)
     try:
         await client.connect()
-        results = await asyncio.gather(
+        results = await asyncio.wait_for(asyncio.gather(
             client.call_tool("echo", {"n": 1}, AbortSignal()),
             client.call_tool("echo", {"n": 2}, AbortSignal()),
-        )
+        ), 10)
         expected = make_error_result(
             f"MCP tool notifications__echo exceeded the {LIMIT} bytes response limit"
         )
@@ -361,18 +1144,17 @@ async def test_stdio_abort_records_initiating_and_displaced_results_synchronousl
     client = _client("abort", source)
     writes_complete = asyncio.Event()
     write_count = 0
-    write_request = client._write_request
+    write_request = asyncio.StreamWriter.write
 
-    async def observe_write(*args) -> None:
+    def observe_write(writer, data):
         nonlocal write_count
-        await write_request(*args)
-        request = args[1]
-        if request.get("method") == "tools/call":
+        write_request(writer, data)
+        if b'"method":"tools/call"' in data:
             write_count += 1
             if write_count == 3:
                 writes_complete.set()
 
-    monkeypatch.setattr(client, "_write_request", observe_write)
+    monkeypatch.setattr(asyncio.StreamWriter, "write", observe_write)
     first_signal = AbortSignal()
     second_signal = AbortSignal()
     try:
@@ -382,10 +1164,10 @@ async def test_stdio_abort_records_initiating_and_displaced_results_synchronousl
         displaced = asyncio.create_task(
             client.call_tool("echo", {"n": 3}, AbortSignal())
         )
-        await writes_complete.wait()
+        await asyncio.wait_for(writes_complete.wait(), 10)
         first_signal.abort()
         second_signal.abort()
-        results = await asyncio.gather(first, second, displaced)
+        results = await asyncio.wait_for(asyncio.gather(first, second, displaced), 10)
         assert results[:2] == [canceled_result(), canceled_result()]
         assert results[2] == make_error_result(
             "MCP stdio server abort restarted after a call limit; retry the tool"
@@ -413,36 +1195,18 @@ async def test_simultaneous_stdio_overflows_invalidate_once_and_detach_before_aw
     client = _client("single", source, spill_store=spill)
     failures: list[str] = []
     client.set_failure_sink(failures.append)
-    real_kill = stdio_module._kill_and_reap
-    kill_calls = 0
-    detached_before_cleanup: list[bool] = []
-
-    async def checked_kill(process, tasks) -> None:
-        nonlocal kill_calls
-        kill_calls += 1
-        detached_before_cleanup.append(
-            client._process is None
-            and client._reader_task is None
-            and client._stderr_task is None
-            and getattr(client, "_active_accumulator", None) is None
-        )
-        await real_kill(process, tasks)
-
-    monkeypatch.setattr(stdio_module, "_kill_and_reap", checked_kill)
     try:
         await client.connect()
-        results = await asyncio.gather(
+        results = await asyncio.wait_for(asyncio.gather(
             client.call_tool("echo", {"n": 1}, AbortSignal()),
             client.call_tool("echo", {"n": 2}, AbortSignal()),
-        )
+        ), 10)
         expected = make_error_result(
             f"MCP tool single__echo exceeded the {LIMIT} bytes response limit"
         )
         assert results == [expected, expected]
-        assert kill_calls == 1
-        assert detached_before_cleanup == [True]
+        assert client.protocol_version is None
         assert len(failures) == 1
-        assert client._pending == {}
         assert spill._transient_bytes == 0
     finally:
         await client.close()
@@ -454,7 +1218,7 @@ async def test_valid_large_stdio_frame_parse_allows_event_loop_heartbeat(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     spill = SpillStore()
-    client = _client("parse", "unused", spill_store=spill)
+    client = _client("parse", _server_source("        continue"), spill_store=spill)
     stream = asyncio.StreamReader()
     frame = (
         json.dumps(
@@ -474,13 +1238,14 @@ async def test_valid_large_stdio_frame_parse_allows_event_loop_heartbeat(
         parse_threads.append(threading.get_ident())
         if threading.get_ident() != main_thread:
             loop.call_soon_threadsafe(heartbeat.set)
-            heartbeat.wait()
+            assert heartbeat.wait(3)
         return real_load(handle)
 
     monkeypatch.setattr(stdio_module.json, "load", observed_load)
     try:
-        frames = [item async for item in client._read_messages(stream)]
-        assert len(frames) == 1
+        await asyncio.wait_for(client.connect(), 10)
+        async with contextlib.aclosing(client._read_messages(stream, client._current)) as frames:
+            assert (await asyncio.wait_for(anext(frames), 10)).value == json.loads(frame)
         assert heartbeat.is_set()
         assert parse_threads != [main_thread]
     finally:
@@ -519,7 +1284,7 @@ class _CountingTemporary:
         return self.handle
 
     def __exit__(self, *_args) -> None:
-        pass
+        self.handle.close()
 
 
 @pytest.mark.asyncio
@@ -528,8 +1293,7 @@ async def test_tiny_stdio_reads_keep_spill_writes_and_frame_accounting_bounded(
 ) -> None:
     spill = SpillStore()
     temporary = _CountingTemporary()
-    monkeypatch.setattr(spill, "temporary_file", lambda: temporary)
-    client = _client("tiny-reads", "unused", spill_store=spill)
+    client = _client("tiny-reads", _server_source("        continue"), spill_store=spill)
     data = (
         json.dumps(
             {"jsonrpc": "2.0", "method": "notifications/progress", "padding": "x" * 200}
@@ -538,179 +1302,13 @@ async def test_tiny_stdio_reads_keep_spill_writes_and_frame_accounting_bounded(
     )
 
     try:
-        frames = [frame async for frame in client._read_messages(_OneByteReader(data))]
-        assert temporary.handle.write_count == 1
-        assert len(frames) == 1
-        assert frames[0].total_bytes == len(data)
-        assert frames[0].bytes_by_pending_id == {}
+        await asyncio.wait_for(client.connect(), 10)
+        monkeypatch.setattr(spill, "temporary_file", lambda: temporary)
+        async with contextlib.aclosing(client._read_messages(_OneByteReader(data), client._current)) as frames:
+            frame = await asyncio.wait_for(anext(frames), 10)
+            assert temporary.handle.write_count == 1
+            assert frame.total_bytes == len(data)
+            assert frame.bytes_by_pending_id == {}
     finally:
         await client.close()
         spill.close()
-
-
-@pytest.mark.asyncio
-async def test_cancel_during_stdio_invalidation_observes_pending_future_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("WIKI_AGENT_RUNTIME_DIR", str(tmp_path))
-    loop = asyncio.get_running_loop()
-    unhandled: list[dict[str, object]] = []
-    old_handler = loop.get_exception_handler()
-    loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
-
-    async def cancel_during_cleanup() -> None:
-        client = _client(
-            "cancel-cleanup",
-            _server_source("""        continue"""),
-        )
-        request_written = asyncio.Event()
-        cleanup_entered = asyncio.Event()
-        allow_cleanup = asyncio.Event()
-        write_request = client._write_request
-        real_kill = stdio_module._kill_and_reap
-
-        async def observe_write(*args) -> None:
-            await write_request(*args)
-            if args[1].get("method") == "tools/call":
-                request_written.set()
-
-        async def blocked_cleanup(process, tasks) -> None:
-            cleanup_entered.set()
-            await allow_cleanup.wait()
-            await real_kill(process, tasks)
-
-        client._write_request = observe_write
-        stdio_module._kill_and_reap = blocked_cleanup
-        try:
-            await client.connect()
-            signal = AbortSignal()
-            call = asyncio.create_task(client.call_tool("echo", {}, signal))
-            await request_written.wait()
-            signal.abort()
-            await cleanup_entered.wait()
-            call.cancel()
-            allow_cleanup.set()
-            with pytest.raises(asyncio.CancelledError):
-                await call
-        finally:
-            allow_cleanup.set()
-            await client.close()
-            stdio_module._kill_and_reap = real_kill
-            del client._write_request
-
-    try:
-        await cancel_during_cleanup()
-        callbacks_drained = loop.create_future()
-        loop.call_soon(callbacks_drained.set_result, None)
-        await callbacks_drained
-        gc.collect()
-        assert unhandled == []
-    finally:
-        loop.set_exception_handler(old_handler)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stage", ["kill", "reap"])
-async def test_stdio_cleanup_cancellation_releases_transient_quota(
-    stage: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    spill = SpillStore()
-    client = _client("cancel-cleanup", "unused", spill_store=spill)
-    envelope = MCPCallEnvelope(LIMITS, spill)
-    await envelope.append(b"x" * 100)
-    client._active_accumulator = envelope
-    client._process = object()
-    kill_entered = asyncio.Event()
-    allow_kill = asyncio.Event()
-    reap_entered = asyncio.Event()
-    allow_reap = asyncio.Event()
-
-    async def blocked_cleanup(_process, _tasks) -> None:
-        kill_entered.set()
-        await allow_kill.wait()
-        reap_entered.set()
-        await allow_reap.wait()
-
-    monkeypatch.setattr(stdio_module, "_kill_and_reap", blocked_cleanup)
-    close_task = asyncio.create_task(client.close())
-    await kill_entered.wait()
-    if stage == "reap":
-        allow_kill.set()
-        await reap_entered.wait()
-    invalidation = getattr(client, "_invalidation", None)
-    cleanup_task = invalidation.task if invalidation is not None else None
-
-    close_task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await close_task
-    allow_kill.set()
-    allow_reap.set()
-    if cleanup_task is not None:
-        await cleanup_task
-    assert spill._transient_bytes == 0
-    spill.close()
-
-
-@pytest.mark.asyncio
-async def test_late_old_generation_frame_cannot_resolve_new_request(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class Stdin:
-        def __init__(self) -> None:
-            self.drained = asyncio.Event()
-
-        def write(self, _value: bytes) -> None:
-            pass
-
-        async def drain(self) -> None:
-            self.drained.set()
-
-    class Process:
-        def __init__(self, stdout: asyncio.StreamReader) -> None:
-            self.stdin = Stdin()
-            self.stdout = stdout
-            self.returncode = None
-
-        async def wait(self) -> None:
-            pass
-
-    async def cleanup(_process, _tasks) -> None:
-        pass
-
-    monkeypatch.setattr(stdio_module, "_kill_and_reap", cleanup)
-    client = _client("generation", "unused")
-    old_stream = asyncio.StreamReader()
-    client._process = Process(old_stream)
-    reader_started = asyncio.Event()
-    read_messages = client._read_messages
-
-    async def observe_reader(*args):
-        reader_started.set()
-        async for frame in read_messages(*args):
-            yield frame
-
-    monkeypatch.setattr(client, "_read_messages", observe_reader)
-    read_stdout = client._read_stdout
-    if "generation" in inspect.signature(read_stdout).parameters:
-        old_reader = asyncio.create_task(read_stdout(client._generation))
-        await reader_started.wait()
-        client._generation += 1
-    else:
-        old_reader = asyncio.create_task(read_stdout())
-        await reader_started.wait()
-
-    new_stream = asyncio.StreamReader()
-    new_process = Process(new_stream)
-    client._process = new_process
-    request = asyncio.create_task(client._request("tools/call", {"name": "echo"}))
-    await new_process.stdin.drained.wait()
-    old_stream.feed_data(
-        json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}}).encode() + b"\n"
-    )
-    old_stream.feed_eof()
-    await old_reader
-    assert not request.done()
-
-    await client.close()
-    with pytest.raises(stdio_module.MCPTransportError):
-        await request

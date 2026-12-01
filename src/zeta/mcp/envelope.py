@@ -109,13 +109,16 @@ class MCPCallEnvelope:
 
     async def finish_json(self) -> object:
         try:
-            if self._handle is None:
-                return await asyncio.to_thread(json.loads, b"".join(self._parts))
-            await self._flush_spill()
-            await asyncio.to_thread(self._handle.seek, 0)
-            return await asyncio.to_thread(json.load, self._handle)
+            return await self._parse_json()
         finally:
             await self.close()
+
+    async def _parse_json(self) -> object:
+        if self._handle is None:
+            return await asyncio.to_thread(json.loads, b"".join(self._parts))
+        await self._flush_spill()
+        await asyncio.to_thread(self._handle.seek, 0)
+        return await asyncio.to_thread(json.load, self._handle)
 
     async def close(self) -> None:
         temporary = self._temporary
@@ -130,7 +133,7 @@ class MCPCallEnvelope:
                 await asyncio.to_thread(temporary.__exit__, None, None, None)
         finally:
             if reserved:
-                self.spill_store.release_transient(reserved)
+                await asyncio.to_thread(self.spill_store.release_transient, reserved)
 
 
 __all__ = [

@@ -363,21 +363,16 @@ while True:
 def _capture_stdio_call(
     client: StdioMCPClient, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[asyncio.Event, asyncio.Event]:
-    original_write = client._write_request
+    original_write = asyncio.StreamWriter.write
     request_written = asyncio.Event()
     request_received = asyncio.Event()
 
-    async def write_request(
-        process: asyncio.subprocess.Process,
-        request: dict[str, object],
-        response: asyncio.Future[dict[str, object]],
-        request_id: int,
-    ) -> None:
-        await original_write(process, request, response, request_id)
-        if request.get("method") == "tools/call":
+    def write_request(writer, data):
+        original_write(writer, data)
+        if b'"method":"tools/call"' in data:
             request_written.set()
 
-    monkeypatch.setattr(client, "_write_request", write_request)
+    monkeypatch.setattr(asyncio.StreamWriter, "write", write_request)
     client.set_notification_sink(
         lambda method: (
             request_received.set() if method == "zeta/test/request-received" else None
@@ -806,38 +801,6 @@ async def test_mcp_stdio_oversized_line_memory_is_bounded(
 
 
 @pytest.mark.asyncio
-async def test_stdio_write_after_server_exit_preserves_protocol_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("WIKI_AGENT_RUNTIME_DIR", str(tmp_path))
-    source = "import sys; sys.stdout.write('x' * 2048); sys.stdout.flush()"
-    client = StdioMCPClient(
-        MCPServerConfig(
-            "write-after-exit", "stdio", sys.executable, ("-u", "-c", source)
-        )
-    )
-    process = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-u",
-        "-c",
-        source,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-    )
-    client._process = process
-    reader_task = asyncio.create_task(client._read_stdout())
-    client._reader_task = reader_task
-    try:
-        await process.wait()
-        await reader_task
-        assert client._reader_task is None
-        with pytest.raises(MCPProtocolError, match="invalid MCP JSON"):
-            await client._request("initialize", {})
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
 async def test_stdio_write_failure_does_not_wait_for_live_stdout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -848,39 +811,19 @@ async def test_stdio_write_failure_does_not_wait_for_live_stdout(
             "write-live-stdout", "stdio", sys.executable, ("-u", "-c", source)
         )
     )
-    process = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-u",
-        "-c",
-        source,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        start_new_session=True,
-    )
-    assert process.stderr is not None
-    await asyncio.wait_for(process.stderr.readexactly(5), timeout=10)
-    client._process = process
-    client._reader_task = asyncio.create_task(client._read_stdout())
+    # Once the child closes stdin, an initialize larger than the pipe buffer
+    # cannot be accepted while its stdout remains live.
+    original = asyncio.StreamWriter.write
+
+    def write(writer, data):
+        original(writer, data + b" " * 262144)
+
+    monkeypatch.setattr(asyncio.StreamWriter, "write", write)
     try:
         with pytest.raises(MCPTransportError, match="closed its input"):
-            await asyncio.wait_for(client._request("initialize", {}), timeout=10)
+            await asyncio.wait_for(client.connect(), 10)
     finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_stdio_connect_clears_reader_error_for_reconnect(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("WIKI_AGENT_RUNTIME_DIR", str(tmp_path))
-    client = StdioMCPClient(_stdio_config())
-    client._reader_error = MCPProtocolError("old process error")
-    try:
-        await client.connect()
-        assert client._reader_error is None
-    finally:
-        await client.close()
+        await asyncio.wait_for(client.close(), 10)
 
 
 @pytest.mark.asyncio
@@ -1087,7 +1030,6 @@ async def test_stdio_stderr_lock_timeout_drops_output_and_close_joins_writer(
         monkeypatch.setattr(stderr_log_module.logger, "warning", record_warning)
     client = StdioMCPClient(_controllable_stderr_stdio_config("locked"))
     await client.connect()
-    stderr_task = getattr(client, "_stderr_task", None)
     lock_path = tmp_path / "mcp-logs" / ".locked.log.lock"
     lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1113,12 +1055,9 @@ async def test_stdio_stderr_lock_timeout_drops_output_and_close_joins_writer(
     log_path = tmp_path / "mcp-logs" / "locked.log"
     if stderr_log_module is None:
         assert "[zeta: dropped " in log_path.read_text()
-    assert stderr_task is not None and stderr_task.done()
 
     client = StdioMCPClient(_controllable_stderr_stdio_config("locked"))
     await client.connect()
-    stderr_task = client._stderr_task
-    assert stderr_task is not None
     lock_fd = os.open(lock_path, os.O_RDWR)
     fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     if stderr_log_module is not None:
@@ -1126,7 +1065,6 @@ async def test_stdio_stderr_lock_timeout_drops_output_and_close_joins_writer(
     try:
         await client.call_tool("emit", {"bytes": 1}, AbortSignal())
         await asyncio.wait_for(client.close(), timeout=10)
-        assert stderr_task.done()
     finally:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         os.close(lock_fd)
@@ -1444,7 +1382,6 @@ async def test_stdio_abort_returns_canceled_result(
         await asyncio.wait_for(request_written.wait(), timeout=10)
         assert not task.done()
         assert not request_received.is_set()
-        assert client._invalidation is None
         release.touch()
         await asyncio.wait_for(request_received.wait(), timeout=10)
         signal.abort()
@@ -1486,7 +1423,6 @@ async def test_stdio_abort_marks_mount_failed(
         await asyncio.wait_for(request_written.wait(), timeout=10)
         assert not task.done()
         assert not request_received.is_set()
-        assert client._invalidation is None
         release.touch()
         await asyncio.wait_for(request_received.wait(), timeout=10)
         signal.abort()
@@ -1546,7 +1482,6 @@ async def test_stdio_abort_kills_descendant_process(
         await asyncio.wait_for(request_written.wait(), timeout=10)
         assert not task.done()
         assert not request_received.is_set()
-        assert client._invalidation is None
         release.touch()
         await asyncio.wait_for(request_received.wait(), timeout=10)
         reader, writer = await asyncio.wait_for(descendant_connected, timeout=10)
@@ -1836,9 +1771,9 @@ async def test_http_generic_request_failure_notifies_sink() -> None:
 
 
 @pytest.mark.asyncio
-async def test_json_rpc_prompt_error_does_not_notify_transport_sink() -> None:
+async def test_json_rpc_prompt_error_does_not_notify_transport_sink(monkeypatch) -> None:
     client = StdioMCPClient(MCPServerConfig("stdio", "stdio", "unused"))
-    client.capabilities = {"prompts": {}}
+    monkeypatch.setattr(StdioMCPClient, "capabilities", {"prompts": {}})
     failures: list[str] = []
     client.set_failure_sink(failures.append)
 
@@ -3190,6 +3125,16 @@ async def test_stdio_exit_updates_mount_status(
     registry = ToolRegistry(
         tmp_path, register_builtin=False, skill_catalog=SkillCatalog.empty()
     )
+    loop = asyncio.get_running_loop()
+    spawn = loop.subprocess_exec
+    children = []
+
+    async def capture(*args, **kwargs):
+        transport, protocol = await spawn(*args, **kwargs)
+        children.append(transport)
+        return transport, protocol
+
+    monkeypatch.setattr(loop, "subprocess_exec", capture)
     mount = await mount_mcp_servers(
         registry,
         MCPConfig(tmp_path / "mcp.json", {"dead": _stdio_config("dead")}),
@@ -3202,11 +3147,8 @@ async def test_stdio_exit_updates_mount_status(
                 degraded.set()
 
         mount.set_schema_refresh(schema_refresh)
-        client = mount._clients["dead"]
-        process = client._process
-        assert process is not None
-        process.terminate()
-        await process.wait()
+        [child] = children
+        child.terminate()
         await asyncio.wait_for(degraded.wait(), timeout=10)
 
         assert mount.statuses["dead"].state == "degraded"
@@ -5179,23 +5121,22 @@ for line in sys.stdin:
         client = actor._client
         assert isinstance(client, StdioMCPClient)
         request_written = asyncio.Event()
-        write_request = client._write_request
+        original_write = asyncio.StreamWriter.write
 
-        async def observe_write(*args) -> None:
-            await write_request(*args)
-            request = args[1]
-            if request.get("method") == "resources/read":
+        def observe_write(writer, data):
+            original_write(writer, data)
+            if b'"method":"resources/read"' in data:
                 request_written.set()
 
-        monkeypatch.setattr(client, "_write_request", observe_write)
+        monkeypatch.setattr(asyncio.StreamWriter, "write", observe_write)
         signal = AbortSignal()
         read_task = asyncio.create_task(
             mount.read_resource("srv", "mem://one", abort_signal=signal)
         )
-        await request_written.wait()
+        await asyncio.wait_for(request_written.wait(), 10)
         signal.abort()
         with pytest.raises(MCPResourceError, match="unavailable"):
-            await read_task
+            await asyncio.wait_for(read_task, 10)
         assert actor.status.state == "degraded"
         assert not cancel_marker.exists()
     finally:

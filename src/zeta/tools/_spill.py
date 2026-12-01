@@ -249,6 +249,8 @@ class SpillStore:
         if byte_count < 0:
             raise ValueError("byte_count must not be negative")
         with self._transient_lock:
+            if self._closed:
+                raise RuntimeError("spill store is closed")
             if self._transient_bytes + byte_count > self._transient_max_bytes:
                 raise RuntimeError("transient spill budget is full")
             self._byte_budget.reserve(byte_count)
@@ -258,6 +260,8 @@ class SpillStore:
         if byte_count < 0:
             raise ValueError("transient spill release must not be negative")
         with self._transient_lock:
+            if self._closed:
+                return  # close owns the aggregate reservation
             if byte_count > self._transient_bytes:
                 raise ValueError("transient spill release exceeds its reservation")
             self._transient_bytes -= byte_count
@@ -548,7 +552,10 @@ class SpillStore:
         with self._lock:
             if self._closed:
                 return
-            self._closed = True
+            with self._transient_lock:
+                self._closed = True
+                self._byte_budget.release(self._transient_bytes)
+                self._transient_bytes = 0
             if self._directory_fd is not None:
                 os.close(self._directory_fd)
                 self._directory_fd = None
@@ -557,9 +564,6 @@ class SpillStore:
                 shutil.rmtree(self._temporary_root, ignore_errors=True)
                 if self._directory_identity is not None and not self.root.exists():
                     self._byte_budget.forget_directory(self._directory_identity)
-        with self._transient_lock:
-            self._byte_budget.release(self._transient_bytes)
-            self._transient_bytes = 0
 
     def retained_paths(self) -> tuple[Path, ...]:
         """List retained artifacts from the shared root ledger."""
