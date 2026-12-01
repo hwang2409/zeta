@@ -5,6 +5,7 @@ import gc
 import inspect
 import io
 import json
+import os
 import sys
 import threading
 from pathlib import Path
@@ -714,3 +715,76 @@ async def test_late_old_generation_frame_cannot_resolve_new_request(
     await client.close()
     with pytest.raises(stdio_module.MCPTransportError):
         await request
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expires", [False, True], ids=["success", "deadline"])
+async def test_stdio_held_final_parse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expires: bool
+) -> None:
+    monkeypatch.setenv("WIKI_AGENT_RUNTIME_DIR", str(tmp_path))
+    pid_path = tmp_path / "pid"
+    source = _server_source(
+        f"""        import os, time
+        with open({str(pid_path)!r}, "w") as pid_file:
+            pid_file.write(str(os.getpid()))
+        reply = {{"jsonrpc": "2.0", "id": request["id"], "result": {{"content": [{{"type": "text", "text": "x" * 128}}]}}}}
+        sys.stdout.write(json.dumps(reply))
+        sys.stdout.flush()
+        os.close(1)
+        time.sleep(20)"""
+    )
+    client = _client("held-final-parse", source)
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    load = json.load
+
+    def held_load(*args, **kwargs):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(15), "test did not release the final parse"
+        return load(*args, **kwargs)
+
+    async def wait_for_child_exit(pid: int) -> None:
+        while True:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            await asyncio.sleep(0.01)  # test-contract: latency observe direct child reaping
+
+    await asyncio.wait_for(client.connect(), 10)
+    monkeypatch.setattr(json, "load", held_load)
+    deadline = asyncio.timeout(20)
+
+    async def call_with_deadline():
+        async with deadline:
+            return await client.call_tool("echo", {}, AbortSignal())
+
+    call = asyncio.create_task(call_with_deadline())
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        try:
+            # test-contract: latency teardown must reap the child before parsing is released
+            await asyncio.wait_for(wait_for_child_exit(int(pid_path.read_text())), 1.5)
+        except TimeoutError:
+            pytest.fail("transport teardown waited for the held final parse")
+        assert not call.done(), "teardown settled the call before its deadline"
+        if expires:
+            # Move the caller's own deadline to now, without releasing the parse.
+            deadline.reschedule(loop.time())
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(call, 10)
+            assert deadline.expired()
+        else:
+            # Give the parked implementation's 2.5 s cap a chance to reject the reply.
+            await asyncio.wait({call}, timeout=2.75)
+            release.set()
+            result = await asyncio.wait_for(call, 10)
+            assert result["content"][0]["text"] == "x" * 128, result
+            assert not deadline.expired()
+    finally:
+        release.set()
+        call.cancel()
+        await asyncio.wait_for(asyncio.gather(call, return_exceptions=True), 10)
+        await asyncio.wait_for(client.close(), 10)

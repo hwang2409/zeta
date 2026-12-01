@@ -121,6 +121,7 @@ class _Invalidation:
     report_failure: bool
     reason: MCPTransportError
     initiator: asyncio.Task[object] | None
+    final_frame: bool = False
     task: asyncio.Task[None] | None = None
 
 
@@ -193,6 +194,10 @@ class StdioMCPClient(MCPClient):
         invalidation = self._invalidation
         if invalidation is not None and invalidation.task is not None:
             await asyncio.shield(invalidation.task)
+            if invalidation.final_frame and invalidation.reader_task is not None:
+                await asyncio.shield(invalidation.reader_task)
+            if self._closed:
+                raise MCPTransportError("MCP stdio server is closed")
             if self._invalidation is invalidation:
                 self._invalidation = None
         self._reader_error = None
@@ -354,9 +359,12 @@ class StdioMCPClient(MCPClient):
             report_failure=False,
             default_outcome="closed",
         )
+        # The EOF reader still owns the spill until it finishes parsing.
+        final_reader = invalidation.reader_task if invalidation.final_frame else None
+        reader_owns_spill = final_reader is not None and not final_reader.done()
         if invalidation.task is not None:
             await asyncio.shield(invalidation.task)
-        if self._owns_spill_store:
+        if self._owns_spill_store and not reader_owns_spill:
             self._spill_store.close()
 
     async def _request(
@@ -408,7 +416,7 @@ class StdioMCPClient(MCPClient):
                     cancel_ids={request_id},
                     default_outcome="restart",
                 )
-                if invalidation.task is not None:
+                if not invalidation.final_frame and invalidation.task is not None:
                     await asyncio.shield(invalidation.task)
             if response.done() and not response.cancelled():
                 response.exception()
@@ -433,7 +441,7 @@ class StdioMCPClient(MCPClient):
                     cancel_ids={request_id},
                     default_outcome="restart",
                 )
-                if invalidation.task is not None:
+                if not invalidation.final_frame and invalidation.task is not None:
                     await asyncio.shield(invalidation.task)
             return await response
         finally:
@@ -461,6 +469,8 @@ class StdioMCPClient(MCPClient):
             invalidation = self._start_invalidation(
                 MCPTransportError("MCP stdio server closed its input")
             )
+            if invalidation.final_frame:
+                return  # The buffered frame may be this request's reply.
             if invalidation.task is not None:
                 await asyncio.shield(invalidation.task)
             if response.done():
@@ -474,7 +484,7 @@ class StdioMCPClient(MCPClient):
                 cancel_ids={request_id},
                 default_outcome="restart",
             )
-            if invalidation.task is not None:
+            if not invalidation.final_frame and invalidation.task is not None:
                 await asyncio.shield(invalidation.task)
             raise
 
@@ -501,6 +511,7 @@ class StdioMCPClient(MCPClient):
         cancel_ids: set[int] | None = None,
         report_failure: bool = True,
         default_outcome: _Outcome = "transport",
+        final_frame: bool = False,
     ) -> _Invalidation:
         limit_ids = limit_ids or set()
         quota_ids = quota_ids or set()
@@ -533,6 +544,7 @@ class StdioMCPClient(MCPClient):
             report_failure,
             reason,
             asyncio.current_task(),
+            final_frame=final_frame,
         )
         self._invalidation = invalidation
         self._record_outcomes(invalidation, limit_ids, quota_ids, cancel_ids)
@@ -584,6 +596,10 @@ class StdioMCPClient(MCPClient):
         for request_id in deadline_ids or ():
             if request_id in invalidation.pending:
                 invalidation.outcomes[request_id] = "deadline"
+        # A held final parse cannot delay a caller's cancellation or deadline.
+        if invalidation.final_frame:
+            for request_id in cancel_ids | (deadline_ids or set()):
+                self._resolve_invalidation(invalidation, request_id)
 
     async def _finish_invalidation(self, invalidation: _Invalidation) -> None:
         reader_tasks = [
@@ -604,21 +620,29 @@ class StdioMCPClient(MCPClient):
             if stderr_task is not None:
                 await stderr_task
         finally:
-            if invalidation.accumulator is not None:
-                await invalidation.accumulator.close()
-            for request_id, pending in invalidation.pending.items():
-                if pending.future.done():
-                    continue
-                outcome = invalidation.outcomes[request_id]
-                if outcome == "deadline":
-                    pending.future.cancel()
-                    continue
-                _, error = self._outcome_values(outcome, pending.tool_name)
-                pending.future.set_exception(error or invalidation.reason)
-            if self._reader_error is None:
-                self._reader_error = invalidation.reason
-            if invalidation.report_failure:
-                self._report_failure(invalidation.reason)
+            if not invalidation.final_frame:
+                if invalidation.accumulator is not None:
+                    await invalidation.accumulator.close()
+                self._settle_invalidation(invalidation)
+
+    def _resolve_invalidation(self, invalidation: _Invalidation, request_id: int) -> None:
+        pending = invalidation.pending.get(request_id)
+        if pending is None or pending.future.done():
+            return
+        outcome = invalidation.outcomes[request_id]
+        if outcome == "deadline":
+            pending.future.cancel()
+        else:
+            _, error = self._outcome_values(outcome, pending.tool_name)
+            pending.future.set_exception(error or invalidation.reason)
+
+    def _settle_invalidation(self, invalidation: _Invalidation) -> None:
+        for request_id in invalidation.pending:
+            self._resolve_invalidation(invalidation, request_id)
+        if self._reader_error is None:
+            self._reader_error = invalidation.reason
+        if invalidation.report_failure:
+            self._report_failure(invalidation.reason)
 
     async def _read_messages(
         self, stream: asyncio.StreamReader, generation: int | None = None
@@ -667,10 +691,13 @@ class StdioMCPClient(MCPClient):
                     frame = _Frame()
                     self._active_accumulator = envelope
             if frame.total_bytes:
-                frame.value = await self._finish_frame(envelope)
-                if await self._finish_read_frame(frame):
-                    yield frame
-                envelope = MCPCallEnvelope(self._limits, self._spill_store)
+                process = self._process
+                if process is not None and generation == self._generation:
+                    await self._deliver_final_frame(process, frame, envelope)
+                else:
+                    frame.value = await self._finish_frame(envelope)
+                    if await self._finish_read_frame(frame):
+                        yield frame
         finally:
             if self._active_accumulator is envelope:
                 self._active_accumulator = None
@@ -682,8 +709,37 @@ class StdioMCPClient(MCPClient):
         except json.JSONDecodeError as exc:
             return _MalformedMessage(MCPProtocolError(f"invalid MCP JSON: {exc.msg}"))
 
+    async def _deliver_final_frame(
+        self, process: asyncio.subprocess.Process, frame: _Frame, envelope: MCPCallEnvelope
+    ) -> None:
+        invalidation = self._start_invalidation(
+            MCPTransportError(f"MCP stdio server exited with code {process.returncode}"),
+            final_frame=True,
+        )
+        # EOF has detached this generation. Only its reader can still publish to it.
+        try:
+            frame.value = await self._finish_frame(envelope)
+            overflow = self._charge_frame(frame, invalidation.pending)
+            if overflow:
+                for request_id, outcome in invalidation.outcomes.items():
+                    if outcome == "transport":
+                        invalidation.outcomes[request_id] = "restart"
+                self._record_outcomes(invalidation, overflow, set(), set())
+            else:
+                self._publish_frame(frame, invalidation.pending)
+        except Exception as exc:  # noqa: BLE001 - finish retiring the generation on read failure
+            invalidation.reason = MCPTransportError(f"MCP stdio reader failed: {exc}")
+        finally:
+            try:
+                if invalidation.task is not None:
+                    await asyncio.shield(invalidation.task)
+            finally:
+                self._settle_invalidation(invalidation)
+                if self._closed and self._owns_spill_store:
+                    self._spill_store.close()
+
     async def _finish_read_frame(self, frame: _Frame) -> bool:
-        overflow = self._charge_frame(frame)
+        overflow = self._charge_frame(frame, self._pending)
         if not overflow:
             return True
         invalidation = self._start_invalidation(
@@ -722,25 +778,7 @@ class StdioMCPClient(MCPClient):
             async for frame in self._read_messages(process.stdout, generation):
                 if generation != self._generation:
                     return
-                value = frame.value
-                if isinstance(value, _MalformedMessage):
-                    self._fail_pending(value.error)
-                    continue
-                if type(value) is not dict:
-                    self._fail_pending(
-                        MCPProtocolError("MCP message must be an object")
-                    )
-                    continue
-                response_id = value.get("id")
-                if type(response_id) is int and response_id in self._pending:
-                    future = self._pending[response_id].future
-                    if not future.done():
-                        future.set_result(value)
-                elif type(value.get("method")) is str:
-                    method = value["method"]
-                    logger.debug("MCP %s notification: %s", self.config.name, method)
-                    if self._notification_sink is not None:
-                        self._notification_sink(method)
+                self._publish_frame(frame, self._pending)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - reader failure is transport failure
@@ -760,18 +798,41 @@ class StdioMCPClient(MCPClient):
                 if invalidation.task is not None:
                     await asyncio.shield(invalidation.task)
 
-    def _charge_frame(self, frame: _Frame) -> set[int]:
+    def _publish_frame(self, frame: _Frame, pending: dict[int, _PendingCall]) -> None:
+        value = frame.value
+        if isinstance(value, _MalformedMessage):
+            self._fail_pending(value.error, pending)
+            return
+        if type(value) is not dict:
+            self._fail_pending(
+                MCPProtocolError("MCP message must be an object"), pending
+            )
+            return
+        response_id = value.get("id")
+        if type(response_id) is int and response_id in pending:
+            future = pending[response_id].future
+            if not future.done():
+                future.set_result(value)
+        elif type(value.get("method")) is str:
+            method = value["method"]
+            logger.debug("MCP %s notification: %s", self.config.name, method)
+            if self._notification_sink is not None:
+                self._notification_sink(method)
+
+    def _charge_frame(
+        self, frame: _Frame, pending_calls: dict[int, _PendingCall]
+    ) -> set[int]:
         value = frame.value
         owner = value.get("id") if type(value) is dict else None
-        if type(owner) is int and owner in self._pending:
-            pending = self._pending[owner]
+        if type(owner) is int and owner in pending_calls:
+            pending = pending_calls[owner]
             pending.wire_bytes += frame.bytes_by_pending_id.get(owner, 0)
             return (
                 {owner} if pending.wire_bytes > self._limits.max_wire_bytes else set()
             )
         overflow: set[int] = set()
         for request_id, byte_count in frame.bytes_by_pending_id.items():
-            pending = self._pending.get(request_id)
+            pending = pending_calls.get(request_id)
             if pending is None:
                 continue
             pending.wire_bytes += byte_count
@@ -779,10 +840,10 @@ class StdioMCPClient(MCPClient):
                 overflow.add(request_id)
         return overflow
 
-    def _fail_pending(self, error: BaseException) -> None:
+    def _fail_pending(self, error: BaseException, calls: dict[int, _PendingCall]) -> None:
         if self._reader_error is None:
             self._reader_error = error
-        for pending in self._pending.values():
+        for pending in calls.values():
             if not pending.future.done():
                 pending.future.set_exception(error)
 
