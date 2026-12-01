@@ -10,10 +10,9 @@ let automaticSettleMS = 750
 private func uptime() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
 
 private struct Scope: Equatable {
-    let pid: pid_t
+    let key: WindowIdentity.Key
     let window: AXUIElement?
-    let bounds: CGRect?
-    let confinedID: CGWindowID?
+    let bounds: CGRect
 
     static func read(_ bundle: String) throws -> Self {
         try checkKilled(currentKill())
@@ -23,10 +22,13 @@ private struct Scope: Equatable {
         }
         if evalWindow.enabled {
             let (pid, frame, _) = try evalWindow.captureScope()
-            return Self(pid: pid, window: nil, bounds: frame, confinedID: evalWindow.claimedWindowID)
+            return Self(key: .init(pid: pid, id: evalWindow.claimedWindowID), window: nil, bounds: frame)
         }
-        let (window, bounds) = try focusedWindowGeometry(app.processIdentifier)
-        return Self(pid: app.processIdentifier, window: window, bounds: bounds, confinedID: nil)
+        guard let (window, bounds) = focusedWindowGeometry(app.processIdentifier),
+              let key = WindowIdentity.Key(window), key.pid == app.processIdentifier else {
+            throw HelperError.settleUnavailable
+        }
+        return Self(key: key, window: window, bounds: bounds)
     }
 }
 
@@ -37,18 +39,25 @@ private struct Fingerprint {
 
 private struct ProbeExpired: Error {}
 
-// Reuse the filter only while its app/window geometry and display still match.
+// Resolve identity before comparing geometry so a duplicate ID cannot be hidden by a frame mismatch.
+private func resolveProbeWindow<T>(
+    _ windows: [T], key: WindowIdentity.Key, bounds: CGRect,
+    identity: (T) -> WindowIdentity.Key?, frame: (T) -> CGRect
+) throws -> T {
+    let matches = windows.filter { identity($0) == key }
+    guard key.id != 0, matches.count == 1, let window = matches.first, frame(window) == bounds else {
+        throw HelperError.settleUnavailable
+    }
+    return window
+}
+
 private struct ProbeSource {
     let scope: Scope
     let filter: SCContentFilter
-    let crop: CGRect?
-    let display: (CGDirectDisplayID, CGRect)?
     let created: UInt64
 
     func matches(_ scope: Scope) -> Bool {
-        guard self.scope == scope, uptime() - created < 5_000_000_000 else { return false }
-        guard let (id, bounds) = display else { return true }
-        return CGDisplayIsActive(id) != 0 && CGDisplayBounds(id) == bounds
+        self.scope == scope && uptime() - created < 5_000_000_000
     }
 }
 
@@ -56,7 +65,7 @@ private var cachedSource: ProbeSource?
 
 private final class Probe {
     private let bundle: String
-    private let scope: Scope
+    let scope: Scope
 
     init(_ bundle: String) throws {
         self.bundle = bundle
@@ -72,33 +81,18 @@ private final class Probe {
     func sample(deadline: UInt64) async throws -> Fingerprint {
         if cachedSource?.matches(scope) != true {
             let content = try await shareableContent()
-            if let id = scope.confinedID {
-                guard let window = content.windows.first(where: {
-                    $0.windowID == id && $0.owningApplication?.processID == scope.pid && $0.frame == scope.bounds
-                }) else { throw HelperError.notPermitted("could not identify claimed probe window") }
-                cachedSource = ProbeSource(scope: scope, filter: SCContentFilter(desktopIndependentWindow: window),
-                    crop: nil, display: nil, created: uptime())
-            } else {
-                let center = scope.bounds.map { CGPoint(x: $0.midX, y: $0.midY) }
-                guard let display = content.displays.first(where: { display in
-                    center.map(CGDisplayBounds(display.displayID).contains) ?? false
-                }) ?? content.displays.first else { throw HelperError.notPermitted("no visible display") }
-                let bounds = CGDisplayBounds(display.displayID)
-                let region = scope.bounds?.intersection(bounds)
-                let crop = region.flatMap { rect in
-                    rect.isEmpty ? nil : rect.offsetBy(dx: -bounds.minX, dy: -bounds.minY)
-                }
-                cachedSource = ProbeSource(scope: scope, filter: SCContentFilter(display: display, excludingWindows: []),
-                    crop: crop, display: (display.displayID, bounds), created: uptime())
-            }
+            let window = try resolveProbeWindow(content.windows, key: scope.key, bounds: scope.bounds, identity: {
+                guard let pid = $0.owningApplication?.processID else { return nil }
+                return .init(pid: pid, id: $0.windowID)
+            }, frame: \.frame)
+            cachedSource = ProbeSource(scope: scope, filter: SCContentFilter(desktopIndependentWindow: window), created: uptime())
         }
         guard let source = cachedSource else { throw HelperError.internalError("missing probe source") }
         let config = SCStreamConfiguration()
         config.width = width
         config.height = width
         config.showsCursor = false
-        if let crop = source.crop { config.sourceRect = crop }
-        if evalWindow.enabled { config.ignoreShadowsSingleWindow = true }
+        config.ignoreShadowsSingleWindow = true
         let image = try await captureWithSafety(checkScope) {
             guard uptime() < deadline else { throw ProbeExpired() }
             return try await rawCaptureImage(source.filter, config)
@@ -203,13 +197,12 @@ func visualOperation(_ op: String, _ req: [String: Any]) throws -> [String: Any]
     let deadline = min(absolute, start + UInt64(limit) * 1_000_000)
     let result = try captureSynchronously {
         let probe = try Probe(bundle)
+        if let before, before.scope != probe.scope {
+            throw HelperError.notPermitted("focused window changed after input")
+        }
         let outcome = try await pollVisual(baseline: before?.pixels, start: start, deadline: deadline,
             now: uptime, pause: { try await Task.sleep(nanoseconds: $0) }) {
-            let frame = try await probe.sample(deadline: deadline)
-            if let before, before.scope != frame.scope {
-                throw HelperError.notPermitted("focused window changed after input")
-            }
-            return frame.pixels
+            try await probe.sample(deadline: deadline).pixels
         }
         try probe.checkScope()
         return outcome
@@ -221,6 +214,19 @@ func visualOperation(_ op: String, _ req: [String: Any]) throws -> [String: Any]
 }
 
 func selfTestVisualSettle() throws {
+    let key = WindowIdentity.Key(pid: 1, id: 42)
+    let unrelated = WindowIdentity.Key(pid: 2, id: 42)
+    let bounds = CGRect(x: 100, y: 100, width: 600, height: 400)
+    typealias Candidate = (key: WindowIdentity.Key, frame: CGRect)
+    let target: Candidate = (key, bounds)
+    for candidates: [Candidate] in [[], [(unrelated, bounds)], [(key, .zero)], [target, (key, .zero)]] {
+        do {
+            _ = try resolveProbeWindow(candidates, key: key, bounds: bounds, identity: { $0.key }, frame: { $0.frame })
+            throw HelperError.internalError("unproven probe window must be refused")
+        } catch HelperError.settleUnavailable {}
+    }
+    _ = try resolveProbeWindow([target, (unrelated, bounds)], key: key, bounds: bounds,
+        identity: { $0.key }, frame: { $0.frame })
     let dark = [UInt8](repeating: 0, count: width * width)
     let light = [UInt8](repeating: 255, count: width * width)
     var noisy = dark

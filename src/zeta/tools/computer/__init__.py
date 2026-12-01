@@ -377,26 +377,57 @@ def _check_bundle(state: ScreenState, expected_bundle: str | None) -> None:
         raise _GuardError("not_permitted", "frontmost app changed", state)
 
 
-async def _baseline(
-    registry: ToolRegistry, backend: ComputerBackend, action: str, bundle: str | None, *, split_key: bool = False,
-) -> int | None:
-    if action in {"wait", "mouse_move", "left_mouse_down", "left_mouse_up"} or split_key:
-        return None
-    if not bundle:
-        raise _BadAction("no frontmost app to pin")
-    token = await backend.fingerprint(bundle)
-    _check_bundle(await _guard(registry, backend), bundle)
-    return token
+_SETTLE_UNAVAILABLE = "settle unavailable"
 
 
-async def _settle_input(registry: ToolRegistry, backend: ComputerBackend, bundle: str, token: int) -> SettleOutcome:
-    try:
-        return await backend.settle(bundle, token=token)
-    except ComputerError as exc:
-        if exc.code == "not_permitted":
-            # Preserve denied/app-switch state in the receipt when the probe refused it first.
+@dataclass(slots=True)
+class _InputRun:
+    attempted: bool = False
+    completed: bool = False
+    unavailable: bool = False
+    outcome: SettleOutcome | None = None
+    capture_bundle: str | None = None
+
+    async def execute(
+        self, registry: ToolRegistry, backend: ComputerBackend, action: str, bundle: str | None,
+        dispatch: _Dispatch, *, split_key: bool = False,
+    ) -> None:
+        token = None
+        automatic = action not in {"wait", "mouse_move", "left_mouse_down", "left_mouse_up"} and not split_key
+        if automatic:
+            if not bundle:
+                raise _BadAction("no frontmost app to pin")
+            self.capture_bundle = bundle
+            try:
+                token = await backend.fingerprint(bundle)
+            except ComputerError as exc:
+                self.skip_unavailable(exc)
             _check_bundle(await _guard(registry, backend), bundle)
-        raise
+        self.attempted = True
+        try:
+            self.outcome = await dispatch()
+        except ComputerError as exc:
+            if action != "wait":
+                raise
+            self.skip_unavailable(exc)
+        self.completed = True
+        self.attempted = False
+        if self.outcome is not None or self.unavailable:
+            self.capture_bundle = bundle
+        if token is not None:
+            assert bundle is not None
+            try:
+                self.outcome = await backend.settle(bundle, token=token)
+            except ComputerError as exc:
+                if exc.code == "not_permitted":
+                    # Preserve denied/app-switch state when the probe refused it first.
+                    _check_bundle(await _guard(registry, backend), bundle)
+                self.skip_unavailable(exc)
+
+    def skip_unavailable(self, exc: ComputerError) -> None:
+        if exc.code != "settle_unavailable":
+            raise exc
+        self.unavailable = True
 
 
 def _unchanged(outcome: SettleOutcome) -> bool:
@@ -424,7 +455,8 @@ async def _batch(registry: ToolRegistry, backend: ComputerBackend, args: dict[st
     capture_failure: Exception | None = None
     frame = _Handled()
     stopped = members[0]["action"]
-    attempted = False
+    run = _InputRun()
+    unavailable = False
     settles: list[SettleOutcome] = []
     unchanged: list[int] = []
     try:
@@ -436,34 +468,34 @@ async def _batch(registry: ToolRegistry, backend: ComputerBackend, args: dict[st
         prepared = _prepare_batch(registry, backend, args, state)
         for action, dispatch in prepared:
             stopped = action
-            attempted = False
+            run = _InputRun()
             state = None
             state = await _guard(registry, backend)
             _check_bundle(state, bundle)
-            token = await _baseline(registry, backend, action, bundle)
-            attempted = True
-            outcome = await dispatch()
-            completed += 1
-            attempted = False
-            stopped = members[completed]["action"] if completed < total else None
-            if token is not None:
-                outcome = await _settle_input(registry, backend, bundle, token)
-                if _unchanged(outcome):
+            try:
+                await run.execute(registry, backend, action, bundle, dispatch)
+            finally:
+                if run.completed:
+                    state = None
+                    completed += 1
+                    stopped = members[completed]["action"] if completed < total else None
+            unavailable |= run.unavailable
+            if run.outcome is not None:
+                settles.append(run.outcome)
+                if action != "wait" and _unchanged(run.outcome):
                     unchanged.append(completed)
-            if outcome is not None:
-                settles.append(outcome)
     except (ComputerError, ValueError, OSError) as exc:
         failure = exc
         if isinstance(exc, _GuardError):
             state = exc.state
-        if attempted and isinstance(exc, ComputerError) and exc.completed:
+        if run.attempted and isinstance(exc, ComputerError) and exc.completed:
             completed += 1
             stopped = members[completed]["action"] if completed < total else None
             state = None
-            attempted = False
+            run.attempted = False
 
     safety_failure = isinstance(failure, ComputerError) and failure.code in {*_REFUSAL_REASON, "not_allowed", "not_permitted"}
-    if completed and (failure is None or (attempted and not safety_failure)):
+    if completed and (failure is None or (run.attempted and not safety_failure)):
         state = None
         try:
             frame, state = await _capture_followup(registry, backend, args, bundle)
@@ -475,6 +507,8 @@ async def _batch(registry: ToolRegistry, backend: ComputerBackend, args: dict[st
     progress = {"batch_total": total, "batch_completed": completed}
     if stopped is not None:
         progress.update(stopped_index=completed, stopped_action=stopped)
+    if unavailable:
+        progress["settle_unavailable"] = True
     if settles:
         progress["settle"] = asdict(SettleOutcome(
             sum(item.elapsed_ms for item in settles), sum(item.samples for item in settles),
@@ -487,7 +521,7 @@ async def _batch(registry: ToolRegistry, backend: ComputerBackend, args: dict[st
         receipt += f"; {'screenshot withheld' if completed == total else 'failed'}: {_failure_message(failure)}"
         if completed:
             receipt += "; do not retry completed members"
-        if attempted:
+        if run.attempted:
             receipt += "; the stopped member may have partially run"
     if capture_failure is not None:
         receipt += f"; screenshot failed: {_failure_message(capture_failure)}"
@@ -495,7 +529,9 @@ async def _batch(registry: ToolRegistry, backend: ComputerBackend, args: dict[st
         receipt += "; no visible change for members " + ", ".join(map(str, unchanged))
     return _result(
         "batch", state=state, control=_control(capture_failure or failure),
-        content=[text_block(receipt), *(frame.content or []), *([text_block(_NO_VISIBLE_CHANGE)] if unchanged else [])],
+        content=[text_block(receipt), *(frame.content or []), *(
+            text_block(note) for enabled, note in ((unavailable, _SETTLE_UNAVAILABLE), (bool(unchanged), _NO_VISIBLE_CHANGE)) if enabled
+        )],
         structured={"computer": progress},
         screenshot=frame.screenshot, error=completed != total,
     )
@@ -548,8 +584,7 @@ async def _computer(registry: ToolRegistry, args: dict[str, Any]) -> StructuredT
     screenshot = False
     error = True
     diagnostic = None
-    outcome = None
-    completed = False
+    run = _InputRun()
     backend = registry.computer_backend
 
     try:
@@ -570,17 +605,11 @@ async def _computer(registry: ToolRegistry, args: dict[str, Any]) -> StructuredT
         state = await _guard(registry, backend)
         if prepare := _INPUT_ACTIONS.get(action):
             dispatch = prepare(registry, backend, args, state)
-            bundle = state.frontmost_bundle_id
-            token = await _baseline(registry, backend, action, bundle, split_key=bool(
+            await run.execute(registry, backend, action, state.frontmost_bundle_id, dispatch, split_key=bool(
                 action == "key" and (args.get("hold") or args.get("release"))
             ))
-            outcome = await dispatch()
-            completed = True
             state = None
-            if token is not None:
-                assert bundle is not None
-                outcome = await _settle_input(registry, backend, bundle, token)
-            handled, state = await _capture_followup(registry, backend, args, bundle if outcome is not None else None)
+            handled, state = await _capture_followup(registry, backend, args, run.capture_bundle)
         elif reader := _READ_ACTIONS.get(action):
             handled = await reader(registry, backend, args)
         else:
@@ -594,10 +623,10 @@ async def _computer(registry: ToolRegistry, args: dict[str, Any]) -> StructuredT
     except ComputerError as exc:
         if isinstance(exc, _GuardError):
             state = exc.state
-        elif exc.completed:
+        elif run.completed or exc.completed:
             state = None
         control = _control(exc)
-        completed = completed or exc.completed
+        completed = run.completed or exc.completed
         if exc.show_in_receipt:
             diagnostic = message = exc.message
         else:
@@ -610,9 +639,12 @@ async def _computer(registry: ToolRegistry, args: dict[str, Any]) -> StructuredT
     except (ValueError, OSError) as exc:
         content = [text_block(f"{action} failed: {exc}")]
 
-    if outcome is not None:
-        structured = {"computer": {"settle": asdict(outcome)}}
-        if action != "wait" and _unchanged(outcome):
+    if run.unavailable:
+        structured = {"computer": {"settle_unavailable": True}}
+        content.append(text_block(_SETTLE_UNAVAILABLE))
+    if run.outcome is not None:
+        structured = {"computer": {"settle": asdict(run.outcome)}}
+        if action != "wait" and _unchanged(run.outcome):
             content.append(text_block(_NO_VISIBLE_CHANGE))
     kill_switch_available = backend.kill_switch_available if backend is not None else None
     if kill_switch_available is False:

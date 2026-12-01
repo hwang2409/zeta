@@ -288,6 +288,44 @@ async def test_settle_evidence_renders_in_tui_and_serve(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("unavailable_at", ["fingerprint", "settle"])
+async def test_unverified_window_skips_settle_without_retrying_input(tmp_path: Path, unavailable_at: str) -> None:
+    ops = []
+
+    class UnverifiedBackend(FakeBackend):
+        async def fingerprint(self, bundle):
+            ops.append("fingerprint")
+            if unavailable_at == "fingerprint":
+                raise ComputerError("settle_unavailable", "settle unavailable")
+            return 1
+
+        async def settle(self, bundle, *, token=None, duration=0.75):
+            ops.append("settle")
+            raise ComputerError("settle_unavailable", "settle unavailable")
+
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty(), computer=ComputerUseConfig(
+        enabled=True, default_app_access="allow",
+    ))
+    backend = registry.computer_backend = UnverifiedBackend()
+    call = ToolCall("skip", "computer", {"action": "type", "text": "fixture"})
+    try:
+        result = await registry.execute(call)
+    finally:
+        await registry.close()
+
+    assert not result["isError"], "missing probe identity must not fail the input"
+    assert [action for action in backend.actions if action[0] != "state"] == [
+        ("type_text", "fixture"), ("screenshot", None),
+    ], "missing probe identity must neither skip nor retry the input or final capture"
+    assert ops == (["fingerprint"] if unavailable_at == "fingerprint" else ["fingerprint", "settle"])
+    assert result["content"][-1]["text"] == "settle unavailable"
+    assert "settle" not in result["structuredContent"]["computer"]
+    tui, wire = _receipt(call, result)
+    assert "settle unavailable" in tui
+    assert b'"settle_unavailable":true' in wire
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("missing,grant,granted", [
     ("screen_recording", "Screen & System Audio Recording", "Accessibility"),
     ("accessibility", "Accessibility", "Screen & System Audio Recording"),

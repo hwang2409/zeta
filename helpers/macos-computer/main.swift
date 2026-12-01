@@ -23,6 +23,7 @@ enum HelperError: Error {
     case staleElement
     case badRequest(String)
     case actionRefused(String)
+    case settleUnavailable
     case internalError(String)
 
     var code: String {
@@ -34,6 +35,7 @@ enum HelperError: Error {
         case .staleElement: return "stale_element"
         case .badRequest: return "bad_request"
         case .actionRefused: return "action_refused"
+        case .settleUnavailable: return "settle_unavailable"
         case .internalError: return "internal"
         }
     }
@@ -46,6 +48,7 @@ enum HelperError: Error {
         case .killed: return "kill switch engaged; restart the helper"
         case .staleElement: return "stale element id; take a fresh observation with observe"
         case .badRequest(let m), .actionRefused(let m): return m
+        case .settleUnavailable: return "settle unavailable"
         case .internalError(let m): return m
         }
     }

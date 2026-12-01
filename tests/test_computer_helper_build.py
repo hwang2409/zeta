@@ -57,6 +57,11 @@ def test_indicator_lifecycle_and_interruptible_steps_are_present() -> None:
     assert 'runInterruptibleSteps(Array(text)' in source
 
 
+def test_visual_probe_cannot_fall_back_to_the_display() -> None:
+    source = (HELPER_SOURCE.parent / "VisualSettle.swift").read_text()
+    assert "SCContentFilter(display:" not in source, "visual probes must not capture composite or fallback display pixels"
+
+
 def test_helper_builds_and_answers_hello() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         subprocess.run(

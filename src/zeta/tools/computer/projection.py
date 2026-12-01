@@ -42,6 +42,7 @@ class ComputerProjection(TypedDict):
     stopped_index: NotRequired[int]
     stopped_action: NotRequired[str]
     settle: NotRequired[SettleProjection]
+    settle_unavailable: NotRequired[bool]
 
 
 def _optional_text(value: object, limit: int) -> str | None:
@@ -117,12 +118,21 @@ def computer_state(
             index, stopped = state.get("stopped_index"), state.get("stopped_action")
             if type(index) is int and index == completed < total and isinstance(stopped, str) and stopped in BATCH_ACTIONS:
                 projected.update(stopped_index=index, stopped_action=stopped)
-    if not running and isinstance(settle := state.get("settle"), Mapping):
-        elapsed, samples = settle.get("elapsed_ms"), settle.get("samples")
-        changed, timed_out = settle.get("changed"), settle.get("timed_out")
-        limit = projected.get("batch_total", 1) if action == "batch" else 1
-        if (type(elapsed) is int and 0 <= elapsed <= MAX_WAIT_S * 1000 * limit
-                and type(samples) is int and 0 <= samples <= MAX_SETTLE_SAMPLES * limit
-                and type(changed) is bool and type(timed_out) is bool):
-            projected["settle"] = {"elapsed_ms": elapsed, "samples": samples, "changed": changed, "timed_out": timed_out}
+    if not running:
+        if settle := _settle_state(state.get("settle"), projected.get("batch_total", 1)):
+            projected["settle"] = settle
+        if state.get("settle_unavailable") is True:
+            projected["settle_unavailable"] = True
     return projected
+
+
+def _settle_state(raw: object, limit: int) -> SettleProjection | None:
+    if not isinstance(raw, Mapping):
+        return None
+    elapsed, samples = raw.get("elapsed_ms"), raw.get("samples")
+    changed, timed_out = raw.get("changed"), raw.get("timed_out")
+    if (type(elapsed) is int and 0 <= elapsed <= MAX_WAIT_S * 1000 * limit
+            and type(samples) is int and 0 <= samples <= MAX_SETTLE_SAMPLES * limit
+            and type(changed) is bool and type(timed_out) is bool):
+        return {"elapsed_ms": elapsed, "samples": samples, "changed": changed, "timed_out": timed_out}
+    return None
