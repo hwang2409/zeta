@@ -808,6 +808,39 @@ async def test_element_action_suppresses_followup_image_on_app_switch(tmp_path: 
     assert backend.actions.count(("press", element_id, None)) == 1
 
 
+@pytest.mark.parametrize(("arguments", "combos"), [
+    ({"action": "key", "text": "s", "modifiers": ["cmd"]}, ["cmd+s"]),
+    ({"action": "key", "text": "ARROWRIGHT", "modifiers": ["shift", "opt"]}, ["shift+opt+right"]),
+    ({"action": "batch", "actions": [
+        {"action": "key", "text": "a", "modifiers": ["cmd"]}, {"action": "key", "text": "shift+ArrowDown"},
+    ]}, ["cmd+a", "shift+down"]),
+])
+async def test_key_merges_modifiers_into_one_combo(tmp_path: Path, arguments: dict, combos: list[str]) -> None:
+    backend = FakeBackend()
+    async with _computer_registry(tmp_path, backend=backend) as registry:
+        registry.computer_geometry = ScreenGeometry(100, 100, 100, 100, 1, 0, 0)
+        result = await registry.execute(ToolCall("k", "computer", arguments))
+    assert result["isError"] is False, result["content"][0]["text"]
+    assert [op for op in _ops(backend) if op[0] == "key"] == [("key", combo) for combo in combos]
+
+
+@pytest.mark.parametrize(("member", "message"), [
+    ({"action": "key", "text": "s", "modifiers": ["hyper"]}, "unknown modifier"),
+    ({"action": "key", "text": "s", "modifiers": ["cmd", "cmd"]}, "duplicate modifier"),
+    ({"action": "key", "text": "cmd+s", "modifiers": ["CMD"]}, "duplicate modifier"),
+    ({"action": "key", "text": "shift", "modifiers": ["cmd"]}, "invalid key combo"),
+])
+@pytest.mark.parametrize("batch", [False, True])
+async def test_key_refuses_bad_modifiers_before_input(tmp_path: Path, member: dict, message: str, batch: bool) -> None:
+    backend = FakeBackend()
+    arguments = {"action": "batch", "actions": [{"action": "type", "text": "first"}, member]} if batch else member
+    async with _computer_registry(tmp_path, backend=backend) as registry:
+        registry.computer_geometry = ScreenGeometry(100, 100, 100, 100, 1, 0, 0)
+        result = await registry.execute(ToolCall("k", "computer", arguments))
+    assert _ops(backend) == []
+    assert result["isError"] and message in result["content"][0]["text"]
+
+
 @pytest.mark.parametrize("members", [
     None,
     [],
