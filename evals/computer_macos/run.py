@@ -233,11 +233,16 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
         nonlocal window_pending
         if not window_pending:
             return
-        await backend.close_window()
-        row["window_check"] = await backend.verify_windows()
-        window_pending = False
-        if row["window_check"] == "changed":
-            raise UnsafeDesktop("pre-existing app windows changed; stopping the suite")
+        try:
+            await backend.close_window()
+            row["window_check"] = await backend.verify_windows()
+            window_pending = False
+            if row["window_check"] == "changed":
+                raise UnsafeDesktop("pre-existing app windows changed; stopping the suite")
+        finally:
+            if changes := getattr(backend, "window_changes", None):
+                row["window_check"] = "changed"
+                row["window_changes"] = list(changes)
 
     async def reset_window():
         if setup is not None:

@@ -23,7 +23,6 @@ struct WindowIdentity: Equatable {
     let key: Key
     let bounds: CGRect
     let layer: Int
-    let owner: String
 
     init?(_ row: [String: Any]) {
         guard let pid = row[kCGWindowOwnerPID as String] as? pid_t,
@@ -34,7 +33,6 @@ struct WindowIdentity: Equatable {
         self.key = Key(pid: pid, id: id)
         self.bounds = rect
         self.layer = layer
-        self.owner = row[kCGWindowOwnerName as String] as? String ?? "unknown"
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
@@ -55,12 +53,29 @@ struct WindowIdentity: Equatable {
         windows.first { $0.key == key }
     }
 
-    static func snapshot(_ windows: [Self], pids: Set<pid_t>, excluding: Key? = nil) -> [Key: Self] {
+    static func snapshot(_ windows: [Self], pids: Set<pid_t>, excluding: Key? = nil,
+                         ownedPIDs: Set<pid_t> = []) -> [Key: Self] {
+        let userPIDs = pids.subtracting(ownedPIDs)
         var result: [Key: Self] = [:]
-        for window in windows where window.layer == 0 && pids.contains(window.key.pid) && window.key != excluding {
+        for window in windows where window.layer == 0 && userPIDs.contains(window.key.pid) && window.key != excluding {
             result[window.key] = window
         }
         return result
+    }
+
+    static func changes(from before: [Key: Self], to after: [Key: Self], bundle: String) -> [[String: Any]] {
+        Set(before.keys).union(after.keys).sorted { ($0.pid, $0.id) < ($1.pid, $1.id) }.compactMap { key in
+            let change: String
+            let window: Self
+            switch (before[key], after[key]) {
+            case (nil, let new?): change = "added"; window = new
+            case (let old?, nil): change = "removed"; window = old
+            case (let old?, let new?) where old != new: change = "bounds-changed"; window = new
+            default: return nil
+            }
+            return ["bundle_id": bundle, "pid": key.pid, "window_number": key.id,
+                    "layer": window.layer, "change": change]
+        }
     }
 
     static func isHit(_ claim: Key, pid: pid_t, window: Key?) -> Bool {
