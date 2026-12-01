@@ -1148,6 +1148,75 @@ def test_bare_and_scoped_rules_keep_deny_ask_allow_precedence() -> None:
     assert scoped_ask.decide(_capability("bash", {"command": "git status"})) is ALLOW
 
 
+@pytest.fixture
+async def bash_rule_registry(tmp_path: Path) -> AsyncIterator[ToolRegistry]:
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    try:
+        yield registry
+    finally:
+        await registry.close()
+
+
+@pytest.mark.parametrize(
+    ("arguments", "rule", "expected"),
+    [
+        ({"command": "git status -s"}, "bash(git status*)", ALLOW),
+        ({"command": "git status; printf marker | cat"}, "bash(git status*)", ASK),
+        ({"command": "git status && printf marker"}, "bash(git status*)", ASK),
+        ({"command": "git status$(printf marker)"}, "bash(git status*)", ASK),
+        ({"command": "git status${MODE}"}, "bash(git status*)", ASK),
+        ({"command": "git status || printf marker"}, "bash(git status*)", ASK),
+        ({"command": "git status &"}, "bash(git status*)", ASK),
+        ({"command": "git status`printf marker`"}, "bash(git status*)", ASK),
+        ({"command": "git status <(printf marker)"}, "bash(git status*)", ASK),
+        ({"command": "git status >(cat)"}, "bash(git status*)", ASK),
+        ({"command": "git status > status.txt"}, "bash(git status*)", ASK),
+        ({"command": "git status\nprintf marker"}, "bash", ASK),
+        ({"cmd": "git status | cat"}, "bash", ASK),
+    ],
+)
+def test_bash_allow_rules_only_match_simple_commands(
+    bash_rule_registry: ToolRegistry,
+    tmp_path: Path,
+    arguments: dict[str, object],
+    rule: str,
+    expected: ApprovalDecision,
+) -> None:
+    policy = ApprovalPolicy(always_allow={rule}, default=ASK)
+    capability = bash_rule_registry.resolve_call("bash", arguments)
+
+    assert (
+        policy.decide(capability),
+        policy.decide_for_child(capability, parent_cwd=tmp_path, child_cwd=tmp_path),
+    ) == (expected, expected)
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("/bin/echo marker", DENY),
+        ("printf prefix && echo marker", DENY),
+        ("printf prefix | /bin/echo marker", DENY),
+        ("printf prefix; /usr/bin/true", ASK),
+    ],
+)
+def test_bash_restrictive_rules_match_command_segments(
+    bash_rule_registry: ToolRegistry,
+    tmp_path: Path,
+    command: str,
+    expected: ApprovalDecision,
+) -> None:
+    policy = ApprovalPolicy(
+        always_deny={"bash(echo *)"}, always_ask={"bash(true)"}, default=ALLOW
+    )
+    capability = bash_rule_registry.resolve_call("bash", {"command": command})
+
+    assert (
+        policy.decide(capability),
+        policy.decide_for_child(capability, parent_cwd=tmp_path, child_cwd=tmp_path),
+    ) == (expected, expected)
+
+
 def test_bare_rules_still_match_any_arguments() -> None:
     policy = _scoped_policy(
         always_allow={"read"}, always_deny={"write"}, always_ask={"edit"}

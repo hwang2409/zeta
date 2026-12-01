@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import fnmatch
 import os
+import re
 import stat
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -24,6 +25,23 @@ from .store import ConversationStore
 
 PRECEDENCE = ("deny", "ask", "allow", "default")
 PENDING_APPROVAL_LIMIT = 64
+
+_BASH_ALLOW_BLOCKED_CHARS = frozenset(";&|`$<>\n()\\")
+_BASH_COMMAND_SEPARATORS = re.compile(r"[;&|\n`()]+")
+
+
+def _bash_restrictive_subjects(command: str) -> Iterable[str]:
+    yield command
+    # shortcut: scan separators without interpreting quotes until slice 1b parses shell.
+    for part in _BASH_COMMAND_SEPARATORS.split(command):
+        segment = part.strip(" \t")
+        if not segment:
+            continue
+        yield segment
+        argv0 = re.split(r"[ \t]", segment, maxsplit=1)[0]
+        _, slash, name = argv0.rpartition("/")
+        if slash and name:
+            yield name + segment[len(argv0):]
 
 
 def child_instance_in_subtree(candidate: str, root: str) -> bool:
@@ -746,6 +764,27 @@ class ApprovalPolicy(ApprovalAbortPolicy):
     ) -> bool:
         """Report whether one rule tier matches resolved authorization facts."""
 
+        if not rules:
+            return False
+        value = capability.subject_value
+        bash = capability.tool == "bash"
+        if bash:
+            command = value
+            if not isinstance(command, str) or not command:
+                # Inspect legacy `cmd` for a bare allow without widening scoped rules.
+                command = capability.arguments.get("cmd")
+                if isinstance(command, str) and command:
+                    value = None
+            if not unreadable and (
+                not isinstance(command, str)
+                or not _BASH_ALLOW_BLOCKED_CHARS.isdisjoint(command)
+            ):
+                return False
+        subjects: tuple[str, ...] = ()
+        if isinstance(value, str):
+            subjects = (
+                tuple(_bash_restrictive_subjects(value)) if bash and unreadable else (value,)
+            )
         for rule in rules:
             if rule.tool != capability.tool or (
                 rule.action is not None and rule.action != capability.action
@@ -753,12 +792,9 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 continue
             if rule.pattern is None:
                 return True
-            value = capability.subject_value
-            if not isinstance(value, str):
-                if unreadable:
-                    return True
-                continue
-            if fnmatch.fnmatchcase(value, rule.pattern):
+            if not subjects and unreadable:
+                return True
+            if any(fnmatch.fnmatchcase(subject, rule.pattern) for subject in subjects):
                 return True
         return False
 
