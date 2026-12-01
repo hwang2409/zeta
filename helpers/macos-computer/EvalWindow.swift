@@ -112,6 +112,11 @@ final class EvalWindow {
                     throw refused("fixture process changed during claim")
                 }
                 self.owner?.windows.insert(identity.key)
+                if bundleID == browser && windows.count == 1 {
+                    // Chrome's fresh disposable profile also creates WindowServer surfaces without AX windows.
+                    // Freeze this set at the first successful claim; never adopt later windows.
+                    self.owner?.windows.formUnion(metadata.lazy.filter { $0.key.pid == owner.pid && $0.layer == 0 }.map(\.key))
+                }
             }
             claimed = window
             ownedKey = identity.key
