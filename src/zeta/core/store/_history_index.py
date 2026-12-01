@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import sqlite3
-import stat
 import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -16,9 +15,8 @@ from typing import TYPE_CHECKING
 
 from ...agent.receipt import encode_json
 from ...protocol.types import ToolCall
-from .. import history_status
+from .. import history_status, session_files
 from ..checkpoints import ConversationEntry
-from ..session_files import SessionError, open_session_file
 from ..transcript_recovery import recovery_status
 from . import _row_history
 
@@ -127,31 +125,21 @@ class HistoryIndex:
         if (named.st_dev, named.st_ino) != (pinned.st_dev, pinned.st_ino):
             raise HistoryIndexUnavailableError("session directory identity changed")
 
-    def _exists(self) -> bool:
-        try:
-            info = os.stat(self._NAME, dir_fd=self._directory_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            return False
-        return stat.S_ISREG(info.st_mode)
-
     def _connection(self, *, write: bool) -> sqlite3.Connection:
         if sqlite3.threadsafety != 3:
             raise HistoryIndexThreadSafetyError(sqlite3.threadsafety)
         self._check_directory()
         read_only = self._observer or not write
-        if (self._observer and write) or (read_only and not self._exists()):
+        if (self._observer and write) or (
+            read_only and not session_files.regular_file_exists(self._directory_fd, self._NAME)
+        ):
             raise HistoryIndexUnavailableError("observer index is unavailable")
         if not self._observer:
             # Warm reopen can read the index without ever making a write connection.
-            flags = os.O_RDONLY if read_only else os.O_RDWR | os.O_CREAT
             try:
-                fd = open_session_file(self._directory_fd, self._NAME, flags)
-            except SessionError as exc:
+                session_files.ensure_private_file(self._directory_fd, self._NAME, read_only=read_only)
+            except session_files.SessionError as exc:
                 raise HistoryIndexUnavailableError("invalid history index file") from exc
-            try:
-                os.fchmod(fd, 0o600)
-            finally:
-                os.close(fd)
         uri = f"file:{self.path}?mode=ro" if read_only else str(self.path)
         connection = sqlite3.connect(
             uri,
@@ -727,7 +715,7 @@ class HistoryIndex:
         with self._lock:
             self._check_open()
             if self._observer:
-                self._available = self._exists()
+                self._available = session_files.regular_file_exists(self._directory_fd, self._NAME)
                 return
             refs = tuple(row_refs)
             def rows() -> Iterable[object]:
