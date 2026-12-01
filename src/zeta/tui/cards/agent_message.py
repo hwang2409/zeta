@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -19,13 +18,12 @@ from ...agent.receipt import (
     split_killed_task_notice,
     terminal_state,
 )
+from ...core.child_questions import answer_question_id, reply_prefix
 from ...protocol.types import StreamEvent, ToolCall
 from .. import theme
 from .agent import AGENT_TOOL_NAME
 from .base import render_tool_output, safe_text, tool_panel
 from .shared import MAX_CARD_LINES, MAX_TOOL_SCAN_BYTES, scan_tool_output
-
-_ANSWER_RE = re.compile(r"^Re\s+([^:]+):", re.IGNORECASE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,12 +139,9 @@ def short_agent_handle(handle: str) -> str:
     return handle[separator:] if separator >= 0 else handle
 
 
-def answer_question_id(message: str) -> str | None:
-    match = _ANSWER_RE.match(message)
-    if match is None:
-        return None
-    question_id = match.group(1).strip()
-    if len(question_id) <= 12:
+def short_answer_id(message: str) -> str | None:
+    question_id = answer_question_id(message)
+    if question_id is None or len(question_id) <= 12:
         return question_id
     return question_id[:8]
 
@@ -225,7 +220,7 @@ def agent_send_tail_lines(
         "→",
         identities.resolve(handle),
         state=state,
-        answer_to=answer_question_id(message),
+        answer_to=short_answer_id(message),
     ).plain
     lines = (header, *(message.splitlines() or [""]))
     if is_error and isinstance(content, str) and content:
@@ -257,7 +252,7 @@ def _render_agent_send(
             "→",
             identities.resolve(handle),
             state=state,
-            answer_to=answer_question_id(message),
+            answer_to=short_answer_id(message),
         ),
         body=message,
         result=result.content if result is not None and result.is_error else None,
@@ -577,7 +572,7 @@ def _render_child_question(
         agent_header("ask", "←", identity, state="pending"),
         body=question,
         options=options,
-        result=f"question {question_id}",
+        result=f'Start the agent_send message with "{reply_prefix(question_id)}".',
         state="pending",
     )
 
