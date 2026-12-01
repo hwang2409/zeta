@@ -16,6 +16,7 @@ from pathlib import Path
 from types import MappingProxyType, TracebackType
 from typing import Any
 
+from .._unix_permissions import prepare_socket_directory
 from ..config.settings import load_settings
 from ..core.session import SessionError
 from ..locking import socket_lock
@@ -125,7 +126,7 @@ class _UnixSocketListener:
         path: Path,
         accept: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]],
     ) -> _UnixSocketListener:
-        cls._prepare_parent(path)
+        await asyncio.to_thread(prepare_socket_directory, path.parent)
         lock_fd = os.open(
             f"{path}.lock",
             os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW,
@@ -144,10 +145,10 @@ class _UnixSocketListener:
                 unix_socket.bind(str(path))
                 socket_stat = path.lstat()
                 identity = (socket_stat.st_dev, socket_stat.st_ino)
+                os.chmod(path, 0o600)
                 server = await asyncio.start_unix_server(
                     accept, sock=unix_socket, limit=MAX_FRAME_BYTES + 1
                 )
-                os.chmod(path, 0o600)
                 return cls(path, server, lock_fd, identity)
             except BaseException:
                 unix_socket.close()
@@ -165,16 +166,6 @@ class _UnixSocketListener:
             self._unlink_if_owned(self.path, self._identity)
         finally:
             os.close(self._lock_fd)
-
-    @staticmethod
-    def _prepare_parent(path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        try:
-            parent_stat = path.parent.stat()
-            if parent_stat.st_uid == os.getuid():
-                os.chmod(path.parent, 0o700)
-        except OSError:
-            pass
 
     @classmethod
     def _prepare_path(cls, path: Path) -> None:
@@ -525,6 +516,9 @@ class ZetaServer:
         return str(self.socket_path)
 
     async def start(self) -> None:
+        if self.port is None and self._prebound_socket is None:
+            # Account migration can chmod ZETA_HOME; prove privacy before that side effect.
+            await asyncio.to_thread(prepare_socket_directory, self.socket_path.parent)
         if not self._borrowed and not self.telemetry.enabled():
             try:
                 self.telemetry = await asyncio.to_thread(

@@ -383,7 +383,9 @@ def build_parser() -> argparse.ArgumentParser:
     serve_parser = commands.add_parser(
         "serve", help="serve zeta to a local controller and observers"
     )
-    serve_parser.add_argument("--socket", dest="socket_path", help="Unix socket path")
+    serve_parser.add_argument(
+        "--socket", dest="socket_path", help="Unix socket path protected by a private owner-only directory"
+    )
     serve_parser.add_argument(
         "--port", type=int,
         help="listen on localhost TCP instead of a Unix socket; token in $ZETA_HOME/run/serve.tcp.<port>.json",
