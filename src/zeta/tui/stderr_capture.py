@@ -159,6 +159,8 @@ def restore_stderr_for_cli() -> None:
 def run_tui_session(
     app: Any, args: Any, run_tui: Any, owner: Any | None = None
 ) -> tuple[bool, bool]:
+    from ..accounts.store import finish_credential_work
+
     async def run() -> tuple[bool, bool]:
         from ..runtime.update_notice import start_tui_update_notice
 
@@ -178,7 +180,7 @@ def run_tui_session(
             # prompt_toolkit temporarily proxies stderr to the terminal; incidental
             # diagnostics must keep using the already redirected descriptor.
             sys.stderr = sys.__stderr__
-            return asyncio.run(run())
+            return asyncio.run(finish_credential_work(run()))
     finally:
         storage_format.NOTICE_SINK = sink
 

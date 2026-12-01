@@ -15,8 +15,9 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from ..accounts.store import credential_shutdown
 from ..config.settings import load_settings
-from ..core.session import SessionError
+from ..core.session import SessionError, account_home
 from ..core.store import ConversationIntegrityError, TranscriptLoadError
 from ..core.transcript_recovery.runtime import TranscriptRepairRequiresUpgrade
 from ..locking import socket_lock
@@ -638,8 +639,12 @@ class ZetaServer:
         await drain(releases)
         await attempt(self.account_operations.drain())
 
-        # The record owner waits for setup and transferred read completions.
-        await attempt(self.controllers.close(records, approval_settlement_timeout))
+        async def close_controllers() -> None:
+            async with credential_shutdown(account_home(self.home)):
+                # The record owner waits for setup and transferred read completions.
+                await self.controllers.close(records, approval_settlement_timeout)
+
+        await attempt(close_controllers())
         if registry is not None:
             for client in clients:
                 await attempt(registry.flush(client))

@@ -30,7 +30,7 @@ from ...accounts.login import (
     login_named_account,
     no_accounts_message,
 )
-from ...accounts.store import rename_account_command
+from ...accounts.store import finish_credential_work, rename_account_command
 from ...config.settings import load_settings
 from ...core.approval import ApprovalDecision
 from ...core.commands.plan_commands import run_implement_command, run_plan_command
@@ -444,7 +444,9 @@ class SlashHandlerMixin:
             try:
                 refreshed = await asyncio.to_thread(
                     lambda: asyncio.run(
-                        AccountUsage(self.loop.account_context.store).refresh_stale()
+                        finish_credential_work(
+                            AccountUsage(self.loop.account_context.store).refresh_stale()
+                        )
                     )
                 )
             except (AccountError, OSError, RuntimeError, ValueError):

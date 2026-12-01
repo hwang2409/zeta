@@ -1935,20 +1935,15 @@ def test_bootstrap_refresh_runs_without_the_registry_lock(
 
     async def refresh(*_args) -> OAuthTokens:
         refresh_started.set()
-        await asyncio.to_thread(release_refresh.wait)
+        assert await asyncio.to_thread(release_refresh.wait, 10)
         return refreshed
 
     monkeypatch.setattr(credential, "refresh", refresh)
 
     def resolve() -> None:
         try:
-
-            async def access() -> None:
-                assert (
-                    await credential.access_token() == refreshed.access_token
-                )
-
-            asyncio.run(access())
+            token = asyncio.run(asyncio.wait_for(credential.access_token(), 10))
+            assert token == refreshed.access_token
         except Exception as exc:  # noqa: BLE001 - report thread failures in test
             failures.append(exc)
         finally:
@@ -1965,19 +1960,21 @@ def test_bootstrap_refresh_runs_without_the_registry_lock(
             operations_done.set()
 
     refresh_thread = threading.Thread(target=resolve)
-    refresh_thread.start()
-    assert refresh_started.wait(timeout=5)
     registry_thread = threading.Thread(target=mutate_registry)
-    registry_thread.start()
+    refresh_thread.start()
     try:
-        assert operations_done.wait(timeout=1), (
+        assert refresh_started.wait(timeout=10)
+        registry_thread.start()
+        assert operations_done.wait(timeout=10), (
             "registry remained locked during refresh"
         )
     finally:
         release_refresh.set()
-        refresh_thread.join(timeout=5)
-        registry_thread.join(timeout=5)
+        refresh_thread.join(timeout=10)
+        if registry_thread.ident is not None:
+            registry_thread.join(timeout=10)
     assert refresh_done.is_set()
+    assert not registry_thread.is_alive()
     assert not failures
     assert AccountStore(tmp_path).default("codex") == AccountId("codex", "another")
 
@@ -2075,7 +2072,7 @@ def test_refresh_racing_replacement_login_keeps_replacement(
 
     async def refresh(_refresh_token: str, _client: httpx.AsyncClient) -> OAuthTokens:
         refresh_started.set()
-        await asyncio.to_thread(release_refresh.wait)
+        assert await asyncio.to_thread(release_refresh.wait, 10)
         return stale
 
     monkeypatch.setattr(credential, "refresh", refresh)
@@ -2086,17 +2083,21 @@ def test_refresh_racing_replacement_login_keeps_replacement(
         replacement_done.set()
 
     async def race() -> None:
-        refresh_task = asyncio.create_task(credential.access_token())
-        await asyncio.to_thread(refresh_started.wait)
         replacement_thread = threading.Thread(target=replace_login)
-        replacement_thread.start()
-        await asyncio.to_thread(replacement_started.wait)
-        # Old code publishes replacement while refresh is paused. The shared
-        # lifecycle lock makes replacement wait until refresh publishes.
-        await asyncio.to_thread(replacement_done.wait, 0.2)
-        release_refresh.set()
-        await asyncio.wait_for(refresh_task, 10)
-        replacement_thread.join(timeout=5)
+        refresh_task = asyncio.create_task(credential.access_token())
+        try:
+            assert await asyncio.to_thread(refresh_started.wait, 10)
+            replacement_thread.start()
+            assert await asyncio.to_thread(replacement_started.wait, 10)
+            # The lifecycle lock makes replacement wait until refresh publishes.
+            await asyncio.to_thread(replacement_done.wait, 0.2)
+        finally:
+            release_refresh.set()
+            try:
+                await asyncio.wait_for(refresh_task, 10)
+            finally:
+                if replacement_thread.ident is not None:
+                    replacement_thread.join(timeout=10)
         assert not replacement_thread.is_alive()
 
     asyncio.run(race())

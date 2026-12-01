@@ -13,7 +13,8 @@ import os
 import stat
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections import Counter
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import (
     AbstractContextManager,
     ExitStack,
@@ -763,6 +764,48 @@ class _CredentialDriver(Protocol):
 # processes still serialize reads and writes through the lifecycle file lock.
 _token_tasks: dict[tuple[asyncio.AbstractEventLoop, Path], asyncio.Task[tuple[str, bool]]] = {}
 
+_token_shutdowns: Counter[tuple[asyncio.AbstractEventLoop, Path | None]] = Counter()
+
+
+@asynccontextmanager
+async def credential_shutdown(home: Path | None = None) -> AsyncIterator[None]:
+    """Freeze this loop's admissions and join owners without cancelling them.
+
+    With a home, other homes on an embedded runtime can keep refreshing.
+    Each owner still has its own lock wait and OAuth request timeout.
+    """
+    loop = asyncio.get_running_loop()
+    root = home.absolute() if home is not None else None
+    scope = (loop, root)
+    _token_shutdowns[scope] += 1
+    try:
+        pending = {
+            task for (owner_loop, path), task in tuple(_token_tasks.items())
+            if owner_loop is loop and (root is None or path.is_relative_to(root))
+        }
+        cancelled: asyncio.CancelledError | None = None
+        while pending:
+            try:
+                _, pending = await asyncio.wait(pending)
+            except asyncio.CancelledError as exc:
+                cancelled = cancelled or exc
+        if cancelled is not None:
+            raise cancelled
+        yield
+    finally:
+        _token_shutdowns[scope] -= 1
+        if not _token_shutdowns[scope]:
+            del _token_shutdowns[scope]
+
+
+async def finish_credential_work[T](work: Awaitable[T]) -> T:
+    """Join credential owners before an asyncio.run entry point returns."""
+    try:
+        return await work
+    finally:
+        async with credential_shutdown():
+            pass
+
 
 def _token_task_done(
     key: tuple[asyncio.AbstractEventLoop, Path], task: asyncio.Task[tuple[str, bool]]
@@ -771,7 +814,7 @@ def _token_task_done(
         del _token_tasks[key]
     if not task.cancelled() and (error := task.exception()) is not None:
         # Error text and tracebacks can carry credential material from a driver.
-        logger.debug("account credential operation failed (%s)", type(error).__name__)
+        logger.warning("account credential operation failed (%s)", type(error).__name__)
 
 
 class AccountCredentials:
@@ -860,8 +903,11 @@ class AccountCredentials:
         refresh: bool = False,
         existing: bool = False,
     ) -> str:
-        key = (asyncio.get_running_loop(), self.path.absolute())
+        loop = asyncio.get_running_loop()
+        key = (loop, self.path.absolute())
         while True:
+            if _token_shutdowns[loop, None] or _token_shutdowns[loop, self.store.home.absolute()]:
+                raise RuntimeError("account credential operations are closing")
             task = _token_tasks.get(key)
             if task is None or task.done():
                 # The owner acquires the guard itself: even cancellation while

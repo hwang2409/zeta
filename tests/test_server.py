@@ -438,6 +438,53 @@ async def test_canceled_write_ignoring_abort_and_cancel_is_bounded(
 
 
 @pytest.mark.asyncio
+async def test_server_close_publishes_inflight_credential_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = ZetaServer(home=tmp_path, port=0, provider="codex")
+    credential = named_account_credentials(tmp_path, "codex")
+    credential.save(OAuthTokens("old-access", "old-refresh", 1.0))
+    rotated = OAuthTokens("new-access", "rotated-refresh", 4_000_000_000)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def refresh(_token: str, _client: httpx.AsyncClient) -> OAuthTokens:
+        started.set()
+        await await_or_fail(release.wait(), what="release refresh response")
+        return rotated
+
+    async def close_and_read() -> str:
+        await server.close()
+        # Read without taking the lifecycle lock: that would itself wait for
+        # the refresh and mask a close that returned before publication.
+        return json.loads(credential.path.read_text())["refresh_token"]
+
+    monkeypatch.setattr(credential, "refresh", refresh)
+    caller = asyncio.create_task(credential.access_token(httpx.AsyncClient))
+    closing: asyncio.Task[str] | None = None
+    try:
+        await await_or_fail(started.wait(), what="refresh request started")
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await await_or_fail(caller, what="cancel refresh caller")
+        closing = asyncio.create_task(close_and_read())
+        # Inject a late provider response, not a deadline on close.
+        await asyncio.wait((closing,), timeout=0.05)
+        release.set()
+        stored_at_close = await await_or_fail(closing, what="server close")
+        assert stored_at_close == rotated.refresh_token
+    finally:
+        release.set()
+        caller.cancel()
+        await await_or_fail(asyncio.gather(caller, return_exceptions=True), what="caller cleanup")
+        if closing is None:
+            await await_or_fail(server.close(), what="server cleanup")
+        else:
+            await await_or_fail(asyncio.gather(closing, return_exceptions=True), what="close cleanup")
+        await await_or_fail(asyncio.to_thread(credential.read), what="refresh cleanup")
+
+
+@pytest.mark.asyncio
 async def test_server_close_owns_cancellation_resistant_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

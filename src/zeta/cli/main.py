@@ -792,6 +792,7 @@ def _print_account_statuses(
 
 def _run_accounts_action(store: AccountStore, args: argparse.Namespace) -> int:
     from ..accounts import AccountError, AccountUsage
+    from ..accounts.store import finish_credential_work
 
     if args.action == "default":
         if not args.account:
@@ -805,7 +806,7 @@ def _run_accounts_action(store: AccountStore, args: argparse.Namespace) -> int:
         print(store.logout(account, sessions_root=env_home() / "sessions"))
         return 0
     if args.action == "refresh":
-        asyncio.run(AccountUsage(store).refresh_stale())
+        asyncio.run(finish_credential_work(AccountUsage(store).refresh_stale()))
         _print_accounts(store, as_json=args.json)
         return 0
     if args.action == "rename":
@@ -819,7 +820,7 @@ def _run_accounts_action(store: AccountStore, args: argparse.Namespace) -> int:
         if provider not in {None, "anthropic", "codex"}:
             raise AccountError("status provider must be anthropic or codex")
         statuses, all_ok = asyncio.run(
-            _account_statuses(store, provider, refresh=args.status_refresh)
+            finish_credential_work(_account_statuses(store, provider, refresh=args.status_refresh))
         )
         _print_account_statuses(statuses, provider, as_json=args.json)
         return 0 if all_ok else 1

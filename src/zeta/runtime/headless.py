@@ -83,6 +83,8 @@ def run_headless(args: argparse.Namespace, prompt: str) -> int:
         print(f"zeta: {exc}", file=sys.stderr)
         return 1
 
+    from ..accounts.store import credential_shutdown
+
     async def _run() -> int:
         try:
             if app.ephemeral_root is not None:
@@ -134,7 +136,8 @@ def run_headless(args: argparse.Namespace, prompt: str) -> int:
                 stderr=sys.stderr,
             )
         finally:
-            await app.close()
+            async with credential_shutdown():
+                await app.close()
 
     try:
         return asyncio.run(_run())
