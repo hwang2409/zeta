@@ -43,11 +43,7 @@ from ..core.slash import (
     build_slash_status,
     create_slash_registry,
 )
-from ..protocol.types import (
-    Message,
-    StreamEvent,
-    StreamEventType,
-)
+from ..protocol.types import Message
 from ..runtime.foreground_events import ForegroundEventPublisher
 from ..runtime.loop import AgentLoop
 from ..runtime.loop.persistence import DraftPersistence
@@ -83,6 +79,7 @@ from .models import MODEL_CATALOGS
 from .models import load_model_catalog as _load_model_catalog
 from .overlay import OverlayControl
 from .paste_runtime import PasteRuntime
+from .root_notices import RootNoticeRows
 from .runtime.overlay_opener import OverlayOpenerMixin
 from .runtime.prompt import PromptRuntimeMixin
 from .runtime.stream import StreamEventMixin
@@ -300,7 +297,6 @@ class TUIApp(
         self._finder_return: tuple[bool, Any, tuple[str, ...]] | None = None
         self._history_marker_tasks: set[asyncio.Task[None]] = set()
         self._rendering_history = False
-        self._parked_root_rows: list[tuple[RenderableType, str | None, bool]] = []
         self._live_sequence = 0
         self._live_entry_id: str | None = None
         self._live_unit_ordinal = 0
@@ -387,6 +383,7 @@ class TUIApp(
         self._status_restore_text = ""
         self._status_restore_cursor = 0
         self._agent_navigation = AgentNavigation(self.loop.store, history_pager)
+        self._root_notices = RootNoticeRows(app)
         self._agent_navigation._main_transcript_widget = self._transcript
         self._agent_navigation._on_view_change = lambda: app._viewed_session_changed()
         self._agent_navigation.transcript_control.configure_history(
@@ -1262,29 +1259,6 @@ class TUIApp(
                 self.console.print(
                     Padding(renderable, (0, CONTENT_MARGIN, 0, CONTENT_MARGIN))
                 )
-
-    def _print_root_event_row(
-        self,
-        renderable: RenderableType | None,
-        event: StreamEvent,
-        *,
-        blank_before: bool = False,
-    ) -> None:
-        if renderable is None:
-            return
-        if self._agent_navigation.child_view_active:
-            notification_id = (
-                event.data.get("notification_id")
-                if event.type is StreamEventType.AGENT_NOTIFICATION
-                else None
-            )
-            self._parked_root_rows.append((
-                renderable,
-                notification_id if isinstance(notification_id, str) else None,
-                blank_before,
-            ))
-            return
-        self._print_unit(renderable, blank_before=blank_before)
 
     def _print_unit(
         self, renderable: RenderableType | None, *, blank_before: bool = False
