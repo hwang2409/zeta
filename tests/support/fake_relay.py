@@ -59,7 +59,7 @@ class _Join:
 class _Message:
     cursor: int
     recipient: tuple[str, str, str]
-    sender: tuple[str, str, str]
+    sender: tuple[str, str]
     request: dict
     data: dict
     expires: float
@@ -204,9 +204,10 @@ class FakeRelay:
         request = {field: data.get(field) for field in ("id", "to", "kind", "title", "body", "in_reply_to")}
         message_id = request["id"]
         now = self.clock()
+        sender = (join.address, join.session_id)
         old = self._messages.get(message_id)
         if old is not None and now < old.expires:
-            if old.sender != join.key or old.request != request:
+            if old.sender != sender or old.request != request:
                 return _error(409, "id_conflict")
             return httpx.Response(200, json={"id": message_id, "expires_at": _timestamp(old.expires)})
         recipient = next((j for j in self._joins.values() if j.address == request["to"] and self._live(j)), None)
@@ -218,7 +219,7 @@ class FakeRelay:
             "created_at": _timestamp(now), "expires_at": _timestamp(expires),
         }
         self._cursor += 1
-        self._messages[message_id] = _Message(self._cursor, recipient.key, join.key, request, payload, expires)
+        self._messages[message_id] = _Message(self._cursor, recipient.key, sender, request, payload, expires)
         if recipient.stream:
             recipient.stream.wake.set()
         return httpx.Response(201, json={"id": message_id, "expires_at": payload["expires_at"]})

@@ -1,5 +1,6 @@
 """Exercise the runner contract, including reconnect framing and auth redaction."""
 import asyncio
+import json
 import secrets
 import traceback
 from contextlib import aclosing
@@ -94,6 +95,23 @@ async def test_send_idempotency_recipient_presence_and_wire_limit():
 
 
 @pytest.mark.asyncio
+async def test_identical_retry_after_slug_rebind_returns_original_expiry():
+    fake = FakeRelay()
+    original = await _enroll(fake)
+    args = (MESSAGE_ID, "runner/project/sender", "info", "title", "body")
+    async with RelayClient(original, transport=fake.transport) as client:
+        sender = await client.join("project", SESSION, "sender")
+        accepted = await client.send(sender, *args)
+    fake.revoke(original.machine_id)
+    rebound = await _enroll(fake)
+    assert rebound.machine_id != original.machine_id
+    async with RelayClient(rebound, transport=fake.transport) as client:
+        sender = await client.join("project", SESSION, "sender")
+        retry = await client.send(sender, *args)
+    assert not retry.created and retry.id == accepted.id and retry.expires_at == accepted.expires_at
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("changes", "status"), [
     ({"id": "g" * 32}, 422), ({"in_reply_to": "?"}, 422), ({"kind": "task"}, 422),
     ({"title": ""}, 422), ({"title": "é" * 201}, 422), ({"title": "\ud800"}, 422),
@@ -152,6 +170,33 @@ async def test_stream_heartbeat_cursor_replay_and_cumulative_ack():
                 fake.close_stream(address=recipient.address)
             assert replay.result() is None
             assert await client.ack(replacement, 0) == cursor
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("id_line", "separator"), [
+    (b"id: 1", b"\r\n"),
+    (b"id:1", b"\n"),
+], ids=["crlf", "no-space-after-id-colon"])
+async def test_stream_accepts_sse_framing_variants(id_line, separator):
+    fake = FakeRelay()
+    async with RelayClient(await _enroll(fake), transport=fake.transport) as client:
+        join = await client.join("project", SESSION, "receiver")
+        message = {
+            "id": MESSAGE_ID, "from": join.address, "from_session_id": SESSION,
+            "to": join.address, "to_session_id": SESSION, "kind": "info", "title": "notice", "body": "",
+            "in_reply_to": None, "created_at": "2026-01-01T00:00:00Z", "expires_at": "2026-01-02T00:00:00Z",
+        }
+        frame = separator.join((
+            id_line, b": an inline comment", b"event: message", b"data: " + json.dumps(message).encode(), b"", b"",
+        ))
+        async with (
+            asyncio.timeout(10), aclosing(client.stream(join)) as stream, asyncio.TaskGroup() as tasks,
+        ):
+            first = tasks.create_task(anext(stream))
+            await asyncio.wait_for(fake.stream_opened.wait(), 10)
+            fake.inject_frame(frame)
+        cursor, received = first.result()
+        assert (cursor, received.id) == (1, MESSAGE_ID)
 
 
 @pytest.mark.asyncio
