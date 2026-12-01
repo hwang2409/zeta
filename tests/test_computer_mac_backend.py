@@ -213,7 +213,7 @@ class _RefusingBackend:
     async def screenshot(self, display: int | None = None) -> ScreenFrame:
         raise AssertionError("not called")
 
-    async def click(self, x: int, y: int, button: Button, count: int) -> None:
+    async def click(self, x: int, y: int, button: Button, count: int, modifiers: tuple[str, ...] = ()) -> None:
         raise ComputerError("locked", "screen is locked")
 
     async def state(self) -> ScreenState:
