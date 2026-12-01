@@ -773,11 +773,16 @@ def build_key_bindings(
 
     @Condition
     def slash_popup_open() -> bool:
-        state = get_app().current_buffer.complete_state
+        app = get_app()
+        state = app.current_buffer.complete_state
         if state is None or not state.completions:
             return False
         prefix = state.original_document.text_before_cursor
-        return prefix.startswith("/") and not any(char.isspace() for char in prefix)
+        return (
+            prefix.startswith("/")
+            and not any(char.isspace() for char in prefix)
+            and not app.key_processor.input_queue
+        )
 
     @bindings.add(
         Keys.Escape,

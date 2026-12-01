@@ -12601,13 +12601,21 @@ async def test_full_screen_emacs_escape_dismisses_only_slash_popup(tmp_path: Pat
             assert any(item.display_text == "/status" for item in buffer.complete_state.completions)
             before = buffer.document
 
-            escape_processed = asyncio.Event()
-            session.app.key_processor.after_key_press += lambda _: escape_processed.set()
+            key_processed = asyncio.Event()
+            session.app.key_processor.after_key_press += lambda _: key_processed.set()
             pipe.send_text("\x1b")
-            await await_or_fail(escape_processed.wait(), what="composer Esc key")
+            await await_or_fail(key_processed.wait(), what="composer Esc key")
 
             assert buffer.complete_state is None, "Esc should close the slash popup"
             assert buffer.document == before
+
+            pipe.send_text("sta")
+            await wait_until(lambda: buffer.text == "/sta" and buffer.complete_state is not None)
+            key_processed.clear()
+            pipe.send_text("\x1bb")
+            await await_or_fail(key_processed.wait(), what="composer Alt+b chord")
+            assert buffer.text == "/sta", "Alt+b should move the cursor, not insert b"
+            assert buffer.cursor_position == 1
 
 
 @pytest.mark.asyncio
