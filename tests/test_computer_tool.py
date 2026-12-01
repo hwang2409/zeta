@@ -37,7 +37,11 @@ from zeta.tools.computer.backend import (
     SettleOutcome,
 )
 from zeta.tools.computer.fake import FakeBackend
-from zeta.tools.computer.observation import describe_text
+from zeta.tools.computer.observation import (
+    describe_snapshot,
+    describe_text,
+    valid_element_id,
+)
 from zeta.tools.computer.scaling import ScreenGeometry
 
 
@@ -730,6 +734,59 @@ async def test_observe_does_not_disclose_snapshot_when_guard_refuses(tmp_path: P
     assert not any(op[0] == "screenshot" for op in backend.actions)
     if guard in {"not_allowed", "secure_input", "locked"}:
         assert backend.actions == [("state",)]
+
+
+@pytest.mark.asyncio
+async def test_observe_renders_table_rows_with_one_pressable_id_per_cell(tmp_path: Path) -> None:
+    header = {"id": "", "role": "AXRow", "cells": [{"text": "Select"}, {"role": "AXButton", "label": "Units"}]}
+    row = {"id": "", "role": "AXRow", "cells": [
+        {"role": "AXCheckBox", "label": "Select R07", "value": "0", "bounds": [10, 20, 10, 10]},
+        {"text": "R07\nWest | " + "x" * 60},
+        {"role": "AXTextField", "subrole": "AXSecureTextField", "value": "secret-cell", "text": "secret-text"},
+        {},
+    ]}
+    backend = FakeBackend(snapshot=AccessibilitySnapshot([header, row, {"id": "", "role": "AXButton", "label": "Submit"}]))
+    async with _computer_registry(tmp_path, backend=backend) as registry:
+        observation = await registry.execute(ToolCall("obs", "computer", {"action": "observe"}))
+        lines = observation["content"][-1]["text"].splitlines()
+        checkbox = lines[2].split(" | ")[1].split()[0].removeprefix("[")
+        pressed = await registry.execute(ToolCall("press", "computer", {"action": "press", "element_id": checkbox}))
+    header_cells = lines[1].split(" | ")
+    sort = header_cells[2].split()[0].removeprefix("[")
+    assert header_cells[0].endswith(" AXRow") and header_cells[1:] == ["Select", f'[{sort} AXButton label="Units"]']
+    cells = lines[2].split(" | ")
+    assert cells[1].startswith("[") and cells[1].endswith(' AXCheckBox label="Select R07" value="0" bounds=[10,20,10,10]]')
+    assert cells[2] == "R07 West \\| " + "x" * 29
+    assert cells[3] == "[AXTextField/AXSecureTextField] secret-text" and "secret-cell" not in lines[2]
+    assert cells[4] == ""
+    ids = [line.split()[0] for line in lines[1:]] + [checkbox, sort]
+    assert all(map(valid_element_id, ids)) and len(set(ids)) == 5
+    assert lines[3].endswith(' AXButton label="Submit"') and observation["structuredContent"]["computer"]["ax_elements"] == 3
+    assert not pressed["isError"] and ("press", checkbox, None) in backend.actions
+
+
+def test_snapshot_budget_drops_whole_table_rows() -> None:
+    geometry = ScreenGeometry(100, 100, 100, 100, 1.0, 0, 0)
+    rows = [
+        {"id": f"{'a' * 8}-{'b' * 4}-{'c' * 4}-{'d' * 4}-{'e' * 12}:{i}", "role": "AXRow",
+         "cells": [{"text": f"R{i:02} " + "y" * 30}] * 12}
+        for i in range(1, 38)
+    ]
+    text, count, partial = describe_snapshot(AccessibilitySnapshot(rows), geometry, text_budget=4_000)
+    lines = text.splitlines()
+    assert partial and 0 < count < 37 and len(lines) == count + 1
+    assert lines[0].startswith(f"AX snapshot: {count} elements (partial); table rows 1-{count} shown;")
+    assert all(line.count(" | ") == 12 for line in lines[1:]) and lines[-1].startswith(rows[count - 1]["id"])
+    assert len(text.encode()) <= 4_000
+
+
+def test_snapshot_renders_malformed_cells_as_empty() -> None:
+    geometry = ScreenGeometry(100, 100, 100, 100, 1.0, 0, 0)
+    row = {"id": "x:1", "role": "AXRow", "cells": ["bad", {"role": 3, "text": 4}, {"role": "AXLink", "id": "not-an-id", "label": 5}]
+           + [{"text": "z"}] * 20}
+    text, count, partial = describe_snapshot(AccessibilitySnapshot([row]), geometry, text_budget=10_000)
+    assert text.splitlines()[1] == "x:1 AXRow |  |  | [AXLink]" + " | z" * 9
+    assert (count, partial) == (1, False)
 
 
 @pytest.mark.asyncio
