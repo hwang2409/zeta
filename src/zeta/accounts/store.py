@@ -81,6 +81,23 @@ from .registry import (
 logger = logging.getLogger(__name__)
 
 
+@dataclass
+class _RefreshGate:
+    condition: threading.Condition = field(default_factory=threading.Condition)
+    frozen: bool = False
+    in_flight: int = 0
+
+
+_refresh_gates_lock = threading.Lock()
+_refresh_gates: dict[Path, _RefreshGate] = {}
+
+
+def _refresh_gate(home: Path) -> _RefreshGate:
+    path = home.absolute()
+    with _refresh_gates_lock:
+        return _refresh_gates.setdefault(path, _RefreshGate())
+
+
 def credential_wait_timeout_seconds() -> float:
     # Leave one refresh-sized interval for durable publication and lock release.
     return OAUTH_REFRESH_TIMEOUT_SECONDS * 2
@@ -115,6 +132,41 @@ class AccountStore(_AccountRegistry):
         self.home = Path(home)
         self.registry = self.home / "accounts.json"
         self.accounts = self.home / "accounts"
+
+    def freeze(self) -> None:
+        """Permanently reject refresh sends for this home in this process."""
+        gate = _refresh_gate(self.home)
+        with gate.condition:
+            gate.frozen = True
+
+    @contextmanager
+    def commit_send(self) -> Iterator[None]:
+        """Commit one refresh send and own it through durable publication."""
+        gate = _refresh_gate(self.home)
+        with gate.condition:
+            if gate.frozen:
+                raise AccountCredentialLockTimeoutError()
+            gate.in_flight += 1
+        try:
+            yield
+        finally:
+            with gate.condition:
+                gate.in_flight -= 1
+                gate.condition.notify_all()
+
+    async def drain(self, deadline: float) -> None:
+        """Wait for committed refresh sends until the monotonic deadline."""
+        gate = _refresh_gate(self.home)
+
+        def wait() -> None:
+            with gate.condition:
+                while gate.in_flight:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise AccountCredentialLockTimeoutError()
+                    gate.condition.wait(remaining)
+
+        await asyncio.to_thread(wait)
 
     @contextmanager
     def _home(self) -> Iterator[int]:
@@ -1016,16 +1068,17 @@ class AccountCredentials:
             admission.check()
             # Commit on this loop and enter the request without a scheduling gap.
             admission.sent = True
-            try:
-                async with asyncio.timeout(OAUTH_REFRESH_TIMEOUT_SECONDS):
-                    refreshed = await self.refresh(tokens.refresh_token, client)
-            except TimeoutError as exc:
-                outcome = classify_oauth_refresh_failure(exception=exc)
-                raise self.http_error_type(
-                    f"{self.provider_label} OAuth token refresh stalled",
-                    retryable=outcome is OAuthRefreshFailure.TRANSIENT,
-                ) from exc
-            self._write(home_fd, refreshed)
+            with self.store.commit_send():
+                try:
+                    async with asyncio.timeout(OAUTH_REFRESH_TIMEOUT_SECONDS):
+                        refreshed = await self.refresh(tokens.refresh_token, client)
+                except TimeoutError as exc:
+                    outcome = classify_oauth_refresh_failure(exception=exc)
+                    raise self.http_error_type(
+                        f"{self.provider_label} OAuth token refresh stalled",
+                        retryable=outcome is OAuthRefreshFailure.TRANSIENT,
+                    ) from exc
+                self._write(home_fd, refreshed)
         return refreshed.access_token
 
     async def _bootstrap_access_token(
