@@ -7,6 +7,7 @@ final class EvalWindow {
     private var ownedKey: WindowIdentity.Key?
     var isBrowserTrial: Bool { enabled && bundleID == browser }
     private var claimFrame = CGRect.null
+    private var browserClaimWindows: Set<WindowIdentity.Key>?
     private var owner: WindowIdentity.Ownership?
     private var launchStarted: Date?
     private var cleanupIncomplete: String?
@@ -102,6 +103,9 @@ final class EvalWindow {
             if let owner {
                 guard runningOwner(owner) != nil, owner.pid == identity.key.pid else {
                     throw refused("fixture process changed during claim")
+                }
+                if bundleID == browser {
+                    browserClaimWindows = Set(try WindowIdentity.list(.optionAll).lazy.map(\.key).filter { $0.pid == owner.pid })
                 }
                 self.owner?.windows.insert(identity.key)
             }
@@ -238,7 +242,7 @@ final class EvalWindow {
         return children.filter { (attr($0, kAXRoleAttribute) as String?) == "AXSheet" }
     }
 
-    func scope(point: CGPoint? = nil) throws -> (target: WindowIdentity.Key, frame: CGRect, content: CGRect, hit: AXUIElement?, root: AXUIElement) {
+    func scope(point: CGPoint? = nil, browserPressIgnoring indicatorWindows: Set<WindowIdentity.Key>? = nil) throws -> (target: WindowIdentity.Key, frame: CGRect, content: CGRect, hit: AXUIElement?, root: AXUIElement) {
         try guardSafety()
         guard let window = claimed, let ownedKey, WindowIdentity.Key(window) == ownedKey,
               let app = application(),
@@ -271,8 +275,18 @@ final class EvalWindow {
             var hitPID: pid_t = 0
             let role: String = attr(element, kAXRoleAttribute) ?? "unknown"
             let hitWindow: AXUIElement? = role == kAXWindowRole ? element : attr(element, kAXWindowAttribute)
-            guard AXUIElementGetPid(element, &hitPID) == .success,
-                  WindowIdentity.isHit(ownedKey, pid: hitPID, window: hitWindow.flatMap(WindowIdentity.Key.init)) else {
+            let hitKey = hitWindow.flatMap(WindowIdentity.Key.init)
+            let hasPID = AXUIElementGetPid(element, &hitPID) == .success
+            if hasPID, !WindowIdentity.isHit(ownedKey, pid: hitPID, window: hitKey),
+               let indicatorWindows, isBrowserTrial, let browserClaimWindows,
+               hitPID == ownedKey.pid, role == kAXMenuItemRole,
+               try WindowIdentity.isBrowserPopup(ownedKey, baseline: browserClaimWindows, pid: hitPID,
+                   role: role, window: hitKey, point: point, onscreen: WindowIdentity.list(.optionOnScreenOnly),
+                   indicatorWindows: indicatorWindows) {
+                guard try scope().target == ownedKey else { throw refused("popup claim changed") }
+                return (ownedKey, frame, content, hit, window)
+            }
+            guard hasPID, WindowIdentity.isHit(ownedKey, pid: hitPID, window: hitKey) else {
                 let app = NSRunningApplication(processIdentifier: hitPID)?.localizedName ?? "unknown"
                 throw refused("point hits \(app) (pid \(hitPID), role \(role)), not the claimed window")
             }
@@ -380,6 +394,7 @@ final class EvalWindow {
     }
 
     func cleanup() throws -> Bool {
+        browserClaimWindows = nil
         if cleanupIncomplete != nil { return true }
         if let owner, let app = runningOwner(owner) {
             if app.bundleIdentifier == browser && bundleID == browser {
