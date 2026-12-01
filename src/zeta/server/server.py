@@ -802,6 +802,20 @@ class _Client:
             return self._mcp_auth_connection
         return None
 
+    def _authenticate_tcp_hello(self, line: bytes) -> dict[str, Any]:
+        try:
+            request = self.codec.parse_request(line)
+        except ProtocolError:
+            pass
+        else:
+            if request["method"] == "hello" and token_matches(
+                request["params"].pop("token", None), self.server._tcp_token
+            ):
+                return request
+        raise ProtocolError(
+            ErrorDescriptor.AUTHENTICATION_REQUIRED, "missing or invalid TCP serve token"
+        )
+
     async def run(self) -> None:
         graceful = True
         try:
@@ -817,9 +831,10 @@ class _Client:
                     break
                 self._last_frame_at = time.monotonic()
                 try:
-                    request = self.codec.parse_request(
-                        line, awaiting_token=self._tcp and not self.handshaken
-                    )
+                    if self._tcp and not self.handshaken:
+                        request = self._authenticate_tcp_hello(line)
+                    else:
+                        request = self.codec.parse_request(line)
                 except ProtocolError as exc:
                     await self._write(
                         self.codec.error_response(
@@ -1374,12 +1389,6 @@ class _Client:
     async def _route_request(
         self, request_id: str | int, method: str, params: dict[str, Any]
     ) -> tuple[bool, object]:
-        if self._tcp and not self.handshaken and (
-            method != "hello" or not token_matches(params.pop("token", None), self.server._tcp_token)
-        ):
-            raise ProtocolError(
-                ErrorDescriptor.AUTHENTICATION_REQUIRED, "missing or invalid TCP serve token"
-            )
         if method == "hello":
             return await self._route_hello(params)
         if not self.handshaken:

@@ -826,7 +826,7 @@ def feature_error(descriptor: MethodDescriptor | ResourceDescriptor) -> Protocol
 class FrameCodec:
     """Parse requests and serialize every bounded wire frame."""
 
-    def parse_request(self, line: bytes, *, awaiting_token: bool = False) -> dict[str, Any]:
+    def parse_request(self, line: bytes) -> dict[str, Any]:
         request_id = _request_id_hint(line[:MAX_FRAME_BYTES])
         if len(line) > MAX_FRAME_BYTES:
             raise ProtocolError(
@@ -859,10 +859,6 @@ class FrameCodec:
             )
 
         raw_request_id = value.get("id")
-        if awaiting_token and raw_request_id is None:
-            raise ProtocolError(
-                ErrorDescriptor.AUTHENTICATION_REQUIRED, "missing or invalid TCP serve token"
-            )
         request_id = _safe_request_id(raw_request_id)
         if isinstance(raw_request_id, _OversizedInteger):
             raise ProtocolError(

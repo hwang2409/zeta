@@ -41,11 +41,10 @@ port, not `0`. Each listener replaces its file atomically with mode `0600`
 and removes it on normal shutdown. Read it again after serve restarts because
 the token is new on every start.
 
-Send the token as `params.token` in the first `hello` on every TCP connection,
-including observer connections. A first request other than `hello`, or a
-`hello` with a missing or invalid token, returns JSON-RPC error `-32015`
-(`missing or invalid TCP serve token`) and closes the connection without
-granting a role. After a successful `hello`, a second `hello` is an invalid
+The first frame on every TCP connection must be a valid JSON-RPC `hello`
+request with the matching `params.token`, or serve sends one error `-32015`
+(`missing or invalid TCP serve token`) with `id: null` and closes the connection.
+After a successful `hello`, a second `hello` is an invalid
 request (`-32600`) and does not change the connection's role. Unix socket
 clients do not send a token. WebSocket clients continue to use WebSocket
 discovery and upgrade authentication.
