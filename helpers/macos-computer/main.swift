@@ -553,7 +553,7 @@ func guardInput() throws {
 func handle(_ op: String, _ req: [String: Any]) throws -> [String: Any] {
     if evalWindow.enabled { try evalWindow.allow(op, req) }
     switch op {
-    case "confine_prepare", "confine_launch", "confine_claim", "confine_close", "confine_verify":
+    case "confine_prepare", "confine_launch", "confine_claim", "confine_close", "confine_verify", "confine_trace_click":
         return try evalWindow.run(op, req)
     case "hello":
         return [
