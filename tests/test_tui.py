@@ -12582,6 +12582,35 @@ async def test_vi_composer_normal_enter_submits_without_losing_buffer() -> None:
 
 
 @pytest.mark.asyncio
+async def test_full_screen_emacs_escape_dismisses_only_slash_popup(tmp_path: Path) -> None:
+    app = TUIApp(
+        AgentLoop(FakeBackend([]), ConversationStore(tmp_path), skill_catalog=SkillCatalog.empty()),
+        provider="codex",
+        model="offline",
+        vim_mode=False,
+    )
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        async with owned_app(app) as owner:
+            session = app._make_session()
+            buffer = session.default_buffer
+            owner.task(asyncio.create_task(session.prompt_async()))
+            await wait_until(lambda: session.app.is_running)
+            pipe.send_text("/")
+            await wait_until(lambda: buffer.complete_state is not None)
+            assert buffer.complete_state is not None
+            assert any(item.display_text == "/status" for item in buffer.complete_state.completions)
+            before = buffer.document
+
+            escape_processed = asyncio.Event()
+            session.app.key_processor.after_key_press += lambda _: escape_processed.set()
+            pipe.send_text("\x1b")
+            await await_or_fail(escape_processed.wait(), what="composer Esc key")
+
+            assert buffer.complete_state is None, "Esc should close the slash popup"
+            assert buffer.document == before
+
+
+@pytest.mark.asyncio
 async def test_full_screen_vi_escape_enter_chord_keeps_insert_mode() -> None:
     submitted: list[str] = []
     with create_pipe_input() as pipe:

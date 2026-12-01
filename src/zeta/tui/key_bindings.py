@@ -18,6 +18,7 @@ from prompt_toolkit.cursor_shapes import CursorShape, CursorShapeConfig
 from prompt_toolkit.enums import DEFAULT_BUFFER, EditingMode
 from prompt_toolkit.filters import (
     Condition,
+    emacs_mode,
     has_completions,
     has_focus,
     to_filter,
@@ -769,6 +770,24 @@ def build_key_bindings(
         def decisions_answer_submit(event: KeyPressEvent) -> None:
             del event
             on_decisions_key("enter")
+
+    @Condition
+    def slash_popup_open() -> bool:
+        state = get_app().current_buffer.complete_state
+        if state is None or not state.completions:
+            return False
+        prefix = state.original_document.text_before_cursor
+        return prefix.startswith("/") and not any(char.isspace() for char in prefix)
+
+    @bindings.add(
+        Keys.Escape,
+        filter=full_screen_mode & composer_focused & emacs_mode & slash_popup_open & ~panel_mode,
+        eager=True,
+        save_before=lambda _: False,
+    )
+    def dismiss_slash_popup(event: KeyPressEvent) -> None:
+        # Keep the current document; cancel_completion would revert a selected row.
+        event.current_buffer.complete_state = None
 
     native_escape = next(
         binding
