@@ -94,7 +94,7 @@ async def agent_run(provider, backend, workspace: Path, home: Path, prompt: str,
     try:
         registry = ToolRegistry(
             workspace, session_store=session, skill_catalog=skills, computer=settings.computer,
-            approval_policy=approvals, enforce_approvals=True, required_tool_names=("computer",),
+            approval_policy=approvals, enforce_approvals=True, tool_allow=("computer",), required_tool_names=("computer",),
         )
         registry.computer_backend = backend
         loop = AgentLoop(
