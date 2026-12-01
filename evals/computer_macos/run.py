@@ -197,7 +197,9 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
                 pass  # The trial already reports the setup error.
             finally:
                 try:
-                    await backend.close_window()
+                    if incomplete := await backend.close_window():
+                        row["cleanup_error"] = incomplete
+                        row["failure_reason"] = row["failure_reason"] or incomplete
                     row["window_check"] = await backend.verify_windows()
                     if row["window_check"] == "changed":
                         raise UnsafeDesktop("pre-existing app windows changed; stopping the suite")

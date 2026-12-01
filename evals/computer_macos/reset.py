@@ -192,11 +192,10 @@ class Desktop(MacBackend):
             detail = f"; last AX error {last_ax_error}" if last_ax_error is not None else ""
             raise TaskSafetyStop(f"could not claim the opened fixture window by its identity and fixture location ({diagnostics}{detail})") from exc
 
-    async def close_window(self) -> None:
+    async def close_window(self) -> str | None:
         if not self._started:
-            return
+            return None
         child = self.browser
-        # Only the helper can check the child for new, non-fixture windows before terminating it.
         while True:
             args = {"pid": child.pid} if child is not None and child.poll() is None else {}
             reply = await super()._call("confine_close", **args)
@@ -212,6 +211,7 @@ class Desktop(MacBackend):
         if child is not None:
             child.poll()
             self.browser = None
+        return reply.get("cleanup_incomplete")
 
     async def verify_windows(self) -> str:
         return self._window_check(await super()._call("confine_verify", finish=True)) or "not_checked"

@@ -10,6 +10,7 @@ final class EvalWindow {
     private var claimFrame = CGRect.null
     private var owner: WindowIdentity.Ownership?
     private var launchStarted: Date?
+    private var cleanupIncomplete: String?
     private let browser = "com.google.chrome.for.testing"
     private let textEdit = "com.apple.TextEdit"
     private var bundleID = ""
@@ -328,18 +329,64 @@ final class EvalWindow {
         }
     }
 
-    func cleanup() throws -> Bool {
-        if let owner, let app = runningOwner(owner) {
-            let topLevelWindows: [WindowIdentity.Key?]
-            do { topLevelWindows = try windows().map { WindowIdentity.Key($0) } }
-            catch { throw refused("left fixture PID \(owner.pid) running: could not verify its AX windows") }
-            guard owner.canTerminate(topLevelWindows, currentStart: processBirth(owner.pid)?.started) else {
-                throw refused("left fixture PID \(owner.pid) running: top-level AX window ownership could not be confirmed")
+    private func closeTextEdit(_ owner: WindowIdentity.Ownership, _ app: NSRunningApplication) throws -> Bool {
+        var closeRequested = false
+        var sheetAnswered = false
+        var quitRequested = false
+        let deadline = DispatchTime.now() + 2
+        while DispatchTime.now() < deadline {
+            if try ownedAppSettled() { return true }
+            if quitRequested { Thread.sleep(forTimeInterval: 0.05); continue }
+            let topLevel = try windows()
+            switch owner.textEditCleanup(topLevel.map { WindowIdentity.Key($0) }, currentStart: processBirth(owner.pid)?.started) {
+            case .leaveRunning: return false
+            case .quitGracefully:
+                try guardSafety()
+                guard app.terminate() else { return false }
+                quitRequested = true
+            case .closeFixture:
+                guard let window = claimed, let ownedKey,
+                      topLevel.contains(where: { CFEqual($0, window) && WindowIdentity.Key($0) == ownedKey }),
+                      matchesFixture(window) else { return false }
+                try guardSafety()
+                let sheets: [AXUIElement] = attr(window, kAXSheetsAttribute) ?? []
+                if !closeRequested {
+                    guard sheets.isEmpty, let button: AXUIElement = attr(window, kAXCloseButtonAttribute),
+                          AXUIElementPerformAction(button, kAXPressAction as CFString) == .success else { return false }
+                    closeRequested = true
+                } else if !sheetAnswered, sheets.count == 1, let sheet = sheets.first,
+                          let parent: AXUIElement = attr(sheet, kAXParentAttribute), CFEqual(parent, window),
+                          let children: [AXUIElement] = attr(sheet, kAXChildrenAttribute) {
+                    let discard = children.filter {
+                        (attr($0, kAXRoleAttribute) as String?) == kAXButtonRole &&
+                        ["Delete", "Don’t Save", "Don't Save"].contains(attr($0, kAXTitleAttribute) as String? ?? "")
+                    }
+                    guard discard.count == 1, let button = discard.first,
+                          AXUIElementPerformAction(button, kAXPressAction as CFString) == .success else { return false }
+                    sheetAnswered = true
+                }
             }
-            app.forceTerminate()
-            return false
+            Thread.sleep(forTimeInterval: 0.05)
         }
-        guard try ownedAppSettled() else { return false }
+        return try ownedAppSettled()
+    }
+
+    func cleanup() throws -> Bool {
+        if cleanupIncomplete != nil { return true }
+        if let owner, let app = runningOwner(owner) {
+            if app.bundleIdentifier == browser && bundleID == browser {
+                app.forceTerminate()
+                return false
+            }
+            guard app.bundleIdentifier == textEdit && bundleID == textEdit else {
+                throw refused("unexpected fixture process during cleanup")
+            }
+            do {
+                if try !closeTextEdit(owner, app) { cleanupIncomplete = "TextEdit PID \(owner.pid) did not close safely" }
+            } catch let error as AXWindowsUnavailable {
+                cleanupIncomplete = "TextEdit PID \(owner.pid) left running (AX error \(error.code.rawValue))"
+            }
+        } else if try !ownedAppSettled() { return false }
         claimed = nil
         return true
     }
@@ -364,10 +411,15 @@ final class EvalWindow {
             }
             let closed = try cleanup()
             if closed { ownedKey = nil; claimFrame = .null }
+            if let cleanupIncomplete { return ["closed": closed, "cleanup_incomplete": cleanupIncomplete] }
             return ["closed": closed]
         case "confine_verify":
             let status = try verify()
-            if req["finish"] as? Bool == true && claimed == nil { before = nil; bundleID = "" }
+            if req["finish"] as? Bool == true && claimed == nil {
+                before = nil
+                bundleID = ""
+                if cleanupIncomplete != nil { owner = nil; cleanupIncomplete = nil }
+            }
             return status
         case "confine_launch":
             guard let target = req["target"] as? String else { throw refused("missing launch target") }

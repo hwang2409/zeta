@@ -68,11 +68,13 @@ struct WindowIdentity: Equatable {
             currentStart == started && key.pid == pid && windows.contains(key)
         }
 
-        func canTerminate(_ topLevelWindows: [Key?], currentStart: Date?) -> Bool {
-            currentStart == started && topLevelWindows.allSatisfy { key in
-                guard let key else { return false }
-                return owns(key, currentStart: currentStart)
-            }
+        enum TextEditCleanup { case closeFixture, quitGracefully, leaveRunning }
+
+        func textEditCleanup(_ topLevelWindows: [Key?], currentStart: Date?) -> TextEditCleanup {
+            guard currentStart == started else { return .leaveRunning }
+            if topLevelWindows.isEmpty { return .quitGracefully }
+            if topLevelWindows.contains(where: { $0.map { windows.contains($0) } == true }) { return .closeFixture }
+            return .leaveRunning
         }
     }
 
