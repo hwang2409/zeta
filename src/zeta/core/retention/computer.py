@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
 from ...protocol.types import Message, TextContent, ToolContentBlock, ToolResult
 
-_LOW_WATER = 2
-_HIGH_WATER = 6
 _OBSERVATION_OMITTED = "Desktop observation omitted."
 
 
@@ -74,11 +71,11 @@ def _with_result(message: Message, result: ToolResult) -> Message:
 
 
 class ComputerScreenshotRetention:
-    """Own durable screenshot stripping and stepped provider projection."""
+    """Own durable screenshot stripping and latest-only provider projection."""
 
     def __init__(self, *, persist_screenshots: bool = False) -> None:
         self.persist_screenshots = persist_screenshots
-        self._live: deque[ToolResult] = deque()
+        self._latest: ToolResult | None = None
 
     def durable(self, result: ToolResult) -> ToolResult:
         """Return the result shape allowed in the conversation store."""
@@ -95,31 +92,29 @@ class ComputerScreenshotRetention:
         return _with_result(message, _without_images(result))
 
     def remember(self, result: ToolResult) -> None:
-        """Retain a live screenshot after its durable row commits."""
+        """Replace the live screenshot after its durable row commits."""
 
         if not _computer_screenshot(result) or result.is_canceled or not _images(result):
             return
         # A partial batch can fail an input and still get a safe follow-up frame.
         assert result.structured_content is not None
         if not result.is_error or result.structured_content["computer"].get("action") == "batch":
-            self._live.append(result)
-            if len(self._live) == _HIGH_WATER:
-                for _ in range(_HIGH_WATER - _LOW_WATER):
-                    self._live.popleft()
+            self._latest = result
 
     def project(self, messages: Sequence[Message]) -> list[Message]:
-        """Restore only live screenshots whose receipts are visible in this context."""
+        """Restore the latest live screenshot if its receipt is visible in this context."""
 
-        live = {result.tool_call_id: result for result in self._live}
+        latest = self._latest
         projected = []
         for message in messages:
             result = message.tool_result
             if result is None or not _computer_screenshot(result):
                 projected.append(message)
                 continue
-            replacement = live.get(result.tool_call_id)
-            if replacement is None:
-                replacement = _without_images(result)
+            replacement = (
+                latest if latest is not None and result.tool_call_id == latest.tool_call_id
+                else _without_images(result)
+            )
             projected.append(_with_result(message, replacement))
         return projected
 

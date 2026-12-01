@@ -199,10 +199,7 @@ async def test_computer_context_prunes_images_and_ax_together(tmp_path: Path, pe
     owners = []
     try:
         loop.store.append_message(with_message_origin(Message(MessageRole.USER, [user_image]), MessageOrigin.USER))
-        for count, expected in [
-            (1, (1,)), (2, (1, 2)), (3, (1, 2, 3)), (4, (1, 2, 3, 4)), (5, (1, 2, 3, 4, 5)),
-            (6, (5, 6)), (7, (5, 6, 7)), (8, (5, 6, 7, 8)), (9, (5, 6, 7, 8, 9)), (10, (9, 10)),
-        ]:
+        for count in range(1, 11):
             marker = f"AX-private-{count:02d}"
             image = _computer_result(f"shot-{count}").content_blocks[-1]
             blocks = [image, {"type": "text", "text": marker, "truncated": False, "full_size": len(marker)}]
@@ -226,14 +223,14 @@ async def test_computer_context_prunes_images_and_ax_together(tmp_path: Path, pe
                 assert [
                     result.tool_call_id for message in messages
                     if (result := message.tool_result) and _images_data(result)
-                ] == [f"shot-{i}" for i in expected]
+                ] == [f"shot-{count}"]
                 wire = json.dumps([message.to_dict() for message in messages])
-                assert [i for i in range(1, count + 1) if f"AX-private-{i:02d}" in wire] == list(expected)
+                assert [i for i in range(1, count + 1) if f"AX-private-{i:02d}" in wire] == [count]
                 assert any(user_image in message.content for message in messages)
             assert before == [message.to_dict() for message in stored]
             del projected, assembled, messages
             if not persist:
-                assert [i for i, owner in enumerate(owners, 1) if owner() is not None] == list(expected)
+                assert [i for i, owner in enumerate(owners, 1) if owner() is not None] == [count]
         for message in branch_messages(loop.store):
             if result := message.tool_result:
                 assert bool(_images_data(result)) is persist
