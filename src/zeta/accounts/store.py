@@ -15,6 +15,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import (
+    AbstractAsyncContextManager,
     AbstractContextManager,
     AsyncExitStack,
     ExitStack,
@@ -844,18 +845,30 @@ class AccountCredentials:
             return tokens
 
     async def access_token(
-        self, client: httpx.AsyncClient, *, lock_timeout: float | None = None
+        self,
+        client: httpx.AsyncClient,
+        *,
+        lock_timeout: float | None = None,
+        refresh_borrow: AbstractAsyncContextManager[httpx.AsyncClient] | None = None,
     ) -> str:
         """Return a valid access token, refreshing it under the account lock.
 
         Each lock wait defaults to the model-turn bound; callers outside a
-        turn's retry loop pass ``credential_wait_timeout_seconds()``.
+        turn's retry loop pass ``credential_wait_timeout_seconds()``. Only a
+        provider that can lend its client to a detached refresh passes a borrow.
         """
         timeout = ACCOUNT_LOCK_TURN_WAIT_SECONDS if lock_timeout is None else lock_timeout
-        return await self._token(client, timeout, refresh=False)
+        return await self._token(client, timeout, refresh=False, refresh_borrow=refresh_borrow)
 
-    async def refresh_token(self, client: httpx.AsyncClient) -> str:
-        return await self._token(client, ACCOUNT_LOCK_TURN_WAIT_SECONDS, refresh=True)
+    async def refresh_token(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        refresh_borrow: AbstractAsyncContextManager[httpx.AsyncClient] | None = None,
+    ) -> str:
+        return await self._token(
+            client, ACCOUNT_LOCK_TURN_WAIT_SECONDS, refresh=True, refresh_borrow=refresh_borrow
+        )
 
     async def refresh_existing_token(self, client: httpx.AsyncClient) -> str:
         """Refresh a catalog account without registry lookup or bootstrap."""
@@ -870,9 +883,10 @@ class AccountCredentials:
         *,
         refresh: bool,
         existing: bool = False,
+        refresh_borrow: AbstractAsyncContextManager[httpx.AsyncClient] | None = None,
     ) -> str:
         key = (asyncio.get_running_loop(), self.account)
-        if task := self.store._refresh_tasks.get(key):
+        if refresh_borrow is not None and (task := self.store._refresh_tasks.get(key)):
             return await asyncio.shield(task)
         async with AsyncExitStack() as guard:
             await guard.enter_async_context(self._async_lock)
@@ -898,9 +912,12 @@ class AccountCredentials:
             if not refresh and tokens.is_valid():
                 return tokens.access_token
 
+            if refresh_borrow is None:
+                return await self._refresh_locked(home_fd, tokens, client)
+
             async def refresh_and_release() -> str:
-                async with guard.pop_all():
-                    return await self._refresh_locked(home_fd, tokens, client)
+                async with refresh_borrow as refresh_client, guard.pop_all():
+                    return await self._refresh_locked(home_fd, tokens, refresh_client)
 
             # Transfer the guards before caller cancellation can unwind this stack.
             task = asyncio.Task(refresh_and_release(), eager_start=True)

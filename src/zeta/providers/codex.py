@@ -244,16 +244,23 @@ class CodexBackend(CompletionBackend):
         self._lease.retire()
 
     async def aclose(self, *, report_failure=None):
-        self._lease.start_close()
+        self._lease.retire()
         try:
-            return await close_transport_resources(
-                self._lease.aclose(report_failure), report_failure=report_failure
-            )
-        finally:
             if isinstance(self.token_store, AccountCredentials):
                 await self.token_store.store.aclose()
+        finally:
+            self._lease.start_close()
+            outcome = await close_transport_resources(
+                self._lease.aclose(report_failure), report_failure=report_failure
+            )
+        return outcome
 
     async def _refresh_token(self) -> str:
+        if isinstance(self.token_store, AccountCredentials):
+            async with self._lease.borrow("token refresh") as client:
+                return await self.token_store.refresh_token(
+                    client, refresh_borrow=self._lease.borrow("OAuth refresh")
+                )
         return await self._lease.refresh(self.token_store.refresh_token)
 
     async def _complete_once(
@@ -288,11 +295,14 @@ class CodexBackend(CompletionBackend):
         completed = False
         primary_exception: BaseException | None = None
         try:
-            access_token = (
-                token
-                if token is not None
-                else await self.token_store.access_token(client)
-            )
+            if token is None:
+                if isinstance(self.token_store, AccountCredentials) and not probe:
+                    token = await self.token_store.access_token(
+                        client, refresh_borrow=self._lease.borrow("OAuth refresh")
+                    )
+                else:
+                    token = await self.token_store.access_token(client)
+            access_token = token
             payload = build_responses_payload(
                 messages,
                 tool_schemas,

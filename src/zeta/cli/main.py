@@ -10,7 +10,6 @@ import json
 import os
 import sys
 from collections.abc import Callable
-from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -753,10 +752,7 @@ async def _account_statuses(
     all_ok = bool(accounts) and not pending_providers
     import httpx as httpx_module
 
-    async with (
-        (globals().get("httpx") or httpx_module).AsyncClient() as client,
-        aclosing(store),
-    ):
+    async with (globals().get("httpx") or httpx_module).AsyncClient() as client:
         for item in accounts:
             status, ok = await _account_status(
                 store,
