@@ -193,7 +193,6 @@ class _TranscriptUnit:
         self.key = key
         self.value = value
         self.history_identity = history_identity
-        self.detached_live_identity: tuple[str, int] | None = None
 
 
 class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl):

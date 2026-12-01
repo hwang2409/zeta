@@ -382,7 +382,7 @@ async def test_running_child_streams_text_in_real_tui(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("producer", [
     "hook", "retry", "account", "notification", "thought", "failure",
-    "cancel", "cancel-partial", "passthrough", "macro", "tool", "nested", "background", "approval", "fork", "parked", "sustained", "stale-page", "shutdown",
+    "cancel", "cancel-partial", "passthrough", "macro", "tool", "nested", "background", "approval", "fork", "sustained", "stale-page", "shutdown",
 ])
 async def test_root_paint_survives_child_view(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, producer: str,
@@ -407,10 +407,6 @@ async def _run_root_paint_case(
                 depth=1, agent_type="worker", description="worker 1",
             )
             child.append_message(Message(MessageRole.ASSISTANT, [TextContent("child fixture")]))
-        if producer == "parked":
-            first = store.append_message(Message(MessageRole.USER, [TextContent("historical prompt 000")], metadata={"zeta.origin": "user"}))
-            for index in range(1, 410):
-                store.append_message(Message(MessageRole.USER, [TextContent(f"historical prompt {index:03}")], metadata={"zeta.origin": "user"}))
         hooks = HookManager((), session_id="root")
         policy = ApprovalPolicy(default="ask", store=store) if producer == "approval" else None
         loop = AgentLoop(FakeBackend([]), store, hooks=hooks, skill_catalog=SkillCatalog.empty(), approval_policy=policy)
@@ -447,8 +443,7 @@ async def _run_root_paint_case(
 
         monkeypatch.setattr(loop, "run_turn", foreground_turn)
         monkeypatch.setattr("zeta.tui.slash_handlers.command_runtime.run_shell_macro", shell_macro)
-        width = 120
-        output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=width), enable_cpr=False)
+        output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=120), enable_cpr=False)
         with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
             session = app._make_session()
             run_task = asyncio.create_task(app.run(session))
@@ -467,15 +462,6 @@ async def _run_root_paint_case(
                     if producer != "sustained":
                         notice(rows[0])
                     if producer in {"tool", "nested", "background"}:
-                        tool_event(StreamEventType.TOOL_EXECUTION_START, call)
-                    if producer == "parked":
-                        await app._root_pager.reveal(first.id)
-                        app._render_root_resident_history()
-                        app._transcript.scroll_to_top()
-                        app._invalidate_prompt()
-                        await _wait_for_screen(app, "historical prompt 000", "parked root before switching")
-                        anchor = app._transcript.scroll_anchor
-                        assert app._root_pager.can_load_newer
                         tool_event(StreamEventType.TOOL_EXECUTION_START, call)
                     if producer == "shutdown":
                         app._transcript.start_tool(call.id, call, Text("running root card"))
@@ -519,13 +505,6 @@ async def _run_root_paint_case(
 
                         run_task = asyncio.create_task(app.run(session, resume_ui=True))
                         await _wait_until(lambda: session.app.is_running and app.interaction_ready(), what="main resumed")
-                    elif producer == "parked":
-                        width = 100
-                        for batch in range(22):
-                            for index in range(75):
-                                notice(f"parked live output {batch}/{index}")
-                            await asyncio.sleep(0)
-                        app._invalidate_prompt()
                     elif producer == "hook":
                         hooks.notice_sink(rows[1])
                     elif producer == "notification":
@@ -584,8 +563,7 @@ async def _run_root_paint_case(
                             await app._consume_turn("offline foreground fixture")
                     else:
                         await app._consume_turn("offline foreground fixture")
-                    if producer != "parked":
-                        notice(rows[-1])
+                    notice(rows[-1])
                     app._invalidate_prompt()
 
                 pattern = r"root-B5R-[a-z]+|\[aborted\]"
@@ -593,18 +571,6 @@ async def _run_root_paint_case(
                     assert not re.findall(pattern, await _terminal_text(app))
                     await _return_to_root(app, pipe)
                     assert not app._agent_navigation.transcript_control._child_pager.descriptors
-                if producer == "parked":
-                    await _wait_for_screen(app, "historical prompt 000", "parked root after resize")
-                    assert app._root_pager.can_load_newer, "parked history lost its newer edge under live output"
-                    assert len(app._transcript.units) <= app._root_notices.MAX_UNITS
-                    assert app._transcript.scroll_anchor == anchor
-                    assert "[unloaded history before live output]" in Text.from_ansi(app._transcript.render(120)).plain
-                    with set_app(session.app):
-                        app._transcript.scroll_to_bottom()
-                        notice(rows[0])
-                        notice(rows[1])
-                        notice(rows[-1])
-                        app._invalidate_prompt()
                 drawn = re.findall(pattern, await _terminal_text(app))
                 expected_middle = {
                     "thought": [rows[1], "root-B5R-answer"],

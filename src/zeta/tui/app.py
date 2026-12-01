@@ -1246,7 +1246,7 @@ class TUIApp(
 
     def _append_transcript(self, renderable: RenderableType | None) -> None:
         if renderable is not None:
-            unit = self._transcript.append(renderable)
+            self._transcript.append(renderable)
             if not self._rendering_history:
                 entry_id = self.loop.store.active_branch_head_id()
                 if entry_id is None or entry_id == self._root_pager.endpoint_id:
@@ -1259,12 +1259,9 @@ class TUIApp(
                         self._live_unit_ordinal = 0
                     unit_ordinal = self._live_unit_ordinal
                     self._live_unit_ordinal += 1
-                if self._root_pager.can_load_newer:
-                    unit.detached_live_identity = (entry_id, unit_ordinal)
-                else:
-                    self._root_pager.append_live(
-                        entry_id, renderable, unit_ordinal=unit_ordinal
-                    )
+                self._root_pager.append_live(
+                    entry_id, renderable, unit_ordinal=unit_ordinal
+                )
 
     def _print(self, renderable: RenderableType | None) -> None:
         if renderable is not None:

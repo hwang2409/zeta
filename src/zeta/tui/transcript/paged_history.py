@@ -241,8 +241,6 @@ class PagedTranscriptHistory:
     ) -> None:
         """Rotate provisional tail rows through the same bounded segment deque."""
 
-        if self.can_load_newer:
-            return  # An unloaded interval separates this window from the live tail.
         size = len(str(value).encode("utf-8", errors="replace"))
         unit = TUIHistoryUnit(entry_id, value, unit_ordinal=unit_ordinal)
         for index, descriptor in enumerate(self._segments):

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from rich.text import Text
 
-from .transcript.transcript import _ToolUnit, _TranscriptUnit
+from .transcript.transcript import _ToolUnit
 
 if TYPE_CHECKING:
     from .app import TUIApp
@@ -19,15 +19,13 @@ class RootNoticeRows:
     History-only rows such as compaction markers still come from explicit navigation.
     """
 
-    # Completed groups are evictable; pinned history and active handles are not.
-    # Completion schedules another trim even when it only mutates a handle.
+    # Target in painted units, enforced by evicting completed groups. This is
+    # not a hard unit or byte limit: viewport rows and active handles stay pinned.
     MAX_UNITS = 1024
 
     def __init__(self, app: TUIApp) -> None:
         self._app = app
         self._marker = Text("[older transcript rows omitted]")
-        self._gap = Text("[unloaded history before live output]")
-        self._gap_unit: _TranscriptUnit | None = None
         self._trim_scheduled = False
         app._transcript.bind_insert_owner(self._bind)
 
@@ -35,27 +33,10 @@ class RootNoticeRows:
         self._insert = insert
 
         def append(value):
-            app = self._app
-            if (
-                not app._rendering_history
-                and app._root_pager.can_load_newer
-                and self._gap_unit not in app._transcript._unit_set
-            ):
-                self._gap_unit = insert(self._gap)
             unit = insert(value)
             self.trim_after_update()
             return unit
         return append
-
-    def detached_live_rows(self) -> tuple[_TranscriptUnit, ...]:
-        """Reuse rows across explicit repaints without a second retained buffer."""
-        return tuple(unit for unit in self._app._transcript._units if unit.detached_live_identity)
-
-    def restore_detached_live_rows(self, rows: tuple[_TranscriptUnit, ...], durable_ids: set[str]) -> None:
-        for unit in rows:
-            identity, value = unit.detached_live_identity, unit.value
-            if identity is not None and identity[0] not in durable_ids and value is not None:
-                self._app._transcript.append(value).detached_live_identity = identity
 
     def trim_after_update(self) -> None:
         # Let the presenter register or finish its mutable handles first.
@@ -80,9 +61,6 @@ class RootNoticeRows:
         if not widget.follow_tail and anchor in widget._unit_set:
             start = widget._units.index(anchor)
             protected.update(widget._units[start:start + widget._viewport_height + 1])
-        if self._gap_unit in widget._unit_set:
-            end = widget._units.index(self._gap_unit)
-            protected.update(widget._units[:end + 1])
         return protected
 
     @staticmethod
