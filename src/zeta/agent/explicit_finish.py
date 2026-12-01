@@ -94,7 +94,8 @@ class IdleNudgeLifecycle:
             self._idle_started = None
             return "external_input"
 
-        self._nudge_count += 1
+        if not display_only:
+            self._nudge_count += 1
         self._idle_started = None
         return "nudge"
 

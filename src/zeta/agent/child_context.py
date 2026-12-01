@@ -78,16 +78,19 @@ def resolve_child_backend(
     loop: AgentLoop, model: object, *, pinned_context: Any = None
 ) -> tuple[CompletionBackend | None, str | None]:
     """Give composed child loops a distinct backend owner."""
+    provider = None
     if model is None:
         if not is_owned_completion_backend(loop.backend):
             return loop.backend, None
         model = loop.backend.model
+        provider = loop.backend.provider
     if type(model) is not str or not model.strip():
         return None, "agent error: model must be a nonempty string"
-    try:
-        provider = provider_for_model(model)
-    except ValueError as exc:
-        return None, f"agent error: {exc}"
+    if provider is None:
+        try:
+            provider = provider_for_model(model)
+        except ValueError as exc:
+            return None, f"agent error: {exc}"
     context = pinned_context if pinned_context is not None else getattr(loop, "account_context", None)
     account_kwargs = context.backend_kwargs(provider) if context is not None else {}
     store = credential_store(provider, **account_kwargs)

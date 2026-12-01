@@ -143,11 +143,12 @@ def test_profile_tools_preserve_session_and_external_names_and_normalize_aliases
     assert not any("unknown tool name" in notice for notice in catalog.notices)
 
 
-def test_agent_snapshot_round_trip_keeps_project_source(tmp_path: Path) -> None:
+def test_agent_snapshot_round_trip_keeps_project_source_and_depth_limit(tmp_path: Path) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
     _write_agent(
-        project / ".zeta" / "agents" / "custom.md", "custom", "custom", "body"
+        project / ".zeta" / "agents" / "custom.md", "custom", "custom", "body",
+        "max_child_depth: 0\n",
     )
 
     original = discover_session_agents(home=home, project_dir=project).find("custom")
@@ -155,6 +156,7 @@ def test_agent_snapshot_round_trip_keeps_project_source(tmp_path: Path) -> None:
 
     assert original.source == "project"
     assert restored.find("custom").source == "project"
+    assert restored.find("custom").max_child_depth == 0
 
 
 def test_custom_agent_can_accept_follow_ups(tmp_path: Path) -> None:
@@ -245,6 +247,24 @@ async def test_custom_agent_body_and_tool_allowlist_reach_child(tmp_path: Path) 
     schema = next(item for item in backend.calls[0][1] if item["name"] == "agent")
     assert schema["parameters"]["properties"]["preset"]["enum"] == catalog.names()
     await loop.close()
+
+
+@pytest.mark.asyncio
+async def test_child_inherits_untagged_ollama_model_and_provider(tmp_path: Path) -> None:
+    with ConversationStore(tmp_path) as store:
+        parent = OllamaBackend(model="llama3")
+        loop = AgentLoop(parent, store, skill_catalog=SkillCatalog.empty())
+        child = None
+        try:
+            child, error = agent_runner.resolve_child_backend(loop, None)
+            assert error is None
+            assert isinstance(child, OllamaBackend)
+            assert child is not parent
+            assert child.model == parent.model
+        finally:
+            if isinstance(child, OllamaBackend) and child is not parent:
+                await child.aclose()
+            await loop.close()
 
 
 @pytest.mark.asyncio
