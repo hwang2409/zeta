@@ -392,12 +392,12 @@ async def test_root_paint_survives_child_view(
         return
     visible = await _run_root_paint_case(tmp_path / "visible", monkeypatch, producer, hidden=False)
     hidden = await _run_root_paint_case(tmp_path / "hidden", monkeypatch, producer, hidden=True)
-    assert visible == hidden
+    assert hidden == visible, f"{producer}: hidden root must match the visible control"
 
 
 async def _run_root_paint_case(
     home: Path, monkeypatch: pytest.MonkeyPatch, producer: str, *, hidden: bool,
-) -> list[str]:
+) -> list[str] | tuple[int, int]:
     rows = ["root-B5R-first", f"root-B5R-{producer}", "root-B5R-last"]
     call = ToolCall("call", "bash", {"command": "true"})
     with ConversationStore(home / "sessions", session_id="root") as store:
@@ -480,27 +480,7 @@ async def _run_root_paint_case(
                         assert card.transcript_source is None, "shutdown left the parked root card reader attached"
                         return []
                     if producer == "fork":
-                        app.request_open_fork("discussion")
-                        assert await await_or_fail(run_task, what="main suspends for discussion") is RuntimeResult.OPEN_CHILD
-                        assert app.take_open_fork() == "discussion"
-                        with ConversationStore(home / "sessions", session_id="discussion") as fork_store:
-                            fork = TUIApp(
-                                AgentLoop(FakeBackend([]), fork_store, skill_catalog=SkillCatalog.empty()),
-                                provider="codex", model="offline", zeta_home=home,
-                            )
-                            fork_session = fork._make_session()
-                            fork_task = asyncio.create_task(fork.run(fork_session))
-                            try:
-                                await _wait_until(lambda: fork_session.app.is_running and fork.interaction_ready(), what="discussion ready")
-                                notice(rows[1])
-                                assert not re.findall(r"root-B5R-[a-z]+", await _terminal_text(fork))
-                                fork.request_return_to_main()
-                                assert await await_or_fail(fork_task, what="discussion returns to main") is RuntimeResult.RETURN_TO_PARENT
-                            finally:
-                                if not fork_task.done():
-                                    fork.request_exit()
-                                    await await_or_fail(fork_task, what="discussion shutdown")
-                                await fork.leave_fork()
+                        await _visit_discussion_fork(app, run_task, home, lambda: notice(rows[1]))
                         session = app._make_session()
 
                         run_task = asyncio.create_task(app.run(session, resume_ui=True))
@@ -548,14 +528,16 @@ async def _run_root_paint_case(
                         tool_event(StreamEventType.TOOL_APPROVAL_START, request, data={"inline_shell": True})
                         await _wait_until(lambda: not app._agent_navigation.child_view_active, what="approval returns to root")
                     elif producer == "sustained":
+                        initial_units = len(app._transcript.units)
                         for batch in range(20):
                             for index in range(75):
                                 notice(f"fixture output {batch}/{index}")
-                            await asyncio.sleep(0)  # let the runtime publish and trim this batch
-                        assert len(app._transcript.units) <= app._root_notices.MAX_UNITS
-                        assert len(app._root_pager.descriptors) == 4
+                            await asyncio.sleep(0)  # let the runtime publish this batch
+                        assert len(app._transcript.units) == initial_units + 1500, "live output must not evict painted rows"
                         assert app._transcript.follow_tail
-                        assert "older transcript rows omitted" in Text.from_ansi(app._transcript.render(120)).plain
+                        assert 0 < len(app._root_pager.descriptors) <= 4
+                        if hidden:
+                            assert 0 < len(app._agent_navigation.transcript_control._child_pager.descriptors) <= 4
                         notice(rows[0])
                         notice(rows[1])
                     elif producer.startswith("cancel"):
@@ -580,6 +562,10 @@ async def _run_root_paint_case(
                     "nested": [rows[1], "root-B5R-inner"],
                 }.get(producer, [rows[1]])
                 assert drawn == [rows[0], *expected_middle, rows[-1]], f"{producer} row must return once in order: {drawn!r}"
+                if producer == "sustained":
+                    segments = len(app._root_pager.descriptors)
+                    assert 0 < segments <= 4
+                    return len(app._transcript.units), segments
                 if producer != "fork":
                     await _enter_child(app, pipe, child_id="1")
                     await _return_to_root(app, pipe)
@@ -599,6 +585,29 @@ async def _run_root_paint_case(
                     app.request_exit()
                 await await_or_fail(run_task, what="root paint regression TUI shutdown")
 
+
+async def _visit_discussion_fork(app, run_task, home, publish_root_notice) -> None:
+    app.request_open_fork("discussion")
+    assert await await_or_fail(run_task, what="main suspends for discussion") is RuntimeResult.OPEN_CHILD
+    assert app.take_open_fork() == "discussion"
+    with ConversationStore(home / "sessions", session_id="discussion") as fork_store:
+        fork = TUIApp(
+            AgentLoop(FakeBackend([]), fork_store, skill_catalog=SkillCatalog.empty()),
+            provider="codex", model="offline", zeta_home=home,
+        )
+        fork_session = fork._make_session()
+        fork_task = asyncio.create_task(fork.run(fork_session))
+        try:
+            await _wait_until(lambda: fork_session.app.is_running and fork.interaction_ready(), what="discussion ready")
+            publish_root_notice()
+            assert not re.findall(r"root-B5R-[a-z]+", await _terminal_text(fork))
+            fork.request_return_to_main()
+            assert await await_or_fail(fork_task, what="discussion returns to main") is RuntimeResult.RETURN_TO_PARENT
+        finally:
+            if not fork_task.done():
+                fork.request_exit()
+                await await_or_fail(fork_task, what="discussion shutdown")
+            await fork.leave_fork()
 
 async def _exercise_stale_page(app, pipe, monkeypatch) -> None:
     pager = app._agent_navigation.transcript_control.history_pager

@@ -172,9 +172,8 @@ class StreamEventMixin:
             self._usage.update(usage)
 
     def _invalidate_prompt(self) -> None:
-        self._root_notices.trim_after_update()
         # Suspended behind a discussion fork: keep working but do not paint over
-        # the fork that owns the terminal (output rebuilds from the store later).
+        # the fork that owns the terminal.
         if self._fork_controller is not None and not self._fork_controller.is_visible(
             self
         ):
