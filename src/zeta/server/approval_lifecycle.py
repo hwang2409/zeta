@@ -654,7 +654,7 @@ class ApprovalLifecycle:
                 settlements.append(task)
         if not settlements:
             return None
-        return asyncio.gather(*settlements, return_exceptions=True)
+        return self._task_owner.join(*settlements)
 
     def _reserve(self, record: ApprovalRecord, decision: str) -> ApprovalRecord | None:
         if record.phase == "starting":
@@ -813,13 +813,12 @@ class ApprovalLifecycle:
                 finish = self._start_settlement(
                     record, self._finish_record(record, synthetic, WRITE_FAILED)
                 )
-                try:
-                    await approval_settlement.finish_despite_cancellation(
-                        lambda: asyncio.shield(finish)
-                    )
-                except BaseException as exc:
-                    self._release_gate(record, error=exc)
-                    raise
+                await approval_settlement.finish_despite_cancellation(
+                    lambda: self._task_owner.join(finish)
+                )
+                if finish.cancelled():
+                    # a finish cancelled before it ran never released the gate
+                    self._release_gate(record, resolution=synthetic)
                 return synthetic
             if owns_record:
                 await self._report_persistence_failure(
@@ -1299,14 +1298,15 @@ class ApprovalLifecycle:
             if not foreground_only or isinstance(key, str)
             if (settlement := self._reserve_termination(record, reason)) is not None
         ]
-        if settlements:
-            results = await asyncio.gather(*settlements, return_exceptions=True)
-            error = next(
-                (result for result in results if isinstance(result, BaseException)),
-                None,
+        if (
+            settlements
+            and not await self._task_owner.join(*settlements)
+            and not suppress_write_errors
+        ):
+            # each settlement's owner reported its failure; the caller learns only that it failed
+            raise ProtocolError(
+                ErrorDescriptor.APPROVAL_PERSISTENCE_FAILED, "approval persistence failed"
             )
-            if error is not None and not suppress_write_errors:
-                raise error
         await self.wait_for_approval_settlement()
 
     def _reserve_termination(

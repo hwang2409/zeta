@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import logging
+from pathlib import Path
 
 import pytest
 
@@ -17,6 +19,7 @@ from zeta.protocol.types import ToolCall
 from zeta.server import ZetaServer
 from zeta.server.approval_lifecycle import ExternalEnd
 from zeta.server.approval_settlement.owner import TaskOwner, queue_traceback
+from zeta.server.protocol import EventDescriptor
 
 _LOGGERS = (
     "zeta.server.approval_settlement.owner",
@@ -34,7 +37,9 @@ _ROWS = [
             "publisher", "recovered_decide", "abort_gate",
         } else (),
     )
-    for awaiter in ("decide", "publisher", "end", "recovered_decide", "abort_gate")
+    for awaiter in (
+        "decide", "publisher", "end", "recovered_decide", "abort_gate", "write_failed", "terminate",
+    )
     for settlement in ("settles", "fails")
     for loggers in ("enabled", "filtered")
 ] + [("end", settlement, "enabled", True) for settlement in ("settles", "fails")]
@@ -79,6 +84,9 @@ async def test_settlement_awaiters_report_once(
         entered.set()
         if awaiter == "end":
             await await_or_fail(release.wait(), what="release the held settlement")
+        if awaiter == "write_failed":
+            # the store is down: the abort publishes a live-only (write-failed) end
+            raise OSError("store down")
         if settlement == "fails":
             raise error
         return await resolve(store, request_id, decision, **kwargs)
@@ -109,7 +117,25 @@ async def test_settlement_awaiters_report_once(
             # test-contract: durability fail or pass the settlement's durable write.
             monkeypatch.setattr(ConversationStore, "resolve_approval_async", settle)
             params = {"request_id": request_id}
-            if awaiter == "decide":
+            if awaiter == "write_failed":
+                if settlement == "fails":
+                    admit = lifecycle._admit
+
+                    def fail_end(event, *args, **kwargs):
+                        if event is EventDescriptor.APPROVAL_END:
+                            raise error
+                        return admit(event, *args, **kwargs)
+
+                    # test-contract: seam fail the publisher of the write-failed end.
+                    monkeypatch.setattr(lifecycle, "_admit", fail_end)
+                # the failed deny makes the session unhealthy and cancels the turn; the
+                # turn's abort then finishes the approval with a write-failed end
+                reply = (await _request(reader, writer, 4, "deny", params))[-1]
+                assert reply["error"]["message"].startswith("approval persistence failed"), reply
+                await await_or_fail(lifecycle.wait_for_approval_settlement(), what="finish the abort")
+            elif awaiter == "terminate":
+                terminate_reply = (await _request(reader, writer, 4, "abort", {}))[-1]
+            elif awaiter == "decide":
                 reply = (await _request(reader, writer, 4, "deny", params))[-1]
                 assert reply.get("error") == (
                     {"code": -32000, "message": "private-awaiter-error"} if settlement == "fails" else None
@@ -148,6 +174,12 @@ async def test_settlement_awaiters_report_once(
         ]
         expected = 1 if settlement == "fails" and loggers == "enabled" else 0
         assert len(logged) == expected, f"one report per failed settlement: {logged}"
+        if awaiter == "terminate":
+            # the caller learns the abort failed; the settlement's owner reported why
+            assert terminate_reply.get("error") == ({
+                "code": -32000, "message": "approval persistence failed",
+                "data": {"code": "approval_persistence_failed"},
+            } if settlement == "fails" else None), terminate_reply
         if awaiter == "abort_gate":
             # the core gate falls back to the durable state; the error is not raised into it
             assert gate.result() is None
@@ -155,7 +187,7 @@ async def test_settlement_awaiters_report_once(
             # the decision lost to the server's abort, whether or not the abort's write failed
             assert recovered_reply["error"]["code"] == -32006, recovered_reply
         assert not any(name.startswith("_zeta") for name in vars(error)), "marker on the error"
-        if settlement == "settles":
+        if settlement == "settles" and awaiter != "write_failed":
             state = store.approval_state_now(request_id)
             assert state is not None and state[1] in {"deny", "abort"}, state
     finally:
@@ -193,3 +225,35 @@ async def test_cancelled_join_keeps_the_owned_task(caplog, outcome) -> None:
     finally:
         release.set()
         await await_or_fail(asyncio.gather(task, return_exceptions=True), what="clean up the task")
+
+
+_LIFECYCLE = Path(__file__).parents[1] / "src" / "zeta" / "server" / "approval_lifecycle.py"
+# gate futures a settlement resolves for the core; they are not TaskOwner tasks
+_GATE_FUTURES = {"admitted"}
+_TASK_STARTS = {"_start_settlement", "_install_abort", "_settlement_for_end"}
+
+
+def test_owned_settlements_are_awaited_only_through_join() -> None:
+    found = []
+    for node in ast.walk(ast.parse(_LIFECYCLE.read_text())):
+        if isinstance(node, ast.Await):
+            value = node.value
+            if isinstance(value, (ast.Name, ast.Attribute)) or (
+                isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute)
+                and value.func.attr in _TASK_STARTS
+            ):
+                found.append((node.lineno, ast.unparse(node)))
+        elif (
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name) and node.func.value.id == "asyncio"
+        ):
+            if node.func.attr in {"wait", "gather", "as_completed"} or (
+                node.func.attr in {"shield", "wait_for"} and node.args
+                and not isinstance(node.args[0], ast.Call)
+                and ast.unparse(node.args[0]) not in _GATE_FUTURES
+            ):
+                found.append((node.lineno, ast.unparse(node)))
+    assert not found, (
+        "await an owned approval settlement only through TaskOwner.join, so its owner "
+        f"stays the one report of its failure: {found}"
+    )

@@ -92,12 +92,14 @@ class TaskOwner:
         else:
             disposition.add_done_callback(lambda reply: None if reply.result() else report())
 
-    async def join(self, task: asyncio.Task[object]) -> None:
-        """Wait for an owned task; its failure stays with ``_finished``'s one report.
+    async def join(self, *tasks: asyncio.Task[Any]) -> bool:
+        """Wait for owned tasks; each failure stays with ``_finished``'s one report.
 
-        A cancelled caller gets CancelledError and the task keeps running.
+        Return whether every task returned. A cancelled caller gets CancelledError
+        and the tasks keep running.
         """
-        await asyncio.wait((task,))
+        await asyncio.wait(tasks)
+        return not any(task.cancelled() or task.exception() is not None for task in tasks)
 
     async def drain(self, timeout: float) -> None:
         loop = asyncio.get_running_loop()
