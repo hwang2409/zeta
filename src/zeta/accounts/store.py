@@ -787,37 +787,45 @@ _token_waiters: Counter[asyncio.Task[tuple[str, bool]]] = Counter()
 _token_shutdowns: Counter[tuple[asyncio.AbstractEventLoop, Path | None]] = Counter()
 
 
-@asynccontextmanager
-async def credential_shutdown(home: Path | None = None) -> AsyncIterator[None]:
-    """Freeze this loop's admissions and join owners without cancelling them.
-
-    With a home, other homes on an embedded runtime can keep refreshing.
-    Stop pre-send lock waiters and join their cleanup; drain sent work through publication.
-    """
+@contextmanager
+def credential_freeze(home: Path | None = None) -> Iterator[Callable[[], Awaitable[None]]]:
+    """Freeze this loop's admissions now and return the drain for later."""
     loop = asyncio.get_running_loop()
     root = home.absolute() if home is not None else None
     scope = (loop, root)
     _token_shutdowns[scope] += 1
     try:
-        pending = set()
+        owners = []
         for (owner_loop, path), (task, admission) in tuple(_token_tasks.items()):
             if owner_loop is loop and (root is None or path.is_relative_to(root)):
                 if not admission.sent:
                     admission.stop.set()
-                pending.add(task)
-        cancelled: asyncio.CancelledError | None = None
-        while pending:
-            try:
-                _, pending = await asyncio.wait(pending)
-            except asyncio.CancelledError as exc:
-                cancelled = cancelled or exc
-        if cancelled is not None:
-            raise cancelled
-        yield
+                owners.append(task)
+
+        async def drain() -> None:
+            pending = set(owners)
+            cancelled: asyncio.CancelledError | None = None
+            while pending:
+                try:
+                    _, pending = await asyncio.wait(pending)
+                except asyncio.CancelledError as exc:
+                    cancelled = cancelled or exc
+            if cancelled is not None:
+                raise cancelled
+
+        yield drain
     finally:
         _token_shutdowns[scope] -= 1
         if not _token_shutdowns[scope]:
             del _token_shutdowns[scope]
+
+
+@asynccontextmanager
+async def credential_shutdown() -> AsyncIterator[None]:
+    """Freeze and join credential owners without cancelling their work."""
+    with credential_freeze() as drain:
+        await drain()
+        yield
 
 
 async def finish_credential_work[T](work: Awaitable[T]) -> T:

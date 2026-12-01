@@ -15,7 +15,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from ..accounts.store import credential_shutdown
+from ..accounts.store import credential_freeze
 from ..config.settings import load_settings
 from ..core.session import SessionError, account_home
 from ..core.store import ConversationIntegrityError, TranscriptLoadError
@@ -591,6 +591,19 @@ class ZetaServer:
         self._close_task.result()
 
     async def _close_all(self, approval_settlement_timeout: float | None) -> None:
+        # Only the runtime owner may freeze its account home.
+        credential_scope = (
+            contextlib.nullcontext() if self._borrowed
+            else credential_freeze(account_home(self.home))
+        )
+        with credential_scope as drain_credentials:
+            await self._close_frozen(approval_settlement_timeout, drain_credentials)
+
+    async def _close_frozen(
+        self,
+        approval_settlement_timeout: float | None,
+        drain_credentials: Callable[[], Awaitable[None]] | None,
+    ) -> None:
         first: BaseException | None = None
 
         async def attempt(operation: Awaitable[object]) -> None:
@@ -636,17 +649,13 @@ class ZetaServer:
         for handler in handlers:
             handler.cancel()
 
-        # Only the runtime owner may freeze its account home.
-        credential_scope = (
-            contextlib.nullcontext() if self._borrowed
-            else credential_shutdown(account_home(self.home))
-        )
-        async with credential_scope:
-            await drain(handlers)
-            await drain(releases)
-            await attempt(self.account_operations.drain())
-            # The record owner waits for setup and transferred read completions.
-            await attempt(self.controllers.close(records, approval_settlement_timeout))
+        if drain_credentials is not None:
+            await attempt(drain_credentials())
+        await drain(handlers)
+        await drain(releases)
+        await attempt(self.account_operations.drain())
+        # The record owner waits for setup and transferred read completions.
+        await attempt(self.controllers.close(records, approval_settlement_timeout))
         if registry is not None:
             for client in clients:
                 await attempt(registry.flush(client))

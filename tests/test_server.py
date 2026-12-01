@@ -536,6 +536,57 @@ async def test_server_close_stops_refresh_waiting_for_account_lock(
 
 
 @pytest.mark.asyncio
+async def test_server_close_freezes_credentials_before_retention_join(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = ZetaServer(home=tmp_path, port=0, provider="codex")
+    credential = named_account_credentials(tmp_path, "codex")
+    credential.save(OAuthTokens("old-access", "old-refresh", 1.0))
+    probing = asyncio.Event()
+    retention_stopping = asyncio.Event()
+    finish_retention = asyncio.Event()
+    release_probe = threading.Event()
+    loop = asyncio.get_running_loop()
+    contains = credential.store.contains
+    requests = []
+
+    def blocked_probe(*args, **kwargs) -> bool:
+        loop.call_soon_threadsafe(probing.set)
+        assert release_probe.wait(10)
+        return contains(*args, **kwargs)
+
+    async def refresh(token: str, _client: httpx.AsyncClient) -> OAuthTokens:
+        requests.append(token)
+        return OAuthTokens("new-access", "rotated-refresh", 4_000_000_000)
+
+    async def stop_retention() -> None:
+        retention_stopping.set()
+        await await_or_fail(finish_retention.wait(), what="finish retention cleanup")
+
+    monkeypatch.setattr(credential.store, "contains", blocked_probe)
+    monkeypatch.setattr(credential, "refresh", refresh)
+    monkeypatch.setattr(server, "_retention_owner", SimpleNamespace(stop=stop_retention))
+    caller = asyncio.create_task(credential.access_token(httpx.AsyncClient))
+    closing = None
+    try:
+        await await_or_fail(probing.wait(), what="credential lookup entered")
+        closing = asyncio.create_task(server.close())
+        await await_or_fail(retention_stopping.wait(), what="retention cleanup entered")
+        release_probe.set()
+        with suppress(AccountCredentialLockTimeoutError):
+            await await_or_fail(caller, what="credential lookup during retention cleanup")
+        assert not requests, "credential lookup sent a refresh during retention cleanup"
+    finally:
+        release_probe.set()
+        finish_retention.set()
+        await await_or_fail(asyncio.gather(caller, return_exceptions=True), what="caller cleanup")
+        if closing is None:
+            await await_or_fail(server.close(), what="server cleanup")
+        else:
+            await await_or_fail(closing, what="server close")
+
+
+@pytest.mark.asyncio
 async def test_server_close_owns_cancellation_resistant_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

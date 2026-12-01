@@ -281,6 +281,8 @@ class AccountUsage:
         from .store import AccountCredentialLockTimeoutError
 
         async with _refresh_guard(self.store, account):
+            if self._stop is not None and self._stop.is_set():
+                return None
             state = read_usage(self.store, account, now=now)
             if state.freshness == "now" or (
                 state.last_attempt_at is not None
@@ -309,6 +311,8 @@ class AccountUsage:
             except (httpx.HTTPError, TimeoutError):
                 error = _NETWORK_ERROR
             except AccountCredentialLockTimeoutError:
+                if self._stop is not None and self._stop.is_set():
+                    self._write_failed(account, state, now, "refresh canceled; retry")
                 raise
             except CredentialReadError as exc:
                 if exc.errno in (errno.EMFILE, errno.ENFILE):
