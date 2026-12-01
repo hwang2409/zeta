@@ -217,7 +217,8 @@ The limits are fixed, not settings:
 - 32 physical connections across all transports, including connections that
   have not sent `hello`. This replaces the previous limit of 10 for all clients;
   legacy role limits and refusal behavior are unchanged. The 33rd connection
-  closes without a JSON-RPC response.
+  closes without a JSON-RPC response. Until `hello` succeeds, Serve closes the
+  connection if reading any request frame takes more than 10 seconds.
 
 In multi-controller mode, a controller may join another controller's session with
 `session_history_and_subscribe`. This gives the joining controller read history
