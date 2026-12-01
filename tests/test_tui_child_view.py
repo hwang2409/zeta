@@ -5,6 +5,7 @@ import os
 import re
 import sys
 from collections.abc import Callable
+from contextlib import aclosing
 from io import StringIO
 from pathlib import Path
 from time import perf_counter
@@ -19,7 +20,7 @@ from prompt_toolkit.layout.controls import BufferControl
 from prompt_toolkit.output.vt100 import Vt100_Output
 from rich.text import Text
 
-from tests.support.fake_backend import FakeBackend
+from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
 from tests.support.tui_child_view_home import (
     CHILD_ID,
@@ -33,7 +34,13 @@ from tests.support.tui_child_view_home import (
 )
 from zeta.core.checkpoints.mutation import AppendConversationRows, ConversationRow
 from zeta.core.store import ConversationStore
-from zeta.protocol.types import Message, MessageRole, TextContent
+from zeta.protocol.types import (
+    Message,
+    MessageRole,
+    StreamEventType,
+    TextContent,
+    ToolCall,
+)
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 from zeta.tui.app import TUIApp
@@ -105,11 +112,11 @@ async def _click_composer(app: TUIApp, pipe) -> None:
     await _send(pipe, f"\x1b[<0;10;{row}M\x1b[<0;10;{row}m")
 
 
-async def _enter_child(app: TUIApp, pipe, *, expect_loading: bool = False) -> None:
+async def _enter_child(app: TUIApp, pipe, *, child_id: str = CHILD_ID, expect_loading: bool = False) -> None:
     navigation = app._agent_navigation
     await _wait_until(
-        lambda: any(entry.path.name == CHILD_ID for entry in navigation.entries),
-        what="child 651 in the real agent picker",
+        lambda: any(entry.path.name == child_id for entry in navigation.entries),
+        what=f"child {child_id} in the real agent picker",
     )
     await _wait_until(
         lambda: not navigation.transcript_control.transition_pending(),
@@ -136,7 +143,7 @@ async def _enter_child(app: TUIApp, pipe, *, expect_loading: bool = False) -> No
         await _wait_until(navigation.list_focused, what="agent picker focus")
     await navigation.wait_for_publication()
     await _wait_until(navigation.list_focused, what="published focused agent picker")
-    while navigation.entries[navigation.selected_index].path.name != CHILD_ID:
+    while navigation.entries[navigation.selected_index].path.name != child_id:
         before = navigation.selected_index
         await _send(pipe, "\x1b[B")
         await _wait_until(
@@ -151,7 +158,7 @@ async def _enter_child(app: TUIApp, pipe, *, expect_loading: bool = False) -> No
         )
     await _wait_until(
         lambda: navigation.child_view_active
-        and navigation.current_path.name == CHILD_ID
+        and navigation.current_path.name == child_id
         and bool(navigation.transcript_control.transcript.units),
         what="focused child transcript",
     )
@@ -278,6 +285,87 @@ async def _assert_child_keeps_place(app: TUIApp, rows: list[str], how: str) -> N
 @pytest.fixture(scope="module")
 def child_view_fixture(tmp_path_factory: pytest.TempPathFactory) -> ChildViewHome:
     return generate_child_view_home(tmp_path_factory.mktemp("child-view-home"))
+
+
+@pytest.mark.asyncio
+async def test_running_child_streams_text_in_real_tui(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    text = "hello from the live child"
+    more = " and hello again"
+    consumed, allow_more, more_consumed, allow_tool, tool_started, finish = (
+        asyncio.Event() for _ in range(6)
+    )
+    run_turn = AgentLoop.run_turn
+
+    async def gated_turn(loop, *args, **kwargs):
+        async with aclosing(run_turn(loop, *args, **kwargs)) as events:
+            async for event in events:
+                yield event
+                if loop.agent_instance_id:
+                    if event.content == TextContent(text):
+                        consumed.set()
+                        await await_or_fail(allow_more.wait(), what="release next child delta")
+                    elif event.content == TextContent(more):
+                        more_consumed.set()
+                        await await_or_fail(allow_tool.wait(), what="release child tool call")
+                    elif event.type is StreamEventType.TOOL_EXECUTION_START:
+                        tool_started.set()
+                        await await_or_fail(finish.wait(), what="release tool execution")
+
+    monkeypatch.setattr(AgentLoop, "run_turn", gated_turn)
+    target = tmp_path / "live-tool-target.txt"
+    target.write_text("tool output")
+    backend = PerActorFakeBackend(
+        [ScriptedTurn(tool_calls=[ToolCall("spawn", "agent", {
+            "prompt": "child task", "description": "say hello", "background": True,
+        })]), ScriptedTurn(content=[TextContent("delegated")])],
+        {"child task": [
+            ScriptedTurn(
+                content=[TextContent(text), TextContent(more)],
+                tool_calls=[ToolCall("read", "read", {"path": str(target)})],
+            ),
+            ScriptedTurn(content=[TextContent("read complete")]),
+        ]},
+        parent_prompt="start child", parent_waits_for_children=False, gated_child_prompts=(),
+    )
+    store = ConversationStore(tmp_path / "sessions")
+    app = TUIApp(
+        AgentLoop(backend, store, skill_catalog=SkillCatalog.empty()),
+        provider="codex", model="offline", zeta_home=tmp_path,
+    )
+    output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=120), enable_cpr=False)
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
+        session = app._make_session()
+        task = asyncio.create_task(app.run(session))
+        try:
+            await _wait_until(
+                lambda: session.app.is_running and app.interaction_ready(), what="ready TUI"
+            )
+            assert app._submit_input("start child")
+            await _wait_for_screen(app, "delegated", "parent reply")
+            await await_or_fail(consumed.wait(), what="child delta reached its consumer")
+            app._finish_background_invalidation()
+            parent_screen = await _terminal_text(app)
+            await _enter_child(app, pipe, child_id="1")
+            screen = await _terminal_text(app)
+            assert "child task" in screen
+            assert text in screen, "child delta missing before completion"
+            assert text in parent_screen, "main card did not show child preview"
+
+            allow_more.set()
+            await await_or_fail(more_consumed.wait(), what="second delta reached its consumer")
+            await _wait_for_screen(app, text + more, "second delta in the open child view")
+            allow_tool.set()
+            await await_or_fail(tool_started.wait(), what="child tool started")
+            await _wait_for_screen(app, target.name, "tool activity before the child finishes")
+            assert (await _terminal_text(app)).count(text + more) == 1
+        finally:
+            allow_more.set()
+            allow_tool.set()
+            finish.set()
+            app.request_exit()
+            await await_or_fail(task, what="live child TUI shutdown")
 
 
 @pytest.mark.asyncio
