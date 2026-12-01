@@ -6,7 +6,7 @@ from enum import Enum, auto
 from ..core.checkpoints import ConversationEntry
 from ..core.retention.computer import public_tool_result
 from ..protocol.types import Message, StreamEvent, StreamEventType
-from ..tools.computer.projection import computer_state
+from ..tools.computer.projection import ComputerProjection, computer_state
 from .handlers.resources.account_list import FEATURE as ACCOUNT_FEATURE
 from .protocol import TOOL_OUTPUT_MAX_BYTES, EventDescriptor, bounded
 
@@ -209,7 +209,7 @@ def _computer_event_state(
     *,
     running: bool,
     public_result: Mapping[str, object] | None = None,
-) -> dict[str, str] | None:
+) -> ComputerProjection | None:
     call = event.tool_call
     if call is None:
         return None
@@ -221,7 +221,7 @@ def _computer_event_state(
     )
 
 
-def _computer_tool_call(event: StreamEvent, state: Mapping[str, str]) -> dict[str, object]:
+def _computer_tool_call(event: StreamEvent, state: ComputerProjection) -> dict[str, object]:
     assert event.tool_call is not None
     return {
         "id": event.tool_call.id,

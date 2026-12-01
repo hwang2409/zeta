@@ -1,9 +1,11 @@
 import asyncio
 import json
+from io import StringIO
 from types import SimpleNamespace
 from typing import Self
 
 import pytest
+from rich.console import Console
 
 from zeta.core.retention.computer import ComputerScreenshotRetention
 from zeta.core.store import ConversationStore
@@ -28,6 +30,7 @@ from zeta.server.handlers.history_projection import _history_entry_rows
 from zeta.server.handlers.registry import session_history
 from zeta.server.protocol import EventDescriptor, FrameCodec
 from zeta.server.session_replay.in_flight import InFlightReply
+from zeta.tui.render import render_event
 
 
 def _params(event: str, fields: dict[str, object]) -> bytes:
@@ -133,16 +136,17 @@ def test_live_projection_golden_params_are_byte_exact() -> None:
         assert _params(name, fields) == expected
 
 
-def _computer_event(control: str, *, bundle: object = "com.example.app", shortcut: object = "ctrl+opt+cmd+esc") -> StreamEvent:
-    call = ToolCall("computer-call", "computer", {"action": "type", "text": "secret input"})
+def _computer_event(control: str, *, action: str = "type", bundle: object = "com.example.app", shortcut: object = "ctrl+opt+cmd+esc") -> StreamEvent:
+    call = ToolCall("computer-call", "computer", {"action": action, "text": "secret input"})
     structured = {
         "computer": {
-            "action": "type",
+            "action": action,
             "control": control,
             "kill_switch": shortcut,
             "frontmost_bundle_id": bundle,
             "has_screenshot": True,
             "thumbnail": "raw-base64",
+            **({"ax_elements": 3, "ax_partial": True} if action == "observe" else {}),
         },
         "unrelated": "private result",
     }
@@ -239,8 +243,9 @@ def test_computer_projection_omits_malformed_optional_values_and_extras() -> Non
     assert len(json.dumps(params)) < 1000
 
 
-def test_computer_history_matches_live_state_and_stubs_images() -> None:
-    event = _computer_event("denied", bundle="com.denied.exact")
+@pytest.mark.parametrize("action", ["type", "observe"])
+def test_computer_history_matches_live_state_and_stubs_images(action: str) -> None:
+    event = _computer_event("idle" if action == "observe" else "denied", action=action, bundle="com.example.app")
     live = _wire(event, start=False)
     result = event.tool_result
     assert result is not None
@@ -272,6 +277,14 @@ def test_computer_history_matches_live_state_and_stubs_images() -> None:
     history_wire = json.dumps(rows)
     assert "raw-base64" not in history_wire
     assert "private result" not in history_wire
+    if action == "observe":
+        assert live["computer"]["ax_elements"] == 3
+        assert live["computer"]["ax_partial"] is True
+        assert "private result" not in json.dumps(live)
+        output = StringIO()
+        Console(file=output, width=80, force_terminal=False).print(render_event(event))
+        assert "observe · idle · AX: 3 elements (partial)" in output.getvalue()
+        assert "private result" not in output.getvalue()
 
 
 @pytest.mark.asyncio

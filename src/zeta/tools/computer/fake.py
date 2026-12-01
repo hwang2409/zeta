@@ -5,8 +5,15 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from io import BytesIO
+from uuid import uuid4
 
-from .backend import Button, ScreenFrame, ScreenState
+from .backend import (
+    AccessibilitySnapshot,
+    Button,
+    ComputerError,
+    ScreenFrame,
+    ScreenState,
+)
 
 
 def _solid_png(width: int, height: int) -> bytes:
@@ -38,6 +45,7 @@ class FakeBackend:
     locked: bool = False
     secure_input: bool = False
     frontmost_bundle_id: str | None = "com.example.app"
+    snapshot: AccessibilitySnapshot = field(default_factory=lambda: AccessibilitySnapshot(()))
     actions: list[tuple] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -55,6 +63,14 @@ class FakeBackend:
             self.origin_x,
             self.origin_y,
         )
+
+    async def ax_snapshot(self, frontmost_bundle_id: str) -> AccessibilitySnapshot:
+        self.actions.append(("ax_snapshot", frontmost_bundle_id))
+        if self.frontmost_bundle_id != frontmost_bundle_id:
+            raise ComputerError("not_permitted", "frontmost app changed; observe again")
+        generation = uuid4().hex
+        nodes = [dict(node, id=f"{generation}:{i}") for i, node in enumerate(self.snapshot.nodes, 1)]
+        return AccessibilitySnapshot(nodes, self.snapshot.partial, self.snapshot.has_window)
 
     async def move(self, x: int, y: int) -> None:
         self.actions.append(("move", x, y))

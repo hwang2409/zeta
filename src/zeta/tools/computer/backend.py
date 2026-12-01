@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Literal, NotRequired, Protocol, TypedDict
 
 Button = Literal["left", "right", "middle"]
 Modifiers = tuple[str, ...]
@@ -52,10 +52,30 @@ class ScreenState:
     frontmost_bundle_id: str | None
 
 
+class AccessibilityNode(TypedDict):
+    id: str
+    role: str
+    subrole: NotRequired[str]
+    label: NotRequired[str]
+    value: NotRequired[str]
+    enabled: NotRequired[bool]
+    focused: NotRequired[bool]
+    bounds: NotRequired[list[float]]  # x, y, width, height in global points
+
+
+@dataclass(frozen=True, slots=True)
+class AccessibilitySnapshot:
+    nodes: Sequence[AccessibilityNode]
+    partial: bool = False
+    has_window: bool = True
+
+
 class ComputerBackend(Protocol):
     """Capture and input on one desktop. Coordinates are backend points."""
 
     async def screenshot(self, display: int | None = None) -> ScreenFrame: ...
+
+    async def ax_snapshot(self, frontmost_bundle_id: str) -> AccessibilitySnapshot: ...
 
     async def move(self, x: int, y: int) -> None: ...
 

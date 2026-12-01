@@ -64,6 +64,8 @@ def test_helper_builds_and_answers_hello() -> None:
         )
         binary = Path(tmp) / "zeta-computer-helper"
         assert binary.exists() and binary.stat().st_mode & 0o111
+        output = subprocess.check_output([str(binary), "--selftest-ax-snapshot"], text=True, timeout=15)
+        assert output.strip() == "AX snapshot self-test ok"
 
         with HelperClient([str(binary)], timeout=15.0) as client:
             reply = client.request("hello")

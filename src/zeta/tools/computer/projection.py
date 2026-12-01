@@ -3,12 +3,24 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import NotRequired, TypedDict
+
+from .observation import MAX_AX_NODES
 
 CONTROL_STATES = frozenset({"active", "idle", "denied", "killed"})
 KILL_SHORTCUT = "ctrl+opt+cmd+esc"
 _MAX_ACTION = 64
 _MAX_BUNDLE_ID = 255
 _MAX_SHORTCUT = 64
+
+
+class ComputerProjection(TypedDict):
+    action: str
+    control: str
+    kill_switch: NotRequired[str]
+    frontmost_bundle_id: NotRequired[str]
+    ax_elements: NotRequired[int]
+    ax_partial: NotRequired[bool]
 
 
 def _optional_text(value: object, limit: int) -> str | None:
@@ -21,7 +33,7 @@ def computer_state(
     structured_content: object = None,
     *,
     running: bool,
-) -> dict[str, str] | None:
+) -> ComputerProjection | None:
     """Return the fixed public state for one computer call, or ``None``."""
 
     structured = structured_content if isinstance(structured_content, Mapping) else {}
@@ -38,10 +50,10 @@ def computer_state(
     if action is None:
         action = _optional_text(args.get("action"), _MAX_ACTION) or "action"
     control = "active" if running else state.get("control", "idle")
-    if control not in CONTROL_STATES:
+    if not isinstance(control, str) or control not in CONTROL_STATES:
         control = "idle"
 
-    projected = {"action": action, "control": control}
+    projected: ComputerProjection = {"action": action, "control": control}
     shortcut = (
         KILL_SHORTCUT
         if running
@@ -52,4 +64,8 @@ def computer_state(
         projected["kill_switch"] = shortcut
     if bundle is not None:
         projected["frontmost_bundle_id"] = bundle
+    count, partial = state.get("ax_elements"), state.get("ax_partial")
+    if not running and action == "observe" and type(count) is int and 0 <= count <= MAX_AX_NODES and type(partial) is bool:
+        projected["ax_elements"] = count
+        projected["ax_partial"] = partial
     return projected
