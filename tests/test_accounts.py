@@ -1306,7 +1306,13 @@ async def test_backend_joins_aborted_refresh_before_closing_transport(
         caller.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(caller, 10)
-        outcome = await asyncio.wait_for(backend.aclose(), 10)
+        retiring = asyncio.Task(backend.aclose(), eager_start=True)
+        try:
+            assert not retiring.done()
+            assert order == []
+        finally:
+            release.set()
+            outcome = await asyncio.wait_for(retiring, 10)
         assert order == ["refresh ended", "transport closed"]
         assert not outcome.failures
     finally:

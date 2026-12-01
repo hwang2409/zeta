@@ -1089,7 +1089,7 @@ async def _run_tui(app: object, args: argparse.Namespace) -> tuple[bool, bool]:
         fork_args.continue_session = False
         fork_args.prompt = None
         fork_args.no_session = False
-        return create_app(fork_args)
+        return create_app(fork_args, account_homes=app._account_homes)
 
     async def build_fork(fork_id: str) -> object:
         return await asyncio.to_thread(_build_fork, fork_id)

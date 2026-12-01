@@ -11,7 +11,8 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import Any
 
-from ..accounts import AccountId
+from ..accounts import AccountId, account_provider, api_key_mode
+from ..accounts.home import AccountHome, AccountHomes
 from ..config.settings import load_settings
 from ..config.settings import resolve as resolve_settings
 from ..core.approval import ApprovalPolicy
@@ -26,6 +27,7 @@ from ..core.session import (
     OpenedSession,
     SessionManager,
     SessionMetadata,
+    account_home,
     login_home,
     persist_metadata_change,
 )
@@ -118,6 +120,7 @@ def default_backend(
     ollama_base_url: str | None = None,
     token_budget: int | None = None,
     account: AccountId | None = None,
+    account_runtime: AccountHome | None = None,
 ) -> tuple[CompletionBackend, str]:
     if provider == "fake":
         raise ValueError(REMOVED_PROVIDER_ERROR)
@@ -132,6 +135,8 @@ def default_backend(
     }
     if account is not None:
         kwargs["account"] = account
+    if account_runtime is not None:
+        kwargs["account_runtime"] = account_runtime
     if ollama_base_url is not None:
         kwargs["ollama_base_url"] = ollama_base_url
     return build_backend(provider, model, **kwargs)
@@ -224,6 +229,7 @@ class ServerRuntime:
         backend_factory: BackendFactory | None = None,
     ) -> None:
         self.home = Path(home).expanduser().resolve()
+        self.account_homes = AccountHomes()
         self.cwd = Path(cwd or Path.cwd()).expanduser().resolve()
         self._server_provider = provider
         self._server_model = model
@@ -280,6 +286,8 @@ class ServerRuntime:
         credential_kwargs: dict[str, object] = {}
         if account is not None:
             credential_kwargs["account"] = account
+            if self._state is not None:
+                credential_kwargs["account_runtime"] = self._state.loop.account_context.account_runtime
         elif self._state is not None:
             credential_kwargs = self._state.loop.account_context.backend_kwargs(
                 provider
@@ -310,6 +318,7 @@ class ServerRuntime:
     ) -> ServerRuntime:
         runtime = cls.__new__(cls)
         runtime.home = Path(home).expanduser().resolve()
+        runtime.account_homes = AccountHomes()
         runtime.cwd = Path.cwd().resolve()
         runtime._server_provider = opened.metadata.provider
         runtime._server_model = opened.metadata.model
@@ -341,7 +350,7 @@ class ServerRuntime:
         event loop may call it (the provider is already resolved)."""
         runtime = type(self).__new__(type(self))
         for name in (
-            "home", "cwd", "_server_provider", "_server_model", "_server_tools",
+            "home", "cwd", "account_homes", "_server_provider", "_server_model", "_server_tools",
             "_server_disallowed_tools", "_require_tools", "_allow_hooks",
             "_auto_memory", "_cli_yolo", "_max_turns", "_test_scripted_provider",
             "backend_factory", "manager", "retention_event_sink", "retention_wake", "_launch_scope",
@@ -915,6 +924,7 @@ class ServerRuntime:
             cwd=cwd,
             manager=self.manager,
             backend_builder=self._build_backend,
+            account_homes=self.account_homes,
             auto_project=False,
             project_id=project_id,
             on_plan_mode_change=persist_plan_mode,
@@ -939,6 +949,7 @@ class ServerRuntime:
         ollama_base_url: str | None = None,
         token_budget: int | None = None,
         account: AccountId | None = None,
+        account_runtime: AccountHome | None = None,
         use_backend_factory: bool = True,
     ) -> tuple[CompletionBackend, str]:
         if use_backend_factory and self.backend_factory is not None:
@@ -960,6 +971,11 @@ class ServerRuntime:
             kwargs["account"] = account
         if ollama_base_url is not None:
             kwargs["ollama_base_url"] = ollama_base_url
+        if account_provider(provider) is not None and not api_key_mode(provider):
+            kwargs["account_runtime"] = (
+                account_runtime if account_runtime is not None
+                else self.account_homes.open(account_home(home))
+            )
         return default_backend(provider, model, home, **kwargs)
 
     def _config(

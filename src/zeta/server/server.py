@@ -350,6 +350,7 @@ class ZetaServer:
         self.notification_presentations = NotificationPresentation()
         self.turn_contexts = PendingTurnContexts()
         self.foreground_event_publisher = foreground_event_publisher or ForegroundEventPublisher()
+        self._account_homes = None if self._borrowed else runtime.account_homes
         control = ServeControl(self, runtime, self.foreground_event_publisher)
         # every pair shares this manager; sessionless reads use it with no record
         self.manager = runtime.manager
@@ -626,6 +627,8 @@ class ZetaServer:
             registry.stop_admission()
         self.controllers.freeze()
         self.account_operations.freeze()
+        if self._account_homes is not None:
+            self._account_homes.freeze()
         clients = () if registry is None else registry.clients()
         records = self.controllers.records()
         if registry is not None:
@@ -660,6 +663,8 @@ class ZetaServer:
 
         # The record owner waits for setup and transferred read completions.
         await attempt(self.controllers.close(records, approval_settlement_timeout))
+        if self._account_homes is not None:
+            await attempt(self._account_homes.close())
         if registry is not None:
             for client in clients:
                 await attempt(registry.flush(client))
