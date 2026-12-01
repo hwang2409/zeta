@@ -5,6 +5,9 @@ import Carbon
 
 final class EvalWindow {
     private var claimed: AXUIElement?
+    private var ownedTextEdit: NSRunningApplication?
+    private var textEditBefore: [Int: [String]] = [:]
+    private let textEdit = "com.apple.TextEdit"
     private var bundleID = ""
     private var marker = ""
     private var documentRoot = ""
@@ -25,10 +28,15 @@ final class EvalWindow {
         return value as? T
     }
 
-    private func application(_ bundle: String) throws -> AXUIElement? {
+    private func process(_ bundle: String) throws -> NSRunningApplication? {
+        if bundle == textEdit { return ownedTextEdit.flatMap { $0.isTerminated ? nil : $0 } }
         let matches = NSRunningApplication.runningApplications(withBundleIdentifier: bundle)
         guard matches.count <= 1 else { throw refused("multiple instances of fixture app") }
-        guard let process = matches.first else { return nil }
+        return matches.first
+    }
+
+    private func application(_ bundle: String) throws -> AXUIElement? {
+        guard let process = try process(bundle) else { return nil }
         let app = AXUIElementCreateApplication(process.processIdentifier)
         AXUIElementSetMessagingTimeout(app, 1)
         return app
@@ -69,6 +77,9 @@ final class EvalWindow {
         guard let before, !bundleID.isEmpty else { throw refused("fixture window was not prepared") }
         let excluded = before.map(\.window)
         let windows = try windows(bundleID)
+        if bundleID == textEdit && windows.contains(where: { !matches($0) }) {
+            throw refused("isolated TextEdit opened a non-fixture window; not sending input")
+        }
         claimed = try claimNewWindow(windows, excluding: excluded, isSame: CFEqual, matches: matches)
         if claimed != nil { return ["claimed": true] }
         let newWindows = windows.filter { window in !excluded.contains { CFEqual($0, window) } }
@@ -81,7 +92,7 @@ final class EvalWindow {
             return value
         }
         return ["claimed": false, "new_windows": newWindows.count, "fixture_documents": observed,
-                "finished_launching": NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first?.isFinishedLaunching as Any? ?? NSNull()]
+                "finished_launching": (try process(bundleID))?.isFinishedLaunching as Any? ?? NSNull()]
     }
 
     private func tabs(_ item: AXUIElement, depth: Int) -> [String] {
@@ -105,8 +116,62 @@ final class EvalWindow {
         }
     }
 
+    private func existingTextEditWindows() throws -> [Int: [String]] {
+        let pids = Set(NSRunningApplication.runningApplications(withBundleIdentifier: textEdit)
+            .filter { $0.processIdentifier != ownedTextEdit?.processIdentifier }.map { Int($0.processIdentifier) })
+        guard let rows = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] else {
+            throw refused("could not read existing TextEdit window metadata")
+        }
+        var snapshot: [Int: [String]] = [:]
+        for row in rows {
+            guard let pid = row[kCGWindowOwnerPID as String] as? Int, pids.contains(pid),
+                  row[kCGWindowLayer as String] as? Int == 0,
+                  let id = row[kCGWindowNumber as String] as? Int else { continue }
+            snapshot[id] = [String(pid), row[kCGWindowName as String] as? String ?? ""]
+        }
+        return snapshot
+    }
+
+    private func launchTextEdit(_ target: String) throws -> [String: Any] {
+        guard !documentRoot.isEmpty, canonicalDocumentPath(target) == documentRoot,
+              let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: textEdit) else {
+            throw refused("invalid isolated TextEdit fixture target")
+        }
+        let existing = Set(NSRunningApplication.runningApplications(withBundleIdentifier: textEdit).map(\.processIdentifier))
+        let config = NSWorkspace.OpenConfiguration()
+        config.createsNewApplicationInstance = true
+        config.arguments = ["-ApplePersistenceIgnoreState", "YES", "-NSQuitAlwaysKeepsWindows", "NO"]
+        let completion = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var result: NSRunningApplication?
+        var failure = "no fresh TextEdit process returned"
+        var abandoned = false
+        NSWorkspace.shared.open([URL(fileURLWithPath: target)], withApplicationAt: appURL, configuration: config) { app, error in
+            lock.lock()
+            defer { lock.unlock(); completion.signal() }
+            if let app, app.bundleIdentifier == self.textEdit, !existing.contains(app.processIdentifier) {
+                if abandoned { app.forceTerminate() }
+                else { result = app }
+            }
+            if let error { failure = "LaunchServices error \((error as NSError).code)" }
+        }
+        let timedOut = completion.wait(timeout: .now() + 4) == .timedOut
+        lock.lock()
+        defer { lock.unlock() }
+        ownedTextEdit = result
+        if timedOut && result == nil {
+            abandoned = true
+            throw refused("timed out launching isolated TextEdit")
+        }
+        guard let result else { throw refused(failure) }
+        return ["launch": "isolated-textedit", "pid": result.processIdentifier]
+    }
+
     private func verify(excludingClaim: Bool) throws -> String {
         guard let before else { return "not_checked" }
+        if bundleID == textEdit {
+            return try existingTextEditWindows() == textEditBefore ? "unchanged" : "changed"
+        }
         let windows = try windows(bundleID).filter { window in
             !(excludingClaim && (claimed.map { CFEqual($0, window) } ?? false))
         }
@@ -118,7 +183,7 @@ final class EvalWindow {
     private func launch(_ target: String) throws -> [String: Any] {
         guard before != nil else { throw refused("window launch was not prepared") }
         guard try verify(excludingClaim: false) == "unchanged" else { return ["window_check": "changed"] }
-        if bundleID == "com.apple.TextEdit" { return ["launch": "open"] }
+        if bundleID == textEdit { return try launchTextEdit(target) }
         guard ["com.apple.Safari", "com.apple.finder"].contains(bundleID) else { throw refused("unsupported fixture app") }
         let address = NSAppleEventDescriptor(bundleIdentifier: bundleID)
         let permission = AEDeterminePermissionToAutomateTarget(address.aeDesc, typeWildCard, typeWildCard, false)
@@ -183,6 +248,9 @@ final class EvalWindow {
         var pid: pid_t = 0
         guard AXValueGetValue(pos, .cgPoint, &origin), AXValueGetValue(size, .cgSize, &dim),
               AXUIElementGetPid(window, &pid) == .success else { throw refused("invalid claimed window geometry") }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+            throw refused("claimed window is not frontmost")
+        }
         let frame = CGRect(origin: origin, size: dim)
         let content = CGRect(x: frame.minX + inset.x, y: frame.minY + inset.y,
                              width: frame.width - inset.x, height: frame.height - inset.y)
@@ -222,6 +290,15 @@ final class EvalWindow {
     }
 
     func cleanup() throws -> Bool {
+        if let app = ownedTextEdit {
+            if !app.isTerminated {
+                app.forceTerminate()
+                return false
+            }
+            claimed = nil
+            ownedTextEdit = nil
+            return true
+        }
         guard let window = claimed else { return true }
         if try windows(bundleID).contains(where: { CFEqual($0, window) }) {
             try close(window)
@@ -252,7 +329,7 @@ final class EvalWindow {
             guard let target = req["target"] as? String else { throw refused("missing launch target") }
             return try launch(target)
         case "confine_prepare":
-            guard claimed == nil, let bundle = req["bundle"] as? String,
+            guard claimed == nil, ownedTextEdit == nil, let bundle = req["bundle"] as? String,
                   let title = req["marker"] as? String, !title.isEmpty,
                   let root = req["document_root"] as? String,
                   let shortcuts = req["keys"] as? [String], let texts = req["texts"] as? [String],
@@ -264,9 +341,14 @@ final class EvalWindow {
             keys = Set(shortcuts)
             allowedText = Set(texts)
             inset = CGPoint(x: offsets[0], y: offsets[1])
-            before = try snapshot(windows(bundleID))
+            if bundle == textEdit {
+                textEditBefore = try existingTextEditWindows()
+                before = []
+            } else {
+                before = try snapshot(windows(bundleID))
+            }
             // LaunchServices may reuse a Safari or Finder window instead of opening a new one.
-            if req["require_no_windows"] as? Bool == true && before?.isEmpty == false {
+            if req["require_no_windows"] as? Bool == true && (bundle == textEdit ? !textEditBefore.isEmpty : before?.isEmpty == false) {
                 return ["has_windows": true]
             }
             return ["has_windows": false]

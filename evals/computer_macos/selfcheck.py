@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -34,28 +33,18 @@ async def check(helper: Path, root: Path) -> None:
     foreign, owned = Desktop([str(helper)]), Desktop([str(helper)])
     try:
         await owned.preflight()
-        await foreign.open_window(task, first, "")
-        await owned._call("confine_prepare", bundle=TEXTEDIT, marker=task.document,
-                          document_root=str(first / task.document), keys=[], texts=[], inset=[0, 35])
-        if (await owned._call("confine_claim"))["claimed"]:
-            raise RuntimeError("a pre-existing window was claimed")
-        await owned.close_window()
-        await owned.verify_windows()
-        await foreign.screenshot()
-        print("pre-existing disposable window: not claimed or closed", flush=True)
-        await owned.open_window(task, second, "")
+        await owned.open_window(task, first, "")
         frame = await owned.screenshot()
         await _refused(owned, "click", "outside claimed window", x=frame.origin_x - 1, y=frame.origin_y)
-        await asyncio.to_thread(subprocess.run, ["/usr/bin/open", "-b", TEXTEDIT, str(first / task.document)],
-                                check=True, timeout=4, capture_output=True)
-        async with asyncio.timeout(4):
-            while True:
-                try:
-                    await MacBackend.screenshot(foreign)
-                except ComputerError:
-                    await asyncio.sleep(0.1)
-                else:
-                    break
+        await foreign._call("confine_prepare", bundle=TEXTEDIT, marker=task.document,
+                            document_root=str(first / task.document), keys=[], texts=[], inset=[0, 35])
+        if (await foreign._call("confine_claim"))["claimed"]:
+            raise RuntimeError("a pre-existing window was claimed")
+        await foreign.close_window()
+        await foreign.verify_windows()
+        await owned.screenshot()
+        print("pre-existing disposable window: not claimed or closed", flush=True)
+        await foreign.open_window(task, second, "")
         await _refused(owned, "key", "not frontmost", combo="escape")
         owned.stop_input()
         await owned.close_window()
