@@ -84,7 +84,19 @@ def classify_oauth_refresh_failure(
     oauth_error = (
         response_body.get("error") if isinstance(response_body, Mapping) else None
     )
-    if status_code == 401 or (status_code == 400 and oauth_error == "invalid_grant"):
+    if status_code == 401 or (
+        status_code == 400
+        and (
+            oauth_error == "invalid_grant"
+            or isinstance(oauth_error, Mapping)
+            and oauth_error.get("code") in (
+                "invalid_grant",
+                "refresh_token_reused",
+                "refresh_token_expired",
+                "refresh_token_invalidated",
+            )
+        )
+    ):
         return OAuthRefreshFailure.LOGIN_REQUIRED
     return OAuthRefreshFailure.PERMANENT
 
