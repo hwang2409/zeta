@@ -29,6 +29,7 @@ from ..config.settings import (
     load_settings,  # noqa: F401 — monkey-patched by tests via zeta.tui.app.load_settings
 )
 from ..core.approval import ApprovalPolicy
+from ..core.process_env import subprocess_env
 from ..core.project_context import (
     discover_project,
     load_project_context,  # noqa: F401 — monkey-patched by tests via zeta.tui.app.load_project_context
@@ -1271,7 +1272,9 @@ class TUIApp(
         command = shlex.join(project_instructions_editor_command(path))
         async def run() -> str:
             try: status = await run_in_terminal(
-                    lambda: subprocess.call(command, shell=True, stderr=subprocess.STDOUT),
+                    lambda: subprocess.call(
+                        command, shell=True, stderr=subprocess.STDOUT, env=subprocess_env()
+                    ),
                     in_executor=True,
                 )
             except (OSError, RuntimeError) as exc: return f"project instructions editor error: {exc} ({path})"
