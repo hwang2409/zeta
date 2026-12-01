@@ -2057,6 +2057,20 @@ for permission guidance or a helper failure, and `warning` instead of
 `kill_switch` when the helper cannot confirm that the keyboard shortcut is available.
 `tool_start` does not advertise an unverified shortcut.
 
+Completed visual verification on `computer` can add `computer.settle` to
+`tool_end` and fidelity history. It contains only `elapsed_ms` and `samples`
+(nonnegative integers), `changed`, and `timed_out` (booleans). For a batch, the
+numbers are sums across members that returned settle outcomes, and each boolean
+is true if any of those outcomes was true. Probe frames and baselines are not
+returned or stored. A timeout or lack of visible change is not an action error.
+When a probe cannot prove the focused window's identity or bounds, it captures
+no fallback display pixels. The result sets `computer.settle_unavailable: true`
+without treating the skipped verification as an input error. A batch can have
+both `settle_unavailable` and outcomes from other members.
+`wait` with `until: "change_then_stable"` uses `duration` (0–10 seconds) as
+its polling limit and returns the usual follow-up screenshot. Fixed waits
+omit `settle`.
+
 A successful `computer` `observe` call includes `ax_elements` (0–300) and
 `ax_partial` (boolean) in its `computer` state on `tool_end` and fidelity
 history. The count is the number of accessibility elements shown to the

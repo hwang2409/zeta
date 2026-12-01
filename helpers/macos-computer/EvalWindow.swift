@@ -5,7 +5,6 @@ import ApplicationServices
 final class EvalWindow {
     private var claimed: AXUIElement?
     private var ownedKey: WindowIdentity.Key?
-    var claimedWindowID: CGWindowID { ownedKey?.id ?? 0 }
     var isBrowserTrial: Bool { enabled && bundleID == browser }
     private var claimFrame = CGRect.null
     private var browserClaimWindows: Set<WindowIdentity.Key>?
@@ -248,9 +247,10 @@ final class EvalWindow {
         guard let window = claimed, let ownedKey, WindowIdentity.Key(window) == ownedKey,
               let app = application(),
               let focused: AXUIElement = attr(app, kAXFocusedWindowAttribute), WindowIdentity.Key(focused) == ownedKey,
-              frontmostBundleID() == bundleID, sheets(window).isEmpty else {
-            throw refused("claimed window is not frontmost or has a dialog")
+              frontmostBundleID() == bundleID else {
+            throw refused("claimed window is not frontmost")
         }
+        guard sheets(window).isEmpty else { throw refused("claimed window has a dialog") }
         guard let pos: AXValue = attr(window, kAXPositionAttribute),
               let size: AXValue = attr(window, kAXSizeAttribute) else { throw refused("claimed window has no bounds") }
         var origin = CGPoint.zero
@@ -294,7 +294,7 @@ final class EvalWindow {
         return (ownedKey, frame, content, hit, window)
     }
 
-    func captureScope() throws -> (pid_t, CGRect, CGRect) {
+    func captureScope() throws -> (WindowIdentity.Key, CGRect, CGRect) {
         let (owner, axFrame, target, _, _) = try scope()
         guard let current = WindowIdentity.resolve(owner, in: try WindowIdentity.list(.optionOnScreenOnly)),
               current.layer == 0 else {
@@ -304,7 +304,7 @@ final class EvalWindow {
         guard frame == axFrame else {
             throw refused("pinned capture bounds differ: claim=\(claimFrame), AX now=\(axFrame), CG now=\(frame)")
         }
-        return (owner.pid, frame, target)
+        return (owner, frame, target)
     }
 
     func checkClaim() throws {

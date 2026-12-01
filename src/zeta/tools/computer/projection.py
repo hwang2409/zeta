@@ -6,13 +6,25 @@ from collections.abc import Mapping
 from typing import NotRequired, TypedDict
 
 from . import BATCH_ACTIONS, BATCH_MAX, BATCH_MIN
-from .backend import ELEMENT_ACTIONS, KILL_SWITCH_WARNING
+from .backend import (
+    ELEMENT_ACTIONS,
+    KILL_SWITCH_WARNING,
+    MAX_SETTLE_SAMPLES,
+    MAX_WAIT_S,
+)
 from .observation import MAX_AX_NODES, valid_element_id
 
 CONTROL_STATES = frozenset({"active", "idle", "denied", "killed"})
 _MAX_ACTION = 64
 _MAX_BUNDLE_ID = 255
 _MAX_SHORTCUT = 64
+
+
+class SettleProjection(TypedDict):
+    elapsed_ms: int
+    samples: int
+    changed: bool
+    timed_out: bool
 
 
 class ComputerProjection(TypedDict):
@@ -23,12 +35,14 @@ class ComputerProjection(TypedDict):
     ax_elements: NotRequired[int]
     ax_partial: NotRequired[bool]
     element_id: NotRequired[str]
+    helper_diagnostic: NotRequired[str]
+    warning: NotRequired[str]
     batch_total: NotRequired[int]
     batch_completed: NotRequired[int]
     stopped_index: NotRequired[int]
     stopped_action: NotRequired[str]
-    warning: NotRequired[str]
-    helper_diagnostic: NotRequired[str]
+    settle: NotRequired[SettleProjection]
+    settle_unavailable: NotRequired[bool]
 
 
 def _optional_text(value: object, limit: int) -> str | None:
@@ -104,4 +118,21 @@ def computer_state(
             index, stopped = state.get("stopped_index"), state.get("stopped_action")
             if type(index) is int and index == completed < total and isinstance(stopped, str) and stopped in BATCH_ACTIONS:
                 projected.update(stopped_index=index, stopped_action=stopped)
+    if not running:
+        if settle := _settle_state(state.get("settle"), projected.get("batch_total", 1)):
+            projected["settle"] = settle
+        if state.get("settle_unavailable") is True:
+            projected["settle_unavailable"] = True
     return projected
+
+
+def _settle_state(raw: object, limit: int) -> SettleProjection | None:
+    if not isinstance(raw, Mapping):
+        return None
+    elapsed, samples = raw.get("elapsed_ms"), raw.get("samples")
+    changed, timed_out = raw.get("changed"), raw.get("timed_out")
+    if (type(elapsed) is int and 0 <= elapsed <= MAX_WAIT_S * 1000 * limit
+            and type(samples) is int and 0 <= samples <= MAX_SETTLE_SAMPLES * limit
+            and type(changed) is bool and type(timed_out) is bool):
+        return {"elapsed_ms": elapsed, "samples": samples, "changed": changed, "timed_out": timed_out}
+    return None

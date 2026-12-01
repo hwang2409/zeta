@@ -8,12 +8,14 @@ from io import BytesIO
 from uuid import uuid4
 
 from .backend import (
+    AUTOMATIC_SETTLE_S,
     AccessibilitySnapshot,
     Button,
     ComputerError,
     ElementAction,
     ScreenFrame,
     ScreenState,
+    SettleOutcome,
 )
 
 
@@ -69,6 +71,18 @@ class FakeBackend:
             self.origin_x,
             self.origin_y,
         )
+
+    async def fingerprint(self, bundle: str) -> int:
+        self._check_ax_guards()
+        if self.frontmost_bundle_id != bundle:
+            raise ComputerError("not_permitted", "frontmost app changed during visual verification")
+        return 1
+
+    async def settle(
+        self, bundle: str, *, token: int | None = None, duration: float = AUTOMATIC_SETTLE_S,
+    ) -> SettleOutcome:
+        await self.fingerprint(bundle)
+        return SettleOutcome(0, 1, token is not None, token is None)
 
     async def ax_snapshot(self, frontmost_bundle_id: str) -> AccessibilitySnapshot:
         self._check_ax_guards()
