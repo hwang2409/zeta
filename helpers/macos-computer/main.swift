@@ -101,7 +101,9 @@ func killCallback(
 
 // best-effort: needs Accessibility. if it cannot be created (headless CI, no grant) the helper
 // still runs; input ops just fail with not_permitted on their own.
-func installKillSwitch() {
+func installKillSwitch() -> Bool {
+    let ready = DispatchSemaphore(value: 0)
+    let installed = Flag()
     let thread = Thread {
         let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
         guard
@@ -111,15 +113,20 @@ func installKillSwitch() {
         else {
             FileHandle.standardError.write(
                 Data("zeta-computer-helper: kill switch unavailable (grant Accessibility)\n".utf8))
+            ready.signal()
             return
         }
         let source = CFMachPortCreateRunLoopSource(nil, tap, 0)
         CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
+        installed.set()
+        ready.signal()
         CFRunLoopRun()
     }
     thread.name = "zeta-computer-helper.killswitch"
     thread.start()
+    _ = ready.wait(timeout: .now() + 2)
+    return installed.isSet
 }
 
 // MARK: - system state
@@ -500,6 +507,7 @@ func handle(_ op: String, _ req: [String: Any]) throws -> [String: Any] {
             "version": helperVersion,
             "screen_recording": CGPreflightScreenCaptureAccess(),
             "accessibility": AXIsProcessTrusted(),
+            "kill_switch": killSwitchInstalled,
         ]
     case "state":
         return [
@@ -829,7 +837,7 @@ if CommandLine.arguments.contains("--selftest-scroll") {
     selfTestScroll()
     exit(0)
 }
-installKillSwitch()
+let killSwitchInstalled = installKillSwitch()
 
 Thread {
     while let line = readLine(strippingNewline: true) {

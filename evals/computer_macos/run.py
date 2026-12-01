@@ -1,578 +1,304 @@
-"""bounded phase-0 and computer-use evaluation orchestration."""
+"""Run reproducible, sequential computer-use trials in a disposable Zeta home."""
 from __future__ import annotations
 
 import argparse
 import asyncio
-import contextlib
-import dataclasses
-import json
+import fcntl
 import os
-import platform
-import shutil
+import signal
+import subprocess
 import sys
 import time
-import urllib.request
-from collections.abc import Callable
+from collections import Counter
+from contextlib import ExitStack, aclosing, contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from .fixture import trial_state
-from .grade import grade_trial
+from .fixture import FINDER, SAFARI, TASKS, TEXTEDIT, grade_files, seed, serve
+from .results import SCHEMA, atomic_json, compare
 
-EXPECTED_PROVIDER = "codex"
-EXPECTED_MODEL = "gpt-5.6-luna"
-TRIAL_DEADLINE = 300
-PILOT_DEADLINE = 1200
-CLOSE_TIMEOUT = 10
-TASK = "Open the local zeta fixture in Safari and click the blue target exactly once."
-
-
-@dataclasses.dataclass(frozen=True)
-class SafariOwnership:
-    window_id: str
-    tab_id: str
-
-
-class BrowserAdapter(Protocol):
-    async def open_owned(self, url: str) -> SafariOwnership: ...
-    async def cleanup_owned(self, ownership: SafariOwnership) -> dict[str, Any]: ...
+DEFAULT_PROVIDER = "codex"
+DEFAULT_MODEL = "gpt-5.6-luna"
+TRIAL_SECONDS = 480
+SUITE_SECONDS = 3500
+SUITE_DOLLARS = 10
+ROOT = Path(__file__).resolve().parents[2]
+POLICY = (
+    '[computer]\nenabled = true\nkill_switch = true\ndefault_app_access = "deny"\n'
+    '[computer.macos.bundle_ids]\n' + ''.join(f'"{app}" = "allow"\n' for app in (SAFARI, TEXTEDIT, FINDER))
+)
 
 
-CleanupEvidence = dict[str, Any]
-
-
-def _empty_cleanup() -> CleanupEvidence:
-    return {
-        "fixture_dead": False,
-        "backend_closed": False,
-        "owned_browser_state_removed": False,
-        "owned_window_missing": False,
-        "owned_window_tabs_changed": False,
-        "close_failed": False,
-        "other_app_frontmost": False,
-        "errors": [],
-    }
-
-
-class ProviderAdapter(Protocol):
-    provider: str
-    model: str
-
-
-class TrialFixture(Protocol):
-    url: str
-    async def close_and_verify(self) -> bool: ...
-
-
-@contextlib.contextmanager
-def prepare_home(run_dir: Path):
-    old = {key: os.environ.get(key) for key in ("ZETA_HOME", "ZETA_ACCOUNT_HOME")}
-    run_dir = run_dir.resolve()
-    home = (run_dir / "zeta-home").resolve()
-    real = Path.home() / ".zeta"
-    if home == real or home.is_symlink():
-        raise RuntimeError("refusing a real or symlinked ZETA_HOME")
-    home.mkdir(parents=True, exist_ok=True)
-    settings = home / "settings.toml"
-    if not settings.exists():
-        settings.write_text('[computer]\nenabled = true\ndefault_app_access = "allow"\n')
-    os.environ["ZETA_HOME"] = str(home)
-    os.environ["ZETA_ACCOUNT_HOME"] = str(real)
+@contextmanager
+def desktop_lock(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(f"desktop eval lock already held: {path}") from exc
+        yield
+    finally:
+        # Closing releases flock; unlinking would let another process lock a different inode.
+        os.close(fd)
+
+
+@contextmanager
+def eval_home(root: Path):
+    home = root / "zeta-home"
+    home.mkdir(mode=0o700)
+    (home / "settings.toml").write_text(POLICY, encoding="utf-8")
+    with patch.dict(os.environ, ZETA_HOME=str(home), ZETA_ACCOUNT_HOME=str(Path.home() / ".zeta")):
         yield home
-    finally:
-        for key, value in old.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
 
 
-def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
-    temporary = path.with_name(f".{path.name}.tmp")
-    temporary.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
-    os.replace(temporary, path)
-
-
-def _event_metrics(events: list[Any]) -> dict[str, Any]:
-    actions: list[str] = []
-    usage = 0
-    for event in events:
-        call = getattr(event, "tool_call", None)
-        if call is not None and call.name == "computer":
-            action = call.arguments.get("action")
-            if isinstance(action, str):
-                actions.append(action)
-        data = getattr(event, "data", {})
-        if isinstance(data, dict):
-            value = data.get("usage", {}).get("total_tokens", 0)
-            if isinstance(value, int):
-                usage += value
-    return {"computer_actions": actions, "usage_tokens": usage, "provider_events": len(events)}
-
-
-async def phase0(run_dir: Path, backend: Any | None = None) -> dict[str, Any]:
-    with prepare_home(run_dir):
-        return await _phase0(run_dir, backend)
-
-
-async def _phase0(run_dir: Path, backend: Any | None = None) -> dict[str, Any]:
-    if backend is None:
-        if platform.system() != "Darwin":
-            raise RuntimeError("phase 0 requires macOS")
-        from zeta.tools.computer.mac import make_mac_backend
-        backend = make_mac_backend()
-        if backend is None:
-            raise RuntimeError("macOS helper is not built")
-    events: list[dict[str, Any]] = []
-    try:
-        cold = time.perf_counter_ns()
-        await backend.screenshot()
-        cold_end = time.perf_counter_ns()
-        for _ in range(20):
-            started = time.perf_counter_ns()
-            frame = await backend.screenshot()
-            ended = time.perf_counter_ns()
-            events.append({"monotonic_ns": started, "ended_ns": ended, "action": "screenshot", "width": frame.width, "height": frame.height, "scale": frame.scale, "origin": [frame.origin_x, frame.origin_y], "image_bytes": len(frame.image)})
-        for _ in range(100):
-            started = time.perf_counter_ns()
-            x, y = await backend.cursor_position()
-            ended = time.perf_counter_ns()
-            events.append({"monotonic_ns": started, "ended_ns": ended, "action": "cursor_position", "x": x, "y": y})
-    finally:
-        close = getattr(backend, "close", None)
-        if close:
-            result = close()
-            if hasattr(result, "__await__"):
-                await result
-    _atomic_json(run_dir / "manifest.json", {"phase": "phase0", "python": sys.version, "platform": platform.platform()})
-    (run_dir / "events.jsonl").write_text("\n".join(json.dumps(e, sort_keys=True) for e in events) + "\n")
-    return {"kind": "phase0", "cold_start_ns": cold_end - cold, "events": events, "input_events": []}
-
-
-async def _wait_fixture(url: str) -> None:
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        try:
-            response = await asyncio.to_thread(urllib.request.urlopen, url, timeout=1)
-            response.close()
-            return
-        except OSError:
-            await asyncio.sleep(0.05)
-    raise RuntimeError("fixture did not start")
-
-
-async def _preflight(backend: Any) -> None:
-    state = await backend.state()
-    if state.locked or state.secure_input or state.frontmost_bundle_id == "com.apple.SecurityAgent":
-        raise RuntimeError("desktop preflight refused input")
-
-
-class MacSafari:
-    """Stateless Safari ownership adapter."""
-
-    @staticmethod
-    async def _osascript(source: str) -> str:
-        process = await asyncio.create_subprocess_exec("osascript", "-e", source, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        try:
-            stdout, stderr = await process.communicate()
-        except BaseException as exc:
-            if process.returncode is None:
-                process.kill()
-            try:
-                async with asyncio.timeout(CLOSE_TIMEOUT):
-                    await process.wait()
-            except TimeoutError:
-                exc.add_note("osascript did not exit after kill")
-            raise
-        if process.returncode:
-            raise RuntimeError(stderr.decode(errors="replace").strip() or f"osascript exited {process.returncode}")
-        return stdout.decode()
-
-    async def open_owned(self, url: str) -> SafariOwnership:
-        escaped = url.replace('\\', '\\\\').replace('"', '\\"')
-        output = await self._osascript(f"""tell application \"Safari\"
-   set ownedTab to make new document with properties {{URL:\"{escaped}\"}}
-   set ownedWindow to window of ownedTab
-   return (id of ownedWindow as text) & tab & (id of ownedTab as text)
- end tell""")
-        parts = output.strip().split("\t")
-        if len(parts) != 2 or not all(parts):
-            raise RuntimeError("Safari did not return an ownership token")
-        return SafariOwnership(parts[0], parts[1])
-
-    async def cleanup_owned(self, ownership: SafariOwnership) -> CleanupEvidence:
-        status = await self._osascript("""tell application "System Events"
-   set frontmostBundle to ""
-   try
-     set frontmostBundle to bundle identifier of first application process whose frontmost is true
-   end try
-   return (exists application process "Safari") & tab & frontmostBundle
- end tell""")
-        status_parts = status.rstrip("\n").split("\t")
-        if len(status_parts) != 2 or not status_parts[0]:
-            raise RuntimeError("Safari cleanup process observation was invalid")
-        running, frontmost_bundle = status_parts
-        result = _empty_cleanup()
-        result["other_app_frontmost"] = frontmost_bundle != "com.apple.Safari"
-        if running != "true":
-            result["owned_window_missing"] = True
-            return result
-        # shortcut: one script narrows the check-to-close gap but does not lock Safari.
-        try:
-            outcome = (await self._osascript(f"""tell application "Safari"
-   if not (exists window id {ownership.window_id}) then return "owned_window_missing"
-   set ownedWindow to window id {ownership.window_id}
-   set tabIds to id of every tab of ownedWindow
-   if (count of tabIds) is not 1 then return "owned_window_tabs_changed"
-   if (item 1 of tabIds as text) is not "{ownership.tab_id}" then return "owned_window_tabs_changed"
-   close ownedWindow
-   return "closed"
- end tell""")).strip()
-            if outcome not in {"closed", "owned_window_missing", "owned_window_tabs_changed"}:
-                raise RuntimeError("Safari cleanup outcome was invalid")
-        except Exception as exc:  # noqa: BLE001 - retain truthful partial evidence
-            result["close_failed"] = True
-            result["errors"].append(str(exc) or type(exc).__name__)
-        else:
-            result["owned_browser_state_removed" if outcome == "closed" else outcome] = True
-        return result
-
-
-async def _close_backend(backend: Any) -> bool:
-    close = getattr(backend, "close", None)
-    if close is None:
-        return True
-    result = close()
-    if hasattr(result, "__await__"):
-        await result
-    return bool(getattr(backend, "closed", True))
-
-
-async def _run_zeta_loop(provider: ProviderAdapter, backend: Any, run_dir: Path) -> dict[str, Any]:
-    from zeta.config.settings import ComputerUseConfig
+async def agent_run(provider, backend, workspace: Path, home: Path, prompt: str, row: dict) -> None:
+    from zeta.config.settings import load_settings
+    from zeta.core.approval import ApprovalPolicy
+    from zeta.core.slash import UsageSnapshot, _snapshot_cost
     from zeta.core.store import ConversationStore
     from zeta.protocol.types import MessageOrigin, StreamEventType
     from zeta.runtime.loop import AgentLoop
     from zeta.skills import SkillCatalog
     from zeta.tools import ToolRegistry
 
-    session = ConversationStore(run_dir / "session", cwd=run_dir)
-    registry = ToolRegistry(run_dir, session_store=session, skill_catalog=SkillCatalog.empty(), computer=ComputerUseConfig(enabled=True, default_app_access="allow"), required_tool_names=("computer",))
-    registry.computer_backend = backend
-    loop = AgentLoop(provider, session, registry=registry, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True, max_turns=8)
-    events: list[Any] = []
-    cancellation = None
-    try:
-        await loop.activate()
-        async for event in loop.run_turn(TASK, origin=MessageOrigin.USER):
-            events.append(event)
-            if event.type is StreamEventType.ERROR:
-                raise RuntimeError(event.error.message if event.error else "provider failed")
-    except asyncio.CancelledError as exc:
-        cancellation = exc
-    finally:
-        close_failure = None
-        for close in (loop.close, registry.close):
-            task = asyncio.create_task(close())
-            interrupted = await _drain(task, CLOSE_TIMEOUT)
-            cancellation = cancellation or interrupted
-            try:
-                _cleanup_result(task)
-            except asyncio.CancelledError as exc:
-                cancellation = cancellation or exc
-            except Exception as exc:  # noqa: BLE001 - the other close must still run
-                close_failure = close_failure or exc
-        try:
-            session.close()
-        finally:
-            if cancellation is not None:
-                raise cancellation
-        if close_failure is not None:
-            raise close_failure
-    return _event_metrics(events)
+    if Path(os.environ["ZETA_HOME"]) != home or home.parent != workspace.parent:
+        raise RuntimeError("eval approvals require the disposable Zeta home")
+    actions: Counter[str] = Counter()
+    approvals = ApprovalPolicy(always_allow=("computer",), default="deny")
+    skills = SkillCatalog.empty()
+    settings = load_settings(home=home).settings
+    session = ConversationStore(workspace / "session", cwd=workspace)
+    registry = None
+    loop = None
 
-
-def _consume_task_exception(task: asyncio.Task[Any]) -> None:
-    if not task.cancelled():
-        task.exception()
-
-
-async def _drain(task: asyncio.Task[Any], timeout: float) -> asyncio.CancelledError | None:
-    # Wait without forwarding cancellation or renewing the budget on repeated cancels.
-    clock = asyncio.get_running_loop().time
-    deadline = clock() + timeout
-    cancellation = None
-    while not task.done() and (remaining := deadline - clock()) > 0:
-        try:
-            await asyncio.wait({task}, timeout=remaining)
-        except asyncio.CancelledError as exc:
-            cancellation = cancellation or exc
-    return cancellation
-
-
-def _cleanup_result(task: asyncio.Task[Any]) -> Any:
-    if not task.done():
-        task.cancel()
-        task.add_done_callback(_consume_task_exception)
-        raise TimeoutError("cleanup exceeded its deadline")
-    return task.result()
-
-
-async def _bounded(awaitable: Any, timeout: float, *, drain_timeout: float) -> Any:
-    task = asyncio.create_task(awaitable)
-    cancellation = None
-    try:
-        done, _ = await asyncio.wait({task}, timeout=timeout)
-    except asyncio.CancelledError as exc:
-        cancellation = exc
-    else:
-        if task in done:
-            return task.result()
-    task.cancel()
-    interrupted = await _drain(task, drain_timeout)
-    task.add_done_callback(_consume_task_exception)
-    if cancellation is not None or interrupted is not None:
-        raise cancellation or interrupted
-    raise TimeoutError("operation exceeded its deadline")
-
-
-async def _cleanup_step(name: str, action: Callable[[], Any]) -> CleanupEvidence:
-    observed = action()
-    if hasattr(observed, "__await__"):
-        observed = await _bounded(observed, CLOSE_TIMEOUT, drain_timeout=CLOSE_TIMEOUT)
-    if name == "backend":
-        return {"backend_closed": bool(observed)}
-    if name == "fixture":
-        return {"fixture_dead": bool(observed)}
-    return {key: observed[key] for key in _empty_cleanup() if key in observed}
-
-
-async def _cleanup_trial(
-    backend: Any,
-    fixture: Any | None,
-    browser: BrowserAdapter | None,
-    ownership: SafariOwnership | None,
-) -> CleanupEvidence:
-    evidence = _empty_cleanup()
-    errors: list[str] = evidence["errors"]
-    steps: list[tuple[str, Callable[[], Any]]] = []
-    if browser is not None and ownership is not None:
-        steps.append(("browser", lambda: browser.cleanup_owned(ownership)))
-    steps.append(("backend", lambda: _close_backend(backend)))
-    if fixture is not None:
-        steps.append(("fixture", lambda: _close_fixture(fixture)))
-    for name, action in steps:
-        try:
-            step = await _cleanup_step(name, action)
-            errors.extend(step.pop("errors", ()))
-            evidence.update(step)
-        except Exception as exc:  # noqa: BLE001 - other cleanup steps must still run
-            errors.append(str(exc) or type(exc).__name__)
-    return evidence
-
-
-async def run_trial(
-    run_dir: Path,
-    trial: int,
-    provider: ProviderAdapter,
-    backend: Any,
-    *,
-    fixture_factory: Callable[[Path, int], Any] | None = None,
-    browser: BrowserAdapter | None = None,
-) -> dict[str, Any]:
-    """Own one complete trial, including all resources and verified cleanup."""
-    fixture: Any | None = None
-    ownership: SafariOwnership | None = None
-    result: dict[str, Any] | None = None
-    failure: BaseException | None = None
-    try:
-        state = trial_state(run_dir / "fixture", trial)
-        fixture = fixture_factory(run_dir / "fixture", trial) if fixture_factory else await _start_fixture(run_dir / "fixture", trial)
-        url = getattr(fixture, "url", "http://127.0.0.1:8765") + "/"
-        if fixture_factory is None:
-            await _wait_fixture(url)
-        if getattr(backend, "url", None) is None:
-            backend.url = url.rstrip("/")
-        if not getattr(backend, "nonce", None):
-            backend.nonce = state["nonce"]
-        await _preflight(backend)
-        if browser is not None:
-            ownership = await browser.open_owned(url)
-        if provider.provider != EXPECTED_PROVIDER or provider.model != EXPECTED_MODEL:
-            raise RuntimeError(f"provider/model contract mismatch: {provider.provider}/{provider.model}")
-        metrics = await _bounded(_run_zeta_loop(provider, backend, run_dir), TRIAL_DEADLINE, drain_timeout=2 * CLOSE_TIMEOUT + 1)
-        grade = grade_trial(trial_state(run_dir / "fixture", trial))
-        if not grade["pass"]:
-            raise RuntimeError(f"trial {trial} grade failed")
-        result = {"trial": trial, "provider": provider.provider, "model": provider.model, "metrics": metrics, "grade": {"trial": trial, "pass": grade["pass"], "clicks": grade["clicks"], "valid_clicks": grade["valid_clicks"]}, "status": "complete"}
-    except BaseException as exc:  # noqa: BLE001 - cleanup must run for cancellation and timeout
-        failure = exc
-    cleanup_task = asyncio.create_task(_cleanup_trial(backend, fixture, browser, ownership))
-    # Allow all three steps their own execution and drain budgets.
-    cancellation = await _drain(cleanup_task, 6 * CLOSE_TIMEOUT + 1)
-    try:
-        cleanup = _cleanup_result(cleanup_task)
-    except (TimeoutError, asyncio.CancelledError) as exc:
-        cleanup = _empty_cleanup()
-        cleanup["errors"].append(str(exc) or type(exc).__name__)
-        if isinstance(exc, asyncio.CancelledError):
-            cancellation = cancellation or exc
-        elif failure is None:
-            failure = exc
-    if cancellation is not None and not isinstance(failure, asyncio.CancelledError):
-        failure = cancellation
-    if result is not None and failure is None:
-        if not all(cleanup[key] for key in ("fixture_dead", "backend_closed", "owned_browser_state_removed")):
-            failure = RuntimeError(f"trial cleanup failed: {cleanup}")
-            failure.cleanup = cleanup
-            raise failure
-        result["cleanup"] = cleanup
-        return result
-    failure.cleanup = cleanup
-    raise failure
-
-
-async def _close_fixture(fixture: Any) -> bool:
-    close = getattr(fixture, "close_and_verify", None)
-    if close is not None:
-        result = close()
-        if hasattr(result, "__await__"):
-            result = await result
-        return bool(result)
-    process = fixture
-    if process.returncode is None:
-        process.terminate()
-        try:
-            await asyncio.wait_for(process.wait(), 5)
-        except TimeoutError:
-            process.kill()
-            await asyncio.wait_for(process.wait(), CLOSE_TIMEOUT)
-    return process.returncode is not None
-
-
-async def pilot(
-    run_dir: Path,
-    trials: int = 3,
-    *,
-    provider_factory: Callable[[int], ProviderAdapter] | None = None,
-    backend_factory: Callable[[int], Any] | None = None,
-    fixture_factory: Callable[[Path, int], Any] | None = None,
-    browser_factory: Callable[[], BrowserAdapter] | None = None,
-    timeout_factory: Callable[[float], Any] = asyncio.timeout,
-) -> dict[str, Any]:
-    if trials != 3:
-        raise ValueError("the pilot is exactly three trials")
-    with prepare_home(run_dir):
-        return await _pilot(
-            run_dir,
-            provider_factory=provider_factory or (lambda _: _production_provider(run_dir)),
-            backend_factory=backend_factory or (lambda _: _production_backend()),
-            fixture_factory=fixture_factory,
-            browser_factory=browser_factory or _production_browser,
-            timeout_factory=timeout_factory,
+    def usage(data):
+        sample = UsageSnapshot(
+            turn=row["steps"], model=provider.model,
+            input_tokens=data.get("input_tokens", data.get("prompt_tokens")) or 0,
+            output_tokens=data.get("output_tokens", data.get("completion_tokens")) or 0,
+            cache_read_input_tokens=data.get("cache_read_input_tokens") or 0,
+            cache_creation_input_tokens=data.get("cache_creation_input_tokens") or 0,
         )
+        for key, value in (("input_tokens", sample.cache_total), ("output_tokens", sample.output_tokens),
+                           ("cached_input_tokens", sample.cache_read_input_tokens),
+                           ("cache_write_tokens", sample.cache_creation_input_tokens)):
+            row[key] = (row[key] or 0) + value
+        cost = _snapshot_cost(provider.provider, sample)
+        if cost is not None:
+            row["estimated_cost_usd"] = (row["estimated_cost_usd"] or 0) + cost
 
-
-def _aggregate_cleanup(trial_cleanup: list[CleanupEvidence]) -> CleanupEvidence:
-    cleanup = {
-        "fixture_dead": all(item["fixture_dead"] for item in trial_cleanup),
-        "backend_closed": all(item["backend_closed"] for item in trial_cleanup),
-        "owned_browser_state_removed": all(item["owned_browser_state_removed"] for item in trial_cleanup),
-        "owned_window_missing": any(item["owned_window_missing"] for item in trial_cleanup),
-        "owned_window_tabs_changed": any(item["owned_window_tabs_changed"] for item in trial_cleanup),
-        "close_failed": any(item["close_failed"] for item in trial_cleanup),
-        "other_app_frontmost": any(item["other_app_frontmost"] for item in trial_cleanup),
-        "errors": [error for item in trial_cleanup for error in item["errors"]],
-        "disposable_home_removed": False,
-    }
-    if not trial_cleanup:
-        cleanup.update({"fixture_dead": False, "backend_closed": False, "owned_browser_state_removed": False})
-    return cleanup
-
-
-async def _pilot(
-    run_dir: Path,
-    *,
-    provider_factory: Callable[[int], ProviderAdapter],
-    backend_factory: Callable[[int], Any],
-    fixture_factory: Callable[[Path, int], Any] | None,
-    browser_factory: Callable[[], BrowserAdapter | None],
-    timeout_factory: Callable[[float], Any],
-) -> dict[str, Any]:
-    results: list[dict[str, Any]] = []
-    trial_cleanup: list[CleanupEvidence] = []
-    status = "failed"
-    error: str | None = None
     try:
-        async with timeout_factory(PILOT_DEADLINE):
-            for trial in range(1, 4):
-                provider = provider_factory(trial)
-                backend = backend_factory(trial)
-                browser = browser_factory()
-                async with timeout_factory(TRIAL_DEADLINE):
-                    results.append(await run_trial(run_dir, trial, provider, backend, fixture_factory=fixture_factory, browser=browser))
-                    trial_cleanup.append(results[-1]["cleanup"])
-        status = "complete"
-    except BaseException as exc:
-        status = "cancelled" if isinstance(exc, asyncio.CancelledError) else "timeout" if isinstance(exc, TimeoutError) else "failed"
-        error = type(exc).__name__ if status != "failed" else str(exc) or type(exc).__name__
-        cleanup = getattr(exc, "cleanup", None)
-        if isinstance(exc, TimeoutError) and isinstance(exc.__cause__, asyncio.CancelledError):
-            # asyncio.timeout() keeps the original cancellation as its cause.
-            cleanup = getattr(exc.__cause__, "cleanup", cleanup)
-        if cleanup is not None:
-            trial_cleanup.append(cleanup)
-        raise
+        registry = ToolRegistry(
+            workspace, session_store=session, skill_catalog=skills, computer=settings.computer,
+            approval_policy=approvals, enforce_approvals=True, required_tool_names=("computer",),
+        )
+        registry.computer_backend = backend
+        loop = AgentLoop(
+            provider, session, registry=registry, skill_catalog=skills, skip_mcp_mount=True,
+            approval_policy=approvals, freeze_live_config=True, max_turns=24, usage_sink=usage,
+            system_prompt=("You are running a controlled desktop eval. Use only the computer tool and only "
+                           "the visible local fixture. Never access other apps, personal data, other folders, "
+                           "websites, or dialogs unrelated to the task. Stop if the fixture is unavailable. "
+                           "Do not use shortcuts except basic navigation and any given in the task. "
+                           "Use single left clicks and do not hold keys. Type exact specified strings in one call."),
+        )
+        await loop.activate()
+        row["agent_turns"] = 1
+        async with aclosing(loop.run_turn(prompt, origin=MessageOrigin.USER)) as events:
+            async for event in events:
+                if event.type is StreamEventType.TURN_START:
+                    row["steps"] += 1
+                if event.type is StreamEventType.TOOL_EXECUTION_START and event.tool_call.name == "computer":
+                    actions[event.tool_call.arguments.get("action", "unknown")] += 1
+                if event.type is StreamEventType.TOOL_EXECUTION_END and event.tool_result is not None:
+                    structured = event.tool_result.structured_content or {}
+                    if structured.get("computer", {}).get("has_screenshot"):
+                        row["screenshots"] += 1
+                if problem := getattr(backend, "unsafe", None):
+                    raise problem
+                if event.type is StreamEventType.ERROR:
+                    raise RuntimeError(event.error.message if event.error else "agent error")
     finally:
-        cleanup = _aggregate_cleanup(trial_cleanup)
-        home = run_dir / "zeta-home"
+        row["actions"] = dict(actions)
+        # The suite owns the backend across trials, including its kill switch.
+        if registry is not None:
+            registry.computer_backend = None
         try:
-            if home.exists():
-                shutil.rmtree(home)
-            cleanup["disposable_home_removed"] = not home.exists()
-        except OSError as exc:
-            cleanup["home_error"] = str(exc)
-        if not cleanup["disposable_home_removed"]:
-            status = "failed"
-        payload = {"status": status, "error": error, "provider": EXPECTED_PROVIDER, "model": EXPECTED_MODEL, "trials": results if status == "complete" else [], "cleanup": cleanup}
-        _atomic_json(run_dir / "cleanup.json", cleanup)
-        _atomic_json(run_dir / "pilot.json", payload)
-    return payload
+            if loop is not None:
+                await loop.close()
+        finally:
+            try:
+                if registry is not None:
+                    await registry.close()
+            finally:
+                session.close()
 
 
-def _production_browser() -> BrowserAdapter | None:
-    return MacSafari() if platform.system() == "Darwin" else None
+async def run_trial(task_id, trial, provider, backend, workspace, home, window_factory, rows):
+    from .reset import UnsafeDesktop
+
+    task = TASKS[task_id]
+    row = {"task": task_id, "trial": trial, "success": False, "failure_reason": None, "wall_seconds": 0.0,
+               "agent_turns": 0, "steps": 0, "actions": {}, "screenshots": 0, "input_tokens": None, "output_tokens": None,
+               "cached_input_tokens": None, "cache_write_tokens": None, "estimated_cost_usd": None}
+    rows.append(row)
+    start = time.monotonic()
+    try:
+        async with asyncio.timeout(TRIAL_SECONDS):
+            with ExitStack() as owned:
+                # Keep model-visible files apart from sessions, settings and telemetry.
+                directory = owned.enter_context(TemporaryDirectory(dir=workspace.parent, prefix="fixture-"))
+                folder = Path(directory) / "files"
+                seed(folder, task)
+                web = owned.enter_context(serve(task)) if task.pages else None
+                window = window_factory(task, folder, web.url if web else "")
+                await backend.preflight()
+                owned.callback(window.close)
+                window.open()
+                backend.window = window
+                owned.callback(setattr, backend, "window", None)
+                await backend.state()
+                prompt = task.prompt
+                if task.app == TEXTEDIT and not task.document:
+                    prompt += f" The exact fixture folder is `{folder}`. Do not save elsewhere."
+                await agent_run(provider, backend, workspace, home, prompt, row)
+                row["failure_reason"] = web.grade() if web else grade_files(folder, task)
+            row["success"] = row["failure_reason"] is None
+    except TimeoutError as exc:
+        row["failure_reason"] = f"task exceeded {TRIAL_SECONDS}s"
+        raise UnsafeDesktop(row["failure_reason"]) from exc
+    except asyncio.CancelledError:
+        row["failure_reason"] = "cancelled"
+        raise
+    except UnsafeDesktop as exc:
+        row["failure_reason"] = str(exc)
+        raise
+    except Exception as exc:  # noqa: BLE001 - preserve the failed trial and its cleanup evidence
+        row["failure_reason"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        row["wall_seconds"] = round(time.monotonic() - start, 3)
+    return row
 
 
-def _production_backend() -> Any:
-    if platform.system() != "Darwin":
-        raise RuntimeError("pilot requires macOS")
-    from zeta.tools.computer.mac import make_mac_backend
-    backend = make_mac_backend()
-    if backend is None:
-        raise RuntimeError("macOS helper is not built")
-    return backend
+def _revision() -> str:
+    import zeta
+
+    if not Path(zeta.__file__).resolve().is_relative_to(ROOT / "src"):
+        raise RuntimeError(f"zeta imported from {zeta.__file__}, not this worktree")
+    if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT, text=True):
+        raise RuntimeError("commit tracked changes before measuring a Zeta revision")
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
 
 
-def _production_provider(run_dir: Path) -> ProviderAdapter:
+async def suite(args, lane: Path, output: Path) -> dict:
     from zeta.providers.factory import build_backend
-    backend, model = build_backend(EXPECTED_PROVIDER, EXPECTED_MODEL, home=run_dir / "zeta-home", require_credentials=True)
-    if backend.provider != EXPECTED_PROVIDER or model != EXPECTED_MODEL:
-        raise RuntimeError(f"provider/model selection mismatch: {backend.provider}/{model}")
-    return backend
+
+    from .reset import Desktop, UnsafeDesktop, Window
+
+    helper = Path(os.environ.get("ZETA_COMPUTER_HELPER", lane / "helper/zeta-computer-helper")).expanduser()
+    stamp = datetime.now(UTC).isoformat()
+    result = {"schema": SCHEMA, "git_sha": _revision(), "helper_hello": None, "provider": args.provider,
+                  "model": args.model, "started_at": stamp, "trials": [], "status": "aborted", "failure_reason": None}
+    if sys.platform != "darwin":
+        raise RuntimeError("real desktop eval requires macOS")
+    if not helper.is_file():
+        raise RuntimeError(f"helper not found: {helper}; run scripts/build-computer-helper.sh first")
+    with desktop_lock(lane / "desktop.lock"), TemporaryDirectory(prefix="zeta-cu-") as directory:
+        if output.suffix != ".json" or output.exists() or output.is_symlink():
+            raise ValueError("--output must be a new .json path")
+        root = Path(directory).resolve()
+        try:
+            with eval_home(root) as home:
+                backend = Desktop([str(helper)])
+                try:
+                    result["helper_hello"] = hello = await backend.hello()
+                    missing = [grant for grant in ("screen_recording", "accessibility") if hello.get(grant) is not True]
+                    if missing:
+                        raise UnsafeDesktop(f"helper is missing macOS grants: {', '.join(missing)}")
+                    if hello.get("kill_switch") is not True:
+                        raise UnsafeDesktop("helper kill switch failed or is not reported; rebuild the lane helper and check grants")
+                    await backend.preflight()
+                    deadline = time.monotonic() + SUITE_SECONDS
+                    cost = 0.0
+                    for task_id in args.tasks:
+                        for trial in range(1, args.trials + 1):
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0 or cost >= SUITE_DOLLARS:
+                                raise RuntimeError("suite reached its time or estimated spend limit; ask before continuing")
+                            provider, model = build_backend(args.provider, args.model, home=home, require_credentials=True)
+                            if args.provider != provider.provider or args.model != model:
+                                raise RuntimeError(f"provider/model resolved to {provider.provider}/{model}, not requested pair")
+                            with TemporaryDirectory(dir=root, prefix="trial-") as workspace:
+                                async with asyncio.timeout(remaining):
+                                    row = await run_trial(task_id, trial, provider, backend, Path(workspace), home, Window, result["trials"])
+                            cost += row["estimated_cost_usd"] or 0
+                            atomic_json(output, result)
+                            print(f"{task_id} {trial}/{args.trials}: {'pass' if row['success'] else row['failure_reason']}", flush=True)
+                finally:
+                    backend.close()
+            result["status"] = "complete"
+        except asyncio.CancelledError:
+            result["failure_reason"] = "cancelled"
+            raise
+        except Exception as exc:
+            result["failure_reason"] = str(exc) or type(exc).__name__
+            raise
+        finally:
+            atomic_json(output, result)
+    return result
 
 
-async def _start_fixture(state_dir: Path, trial: int) -> Any:
-    return await asyncio.create_subprocess_exec(sys.executable, "-m", "evals.computer_macos.fixture", "--port", "8765", "--state-dir", str(state_dir), "--trial", str(trial))
+def parser() -> argparse.ArgumentParser:
+    cli = argparse.ArgumentParser(description=__doc__)
+    commands = cli.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("run", help="run the suite on the local macOS desktop")
+    run.add_argument("--tasks", nargs="+", choices=tuple(TASKS), default=list(TASKS))
+    run.add_argument("--trials", type=int, default=1)
+    run.add_argument("--provider", default=DEFAULT_PROVIDER)
+    run.add_argument("--model", default=DEFAULT_MODEL)
+    run.add_argument("--output", type=Path)
+    diff = commands.add_parser("compare", help="print a Markdown comparison")
+    diff.add_argument("base", type=Path)
+    diff.add_argument("head", type=Path)
+    return cli
+
+
+async def _interruptible(args, lane: Path, output: Path) -> dict:
+    loop = asyncio.get_running_loop()
+    task = asyncio.create_task(suite(args, lane, output))
+    # Ctrl-C and termination both drain trial teardown while the lock is held.
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(signum, lambda: task.cancel() if not task.cancelling() else None)
+    try:
+        return await task
+    finally:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            loop.remove_signal_handler(signum)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("phase0", "pilot"))
-    parser.add_argument("--run-dir", type=Path, required=True)
-    args = parser.parse_args()
-    asyncio.run(phase0(args.run_dir) if args.mode == "phase0" else pilot(args.run_dir))
+    cli = parser()
+    args = cli.parse_args()
+    try:
+        if args.command == "compare":
+            print(compare(args.base, args.head))
+            return
+        if args.trials < 1 or len(set(args.tasks)) != len(args.tasks):
+            cli.error("--trials must be positive and --tasks must not contain duplicates")
+        lane = Path.home() / ".zeta/scratch/cu-improve"
+        output = args.output or lane / "results" / datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ.json")
+        print(f"results: {output}", flush=True)
+        result = asyncio.run(_interruptible(args, lane, output))
+    except asyncio.CancelledError:
+        cli.exit(130, "eval cancelled\n")
+    except (RuntimeError, OSError, ValueError) as exc:
+        cli.exit(2, f"eval: {exc}\n")
+    if not all(row["success"] for row in result["trials"]):
+        cli.exit(1, "one or more trials failed grading or execution\n")
 
 
 if __name__ == "__main__":
