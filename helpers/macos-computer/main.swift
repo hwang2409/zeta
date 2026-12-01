@@ -902,23 +902,26 @@ func selfTestConfinement() throws {
           canonicalDocumentPath("https://example.test/doc.txt") == nil else {
         throw HelperError.internalError("fixture path canonicalization failed")
     }
-    func row(_ pid: Int, _ id: Int, _ title: String? = nil) -> WindowIdentity {
+    func row(_ pid: pid_t, _ id: CGWindowID, _ title: String? = nil) throws -> WindowIdentity {
         var fields: [String: Any] = [
             kCGWindowOwnerPID as String: pid, kCGWindowNumber as String: id, kCGWindowLayer as String: 0,
             kCGWindowBounds as String: CGRect(x: 0, y: 0, width: 200, height: 200).dictionaryRepresentation,
         ]
         fields[kCGWindowName as String] = title
-        return WindowIdentity(fields)!
+        guard let window = WindowIdentity(fields) else {
+            throw HelperError.internalError("could not parse synthetic window metadata")
+        }
+        return window
     }
-    let claimed = row(1, 2, "fixture")
+    let claimed = try row(1, 2, "fixture")
     let cases: [(String, [WindowIdentity], Bool, Bool)] = [
         ("claimed", [claimed], true, true),
-        ("title changed", [row(1, 2, "next page")], true, true),
-        ("untitled", [row(1, 2)], true, true),
+        ("title changed", [try row(1, 2, "next page")], true, true),
+        ("untitled", [try row(1, 2)], true, true),
         ("gone", [], false, false),
-        ("foreign on top", [row(2, 3), claimed], true, false),
-        ("same pid second window", [row(1, 3), claimed], false, false),
-        ("own indicator", [row(3, 4), claimed], true, true),
+        ("foreign on top", [try row(2, 3), claimed], true, false),
+        ("same pid second window", [try row(1, 3), claimed], false, false),
+        ("own indicator", [try row(3, 4), claimed], true, true),
     ]
     let snapshot = WindowIdentity.snapshot([claimed], pids: [1])
     for (name, windows, same, actionable) in cases {
