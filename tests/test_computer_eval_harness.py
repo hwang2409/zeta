@@ -298,7 +298,7 @@ async def test_existing_windows_flag_and_post_launch_snapshot(monkeypatch, tmp_p
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("refuse_claim", [False, True])
+@pytest.mark.parametrize("refuse_claim", [None, "claim", "registration"])
 async def test_browser_claim_and_cleanup_use_only_the_child(monkeypatch, tmp_path, refuse_claim):
     from evals.computer_macos.reset import Desktop as GuardedDesktop
     from evals.computer_macos.reset import TaskSafetyStop
@@ -317,6 +317,12 @@ async def test_browser_claim_and_cleanup_use_only_the_child(monkeypatch, tmp_pat
         def terminate(self):
             events.append("terminate child")
             self.returncode = -15
+
+        kill = terminate
+
+        def wait(self, *, timeout):
+            assert timeout == 1
+            assert self.returncode is not None
 
     child = Child()
 
@@ -347,6 +353,8 @@ async def test_browser_claim_and_cleanup_use_only_the_child(monkeypatch, tmp_pat
         if op == "confine_close":
             assert args == {"pid": child.pid}
             assert child.poll() is None
+            if refuse_claim == "registration":
+                return {"closed": False, "browser_registration_refused": True}
             child.terminate()
             return {"closed": True}
         assert op == "confine_verify"
@@ -371,6 +379,7 @@ async def test_browser_claim_and_cleanup_use_only_the_child(monkeypatch, tmp_pat
         *([] if refuse_claim else ["confine_verify"]), "confine_close", "terminate child",
     ]
     assert await desktop.verify_windows() == "unchanged"
+    assert desktop.browser_terminated_pid == (child.pid if refuse_claim == "registration" else None)
 
 
 @pytest.mark.asyncio

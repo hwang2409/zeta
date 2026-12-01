@@ -51,6 +51,7 @@ class Desktop(MacBackend):
     def __init__(self, argv: list[str], *, require_no_windows: bool = False):
         self.require_no_windows = require_no_windows
         self.browser: subprocess.Popen | None = None
+        self.browser_terminated_pid: int | None = None
         self.refused_shortcuts: list[str] = []
         self.window_changes: list[dict] = []
         super().__init__([*argv, "--confine-to-window"], preserve_on_cancel=True)
@@ -151,6 +152,7 @@ class Desktop(MacBackend):
         target = url if task.app == BROWSER else str(folder / task.document) if task.document else str(folder)
         self.refused_shortcuts.clear()
         self.window_changes.clear()
+        self.browser_terminated_pid = None
         prepared = await self._call(
             "confine_prepare", bundle=task.app, fixture_target=target,
             require_no_windows=self.require_no_windows,
@@ -212,6 +214,12 @@ class Desktop(MacBackend):
         while True:
             args = {"pid": child.pid} if child is not None and child.poll() is None else {}
             reply = await super()._call("confine_close", **args)
+            if child is not None and reply.get("browser_registration_refused"):
+                # This handle is the process we spawned with a disposable profile, not a PID from AX.
+                child.kill()
+                self.browser_terminated_pid = child.pid
+                await asyncio.to_thread(child.wait, timeout=1)
+                break
             if self._window_check(reply) == "changed" or reply["closed"]:
                 break
             await asyncio.sleep(0.05)

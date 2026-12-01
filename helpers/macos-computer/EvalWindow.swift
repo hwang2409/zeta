@@ -127,9 +127,17 @@ final class EvalWindow {
                 "finished_launching": (try process(bundleID))?.isFinishedLaunching as Any? ?? NSNull()]
     }
 
+    private func processBirth(_ pid: pid_t) -> (started: Date, parent: pid_t)? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        let seconds = Double(info.pbi_start_tvsec) + Double(info.pbi_start_tvusec) / 1_000_000
+        return (Date(timeIntervalSince1970: seconds), pid_t(info.pbi_ppid))
+    }
+
     private func runningOwner(_ owner: WindowIdentity.Ownership) -> NSRunningApplication? {
         guard let app = NSRunningApplication(processIdentifier: owner.pid), !app.isTerminated,
-              app.launchDate == owner.started else { return nil }
+              processBirth(owner.pid)?.started == owner.started else { return nil }
         return app
     }
 
@@ -139,16 +147,11 @@ final class EvalWindow {
             return
         }
         guard let app = NSRunningApplication(processIdentifier: pid) else { return }
-        var mib = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
-        var info = kinfo_proc()
-        var size = MemoryLayout<kinfo_proc>.size
-        guard app.bundleIdentifier == browser, let start = app.launchDate, let launchStarted, start >= launchStarted,
-              sysctl(&mib, UInt32(mib.count), &info, &size, nil, 0) == 0,
-              size == MemoryLayout<kinfo_proc>.size, info.kp_eproc.e_ppid == getppid(),
-              NSRunningApplication(processIdentifier: pid)?.launchDate == start else {
+        guard let birth = processBirth(pid), birth.parent == getppid(), let launchStarted,
+              birth.started >= launchStarted, app.bundleIdentifier == browser, !app.isTerminated else {
             throw refused("browser is not a fresh child of this harness")
         }
-        owner = .init(pid: pid, started: start)
+        owner = .init(pid: pid, started: birth.started)
     }
 
     private func snapshot(excluding claim: Bool = false) throws -> [WindowIdentity.Key: WindowIdentity] {
@@ -156,7 +159,7 @@ final class EvalWindow {
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
         var excluded: Set<WindowIdentity.Key> = []
         if let owner {
-            let start = apps.first { $0.processIdentifier == owner.pid && !$0.isTerminated }?.launchDate
+            let start = processBirth(owner.pid)?.started
             excluded = owner.windows.filter { owner.owns($0, currentStart: start) }
         } else if claim, let ownedKey {
             excluded.insert(ownedKey)  // Finder is shared; only the claimed fixture is ours.
@@ -214,7 +217,7 @@ final class EvalWindow {
         lock.lock()
         defer { lock.unlock() }
         if timedOut && result == nil { throw HelperError.internalError("timed out launching isolated TextEdit") }
-        guard let result, let start = result.launchDate, let launchStarted, start >= launchStarted else {
+        guard let result, let start = processBirth(result.processIdentifier)?.started, let launchStarted, start >= launchStarted else {
             throw refused(failure)
         }
         owner = .init(pid: result.processIdentifier, started: start)
@@ -374,15 +377,11 @@ final class EvalWindow {
         }
     }
 
-    func cleanup(browserPID: pid_t? = nil) throws -> Bool {
-        if bundleID == browser, owner == nil, let browserPID, browserPID > 1 {
-            try registerBrowser(browserPID)
-            if owner == nil { return false }
-        }
+    func cleanup() throws -> Bool {
         if bundleID == browser || bundleID == textEdit {
             if let owner, let app = runningOwner(owner) {
                 let windows = try WindowIdentity.list(.optionAll)
-                guard owner.canTerminate(windows, currentStart: runningOwner(owner)?.launchDate) else {
+                guard owner.canTerminate(windows, currentStart: processBirth(owner.pid)?.started) else {
                     // Keep unknown windows alive and visible in the final diff.
                     claimed = nil
                     return true
@@ -434,7 +433,12 @@ final class EvalWindow {
     private func control(_ op: String, _ req: [String: Any]) throws -> [String: Any] {
         switch op {
         case "confine_close":
-            let closed = try cleanup(browserPID: (req["pid"] as? Int).flatMap(pid_t.init(exactly:)))
+            if bundleID == browser, owner == nil, let pid = (req["pid"] as? Int).flatMap(pid_t.init(exactly:)), pid > 1 {
+                do { try registerBrowser(pid) }
+                catch { return ["closed": false, "browser_registration_refused": true] }
+                if owner == nil { return ["closed": false] }
+            }
+            let closed = try cleanup()
             if closed { ownedKey = nil; claimFrame = .null }
             return ["closed": closed]
         case "confine_verify":

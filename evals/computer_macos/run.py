@@ -202,6 +202,8 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
                     if row["window_check"] == "changed":
                         raise UnsafeDesktop("pre-existing app windows changed; stopping the suite")
                 finally:
+                    if (pid := getattr(backend, "browser_terminated_pid", None)) is not None:
+                        row["browser_terminated_pid"] = pid
                     if changes := getattr(backend, "window_changes", None):
                         row["window_check"] = "changed"
                         row["window_changes"] = list(changes)
