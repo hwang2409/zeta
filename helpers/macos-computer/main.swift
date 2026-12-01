@@ -842,14 +842,14 @@ func selfTestKill() {
             posts += 1
             if event.type == .leftMouseDown { events.append("mouse_down") }
             else if event.type == .leftMouseDragged { events.append("drag_\(posts - 1)") }
-            else if event.type == .leftMouseUp { events.append("mouse_up"); cleanup.signal() }
+            else if event.type == .leftMouseUp { events.append("mouse_up") }
             else if event.type == .keyDown { events.append("key_down") }
             else if event.type == .keyUp { events.append("key_up") }
             if posts == blockAfter { entered.signal(); release.wait() }
         }
         eventGate = gate
         activeKill = flag
-        flag.observe { DispatchQueue.global().async { gate.kill() } }
+        flag.observe { DispatchQueue.global().async { gate.kill(); cleanup.signal() } }
         let replies = DispatchSemaphore(value: 0)
         var reply = ""
         actionQueue.async {
@@ -874,7 +874,6 @@ func selfTestKill() {
         } else {
             triggerKill()
             release.signal(); actionQueue.sync {}
-            if name == "mouse_down" { cleanup.wait() }
         }
         var later = ""
         runRequest(id: 2, op: "type", request: ["text": "z"], indicator: indicator) { response in
@@ -882,6 +881,7 @@ func selfTestKill() {
                 ((response["error"] as? [String: Any])?["code"] as? String ?? "internal")
         }
         if name != "kill_after_commit" { replies.wait() }
+        cleanup.wait()
         print((try? JSONSerialization.data(withJSONObject: [
             "name": name, "events": events, "reply": reply, "later_reply": later,
         ])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}")
