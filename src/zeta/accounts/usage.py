@@ -341,7 +341,6 @@ class AccountUsage:
         token = await credentials.access_token(
             self._client_factory,
             lock_timeout=credential_wait_timeout_seconds(),
-            stop=self._stop,
         )
         headers = credentials.auth_headers(token)
         headers["accept"] = "application/json"

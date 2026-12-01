@@ -78,6 +78,7 @@ def login_named_account(
                 )
         return asyncio.run(
             finish_credential_work(
-                login(build_login_provider(provider, store.home, account.name), pkce_values)
+                store,
+                login(build_login_provider(provider, store.home, account.name), pkce_values),
             )
         )

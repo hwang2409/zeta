@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import shlex
 import subprocess
+import threading
 import weakref
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
@@ -329,6 +330,8 @@ class TUIApp(
         self._accounts_picker: AccountsPicker | None = None
         self._picker_loading: asyncio.Future[Any] | None = None
         self._picker_loading_name = ""
+        self._account_refresh_stop = threading.Event()
+        self._account_refresh_task: asyncio.Task[None] | None = None
         self._account_switch_task: asyncio.Task[None] | None = None
         self._account_switch_pending = False
         self._account_switch_finished = asyncio.Event()

@@ -17,6 +17,7 @@ from prompt_toolkit.patch_stdout import patch_stdout
 
 from .. import storage_format
 from ..core.session import env_home
+from ..oauth import OAUTH_REFRESH_TIMEOUT_SECONDS
 
 _TUI_STDERR_MAX_BYTES = 50 * 1024 * 1024
 _TUI_STDERR_TEMP_MAX_AGE_NS = 60 * 60 * 1_000_000_000
@@ -159,8 +160,6 @@ def restore_stderr_for_cli() -> None:
 def run_tui_session(
     app: Any, args: Any, run_tui: Any, owner: Any | None = None
 ) -> tuple[bool, bool]:
-    from ..accounts.store import finish_credential_work
-
     async def run() -> tuple[bool, bool]:
         from ..runtime.update_notice import start_tui_update_notice
 
@@ -170,8 +169,15 @@ def run_tui_session(
         try:
             return await run_tui(app, args)
         finally:
-            if owner is not None:
-                await owner.stop()
+            store = None if (context := getattr(app.loop, "account_context", None)) is None else context.store
+            if store is not None:
+                store.freeze()
+            try:
+                if owner is not None:
+                    await owner.stop()
+            finally:
+                if store is not None:
+                    await store.drain(time.monotonic() + OAUTH_REFRESH_TIMEOUT_SECONDS)
 
     # a raw line would corrupt the screen the TUI owns: send notices to the log meanwhile
     sink, storage_format.NOTICE_SINK = storage_format.NOTICE_SINK, None
@@ -180,7 +186,7 @@ def run_tui_session(
             # prompt_toolkit temporarily proxies stderr to the terminal; incidental
             # diagnostics must keep using the already redirected descriptor.
             sys.stderr = sys.__stderr__
-            return asyncio.run(finish_credential_work(run()))
+            return asyncio.run(run())
     finally:
         storage_format.NOTICE_SINK = sink
 

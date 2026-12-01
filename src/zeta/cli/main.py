@@ -806,7 +806,7 @@ def _run_accounts_action(store: AccountStore, args: argparse.Namespace) -> int:
         print(store.logout(account, sessions_root=env_home() / "sessions"))
         return 0
     if args.action == "refresh":
-        asyncio.run(finish_credential_work(AccountUsage(store).refresh_stale()))
+        asyncio.run(finish_credential_work(store, AccountUsage(store).refresh_stale()))
         _print_accounts(store, as_json=args.json)
         return 0
     if args.action == "rename":
@@ -820,7 +820,9 @@ def _run_accounts_action(store: AccountStore, args: argparse.Namespace) -> int:
         if provider not in {None, "anthropic", "codex"}:
             raise AccountError("status provider must be anthropic or codex")
         statuses, all_ok = asyncio.run(
-            finish_credential_work(_account_statuses(store, provider, refresh=args.status_refresh))
+            finish_credential_work(
+                store, _account_statuses(store, provider, refresh=args.status_refresh)
+            )
         )
         _print_account_statuses(statuses, provider, as_json=args.json)
         return 0 if all_ok else 1
@@ -1083,7 +1085,7 @@ async def _run_tui(app: object, args: argparse.Namespace) -> tuple[bool, bool]:
     async def build_fork(fork_id: str) -> object:
         return await asyncio.to_thread(_build_fork, fork_id)
 
-    return await run_fork_stack(app, build_fork)
+    return await run_fork_stack(app, build_fork, app.loop.account_context.store)
 
 
 def _main(argv: list[str] | None = None) -> int:

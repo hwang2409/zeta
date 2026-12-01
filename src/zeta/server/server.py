@@ -15,12 +15,13 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from ..accounts.store import credential_freeze
+from ..accounts.store import AccountStore
 from ..config.settings import load_settings
 from ..core.session import SessionError, account_home
 from ..core.store import ConversationIntegrityError, TranscriptLoadError
 from ..core.transcript_recovery.runtime import TranscriptRepairRequiresUpgrade
 from ..locking import socket_lock
+from ..oauth import OAUTH_REFRESH_TIMEOUT_SECONDS
 from ..project_errors import ProjectRegistryBusyError
 from ..runtime.foreground_events import (
     ForegroundEventPublisher,
@@ -265,6 +266,7 @@ class ZetaServer:
         # after the cancel, log the stuck-holder task dump at this interval.
         self.lost_request_cancel_bound = 1.0
         self._borrowed = runtime is not None
+        self._credential_store = None if self._borrowed else AccountStore(account_home(self.home))
         # a borrowed server shows its host's telemetry; an owning server configures its own in start()
         self.telemetry = telemetry or Telemetry.disabled()
         runtime = runtime or ServerRuntime(
@@ -571,6 +573,8 @@ class ZetaServer:
             await self._server.serve_forever()
 
     async def close(self, *, approval_settlement_timeout: float | None = None) -> None:
+        if self._close_task is None and self._credential_store is not None:
+            self._credential_store.freeze()
         if self._close_task is None:
             self._close_task = asyncio.create_task(
                 self._close_all(approval_settlement_timeout)
@@ -591,18 +595,11 @@ class ZetaServer:
         self._close_task.result()
 
     async def _close_all(self, approval_settlement_timeout: float | None) -> None:
-        # Only the runtime owner may freeze its account home.
-        credential_scope = (
-            contextlib.nullcontext() if self._borrowed
-            else credential_freeze(account_home(self.home))
-        )
-        with credential_scope as drain_credentials:
-            await self._close_frozen(approval_settlement_timeout, drain_credentials)
+        await self._close_frozen(approval_settlement_timeout)
 
     async def _close_frozen(
         self,
         approval_settlement_timeout: float | None,
-        drain_credentials: Callable[[], Awaitable[None]] | None,
     ) -> None:
         first: BaseException | None = None
 
@@ -649,11 +646,15 @@ class ZetaServer:
         for handler in handlers:
             handler.cancel()
 
-        if drain_credentials is not None:
-            await attempt(drain_credentials())
         await drain(handlers)
         await drain(releases)
         await attempt(self.account_operations.drain())
+        if self._credential_store is not None:
+            await attempt(
+                self._credential_store.drain(
+                    time.monotonic() + OAUTH_REFRESH_TIMEOUT_SECONDS
+                )
+            )
         # The record owner waits for setup and transferred read completions.
         await attempt(self.controllers.close(records, approval_settlement_timeout))
         if registry is not None:

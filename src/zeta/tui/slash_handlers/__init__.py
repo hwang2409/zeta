@@ -30,7 +30,7 @@ from ...accounts.login import (
     login_named_account,
     no_accounts_message,
 )
-from ...accounts.store import finish_credential_work, rename_account_command
+from ...accounts.store import finish_committed_credential_work, rename_account_command
 from ...config.settings import load_settings
 from ...core.approval import ApprovalDecision
 from ...core.commands.plan_commands import run_implement_command, run_plan_command
@@ -444,8 +444,12 @@ class SlashHandlerMixin:
             try:
                 refreshed = await asyncio.to_thread(
                     lambda: asyncio.run(
-                        finish_credential_work(
-                            AccountUsage(self.loop.account_context.store).refresh_stale()
+                        finish_committed_credential_work(
+                            self.loop.account_context.store,
+                            AccountUsage(
+                                self.loop.account_context.store,
+                                stop=self._account_refresh_stop,
+                            ).refresh_stale(),
                         )
                     )
                 )
@@ -467,7 +471,7 @@ class SlashHandlerMixin:
             current.usages.update(refreshed)
             self._repaint_accounts_picker()
 
-        asyncio.create_task(refresh())
+        self._account_refresh_task = asyncio.create_task(refresh())
 
     def accounts_picker_default(self) -> asyncio.Task[None] | None:
         if self._block_account_mutation():

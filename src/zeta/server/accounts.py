@@ -15,7 +15,7 @@ from ..accounts import (
     AccountUsage,
     account_provider,
 )
-from ..accounts.store import finish_credential_work
+from ..accounts.store import finish_committed_credential_work
 from ..accounts.usage import UsageState, usage_json
 from ..core.session import account_home
 from .protocol import ErrorDescriptor, ProtocolError
@@ -154,8 +154,9 @@ async def switch(
 async def refresh(runtime: ServerRuntime, stop: Event) -> dict[str, object]:
     refreshed = await asyncio.to_thread(
         lambda: asyncio.run(
-            finish_credential_work(
-                AccountUsage(runtime.loop.account_context.store, stop=stop).refresh_stale()
+            finish_committed_credential_work(
+                runtime.loop.account_context.store,
+                AccountUsage(runtime.loop.account_context.store, stop=stop).refresh_stale(),
             )
         )
     )

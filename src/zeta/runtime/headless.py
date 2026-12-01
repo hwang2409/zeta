@@ -49,11 +49,13 @@ import argparse
 import asyncio
 import json
 import sys
+import time
 from typing import IO, Any
 
 from ..core.approval import ApprovalDecision
 from ..core.session import SessionError
 from ..core.store import TranscriptLoadError
+from ..oauth import OAUTH_REFRESH_TIMEOUT_SECONDS
 from ..protocol.types import MessageOrigin
 from .driver import (
     DENIAL_MARKER,
@@ -82,8 +84,6 @@ def run_headless(args: argparse.Namespace, prompt: str) -> int:
     except (SessionError, TranscriptLoadError) as exc:
         print(f"zeta: {exc}", file=sys.stderr)
         return 1
-
-    from ..accounts.store import credential_shutdown
 
     async def _run() -> int:
         try:
@@ -136,8 +136,14 @@ def run_headless(args: argparse.Namespace, prompt: str) -> int:
                 stderr=sys.stderr,
             )
         finally:
-            async with credential_shutdown():
+            store = None if (context := getattr(app.loop, "account_context", None)) is None else context.store
+            if store is not None:
+                store.freeze()
+            try:
                 await app.close()
+            finally:
+                if store is not None:
+                    await store.drain(time.monotonic() + OAUTH_REFRESH_TIMEOUT_SECONDS)
 
     try:
         return asyncio.run(_run())

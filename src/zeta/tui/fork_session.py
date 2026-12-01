@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -11,7 +12,9 @@ from typing import Protocol
 
 from rich.panel import Panel
 
+from ..accounts.store import AccountStore
 from ..core.approval import ApprovalDecision, ApprovalPolicy, ApprovalRequest
+from ..oauth import OAUTH_REFRESH_TIMEOUT_SECONDS
 from ..tools._shared.shell import trusted_macro_display
 from .render import render_approval_card
 
@@ -197,6 +200,7 @@ class ForkStackController:
         main_app: ForkHost,
         build_fork: Callable[[str], Awaitable[ForkHost]],
         schedule: Callable[[float, Callable[[], None]], object] | None = None,
+        credential_store: AccountStore | None = None,
     ) -> None:
         self._stack = [main_app]
         self._build_fork = build_fork
@@ -215,6 +219,7 @@ class ForkStackController:
         self._restart_when_idle = False
         self._restart_idle_handle: object | None = None
         self._schedule = schedule or asyncio.get_running_loop().call_later
+        self._credential_store = credential_store
         main_app.set_fork_controller(self)
 
     @property
@@ -370,12 +375,22 @@ class ForkStackController:
             raise
 
     async def close(self) -> None:
+        if self._credential_store is not None:
+            self._credential_store.freeze()
         self.cancel_restart()
         first_error: BaseException | None = None
         for runtime in reversed(self._stack):
             try:
                 await runtime.close()
             except BaseException as exc:  # noqa: BLE001 - finish every runtime
+                if first_error is None:
+                    first_error = exc
+        if self._credential_store is not None:
+            try:
+                await self._credential_store.drain(
+                    time.monotonic() + OAUTH_REFRESH_TIMEOUT_SECONDS
+                )
+            except BaseException as exc:  # noqa: BLE001 - report after all runtimes close
                 if first_error is None:
                     first_error = exc
         if first_error is not None:
@@ -420,10 +435,13 @@ class ForkStackController:
 async def run_fork_stack(
     main_app: ForkHost,
     build_fork: Callable[[str], Awaitable[ForkHost]],
+    credential_store: AccountStore | None = None,
 ) -> tuple[bool, bool]:
     """Run one main runtime and any discussion runtimes opened above it."""
 
-    controller = ForkStackController(main_app, build_fork)
+    controller = ForkStackController(
+        main_app, build_fork, credential_store=credential_store
+    )
     await controller.run()
     return controller.restart_requested, controller.restart_cancels_work
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 
+from ..accounts.store import credential_wait_timeout_seconds
 from ..runtime.cleanup import close_session
 from .bootstrap import surface_shutdown_notifications
 
@@ -34,6 +35,14 @@ class RuntimeCloseMixin:
             return
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+    async def _join_account_refresh(self) -> None:
+        self._account_refresh_stop.set()
+        task, self._account_refresh_task = self._account_refresh_task, None
+        if task is not None:
+            await asyncio.wait_for(
+                asyncio.shield(task), timeout=credential_wait_timeout_seconds()
+            )
 
     async def _cancel_model_catalog_load(self) -> None:
         self._model_catalog_refresh_requested = False
@@ -69,6 +78,7 @@ class RuntimeCloseMixin:
                     first_error = exc
 
         try:
+            await attempt_async(self._join_account_refresh)
             if self._stop_provider_retry_watch is not None:
                 attempt(self._stop_provider_retry_watch)
                 self._stop_provider_retry_watch = None

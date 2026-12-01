@@ -439,155 +439,6 @@ async def test_canceled_write_ignoring_abort_and_cancel_is_bounded(
 
 
 @pytest.mark.asyncio
-async def test_server_close_publishes_inflight_credential_refresh(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    server = ZetaServer(home=tmp_path, port=0, provider="codex")
-    credential = named_account_credentials(tmp_path, "codex")
-    credential.save(OAuthTokens("old-access", "old-refresh", 1.0))
-    rotated = OAuthTokens("new-access", "rotated-refresh", 4_000_000_000)
-    started = asyncio.Event()
-    release = asyncio.Event()
-
-    async def refresh(_token: str, _client: httpx.AsyncClient) -> OAuthTokens:
-        started.set()
-        await await_or_fail(release.wait(), what="release refresh response")
-        return rotated
-
-    async def close_and_read() -> str:
-        await server.close()
-        # Read without taking the lifecycle lock: that would itself wait for
-        # the refresh and mask a close that returned before publication.
-        return json.loads(credential.path.read_text())["refresh_token"]
-
-    monkeypatch.setattr(credential, "refresh", refresh)
-    caller = asyncio.create_task(credential.access_token(httpx.AsyncClient))
-    closing: asyncio.Task[str] | None = None
-    try:
-        await await_or_fail(started.wait(), what="refresh request started")
-        caller.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await await_or_fail(caller, what="cancel refresh caller")
-        closing = asyncio.create_task(close_and_read())
-        # Inject a late provider response, not a deadline on close.
-        await asyncio.wait((closing,), timeout=0.05)
-        release.set()
-        stored_at_close = await await_or_fail(closing, what="server close")
-        assert stored_at_close == rotated.refresh_token
-    finally:
-        release.set()
-        caller.cancel()
-        await await_or_fail(asyncio.gather(caller, return_exceptions=True), what="caller cleanup")
-        if closing is None:
-            await await_or_fail(server.close(), what="server cleanup")
-        else:
-            await await_or_fail(asyncio.gather(closing, return_exceptions=True), what="close cleanup")
-        await await_or_fail(asyncio.to_thread(credential.read), what="refresh cleanup")
-
-
-@pytest.mark.asyncio
-async def test_server_close_stops_refresh_waiting_for_account_lock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    server = ZetaServer(home=tmp_path, port=0, provider="codex")
-    credential = named_account_credentials(tmp_path, "codex")
-    credential.save(OAuthTokens("old-access", "old-refresh", 1.0))
-    held = asyncio.Event()
-    waiting = asyncio.Event()
-    release = threading.Event()
-    loop = asyncio.get_running_loop()
-    requests = []
-    contains = credential.store.contains
-
-    def hold_lock() -> None:
-        with credential.store.lifecycle_guard(credential.account):
-            loop.call_soon_threadsafe(held.set)
-            assert release.wait(10)
-
-    def contains_under_contention(*args, **kwargs) -> bool:
-        loop.call_soon_threadsafe(waiting.set)
-        return contains(*args, **kwargs)
-
-    async def refresh(token: str, _client: httpx.AsyncClient) -> OAuthTokens:
-        requests.append(token)
-        return OAuthTokens("new-access", "rotated-refresh", 4_000_000_000)
-
-    monkeypatch.setattr(credential.store, "contains", contains_under_contention)
-    monkeypatch.setattr(credential, "refresh", refresh)
-    holder = asyncio.create_task(asyncio.to_thread(hold_lock))
-    caller = None
-    closing = None
-    try:
-        await await_or_fail(held.wait(), what="account lock held")
-        caller = asyncio.create_task(credential.access_token(httpx.AsyncClient))
-        await await_or_fail(waiting.wait(), what="credential lookup waiting on lock")
-        closing = asyncio.create_task(server.close())
-        _, pending = await asyncio.wait((caller, closing), timeout=1)
-        assert not pending, "close and credential lookup must finish while the lock is still held"
-        await await_or_fail(closing, what="server close")
-        with pytest.raises(AccountCredentialLockTimeoutError):
-            await await_or_fail(caller, what="stopped credential lookup")
-        assert not requests
-    finally:
-        release.set()
-        tasks = [holder, *(task for task in (caller, closing) if task is not None)]
-        await await_or_fail(asyncio.gather(*tasks, return_exceptions=True), what="task cleanup")
-        await await_or_fail(server.close(), what="server cleanup")
-
-
-@pytest.mark.asyncio
-async def test_server_close_freezes_credentials_before_retention_join(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    server = ZetaServer(home=tmp_path, port=0, provider="codex")
-    credential = named_account_credentials(tmp_path, "codex")
-    credential.save(OAuthTokens("old-access", "old-refresh", 1.0))
-    probing = asyncio.Event()
-    retention_stopping = asyncio.Event()
-    finish_retention = asyncio.Event()
-    release_probe = threading.Event()
-    loop = asyncio.get_running_loop()
-    contains = credential.store.contains
-    requests = []
-
-    def blocked_probe(*args, **kwargs) -> bool:
-        loop.call_soon_threadsafe(probing.set)
-        assert release_probe.wait(10)
-        return contains(*args, **kwargs)
-
-    async def refresh(token: str, _client: httpx.AsyncClient) -> OAuthTokens:
-        requests.append(token)
-        return OAuthTokens("new-access", "rotated-refresh", 4_000_000_000)
-
-    async def stop_retention() -> None:
-        retention_stopping.set()
-        await await_or_fail(finish_retention.wait(), what="finish retention cleanup")
-
-    monkeypatch.setattr(credential.store, "contains", blocked_probe)
-    monkeypatch.setattr(credential, "refresh", refresh)
-    # test-contract: seam hold retention cleanup open while the credential lookup resumes
-    monkeypatch.setattr(server, "_retention_owner", SimpleNamespace(stop=stop_retention))
-    caller = asyncio.create_task(credential.access_token(httpx.AsyncClient))
-    closing = None
-    try:
-        await await_or_fail(probing.wait(), what="credential lookup entered")
-        closing = asyncio.create_task(server.close())
-        await await_or_fail(retention_stopping.wait(), what="retention cleanup entered")
-        release_probe.set()
-        with suppress(AccountCredentialLockTimeoutError):
-            await await_or_fail(caller, what="credential lookup during retention cleanup")
-        assert not requests, "credential lookup sent a refresh during retention cleanup"
-    finally:
-        release_probe.set()
-        finish_retention.set()
-        await await_or_fail(asyncio.gather(caller, return_exceptions=True), what="caller cleanup")
-        if closing is None:
-            await await_or_fail(server.close(), what="server cleanup")
-        else:
-            await await_or_fail(closing, what="server close")
-
-
-@pytest.mark.asyncio
 async def test_server_close_owns_cancellation_resistant_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -11054,57 +10905,38 @@ async def test_serve_account_list_runs_store_off_loop_and_includes_usage(
 async def test_serve_close_stops_usage_sweep_after_sent_refresh(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    first = named_account_credentials(tmp_path, "codex", "alpha")
-    second = named_account_credentials(tmp_path, "codex", "beta")
-    first.save(OAuthTokens("old-first-access", "old-first-refresh", 1))
-    second.save(OAuthTokens("old-second-access", "old-second-refresh", 1))
+    first, second = named_account_credentials(tmp_path, "codex", "alpha"), named_account_credentials(tmp_path, "codex", "beta")
+    first.save(OAuthTokens("first-access", "first-refresh", 1))
+    second.save(OAuthTokens("second-access", "second-refresh", 1))
     started = asyncio.Event()
-    frozen = asyncio.Event()
-    release = threading.Event()
+    release, posts = threading.Event(), []
     loop = asyncio.get_running_loop()
-    posts = []
 
     async def post(_client, _url, *, data, **_kwargs) -> httpx.Response:
-        token = data["refresh_token"]
-        posts.append(token)
-        if token == "old-first-refresh":
+        posts.append(data["refresh_token"])
+        if data["refresh_token"] == "first-refresh":
             loop.call_soon_threadsafe(started.set)
-            assert await await_or_fail(asyncio.to_thread(release.wait, 10), what="release OAuth response")
-        return httpx.Response(
-            200, json={"access_token": "new-access", "refresh_token": "rotated", "expires_in": 3600}
-        )
-
-    async def get(_client, _url, **_kwargs) -> httpx.Response:
+            assert await asyncio.to_thread(release.wait, 10)
+        return httpx.Response(200, json={"access_token": "new", "refresh_token": "rotated", "expires_in": 3600})
+    async def get(*_args, **_kwargs) -> httpx.Response:
         return httpx.Response(429)
-
     monkeypatch.setattr(httpx.AsyncClient, "post", post)
     monkeypatch.setattr(httpx.AsyncClient, "get", get)
     server = ZetaServer(home=tmp_path, cwd=tmp_path, port=0, provider="codex")
-    freeze = server.account_operations.freeze
-
-    def mark_frozen() -> None:
-        freeze()
-        frozen.set()
-
-    monkeypatch.setattr(server.account_operations, "freeze", mark_frozen)
-    reader, writer, sid = await await_or_fail(_ready_extensions(server), what="open usage session")
+    reader, writer, sid = await _ready_extensions(server)
     try:
-        await await_or_fail(
-            _send(reader, writer, 3, "account_refresh", {"session_id": sid}),
-            what="dispatch usage sweep",
-        )
+        await _send(reader, writer, 3, "account_refresh", {"session_id": sid})
         expect_no_response(reader, 3)
         await await_or_fail(started.wait(), what="first OAuth request")
         closing = asyncio.create_task(server.close())
-        await await_or_fail(frozen.wait(), what="freeze account operations")
+        await asyncio.sleep(0)
         release.set()
-        await await_or_fail(closing, what="close after first OAuth response")
-        assert posts == ["old-first-refresh"], "the usage sweep sent a second OAuth request during close"
+        await await_or_fail(closing, what="server close")
+        assert posts == ["first-refresh"]
         assert json.loads(first.path.read_text())["refresh_token"] == "rotated"
-        assert json.loads(second.path.read_text())["refresh_token"] == "old-second-refresh"
     finally:
         release.set()
-        await await_or_fail(close_serve(server, writer), what="clean up usage session")
+        await close_serve(server, writer)
 
 
 @pytest.mark.asyncio

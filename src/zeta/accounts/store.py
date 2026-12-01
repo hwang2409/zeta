@@ -14,7 +14,7 @@ import stat
 import threading
 import time
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import (
     AbstractContextManager,
     ExitStack,
@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol
+from weakref import WeakValueDictionary
 
 import httpx
 
@@ -81,7 +82,7 @@ from .registry import (
 logger = logging.getLogger(__name__)
 
 
-@dataclass
+@dataclass(slots=True, weakref_slot=True)
 class _RefreshGate:
     condition: threading.Condition = field(default_factory=threading.Condition)
     frozen: bool = False
@@ -89,7 +90,8 @@ class _RefreshGate:
 
 
 _refresh_gates_lock = threading.Lock()
-_refresh_gates: dict[Path, _RefreshGate] = {}
+_refresh_gates: WeakValueDictionary[Path, _RefreshGate] = WeakValueDictionary()
+_refresh_gate_context: ContextVar[_RefreshGate | None] = ContextVar("refresh_gate", default=None)
 
 
 def _refresh_gate(home: Path) -> _RefreshGate:
@@ -132,39 +134,36 @@ class AccountStore(_AccountRegistry):
         self.home = Path(home)
         self.registry = self.home / "accounts.json"
         self.accounts = self.home / "accounts"
+        self._gate = _refresh_gate(self.home)
 
     def freeze(self) -> None:
         """Permanently reject refresh sends for this home in this process."""
-        gate = _refresh_gate(self.home)
-        with gate.condition:
-            gate.frozen = True
+        with self._gate.condition:
+            self._gate.frozen = True
 
     @contextmanager
     def commit_send(self) -> Iterator[None]:
         """Commit one refresh send and own it through durable publication."""
-        gate = _refresh_gate(self.home)
-        with gate.condition:
-            if gate.frozen:
+        with self._gate.condition:
+            if self._gate.frozen:
                 raise AccountCredentialLockTimeoutError()
-            gate.in_flight += 1
+            self._gate.in_flight += 1
         try:
             yield
         finally:
-            with gate.condition:
-                gate.in_flight -= 1
-                gate.condition.notify_all()
+            with self._gate.condition:
+                self._gate.in_flight -= 1
+                self._gate.condition.notify_all()
 
     async def drain(self, deadline: float) -> None:
         """Wait for committed refresh sends until the monotonic deadline."""
-        gate = _refresh_gate(self.home)
-
         def wait() -> None:
-            with gate.condition:
-                while gate.in_flight:
+            with self._gate.condition:
+                while self._gate.in_flight:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise AccountCredentialLockTimeoutError()
-                    gate.condition.wait(remaining)
+                    self._gate.condition.wait(remaining)
 
         await asyncio.to_thread(wait)
 
@@ -814,86 +813,35 @@ class _CredentialDriver(Protocol):
     def auth_headers(self, token: str) -> dict[str, str]: ...
 
 
-@dataclass
-class _RefreshAdmission:
-    stop: threading.Event = field(default_factory=threading.Event)
-    sent: bool = False
-    worker_stop: threading.Event | None = None
-
-    def check(self) -> None:
-        if self.stop.is_set() or (self.worker_stop is not None and self.worker_stop.is_set()):
-            raise AccountCredentialLockTimeoutError()
-
-
-# asyncio.to_thread propagates this admission into the bounded lock waits.
-_refresh_admission: ContextVar[_RefreshAdmission | None] = ContextVar(
-    "refresh_admission", default=None
-)
 _TokenTask = asyncio.Task[tuple[str, bool]]
 
 # All adapters for an account on this loop share the owner. Other loops and
 # processes still serialize reads and writes through the lifecycle file lock.
-_token_tasks: dict[tuple[asyncio.AbstractEventLoop, Path], tuple[_TokenTask, _RefreshAdmission]] = {}
-
-_token_waiters: Counter[asyncio.Task[tuple[str, bool]]] = Counter()
-_token_shutdowns: Counter[tuple[asyncio.AbstractEventLoop, Path | None]] = Counter()
+_token_tasks: dict[tuple[asyncio.AbstractEventLoop, Path], _TokenTask] = {}
+_token_waiters: Counter[_TokenTask] = Counter()
 
 
-@contextmanager
-def credential_freeze(home: Path | None = None) -> Iterator[Callable[[], Awaitable[None]]]:
-    """Freeze this loop's admissions now and return the drain for later."""
-    loop = asyncio.get_running_loop()
-    root = home.absolute() if home is not None else None
-    scope = (loop, root)
-    _token_shutdowns[scope] += 1
-    try:
-        owners = []
-        for (owner_loop, path), (task, admission) in tuple(_token_tasks.items()):
-            if owner_loop is loop and (root is None or path.is_relative_to(root)):
-                if not admission.sent:
-                    admission.stop.set()
-                owners.append(task)
-
-        async def drain() -> None:
-            pending = set(owners)
-            cancelled: asyncio.CancelledError | None = None
-            while pending:
-                try:
-                    _, pending = await asyncio.wait(pending)
-                except asyncio.CancelledError as exc:
-                    cancelled = cancelled or exc
-            if cancelled is not None:
-                raise cancelled
-
-        yield drain
-    finally:
-        _token_shutdowns[scope] -= 1
-        if not _token_shutdowns[scope]:
-            del _token_shutdowns[scope]
-
-
-@asynccontextmanager
-async def credential_shutdown() -> AsyncIterator[None]:
-    """Freeze and join credential owners without cancelling their work."""
-    with credential_freeze() as drain:
-        await drain()
-        yield
-
-
-async def finish_credential_work[T](work: Awaitable[T]) -> T:
-    """Join credential owners before an asyncio.run entry point returns."""
+async def finish_committed_credential_work[T](store: AccountStore, work: Awaitable[T]) -> T:
+    """Join committed publication before a worker event loop returns."""
     try:
         return await work
     finally:
-        async with credential_shutdown():
-            pass
+        await store.drain(time.monotonic() + OAUTH_REFRESH_TIMEOUT_SECONDS)
+
+
+async def finish_credential_work[T](store: AccountStore, work: Awaitable[T]) -> T:
+    """Freeze and join refresh publication before an owning entry point returns."""
+    try:
+        return await work
+    finally:
+        store.freeze()
+        await store.drain(time.monotonic() + OAUTH_REFRESH_TIMEOUT_SECONDS)
 
 
 def _token_task_done(
     key: tuple[asyncio.AbstractEventLoop, Path], task: asyncio.Task[tuple[str, bool]]
 ) -> None:
-    owner = _token_tasks.get(key)
-    if owner is not None and owner[0] is task:
+    if _token_tasks.get(key) is task:
         del _token_tasks[key]
     error = None if task.cancelled() else task.exception()
     if error is not None and not _token_waiters[task]:
@@ -960,25 +908,40 @@ class AccountCredentials:
         client_factory: Callable[[], httpx.AsyncClient] | None = None,
         *,
         lock_timeout: float | None = None,
-        stop: threading.Event | None = None,
     ) -> str:
         """Return a valid token without letting a cancelled waiter cancel refresh.
 
         A supplied factory must create a fresh client for the store to close.
         """
         timeout = ACCOUNT_LOCK_TURN_WAIT_SECONDS if lock_timeout is None else lock_timeout
-        return await self._token(client_factory, timeout, stop=stop)
+        return await self._gated_token(client_factory, timeout)
 
     async def refresh_token(
         self, client_factory: Callable[[], httpx.AsyncClient] | None = None
     ) -> str:
-        return await self._token(client_factory, ACCOUNT_LOCK_TURN_WAIT_SECONDS, refresh=True)
+        return await self._gated_token(client_factory, ACCOUNT_LOCK_TURN_WAIT_SECONDS, refresh=True)
 
     async def refresh_existing_token(self) -> str:
         """Refresh a catalog account without registry lookup or bootstrap."""
-        return await self._token(
+        return await self._gated_token(
             httpx.AsyncClient, credential_wait_timeout_seconds(), refresh=True, existing=True
         )
+
+    async def _gated_token(
+        self,
+        client_factory: Callable[[], httpx.AsyncClient] | None,
+        timeout: float,
+        *,
+        refresh: bool = False,
+        existing: bool = False,
+    ) -> str:
+        context_token = _refresh_gate_context.set(self.store._gate)
+        try:
+            return await self._token(
+                client_factory, timeout, refresh=refresh, existing=existing
+            )
+        finally:
+            _refresh_gate_context.reset(context_token)
 
     async def _token(
         self,
@@ -987,31 +950,17 @@ class AccountCredentials:
         *,
         refresh: bool = False,
         existing: bool = False,
-        stop: threading.Event | None = None,
     ) -> str:
         loop = asyncio.get_running_loop()
         key = (loop, self.path.absolute())
         while True:
-            if (
-                (stop is not None and stop.is_set())
-                or _token_shutdowns[loop, None]
-                or _token_shutdowns[loop, self.store.home.absolute()]
-            ):
-                raise AccountCredentialLockTimeoutError(self.account)
-            owner = _token_tasks.get(key)
-            if owner is None or owner[0].done():
-                admission = _RefreshAdmission(worker_stop=stop)
-                context_token = _refresh_admission.set(admission)
-                try:
-                    task = asyncio.create_task(
-                        self._load_token(client_factory, timeout, refresh=refresh, existing=existing)
-                    )
-                finally:
-                    _refresh_admission.reset(context_token)
-                _token_tasks[key] = (task, admission)
+            task = _token_tasks.get(key)
+            if task is None or task.done():
+                task = asyncio.create_task(
+                    self._load_token(client_factory, timeout, refresh=refresh, existing=existing)
+                )
+                _token_tasks[key] = task
                 task.add_done_callback(lambda done: _token_task_done(key, done))
-            else:
-                task, _ = owner
             _token_waiters[task] += 1
             try:
                 token, refreshed = await asyncio.shield(task)
@@ -1063,11 +1012,6 @@ class AccountCredentials:
         async with (
             httpx.AsyncClient(timeout=None) if client_factory is None else client_factory()
         ) as client:
-            admission = _refresh_admission.get()
-            assert admission is not None
-            admission.check()
-            # Commit on this loop and enter the request without a scheduling gap.
-            admission.sent = True
             with self.store.commit_send():
                 try:
                     async with asyncio.timeout(OAUTH_REFRESH_TIMEOUT_SECONDS):
@@ -1144,11 +1088,8 @@ class AccountCredentials:
             if registry
             else self.store.lifecycle_guard(self.account, timeout=timeout)
         )
-        admission = _refresh_admission.get()
         home_fd = await asyncio.to_thread(stack.enter_context, guard)
         try:
-            if admission is not None:
-                admission.check()
             yield home_fd
         finally:
             await asyncio.shield(asyncio.to_thread(stack.close))
@@ -1160,10 +1101,12 @@ def _bounded_guard(
 ) -> Iterator[int]:
     require_off_loop_lock("bounded account", AccountLoopThreadLockError)
     deadline = time.monotonic() + timeout
-    admission = _refresh_admission.get()
     while True:
-        if admission is not None:
-            admission.check()
+        gate = _refresh_gate_context.get()
+        if gate is not None:
+            with gate.condition:
+                if gate.frozen:
+                    raise AccountCredentialLockTimeoutError()
         stack = ExitStack()
         try:
             home_fd = stack.enter_context(guard())
