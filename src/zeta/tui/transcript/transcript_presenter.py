@@ -11,6 +11,7 @@ from rich.live import Live
 from rich.padding import Padding
 from rich.text import Text
 
+from ...agent.child_stream import subscribe_child_stream
 from ...core.agent_progress import register_child_run_sink
 from ...protocol.types import StreamEvent, StreamEventType
 from .. import theme
@@ -347,10 +348,10 @@ class TranscriptPresenter:
         self._thinking_stream = None
         self.reset_assistant_unit()
 
-    def watch_provider_retries(
+    def watch_child_activity(
         self, session_id: str, invalidate: Callable[[], None]
     ) -> Callable[[], None]:
-        """Consume the same projected lifecycle rows as serve, on the UI loop."""
+        """Refresh visible child activity using the same feed as serve."""
         loop = asyncio.get_running_loop()
         watching = True
 
@@ -384,11 +385,21 @@ class TranscriptPresenter:
             if kind != "started" and row.get("session_id") == session_id:
                 loop.call_soon_threadsafe(apply, run_id, row)
 
+        def refresh() -> None:
+            if watching:
+                invalidate()
+
+        def stream(run_id: str, _event: StreamEvent, _delta: str) -> None:
+            if run_id.startswith(session_id + ":"):
+                loop.call_soon_threadsafe(refresh)
+
         unregister = register_child_run_sink(sink)
+        unsubscribe = subscribe_child_stream(stream)
 
         def stop() -> None:
             nonlocal watching
             watching = False
+            unsubscribe()
             unregister()
             self._suspension_presentations.clear()
             self._suspension_notices.clear()

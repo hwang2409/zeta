@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from ...core.checkpoints import list_branches_from_entries
-from ...core.session import SessionError
+from ...core.session import SessionError, validate_session_id
 from ...core.transcript_recovery.runtime import (
     TranscriptRepairRequiresUpgrade,
     repair_transcript_for_runtime,
@@ -15,6 +15,7 @@ from ...core.transcript_recovery.runtime import (
 from ..protocol import ErrorDescriptor, ProtocolError
 from ..runtime import ServerRuntime
 from ..session_mutation import rename_session
+from ..session_visibility import require_stored_visible
 from . import validation
 
 
@@ -27,6 +28,11 @@ async def repair_transcript(params: dict[str, Any], controller) -> dict[str, obj
             "repair_transcript requires confirm=true",
         )
     session_id = validation.required_string(params, "session_id")
+    try:
+        validate_session_id(session_id)  # a malformed id stays invalid_params, not unavailable
+    except SessionError as exc:
+        raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, str(exc)) from exc
+    await require_stored_visible(runtime, session_id)
     child_run_id = params.get("child_run_id")
     if child_run_id is not None and not isinstance(child_run_id, str):
         raise ProtocolError(
@@ -67,6 +73,7 @@ async def delete_session(
     require_idle: Callable[[], Awaitable[None]],
 ) -> dict[str, object]:
     session_id = await asyncio.to_thread(runtime.manager.resolve_id, session_id)
+    await require_stored_visible(runtime, session_id, corrupt_ok=True)
     await require_idle()
     if runtime.opened is not None and session_id == runtime.session_id:
         raise ProtocolError(
@@ -81,6 +88,7 @@ async def rename(
     runtime: ServerRuntime, session_id: str, name: object
 ) -> dict[str, object]:
     session_id = await asyncio.to_thread(runtime.manager.resolve_id, session_id)
+    await require_stored_visible(runtime, session_id)
     if not isinstance(name, str):
         raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "name must be a string")
     metadata = await rename_session(runtime, session_id, name)

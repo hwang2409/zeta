@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 import time
 import weakref
 from collections.abc import Iterator
@@ -16,7 +15,6 @@ from ..checkpoints import ConversationEntry
 if TYPE_CHECKING:
     from ._store import ConversationStore
 
-QUESTION_ANSWER_PATTERN = re.compile(r"^Re ([^:\s]+):(?:\s|$)")
 MAX_PENDING_PROMPT_TEXT = 16_000
 PENDING_PROMPT_ID_METADATA = "zeta.pending_prompt_id"
 

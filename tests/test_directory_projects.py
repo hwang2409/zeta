@@ -112,7 +112,7 @@ async def test_serve_launch_scope_in_folder_is_the_directory_project(tmp_path: P
     server = _server(home, nested)
     try:
         await server.start()
-        assert server.controllers.attached().runtime.launch_project_id == project_id
+        assert server.controllers.attached().runtime.launch_scope.project_id == project_id
     finally:
         await close_serve(server)
 

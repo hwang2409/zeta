@@ -142,8 +142,8 @@ class PromptRuntimeMixin:
             session_id=self.loop.store.session_id,
         )
         try:
-            if self._stop_provider_retry_watch is None:
-                self._stop_provider_retry_watch = self._presenter.watch_provider_retries(
+            if self._stop_child_activity_watch is None:
+                self._stop_child_activity_watch = self._presenter.watch_child_activity(
                     self.loop.store.session_id, self._invalidate_background_prompt
                 )
             if not resume_ui:

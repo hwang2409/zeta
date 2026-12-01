@@ -199,7 +199,8 @@ The limits are fixed, not settings:
 - 32 physical connections across all transports, including connections that
   have not sent `hello`. This replaces the previous limit of 10 for all clients;
   legacy role limits and refusal behavior are unchanged. The 33rd connection
-  closes without a JSON-RPC response.
+  closes without a JSON-RPC response. Until `hello` succeeds, Serve closes the
+  connection if reading any request frame takes more than 10 seconds.
 
 In multi-controller mode, a controller may join another controller's session with
 `session_history_and_subscribe`. This gives the joining controller read history
@@ -403,9 +404,16 @@ outbound clients send none, because none of them runs inside a span.
 
 Params: none. With the `list_sessions_paging` feature, optional `offset` and
 `limit` (see [size and pagination rules](#size-and-pagination-rules)). With the
-`projects` feature, optional `project_id` filters the result to that exact
-project and uses a read-only metadata scan. An unknown project returns `-32602`
-with `data.code: "project_not_found"`. The result contains `sessions`, an array
+`projects` feature, optional `project_id` filters the result to the sessions
+that count as that project under [session visibility](#session-visibility)
+(the stored `project_id` when that project is registered, else the project the
+stored cwd resolves into; the stored `project_id` when that cannot be
+resolved), and uses a read-only metadata scan. An unknown project returns `-32602`
+with `data.code: "project_not_found"`. The list shows every session in the
+home, including sessions that [session visibility](#session-visibility) puts
+outside this connection's read scope; with the `session_in_scope` feature each
+row says which (see below).
+The result contains `sessions`, an array
 of `SessionMetadata` objects, including `name`, `project_role`, and
 `parent_session_id` on protocol 1.1 so clients can group orchestrators and
 workers. The
@@ -431,6 +439,17 @@ live controller returns `session_controlled`. `resident` is an
 additive 1.1 field and needs no feature negotiation; a 1.0 connection does not
 receive it.
 
+With the `session_in_scope` feature, each row also has `in_scope`: `true` when
+the [session visibility](#session-visibility) rule lets this connection read
+and resume the session, `false` when the session is outside the read scope (so
+`resume` and `session_history_read` return `session_out_of_scope`), and `null`
+when serve cannot tell (the read scope or the project registry cannot be read,
+or git cannot resolve the session's cwd). A row is never hidden and the list
+never fails because of the flag. The flag does not include the resident
+exemption: a `resident` row with `in_scope: false` can still be resumed while
+this serve holds it. Without the feature, and on protocol 1.0, rows have no
+`in_scope`.
+
 Server mode uses the effective launch provider after CLI and settings resolution.
 When no provider is configured, Zeta derives it from the configured model. If
 neither is configured, startup fails and asks the user to choose Claude, Codex,
@@ -455,9 +474,11 @@ Params: optional `offset` (default `0`) and `limit` (default `100`, maximum
 ```
 
 `roots` is empty when no canonical integration root is registered. The result
-is ordered like `zeta project list`. `next_offset` points to the next unread
-project. A frame-size bound can end a page before `limit`; that result also has
-`truncated: true`.
+is ordered like `zeta project list`. `session_count` is the total number of
+sessions that match the `list_sessions` `project_id` filter, before pagination.
+`last_activity` includes updates to those sessions. `next_offset` points to the
+next unread project. A frame-size bound can end a page before `limit`; that
+result also has `truncated: true`.
 
 ### `project_show` (`projects` feature)
 
@@ -623,6 +644,75 @@ and the new binding applies from the next turn.
 
 With the `session_mcp_bindings` feature, `new_session` and `resume` accept an optional `mcp_bindings` array. Each item has `server` and a `headers` object. The server name must already exist in the trusted global MCP configuration; project definitions and unknown names are rejected with `-32602`. Header names and values are single-line strings, with limits of 256 bytes and 8192 bytes, and no more than 64 headers. Duplicate server names are rejected. Values are used only for this attachment and are never persisted, returned, or included in logs, history, notifications, or errors. After disconnect, a bound session rejects turns until `resume`, or a reconnecting controller's `hello` during a live turn, supplies the binding again. With `resume_attach`, `resume` of the active session also re-supplies it during a live turn (see `resume`). During a running turn or pending approval, the reconnecting controller negotiates both `approval_reconnect` and `session_mcp_bindings` and supplies `session_id` and `mcp_bindings` on `hello`. The session id and server-name set must exactly match the active bound session. A tool call that resumes after approval uses the binding from the replacement attachment. Bound servers are not inherited by child sessions. serve-only: no TUI surface.
 
+### Session visibility
+
+One rule decides which stored top-level sessions a connection may read by id
+or resume. The read scope of every connection is the project resolved for
+serve's launch cwd at startup, or no project when startup confirms there is no
+project. The client cannot choose or widen it: attaching, resuming, or
+creating a session in another project with `new_session {cwd}` does not change
+it. The scope moves at most once, and only from no project to a project: when
+a project is later registered whose root is exactly serve's launch cwd (for
+example by `project_init` of that folder; both sides compared by real path, so
+a launch through a symlink matches its target), the scope becomes that project
+for every connection. A project at an ancestor folder (such as `~/me`) or at a
+child folder does not move it, a project scope never moves, and registering
+any other folder does not move a no-project scope.
+
+A session counts as its `project_id` when that project is in the registry.
+A session with no project, or whose project was deleted, counts as the project
+that its stored cwd resolves into, with the same resolver that new sessions
+use (real path: symlinks followed, `..` removed; a cwd that no longer exists is
+matched by its path). A session is visible when that project equals the scope
+(no project equals no project). If startup cannot resolve the scope, or the
+registry cannot be read, these methods return `-32005 state_unavailable`.
+The read scope guards against opening or writing the wrong session by mistake;
+it is not a privacy boundary, so the session lists (`list_sessions`,
+`state_sessions`) still show every session and, with the `session_in_scope`
+feature, flag each row's `in_scope` by this rule.
+
+The check fails closed. While the project registry (`projects/` under the
+zeta home) cannot be read, every covered method returns `-32005
+state_unavailable` for every session, including sessions of the launch
+project; `list_sessions` and `state_sessions` are not covered and keep working,
+with `in_scope: null` on every row.
+An operator who sees this for every session should check that `projects/` is a
+real directory (not a symlink) owned by the serve user, with no group or other
+permissions (`0700`), and that its project records are readable and valid. A
+failure during a request clears once the registry is readable again. A failure
+while serve resolved its launch scope at startup lasts for the life of that
+serve; restart serve after fixing the registry.
+
+A session outside the scope returns `-32602 session_out_of_scope`; an absent
+session keeps `-32602 session_not_found`. The error data names `session_id`
+and `scope_project_id`, never the session's own project. There is one
+exemption, for one session id at a time: `resume` may continue a session that
+is resident in this serve right now (attached, or parked in its reconnect
+grace). The attached session's own history, content, and child runs are read
+through the resident methods (`session_history`, `content_read`,
+`child_run_*`), which this rule does not cover. So a session created in another
+project stays reachable while this serve holds it, but no other session of that
+project becomes reachable through it, and after its grace ends it is out of
+scope.
+
+Covered: `session_history_read`, `resume`, `state_session`, `state_agents`
+or `state_background_tasks` with a `session_id`, and the writes by id
+`rename_session`, `delete_session`, and `repair_transcript` (refused with the
+same error, before they change anything; no resident exemption).
+`delete_session` still deletes a session whose `meta.json` bytes are corrupt
+(not JSON, not an object, or without a non-empty string `cwd` and without a
+`project_id` the registry knows), because its project cannot be known and
+cleanup must stay possible. A `meta.json` that is readable
+but fails validation in another way (for example an older version or an id
+mismatch) is checked by its stored `project_id` and `cwd` like any other
+session; a missing `meta.json`, an unreadable session directory, or a newer
+metadata version (which a newer zeta may still own) returns `-32005
+state_unavailable` and deletes nothing. Not covered: the lists
+`list_sessions` and `state_sessions` show every session in the home and, with
+`session_in_scope`, flag each row's `in_scope` instead of hiding it; methods on
+resident sessions (`session_history`, `content_read`, `child_run_*`) are
+reached only through `resume`.
+
 ### `resume`
 
 Params: required `session_id`, a non-empty string. The result has `session`
@@ -634,6 +724,18 @@ If the session does not exist, `resume` returns `-32602` with structured error
 data `{"code":"session_not_found","session_id":"<requested id>"}`. Clients
 must use `data.code`, not the human-readable message, for stale-session
 recovery. A session id prefix must contain at least 4 characters.
+
+`resume` uses the same session visibility rule as `session_history_read`
+(see "Session visibility"). A stored session whose effective project (its
+registered `project_id`, else the project its stored cwd resolves into; see
+"Session visibility") differs from the connection's read scope returns `-32602` with
+`data` `{"code":"session_out_of_scope","reason":"session_out_of_scope","session_id":"<full id>","scope_project_id":"<scope or null>"}`.
+The check runs before any swap, park, reservation, or lease, so a refused
+`resume` changes nothing. A session that is resident in this serve right now
+(attached, or parked in its reconnect grace) resumes whatever its project. If
+the read scope cannot be resolved, or the session's `meta.json` cannot be read
+or uses an unsupported (older or newer) metadata version, `resume` returns
+`-32005 state_unavailable`.
 
 If the prefix matches more than one session, `resume` returns `-32602` with
 `data` shaped as `{"code":"session_id_ambiguous","session_id":"<requested id>","candidates":["<short id>", ...]}`.
@@ -1212,8 +1314,12 @@ or task command is returned.
 
 Each request also accepts `limit` (1–200, default 50, or 200 for
 `state_session`) and a nullable `cursor`. Keep the filters and collection
-unchanged when passing `next_cursor`. Each response returns the largest
-prefix that fits the 1 MiB frame. Lists return `items`, `next_cursor`, and
+unchanged when passing `next_cursor`. The `state_sessions` `project_id` filter
+matches sessions the same way as the `list_sessions` one: by the project each
+session counts as under [session visibility](#session-visibility). Both return
+`-32602` with `data.code: "project_not_found"` and `data.project_id` set to the
+requested id if the project is unknown. Each response returns the largest prefix
+that fits the 1 MiB frame. Lists return `items`, `next_cursor`, and
 `as_of_ns`; `state_session` returns `session`, `collection`, `items`, and
 `next_cursor`, with at most 1,000 items per collection. Timestamps are Unix
 nanoseconds; missing times are null.
@@ -1223,6 +1329,8 @@ nanoseconds; missing times are null.
   or `unknown`), `child_count` (direct child slots), `background_count` (session
   tasks), `attention_count` (stored attention records, including resolved and FYI records),
   `attention_open` (open action-required items), and `bytes` (top-level transcript size, read from file metadata).
+  With the `session_in_scope` feature they also contain `in_scope`, as in
+  `list_sessions`: `true`, `false`, or `null` when serve cannot tell.
   `attention_open` counts only `decision` and `deferred` items owned by that
   top-level session and matching its project (including null for an unassigned
   session). It is not a project-wide total. It excludes resolved, FYI (`answer`
@@ -1260,6 +1368,11 @@ recovery owners hold the lease only while they work.
 
 Session state uses the same state read errors as the catalog. A missing
 `state_session` target returns `-32602` with `data.code` `session_not_found`.
+`state_session`, and `state_agents` or `state_background_tasks` with a
+`session_id`, use the session visibility rule: a session outside the read
+scope returns `-32602 session_out_of_scope`. The lists (`state_sessions`, and the session-less
+`state_agents` and `state_background_tasks`) do not hide other-project sessions;
+`state_sessions` rows carry `in_scope` with the `session_in_scope` feature.
 
 ### Home state reads
 
@@ -2640,12 +2753,8 @@ observer_read_only` for an observer. Unexpected failures return `-32000`.
 | `session_history_read` | `1.0` | `session_history_read_v1` | `read` |
 
 `session_history_read {session_id, cursor?, direction?, limit?, max_bytes?}`
-returns history rows of another top-level session in the attached session's
-project. When serve is idle, reads use the project resolved for the launch cwd
-at startup. Later project registration or reassociation does not change that
-scope. If startup cannot resolve the scope, idle reads return `-32005 state_unavailable`.
-If startup confirms there is no project, only top-level sessions with no project
-are readable. Child-agent sessions are not readable by id. It does
+returns history rows of another top-level session in the connection's read
+scope (see "Session visibility"). Child-agent sessions are not readable by id. It does
 not attach, subscribe, or take the session's execution lease, and it takes no
 lock the session's owner waits for. `direction` is `backward`
 (default, newest rows first) or `forward`. `limit` (1–128, default 50) counts
@@ -2669,11 +2778,12 @@ transcript off the event loop: a 34 MB transcript costs about 0.85 s and about
 Clients must not poll faster than every few seconds.
 
 Errors: `-32602 invalid_params` for bad params or a cursor made for other
-params; `-32602 session_not_found` for an absent session and for a session whose
-project differs from the read scope, including project versus no project in
-either direction (the same error, so other sessions are not disclosed);
-`-32005 state_unavailable` if the read scope cannot be resolved or changes
-during the read, for a newer stored format, a corrupt or changing transcript,
+params; `-32602 session_not_found` for an absent session; `-32602
+session_out_of_scope` for a session whose project differs from the read scope,
+including project versus no project in either direction (data names the
+`session_id` and `scope_project_id`, never the session's own project);
+`-32005 state_unavailable` if the read scope cannot be resolved, if the
+attachment changes during the read, for a newer stored format, a corrupt or changing transcript,
 or a read that passes its 10 s deadline; `-32007 result_too_large` when one group alone is over
 `max_bytes`. Errors set `data.code` and `data.reason` to the named reason and
 never include paths or parser text. An unnegotiated method returns `-32601`.
@@ -2856,6 +2966,7 @@ Error descriptors are:
 | `project_registry_busy` | `-32000` | `project_registry_busy` | another process holds the project registry lock |
 | `session_grant_not_found` | `-32602` | `session_grant_not_found` | the requested session grant does not exist |
 | `session_not_found` | `-32602` | `session_not_found` | the requested session does not exist |
+| `session_out_of_scope` | `-32602` | `session_out_of_scope` | the session belongs to a project outside this connection's read scope |
 | `session_id_ambiguous` | `-32602` | `session_id_ambiguous` | the session id prefix matches more than one session |
 | `session_mismatch` | `-32003` | `session_mismatch` | the requested session is not the attached session |
 | `mcp_tool_refresh_failed` | `-32005` | `mcp_tool_refresh_failed` | an MCP tools/list refresh failed |
@@ -2914,7 +3025,7 @@ SessionMetadata = {
   optional: {
     tool_allow_layers: array[array[string]],
     first_message_preview: string, in_use: boolean, owner_pid: integer,
-    resident: boolean
+    resident: boolean, in_scope: boolean or null
   }
 }
 ToolCall = { required: { id: string, name: string, arguments: object } }
@@ -2955,8 +3066,9 @@ describe the project association and the owned project-memory block in
 `system_prompt`. `parent_session_id` names the parent of a child session.
 `tool_allow` is `null` when no allowlist applies. `tool_allow_layers` appears
 only when more than one allowlist layer applies. `first_message_preview`,
-`in_use`, `owner_pid`, and `resident` appear only in `list_sessions`. A 1.0
-`list_sessions` omits `name` and `resident`.
+`in_use`, `owner_pid`, `resident`, and `in_scope` appear only in
+`list_sessions`; `in_scope` only with the `session_in_scope` feature. A 1.0
+`list_sessions` omits `name`, `resident`, and `in_scope`.
 
 `created_at` and `updated_at` are ISO-8601 strings. IDs, names, paths, and
 provider values are strings. `retained_tail` and `compaction_budget` are
@@ -3318,7 +3430,7 @@ error code and message. Provider status and origin remain internal.
   final `assistant_message` or `tool_end` still carries all of it. The
   result and every other event are unchanged; without the feature the join is
   unchanged. serve-only: no TUI surface.
-- `child_run_events`: takes exactly `{session_id, run_id}` for the active top-level session. It atomically returns the newest child history page plus `replay: {stream_id, history_seq: 0}`, `child`, and `revision`, then subscribes that connection to a child scope. The scope delivers: the `child_started`, `child_progress`, and `child_ended` lifecycle events of the selected run's own children; and the selected run's and its descendants' own `tool_start`/`tool_output`/`tool_end` and `approval_request`/`approval_end` events (every event whose `agent_instance_id` equals the selected `run_id` or starts with `run_id + ":"`). The selected run's own `child_progress` and `child_ended` go only to its immediate parent's scope, not this stream. The selected run's `assistant_message`, `assistant_delta`, `usage`, and turn events are never streamed; read them with `child_run_history`. Parent snapshot rows are event-shaped `child_progress` rows placed in `messages` immediately after their `child_started` row. A `session_history_and_subscribe` connection with `child_run_events` negotiated receives durable parent lifecycle rows and these bounded snapshot rows; without that feature, parent history is unchanged. `child_run_events` connections receive the same baseline for the selected child scope. Live events carry `stream_id` and consecutive `seq`; progress also carries `revision`. The shared child payload is the z5 child-run row without `accepts_send`, whose `parent_run_id` is null for a direct child of the session and the parent run's `run_id` for a nested child. Malformed parameters use `-32602` (`invalid_params`), an absent child uses `-32012` (`child_run_not_found`), and an invalid join uses `-32009` (`stale_event_sequence`).
+- `child_run_events`: takes exactly `{session_id, run_id}` for the active top-level session. It atomically returns the newest child history page plus `replay: {stream_id, history_seq: 0}`, `child`, and `revision`, then subscribes that connection to a child scope. The scope delivers: the `child_started`, `child_progress`, and `child_ended` lifecycle events of the selected run's own children; and the selected run's and its descendants' own `tool_start`/`tool_output`/`tool_end` and `approval_request`/`approval_end` events (every event whose `agent_instance_id` equals the selected `run_id` or starts with `run_id + ":"`). The selected run's own `child_progress` and `child_ended` go only to its immediate parent's scope, not this stream. The selected run's live visible assistant text uses `assistant_delta`, `assistant_reset`, and `assistant_message` with `agent_instance_id` set to its run id. These events are sent only to that run's scope, not its parent's. Deltas sent before a join are not replayed; read committed messages with `child_run_history`. Usage and turn events are not streamed to a child scope. Parent snapshot rows are event-shaped `child_progress` rows placed in `messages` immediately after their `child_started` row. A `session_history_and_subscribe` connection with `child_run_events` negotiated receives durable parent lifecycle rows and these bounded snapshot rows; without that feature, parent history is unchanged. `child_run_events` connections receive the same baseline for the selected child scope. Live events carry `stream_id` and consecutive `seq`; progress also carries `revision`. The shared child payload is the z5 child-run row without `accepts_send`, whose `parent_run_id` is null for a direct child of the session and the parent run's `run_id` for a nested child. Malformed parameters use `-32602` (`invalid_params`), an absent child uses `-32012` (`child_run_not_found`), and an invalid join uses `-32009` (`stale_event_sequence`).
 - `session_history`: takes optional nonnegative `offset` (default 0). Returns
   `messages` and `next_offset` (null at the end). With negotiated
   `session_history_backward`, `before: null` returns the newest page and returns
@@ -3693,6 +3805,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `resume_attach` | `resume` of the active session during a busy turn attaches without a swap: it keeps the turn, approvals, and children, re-supplies `mcp_bindings` and `host_commands`, and returns `attached: "live_turn"` |
 | `turn_reconnect` | requires `approval_reconnect`; a controller disconnect keeps a running turn for the reconnect grace instead of cancelling it, a reclaiming controller's `hello` takes it over, and expiry cancels it with reason `disconnect` (see "reconnecting sessions and background completions") |
 | `multi_controller` | enables up to sixteen session-holding controllers with exclusive ownership of attached and parked sessions, sessionless controllers that do not count toward that cap, connection-local parking, and exact-id reclaim of independent per-session reconnect grace; see [`multi_controller`](#multi_controller) for limits and refusals |
+| `session_in_scope` | `list_sessions` rows and `state_sessions` items add `in_scope` (`true`, `false`, or `null` when unknown): whether the [session visibility](#session-visibility) rule lets this connection read the session; rows are never hidden |
 | `session_park` | requires `resume_attach`; `new_session` and `resume` of another session park a busy attached session instead of returning `-32004`, `resume` attaches a parked session again, a parked session closes once idle, at most 3 per connection are parked or closing (`-32004` with `data.reason: "parked_limit"`), `status` adds `parked_sessions`, and the controller gets `parked_session_changed` events (see "parking a busy session") |
 | `in_flight_replay` | requires `session_replay_seq`; a `session_history_and_subscribe` join during a reply starts its stream with the reply text, thinking, and running-tool output streamed so far, as ordinary `assistant_delta` and `tool_output` events (see "joining during a reply") |
 

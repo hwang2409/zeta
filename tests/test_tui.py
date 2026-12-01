@@ -153,6 +153,9 @@ PNG = bytes.fromhex(
     "0000000d49444154789c6360f8cf00000004000101a2e0c4b00000000049454e44ae426082"
 )
 from zeta.protocol.types import (
+    ASSISTANT_RESPONSE_ABORTED,
+    ASSISTANT_RESPONSE_FAILED,
+    ASSISTANT_RESPONSE_STATE,
     FAILED_TURN_ERROR,
     FAILED_TURN_MARKER,
     CompletionBackend,
@@ -2205,7 +2208,7 @@ def test_tool_card_then_agent_notification_has_one_blank_line() -> None:
 
 
 @pytest.mark.parametrize("status", ["error", "canceled"])
-def test_agent_notification_failures_use_error_style_and_bounded_reason(
+def test_agent_notification_failures_show_bounded_reason(
     status: str,
 ) -> None:
     event = StreamEvent(
@@ -2221,7 +2224,8 @@ def test_agent_notification_failures_use_error_style_and_bounded_reason(
     rendered = render_event(event)
 
     assert rendered is not None
-    assert rendered.style == theme.ERROR
+    # A requested cancel is not an error; only a failure is red.
+    assert rendered.style == (theme.ERROR if status == "error" else theme.RECEIPT)
     assert rendered.plain.startswith(
         f"⏺ inspect repository · {'failed' if status == 'error' else status}"
     )
@@ -5056,6 +5060,55 @@ async def test_resumed_failed_turn_renders_and_retries_without_duplication(
     ] == [MessageRole.USER]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", [ASSISTANT_RESPONSE_FAILED, ASSISTANT_RESPONSE_ABORTED])
+async def test_resume_replays_interrupted_turn(tmp_path: Path, state: str) -> None:
+    root = tmp_path / "sessions"
+    store = ConversationStore(root)
+    session_id = store.session_id
+    try:
+        store.append_message(
+            with_message_origin(
+                Message(MessageRole.USER, [TextContent("retry this prompt")]),
+                MessageOrigin.USER,
+            )
+        )
+        content = []
+        metadata = {ASSISTANT_RESPONSE_STATE: state}
+        if state == ASSISTANT_RESPONSE_FAILED:
+            metadata[FAILED_TURN_MARKER] = True
+            metadata[FAILED_TURN_ERROR] = ErrorInfo("backend_error", "boom").to_dict()
+        else:
+            content.append(TextContent("unfinished answer"))
+        store.append_message(Message(MessageRole.ASSISTANT, content, metadata=metadata))
+    finally:
+        store.close()
+
+    reopened = ConversationStore(root, session_id=session_id)
+    app = _test_tui_app(reopened, StringIO())
+    async with owned_app(app):
+        app._full_screen_active = lambda: True
+        assert await app._rebuild_transcript_async()
+        rendered = Text.from_ansi(app._transcript.render(120)).plain
+        if state == ASSISTANT_RESPONSE_FAILED:
+            assert rendered.count("retry this prompt") == 1
+            assert "provider failure · backend_error" in rendered
+            assert app.retry_available()
+
+            app._history_finder_open(Buffer())
+            await wait_until(
+                lambda: (finder := app._history_finder.finder_state()) is not None
+                and finder.complete and finder.total > 0
+            )
+            finder = app._history_finder.finder_state()
+            assert finder is not None
+            assert [row.excerpt for row in finder.rows] == ["retry this prompt"]
+        else:
+            assert "unfinished answer" in rendered
+            assert "[aborted]" in rendered
+            assert rendered.index("unfinished answer") < rendered.index("[aborted]")
+
+
 def test_resumed_failure_followed_by_success_is_not_retryable(
     tmp_path: Path,
 ) -> None:
@@ -5459,12 +5512,109 @@ def test_agent_receipts_show_success_and_canceled_status() -> None:
         data={"elapsed_seconds": 0.4, "depth": 2},
     )
 
-    assert "2 turns · 1.5s · completed" in render_agent_receipt(success).plain
+    assert "completed · 2 turns · 1.5s" in render_agent_receipt(success).plain
     canceled_plain = render_agent_receipt(canceled).plain
-    assert "0 turns · 0.4s · canceled" in canceled_plain
+    assert "canceled · 0 turns · 0.4s" in canceled_plain
     assert "error=" not in canceled_plain
     assert "canceled=" not in canceled_plain
     assert "depth 2" in canceled_plain
+
+
+_CHILD_PATH = "/home/u/.zeta/sessions/s/agents/41"
+# The receipt text a background child canceled by agent_cancel stored before
+# this change; resumed sessions still replay it.
+_STORED_CANCEL_NOTICE = (
+    "\nbackground tasks killed on child cancellation; cause: background child "
+    "cancellation cleanup: task-030d184472ab (background command; archive: "
+    f"{_CHILD_PATH}/background-output.archive), task-cb2f621e2b73 (background "
+    f"command; archive: {_CHILD_PATH}/background-output.archive)"
+)
+
+
+def _background_receipt_event(
+    text: str, status: str, *, notice: str | None = None
+) -> StreamEvent:
+    from zeta.tools.agent import agent_result
+
+    call = ToolCall(
+        "agent-bg",
+        "agent",
+        {"prompt": "x", "description": "relink slack", "agent_type": "worker"},
+    )
+    payload = agent_result(
+        text,
+        error=status != "completed",
+        turns_used=29,
+        child_session_path=_CHILD_PATH,
+        agent_type="worker",
+        status=status,
+        child_instance_id="root:45",
+        description="relink slack",
+        stats={"turns_used": 29, "elapsed": 704.9, "tool_calls": 30},
+        canceled=status == "canceled",
+        notice=notice,
+    )
+    return StreamEvent(
+        StreamEventType.TOOL_EXECUTION_END,
+        tool_call=call,
+        tool_result=ToolResult(
+            call.id,
+            payload["content"][0]["text"],
+            is_error=bool(payload.get("isError")),
+            is_canceled=status == "canceled",
+            structured_content=payload.get("structuredContent"),
+        ),
+    )
+
+
+def _rendered_lines(event: StreamEvent, width: int = 160) -> tuple[list[str], set]:
+    console = _test_console(width=width)
+    segments = list(console.render(render_event(event)))
+    plain = "".join(segment.text for segment in segments)
+    styles = {segment.style for segment in segments if segment.text.strip()}
+    return plain.rstrip("\n").split("\n"), styles
+
+
+def _killed_notice(kind: str) -> str:
+    if kind == "stored":
+        return _STORED_CANCEL_NOTICE
+    from zeta.agent.receipt import killed_task_notice
+
+    return killed_task_notice(
+        "child cancellation", ["task-030d184472ab", "task-cb2f621e2b73"], _CHILD_PATH
+    )
+
+
+@pytest.mark.parametrize("notice_kind", ["stored", "current"])
+def test_requested_child_cancel_renders_neutral_one_line_body(notice_kind: str) -> None:
+    lines, styles = _rendered_lines(
+        _background_receipt_event(
+            "background child canceled", "canceled", notice=_killed_notice(notice_kind)
+        )
+    )
+
+    assert _test_console().get_style(ERROR) not in styles
+    assert lines[1:] == ["background child canceled; stopped 2 background commands"]
+    assert lines[0].startswith("worker · relink slack :45 · canceled · 29 turns")
+    assert "depth 1" not in lines[0]
+
+
+def test_failed_child_receipt_stays_error_styled() -> None:
+    _, styles = _rendered_lines(
+        _background_receipt_event("agent error: boom", "failed")
+    )
+
+    assert _test_console().get_style(ERROR) in styles
+
+
+def test_long_child_completion_report_collapses() -> None:
+    report = "\n\n".join(f"paragraph {index}" for index in range(30))
+    lines, _ = _rendered_lines(_background_receipt_event(report, "completed"))
+
+    assert len(lines) <= 10, lines
+    assert lines[1] == "paragraph 0"
+    assert lines[-1].startswith("… +")
+    assert "paragraph 29" not in "\n".join(lines)
 
 
 def test_child_todo_event_does_not_change_parent_widget_state(tmp_path: Path) -> None:
@@ -6295,7 +6445,7 @@ def test_agent_card_toggle_is_symmetric_during_and_after_execution(
     )
     now[0] += 0.1
     transcript.finish_tool(call.id, render_event(event), event)
-    assert "1 turns · 0.1s · completed" in transcript.render(120)
+    assert "completed · 1 turns · 0.1s" in Text.from_ansi(transcript.render(120)).plain
     assert transcript.toggle_latest_agent()
     rendered = Text.from_ansi(transcript.render(120)).plain
     assert "expand: ctrl+x ctrl+o" not in rendered
@@ -10331,7 +10481,7 @@ async def test_resume_replays_only_the_forked_branch(
     assert "[compaction marker: entries 1–4]" in rendered
     assert "checkpoint 'saved'" in rendered
     assert "forked to checkpoint 'saved'" in rendered
-    assert "task research · 2 turns" in rendered
+    assert "task research · completed · 2 turns" in rendered
     assert "read" in rendered
 
 

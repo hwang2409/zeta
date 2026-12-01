@@ -12,6 +12,7 @@ from tests.support.owned import await_or_fail
 from tests.support.replay_transport import (
     ReplayClient,
     Transport,
+    connect_peer,
     connect_replay,
     negotiate,
     replay_server,
@@ -842,10 +843,13 @@ async def test_multi_parking_is_connection_local(
     server = replay_server(tmp_path, transport, lambda *_: (backend, "offline"))
     await await_or_fail(server.start(), what="start parking server")
     clients = []
+    peers = []
     closing, release = asyncio.Event(), asyncio.Event()
     try:
         for _ in range(3):
-            clients.append(await await_or_fail(connect_replay(server, transport), what="parking connection"))
+            client, peer = await await_or_fail(connect_peer(server, transport), what="parking connection")
+            clients.append(client)
+            peers.append(peer)
         a, b, observer = clients
         features = ("multi_controller", "session_park", "resume_attach", "approval_reconnect", "turn_reconnect")
         for client in (a, b):
@@ -896,7 +900,7 @@ async def test_multi_parking_is_connection_local(
             assert closing_record.close_task is not None
             await await_or_fail(closing_record.close_task, what="settle parked close")
             assert "result" in await a.request(44, "new_session", {})
-            owner = server.connections.clients()[0]
+            owner = peers[0]
             disconnected = asyncio.Event()
             unregister = server.connections.unregister
 
@@ -945,8 +949,8 @@ async def test_public_multi_controller_owner_state_table(
 
     server = replay_server(tmp_path, transport, backend_factory)
     await server.start()
-    owner = await connect_replay(server, transport)
-    survivor = await connect_replay(server, transport)
+    owner, _ = await connect_peer(server, transport)
+    survivor, survivor_peer = await connect_peer(server, transport)
     newcomer = None
     features = ("multi_controller", "session_park", "resume_attach")
     try:
@@ -1026,8 +1030,7 @@ async def test_public_multi_controller_owner_state_table(
                 )
                 await survivor.send(3, "resume", {"session_id": target_id})
                 await await_or_fail(entered.wait(), what="grant publication entered")
-                physical = server.connections.clients()[0]
-                handler = physical._run_task
+                handler = survivor_peer._run_task
                 assert handler is not None
                 settled = asyncio.Event()
                 handler.add_done_callback(lambda _task: settled.set())
@@ -1087,8 +1090,11 @@ async def test_multi_resident_limit_includes_setup_and_closing(
     clients: list[ReplayClient] = []
     setup_started, setup_gate, closing, close_gate = (asyncio.Event() for _ in range(4))
     try:
+        peers = []
         for _ in range(3):
-            clients.append(await await_or_fail(connect_replay(server, transport), what="resident socket"))
+            client, peer = await await_or_fail(connect_peer(server, transport), what="resident socket")
+            clients.append(client)
+            peers.append(peer)
         a, b, c = clients
         features = ("multi_controller", "session_park", "resume_attach", "approval_reconnect", "turn_reconnect")
         for client in clients:
@@ -1099,7 +1105,7 @@ async def test_multi_resident_limit_includes_setup_and_closing(
             await await_or_fail(held.wait(), what="start resident turn")
             assert "result" in await a.request(4 + index * 2, "new_session", {})
         # Count the initial placeholder, three attached records and three parked ones.
-        b_record = server.controllers.controller_for(server.connections.clients()[1])
+        b_record = server.controllers.controller_for(peers[1])
         assert b_record is not None
         _gate_async(monkeypatch, b_record.runtime, "close", closing, close_gate, after=False)
         sibling = b_record.runtime.sibling
@@ -1141,8 +1147,11 @@ async def test_multi_observer_limit_counts_pending_join_in_its_session(
     clients: list[ReplayClient] = []
     entered, release = asyncio.Event(), asyncio.Event()
     try:
+        peers = []
         for _ in range(12):
-            clients.append(await await_or_fail(connect_replay(server, transport), what="observer socket"))
+            client, peer = await await_or_fail(connect_peer(server, transport), what="observer socket")
+            clients.append(client)
+            peers.append(peer)
         ids = []
         for client in clients[:2]:
             assert "result" in await negotiate(client, extra=("multi_controller",))
@@ -1157,7 +1166,7 @@ async def test_multi_observer_limit_counts_pending_join_in_its_session(
         for observer in observers[:7]:
             assert "result" in await observer.request(2, method, a)
         pending, refused, other = observers[7:]
-        pending_server = server.connections.clients()[9]
+        pending_server = peers[clients.index(pending)]
         baseline = lifecycle.live_status_baseline
 
         async def hold_pending(client, controller):
@@ -1226,14 +1235,17 @@ async def test_multi_overflow_settles_only_its_connection(
     clients: list[ReplayClient] = []
     entered, settling, settle, released = (asyncio.Event() for _ in range(4))
     try:
+        peers = []
         for _ in range(4):
-            clients.append(await await_or_fail(connect_replay(server, transport), what="overflow socket"))
+            client, peer = await await_or_fail(connect_peer(server, transport), what="overflow socket")
+            clients.append(client)
+            peers.append(peer)
         for client in clients:
             assert "result" in await negotiate(client, replay=False, extra=("multi_controller",))
         a, b = clients[:2]
         a_id = (await a.request(2, "new_session", {}))["result"]["session"]["session_id"]
         b_id = (await b.request(2, "new_session", {}))["result"]["session"]["session_id"]
-        owner = server.connections.clients()[0]
+        owner = peers[0]
         dispatch = owner._dispatch
         release = server.controllers.release_connection
 
@@ -1293,9 +1305,12 @@ async def test_multi_reconnect_grace_is_independent(
     features = ("multi_controller", "approval_reconnect", "turn_reconnect")
     expire_b = asyncio.Event()
 
+    peers: list[Any] = []
+
     async def connect() -> ReplayClient:
-        client = await await_or_fail(connect_replay(server, transport), what="grace socket")
+        client, peer = await await_or_fail(connect_peer(server, transport), what="grace socket")
         clients.append(client)
+        peers.append(peer)
         return client
 
     async def reclaim(session_id: str) -> tuple[ReplayClient, dict[str, Any]]:
@@ -1317,7 +1332,7 @@ async def test_multi_reconnect_grace_is_independent(
             created = await client.request(2, "new_session", {})
             session_ids.append(created["result"]["session"]["session_id"])
         a_id, b_id = session_ids
-        a_peer, b_peer = server.connections.clients()
+        a_peer, b_peer = peers
         disconnected = {peer: asyncio.Event() for peer in (a_peer, b_peer)}
         unregister = server.connections.unregister
 
@@ -1361,7 +1376,7 @@ async def test_multi_reconnect_grace_is_independent(
             assert refused.get("error", {}).get("code") == -32014, "B's expiry lost A's idle grace"
         a, status = await reclaim(a_id)
         assert status["state"] == ("running" if a_has_turn else "idle")
-        a_peer = server.connections.clients()[-1]
+        a_peer = peers[clients.index(a)]
         disconnected[a_peer] = asyncio.Event()
         await await_or_fail(a.close(), what="disconnect reclaimed A")
         await await_or_fail(disconnected[a_peer].wait(), what="settle reclaimed A disconnect")

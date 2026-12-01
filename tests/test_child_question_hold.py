@@ -9,6 +9,8 @@ import pytest
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
 from zeta.agent import run_consumer, runner
+from zeta.agent.child_run_owner import ChildRunTransitionOwner
+from zeta.agent.explicit_finish import IdleNudgeLifecycle
 from zeta.agent.pending_delivery import send_to_run
 from zeta.agent.recovery_lease import activate_agent_children
 from zeta.core.agent_progress import register_child_run_sink
@@ -16,6 +18,7 @@ from zeta.core.child_runs import LoadedAgentLifecycle, read_child_lifecycle
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import TextContent, ToolCall
 from zeta.runtime.loop import AgentLoop
+from zeta.server.control import NotificationPresentation
 from zeta.skills import SkillCatalog
 
 
@@ -80,6 +83,19 @@ async def _answer(loop, run_id, card):
 
 
 @pytest.mark.asyncio
+async def test_display_only_wait_preserves_idle_nudge_budget(tmp_path):
+    async def wait(wake, timeout):
+        return timeout is None
+
+    with ConversationStore(tmp_path) as store:
+        owner = ChildRunTransitionOwner(store, "child", explicit_finish=True, background=True)
+        lifecycle = IdleNudgeLifecycle(clock=lambda: 0, wait=wait, nudge_limit=1)
+        assert await lifecycle.wait_for_idle_action(wait, owner, display_only=True) == "nudge"
+        assert await lifecycle.wait_for_idle_action(wait, owner) == "nudge"
+        assert await lifecycle.wait_for_idle_action(wait, owner) == "external_input"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["late-answer", "last-turn-restart", "charged-restart"])
 async def test_pending_question_precedes_finish(tmp_path, monkeypatch, mode, observe):
     restart = mode != "late-answer"
@@ -105,6 +121,12 @@ async def test_pending_question_precedes_finish(tmp_path, monkeypatch, mode, obs
             assert not ended
             assert not (path / "turn-limit-handoff.md").exists()
             if not restart:
+                async def send(event, session_id, **fields):
+                    assert event.value == "child_question"
+                    assert f'"Re {card.data["question_id"]}: "' in fields["data"]["text"]
+                    return True
+
+                await NotificationPresentation().publish(session_id, card.data, "1.2", send)
                 assert len(loop.backend.calls) == 1, "refused finish must not dispatch again before the answer"
                 assert await _answer(loop, run_id, card) is None
                 await await_or_fail(loop._background_owner.wait(), what="one terminal answer finish")

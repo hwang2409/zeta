@@ -9,6 +9,7 @@ from ..read_home_state import (
     storage_page,
 )
 from ..read_sessions import read_session_page
+from ..session_visibility import list_scope
 
 
 async def state_catalog(client, request_id, params, controller):
@@ -47,10 +48,17 @@ state_attention = _project_state_handler("attention")
 async def _session_read(client, request_id, params, method, *, collection=None, detail=False):
     server = client.server
     snapshot = server.session_statuses()
+    # by-id reads check visibility; the session list only flags each row's scope
+    in_scope = collection is None and not detail and "session_in_scope" in client.features
+    if in_scope:
+        scope = list_scope(server)
+    else:
+        scope = server.read_scope() if (collection is not None or detail) and params.get("session_id") is not None else None
     try:
         return await client.connections.run_blocking(lambda: read_session_page(
             server.home, method, params, lambda result: client.codec.response_fits(request_id, result), snapshot,
-            collection=collection, detail=detail,
+            collection=collection, detail=detail, scope=scope, registry=server.manager.project_registry,
+            in_scope=in_scope,
         ))
     except InvalidParams:
         raise ProtocolError(ErrorDescriptor.INVALID_STATE_PARAMS, "invalid params") from None
