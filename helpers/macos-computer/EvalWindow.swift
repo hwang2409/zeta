@@ -2,9 +2,12 @@
 import AppKit
 import ApplicationServices
 import Carbon
+import Darwin
 
 final class EvalWindow {
     private var claimed: AXUIElement?
+    private(set) var claimedWindowID: CGWindowID = 0
+    private var claimFrame = CGRect.null
     private var ownedTextEdit: NSRunningApplication?
     private var textEditBefore: [Int: [String]] = [:]
     private let textEdit = "com.apple.TextEdit"
@@ -73,7 +76,7 @@ final class EvalWindow {
     }
 
     private func claim() throws -> [String: Any] {
-        if claimed != nil { return ["claimed": true] }
+        if claimedWindowID != 0 { return ["claimed": true] }
         guard let before, !bundleID.isEmpty else { throw refused("fixture window was not prepared") }
         let excluded = before.map(\.window)
         let windows = try windows(bundleID)
@@ -81,7 +84,20 @@ final class EvalWindow {
             throw refused("isolated TextEdit opened a non-fixture window; not sending input")
         }
         claimed = try claimNewWindow(windows, excluding: excluded, isSame: CFEqual, matches: matches)
-        if claimed != nil { return ["claimed": true] }
+        if let claimed {
+            // Resolve the exact AX element; never substitute a different window with similar geometry.
+            typealias Resolve = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError.RawValue
+            guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow") else {
+                throw refused("macOS does not expose an AX capture window identifier")
+            }
+            var id: CGWindowID = 0
+            guard unsafeBitCast(symbol, to: Resolve.self)(claimed, &id) == 0, id != 0 else {
+                throw refused("could not resolve the claimed AX window identifier")
+            }
+            claimFrame = (try? scope().1) ?? .null
+            claimedWindowID = id
+            return ["claimed": true]
+        }
         let newWindows = windows.filter { window in !excluded.contains { CFEqual($0, window) } }
         let observed = newWindows.filter { (attr($0, kAXTitleAttribute) as String?) == marker }.map { window in
             guard let value = document(window) else { return "<missing>" }
@@ -269,6 +285,22 @@ final class EvalWindow {
         return (pid, frame, content)
     }
 
+    func captureScope() throws -> (pid_t, CGRect, CGRect) {
+        let (pid, axFrame, target) = try scope()
+        let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, claimedWindowID) as? [[String: Any]]
+        guard let row = rows?.first(where: { ($0[kCGWindowNumber as String] as? UInt32) == claimedWindowID }),
+              row[kCGWindowOwnerPID as String] as? Int32 == pid,
+              row[kCGWindowLayer as String] as? Int == 0,
+              let bounds = row[kCGWindowBounds as String] as? NSDictionary,
+              let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary) else {
+            throw refused("pinned capture window ID is not visible for the claimed process")
+        }
+        guard frame == axFrame else {
+            throw refused("pinned capture bounds differ: claim=\(claimFrame), AX now=\(axFrame), CG now=\(frame)")
+        }
+        return (pid, frame, target)
+    }
+
     func checkClaim() throws {
         if claimed != nil { _ = try scope() }
     }
@@ -336,7 +368,10 @@ final class EvalWindow {
 
     private func control(_ op: String, _ req: [String: Any]) throws -> [String: Any] {
         switch op {
-        case "confine_close": return ["closed": try cleanup()]
+        case "confine_close":
+            let closed = try cleanup()
+            if closed { claimedWindowID = 0; claimFrame = .null }
+            return ["closed": closed]
         case "confine_verify":
             let status = try verify(excludingClaim: req["exclude_claim"] as? Bool == true)
             if req["finish"] as? Bool == true && claimed == nil { before = nil; bundleID = "" }

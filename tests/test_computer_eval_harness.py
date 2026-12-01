@@ -293,6 +293,43 @@ async def test_existing_windows_flag_and_post_launch_snapshot(monkeypatch, tmp_p
 
 
 @pytest.mark.asyncio
+async def test_capture_safety_stop_resets_and_next_trial_preflights(tmp_path):
+    from evals.computer_macos.reset import TaskSafetyStop
+
+    class CaptureOnce(Desktop):
+        unsafe = None
+        preflights = 0
+
+        async def preflight(self):
+            assert self.unsafe is None
+            self.preflights += 1
+
+        async def screenshot(self):
+            if self.preflights == 1:
+                self.unsafe = TaskSafetyStop("capture window identity lost")
+                raise self.unsafe
+            return await super().screenshot()
+
+    backend = CaptureOnce(frontmost_bundle_id=SAFARI)
+    workspace = tmp_path / "trial"
+    workspace.mkdir()
+    rows = []
+    with eval_home(tmp_path) as home:
+        for trial in (1, 2):
+            provider = ScriptedProvider([
+                ScriptedTurn(tool_calls=[ToolCall("shot", "computer", {"action": "screenshot"})]),
+                ScriptedTurn(tool_calls=[ToolCall("click", "computer", {"action": "left_click", "coordinate": [60, 60]})]),
+                ScriptedTurn(content=[TextContent("done")]),
+            ])
+            await asyncio.wait_for(run_trial("safari-click", trial, provider, backend, workspace, home, rows), 10)
+            assert not backend.folder.exists()
+    assert rows[0]["failure_reason"] == "capture window identity lost"
+    assert rows[0]["window_check"] == "unchanged"
+    assert rows[1]["success"]
+    assert backend.preflights == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("code", "fatal"), [("action_refused", False), ("not_permitted", True)])
 async def test_helper_refusal_reaches_agent_tool_result(monkeypatch, tmp_path, code, fatal):
     from evals.computer_macos.reset import Desktop as GuardedDesktop

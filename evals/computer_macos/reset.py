@@ -16,6 +16,10 @@ class UnsafeDesktop(RuntimeError):
     """Abort the suite after cleanup rather than trying the next trial."""
 
 
+class TaskSafetyStop(UnsafeDesktop):
+    """Stop this trial; continue only after cleanup and fresh preflight."""
+
+
 class SkipTask(RuntimeError):
     """This app cannot open a dedicated fixture window under current policy."""
 
@@ -55,7 +59,8 @@ class Desktop(MacBackend):
             if exc.code == "action_refused" and op == "key":
                 self.refused_shortcuts.append(str(args.get("combo", ""))[:80])
             if exc.code not in {"bad_request", "action_refused"}:
-                self.unsafe = UnsafeDesktop(f"helper refused {op} ({exc.code}): {exc.message}")
+                stop = TaskSafetyStop if exc.code == "not_permitted" else UnsafeDesktop
+                self.unsafe = stop(f"helper refused {op} ({exc.code}): {exc.message}")
                 raise self.unsafe from exc
             raise
 
@@ -133,7 +138,7 @@ class Desktop(MacBackend):
             detail = f"; last AX error {last_ax_error}" if last_ax_error is not None else ""
             if launch_detail:
                 detail += f"; {launch_detail}"
-            raise UnsafeDesktop(f"could not claim the opened fixture window by its unique marker ({diagnostics}{detail})") from exc
+            raise TaskSafetyStop(f"could not claim the opened fixture window by its unique marker ({diagnostics}{detail})") from exc
 
     async def close_window(self) -> None:
         if not self._started:

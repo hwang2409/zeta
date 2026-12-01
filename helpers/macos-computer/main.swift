@@ -197,7 +197,7 @@ func captureWithSafety<T>(
 
 func captureDisplay(_ index: Int) throws -> Capture {
     let confined = evalWindow.enabled
-    if confined { _ = try evalWindow.scope() }
+    if confined { _ = try evalWindow.captureScope() }
     let sem = DispatchSemaphore(value: 0)
     var result: Capture?
     var failure: Error?
@@ -209,11 +209,14 @@ func captureDisplay(_ index: Int) throws -> Capture {
             let bounds: CGRect
             let crop: CGRect?
             if confined {
-                let (pid, frame, target) = try evalWindow.scope()
+                let (pid, frame, target) = try evalWindow.captureScope()
                 let windows = content.windows.filter {
-                    $0.owningApplication?.processID == pid && $0.frame == frame && $0.windowLayer == 0
+                    $0.windowID == evalWindow.claimedWindowID && $0.owningApplication?.processID == pid && $0.windowLayer == 0
                 }
                 guard windows.count == 1 else { throw HelperError.notPermitted("could not identify claimed capture window") }
+                guard windows[0].frame == frame else {
+                    throw HelperError.notPermitted("pinned capture bounds differ: AX/CG=\(frame), ScreenCaptureKit=\(windows[0].frame)")
+                }
                 filter = SCContentFilter(desktopIndependentWindow: windows[0])
                 bounds = target
                 crop = CGRect(x: target.minX - frame.minX, y: target.minY - frame.minY,
@@ -236,7 +239,7 @@ func captureDisplay(_ index: Int) throws -> Capture {
             if confined { config.ignoreShadowsSingleWindow = true }
             let capture = try await captureWithSafety({
                 try guardSafety()
-                if confined, try evalWindow.scope().2 != bounds {
+                if confined, try evalWindow.captureScope().2 != bounds {
                     throw HelperError.notPermitted("claimed window moved during capture")
                 }
             }) {
@@ -255,6 +258,9 @@ func captureDisplay(_ index: Int) throws -> Capture {
             }
             // Refuse bytes if protection began during encoding as well.
             try guardSafety()
+            if confined, try evalWindow.captureScope().2 != bounds {
+                throw HelperError.notPermitted("claimed window moved during screenshot encoding")
+            }
             result = Capture(
                 pngBase64: png.base64EncodedString(),
                 width: cgImage.width, height: cgImage.height, scale: scale,

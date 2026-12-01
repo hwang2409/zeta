@@ -157,7 +157,7 @@ async def _bounded(tasks, force_stop, *, deadline=None) -> tuple[list[str], bool
 
 
 async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
-    from .reset import SkipTask, UnsafeDesktop
+    from .reset import SkipTask, TaskSafetyStop, UnsafeDesktop
 
     task = TASKS[task_id]
     row = {"task": task_id, "trial": trial, "window_check": "not_checked", "success": False, "failure_reason": None, "wall_seconds": 0.0,
@@ -212,6 +212,8 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
         raise
     except SkipTask as exc:
         row["skip_reason"] = row["failure_reason"] = str(exc)
+    except TaskSafetyStop as exc:
+        row["failure_reason"] = str(exc)
     except UnsafeDesktop as exc:
         row["failure_reason"] = str(exc)
         raise
@@ -240,6 +242,8 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
         if interrupted:
             row["failure_reason"] = "cancelled"
             raise asyncio.CancelledError
+        if isinstance(getattr(backend, "unsafe", None), TaskSafetyStop):
+            backend.unsafe = None
         row["success"] = row["failure_reason"] is None
     return row
 
