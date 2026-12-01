@@ -11,6 +11,10 @@ ApprovalKey = str | tuple[str, str]
 logger = logging.getLogger(__name__)
 
 
+def settlement_failure_logged(error: BaseException) -> bool:
+    return error.__dict__.get("_zeta_settlement_logged") is True
+
+
 class TaskOwner:
     """Create, observe, and bounded-drain approval lifecycle tasks."""
 
@@ -26,6 +30,7 @@ class TaskOwner:
     ) -> asyncio.Task[object]:
         task = asyncio.create_task(operation)
         self._tasks[task] = key
+        # Register before outcome waiters so they see the logged marker on failure.
         task.add_done_callback(lambda task: self._finished(task, kind))
         return task
 
@@ -34,12 +39,13 @@ class TaskOwner:
         if key is None or task.cancelled():
             return
         error = task.exception()
-        if error is not None:
+        if error is not None and not settlement_failure_logged(error):
             logger.error(
                 "approval settlement task failed",
                 extra={"approval_key": key, "cause": repr(error), "kind": kind},
                 exc_info=(type(error), error, error.__traceback__),
             )
+            error.__dict__["_zeta_settlement_logged"] = True
 
     async def drain(self, timeout: float) -> None:
         loop = asyncio.get_running_loop()

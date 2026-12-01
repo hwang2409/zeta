@@ -3227,6 +3227,42 @@ async def test_resolve_approval_writes_through_detached_writer(
 
 
 @pytest.mark.asyncio
+async def test_approval_settlement_failure_logs_one_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    call = ToolCall("call-1", "read", {"path": str(tmp_path / "input")})
+    server = ZetaServer(
+        provider="codex", home=tmp_path, socket_path=_socket_path(tmp_path),
+        backend_factory=lambda provider, model, home: (
+            FakeBackend([ScriptedTurn(tool_calls=[call])]), model or "offline",
+        ),
+    )
+    reader, writer = await _ready(server)
+    try:
+        await _request(reader, writer, 3, "send", {"text": "read it"})
+        approval = await _event(reader, "approval_request")
+        with monkeypatch.context() as patch:
+            async def fail_resolution(*args: object, **kwargs: object) -> None:
+                raise ConversationIntegrityError("could not resolve approval")
+
+            patch.setattr(ConversationStore, "resolve_approval_async", fail_resolution)
+            response = (await _request(reader, writer, 4, "deny", {
+                "request_id": approval["request_id"],
+            }))[-1]
+        assert response == {
+            "jsonrpc": "2.0", "id": 4,
+            "error": {"code": -32000, "message": "could not resolve approval"},
+        }
+        await _request(reader, writer, 5, "list_sessions")
+        tracebacks = [record for record in caplog.records if record.exc_info is not None]
+        assert len(tracebacks) == 1, "expected only the settlement owner's traceback"
+        assert tracebacks[0].name == "zeta.server.approval_settlement.owner"
+        assert "in fail_resolution" in caplog.text
+    finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("error_type", [RuntimeError, ConversationIntegrityError])
 async def test_status_internal_error_logs_one_traceback(
     tmp_path: Path,
@@ -3252,16 +3288,34 @@ async def test_status_internal_error_logs_one_traceback(
         cause = OSError("private-cause-detail")
         raise error_type(private_message) from cause
 
+    def request_logs():
+        return [record for record in caplog.records if record.name == "zeta.server.server"]
+
+    original_write = _Client._write
+    logs_at_reply = []
+
+    async def record_write(client, payload):
+        written = await original_write(client, payload)
+        if json.loads(payload).get("error", {}).get("code") == -32000:
+            logs_at_reply.append(len(request_logs()))
+        return written
+
+    # test-contract: seam observe write completion independently of client read scheduling
+    monkeypatch.setattr(_Client, "_write", record_write)
     monkeypatch.setattr(server.controllers.attached().control, "pending_approvals", fail_read)
     try:
-        response = (await _request(reader, writer, 3, "status", params))[-1]
-        assert response == {
-            "jsonrpc": "2.0",
-            "id": 3,
-            "error": {"code": -32000, "message": private_message},
-        }
-        records = [record for record in caplog.records if record.name == "zeta.server.server"]
-        assert len(records) == 1, "expected exactly one internal request failure record"
+        for request_id in (3, 4):
+            response = (await _request(reader, writer, request_id, "status", params))[-1]
+            assert response == {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": {"code": -32000, "message": private_message},
+            }
+        # A later reply proves both earlier request handlers have finished.
+        await _request(reader, writer, 5, "list_sessions")
+        records = request_logs()
+        assert len(records) == 1, "expected one traceback for both failures in the same window"
+        assert logs_at_reply == [0, 1], "expected first reply write to precede the traceback"
         assert records[0].exc_info is not None
         assert "method='status'" in records[0].getMessage()
         assert "request_id=3" in records[0].getMessage()

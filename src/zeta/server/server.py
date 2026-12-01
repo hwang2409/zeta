@@ -41,6 +41,7 @@ from . import (
 )
 from . import control as control_module
 from .accounts import AccountOperations
+from .approval_settlement.owner import settlement_failure_logged
 from .connections import Admission, ConnectionRegistry
 from .control import (
     NotificationPresentation,
@@ -100,14 +101,6 @@ async def _drain_released_leases() -> None:
             await asyncio.to_thread(drain_releases)
         except Exception:  # a failed drain must not stop serve
             logger.exception("draining released leases failed")
-
-
-def _log_request_failure(method: str, request_id: str | int, exc: Exception) -> None:
-    # Keep the stack but not the original exception text or chain, which may contain secrets.
-    logger.exception(
-        "internal request failure: method=%r request_id=%r", method, request_id,
-        exc_info=(Exception, Exception(type(exc).__name__), exc.__traceback__),
-    )
 
 
 class ServerAlreadyListeningError(RuntimeError):
@@ -268,7 +261,7 @@ class ZetaServer:
         self.port = port
         self._tcp_discovery: TcpDiscovery | None = None
         self.hello_timeout = 10.0
-        self._connection_warnings: dict[str, tuple[float, int]] = {}
+        self._serve_log_windows: dict[str, tuple[float, int]] = {}
         self.approval_reconnect_grace = approval_reconnect_grace
         # deadlines for a controller connection lost mid-request (tests override).
         # drain this long once another controller contends, then cancel the holder.
@@ -697,14 +690,23 @@ class ZetaServer:
         if first is not None:
             raise first
 
-    def _warn_connection(self, message: str, *args: object) -> None:
-        now = time.monotonic()
-        next_warning, suppressed = self._connection_warnings.get(message, (now, 0))
-        if now < next_warning:
-            self._connection_warnings[message] = (next_warning, suppressed + 1)
+    def _log_serve_failure(self, message: str, *args: object, exc: Exception | None = None) -> None:
+        if exc is not None and settlement_failure_logged(exc):
             return
-        self._connection_warnings[message] = (now + 60.0, 0)
-        logger.warning(message + " (suppressed %d since last warning)", *args, suppressed)
+        now = time.monotonic()
+        next_log, suppressed = self._serve_log_windows.get(message, (now, 0))
+        if now < next_log:
+            self._serve_log_windows[message] = (next_log, suppressed + 1)
+            return
+        self._serve_log_windows[message] = (now + 60.0, 0)
+        if exc is None:
+            logger.warning(message + " (suppressed %d since last warning)", *args, suppressed)
+        else:
+            # Exception messages and chains may contain secrets; keep only the type and stack.
+            logger.exception(
+                message + " (suppressed %d since last error)", *args, suppressed,
+                exc_info=(Exception, Exception(type(exc).__name__), exc.__traceback__),
+            )
 
     async def _accept(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *, tcp: bool = False
@@ -717,7 +719,7 @@ class ZetaServer:
         try:
             registry.register(client)
         except RuntimeError as exc:
-            self._warn_connection("refusing serve connection: %s", exc)
+            self._log_serve_failure("refusing serve connection: %s", exc)
             writer.close()
             with contextlib.suppress(Exception):
                 await writer.wait_closed()
@@ -819,7 +821,7 @@ class _Client:
                 except TimeoutError:
                     if self.handshaken:
                         raise
-                    self.server._warn_connection("closing serve connection: hello deadline expired")
+                    self.server._log_serve_failure("closing serve connection: hello deadline expired")
                     graceful = False
                     break
                 if self.connections.frozen:
@@ -1004,12 +1006,7 @@ class _Client:
                 )
             )
         except ConversationIntegrityError as exc:
-            _log_request_failure(request["method"], request_id, exc)
-            await self._write(
-                self.codec.error_response(
-                    request_id, ErrorDescriptor.INTERNAL_ERROR, str(exc)
-                )
-            )
+            await self._write_internal_error(request["method"], request_id, exc)
         except (SessionError, ValueError) as exc:
             await self._write(
                 self.codec.error_response(
@@ -1017,12 +1014,7 @@ class _Client:
                 )
             )
         except Exception as exc:  # noqa: BLE001 - keep the socket alive
-            _log_request_failure(request["method"], request_id, exc)
-            await self._write(
-                self.codec.error_response(
-                    request_id, ErrorDescriptor.INTERNAL_ERROR, str(exc)
-                )
-            )
+            await self._write_internal_error(request["method"], request_id, exc)
         else:
             if request["method"] in {"session_history_and_subscribe", "child_run_events"}:
                 baseline_builder = (
@@ -1051,6 +1043,10 @@ class _Client:
                         await control.controller_ready(reconnect=True)
         self._request = None
         return retry_hello
+
+    async def _write_internal_error(self, method: str, request_id: str | int, exc: Exception) -> None:
+        await self._write(self.codec.error_response(request_id, ErrorDescriptor.INTERNAL_ERROR, str(exc)))
+        self.server._log_serve_failure("internal request failure: method=%r request_id=%r", method, request_id, exc=exc)
 
     @contextlib.contextmanager
     def _traced(self, request: dict[str, Any]) -> Iterator[None]:
