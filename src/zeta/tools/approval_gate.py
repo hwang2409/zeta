@@ -67,18 +67,6 @@ class ApprovalGate:
                 result, execution_signal if signal is None else signal, approval_origin
             )
         if self.policy is not None and not skip_approval:
-            # Ephemeral approvals do not need a store read. Durable approvals
-            # need the log-synced pre-check to see a resolution written through
-            # another store instance.
-            already_decided = (
-                persist_request
-                and await self.policy.durable_decision(tool_call.id) is not None
-            )
-            will_ask = (
-                not already_decided
-                and await self.policy.decide_async(capability) is ApprovalDecision.ASK
-            )
-            slot_acquired = await self.policy.acquire_approval_slot() if will_ask else False
             decision: ApprovalDecision | None = None
             asked_at: float | None = None
 
@@ -90,23 +78,18 @@ class ApprovalGate:
                     lifecycle("approval_start")
                 span.approval_requested(decision=ApprovalDecision.ASK.value)
 
+            def mark_resolved() -> None:
+                nonlocal approval_origin
+                approval_origin = "user"
+
             try:
-                authorize = self.policy.authorize
-                parameters = inspect.signature(authorize).parameters
-                kwargs: dict[str, object] = {}
-                if not persist_request and "persist_request" in parameters:
-                    kwargs["persist_request"] = False
-                if execution_token is not None and "execution_token" in parameters:
-                    kwargs["execution_token"] = execution_token
-                if capability is not None and "capability" in parameters:
-                    kwargs["capability"] = capability
-                if "on_pending" in parameters:
-                    kwargs["on_pending"] = announce_pending
-                elif will_ask:
-                    announce_pending()
-                decision = await authorize(tool_call, signal, **kwargs)
-                if asked_at is not None or already_decided:
-                    approval_origin = "user"
+                decision = await self.policy.authorize(
+                    tool_call, signal, persist_request=persist_request,
+                    execution_token=execution_token, capability=capability,
+                    on_pending=announce_pending, on_resolved=mark_resolved,
+                )
+                if asked_at is not None:
+                    mark_resolved()
             except Exception as exc:  # noqa: BLE001 - report approval failures
                 return done(ToolResult(
                     tool_call.id, f"approval failed: {exc}", True
@@ -119,8 +102,6 @@ class ApprovalGate:
                     )
                     if lifecycle is not None:
                         lifecycle("approval_end")
-                if slot_acquired:
-                    self.policy.release_approval_slot()
             if decision is None:
                 return done(canceled_result(tool_call.id))
             if signal.is_set():

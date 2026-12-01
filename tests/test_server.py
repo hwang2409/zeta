@@ -5531,10 +5531,11 @@ async def test_session_swap_reserves_child_completion_during_setup(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool_name", ["write", "bash"])
-async def test_delegated_approval_stream_carries_captured_execution_facts(
+@pytest.mark.parametrize("tool_name,delegated", [("write", False), ("write", True), ("bash", True)])
+async def test_approval_stream_carries_captured_execution_facts(
     tmp_path: Path,
     tool_name: str,
+    delegated: bool,
 ) -> None:
     repository = tmp_path / "repo"
     repository.mkdir()
@@ -5569,7 +5570,7 @@ async def test_delegated_approval_stream_carries_captured_execution_facts(
         parent_call,
         child_call,
         child_prompt="run child tool",
-    )
+    ) if delegated else FakeBackend([ScriptedTurn(tool_calls=[child_call])])
     server = ZetaServer(
         provider="codex",
         home=tmp_path / "home",
@@ -5581,7 +5582,7 @@ async def test_delegated_approval_stream_carries_captured_execution_facts(
     try:
         await _request(reader, writer, 3, "send", {"text": "delegate"})
         approval = await _event(reader, "approval_request")
-        assert approval["delegated"] is True
+        assert approval.get("delegated", False) is delegated
         assert approval["approval_display"][expected_field] == expected_value
         await _request(
             reader,

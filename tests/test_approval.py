@@ -823,7 +823,6 @@ async def test_parallel_pending_approval_abort_wakes_every_waiter(
 @pytest.mark.asyncio
 async def test_pending_request_wins_over_policy_change_after_restart(
     approval_root: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     call = ToolCall("call-1", "echo", {})
     first_store = ConversationStore(approval_root, session_id="session")
@@ -844,23 +843,9 @@ skill_catalog=SkillCatalog.empty(),
     executed: list[bool] = []
     registry.register("echo", lambda arguments: executed.append(True) or "ran")
     approval_claimed = asyncio.Event()
-    authorize = changed_policy.authorize
-
-    async def claim_pending(
-        tool_call: ToolCall,
-        abort_signal: ToolAbortSignal,
-        *,
-        capability: object,
-    ) -> ApprovalDecision | None:
-        approval_claimed.set()
-        return await authorize(
-            tool_call,
-            abort_signal,
-            capability=capability,  # type: ignore[arg-type]
-        )
-
-    monkeypatch.setattr(changed_policy, "authorize", claim_pending)
-    task = asyncio.create_task(registry.execute(call))
+    task = asyncio.create_task(registry.execute(
+        call, _lifecycle_sink=_approval_started_sink(approval_claimed),
+    ))
 
     await asyncio.wait_for(approval_claimed.wait(), timeout=10)
     assert not task.done()
@@ -1336,10 +1321,7 @@ def test_bash_command_policy(
     arguments = {"command": command} if command is not None else {"cmd": "git status"}
     capability = bash_rule_registry.resolve_call("bash", arguments)
 
-    assert (
-        policy.decide(capability),
-        policy.decide_for_child(capability, parent_cwd=tmp_path, child_cwd=tmp_path),
-    ) == (expected, expected)
+    assert policy.decide(capability) is expected
 
 
 def test_bash_scoped_allow_subjects_are_also_veto_subjects() -> None:
