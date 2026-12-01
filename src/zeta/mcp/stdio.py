@@ -204,7 +204,7 @@ class StdioMCPClient(MCPClient):
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE if stderr_log is not None else asyncio.subprocess.DEVNULL,
-                env=subprocess_env(self.config.env),
+                env=await asyncio.to_thread(subprocess_env, self.config.env),
                 start_new_session=True,
             )
         except BaseException:

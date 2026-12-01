@@ -358,11 +358,12 @@ class BackgroundTaskRegistry:
             log_handle = cleanup.enter_context(log_handle)
             self._require_open()
             try:
+                environment = await asyncio.to_thread(tool_subprocess_env, environment)
                 spawn_kwargs = {
                     "stdin": asyncio.subprocess.PIPE,
                     "stdout": asyncio.subprocess.PIPE,
                     "stderr": asyncio.subprocess.STDOUT,
-                    "env": tool_subprocess_env(environment),
+                    "env": environment,
                     "niceness": self.command_niceness,
                 }
                 if cwd_fd is None:

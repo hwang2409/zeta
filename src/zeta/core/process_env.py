@@ -72,12 +72,24 @@ _DENIED_ENV_NAMES = frozenset(_normalize_env_name(name) for name in CREDENTIAL_E
 
 
 def subprocess_env(overrides: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Return a scrubbed parent environment with explicit overrides applied."""
+    """Read home settings and return a scrubbed parent env with explicit overrides."""
+
+    from ..config.settings import SettingsError, load_settings
+    from .session import env_home
+
+    try:
+        passthrough = frozenset(load_settings(home=env_home()).settings.env_passthrough)
+    except SettingsError:
+        # A broken settings edit cannot turn off scrubbing for a running session.
+        passthrough = frozenset()
 
     environment = {
         name: value
         for name, value in os.environ.items()
-        if _normalize_env_name(name) not in _DENIED_ENV_NAMES
+        if name in passthrough or (
+            _normalize_env_name(name) not in _DENIED_ENV_NAMES
+            and not name.upper().endswith(("_TOKEN", "_KEY", "_SECRET"))
+        )
     }
     # Child processes launched by tools are distinguishable from direct user
     # commands. This blocks accidental model authorization through the shell.
