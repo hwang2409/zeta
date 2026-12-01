@@ -164,7 +164,7 @@ def test_stream_invalidation_does_not_add_an_idle_trailing_paint(
 
 
 def test_background_repaint_coalescing_keeps_trailing_and_immediate_paths(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest,
 ) -> None:
     callbacks: list[Callable[[], None]] = []
     loop = Mock()
@@ -173,6 +173,9 @@ def test_background_repaint_coalescing_keeps_trailing_and_immediate_paths(
     )
     monkeypatch.setattr(composer_module.asyncio, "get_running_loop", lambda: loop)
     app, transcript = _streaming_app()
+    store = ConversationStore(tmp_path / "sessions")
+    request.addfinalizer(store.close)
+    app._agent_navigation = AgentNavigation(store)
     app._fork_controller = None
     paints: list[str] = []
     app._invalidate_prompt = lambda: paints.append(
