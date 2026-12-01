@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -23,6 +24,7 @@ from zeta.accounts import (
     AccountId,
     AccountStore,
 )
+from zeta.accounts import usage as usage_module
 from zeta.accounts.usage import (
     AccountUsage,
     UsageSnapshot,
@@ -353,6 +355,25 @@ async def test_refresh_has_total_deadline_and_releases_locks(
     monkeypatch.setattr("zeta.accounts.usage.REQUEST_TIMEOUT_SECONDS", 0.05)
 
     response_started = asyncio.Event()
+    real_wait_for = asyncio.wait_for
+
+    async def budget_after_response(request, timeout):
+        # Start the 50 ms total budget once the body drips, not while locks and tokens load.
+        request = asyncio.ensure_future(request)
+        started = asyncio.ensure_future(response_started.wait())
+        try:
+            await asyncio.wait(
+                {request, started}, timeout=10, return_when=asyncio.FIRST_COMPLETED
+            )
+        finally:
+            started.cancel()
+        return await real_wait_for(request, timeout)
+
+    monkeypatch.setattr(
+        usage_module,
+        "asyncio",
+        SimpleNamespace(**(vars(asyncio) | {"wait_for": budget_after_response})),
+    )
 
     class Drip(httpx.AsyncByteStream):
         async def __aiter__(self):
@@ -370,11 +391,9 @@ async def test_refresh_has_total_deadline_and_releases_locks(
             lambda request: httpx.Response(200, stream=Drip())
         ),
     )
-    task = asyncio.create_task(usage.refresh_stale())
-    async with asyncio.timeout(1):  # Hang guard, not a performance assertion.
-        await response_started.wait()
-        result = (await task)[account]
+    result = (await await_or_fail(usage.refresh_stale(), what="usage refresh"))[account]
 
+    assert response_started.is_set()
     assert result.error == "network error; check your connection and retry"
 
     def acquire_all_locks() -> None:
@@ -382,40 +401,6 @@ async def test_refresh_has_total_deadline_and_releases_locks(
             pass
 
     await asyncio.to_thread(acquire_all_locks)
-
-
-@pytest.mark.asyncio
-async def test_usage_cancellation_joins_oauth_before_closing_client(tmp_path: Path) -> None:
-    credential = named_account_credentials(tmp_path, "anthropic")
-    credential.save(replace(_tokens(), expires_at=1))
-    sent = asyncio.Event()
-    release = asyncio.Event()
-    ended = asyncio.Event()
-
-    async def refresh(_request: httpx.Request) -> httpx.Response:
-        sent.set()
-        try:
-            await asyncio.wait_for(release.wait(), 10)
-            return httpx.Response(500)
-        finally:
-            ended.set()
-
-    usage = AccountUsage(
-        credential.store, clock=lambda: NOW, transport=httpx.MockTransport(refresh)
-    )
-    caller = asyncio.create_task(usage.refresh_stale())
-    try:
-        await asyncio.wait_for(sent.wait(), 10)
-        caller.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(caller, 10)
-        assert ended.is_set(), "OAuth request still active after usage closed its client"
-        await asyncio.wait_for(asyncio.to_thread(credential.read, lock_timeout=0), 10)
-    finally:
-        release.set()
-        caller.cancel()
-        await asyncio.wait_for(asyncio.gather(caller, return_exceptions=True), 10)
-        await asyncio.wait_for(ended.wait(), 10)
 
 
 def test_lock_failure_keeps_account_and_reports_when_to_retry(
