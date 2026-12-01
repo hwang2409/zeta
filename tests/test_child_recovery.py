@@ -361,6 +361,56 @@ class _ObservedBackend(FakeBackend):
 
 
 @pytest.mark.asyncio
+async def test_recovered_child_finishes_after_first_turn_goes_idle(tmp_path, monkeypatch):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def park_child(*args, **kwargs):
+        entered.set()
+        await await_or_fail(release.wait(), what="original child stays active until shutdown")
+
+    preset = AgentPreset(name="explicit-test", preamble="", selection_guidance="test only", tool_names=None,
+                         accepts_follow_ups=True, explicit_finish=True)
+    root = tmp_path / "sessions"
+    with ConversationStore(root, cwd=tmp_path) as store, monkeypatch.context() as initial:
+        session_id = store.session_id
+        loop = _loop(store)
+        loop.tool_registry.agent_catalog = AgentCatalog((preset,))
+        loop.explicit_finish = True
+        initial.setattr(runner, "consume_run", park_child)
+        try:
+            run_id = await await_or_fail(
+                runner.spawn_child(loop, agent_type=preset.name, task="work", cwd=None), what="spawn child",
+            )
+            await await_or_fail(entered.wait(), what="original child is active")
+        finally:
+            try:
+                await await_or_fail(loop.close(), what="suspend original child")
+            finally:
+                release.set()
+
+    backend = _ObservedBackend([
+        ScriptedTurn([TextContent("work is ready")]),
+        ScriptedTurn(tool_calls=[ToolCall("finish-1", "finish", {"status": "done", "summary": "work complete"})]),
+    ], lambda index: None)
+    monkeypatch.setattr("zeta.agent.resume_child.resolve_child_backend", lambda *a, **kw: (backend, None))
+    with ConversationStore(root, session_id=session_id, cwd=tmp_path) as store:
+        loop = _loop(store)
+        loop.explicit_finish = True
+        try:
+            await await_or_fail(activate_agent_children(loop), what="recover child")
+            await await_or_fail(loop._background_owner.wait(), what="recovered child completes")
+            first_messages = backend.calls[0][0]
+            assert any(message.metadata.get("zeta_event") == "child_recovery" for message in first_messages)
+            receipt = store.agent_completion_notifications_by_child()[run_id]
+            assert receipt.data["status"] == "completed", receipt.data["text"]
+            second_messages = backend.calls[1][0]
+            assert any(message.metadata.get("zeta_event") == "agent_finish_reminder" for message in second_messages)
+        finally:
+            await await_or_fail(loop.close(), what="close resumed parent")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("exit_mode", ["normal-exit", "crash"])
 async def test_recovered_child_stats_cover_every_episode(tmp_path, monkeypatch, exit_mode):
     clock, pid = [1000.0], [1]
