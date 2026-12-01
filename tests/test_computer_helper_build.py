@@ -70,6 +70,7 @@ def test_helper_builds_and_answers_hello() -> None:
     assert reply["version"] == "0.1.0"
     assert isinstance(reply["screen_recording"], bool)
     assert isinstance(reply["accessibility"], bool)
+    assert isinstance(reply["kill_switch"], bool)
 
 
 def test_selftest_confinement_excludes_existing_windows_and_checks_each_event() -> None:

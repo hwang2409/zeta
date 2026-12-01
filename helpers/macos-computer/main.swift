@@ -103,32 +103,32 @@ func killCallback(
 
 // best-effort: needs Accessibility. if it cannot be created (headless CI, no grant) the helper
 // still runs; input ops just fail with not_permitted on their own.
-func installKillSwitch() -> Bool {
-    let ready = DispatchSemaphore(value: 0)
-    let installed = Flag()
+private let killSwitchInstall = DispatchGroup()
+private let killSwitchInstalled = Flag()
+
+func installKillSwitch() {
+    killSwitchInstall.enter()
     let thread = Thread {
         let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
         guard
             let tap = CGEvent.tapCreate(
                 tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
-                eventsOfInterest: mask, callback: killCallback, userInfo: nil)
+                eventsOfInterest: mask, callback: killCallback, userInfo: nil),
+            let source = CFMachPortCreateRunLoopSource(nil, tap, 0)
         else {
+            killSwitchInstall.leave()
             FileHandle.standardError.write(
                 Data("zeta-computer-helper: kill switch unavailable (grant Accessibility)\n".utf8))
-            ready.signal()
             return
         }
-        let source = CFMachPortCreateRunLoopSource(nil, tap, 0)
         CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
-        installed.set()
-        ready.signal()
+        if CGEvent.tapIsEnabled(tap: tap) { killSwitchInstalled.set() }
+        killSwitchInstall.leave()
         CFRunLoopRun()
     }
     thread.name = "zeta-computer-helper.killswitch"
     thread.start()
-    _ = ready.wait(timeout: .now() + 2)
-    return installed.isSet
 }
 
 // MARK: - system state
@@ -659,11 +659,14 @@ func handle(_ op: String, _ req: [String: Any]) throws -> [String: Any] {
     case "confine_prepare", "confine_launch", "confine_claim", "confine_close", "confine_verify":
         return try evalWindow.run(op, req)
     case "hello":
+        // A stalled install must not advertise a shortcut or hold the request indefinitely.
+        let installed = killSwitchInstall.wait(timeout: .now() + .seconds(2)) == .success
+            && killSwitchInstalled.isSet
         return [
             "version": helperVersion,
             "screen_recording": CGPreflightScreenCaptureAccess(),
             "accessibility": AXIsProcessTrusted(),
-            "kill_switch": killSwitchInstalled,
+            "kill_switch": installed,
         ]
     case "state":
         if evalWindow.enabled { try evalWindow.checkClaim() }
@@ -1213,7 +1216,7 @@ if CommandLine.arguments.contains("--selftest-confinement") {
     do { try selfTestConfinement(); exit(0) }
     catch { print(error); exit(1) }
 }
-let killSwitchInstalled = installKillSwitch()
+installKillSwitch()
 let confinementStop: DispatchSourceSignal? = evalWindow.enabled ? DispatchSource.makeSignalSource(signal: SIGUSR1) : nil
 if let confinementStop {
     signal(SIGUSR1, SIG_IGN)

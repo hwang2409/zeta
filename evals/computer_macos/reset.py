@@ -193,7 +193,7 @@ class Desktop(MacBackend):
             raise TaskSafetyStop(f"could not claim the opened fixture window by its identity and fixture location ({diagnostics}{detail})") from exc
 
     async def close_window(self) -> str | None:
-        if not self._started:
+        if self._spawn is None:
             return None
         child = self.browser
         while True:
