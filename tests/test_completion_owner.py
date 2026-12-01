@@ -8,6 +8,7 @@ import pytest
 
 from tests.support.owned import await_or_fail
 from zeta.accounts import AccountCredentialLockTimeoutError
+from zeta.core.abort import AbortSignal
 from zeta.protocol.types import (
     ErrorInfo,
     Message,
@@ -284,6 +285,53 @@ async def test_401_on_last_attempt_preserves_partial_output() -> None:
         await _within(completion.aclose())
     assert not first.refreshed
     assert backend.created == first.closed == 1
+
+
+@pytest.mark.asyncio
+async def test_turn_abort_allows_credential_refresh_to_finish() -> None:
+    started = asyncio.Event()
+    respond = asyncio.Event()
+    abort = AbortSignal()
+
+    class RotatingAttempt(_PartialUnauthorizedAttempt):
+        async def refresh_auth(self) -> str:
+            started.set()
+            await _within(respond.wait())
+            return await super().refresh_auth()
+
+    first = RotatingAttempt()
+    backend = _AttemptBackend([first], _ManualClock())
+    completion = backend.complete(
+        [],
+        [],
+        control=CompletionControl(
+            abort=abort,
+            reset=ResetPolicy.ALLOW_ASSISTANT_RESET,
+            budget=CompletionRetryBudget(),
+            task_deadline=None,
+        ),
+    )
+    next_event = None
+    try:
+        visible = await _within(completion.__anext__())
+        assert visible.delta == "Hello "
+        next_event = asyncio.create_task(completion.__anext__())
+        await _within(started.wait())
+        abort.abort()
+        # Give an aborting completion a chance to unwind before the provider responds.
+        await asyncio.wait({next_event}, timeout=0.05)
+        respond.set()
+        with pytest.raises(asyncio.CancelledError):
+            await _within(next_event)
+        assert first.refreshed, "turn abort cancelled the credential refresh"
+        assert backend.created == first.closed == 1
+        with pytest.raises(StopAsyncIteration):
+            await _within(completion.__anext__())
+    finally:
+        respond.set()
+        if next_event is not None:
+            await _within(asyncio.gather(next_event, return_exceptions=True))
+        await _within(completion.aclose())
 
 
 @pytest.mark.asyncio
