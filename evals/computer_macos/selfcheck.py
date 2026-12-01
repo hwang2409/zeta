@@ -33,9 +33,6 @@ async def check(helper: Path, root: Path) -> None:
     seed(second, task)
     foreign, owned = Desktop([str(helper)]), Desktop([str(helper)])
     try:
-        hello = await owned.hello()
-        if not all(hello.get(key) is True for key in ("accessibility", "screen_recording", "kill_switch")):
-            raise RuntimeError(f"helper grants or kill switch missing: {hello}")
         await owned.preflight()
         await foreign.open_window(task, first, "")
         await owned._call("confine_prepare", bundle=TEXTEDIT, marker=task.document,

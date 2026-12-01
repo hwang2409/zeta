@@ -52,12 +52,17 @@ class Desktop(MacBackend):
     async def hello(self) -> dict:
         return await self._call("hello")
 
-    async def preflight(self) -> ScreenState:
+    async def preflight(self, hello: dict | None = None) -> ScreenState:
+        if hello is None:
+            hello = await self.hello()
+        missing = [key for key in ("screen_recording", "accessibility", "kill_switch") if hello.get(key) is not True]
+        if missing:
+            raise UnsafeDesktop(f"helper grants or kill switch missing or unknown: {', '.join(missing)}")
         state = await self.state()
         if state.locked:
             raise UnsafeDesktop("the Mac screen is locked; unlock it before running the eval")
         if state.frontmost_bundle_id in _SYSTEM_DIALOGS:
-            raise UnsafeDesktop(f"system dialog is frontmost ({state.frontmost_bundle_id}); clear it before running the eval")
+            raise UnsafeDesktop(f"system dialog is frontmost ({state.frontmost_bundle_id}); clear it before running the eval; a first capture from tmux may ask for private window picker confirmation")
         if state.secure_input:
             raise UnsafeDesktop("secure input is active; close the security prompt before running the eval")
         return state

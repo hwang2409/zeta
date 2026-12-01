@@ -269,12 +269,7 @@ async def suite(args, lane: Path, output: Path) -> dict:
                 backend = Desktop([str(helper)])
                 try:
                     result["helper_hello"] = hello = await backend.hello()
-                    missing = [grant for grant in ("screen_recording", "accessibility") if hello.get(grant) is not True]
-                    if missing:
-                        raise UnsafeDesktop(f"helper is missing macOS grants: {', '.join(missing)}")
-                    if hello.get("kill_switch") is not True:
-                        raise UnsafeDesktop("helper kill switch failed or is not reported; rebuild the lane helper and check grants")
-                    await backend.preflight()
+                    await backend.preflight(hello)
                     deadline = time.monotonic() + SUITE_SECONDS
                     cost = 0.0
                     for task_id in args.tasks:

@@ -170,25 +170,45 @@ async def test_trial_drives_real_loop_and_resets_on_success_or_cancel(tmp_path, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("locked", "secure_input", "frontmost", "reason"), [
-    (True, False, SAFARI, "screen is locked"),
-    (False, True, SAFARI, "secure input is active"),
-    (False, False, "com.apple.UserNotificationCenter", "system dialog is frontmost"),
-    (False, True, "com.apple.SecurityAgent", "system dialog is frontmost"),
-    (False, False, "com.apple.CoreServicesUIAgent", "system dialog is frontmost"),
+@pytest.mark.parametrize(("locked", "secure_input", "frontmost", "missing", "reason"), [
+    (False, False, SAFARI, None, None),
+    (True, False, SAFARI, None, "screen is locked"),
+    (False, True, SAFARI, None, "secure input is active"),
+    (False, False, "com.apple.UserNotificationCenter", None, "system dialog is frontmost"),
+    (False, True, "com.apple.SecurityAgent", None, "system dialog is frontmost"),
+    (False, False, "com.apple.CoreServicesUIAgent", None, "system dialog is frontmost"),
+    (False, False, SAFARI, "screen_recording", "screen_recording"),
+    (False, False, SAFARI, "accessibility", "accessibility"),
+    (False, False, SAFARI, "kill_switch", "kill_switch"),
 ])
-async def test_preflight_names_why_desktop_is_unsafe(monkeypatch, locked, secure_input, frontmost, reason):
+async def test_preflight_only_checks_hello_and_state(monkeypatch, locked, secure_input, frontmost, missing, reason):
     from evals.computer_macos.reset import Desktop as GuardedDesktop
     from evals.computer_macos.reset import UnsafeDesktop
-    from zeta.tools.computer.backend import ScreenState
-    from zeta.tools.computer.mac import MacBackend
+    from zeta.tools.computer.helper_client import HelperClient
 
-    async def state(_backend):
-        return ScreenState(locked, secure_input, frontmost)
+    ops = []
 
-    monkeypatch.setattr(MacBackend, "state", state)
-    with pytest.raises(UnsafeDesktop, match=reason):
-        await GuardedDesktop(["unused-helper"]).preflight()
+    def call(_client, op, **_args):
+        ops.append(op)
+        if op == "hello":
+            hello = {"accessibility": True, "screen_recording": True, "kill_switch": True}
+            if missing == "screen_recording":
+                hello[missing] = False
+            elif missing is not None:
+                del hello[missing]
+            return hello
+        assert op == "state", f"unexpected preflight operation: {op}"
+        return {"locked": locked, "secure_input": secure_input, "frontmost_bundle_id": frontmost}
+
+    monkeypatch.setattr(HelperClient, "start", lambda _client: None)
+    monkeypatch.setattr(HelperClient, "request", call)
+    desktop = GuardedDesktop(["unused-helper"])
+    if reason is None:
+        await desktop.preflight()
+    else:
+        with pytest.raises(UnsafeDesktop, match=reason):
+            await desktop.preflight()
+    assert ops == (["hello"] if missing else ["hello", "state"])
 
 
 @pytest.mark.asyncio
