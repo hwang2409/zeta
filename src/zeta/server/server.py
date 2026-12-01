@@ -257,6 +257,8 @@ class ZetaServer:
             else self.home / "run" / "serve.sock"
         )
         self.port = port
+        self.hello_timeout = 10.0
+        self._connection_warnings: dict[str, tuple[float, int]] = {}
         self.approval_reconnect_grace = approval_reconnect_grace
         # deadlines for a controller connection lost mid-request (tests override).
         # drain this long once another controller contends, then cancel the holder.
@@ -666,6 +668,15 @@ class ZetaServer:
         if first is not None:
             raise first
 
+    def _warn_connection(self, message: str, *args: object) -> None:
+        now = time.monotonic()
+        next_warning, suppressed = self._connection_warnings.get(message, (now, 0))
+        if now < next_warning:
+            self._connection_warnings[message] = (next_warning, suppressed + 1)
+            return
+        self._connection_warnings[message] = (now + 60.0, 0)
+        logger.warning(message + " (suppressed %d since last warning)", *args, suppressed)
+
     async def _accept(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
@@ -676,7 +687,8 @@ class ZetaServer:
         client = _Client(self, reader, writer)
         try:
             registry.register(client)
-        except RuntimeError:
+        except RuntimeError as exc:
+            self._warn_connection("refusing serve connection: %s", exc)
             writer.close()
             with contextlib.suppress(Exception):
                 await writer.wait_closed()
@@ -754,7 +766,15 @@ class _Client:
             while not self.connections.frozen and not (
                 self._local_close and "multi_controller" in self.features
             ):
-                line = await self._read_frame()
+                try:
+                    async with asyncio.timeout(None if self.handshaken else self.server.hello_timeout):
+                        line = await self._read_frame()
+                except TimeoutError:
+                    if self.handshaken:
+                        raise
+                    self.server._warn_connection("closing serve connection: hello deadline expired")
+                    graceful = False
+                    break
                 if self.connections.frozen:
                     break
                 if not line:
