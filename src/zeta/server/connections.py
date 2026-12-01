@@ -25,6 +25,7 @@ from ..core.thread_call import ThreadCallWorkers
 from . import content, event_contract
 from .diagnostics import log_controller_refusal
 from .handlers import history, session, settings, validation
+from .handlers.history_projection import message_image_attachment
 from .protocol import (
     ErrorDescriptor,
     EventDescriptor,
@@ -40,6 +41,7 @@ from .session_replay import (
     ReplayScopeId,
     SessionReplay,
     history_features,
+    image_echo_handles,
 )
 from .session_replay.children import ChildRunProjection
 from .session_replay.output import ReplayOutput, _OutputFrame
@@ -473,6 +475,17 @@ class ConnectionRegistry(ReplayOutput):
                 row = child_run_for_features(child, child_recovery="child_recovery" in features)
                 if row is not child:
                     fields = {**fields, "child": row}
+        if event is EventDescriptor.USER_MESSAGE:
+            row_id = fields.pop("_attachment_row_id", None)
+            if row_id is not None and image_echo_handles(features):
+                # send_images stores the text block first, then the images in echo order.
+                fields["attachments"] = [
+                    message_image_attachment(
+                        attachment["name"], attachment["size"], row_id, index,
+                        fidelity=True, content_read=True,
+                    )
+                    for index, attachment in enumerate(fields["attachments"], start=1)
+                ]
         if event is EventDescriptor.TOOL_START and "tool_approval_origin" not in features:
             tool_call = fields.get("tool_call")
             if isinstance(tool_call, dict) and "approval_origin" in tool_call:

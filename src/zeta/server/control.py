@@ -695,11 +695,13 @@ class ServeControl:
         attachments: list[dict[str, object]] | None = None,
         delivery_id: str | None = None,
         origin: MessageOrigin = MessageOrigin.USER,
+        *,
+        attachment_row: tuple[int, str] | None = None,
     ) -> None:
         """Echo an accepted user message so observers can rebuild the transcript.
 
-        Without a delivery id the row installs later in the turn, so ``origin``
-        (what the caller passes to ``start_turn``) and the mark find it.
+        If the row is not committed yet, ``origin`` (what the caller passes to
+        ``start_turn``) and the mark find it once it installs.
         """
         fields: dict[str, object] = {
             "text": bounded(text, USER_MESSAGE_MAX_BYTES),
@@ -708,14 +710,20 @@ class ServeControl:
         }
         if delivery_id is not None:
             fields["delivery_id"] = delivery_id
+        if attachment_row is not None:
+            seq, row_id = attachment_row
+            fields["_attachment_row_id"] = row_id
+            row = RowFacts(variant="committed", seq=seq, delivery_id=delivery_id)
+        elif delivery_id is not None:
+            row = RowFacts(delivery_id=delivery_id)
+        else:
+            row = RowFacts(seq=self._row_mark(), origin=origin)
         await self._notify(
             event_contract.AUXILIARY_WIRE_EVENTS[
                 event_contract.AuxiliaryEvent.USER_MESSAGE
             ],
             self.runtime.session_id,
-            replay_row=RowFacts(delivery_id=delivery_id)
-            if delivery_id is not None
-            else RowFacts(seq=self._row_mark(), origin=origin),
+            replay_row=row,
             **fields,
         )
 
