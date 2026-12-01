@@ -257,6 +257,7 @@ class ZetaServer:
             else self.home / "run" / "serve.sock"
         )
         self.port = port
+        self.hello_timeout = 10.0
         self.approval_reconnect_grace = approval_reconnect_grace
         # deadlines for a controller connection lost mid-request (tests override).
         # drain this long once another controller contends, then cancel the holder.
@@ -676,7 +677,8 @@ class ZetaServer:
         client = _Client(self, reader, writer)
         try:
             registry.register(client)
-        except RuntimeError:
+        except RuntimeError as exc:
+            logger.warning("refusing serve connection: %s", exc)
             writer.close()
             with contextlib.suppress(Exception):
                 await writer.wait_closed()
@@ -754,7 +756,16 @@ class _Client:
             while not self.connections.frozen and not (
                 self._local_close and "multi_controller" in self.features
             ):
-                line = await self._read_frame()
+                if self.handshaken:
+                    line = await self._read_frame()
+                else:
+                    try:
+                        async with asyncio.timeout(self.server.hello_timeout):
+                            line = await self._read_frame()
+                    except TimeoutError:
+                        logger.warning("closing serve connection: hello deadline expired")
+                        graceful = False
+                        break
                 if self.connections.frozen:
                     break
                 if not line:
