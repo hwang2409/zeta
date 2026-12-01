@@ -348,7 +348,7 @@ async def _not_enrolled(h):
             await missing.join("receiver")
         assert str(error.value) == "this machine is not enrolled; henry runs `zeta relay enroll ...`"
         assert missing.status()["state"] == "off"
-        assert h.wire.calls["join"] == 1
+        assert h.wire.calls["join"] == 0
     finally:
         await missing.aclose()
 
@@ -377,5 +377,6 @@ async def _join_conflict(h):
         "join-conflict", "send-401", "ack-401", "renew-401", "stream-401"])
 @pytest.mark.asyncio
 async def test_bridge(harness, scenario, args):
-    await harness.join()
+    if scenario is not _not_enrolled:
+        await harness.join()
     await scenario(harness, *args)
