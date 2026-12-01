@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.server_client import open_serve_tcp
 from tests.test_server import TIMEOUT, _connect, _event, _request
 from tests.test_server_mcp_bindings import (
     LocalMCP,
@@ -25,7 +26,7 @@ INVALID_PARAMS = -32602
 
 async def _open(server: ZetaServer, request_id: int, features: list[str]):
     reader, writer = await asyncio.wait_for(
-        asyncio.open_connection("127.0.0.1", server.port), TIMEOUT
+        open_serve_tcp(server), TIMEOUT
     )
     hello = await _request(reader, writer, request_id, "hello", {
         "protocol_version": "1.2", "features": features

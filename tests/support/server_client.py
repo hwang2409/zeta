@@ -7,7 +7,11 @@ import json
 import weakref
 from collections import deque
 from collections.abc import Callable
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from zeta.server import ZetaServer
 
 TIMEOUT = 30
 type EventOwner = tuple[str, str | None, str | int]
@@ -25,6 +29,29 @@ _unanswered: weakref.WeakKeyDictionary[asyncio.StreamReader, set[str | int]] = (
 _reader_of: weakref.WeakKeyDictionary[asyncio.StreamWriter, asyncio.StreamReader] = (
     weakref.WeakKeyDictionary()
 )
+
+_tcp_tokens: weakref.WeakKeyDictionary[asyncio.StreamWriter, str] = weakref.WeakKeyDictionary()
+
+
+def tcp_token(home: Path) -> str:
+    return json.loads((home / "run" / "serve.tcp.json").read_text())["token"]
+
+
+async def open_serve_tcp(server: ZetaServer) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    assert server.port is not None
+    token = tcp_token(server.home)
+    reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+    _tcp_tokens[writer] = token
+    return reader, writer
+
+
+def _request_params(
+    writer: asyncio.StreamWriter, method: str, params: dict[str, object] | None
+) -> dict[str, object]:
+    values = params or {}
+    if method == "hello" and writer in _tcp_tokens:
+        return {"token": _tcp_tokens[writer], **values}
+    return values
 
 
 class RawFrame(dict[str, Any]):
@@ -78,7 +105,7 @@ async def send(
                     "jsonrpc": "2.0",
                     "id": request_id,
                     "method": method,
-                    "params": params or {},
+                    "params": _request_params(writer, method, params),
                 }
             )
             + "\n"
@@ -137,7 +164,7 @@ async def request(
                     "jsonrpc": "2.0",
                     "id": request_id,
                     "method": method,
-                    "params": params or {},
+                    "params": _request_params(writer, method, params),
                 }
             )
             + "\n"

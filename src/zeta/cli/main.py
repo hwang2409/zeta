@@ -385,7 +385,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     serve_parser.add_argument("--socket", dest="socket_path", help="Unix socket path")
     serve_parser.add_argument(
-        "--port", type=int, help="listen on localhost TCP instead of a Unix socket"
+        "--port", type=int,
+        help="listen on localhost TCP instead of a Unix socket; token in $ZETA_HOME/run/serve.tcp.json",
     )
     serve_parser.add_argument(
         "--ws", dest="ws_port", type=int, help="also listen for WebSocket clients"

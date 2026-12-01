@@ -48,7 +48,9 @@ from tests.support.server_client import (
     assert_event_order,
     event_owner,
     frames_for_call,
+    open_serve_tcp,
     read_until,
+    tcp_token,
 )
 from tests.support.server_client import (
     event as _buffered_event,
@@ -1169,7 +1171,7 @@ async def _connect(server: ZetaServer):
             asyncio.open_unix_connection(str(server.socket_path)), TIMEOUT
         )
     return await asyncio.wait_for(
-        asyncio.open_connection("127.0.0.1", server.port), TIMEOUT
+        open_serve_tcp(server), TIMEOUT
     )
 
 
@@ -6271,7 +6273,7 @@ async def test_reconnect_streams_pending_notification_turn(tmp_path: Path) -> No
         writer.close()
         await writer.wait_closed()
         await asyncio.sleep(0.05)
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        reader, writer = await open_serve_tcp(server)
         frames = await _request(
             reader,
             writer,
@@ -6453,7 +6455,7 @@ async def test_close_kill_cause_reaches_live_serve_event(
     writer.close()
     await asyncio.wait_for(writer.wait_closed(), TIMEOUT)
     reader, writer = await asyncio.wait_for(
-        asyncio.open_connection("127.0.0.1", server.port), TIMEOUT
+        open_serve_tcp(server), TIMEOUT
     )
     try:
         hello_frames = await _request(
@@ -7748,9 +7750,7 @@ async def test_idle_status_resolves_config_off_event_loop_once_per_request(
     # test-contract: seam verify the settings resolver leaves the serve event loop
     monkeypatch.setattr(server.controllers.attached().runtime, "_config", tracked_config)
     reader, writer = await _connect(server)
-    observer_reader, observer_writer = await asyncio.open_connection(
-        "127.0.0.1", server.port
-    )
+    observer_reader, observer_writer = await open_serve_tcp(server)
     try:
         startup_config_calls = len(config_threads)
         assert startup_config_calls == 0  # the launch scope is project identity only, no settings
@@ -7802,9 +7802,7 @@ async def test_status_responsive_during_slow_list_sessions(tmp_path: Path) -> No
 
     server.manager.list_sessions_read_only = blocked_catalog
     reader, writer = await _connect(server)
-    status_reader, status_writer = await asyncio.open_connection(
-        "127.0.0.1", server.port
-    )
+    status_reader, status_writer = await open_serve_tcp(server)
     try:
         await _request(reader, writer, 1, "hello", {"protocol_version": "1.2"})
         await _request(
@@ -10103,9 +10101,7 @@ async def test_slash_status_transcript_work_does_not_block_serve(
 ) -> None:
     server = ZetaServer(home=tmp_path, port=0, provider="codex")
     reader, writer, sid = await _ready_extensions(server)
-    observer_reader, observer_writer = await asyncio.open_connection(
-        "127.0.0.1", server.port
-    )
+    observer_reader, observer_writer = await open_serve_tcp(server)
     entered = threading.Event()
     release = threading.Event()
     worker_completed = threading.Event()
@@ -10178,10 +10174,13 @@ async def test_slash_status_transcript_work_does_not_block_serve(
                 with socket.create_connection(("127.0.0.1", server.port)) as probe:
                     probe.settimeout(10)
                     with probe.makefile("rwb") as stream:
+                        # test-contract: transport synchronous socket probe from another thread
                         stream.write(
                             b'{"jsonrpc":"2.0","id":"probe-hello","method":"hello",'
                             b'"params":{"protocol_version":"1.2","role":"observer",'
-                            b'"features":["serve_observers","ping"]}}\n'
+                            b'"token":'
+                            + json.dumps(tcp_token(server.home)).encode()
+                            + b',"features":["serve_observers","ping"]}}\n'
                         )
                         stream.flush()
                         probe_frames.append(json.loads(stream.readline()))
@@ -11555,7 +11554,7 @@ async def test_failed_wake_turn_keeps_durable_notification_input(
     await writer.wait_closed()
     await asyncio.sleep(0.05)
     try:
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        reader, writer = await open_serve_tcp(server)
         await _request(reader, writer, 4, "hello", {"protocol_version": "1.0"})
         await _frames_until_event(reader, "agent_end")
         for _ in range(10000):
@@ -11599,7 +11598,7 @@ async def test_foreground_abort_retries_interrupted_notification_turn(
     await writer.wait_closed()
     await asyncio.sleep(0.05)
     try:
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        reader, writer = await open_serve_tcp(server)
         await _request(
             reader,
             writer,
@@ -11661,7 +11660,7 @@ async def test_session_abort_does_not_retry_notification_turn(
     await writer.wait_closed()
     await asyncio.sleep(0.05)
     try:
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        reader, writer = await open_serve_tcp(server)
         features = ["abort_scope"] if scope is not None else []
         await _request(
             reader,
@@ -11712,7 +11711,7 @@ async def test_repeated_foreground_notification_aborts_schedule_one_retry_each(
     await writer.wait_closed()
     await asyncio.sleep(0.05)
     try:
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        reader, writer = await open_serve_tcp(server)
         await _request(
             reader,
             writer,
@@ -11776,7 +11775,7 @@ async def test_foreground_aborts_after_notification_retry_report_idle(
     await writer.wait_closed()
     await asyncio.sleep(0.05)
     try:
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        reader, writer = await open_serve_tcp(server)
         await _request(
             reader,
             writer,
@@ -11836,7 +11835,7 @@ async def test_disconnected_wake_turn_reuses_durable_notification_input(
     await writer.wait_closed()
     await asyncio.sleep(0.05)
     try:
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        reader, writer = await open_serve_tcp(server)
         await _request(reader, writer, 4, "hello", {"protocol_version": "1.0"})
         await asyncio.wait_for(backend.started.wait(), TIMEOUT)
         writer.close()
@@ -11847,7 +11846,7 @@ async def test_disconnected_wake_turn_reuses_durable_notification_input(
             await asyncio.sleep(0)
         assert len(store.agent_notifications()) == 1
 
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        reader, writer = await open_serve_tcp(server)
         await _request(reader, writer, 5, "hello", {"protocol_version": "1.0"})
         await _request(reader, writer, 6, "send", {"text": "retry"})
         await _frames_until_event(reader, "agent_end")
@@ -11891,7 +11890,7 @@ async def test_send_immediately_after_reconnect_does_not_steal_wake_turn(
     await writer.wait_closed()
     await asyncio.sleep(0.05)
     try:
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        reader, writer = await open_serve_tcp(server)
         await _request(reader, writer, 4, "hello", {"protocol_version": "1.0"})
         rejected = await _request(reader, writer, 5, "send", {"text": "user now"})
         assert rejected[-1]["error"]["code"] == -32004
@@ -11932,7 +11931,7 @@ async def test_disconnected_child_survives_client_reconnect(tmp_path: Path) -> N
     await writer.wait_closed()
     await asyncio.sleep(0.05)
     try:
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        reader, writer = await open_serve_tcp(server)
         await _request(reader, writer, 4, "hello", {"protocol_version": "1.0"})
         await _request(reader, writer, 5, "resume", {"session_id": session_id})
         assert server.controllers.attached().runtime.loop is loop
@@ -11963,7 +11962,7 @@ async def test_reconnect_runs_pending_notification_turn_once(tmp_path: Path) -> 
     await writer.wait_closed()
     await asyncio.sleep(0.05)
     try:
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        reader, writer = await open_serve_tcp(server)
         frames = await _request(reader, writer, 4, "hello", {"protocol_version": "1.0"})
         frames += await _frames_until_event(reader, "agent_end")
         assert any(

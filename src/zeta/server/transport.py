@@ -1,4 +1,4 @@
-"""Authenticated WebSocket transport adapter for the serve protocol."""
+"""Serve WebSocket adapter and shared listener authentication and discovery."""
 
 from __future__ import annotations
 
@@ -64,6 +64,19 @@ def validate_origins(origins: Sequence[str]) -> tuple[str, ...]:
     return tuple(validated)
 
 
+def new_token() -> str:
+    return secrets.token_urlsafe(32)
+
+
+def token_matches(supplied: object, expected: str | None) -> bool:
+    return (
+        expected is not None
+        and isinstance(supplied, str)
+        and supplied.isascii()
+        and hmac.compare_digest(supplied, expected)
+    )
+
+
 def _parse_subprotocol_auth(
     fields: Sequence[str],
 ) -> tuple[str, str | None]:
@@ -107,8 +120,8 @@ class WebSocketServer:
         self._lock_fd = await asyncio.to_thread(
             acquire_connection_lock, self.lock_path, self.secure_parent
         )
-        self.controller_token = secrets.token_urlsafe(32)
-        self.observer_token = secrets.token_urlsafe(32)
+        self.controller_token = new_token()
+        self.observer_token = new_token()
         self.token = self.controller_token
         self.server = await serve(
             self._handle,
@@ -131,10 +144,16 @@ class WebSocketServer:
             write_connection_file,
             self.path,
             secure_parent=self.secure_parent,
-            port=self.port,
-            controller_token=self.controller_token,
-            observer_token=self.observer_token,
-            origins=self.origins,
+            payload={
+                "port": self.port,
+                # ``token`` remains the controller credential for existing clients.
+                "token": self.controller_token,
+                "controller_token": self.controller_token,
+                "observer_token": self.observer_token,
+                "pid": os.getpid(),
+                "origins": list(self.origins),
+                "ws_auth": ["subprotocol", "query"],
+            },
         )
         await asyncio.to_thread(
             print,
@@ -151,13 +170,9 @@ class WebSocketServer:
         if auth_kind == "invalid":
             return connection.respond(HTTPStatus.UNAUTHORIZED, "Unauthorized\n")
         if auth_kind == "bearer":
-            if self.controller_token is not None and hmac.compare_digest(
-                bearer or "", self.controller_token
-            ):
+            if token_matches(bearer, self.controller_token):
                 connection.max_role = "controller"
-            elif self.observer_token is not None and hmac.compare_digest(
-                bearer or "", self.observer_token
-            ):
+            elif token_matches(bearer, self.observer_token):
                 connection.max_role = "observer"
             else:
                 return connection.respond(HTTPStatus.UNAUTHORIZED, "Unauthorized\n")
@@ -166,9 +181,8 @@ class WebSocketServer:
                 urlsplit(request.path).query, keep_blank_values=True
             ).get("token", [])
             if (
-                self.controller_token is None
-                or len(supplied) != 1
-                or not hmac.compare_digest(supplied[0], self.controller_token)
+                len(supplied) != 1
+                or not token_matches(supplied[0], self.controller_token)
             ):
                 return connection.respond(HTTPStatus.UNAUTHORIZED, "Unauthorized\n")
             connection.max_role = "controller"
@@ -311,7 +325,9 @@ def _prepare_parent(
     return parent_fd
 
 
-def acquire_connection_lock(path: Path, secure_parent: bool = True) -> int:
+def acquire_connection_lock(
+    path: Path, secure_parent: bool = True, *, transport: str = "WebSocket"
+) -> int:
     parent_fd = _prepare_parent(path, secure_parent=secure_parent)
     fd = -1
     try:
@@ -323,7 +339,7 @@ def acquire_connection_lock(path: Path, secure_parent: bool = True) -> int:
         )
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise ValueError(f"refusing unsafe WebSocket lock file: {path}")
+            raise ValueError(f"refusing unsafe {transport} lock file: {path}")
         os.fchmod(fd, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -335,7 +351,7 @@ def acquire_connection_lock(path: Path, secure_parent: bool = True) -> int:
                     break
                 time.sleep(0.01)
             raise ValueError(
-                "WebSocket server already running for this ZETA_HOME "
+                f"{transport} server already running for this ZETA_HOME "
                 f"(pid {pid or 'unknown'}); stop it before starting another"
             ) from exc
         os.ftruncate(fd, 0)
@@ -364,26 +380,12 @@ def write_connection_file(
     path: Path,
     *,
     secure_parent: bool = True,
-    port: int,
-    controller_token: str,
-    observer_token: str,
-    origins: tuple[str, ...],
+    payload: dict[str, object],
+    transport: str = "WebSocket",
 ) -> None:
+    data = json.dumps(payload, separators=(",", ":")).encode()
     parent_fd = _prepare_parent(path, secure_parent=secure_parent)
     temporary = f".{path.name}.{secrets.token_hex(16)}.tmp"
-    payload = json.dumps(
-        {
-            "port": port,
-            # ``token`` remains the controller credential for existing clients.
-            "token": controller_token,
-            "controller_token": controller_token,
-            "observer_token": observer_token,
-            "pid": os.getpid(),
-            "origins": list(origins),
-            "ws_auth": ["subprotocol", "query"],
-        },
-        separators=(",", ":"),
-    ).encode()
     fd = -1
     try:
         fd = os.open(
@@ -395,7 +397,7 @@ def write_connection_file(
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "wb") as handle:
             fd = -1
-            handle.write(payload)
+            handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
         try:
@@ -405,7 +407,7 @@ def write_connection_file(
         if existing is not None and (
             stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode)
         ):
-            raise ValueError(f"refusing unsafe WebSocket discovery file: {path}")
+            raise ValueError(f"refusing unsafe {transport} discovery file: {path}")
         os.replace(temporary, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
         os.fsync(parent_fd)
     finally:
@@ -438,7 +440,7 @@ def remove_connection_file(
         with os.fdopen(fd) as handle:
             fd = -1
             value = json.load(handle)
-        if value.get("token") == token:
+        if token_matches(value.get("token"), token):
             os.unlink(path.name, dir_fd=parent_fd)
     except (OSError, ValueError, AttributeError):
         return

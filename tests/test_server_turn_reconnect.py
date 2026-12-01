@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from tests.support.owned import await_or_fail
-from tests.support.server_client import frames_until_event
+from tests.support.server_client import frames_until_event, open_serve_tcp
 from tests.test_server import _connect, _event, _request
 from tests.test_server_mcp_bindings import (
     LocalMCP,
@@ -79,7 +79,7 @@ async def _hello(reader, writer, request_id: int, features: list[str]) -> list[s
 
 async def _reconnect(server: ZetaServer, request_id: int, features: list[str]):
     reader, writer = await asyncio.wait_for(
-        asyncio.open_connection("127.0.0.1", server.port), 10
+        open_serve_tcp(server), 10
     )
     await _hello(reader, writer, request_id, features)
     return reader, writer

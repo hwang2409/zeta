@@ -19,7 +19,8 @@ during `hello`, then the connection closes. Clients that negotiate
 listeners share the same limits.
 The server uses a Unix socket by default: `$ZETA_HOME/run/serve.sock`.
 `zeta serve --socket PATH` selects another Unix socket. `zeta serve --port N`
-selects `127.0.0.1:N`. `zeta serve --approval-reconnect-grace SECONDS` sets the
+selects `127.0.0.1:N`; see [TCP authentication](#tcp-authentication).
+`zeta serve --approval-reconnect-grace SECONDS` sets the
 negotiated approval and turn reconnect grace, and the idle
 multi-controller grace, and defaults to `90`. Set
 `ZETA_ACCOUNT_HOME` to an absolute directory when
@@ -30,6 +31,20 @@ On shutdown, serve stops accepting requests and cancels outstanding reads.
 It drops queued reads and discards late results from detached snapshot reads.
 It waits for reads that still use a live session, then settles approvals before
 closing the session runtime. Client transports and listeners close last.
+
+### TCP authentication
+
+`zeta serve --port N` publishes `port`, `pid`, and `token` in
+`$ZETA_HOME/run/serve.tcp.json` (default home: `~/.zeta`). A home can have one
+TCP serve listener at a time. The file is replaced atomically with mode `0600`
+and removed on normal shutdown. Read it again after serve restarts; `port` is
+the actual bound port when `N` is `0`, and the token is new on every start.
+
+Send the token as `params.token` in the first `hello` on every TCP connection,
+including observer connections. A missing or invalid token returns JSON-RPC
+error `-32015` (`missing or invalid TCP serve token`) and closes the connection
+without granting a role. Unix socket clients do not send a token. WebSocket
+clients continue to use WebSocket discovery and upgrade authentication.
 
 ### WebSocket transport
 
@@ -2932,6 +2947,7 @@ Error descriptors are:
 | `connection_capacity` | `-32001` | none | requested controller or observer connection role is at capacity |
 | `session_controlled` | `-32014` | `session_controlled` | the requested session is controlled by another client; the connection stays open |
 | `protocol_mismatch` | `-32002` | none | handshake is missing or the protocol version does not match |
+| `authentication_required` | `-32015` | none | TCP serve token is missing or invalid |
 | `no_active_session` | `-32003` | none | no active session, or the active session requires a host binding |
 | `operation_busy` | `-32004` | none | operation is blocked by active turn, tool, or background-agent work |
 | `state_unavailable` | `-32005` | none | requested turn or account state is unavailable |

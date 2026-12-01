@@ -20,6 +20,7 @@ from rich.text import Text
 
 from tests.support.completion import completion_control
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.server_client import open_serve_tcp, request, tcp_token
 from tests.support.storage_homes import initialize_storage_home
 from zeta.cli.main import build_parser
 from zeta.core.session import SessionManager
@@ -191,25 +192,12 @@ def _render_startup(app: object) -> str:
 async def _serve_hello(home: Path) -> dict[str, object]:
     server = ZetaServer(home=home, port=0, provider="codex")
     await server.start()
-    assert server.port is not None
-    reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+    reader, writer = await open_serve_tcp(server)
     try:
-        writer.write(
-            (
-                json.dumps(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "method": "hello",
-                        "params": {"protocol_version": "1.1", "features": ["projects"]},
-                    }
-                )
-                + "\n"
-            ).encode()
+        frames = await request(
+            reader, writer, 1, "hello", {"protocol_version": "1.1", "features": ["projects"]}
         )
-        await writer.drain()
-        response = json.loads(await reader.readline())
-        return response["result"]
+        return frames[0]["result"]
     finally:
         writer.close()
         await writer.wait_closed()
@@ -291,7 +279,7 @@ async def _serve_new_session_prompt(home: Path, cwd: Path) -> str:
         hello = await request(
             1,
             "hello",
-            {"protocol_version": "1.1", "features": ["session_cwd"]},
+            {"protocol_version": "1.1", "token": tcp_token(home), "features": ["session_cwd"]},
         )
         created = await request(
             2, "new_session", {"provider": "codex", "cwd": str(cwd)}

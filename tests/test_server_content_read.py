@@ -8,6 +8,7 @@ from types import MappingProxyType, SimpleNamespace
 import pytest
 
 from tests.support.serve_close import close_serve
+from tests.support.server_client import open_serve_tcp
 from tests.test_server import _connect, _request
 from zeta.protocol.types import (
     ImageContent,
@@ -186,9 +187,7 @@ async def test_history_cache_is_keyed_by_row_shaping_features(
         ))[-1]
         assert "result" in first
 
-        observer_reader, observer_writer = await asyncio.open_connection(
-            "127.0.0.1", server.port
-        )
+        observer_reader, observer_writer = await open_serve_tcp(server)
         observer_features = ["serve_observers"]
         if not negotiated_first:
             observer_features += ["session_history_fidelity", "content_read"]
@@ -243,7 +242,7 @@ async def test_handle_survives_disconnect_and_reattach(tmp_path: Path) -> None:
         _, attachments, _ = await _history_with_image(reader, writer, request_id=4, session_id=session["session_id"])
         handle = attachments[0]["handle"]
         writer.close(); await writer.wait_closed(); await asyncio.sleep(0.05)
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        reader, writer = await open_serve_tcp(server)
         await _request(reader, writer, 3, "hello", {"protocol_version": "1.2", "features": ["session_history_fidelity", "content_read"]})
         reply = (await _request(reader, writer, 4, "content_read", {"handle": handle}))[-1]
         assert base64.b64decode(reply["result"]["data"]) == raw
@@ -305,9 +304,7 @@ async def test_content_read_rejects_session_id_for_controller_and_observer(
             )
         )[-1]["error"]
 
-        observer_reader, observer_writer = await asyncio.open_connection(
-            "127.0.0.1", server.port
-        )
+        observer_reader, observer_writer = await open_serve_tcp(server)
         await _request(
             observer_reader,
             observer_writer,
@@ -362,7 +359,7 @@ async def test_handle_is_scoped_to_session_for_controller_and_observer(tmp_path:
         await _request(reader_b, writer_b, 2, "new_session", {"provider": "codex"})
         controller = (await _request(reader_b, writer_b, 3, "content_read", {"handle": handle}))[-1]["error"]
         writer_b.close(); await writer_b.wait_closed(); await asyncio.sleep(0.05)
-        observer_reader, observer_writer = await asyncio.open_connection("127.0.0.1", second.port)
+        observer_reader, observer_writer = await open_serve_tcp(second)
         try:
             await _request(observer_reader, observer_writer, 3, "hello", {"protocol_version": "1.2", "role": "observer", "features": ["serve_observers", "content_read"]})
             observer = (await _request(observer_reader, observer_writer, 4, "content_read", {"handle": handle}))[-1]["error"]
