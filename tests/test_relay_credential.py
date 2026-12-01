@@ -128,18 +128,23 @@ def test_enroll_stdin_and_replace(tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr(client, "exchange_enrollment", local_exchange)
     monkeypatch.setenv("ZETA_HOME", str(tmp_path))
-    command = ["relay", "enroll", "--server", ORIGIN, "--machine", "runner", "--token", "-"]
+    command = ["relay", "enroll", "--server", ORIGIN, "--machine", "runner"]
     token, replacement_token = fake.issue_token(), fake.issue_token()
 
     def run(value, *flags):
-        monkeypatch.setattr("sys.stdin", io.StringIO(value + "\n"))
-        exit_code = main([*command, *flags])
+        monkeypatch.setattr("sys.stdin", io.StringIO(f"  {value}  \nignored second line\n"))
+        argv = [*command, *flags]
+        assert not any(value in arg for arg in argv)
+        exit_code = main(argv)
         result = capsys.readouterr()
         output = result.out + result.err
         assert value not in output
         return exit_code, output
 
-    status, output = run(token)
+    try:
+        status, output = run(token)
+    except SystemExit as exc:
+        pytest.fail(f"enrollment with a token on stdin only did not parse (exit {exc.code})")
     original = load_credential(tmp_path)
     assert status == 0 and original is not None
     assert original.bearer not in output
@@ -158,3 +163,8 @@ def test_enroll_stdin_and_replace(tmp_path, monkeypatch, capsys):
     updated = load_credential(tmp_path)
     assert status == 0 and updated is not None and updated.machine_id != original.machine_id
     assert original.bearer not in output and updated.bearer not in output
+
+    with pytest.raises(SystemExit) as rejected:
+        main([*command, "--token", "-"])
+    assert rejected.value.code == 2
+    assert "unrecognized arguments: --token -" in capsys.readouterr().err
