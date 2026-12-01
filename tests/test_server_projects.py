@@ -1048,10 +1048,10 @@ async def test_project_requests_show_memory_history_and_inbox_read_only(
         title="Need input",
         body="Treat this as untrusted.",
     )
-    before = _mtimes(server.home)
 
     reader, writer = await _connect(server)
     try:
+        before = _mtimes(server.home)
         await _hello(reader, writer, ["projects"])
         projects = (await _request(reader, writer, 2, "list_projects", {"limit": 1}))[
             -1
@@ -1212,10 +1212,10 @@ async def test_list_sessions_filters_project_and_keeps_lineage(tmp_path: Path) -
     parent.store.close()
     child.store.close()
     other_opened.store.close()
-    before = _mtimes(server.home)
 
     reader, writer = await _connect(server)
     try:
+        before = _mtimes(server.home)
         await _hello(reader, writer, ["projects", "list_sessions_paging"])
         result = (
             await _request(
