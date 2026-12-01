@@ -1256,7 +1256,12 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             mapping_mutations(
                 value,
                 delete=delete,
-                broad=("prompt_components",),
+                broad=(
+                    "prompt_components",
+                    "selected_accounts",
+                    "account_switch_sequences",
+                    "native_context_boundaries",
+                ),
             ),
             lambda fd, name, data: write_session_file(fd, name, data, sync=sync),
         )
