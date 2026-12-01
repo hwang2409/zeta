@@ -96,10 +96,10 @@ class FakeBackend:
         count = 0
 
         def identify(element: dict, index: int, cell: int | None) -> dict:
-            # Like the helper: one id counter for nodes and cell controls; a secure cell control gets no id.
+            # Like the helper: one id counter for nodes and cell controls; a row and a secure cell control get no id.
             nonlocal count
             secure = "AXSecureTextField" in (element["role"], element.get("subrole"))
-            if cell is not None and secure:
+            if (cell is not None and secure) or "cells" in element:
                 return element
             count += 1
             element = dict(element, id=f"{generation}:{count}")

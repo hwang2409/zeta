@@ -79,7 +79,7 @@ class AccessibilityCell(TypedDict, total=False):
 
 
 class AccessibilityNode(TypedDict):
-    id: str
+    id: NotRequired[str]  # absent on an AXRow: its cells carry the ids
     role: str
     subrole: NotRequired[str]
     label: NotRequired[str]

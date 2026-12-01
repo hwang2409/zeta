@@ -213,7 +213,8 @@ private final class AXReader {
 
     func descends(_ element: AXUIElement, from root: AXUIElement) -> Bool {
         var node = element
-        for _ in 0..<axMaxDepth {
+        // A cell control sits up to a cell plus its descendants below a row at the walk's depth limit.
+        for _ in 0..<(axMaxDepth + 1 + axCellMaxDescendants) {
             if CFEqual(node, root) { return true }
             guard let parent = related(node, kAXParentAttribute), let target = classify(parent),
                   !secureRole(target.role, target.subrole) else { return false }
@@ -301,10 +302,9 @@ func accessibilitySnapshot(_ req: [String: Any]) throws -> [String: Any] {
             let secure = secureRole(target.role, target.subrole)
             var node = details(element, target)
             guard !axContainerRoles.contains(target.role) || node["label"] != nil else { return !secure }
-            // An exhausted counter ends the walk as partial (withinBudget).
-            guard let number = ids.next() else { return false }
-            identify(&node, target, number)
             if target.role == "AXRow" {
+                // The row has no id: its cells carry the actionable ids, and ~40 bytes per row would push
+                // a 37-row table past the observe text budget. The walk does not enter the read row.
                 let row = try compactRow(element, ids: &ids, inScope: inScope, classify: classify, text: { cell in
                     axText(reader.attributes(cell, [kAXValueAttribute])[kAXValueAttribute])
                 }, control: { cell, target, number in
@@ -314,10 +314,15 @@ func accessibilitySnapshot(_ req: [String: Any]) throws -> [String: Any] {
                 }, children: children)
                 node["cells"] = row.cells
                 rowsPartial = rowsPartial || row.partial
+                nodes.append(node)
+                return false
             }
+            // An exhausted counter ends the walk as partial (withinBudget).
+            guard let number = ids.next() else { return false }
+            identify(&node, target, number)
             nodes.append(node)
-            // A row's cells are already read, and a column repeats the cells of every row.
-            return !secure && !["AXRow", "AXColumn"].contains(target.role)
+            // A column repeats the cells of every row.
+            return !secure && target.role != "AXColumn"
         }, children: children)
     }
     guard try checkedAXFrontmost(bundle) == pid else {
