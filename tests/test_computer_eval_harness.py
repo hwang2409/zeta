@@ -47,19 +47,19 @@ def test_http_grader_requires_correct_page_sequence_and_exactly_one_submission()
         assert "2 submissions" in web.grade()
 
 
-@pytest.mark.parametrize(("posts", "passes"), [
-    ([b"filter=Pending", b"refresh=complete", b"approve=C-417"], True),
-    ([b"filter=Pending", b"approve=C-417", b"refresh=complete"], False),
-    ([b"filter=Pending", b"refresh=complete", b"approve=C-418"], False),
-    ([b"filter=Pending", b"refresh=complete", b"approve=C-417&approve=C-417"], False),
-    ([b"filter=Pending", b"refresh=complete", b"approve=C-417", b"approve=C-417"], False),
+@pytest.mark.parametrize(("posts", "reason"), [
+    ([b"filter=Pending", b"refresh=complete", b"approve=C-417"], None),
+    ([b"filter=Pending", b"approve=C-417", b"refresh=complete"], "POST 2 has incorrect fields: approve, refresh"),
+    ([b"filter=Pending", b"refresh=complete", b"approve=C-418"], "POST 3 has incorrect fields: approve"),
+    ([b"filter=Pending", b"refresh=complete", b"approve=C-417&approve=C-417"], "POST 3 has incorrect fields: approve"),
+    ([b"filter=Pending", b"refresh=complete", b"approve=C-417", b"approve=C-417"], "expected 3 POSTs; found 4"),
 ])
-def test_ordered_post_grader_requires_refresh_and_exact_fields(posts, passes):
+def test_ordered_post_grader_requires_refresh_and_exact_fields(posts, reason):
     with serve(TASKS["browser-reorder-after-filter"]) as web:
         http(web.url)
         for payload in posts:
             http(web.url, payload)
-        assert (web.grade() is None) is passes
+        assert web.grade() == reason
 
 
 def test_terminal_grader_checks_visits_and_counts_repeats_not_initial_visit():

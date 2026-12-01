@@ -585,11 +585,9 @@ for (const view of views) view.onclick = async () => {
   find('view-status').textContent = 'Loading ' + view.textContent + '…';
   await pause(Number(panel.dataset.delay));
   if (current !== activation) return;
+  table.hidden = false;
+  find('view-status').textContent = view.textContent + ' loaded';
   await post({loaded: panel.id});
-  if (current === activation) {
-    table.hidden = false;
-    find('view-status').textContent = view.textContent + ' loaded';
-  }
 };
 </script>
 """
@@ -956,8 +954,18 @@ class WebFixture(HTTPServer):
                 return "did not visit the fixture root"
             if len(self.submissions) != sum(r["method"] == "POST" for r in self.requests):
                 return "unexpected invalid fixture POST"
-            if expected is not None and self.submissions != list(expected):
-                return f"incorrect ordered POST sequence; found {len(self.submissions)} of {len(expected)} expected POSTs"
+            if expected is not None:
+                if len(self.submissions) != len(expected):
+                    return f"expected {len(expected)} POSTs; found {len(self.submissions)}"
+                for i, ((page, fields), (expected_page, expected_fields)) in enumerate(
+                    zip(self.submissions, expected, strict=True), 1,
+                ):
+                    if page != expected_page:
+                        return f"POST {i} was sent from the wrong page"
+                    if fields != expected_fields:
+                        names = sorted(key for key in fields.keys() | expected_fields.keys()
+                                       if fields.get(key) != expected_fields.get(key))
+                        return f"POST {i} has incorrect fields: {', '.join(names)}"
             return self.terminal(self) if self.terminal else None
         final = len(self.task.pages) - 1
         if self.visited != set(range(final + 1)):
