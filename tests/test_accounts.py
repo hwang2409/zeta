@@ -2063,17 +2063,16 @@ def test_cancelled_caller_does_not_lose_rotated_refresh_token(
     "driver_path", [Path("src/zeta/codex.py"), Path("src/zeta/providers/anthropic.py")]
 )
 def test_account_oauth_refresh_post_uses_store_commit_gate(driver_path: Path) -> None:
-    def calls(path: Path, function: str) -> set[str]:
-        tree = ast.parse(path.read_text())
-        body = next(node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef) and node.name == function)
-        return {
-            node.func.attr
-            for node in ast.walk(body)
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-        }
+    def function(tree: ast.AST, name: str) -> ast.AsyncFunctionDef:
+        return next(node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef) and node.name == name)
 
-    assert "post" in calls(driver_path, "refresh")
-    assert "commit_send" in calls(Path("src/zeta/accounts/store.py"), "_refresh_locked"), (
+    driver = function(ast.parse(driver_path.read_text()), "refresh")
+    assert any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "post" for node in ast.walk(driver))
+    store = ast.parse(Path("src/zeta/accounts/store.py").read_text())
+    unit = function(store, "_refresh_locked")
+    gate = next(node for node in ast.walk(unit) if isinstance(node, ast.With) and any(isinstance(item.context_expr, ast.Call) and isinstance(item.context_expr.func, ast.Attribute) and item.context_expr.func.attr == "commit_send" for item in node.items))
+    sends = [node for node in ast.walk(store) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == "self" and node.func.attr == "refresh"]
+    assert len(sends) == 1 and sends[0] in set(ast.walk(gate)), (
         f"{driver_path} account OAuth refresh POST bypasses AccountStore.commit_send()"
     )
 
