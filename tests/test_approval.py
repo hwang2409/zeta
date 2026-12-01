@@ -1171,8 +1171,19 @@ async def bash_rule_registry(tmp_path: Path) -> AsyncIterator[ToolRegistry]:
         ({"command": "git status <(printf marker)"}, "bash(git status*)", ASK),
         ({"command": "git status >(cat)"}, "bash(git status*)", ASK),
         ({"command": "git status > status.txt"}, "bash(git status*)", ASK),
-        ({"command": "git status\nprintf marker"}, "bash", ASK),
-        ({"cmd": "git status | cat"}, "bash", ASK),
+        pytest.param({"command": "git status\t-s"}, "bash(git status*)", ALLOW, id="tab"),
+        *[
+            pytest.param(
+                {"command": f"git status{chr(code)}-s"},
+                "bash(git status*)",
+                ASK,
+                id=f"control-{code:02x}",
+            )
+            for code in (*range(32), 127)
+            if code != 9  # tab is ordinary shell whitespace
+        ],
+        pytest.param({"command": "git status\nprintf marker"}, "bash", ALLOW, id="bare"),
+        pytest.param({"cmd": "git status | cat"}, "bash", ALLOW, id="bare-legacy"),
     ],
 )
 def test_bash_allow_rules_only_match_simple_commands(

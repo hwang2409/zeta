@@ -26,7 +26,8 @@ from .store import ConversationStore
 PRECEDENCE = ("deny", "ask", "allow", "default")
 PENDING_APPROVAL_LIMIT = 64
 
-_BASH_ALLOW_BLOCKED_CHARS = frozenset(";&|`$<>\n()\\")
+# Shell syntax plus ASCII controls, except tab (ordinary shell whitespace).
+_BASH_SCOPED_ALLOW_BLOCKERS = re.compile(r"[;&|`$<>()\\\x00-\x08\x0a-\x1f\x7f]")
 _BASH_COMMAND_SEPARATORS = re.compile(r"[;&|\n`()]+")
 
 
@@ -42,6 +43,17 @@ def _bash_restrictive_subjects(command: str) -> Iterable[str]:
         _, slash, name = argv0.rpartition("/")
         if slash and name:
             yield name + segment[len(argv0):]
+
+
+def _bash_rule_subjects(value: object, *, restrictive: bool) -> tuple[str, ...]:
+    # A missing or empty canonical command (including legacy `cmd`) is unreadable.
+    if not isinstance(value, str) or not value:
+        return ()
+    if restrictive:
+        return tuple(_bash_restrictive_subjects(value))
+    if _BASH_SCOPED_ALLOW_BLOCKERS.search(value):
+        return ()
+    return (value,)
 
 
 def child_instance_in_subtree(candidate: str, root: str) -> bool:
@@ -767,24 +779,10 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         if not rules:
             return False
         value = capability.subject_value
-        bash = capability.tool == "bash"
-        if bash:
-            command = value
-            if not isinstance(command, str) or not command:
-                # Inspect legacy `cmd` for a bare allow without widening scoped rules.
-                command = capability.arguments.get("cmd")
-                if isinstance(command, str) and command:
-                    value = None
-            if not unreadable and (
-                not isinstance(command, str)
-                or not _BASH_ALLOW_BLOCKED_CHARS.isdisjoint(command)
-            ):
-                return False
-        subjects: tuple[str, ...] = ()
-        if isinstance(value, str):
-            subjects = (
-                tuple(_bash_restrictive_subjects(value)) if bash and unreadable else (value,)
-            )
+        if capability.tool == "bash":
+            subjects = _bash_rule_subjects(value, restrictive=unreadable)
+        else:
+            subjects = (value,) if isinstance(value, str) else ()
         for rule in rules:
             if rule.tool != capability.tool or (
                 rule.action is not None and rule.action != capability.action
