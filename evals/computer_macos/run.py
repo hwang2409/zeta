@@ -71,7 +71,7 @@ async def agent_run(provider, backend, workspace: Path, home: Path, prompt: str,
     approvals = ApprovalPolicy(always_allow=("computer",), default="deny")
     skills = SkillCatalog.empty()
     settings = load_settings(home=home).settings
-    session = ConversationStore(workspace / "session", cwd=workspace)
+    session = await asyncio.to_thread(ConversationStore, workspace / "session", cwd=workspace)
     registry = None
     loop = None
 
@@ -229,7 +229,9 @@ async def suite(args, lane: Path, output: Path) -> dict:
                             remaining = deadline - time.monotonic()
                             if remaining <= 0 or cost >= SUITE_DOLLARS:
                                 raise RuntimeError("suite reached its time or estimated spend limit; ask before continuing")
-                            provider, model = build_backend(args.provider, args.model, home=home, require_credentials=True)
+                            provider, model = await asyncio.to_thread(
+                                build_backend, args.provider, args.model, home=home, require_credentials=True,
+                            )
                             if args.provider != provider.provider or args.model != model:
                                 raise RuntimeError(f"provider/model resolved to {provider.provider}/{model}, not requested pair")
                             with TemporaryDirectory(dir=root, prefix="trial-") as workspace:
