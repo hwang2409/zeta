@@ -1211,6 +1211,45 @@ def test_oauth_refresh_deadline_is_transient_http_error(
     asyncio.run(run())
 
 
+@pytest.mark.asyncio
+async def test_cancelled_refresh_caller_still_persists_rotated_token(tmp_path: Path) -> None:
+    credential = named_account_credentials(tmp_path, "anthropic")
+    credential.save(OAuthTokens("old-access", "old-refresh", 1.0))
+    sent = asyncio.Event()
+    release = asyncio.Event()
+
+    async def refresh(_request: httpx.Request) -> httpx.Response:
+        sent.set()
+        await asyncio.wait_for(release.wait(), 10)
+        return httpx.Response(
+            200,
+            json={
+                "access_token": "new-access",
+                "refresh_token": "new-refresh",
+                "expires_in": 3600,
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(refresh)) as client:
+        caller = asyncio.create_task(credential.access_token(client))
+        try:
+            await asyncio.wait_for(sent.wait(), 10)
+            caller.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(caller, 10)
+        finally:
+            release.set()
+            caller.cancel()
+            await asyncio.wait_for(asyncio.gather(caller, return_exceptions=True), 10)
+            # The public read waits for the refresh's lifecycle lock to be released.
+            persisted = await asyncio.wait_for(
+                asyncio.to_thread(credential.read, lock_timeout=10), 11
+            )
+
+    assert persisted is not None
+    assert persisted.refresh_token == "new-refresh"
+
+
 def test_anthropic_email_address_captured_on_refresh(tmp_path: Path) -> None:
     credential = named_account_credentials(tmp_path, "anthropic")
     credential.save(OAuthTokens("old-access", "old-refresh", 1.0))
