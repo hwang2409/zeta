@@ -606,7 +606,10 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         definition = self._tools.get(name)
         if definition is None:
             raise KeyError(name)
-        return resolve_capability(definition, arguments)
+        capability = resolve_capability(definition, arguments)
+        if capability.binding is ApprovalBinding.PATH:
+            capability = replace(capability, path_cwd=self.bash_cwd)
+        return capability
 
     def resolve_tool_call_capability(
         self, tool_call: ToolCall
@@ -1114,7 +1117,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         nested_code = _nested_tool_executor is not None and self.is_code_mode_call(tool_call.name)
         if not nested_code:
             _nested_tool_executor = None
-            self.remember_approval_definition(
+            await self.remember_approval_definition(
                 tool_call, capability, persist=_persist_approval
             )
         execution_token = uuid.uuid4().hex

@@ -12,6 +12,7 @@ from rich.text import Text
 
 from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
+from tests.support.server_client import open_serve_tcp
 from tests.support.sockets import short_socket_path
 from tests.support.storage_homes import initialize_storage_home
 from tests.test_server import _connect, _event, _request
@@ -101,9 +102,7 @@ async def test_real_serve_retention_event_filters_and_has_exact_projection_keys(
     server = ZetaServer(home=home, cwd=tmp_path, port=0, provider="codex")
     controller_reader, controller_writer = await _connect(server)
     assert server.port is not None
-    observer_reader, observer_writer = await asyncio.open_connection(
-        "127.0.0.1", server.port
-    )
+    observer_reader, observer_writer = await open_serve_tcp(server)
     try:
         controller_hello = await _hello(
             controller_reader, controller_writer, 1, features=["session_retention"]
@@ -236,7 +235,7 @@ async def test_retention_reconnect_reads_last_state_after_missing_event(tmp_path
         writer.close()
         await writer.wait_closed()
         assert server.port is not None
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        reader, writer = await open_serve_tcp(server)
         await _hello(reader, writer, 4, features=["session_retention"])
         result = (await _request(reader, writer, 5, "slash_run", {"session_id": sid, "text": "/retention"}))[-1]["result"]
         assert result["kind"] == "output"
@@ -409,7 +408,7 @@ async def test_real_serve_access_matrix_never_busy_or_partial(
             assert first["replay"]["history_seq"] == 0
             writer.close()
             await writer.wait_closed()
-            reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+            reader, writer = await open_serve_tcp(server)
             await _hello(reader, writer, 3, features=["session_replay_seq"])
             result = (await _request(reader, writer, 4, "session_history_and_subscribe", {"session_id": sid}))[-1]
             assert result.get("result", {}).get("replay", {}).get("history_seq") == 0, result

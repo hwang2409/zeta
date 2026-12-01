@@ -17,6 +17,7 @@ from typing import BinaryIO
 from urllib.parse import unquote, urlparse
 
 from .. import memory_migration_plan, project_schema, storage_format
+from ..core.process_env import subprocess_env
 from ..core.session_files import (
     REFERENCES_DOMAIN,
     SESSION_REFERENCE_GENERATION,
@@ -834,6 +835,7 @@ class SshTransport:
                 stdin=stdin if stdin is not None else subprocess.DEVNULL,
                 capture_output=True,
                 check=False,
+                env=subprocess_env(),
             )
         except OSError as exc:
             raise RemoteSyncError(f"could not run ssh: {exc}") from exc
@@ -856,6 +858,7 @@ class SshTransport:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                env=subprocess_env(),
             )
             assert process.stdout is not None
             assert process.stderr is not None

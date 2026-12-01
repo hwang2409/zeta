@@ -14,13 +14,13 @@ this home's receiver. Every launched child is reaped by a daemon thread, so none
 from __future__ import annotations
 
 import importlib.util
-import os
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 
+from ...core.process_env import subprocess_env
 from .. import ReceiverState, TelemetryError
 from . import process
 from .process import HOST, OTLP_URL, PORT, _home_id
@@ -57,7 +57,7 @@ def _launch(home: Path) -> subprocess.Popen:
     # no pipes: the receiver outlives this process, and a write to a closed pipe would kill it
     return subprocess.Popen(
         [sys.executable, "-c", _COMMAND, "otel", "receiver", "--idle-exit"],
-        env={**os.environ, "ZETA_HOME": str(home)},
+        env=subprocess_env({"ZETA_HOME": str(home)}),
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         start_new_session=True,  # a terminal's SIGINT or SIGHUP to this process group does not reach it
     )

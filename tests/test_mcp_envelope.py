@@ -17,6 +17,7 @@ import zeta.mcp.server_actor as server_actor_module
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail
 from tests.support.serve_contract import ServeClient
+from tests.support.server_client import tcp_token
 from tests.support.tui_render import render_full_screen
 from zeta.config.settings import load_settings
 from zeta.core.abort import AbortSignal
@@ -1057,7 +1058,7 @@ async def test_mcp_status_serve_executes_available_command(tmp_path) -> None:
         hello = await client.request(
             "hello",
             "hello",
-            {"protocol_version": "1.0", "client_version": "1.1"},
+            {"protocol_version": "1.0", "client_version": "1.1", "token": tcp_token(server.home, server.port)},
         )
         assert hello["result"]["protocol_version"] == "1.1"
         created = await client.request("new", "new_session", {"provider": "codex"})

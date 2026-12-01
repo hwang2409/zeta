@@ -2,6 +2,7 @@ import asyncio
 import inspect
 from io import StringIO
 from pathlib import Path
+from threading import get_ident
 
 import pytest
 from rich.console import Console
@@ -110,6 +111,7 @@ def test_path_approval_display_is_canonical_binding_target(
     tmp_path: Path,
     tool_name: str,
     alias_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sensitive = tmp_path / "sensitive"
     sensitive.mkdir()
@@ -123,7 +125,22 @@ def test_path_approval_display_is_canonical_binding_target(
         requested = tmp_path / "innocent-credentials"
         requested.symlink_to(canonical)
 
-    _parent, child = _child_policy_for_display(tmp_path, {tool_name: "path"})
+    parent, child = _child_policy_for_display(tmp_path, {tool_name: "path"})
+    loop_thread = get_ident()
+    threads: dict[str, int] = {}
+    decide = parent.decide_for_child_with_binding
+    capture = parent.capture_child_binding
+
+    def observe_decision(*args, **kwargs):
+        threads["decision"] = get_ident()
+        return decide(*args, **kwargs)
+
+    def observe_capture(*args, **kwargs):
+        threads["capture"] = get_ident()
+        return capture(*args, **kwargs)
+
+    monkeypatch.setattr(parent, "decide_for_child_with_binding", observe_decision)
+    monkeypatch.setattr(parent, "capture_child_binding", observe_capture)
     call = ToolCall(
         f"{tool_name}-{alias_kind}",
         tool_name,
@@ -144,6 +161,8 @@ def test_path_approval_display_is_canonical_binding_target(
         )
     )
     assert f"resolved_path={canonical}" in output.getvalue()
+    assert threads["decision"] != loop_thread
+    assert threads["capture"] != loop_thread
 
 
 @pytest.mark.parametrize("tool_name", ["bash", "run_background"])

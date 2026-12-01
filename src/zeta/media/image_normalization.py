@@ -17,6 +17,7 @@ import tempfile
 import time
 from dataclasses import asdict, dataclass
 
+from ..core.process_env import subprocess_env
 from .image_policy import ImagePolicy
 from .images import detect_image_media_type, image_dimensions, jpeg_dimensions
 
@@ -218,6 +219,7 @@ def _process_rss_bytes(process_id: int) -> int:
             text=True,
             stdin=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=subprocess_env(),
         ).strip()
         return int(value) * 1024 if value else 0
     except (OSError, subprocess.CalledProcessError, ValueError):
@@ -307,6 +309,7 @@ async def prepare_image(
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
+                env=await asyncio.to_thread(subprocess_env),
             )
             communication = asyncio.create_task(process.communicate())
             watcher = asyncio.create_task(_watch_worker(process))

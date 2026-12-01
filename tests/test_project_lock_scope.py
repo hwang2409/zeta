@@ -1275,7 +1275,7 @@ async def test_p06_2_serve_project_surfaces_stay_off_event_loop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
 ) -> None:
     from tests.support.serve_close import close_serve
-    from tests.support.server_client import request
+    from tests.support.server_client import open_serve_tcp, request
     from zeta.server import ZetaServer
 
     home = tmp_path / "home"
@@ -1283,7 +1283,7 @@ async def test_p06_2_serve_project_surfaces_stay_off_event_loop(
     server = ZetaServer(home=home, cwd=repository, port=0, provider="codex")
     await asyncio.wait_for(server.start(), 30)
     reader, writer = await asyncio.wait_for(
-        asyncio.open_connection("127.0.0.1", server.port), 30
+        open_serve_tcp(server), 30
     )
     try:
         await request(
