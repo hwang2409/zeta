@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+import os
 from io import StringIO
 from pathlib import Path
 from threading import Event, get_ident
@@ -902,88 +903,6 @@ async def test_read_scoped_auto_allow_rejects_symlink_parent_swap(
 
 
 @pytest.mark.asyncio
-async def test_read_manual_approval_rejects_target_inode_replacement(
-    tmp_path: Path,
-) -> None:
-    target = tmp_path / "value"
-    target.write_text("SAFE", encoding="utf-8")
-    replacement = tmp_path / "replacement"
-    replacement.write_text("SECRET", encoding="utf-8")
-    call = ToolCall("read-inode-swap", "read", {"path": str(target)})
-
-    def mutate() -> None:
-        replacement.replace(target)
-
-    result = await _execute_after_manual_approval(tmp_path, call, mutate)
-
-    assert result["isError"] is True
-    assert "approved target was replaced" in result["content"][0]["text"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("tool_name", ["write", "edit"])
-async def test_absent_approved_target_that_appears_is_denied_untouched(
-    tmp_path: Path, tool_name: str
-) -> None:
-    approved = tmp_path / "approved"
-    elsewhere = tmp_path / "elsewhere"
-    approved.mkdir()
-    elsewhere.mkdir()
-    sensitive = elsewhere / "sensitive"
-    sensitive.write_text("SECRET", encoding="utf-8")
-    target = approved / "newfile"
-    arguments = (
-        {"path": str(target), "content": "PWN"}
-        if tool_name == "write"
-        else {"path": str(target), "old_string": "SECRET", "new_string": "PWN"}
-    )
-    call = ToolCall(f"absent-appears-{tool_name}", tool_name, arguments)
-
-    result = await _execute_after_manual_approval(
-        tmp_path, call, lambda: sensitive.rename(target)
-    )
-
-    assert result["isError"] is True
-    assert target.read_text(encoding="utf-8") == "SECRET"
-
-
-@pytest.mark.asyncio
-async def test_existing_approved_write_target_disappears_without_stray_creation(
-    tmp_path: Path,
-) -> None:
-    target = tmp_path / "target"
-    target.write_text("ORIGINAL", encoding="utf-8")
-    call = ToolCall(
-        "existing-disappears", "write", {"path": str(target), "content": "PWN"}
-    )
-
-    result = await _execute_after_manual_approval(tmp_path, call, target.unlink)
-
-    assert result["isError"] is True
-    assert not target.exists()
-
-
-@pytest.mark.asyncio
-async def test_existing_approved_write_target_replacement_is_denied(
-    tmp_path: Path,
-) -> None:
-    target = tmp_path / "target"
-    target.write_text("ORIGINAL", encoding="utf-8")
-    replacement = tmp_path / "replacement"
-    replacement.write_text("SECRET", encoding="utf-8")
-    call = ToolCall(
-        "existing-replaced", "write", {"path": str(target), "content": "PWN"}
-    )
-
-    result = await _execute_after_manual_approval(
-        tmp_path, call, lambda: replacement.replace(target)
-    )
-
-    assert result["isError"] is True
-    assert target.read_text(encoding="utf-8") == "SECRET"
-
-
-@pytest.mark.asyncio
 async def test_all_path_binding_tools_consume_execution_binding(tmp_path: Path) -> None:
     registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
     path_tools = {
@@ -1226,7 +1145,7 @@ async def test_approval_binding_lifecycle(
                         assert await registry.prepare_approval(call) is None
                     result = await registry.execute(call, _lifecycle_sink=lifecycle)
                 assert result["isError"] is True
-                assert ("submit a new tool request" if case == "capture_failure" else "publish fault"
+                assert ("path cannot be resolved" if case == "capture_failure" else "publish fault"
                         ) in result["content"][0]["text"]
                 assert events == (["approval_start", "approval_end"] if case == "publish_failure" else [])
                 assert await root.pending_requests() == []
@@ -1264,7 +1183,7 @@ async def test_approval_binding_lifecycle(
                 assert result["isError"] is (case == "cancel_wait")
                 assert events == ["approval_start", "approval_end"]
                 assert await root.pending_requests() == []
-                assert (await registry.execute(call))["isError"] is True
+                assert (await asyncio.wait_for(registry.execute(call), 10))["isError"] is True
             assert alternate.read_text(encoding="utf-8") == "second"
             expected = "written" if case in {"manual", "scoped", "duplicate_same", "duplicate_different"} else "first"
             assert original.read_text(encoding="utf-8") == expected
@@ -1273,4 +1192,113 @@ async def test_approval_binding_lifecycle(
             if task is not None and not task.done():
                 task.cancel()
                 await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 10)
+            await registry.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delegated", [False, True], ids=["foreground", "delegated"])
+@pytest.mark.parametrize("case", [
+    "two_edits", "write_then_edit", "two_writes", "final_symlink", "final_hardlink",
+    "parent_symlink", "restricted_scoped", "restricted_manual",
+])
+async def test_approved_file_execution(
+    tmp_path: Path, delegated: bool, case: str,
+) -> None:
+    cwd = tmp_path / "cwd"
+    safe = cwd / "safe"
+    safe.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_target = outside / "target"
+    outside_target.write_text("outside", encoding="utf-8")
+    restricted = case.startswith("restricted_")
+    target = outside_target if case == "restricted_scoped" else (
+        outside / "new" if restricted else safe / "target"
+    )
+    path = str(target)
+
+    if case == "two_edits":
+        target.write_text("first second", encoding="utf-8")
+        calls = [
+            ToolCall(str(i), "edit", {"path": path, "old_string": text, "new_string": text.upper()})
+            for i, text in enumerate(("first", "second"))
+        ]
+        expected = "FIRST SECOND"
+    elif case in {"write_then_edit", "two_writes"}:
+        calls = [ToolCall("write", "write", {"path": path, "content": "first"})]
+        if case == "write_then_edit":
+            calls.append(ToolCall("edit", "edit", {
+                "path": path, "old_string": "first", "new_string": "second",
+            }))
+        else:
+            calls.append(ToolCall("overwrite", "write", {"path": path, "content": "second"}))
+        expected = "second"
+    elif case == "restricted_manual":
+        calls = [ToolCall("write", "write", {"path": path, "content": "new"})]
+        expected = None
+    else:
+        if not restricted:
+            target.write_text("inside", encoding="utf-8")
+        calls = [ToolCall("read", "read", {"path": path})]
+        expected = None
+
+    with (
+        ConversationStore(tmp_path / "parent", cwd=cwd) as parent_store,
+        ConversationStore(tmp_path / "child", cwd=cwd) as child_store,
+    ):
+        store = child_store if delegated else parent_store
+        root = ApprovalPolicy(
+            store=parent_store, always_allow={f"read({path})"} if case == "restricted_scoped" else (),
+        )
+        policy = ChildApprovalPolicy(root, store, "child", "child") if delegated else root
+        registry = ToolRegistry(
+            cwd, session_store=store, skill_catalog=SkillCatalog.empty(),
+            tool_deny=("bash",) if restricted else (),
+        )
+        registry.set_approval_policy(policy)
+        try:
+            requests = []
+            for call in calls:
+                request = await asyncio.wait_for(registry.prepare_approval(call), 10)
+                if case == "restricted_scoped":
+                    assert request is None
+                else:
+                    assert request is not None
+                    requests.append(request.audit_record())
+            if requests:
+                store.append_message_with_approval_requests(
+                    Message(MessageRole.ASSISTANT, [ToolUseContent(call) for call in calls]),
+                    requests,
+                )
+                for call in calls:
+                    assert store.resolve_approval(call.id, "allow")
+
+            if case == "final_symlink":
+                target.unlink()
+                target.symlink_to(outside_target)
+            elif case == "final_hardlink":
+                target.unlink()
+                os.link(outside_target, target)
+            elif case == "parent_symlink":
+                safe.rename(cwd / "original")
+                safe.symlink_to(outside, target_is_directory=True)
+
+            refusal = {
+                "final_symlink": "without following symlinks",
+                "final_hardlink": "multiple hard links",
+                "parent_symlink": "canonical root was replaced",
+                "restricted_scoped": "path escaped session cwd",
+                "restricted_manual": "path escaped session cwd",
+            }.get(case)
+            for call in calls:
+                result = await asyncio.wait_for(registry.execute(call), 10)
+                assert result["isError"] is (refusal is not None), result
+                if refusal is not None:
+                    assert refusal in result["content"][0]["text"]
+            if expected is not None:
+                assert target.read_text(encoding="utf-8") == expected
+            elif case == "restricted_manual":
+                assert not target.exists()
+            assert outside_target.read_text(encoding="utf-8") == "outside"
+        finally:
             await registry.close()

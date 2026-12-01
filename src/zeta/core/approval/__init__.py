@@ -23,26 +23,35 @@ from ...protocol.types import (
 from ..bash_commands import _bash_subjects
 from ..store import ConversationStore
 from ._path import (
-    ApprovedCwdExecution as ApprovedCwdExecution,
-)
-from ._path import (
-    ApprovedExecution as ApprovedExecution,
-)
-from ._path import (
-    ApprovedPathAbsent as ApprovedPathAbsent,
-)
-from ._path import (
-    ApprovedPathExecution as ApprovedPathExecution,
-)
-from ._path import (
-    ApprovedPathExisting as ApprovedPathExisting,
-)
-from ._path import (
+    ApprovedCwdExecution,
+    ApprovedExecution,
+    ApprovedPathExecution,
     _bind_approved_cwd,
     _bind_approved_path,
     _canonical_path,
     _match_path_pattern,
 )
+
+__all__ = [
+    "ApprovalAbortPolicy",
+    "ApprovalCapability",
+    "ApprovalDecision",
+    "ApprovalKey",
+    "ApprovalOrigin",
+    "ApprovalPolicy",
+    "ApprovalRequest",
+    "ApprovalRule",
+    "ApprovedCwdExecution",
+    "ApprovedExecution",
+    "ApprovedPathExecution",
+    "Authorization",
+    "PermissionSnapshot",
+    "SessionGrantChange",
+    "SessionGrantNotFound",
+    "canceled_result",
+    "child_instance_in_subtree",
+    "parse_approval_rule",
+]
 
 PRECEDENCE = ("deny", "ask", "allow", "default")
 PENDING_APPROVAL_LIMIT = 64
@@ -610,7 +619,8 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             if binding is None:
                 # Even if a scoped allow were sent to the user, it could not
                 # approve this object: there is no stable target to display.
-                return Authorization(ApprovalDecision.DENY, reason=_BINDING_UNAVAILABLE)
+                reason = "path cannot be resolved" if kind == "path" else "cwd cannot be resolved"
+                return Authorization(ApprovalDecision.DENY, reason=reason)
             return Authorization(decision, binding)
         return Authorization(decision)
 

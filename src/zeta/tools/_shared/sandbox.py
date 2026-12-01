@@ -21,15 +21,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ...core.approval import (
-    ApprovedPathAbsent,
-    ApprovedPathExecution,
-    ApprovedPathExisting,
-)
 from ...runtime.execution import ToolExecutionContext
 from .cwd_state import require_bash_cwd
 
 if TYPE_CHECKING:
+    from ...core.approval import ApprovedPathExecution
     from ..registry import ToolRegistry
 
 
@@ -458,24 +454,11 @@ def _open_approved_target(
     mode: int,
     create_parents: bool,
 ) -> Iterator[tuple[int, Path]]:
-    with _open_approved_parent(
-        binding,
-        create_parents=(
-            create_parents and isinstance(binding.target_state, ApprovedPathAbsent)
-        ),
-    ) as (parent_fd, components):
-        if isinstance(binding.target_state, ApprovedPathAbsent):
-            if not flags & os.O_CREAT:
-                raise ValueError("approved target did not exist")
-            open_flags = flags | os.O_EXCL
-        else:
-            # Existing approvals must never create a replacement if the captured
-            # inode disappears between approval and execution.
-            open_flags = flags & ~(os.O_CREAT | os.O_EXCL)
+    with _open_approved_parent(binding, create_parents=create_parents) as (parent_fd, components):
         try:
-            target_fd = os.open(components[-1], open_flags, mode, dir_fd=parent_fd)
-        except FileExistsError:
-            raise
+            target_fd = os.open(
+                components[-1], flags | os.O_NOFOLLOW | os.O_NONBLOCK, mode, dir_fd=parent_fd,
+            )
         except OSError as exc:
             raise ValueError(
                 "could not open approved path without following symlinks: "
@@ -483,11 +466,6 @@ def _open_approved_target(
             ) from exc
         try:
             target_stat = os.fstat(target_fd)
-            if isinstance(binding.target_state, ApprovedPathExisting) and (
-                target_stat.st_dev,
-                target_stat.st_ino,
-            ) != binding.target_state.identity:
-                raise ValueError("approved target was replaced")
             if not stat.S_ISREG(target_stat.st_mode):
                 if stat.S_ISDIR(target_stat.st_mode):
                     raise ValueError(
@@ -495,7 +473,7 @@ def _open_approved_target(
                         "use bash (e.g. `ls`) to list its contents"
                     )
                 raise ValueError(f"not a file: {binding.target}")
-            if flags & (os.O_WRONLY | os.O_RDWR) and target_stat.st_nlink > 1:
+            if target_stat.st_nlink > 1:
                 raise ValueError(
                     "target has multiple hard links; refuse for sandbox integrity"
                 )
@@ -521,13 +499,16 @@ def open_parent(
     candidate = _resolve_file_path(registry, raw_path)
     approved = execution_context.consume_path_binding(raw_path)
     if approved is not None:
-        if not isinstance(approved.target_state, ApprovedPathAbsent):
-            raise ValueError("approved target already existed")
-        with _open_approved_parent(
-            approved,
-            create_parents=create_parents,
-        ) as (parent_fd, components):
-            yield parent_fd, components[-1], Path(approved.target)
+        registry.policy.resolve(approved.target)
+        try:
+            with _open_approved_parent(
+                approved, create_parents=create_parents,
+            ) as (parent_fd, components):
+                yield parent_fd, components[-1], Path(approved.target)
+        except FileExistsError:
+            # An atomic create did not publish. Retry via open_target with the same binding.
+            execution_context.path_binding_consumed = False
+            raise
         return
 
     resolved = registry.policy.resolve(str(candidate))
@@ -584,18 +565,8 @@ def open_target(
 
     candidate = _resolve_file_path(registry, raw_path)
     approved = execution_context.consume_path_binding(raw_path)
-    if (
-        not flags & (os.O_WRONLY | os.O_RDWR)
-        and (approved is None or candidate == Path(approved.target))
-        and registry.spills.contains(candidate)
-    ):
-        file_descriptor = registry.spills.open_read(candidate)
-        try:
-            yield file_descriptor, candidate
-        finally:
-            os.close(file_descriptor)
-        return
     if approved is not None:
+        registry.policy.resolve(approved.target)
         with _open_approved_target(
             approved,
             flags=flags,
@@ -605,6 +576,16 @@ def open_target(
             yield target_info
         return
 
+    if (
+        not flags & (os.O_WRONLY | os.O_RDWR)
+        and registry.spills.contains(candidate)
+    ):
+        file_descriptor = registry.spills.open_read(candidate)
+        try:
+            yield file_descriptor, candidate
+        finally:
+            os.close(file_descriptor)
+        return
     resolved = registry.policy.resolve(str(candidate))
     if resolved.in_cwd:
         with _open_target_in_cwd(

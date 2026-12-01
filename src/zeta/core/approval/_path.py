@@ -10,28 +10,12 @@ from dataclasses import dataclass
 
 
 @dataclass(frozen=True, slots=True)
-class ApprovedPathAbsent:
-    """Approval-time proof that the target did not exist."""
-
-
-@dataclass(frozen=True, slots=True)
-class ApprovedPathExisting:
-    """Approval-time identity of an existing target."""
-
-    identity: tuple[int, int]
-
-
-ApprovedPathState = ApprovedPathAbsent | ApprovedPathExisting
-
-
-@dataclass(frozen=True, slots=True)
 class ApprovedPathExecution:
     """Canonical target and stable directory root approved for a file tool call."""
 
     target: str
     root: str
     root_identity: tuple[int, int]
-    target_state: ApprovedPathState
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,17 +130,7 @@ def _bind_approved_path(target: str) -> ApprovedPathExecution | None:
             fd = child
             root = os.path.join(root, component)
         root_stat = os.fstat(fd)
-        target_state: ApprovedPathState = ApprovedPathAbsent()
-        if root == parent:
-            try:
-                target_stat = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
-            except FileNotFoundError:
-                pass
-            else:
-                if stat.S_ISLNK(target_stat.st_mode):
-                    return None
-                target_state = ApprovedPathExisting((target_stat.st_dev, target_stat.st_ino))
-        return ApprovedPathExecution(target, root, (root_stat.st_dev, root_stat.st_ino), target_state)
+        return ApprovedPathExecution(target, root, (root_stat.st_dev, root_stat.st_ino))
     except OSError:
         return None
     finally:
