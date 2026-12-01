@@ -68,9 +68,11 @@ TASKS = {
         {"target": ["cedar"]},
     ),
     "textedit-create": Task(
-        TEXTEDIT, "Write `The tide is low.` in this blank document. If rich text, use Cmd+Shift+T to make it plain. Save as "
-        "`tide.txt` in the fixture folder. Use the Save dialog’s Go to Folder field (Cmd+Shift+G).",
-        expected={"tide.txt": "The tide is low."}, typing=("The tide is low.", "tide", "tide.txt"),
+        TEXTEDIT, "Write `The tide is low.` in this blank plain-text template, then create `tide.txt` "
+        "using Save As (Option+Cmd+Shift+S). Use the dialog's Go to Folder field (Cmd+Shift+G) "
+        "to save in the given fixture folder.",
+        initial={"template.txt": ""}, expected={"template.txt": "", "tide.txt": "The tide is low."},
+        typing=("The tide is low.", "tide", "tide.txt"), document="template.txt",
     ),
     "textedit-edit": Task(
         TEXTEDIT, "Replace the entire contents of `note.txt` with `Meet at the north gate.` and save.",
@@ -126,7 +128,9 @@ class WebFixture(HTTPServer):
     def __init__(self, task: Task):
         super().__init__(("127.0.0.1", 0), _Handler)
         self.task = task
-        self.prefix = f"/{secrets.token_hex(12)}/"
+        token = secrets.token_hex(12)
+        self.title = f"Zeta fixture {token}"
+        self.prefix = f"/{token}/"
         self.url = f"http://127.0.0.1:{self.server_port}{self.prefix}"
         self.submissions: list[tuple[int, dict[str, list[str]]]] = []
         self.visited: set[int] = set()
@@ -148,7 +152,7 @@ class _Handler(BaseHTTPRequestHandler):
         return pages.get(self.path)
 
     def _html(self, body: str) -> None:
-        content = ("<!doctype html><meta charset=utf-8><title>Zeta local eval fixture</title>"
+        content = (f"<!doctype html><meta charset=utf-8><title>{self.server.title}</title>"
                    "<style>body{font:22px system-ui;margin:52px}label,button{margin:10px}"
                    "button,input,select{font:inherit;padding:.4em}"
                    "button{background:#185abe;color:white;border:0;border-radius:5px}"

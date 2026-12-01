@@ -2,14 +2,20 @@
 from __future__ import annotations
 
 import io
-import json
 import subprocess
+import time
 from dataclasses import replace
 from pathlib import Path
 
 from PIL import Image
 
 from zeta.tools.computer.backend import ComputerError, ScreenFrame, ScreenState
+from zeta.tools.computer.helper_client import (
+    HelperClient,
+    HelperError,
+    HelperProtocolError,
+    HelperTimeout,
+)
 from zeta.tools.computer.mac import MacBackend
 
 from .fixture import FINDER, SAFARI, TEXTEDIT, Task
@@ -19,113 +25,75 @@ class UnsafeDesktop(RuntimeError):
     """Abort the suite after cleanup rather than trying the next trial."""
 
 
-def _script(source: str) -> str:
-    try:
-        return subprocess.run(
-            ["/usr/bin/osascript", "-e", "with timeout of 6 seconds\n" + source + "\nend timeout"],
-            capture_output=True, text=True, check=True, timeout=9,
-        ).stdout.strip()
-    except subprocess.CalledProcessError as exc:
-        raise UnsafeDesktop(f"macOS window automation failed: {exc.stderr.strip()}") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise UnsafeDesktop("macOS window automation timed out; check for an Automation prompt") from exc
-
-
-def _quote(value: str) -> str:
-    return json.dumps(value, ensure_ascii=False)
-
-
 class Window:
-    """Record window IDs before setup so even partial setup can be undone."""
+    """Launch a unique fixture and own its identified window, never the app process."""
 
-    def __init__(self, task: Task, folder: Path, url: str):
+    def __init__(self, task: Task, folder: Path, url: str, helper: Path):
         self.task = task
         self.folder = folder
         self.url = url
-        self.before: set[int] | None = None
-        self.was_running = True
-        self.owned: int | None = None
+        self.client = HelperClient([str(helper), "--eval-window-control"], timeout=4)
+        self.prepared = False
 
-    def _tell(self, source: str) -> str:
-        return _script(f'tell application id "{self.task.app}"\n{source}\nend tell')
-
-    def _windows(self) -> set[int]:
-        output = self._tell("return id of every window")
-        return {int(value) for value in output.split(", ") if value}
+    def _request(self, operation: str, **args) -> dict:
+        try:
+            return self.client.request(operation, **args)
+        except (HelperError, HelperTimeout, HelperProtocolError, OSError) as exc:
+            raise UnsafeDesktop(f"fixture window check: {exc}") from exc
 
     def open(self) -> None:
-        self.was_running = self._tell("return running") == "true"
-        self.before = self._windows() if self.was_running else set()
+        self.client.start()
         if self.task.app == SAFARI:
-            setup = f'make new document with properties {{URL:{_quote(self.url)}}}'
-        elif self.task.app == FINDER:
-            setup = f'''set ownedWindow to make new Finder window to (POSIX file {_quote(str(self.folder))})
-set current view of ownedWindow to icon view
-set sidebar width of ownedWindow to 180'''
-        elif self.task.document:
-            setup = f'open (POSIX file {_quote(str(self.folder / self.task.document))})'
+            token = self.url.rstrip("/").rsplit("/", 1)[1]
+            marker, target = f"Zeta fixture {token}", self.url
+        elif self.task.app == TEXTEDIT:
+            marker, target = self.task.document, str(self.folder / self.task.document)
         else:
-            setup = 'make new document with properties {text:""}'
-        self._tell(setup + "\nactivate")
-        new = self._windows() - self.before
-        if len(new) != 1:
-            raise UnsafeDesktop("expected exactly one new fixture window")
-        self.owned = new.pop()
-        self._tell(f"set bounds of window id {self.owned} to {{40, 45, 1140, 745}}")
+            marker, target = self.folder.name, str(self.folder)
+        self._request("eval_prepare_window", bundle=self.task.app, marker=marker, document_root=f"{self.folder}/")
+        self.prepared = True
+        try:
+            subprocess.run(["/usr/bin/open", "-b", self.task.app, target], check=True, timeout=6,
+                           capture_output=True, text=True)
+        except (subprocess.SubprocessError, OSError) as exc:
+            raise UnsafeDesktop(f"could not open the local fixture: {exc}") from exc
+        deadline = time.monotonic() + 6
+        while not self._request("eval_claim_window")["claimed"]:
+            if time.monotonic() >= deadline:
+                raise UnsafeDesktop("could not find the opened fixture window by its unique marker")
+            time.sleep(0.1)
 
-    def bounds(self) -> tuple[int, int, int, int]:
-        if self.owned is None:
-            raise UnsafeDesktop("fixture window not owned")
-        scope = ""
-        if self.task.app == SAFARI:
-            scope = f'''if (count tabs of front window) is not 1 then return "wrong tabs"
-if URL of current tab of front window does not start with {_quote(self.url)} then return "wrong URL"'''
-        elif self.task.app == FINDER:
-            scope = f'''set windowPath to POSIX path of (target of front window as alias)
-if windowPath does not start with {_quote(str(self.folder) + '/')} then return "wrong folder"'''
-        output = self._tell(f'''if not (exists front window) then return "no window"
-if id of front window is not {self.owned} then return "wrong window"
-{scope}
-return bounds of front window''')
-        parts = output.split(", ")
-        if len(parts) != 4:
-            raise UnsafeDesktop(f"left the owned fixture window ({output})")
-        left, top, right, bottom = map(int, parts)
-        # Exclude Safari chrome and Finder toolbar/sidebar from observation and input.
+    def bounds(self) -> tuple[tuple[int, int, int, int], bool]:
+        result = self._request("eval_window_bounds")
+        left, top, right, bottom = result["bounds"]
+        # Keep close buttons, the Safari address bar and the Finder sidebar outside the agent surface.
         if self.task.app == SAFARI:
             top += 115
         elif self.task.app == FINDER:
             top += 85
             left += 182
-        return left, top, right, bottom
+        else:
+            top += 35
+        return (left, top, right, bottom), result["sheet"]
 
     def close(self) -> None:
-        if self.before is None or self._tell("return running") != "true":
-            return
-        new = self._windows() - self.before
-        if self.owned is not None and new - {self.owned}:
-            raise UnsafeDesktop("unexpected windows appeared; refusing to close unowned windows")
-        if self.owned is None and len(new) > 1:
-            raise UnsafeDesktop("setup did not identify a single window to close")
-        for wid in new:
-            script = f"close window id {wid}"
-            if self.task.app == TEXTEDIT:
-                script += " saving no"
-            if self.task.app == SAFARI:
-                script = f'''if (count tabs of window id {wid}) is not 1 then return "changed"
-{script}'''
-            self._tell(script)
-        if self._windows() - self.before:
-            raise UnsafeDesktop("fixture window did not close")
-        if not self.was_running:
-            self._tell("quit" + (" saving no" if self.task.app == TEXTEDIT else ""))
+        try:
+            if self.prepared:
+                for _ in range(12):
+                    if self._request("eval_close_window")["closed"]:
+                        break
+                    time.sleep(0.1)
+                else:
+                    raise UnsafeDesktop("fixture window did not close; inspect the window before retrying")
+        finally:
+            self.client.close()
 
 
 _NAV_KEYS = {"tab", "shift+tab", "escape", "left", "right", "up", "down", "pageup", "pagedown", "home", "end"}
 _KEYS = {
     SAFARI: _NAV_KEYS | {"return", "space", "backspace"},
     FINDER: _NAV_KEYS | {"return", "backspace", "cmd+shift+n"},
-    TEXTEDIT: _NAV_KEYS | {"return", "backspace", "cmd+a", "cmd+s", "cmd+shift+g", "cmd+shift+t"},
+    TEXTEDIT: _NAV_KEYS | {"return", "backspace", "cmd+a", "cmd+s", "alt+cmd+shift+s", "cmd+shift+g"},
 }
 
 
@@ -143,7 +111,7 @@ class Desktop(MacBackend):
         if state.locked or state.secure_input or state.frontmost_bundle_id == "com.apple.SecurityAgent":
             raise UnsafeDesktop("desktop is locked, has secure input, or shows a security prompt")
 
-    async def _scope(self) -> tuple[int, int, int, int]:
+    async def _scope(self) -> tuple[tuple[int, int, int, int], bool]:
         if self.unsafe is not None:
             raise self.unsafe
         try:
@@ -152,7 +120,7 @@ class Desktop(MacBackend):
             self.unsafe = exc
             raise
 
-    async def _check_window(self) -> tuple[int, int, int, int]:
+    async def _check_window(self) -> tuple[tuple[int, int, int, int], bool]:
         window = self.window
         if window is None:
             raise UnsafeDesktop("no fixture window")
@@ -180,7 +148,7 @@ class Desktop(MacBackend):
     async def _guarded_call(self, op: str, **args: object) -> dict:
         if op in {"state", "hello", "screenshot", "cursor_position"}:
             return await super()._call(op, **args)
-        left, top, right, bottom = await self._scope()
+        (left, top, right, bottom), sheet = await self._scope()
         window = self.window
         assert window is not None
         if op == "key":
@@ -190,7 +158,7 @@ class Desktop(MacBackend):
                 raise UnsafeDesktop("shortcut is outside the task's allowed input")
         elif op == "type":
             allowed = window.task.typing
-            if window.task.app == TEXTEDIT and not window.task.document:
+            if window.task.document == "template.txt" and sheet:
                 allowed += (str(window.folder),)
             if args["text"] not in allowed:
                 raise UnsafeDesktop("typing is restricted to the fixture values in the prompt")
@@ -208,11 +176,11 @@ class Desktop(MacBackend):
         return await super()._call(op, **args)
 
     async def screenshot(self, display: int | None = None) -> ScreenFrame:
-        bounds = await self._scope()
+        scope = await self._scope()
         frame = await super().screenshot(display)
-        if bounds != await self._scope():
+        if scope != await self._scope():
             raise UnsafeDesktop("window moved during screenshot")
-        left, top, right, bottom = bounds
+        (left, top, right, bottom), _ = scope
         # Preserve the origin/scale used by the real zeta coordinate mapper.
         x0, y0, x1, y1 = [round(value * frame.scale) for value in
                           (left - frame.origin_x, top - frame.origin_y, right - frame.origin_x, bottom - frame.origin_y)]

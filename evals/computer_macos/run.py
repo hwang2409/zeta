@@ -152,7 +152,7 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, window_f
             with ExitStack() as owned:
                 # Keep model-visible files apart from sessions, settings and telemetry.
                 directory = owned.enter_context(TemporaryDirectory(dir=workspace.parent, prefix="fixture-"))
-                folder = Path(directory) / "files"
+                folder = Path(directory) / Path(directory).name
                 seed(folder, task)
                 web = owned.enter_context(serve(task)) if task.pages else None
                 window = window_factory(task, folder, web.url if web else "")
@@ -163,7 +163,7 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, window_f
                 owned.callback(setattr, backend, "window", None)
                 await backend.state()
                 prompt = task.prompt
-                if task.app == TEXTEDIT and not task.document:
+                if task_id == "textedit-create":
                     prompt += f" The exact fixture folder is `{folder}`. Do not save elsewhere."
                 await agent_run(provider, backend, workspace, home, prompt, row)
                 row["failure_reason"] = web.grade() if web else grade_files(folder, task)
@@ -200,6 +200,9 @@ async def suite(args, lane: Path, output: Path) -> dict:
     from .reset import Desktop, UnsafeDesktop, Window
 
     helper = Path(os.environ.get("ZETA_COMPUTER_HELPER", lane / "helper/zeta-computer-helper")).expanduser()
+    def window_factory(task, folder, url):
+        return Window(task, folder, url, helper)
+
     stamp = datetime.now(UTC).isoformat()
     result = {"schema": SCHEMA, "git_sha": _revision(), "helper_hello": None, "provider": args.provider,
                   "model": args.model, "started_at": stamp, "trials": [], "status": "aborted", "failure_reason": None}
@@ -236,7 +239,7 @@ async def suite(args, lane: Path, output: Path) -> dict:
                                 raise RuntimeError(f"provider/model resolved to {provider.provider}/{model}, not requested pair")
                             with TemporaryDirectory(dir=root, prefix="trial-") as workspace:
                                 async with asyncio.timeout(remaining):
-                                    row = await run_trial(task_id, trial, provider, backend, Path(workspace), home, Window, result["trials"])
+                                    row = await run_trial(task_id, trial, provider, backend, Path(workspace), home, window_factory, result["trials"])
                             cost += row["estimated_cost_usd"] or 0
                             atomic_json(output, result)
                             print(f"{task_id} {trial}/{args.trials}: {'pass' if row['success'] else row['failure_reason']}", flush=True)

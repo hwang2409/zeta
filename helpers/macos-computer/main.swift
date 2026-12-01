@@ -159,6 +159,7 @@ func frontmostBundleID() -> String {
 // Touch ID panel), refuse input. complements IsSecureEventInputEnabled, which cua lacks.
 let securityPromptBundleIDs: Set<String> = [
     "com.apple.SecurityAgent",
+    "com.apple.UserNotificationCenter",
     "com.apple.LocalAuthentication.UIAgent",
 ]
 
@@ -488,6 +489,7 @@ func pointArg(_ req: [String: Any]) throws -> CGPoint {
 }
 
 var selfTestMode = false
+let evalWindow = EvalWindow()
 
 func guardSafety() throws {
     if screenIsLocked() { throw HelperError.locked }
@@ -502,6 +504,8 @@ func guardInput() throws {
 
 func handle(_ op: String, _ req: [String: Any]) throws -> [String: Any] {
     switch op {
+    case "eval_prepare_window", "eval_claim_window", "eval_window_bounds", "eval_close_window":
+        return try evalWindow.run(op, req)
     case "hello":
         return [
             "version": helperVersion,

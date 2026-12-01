@@ -8,12 +8,12 @@ uv run python -m evals.computer_macos.run run --tasks safari-click --trials 1 --
 uv run python -m evals.computer_macos.run compare "$HOME/.zeta/scratch/cu-improve/results/smoke.json" "$HOME/.zeta/scratch/cu-improve/results/smoke.json"
 ```
 
-omit `--tasks` for the full suite. use `run --help` for task ids and options. the default provider/model is `codex/gpt-5.6-luna`. the default helper path is the build location above; `ZETA_COMPUTER_HELPER` overrides it. results default to timestamped JSON under `~/.zeta/scratch/cu-improve/results/`. `compare BASE HEAD` shows per-task medians and suite totals; `—` means missing data. input counts include cached input. unreported usage or unknown pricing is null, not zero. save screenshots and sessions are not part of the result.
+omit `--tasks` for the full suite. use `run --help` for task ids and options. the default provider/model is `codex/gpt-5.6-luna`. the default helper path is the build location above; `ZETA_COMPUTER_HELPER` overrides it. results default to timestamped JSON under `~/.zeta/scratch/cu-improve/results/`. `compare BASE HEAD` shows per-task medians and suite totals; `—` means missing data. input counts include cached input. unreported usage or unknown pricing is null, not zero. screenshots and session transcripts are not included in the result.
 
 ## desktop requirements
 
 - use the unlocked console and leave the fixture app alone during the eval. `desktop.lock` prevents concurrent harness runs, not normal desktop use.
-- grant the helper Screen Recording and Accessibility, and grant Automation for the fixture apps if macOS requires it. do not accept an unexpected prompt mid-run. if the run aborts on a prompt, dismiss it before retrying. Ctrl+Opt+Cmd+Esc kills helper input, and Ctrl-C cancels the run and resets the fixture.
+- grant the helper Screen Recording and Accessibility. the harness does not use Apple Events or request Automation access. close existing Safari and Finder windows before tasks for those apps; the harness refuses to open a fixture into an existing window. do not accept an unexpected prompt mid-run. if the run aborts on a prompt, dismiss it before retrying. Ctrl+Opt+Cmd+Esc kills helper input, and Ctrl-C cancels the run and resets the fixture.
 - the harness uses a fresh temporary `ZETA_HOME` with the three app bundle ids allowlisted. it references accounts through `ZETA_ACCOUNT_HOME` without copying credentials. it limits input and crops screenshots to the owned fixture window. this is not a VM or an OS sandbox; use an idle desktop with no sensitive windows over the fixture.
 - exit 0 means all trials passed; 1 means some trials failed; 2 means the suite could not run or aborted. completed trial rows remain in the JSON when a suite aborts. do not run the baseline until approved; stop when a suite reaches the lane's time or spend limits.
 
