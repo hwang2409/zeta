@@ -279,7 +279,7 @@ async def _serve_new_session_prompt(home: Path, cwd: Path) -> str:
         hello = await request(
             1,
             "hello",
-            {"protocol_version": "1.1", "token": tcp_token(home), "features": ["session_cwd"]},
+            {"protocol_version": "1.1", "token": tcp_token(home, server.port), "features": ["session_cwd"]},
         )
         created = await request(
             2, "new_session", {"provider": "codex", "cwd": str(cwd)}

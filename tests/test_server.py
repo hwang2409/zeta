@@ -10176,7 +10176,7 @@ async def test_slash_status_transcript_work_does_not_block_serve(
                             b'{"jsonrpc":"2.0","id":"probe-hello","method":"hello",'
                             b'"params":{"protocol_version":"1.2","role":"observer",'
                             b'"token":'
-                            + json.dumps(tcp_token(server.home)).encode()
+                            + json.dumps(tcp_token(server.home, server.port)).encode()
                             + b',"features":["serve_observers","ping"]}}\n'
                         )
                         stream.flush()

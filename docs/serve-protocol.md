@@ -35,16 +35,20 @@ closing the session runtime. Client transports and listeners close last.
 ### TCP authentication
 
 `zeta serve --port N` publishes `port`, `pid`, and `token` in
-`$ZETA_HOME/run/serve.tcp.json` (default home: `~/.zeta`). A home can have one
-TCP serve listener at a time. The file is replaced atomically with mode `0600`
-and removed on normal shutdown. Read it again after serve restarts; `port` is
-the actual bound port when `N` is `0`, and the token is new on every start.
+`$ZETA_HOME/run/serve.tcp.<port>.json` (default home: `~/.zeta`). Use the port
+that the client dials in the filename. If `N` is `0`, use the actual bound
+port, not `0`. Each listener replaces its file atomically with mode `0600`
+and removes it on normal shutdown. Read it again after serve restarts because
+the token is new on every start.
 
 Send the token as `params.token` in the first `hello` on every TCP connection,
-including observer connections. A missing or invalid token returns JSON-RPC
-error `-32015` (`missing or invalid TCP serve token`) and closes the connection
-without granting a role. Unix socket clients do not send a token. WebSocket
-clients continue to use WebSocket discovery and upgrade authentication.
+including observer connections. A first request other than `hello`, or a
+`hello` with a missing or invalid token, returns JSON-RPC error `-32015`
+(`missing or invalid TCP serve token`) and closes the connection without
+granting a role. After a successful `hello`, a second `hello` is an invalid
+request (`-32600`) and does not change the connection's role. Unix socket
+clients do not send a token. WebSocket clients continue to use WebSocket
+discovery and upgrade authentication.
 
 ### WebSocket transport
 

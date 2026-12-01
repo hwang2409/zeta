@@ -1058,7 +1058,7 @@ async def test_mcp_status_serve_executes_available_command(tmp_path) -> None:
         hello = await client.request(
             "hello",
             "hello",
-            {"protocol_version": "1.0", "client_version": "1.1", "token": tcp_token(server.home)},
+            {"protocol_version": "1.0", "client_version": "1.1", "token": tcp_token(server.home, server.port)},
         )
         assert hello["result"]["protocol_version"] == "1.1"
         created = await client.request("new", "new_session", {"provider": "codex"})

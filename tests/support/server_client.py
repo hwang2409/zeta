@@ -33,13 +33,13 @@ _reader_of: weakref.WeakKeyDictionary[asyncio.StreamWriter, asyncio.StreamReader
 _tcp_tokens: weakref.WeakKeyDictionary[asyncio.StreamWriter, str] = weakref.WeakKeyDictionary()
 
 
-def tcp_token(home: Path) -> str:
-    return json.loads((home / "run" / "serve.tcp.json").read_text())["token"]
+def tcp_token(home: Path, port: int) -> str:
+    return json.loads((home / "run" / f"serve.tcp.{port}.json").read_text())["token"]
 
 
 async def open_serve_tcp(server: ZetaServer) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     assert server.port is not None
-    token = tcp_token(server.home)
+    token = tcp_token(server.home, server.port)
     reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
     _tcp_tokens[writer] = token
     return reader, writer

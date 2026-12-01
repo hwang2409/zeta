@@ -267,12 +267,7 @@ class ZetaServer:
             else self.home / "run" / "serve.sock"
         )
         self.port = port
-        self._tcp_discovery = self.home / "run" / "serve.tcp.json"
-        self._tcp_lock_path = self.home / "run" / "serve.tcp.lock"
-        if ws_discovery is not None and {
-            ws_discovery.resolve(), ws_discovery.with_name(ws_discovery.name + ".lock").resolve(),
-        } & {self._tcp_discovery, self._tcp_lock_path}:
-            raise ValueError("WebSocket discovery must not use the TCP discovery or lock path")
+        self._tcp_discovery: Path | None = None
         self._tcp_lock_fd: int | None = None
         self._tcp_token: str | None = None
         self.approval_reconnect_grace = approval_reconnect_grace
@@ -314,6 +309,13 @@ class ZetaServer:
             if ws_discovery is not None
             else self.home / "run" / "serve.ws.lock"
         )
+        if ws_port is not None and ws_discovery is not None:
+            resolved_discovery = discovery_path.resolve()
+            if (
+                resolved_discovery.parent == self.home / "run"
+                and resolved_discovery.name.startswith("serve.tcp.")
+            ):
+                raise ValueError("WebSocket discovery must not use a reserved TCP discovery path")
         self._websocket = (
             WebSocketServer(
                 port=ws_port,
@@ -563,17 +565,22 @@ class ZetaServer:
                 self._server = self._unix_listener.server
         else:
             try:
+                self._server = await asyncio.start_server(
+                    partial(self._accept, tcp=True),
+                    "127.0.0.1", self.port, limit=MAX_FRAME_BYTES + 1, start_serving=False,
+                )
+                self.port = int(self._server.sockets[0].getsockname()[1])
+                self._tcp_discovery = self.home / "run" / f"serve.tcp.{self.port}.json"
                 self._tcp_lock_fd = await run_owned_thread_call(
-                    partial(acquire_connection_lock, self._tcp_lock_path, transport="TCP"),
+                    partial(
+                        acquire_connection_lock, self._tcp_discovery.with_suffix(".json.lock"),
+                        transport="TCP",
+                    ),
                     os.close,
                     close_is_thread_safe=True,
                 )
                 self._tcp_token = new_token()
-                self._server = await asyncio.start_server(
-                    partial(self._accept, tcp=True),
-                    "127.0.0.1", self.port, limit=MAX_FRAME_BYTES + 1,
-                )
-                self.port = int(self._server.sockets[0].getsockname()[1])
+                await self._server.start_serving()
                 await await_joined_offload(
                     write_connection_file,
                     self._tcp_discovery,
@@ -691,6 +698,7 @@ class ZetaServer:
                 await attempt(self._server.wait_closed())
         finally:
             if self._tcp_lock_fd is not None:
+                assert self._tcp_discovery is not None
                 await attempt(asyncio.to_thread(
                     release_connection_lock,
                     self._tcp_discovery,
@@ -1224,12 +1232,6 @@ class _Client:
                 raise first
 
     async def _route_hello(self, params: dict[str, Any]) -> tuple[bool, object]:
-        if self._tcp and not self.handshaken and not token_matches(
-            params.pop("token", None), self.server._tcp_token
-        ):
-            raise ProtocolError(
-                ErrorDescriptor.AUTHENTICATION_REQUIRED, "missing or invalid TCP serve token"
-            )
         deadline = control_module.CONTROLLER_HANDOFF_DEADLINE_SECONDS
         if params.get("role", "controller") == "controller":
             start = time.monotonic()
@@ -1370,6 +1372,12 @@ class _Client:
     async def _route_request(
         self, request_id: str | int, method: str, params: dict[str, Any]
     ) -> tuple[bool, object]:
+        if self._tcp and not self.handshaken and (
+            method != "hello" or not token_matches(params.pop("token", None), self.server._tcp_token)
+        ):
+            raise ProtocolError(
+                ErrorDescriptor.AUTHENTICATION_REQUIRED, "missing or invalid TCP serve token"
+            )
         if method == "hello":
             return await self._route_hello(params)
         if not self.handshaken:

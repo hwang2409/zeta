@@ -415,7 +415,7 @@ asyncio.run(main(ZetaServer(home=sys.argv[1], port=0, provider='codex')))
         async def request(request_id, method, params):
             writer.write((json.dumps({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}) + "\n").encode())
             await writer.drain()
-        await request(1, "hello", {"protocol_version": "1.1", "token": tcp_token(manager.home)})
+        await request(1, "hello", {"protocol_version": "1.1", "token": tcp_token(manager.home, port)})
         assert "result" in json.loads(await asyncio.wait_for(reader.readline(), 10))
         await request(2, "rename_session", {"session_id": sid, "name": "saved"})
         assert await asyncio.wait_for(server.stdout.readline(), 10) == b"barrier\n"
