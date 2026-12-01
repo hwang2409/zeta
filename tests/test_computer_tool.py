@@ -21,6 +21,7 @@ from zeta.config.settings import (
     load_settings,
     resolve,
 )
+from zeta.core.retention.computer import ComputerScreenshotRetention
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import Message, MessageRole, ToolCall
 from zeta.providers.anthropic import build_messages_payload
@@ -28,7 +29,11 @@ from zeta.providers.codex import build_responses_payload
 from zeta.skills import SkillCatalog
 from zeta.tools import ToolRegistry
 from zeta.tools import computer as computer_module
-from zeta.tools.computer.backend import ComputerError, ScreenState
+from zeta.tools.computer.backend import (
+    AccessibilitySnapshot,
+    ComputerError,
+    ScreenState,
+)
 from zeta.tools.computer.fake import FakeBackend
 from zeta.tools.computer.scaling import ScreenGeometry
 
@@ -54,6 +59,7 @@ def _ops(backend: FakeBackend) -> list[tuple]:
 
 _ACTION_CASES = [
     ({"action": "screenshot"}, [("state",), ("screenshot", None)]),
+    ({"action": "observe"}, [("state",), ("state",), ("ax_snapshot", "com.example.app"), ("state",), ("screenshot", None), ("state",)]),
     ({"action": "left_click", "coordinate": [10, 20]}, [("state",), ("click", 10, 20, "left", 1), ("state",), ("screenshot", None)]),
     ({"action": "right_click", "coordinate": [1, 2]}, [("state",), ("click", 1, 2, "right", 1), ("state",), ("screenshot", None)]),
     ({"action": "middle_click", "coordinate": [2, 3]}, [("state",), ("click", 2, 3, "middle", 1), ("state",), ("screenshot", None)]),
@@ -96,6 +102,7 @@ async def test_computer_action_acceptance_table(tmp_path: Path, monkeypatch: pyt
         "kill_switch": "ctrl+opt+cmd+esc",
         "frontmost_bundle_id": "com.example.app",
         "has_screenshot": has_screenshot,
+        **({"ax_elements": 0, "ax_partial": False} if action == "observe" else {}),
     }
     assert backend.actions == expected_actions
     assert Counter(op[0] for op in backend.actions) == Counter(op[0] for op in expected_actions)
@@ -641,3 +648,74 @@ def test_plan_8_settings_reject_disabled_safety_controls(tmp_path: Path) -> None
     loaded = load_settings(home=home).settings
     assert loaded.computer.indicator is True
     assert loaded.computer.kill_switch is True
+
+
+@pytest.mark.asyncio
+async def test_observe_maps_bounds_and_redacts_secure_values_and_durable_snapshot(tmp_path: Path) -> None:
+    backend = FakeBackend(width=2560, height=1280, scale=2, origin_x=-1280, snapshot=AccessibilitySnapshot([
+        {"id": "", "role": "AXButton", "label": "Fixture", "bounds": [-1290, 10, 50, 30]},
+        {"id": "", "role": "AXTextField", "subrole": "AXSecureTextField", "value": "secure-data", "label": "secure-label"},
+        {"id": "", "role": "AXTextArea", "value": "x" * 500},
+    ]))
+    call = ToolCall("observe", "computer", {"action": "observe"})
+    async with _computer_registry(tmp_path, backend=backend) as registry:
+        first = await registry.execute(call)
+        second = await registry.execute(call)
+    text = first["content"][-1]["text"]
+    lines = text.splitlines()
+    second_lines = second["content"][-1]["text"].splitlines()
+    ids = [line.split()[0] for line in lines[1:]]
+    assert len(ids) == len(set(ids)) == 3
+    assert len({element_id.split(":")[0] for element_id in ids}) == 1
+    assert set(ids).isdisjoint(line.split()[0] for line in second_lines[1:])
+    assert 'label="Fixture" bounds=[0,10,40,30]' in text
+    assert "secure-data" not in text and "secure-label" not in text
+    assert f'value="{"x" * 120}"' in text and "x" * 121 not in text
+    result = validated_tool_result(first, call.id)
+    retention = ComputerScreenshotRetention()
+    durable = retention.durable(result)
+    assert "Fixture" not in json.dumps(durable.to_dict())
+    assert durable.structured_content["computer"]["ax_elements"] == 3
+    assert "Fixture" in result.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["", "x" * 120], ids=["compact", "long-values"])
+async def test_observe_reports_partial_with_bounded_output(tmp_path: Path, value: str) -> None:
+    backend = FakeBackend(snapshot=AccessibilitySnapshot([
+        {"id": "", "role": "AXButton", "value": value} for _ in range(301)
+    ]))
+    async with _computer_registry(tmp_path, backend=backend) as registry:
+        result = await registry.execute(ToolCall("obs", "computer", {"action": "observe"}))
+    block = result["content"][-1]
+    text = block["text"]
+    computer = result["structuredContent"]["computer"]
+    assert computer["ax_partial"] is True
+    assert len(text.encode("utf-8")) <= 10_000
+    assert block["truncated"] is False and "spill_path" not in block
+    assert computer["ax_elements"] == len(text.splitlines()) - 1
+    assert 0 < computer["ax_elements"] < 300
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guard", ["not_allowed", "secure_input", "locked", "killed", "app_switched"])
+async def test_observe_does_not_disclose_snapshot_when_guard_refuses(tmp_path: Path, guard: str) -> None:
+    class GuardedBackend(FakeBackend):
+        async def ax_snapshot(self, frontmost_bundle_id: str) -> AccessibilitySnapshot:
+            if guard == "killed":
+                raise ComputerError("killed", "kill switch engaged")
+            snapshot = await super().ax_snapshot(frontmost_bundle_id)
+            self.frontmost_bundle_id = "com.example.other"
+            return snapshot
+
+    backend = GuardedBackend(locked=guard == "locked", secure_input=guard == "secure_input",
+                             snapshot=AccessibilitySnapshot([{"id": "", "role": "AXTextArea", "value": "private-data"}]))
+    async with _computer_registry(tmp_path, backend=backend) as registry:
+        if guard == "not_allowed":
+            registry.computer_config = ComputerUseConfig(enabled=True)
+        result = await registry.execute(ToolCall("obs", "computer", {"action": "observe"}))
+    assert result["isError"] is True
+    assert "private-data" not in json.dumps(result)
+    assert not any(op[0] == "screenshot" for op in backend.actions)
+    if guard in {"not_allowed", "secure_input", "locked"}:
+        assert backend.actions == [("state",)]

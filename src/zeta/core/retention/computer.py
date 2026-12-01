@@ -1,4 +1,4 @@
-"""Keep native-computer screenshots live without leaking them into history."""
+"""Keep native-computer screenshots live and AX observation text out of history by default."""
 
 from __future__ import annotations
 
@@ -49,9 +49,12 @@ def _without_images(result: ToolResult) -> ToolResult:
     computer = dict(structured["computer"])
     computer["screenshot"] = _image_stub(images[-1])
     structured["computer"] = computer
+    # The AX text can reveal the same desktop data as the image.
+    observation = computer.get("action") == "observe"
     return replace(
         result,
-        content_blocks=[block for block in blocks if block.get("type") != "image"],
+        content="Desktop observation omitted." if observation else result.content,
+        content_blocks=None if observation else [block for block in blocks if block.get("type") != "image"],
         structured_content=structured,
     )
 

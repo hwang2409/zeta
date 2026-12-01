@@ -14,6 +14,7 @@ from ...protocol.types import StructuredToolResult
 from .._results import text_block
 from ..registry import ToolRegistry
 from .backend import Button, ComputerBackend, ComputerError, Modifiers, ScreenState
+from .observation import describe_snapshot
 from .projection import KILL_SHORTCUT, KILL_SWITCH_WARNING
 from .scaling import (
     OutOfBounds,
@@ -98,8 +99,12 @@ async def _guard(registry: ToolRegistry, backend: ComputerBackend) -> ScreenStat
     return state
 
 
-async def _capture_frame(registry: ToolRegistry, backend: ComputerBackend, display: int | None) -> _Handled:
+async def _capture_frame(
+    registry: ToolRegistry, backend: ComputerBackend, display: int | None, *, expected_bundle: str | None = None,
+) -> _Handled:
     frame = await backend.screenshot(display)
+    if expected_bundle is not None:
+        await _guard_observation_app(registry, backend, expected_bundle)
     cap = downscale_cap(frame.width, frame.height)
     existing = registry.image_policy.max_dimension
     policy = replace(registry.image_policy, max_dimension=cap if existing is None else min(cap, existing))
@@ -116,6 +121,26 @@ async def _capture_frame(registry: ToolRegistry, backend: ComputerBackend, displ
 
 async def _screenshot(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any]) -> _Handled:
     return await _capture_frame(registry, backend, args.get("display"))
+
+
+async def _guard_observation_app(registry: ToolRegistry, backend: ComputerBackend, expected_bundle: str) -> None:
+    if (await _guard(registry, backend)).frontmost_bundle_id != expected_bundle:
+        raise ComputerError("not_permitted", "frontmost app changed; observe again")
+
+
+async def _observe(registry: ToolRegistry, backend: ComputerBackend, args: dict[str, Any]) -> _Handled:
+    bundle = (await _guard(registry, backend)).frontmost_bundle_id
+    if not bundle:
+        raise _BadAction("no frontmost app to observe; use screenshot for pixels only")
+    snapshot = await backend.ax_snapshot(bundle)
+    await _guard_observation_app(registry, backend, bundle)
+    frame = await _capture_frame(registry, backend, args.get("display"), expected_bundle=bundle)
+    geometry = registry.computer_geometry
+    assert geometry is not None and frame.content is not None
+    # Keep the snapshot within the registry budget so it never spills to disk.
+    budget = max(0, registry.max_output_chars - len(frame.content[0]["text"]))
+    text, count, partial = describe_snapshot(snapshot, geometry, text_budget=budget)
+    return _Handled([*frame.content, text_block(text)], {"computer": {"ax_elements": count, "ax_partial": partial}}, screenshot=True)
 
 
 def _click(button: Button, count: int) -> _ActionHandler:
@@ -234,6 +259,7 @@ async def _wait(registry: ToolRegistry, backend: ComputerBackend, args: dict[str
 
 _ACTION_HANDLERS: dict[str, _ActionSpec] = {
     "screenshot": _ActionSpec(_screenshot),
+    "observe": _ActionSpec(_observe),
     "left_click": _ActionSpec(_click("left", 1), followup_capture=True),
     "right_click": _ActionSpec(_click("right", 1), followup_capture=True),
     "middle_click": _ActionSpec(_click("middle", 1), followup_capture=True),
@@ -275,7 +301,9 @@ def _result(
         computer["kill_switch_unavailable"] = True
     structured_content: dict[str, Any] = {"computer": computer}
     if structured:
-        structured_content.update(structured)
+        computer = structured.get("computer", {})
+        structured_content.update({key: value for key, value in structured.items() if key != "computer"})
+        structured_content["computer"].update(computer)
     return {"content": content or [], "isError": error, "structuredContent": structured_content}
 
 
@@ -365,4 +393,4 @@ async def _computer(registry: ToolRegistry, arguments: dict[str, Any]) -> Struct
 def register(registry: ToolRegistry) -> None:
     if not registry.computer_enabled:
         return
-    registry.register_session_tool("computer", _computer, binding="loop", approval_subject="action", description="Control the native desktop: capture a screenshot, move/click the mouse, type, press keys, drag, and scroll. Actions that change the screen return a fresh screenshot.", parameters={"type": "object", "properties": {"action": {"type": "string", "enum": list(_ACTION_HANDLERS)}, "coordinate": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}, "start_coordinate": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}, "path": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}, "minItems": 1}, "text": {"type": "string"}, "modifiers": {"type": "array", "items": {"type": "string"}}, "repeat": {"type": "integer", "minimum": 1, "maximum": 100}, "hold": {"type": "boolean"}, "release": {"type": "boolean"}, "duration": {"type": "number", "minimum": 0, "maximum": 10}, "scroll_direction": {"type": "string", "enum": list(_SCROLL_UNIT)}, "scroll_amount": {"type": "integer", "minimum": 1}, "display": {"type": "integer", "minimum": 0}}, "required": ["action"], "additionalProperties": False}, validation_error_result=_validation_error_result)
+    registry.register_session_tool("computer", _computer, binding="loop", approval_subject="action", description="Control the desktop. Use observe for a screenshot plus accessibility text, or screenshot for pixels only. Click, type, press keys, drag, or scroll; input returns a fresh screenshot.", parameters={"type": "object", "properties": {"action": {"type": "string", "enum": list(_ACTION_HANDLERS)}, "coordinate": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}, "start_coordinate": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}, "path": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}, "minItems": 1}, "text": {"type": "string"}, "modifiers": {"type": "array", "items": {"type": "string"}}, "repeat": {"type": "integer", "minimum": 1, "maximum": 100}, "hold": {"type": "boolean"}, "release": {"type": "boolean"}, "duration": {"type": "number", "minimum": 0, "maximum": 10}, "scroll_direction": {"type": "string", "enum": list(_SCROLL_UNIT)}, "scroll_amount": {"type": "integer", "minimum": 1}, "display": {"type": "integer", "minimum": 0}}, "required": ["action"], "additionalProperties": False}, validation_error_result=_validation_error_result)

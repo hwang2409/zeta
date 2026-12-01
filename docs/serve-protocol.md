@@ -2057,6 +2057,12 @@ for permission guidance or a helper failure, and `warning` instead of
 `kill_switch` when the helper cannot confirm that the keyboard shortcut is available.
 `tool_start` does not advertise an unverified shortcut.
 
+A successful `computer` `observe` call includes `ax_elements` (0–300) and
+`ax_partial` (boolean) in its `computer` state on `tool_end` and fidelity
+history. The count is the number of accessibility elements shown to the
+model. The live and fidelity-history computer projections do not include
+accessibility labels, values, or element IDs.
+
 ```json
 {"jsonrpc":"2.0","method":"event","params":{"event":"tool_start","session_id":"abc123","tool_call":{"id":"tool-call-1","name":"read","arguments":{"path":"README.md"}},"data":{}}}
 ```

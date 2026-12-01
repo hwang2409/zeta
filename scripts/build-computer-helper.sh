@@ -15,7 +15,7 @@ mkdir -p "$out"
 # to a stable identity rather than the mutable python path.
 swiftc -O \
 	-o "$bin" \
-	"$src/main.swift" "$src/EvalWindow.swift" "$src/WindowIdentity.swift" \
+	"$src/main.swift" "$src/EvalWindow.swift" "$src/WindowIdentity.swift" "$src/AccessibilitySnapshot.swift" \
 	-framework ScreenCaptureKit \
 	-framework AppKit \
 	-framework Carbon \

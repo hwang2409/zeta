@@ -21,7 +21,14 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from ...config.settings import ComputerUseConfig
-from .backend import Button, ComputerError, Modifiers, ScreenFrame, ScreenState
+from .backend import (
+    AccessibilitySnapshot,
+    Button,
+    ComputerError,
+    Modifiers,
+    ScreenFrame,
+    ScreenState,
+)
 from .helper_client import HelperClient, HelperError, HelperProtocolError, HelperTimeout
 
 # default build output of scripts/build-computer-helper.sh, used when the env var is unset.
@@ -159,6 +166,10 @@ class MacBackend:
             origin_x=int(reply["origin_x"]),
             origin_y=int(reply["origin_y"]),
         )
+
+    async def ax_snapshot(self, frontmost_bundle_id: str) -> AccessibilitySnapshot:
+        reply = await self._call("ax_snapshot", frontmost_bundle_id=frontmost_bundle_id)
+        return AccessibilitySnapshot(reply["nodes"], reply["partial"], reply["has_window"])
 
     async def move(self, x: int, y: int) -> None:
         await self._call("move", x=x, y=y)

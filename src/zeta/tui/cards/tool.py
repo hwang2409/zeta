@@ -133,6 +133,9 @@ def computer_tool_card(event: StreamEvent, running: bool) -> RenderableType:
         parts.extend((action, control))
         if result is not None and result.is_error:
             parts.append("error")
+    if "ax_elements" in state:
+        label = f"AX: {state['ax_elements']} elements"
+        parts.append(f"{label} (partial)" if state.get("ax_partial") else label)
     shortcut = state.get("kill_switch")
     if shortcut:
         parts.append(f"kill {shortcut}")

@@ -692,6 +692,8 @@ func handle(_ op: String, _ req: [String: Any]) throws -> [String: Any] {
             "png_b64": cap.pngBase64, "width": cap.width, "height": cap.height,
             "scale": cap.scale, "origin_x": cap.originX, "origin_y": cap.originY,
         ]
+    case "ax_snapshot":
+        return try accessibilitySnapshot(req)
     case "move":
         try guardInput()
         try moveMouse(try pointArg(req))
@@ -997,6 +999,10 @@ func selfTestLifecycle() {
 }
 
 func selfTestConfinement() throws {
+    do {
+        try evalWindow.allow("ax_snapshot", [:])
+        throw HelperError.internalError("unscoped AX reads allowed in confinement")
+    } catch HelperError.actionRefused(_) {}
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: folder) }
@@ -1210,6 +1216,10 @@ if CommandLine.arguments.contains("--selftest-lifecycle") {
 }
 if CommandLine.arguments.contains("--selftest-scroll") {
     selfTestScroll()
+    exit(0)
+}
+if CommandLine.arguments.contains("--selftest-ax-snapshot") {
+    selfTestAXSnapshot()
     exit(0)
 }
 if CommandLine.arguments.contains("--selftest-confinement") {
