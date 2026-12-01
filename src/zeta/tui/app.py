@@ -45,6 +45,8 @@ from ..core.slash import (
 )
 from ..protocol.types import (
     Message,
+    StreamEvent,
+    StreamEventType,
 )
 from ..runtime.foreground_events import ForegroundEventPublisher
 from ..runtime.loop import AgentLoop
@@ -298,6 +300,7 @@ class TUIApp(
         self._finder_return: tuple[bool, Any, tuple[str, ...]] | None = None
         self._history_marker_tasks: set[asyncio.Task[None]] = set()
         self._rendering_history = False
+        self._parked_root_rows: list[tuple[RenderableType, str | None, bool]] = []
         self._live_sequence = 0
         self._live_entry_id: str | None = None
         self._live_unit_ordinal = 0
@@ -1259,6 +1262,29 @@ class TUIApp(
                 self.console.print(
                     Padding(renderable, (0, CONTENT_MARGIN, 0, CONTENT_MARGIN))
                 )
+
+    def _print_root_event_row(
+        self,
+        renderable: RenderableType | None,
+        event: StreamEvent,
+        *,
+        blank_before: bool = False,
+    ) -> None:
+        if renderable is None:
+            return
+        if self._agent_navigation.child_view_active:
+            notification_id = (
+                event.data.get("notification_id")
+                if event.type is StreamEventType.AGENT_NOTIFICATION
+                else None
+            )
+            self._parked_root_rows.append((
+                renderable,
+                notification_id if isinstance(notification_id, str) else None,
+                blank_before,
+            ))
+            return
+        self._print_unit(renderable, blank_before=blank_before)
 
     def _print_unit(
         self, renderable: RenderableType | None, *, blank_before: bool = False

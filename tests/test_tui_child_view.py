@@ -11,7 +11,7 @@ from pathlib import Path
 from time import perf_counter
 
 import pytest
-from prompt_toolkit.application import create_app_session
+from prompt_toolkit.application import create_app_session, set_app
 from prompt_toolkit.data_structures import Size
 from prompt_toolkit.enums import EditingMode
 from prompt_toolkit.input import create_pipe_input
@@ -37,6 +37,7 @@ from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
     Message,
     MessageRole,
+    StreamEvent,
     StreamEventType,
     TextContent,
     ToolCall,
@@ -418,6 +419,53 @@ async def test_root_follows_latest_tail_after_child_view(tmp_path: Path) -> None
             finally:
                 app.request_exit()
                 await await_or_fail(run_task, what="root tail regression TUI shutdown")
+
+
+@pytest.mark.asyncio
+async def test_root_background_rows_arrive_in_order_after_child_view(
+    tmp_path: Path,
+) -> None:
+    fixture = await asyncio.to_thread(generate_child_view_home, tmp_path)
+    with await asyncio.to_thread(
+        ConversationStore, fixture.home / "sessions", session_id=fixture.session_id
+    ) as store:
+        loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty())
+        app = TUIApp(loop, provider="codex", model="offline", resumed=True, zeta_home=fixture.home)
+        output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=120), enable_cpr=False)
+        with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
+            session = app._make_session()
+            run_task = asyncio.create_task(app.run(session))
+            try:
+                await _wait_until(
+                    lambda: session.app.is_running and app.interaction_ready(), what="ready TUI"
+                )
+                await _enter_child(app, pipe)
+                rows = ["root-B5-first", "root-B5-second", "root-B5-third"]
+                with set_app(session.app):
+                    loop._publish_background_event(StreamEvent(
+                        StreamEventType.CONFIG_CHANGED, data={"message": rows[0]},
+                    ))
+                    delta = await store.commit_async(AppendConversationRows((
+                        ConversationRow("notification", {
+                            "origin": "notification", "kind": "task_exited", "task_id": "b5",
+                            "headline": rows[1], "exit_code": 0, "output_tail": "",
+                        }),
+                    )), store.conversation_generation)
+                    notice = delta.committed_entries[-1]
+                    loop._publish_background_event(StreamEvent(
+                        StreamEventType.AGENT_NOTIFICATION,
+                        data={"notification_id": notice.id, **notice.data}, row_seq=notice.seq,
+                    ))
+                    loop._publish_background_event(StreamEvent(
+                        StreamEventType.CONFIG_CHANGED, data={"message": rows[2]},
+                    ))
+                await _return_to_root(app, pipe)
+                drawn_rows = re.findall(r"root-B5-[a-z]+", await _terminal_text(app))
+                assert drawn_rows == rows, "root background rows must appear once, in arrival order"
+            finally:
+                with set_app(session.app):
+                    app.request_exit()
+                await await_or_fail(run_task, what="root background row regression TUI shutdown")
 
 
 @pytest.mark.skipif(
