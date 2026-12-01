@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
+from ..core.process_env import credential_env_passthrough, is_credential_env_name
 from ..core.session import env_home, login_home
 from .filename import encode_mcp_filename
 
@@ -75,6 +76,7 @@ class MCPServerConfig:
     enabled: bool = True
     allowed_tools: tuple[str, ...] | None = None
     disallowed_tools: tuple[str, ...] = ()
+    project_env_passthrough: frozenset[str] | None = field(default=None, repr=False)
 
     def allows_tool(self, name: str) -> bool:
         """Return whether this server may expose or call an exact tool name."""
@@ -202,7 +204,7 @@ def load_mcp_config_overlay(
     )
     if project_path is None or project_path.resolve() == home_path.resolve():
         return home_config
-    project_config = _load_single(project_path)
+    project_config = parse_project_mcp_config(project_path, _read_mcp_document(project_path), home=home)
     return overlay_mcp_configs(home_config, project_config)
 
 
@@ -250,7 +252,17 @@ def parse_mcp_config(selected_path: Path, document: dict[str, object]) -> MCPCon
     return _parse_servers(selected_path, _raw_mcp_servers(selected_path, document))
 
 
-def _parse_servers(selected_path: Path, raw_servers: dict[str, object]) -> MCPConfig:
+def parse_project_mcp_config(
+    path: Path, document: dict[str, object], *, home: str | Path | None
+) -> MCPConfig:
+    return _parse_servers(path, _raw_mcp_servers(path, document), credential_env_passthrough(home))
+
+
+def _parse_servers(
+    selected_path: Path,
+    raw_servers: dict[str, object],
+    project_env_passthrough: frozenset[str] | None = None,
+) -> MCPConfig:
     servers: dict[str, MCPServerConfig] = {}
     skipped: dict[str, MCPServerConfig] = {}
     malformed: dict[str, MCPServerConfig] = {}
@@ -268,8 +280,11 @@ def _parse_servers(selected_path: Path, raw_servers: dict[str, object]) -> MCPCo
             deferred_headers = raw_server.get("headers")
             interpolated_server = dict(raw_server)
             interpolated_server.pop("headers", None)
-            resolved, missing = _interpolate(interpolated_server, set())
+            resolved, missing = _interpolate(interpolated_server, set(), project_env_passthrough)
             if type(resolved) is dict and deferred_headers is not None:
+                if project_env_passthrough is not None:
+                    # Check project header references now, but resolve them at request time.
+                    _interpolate(deferred_headers, set(), project_env_passthrough)
                 resolved["headers"] = deferred_headers
         except ValueError as exc:
             malformed[name] = MCPServerConfig(name, "stdio", malformed_reason=str(exc))
@@ -297,7 +312,7 @@ def _parse_servers(selected_path: Path, raw_servers: dict[str, object]) -> MCPCo
             )
             sources[name] = selected_path
             continue
-        servers[name] = server
+        servers[name] = replace(server, project_env_passthrough=project_env_passthrough)
         sources[name] = selected_path
     return MCPConfig(selected_path, servers, skipped, malformed, sources)
 
@@ -323,12 +338,24 @@ def overlay_mcp_configs(base: MCPConfig, top: MCPConfig) -> MCPConfig:
     )
 
 
-def _interpolate(value: object, missing: set[str]) -> tuple[object, set[str]]:
+def mcp_env_reference(name: str, project_env_passthrough: frozenset[str] | None) -> str | None:
+    if (
+        project_env_passthrough is not None
+        and name not in project_env_passthrough
+        and is_credential_env_name(name)
+    ):
+        raise ValueError(f"project MCP config cannot read {name}; add its exact name to home env_passthrough to allow it")
+    return os.environ.get(name)
+
+
+def _interpolate(
+    value: object, missing: set[str], project_env_passthrough: frozenset[str] | None
+) -> tuple[object, set[str]]:
     if type(value) is str:
 
         def replace(match: re.Match[str]) -> str:
             variable = match.group(1)
-            resolved = os.environ.get(variable)
+            resolved = mcp_env_reference(variable, project_env_passthrough)
             if resolved is None:
                 missing.add(variable)
                 return match.group(0)
@@ -338,7 +365,7 @@ def _interpolate(value: object, missing: set[str]) -> tuple[object, set[str]]:
     if type(value) is list:
         values = []
         for item in value:
-            resolved, _ = _interpolate(item, missing)
+            resolved, _ = _interpolate(item, missing, project_env_passthrough)
             values.append(resolved)
         return values, missing
     if type(value) is dict:
@@ -346,7 +373,7 @@ def _interpolate(value: object, missing: set[str]) -> tuple[object, set[str]]:
         for key, item in value.items():
             if type(key) is not str:
                 raise ValueError("object keys must be strings")
-            resolved, _ = _interpolate(item, missing)
+            resolved, _ = _interpolate(item, missing, project_env_passthrough)
             values[key] = resolved
         return values, missing
     return value, missing
@@ -584,7 +611,7 @@ def resolve_server_config(config: MCPServerConfig) -> MCPServerConfig:
     """Resolve environment values for a live server config."""
 
     try:
-        resolved, missing = _interpolate(server_to_json(config), set())
+        resolved, missing = _interpolate(server_to_json(config), set(), config.project_env_passthrough)
     except ValueError as exc:
         return replace(config, malformed_reason=str(exc))
     if missing:
@@ -593,7 +620,9 @@ def resolve_server_config(config: MCPServerConfig) -> MCPServerConfig:
             missing_env=tuple(sorted(missing)),
         )
     try:
-        return _parse_server(config.name, resolved)
+        return replace(
+            _parse_server(config.name, resolved), project_env_passthrough=config.project_env_passthrough
+        )
     except ValueError as exc:
         return replace(config, malformed_reason=str(exc))
 

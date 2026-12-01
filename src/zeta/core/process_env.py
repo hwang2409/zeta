@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import tempfile
 from collections.abc import Mapping
+from pathlib import Path
 
 # These names cover the sensitive-name basket used by auth redaction, plus
 # credentials that commonly appear in a developer environment.
@@ -71,25 +72,32 @@ def _normalize_env_name(name: str) -> str:
 _DENIED_ENV_NAMES = frozenset(_normalize_env_name(name) for name in CREDENTIAL_ENV_NAMES)
 
 
-def subprocess_env(overrides: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Read home settings and return a scrubbed parent env with explicit overrides."""
+def is_credential_env_name(name: str) -> bool:
+    return _normalize_env_name(name) in _DENIED_ENV_NAMES or name.upper().endswith(
+        ("_TOKEN", "_KEY", "_SECRET")
+    )
 
+
+def credential_env_passthrough(home: str | Path | None = None) -> frozenset[str]:
     from ..config.settings import SettingsError, load_settings
     from .session import env_home
 
     try:
-        passthrough = frozenset(load_settings(home=env_home()).settings.env_passthrough)
+        settings = load_settings(home=home if home is not None else env_home()).settings
     except SettingsError:
         # A broken settings edit cannot turn off scrubbing for a running session.
-        passthrough = frozenset()
+        return frozenset()
+    return frozenset(settings.env_passthrough)
 
+
+def subprocess_env(overrides: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Read home settings and return a scrubbed parent env with explicit overrides."""
+
+    passthrough = credential_env_passthrough()
     environment = {
         name: value
         for name, value in os.environ.items()
-        if name in passthrough or (
-            _normalize_env_name(name) not in _DENIED_ENV_NAMES
-            and not name.upper().endswith(("_TOKEN", "_KEY", "_SECRET"))
-        )
+        if name in passthrough or not is_credential_env_name(name)
     }
     # Child processes launched by tools are distinguishable from direct user
     # commands. This blocks accidental model authorization through the shell.

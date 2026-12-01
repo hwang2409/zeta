@@ -11,6 +11,8 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from ..core.process_env import subprocess_env
+
 MAX_QUEUE = 256
 
 
@@ -86,6 +88,7 @@ class RemoteTransport:
                 *(["-p", str(self.port)] if self.port else []), "--", self.host, command,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                env=await asyncio.to_thread(subprocess_env),
                 start_new_session=True,
             )
         except OSError as exc:
