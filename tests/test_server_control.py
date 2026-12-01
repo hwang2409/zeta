@@ -49,6 +49,7 @@ from zeta.server.connections import ConnectionRegistry
 from zeta.server.control import ServeControl
 from zeta.server.protocol import EventDescriptor, FrameCodec
 from zeta.server.server import _Client
+from zeta.server.session_controllers import SessionControllers
 from zeta.skills import SkillCatalog
 
 pytest_plugins = ("tests.support.socket_fixtures",)
@@ -128,6 +129,65 @@ class _ControllerConnection:
         pass
 
 
+@pytest.mark.asyncio
+async def test_background_event_task_failure_is_logged_once(tmp_path, monkeypatch, caplog) -> None:
+    server = ZetaServer(home=tmp_path, provider="codex")
+    record = server.controllers.attached()
+    failure = RuntimeError("child event publication failed")
+    raised = asyncio.Event()
+
+    async def fail(*args, **kwargs):
+        raised.set()
+        raise failure
+
+    # test-contract: seam inject a failure inside the scheduled child event.
+    monkeypatch.setattr(record.control, "_event", fail)
+    try:
+        record.control._publish_background_event("session", StreamEvent(StreamEventType.AGENT_END))
+        await await_or_fail(raised.wait(), what="raise in the child event task")
+    finally:
+        await await_or_fail(server.close(), what="close serve")
+
+    logged = [entry for entry in caplog.records if entry.exc_info and entry.exc_info[1] is failure]
+    assert len([entry for entry in logged if entry.name.startswith("zeta.server.")]) == 1
+    assert len(logged) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["child", "memory"])
+async def test_controller_close_settles_blocked_event_task(tmp_path, monkeypatch, source) -> None:
+    server = ZetaServer(home=tmp_path, provider="codex")
+    record = server.controllers.attached()
+    control = record.control
+    started = asyncio.get_running_loop().create_future()
+    release = asyncio.Event()
+
+    async def block(*args, **kwargs):
+        started.set_result(asyncio.current_task())
+        await asyncio.wait_for(release.wait(), TIMEOUT)
+
+    task = None
+    try:
+        if source == "child":
+            # test-contract: seam hold the child publisher without a stalled transport.
+            monkeypatch.setattr(control, "_event", block)
+            control._publish_background_event("session", StreamEvent(StreamEventType.AGENT_END))
+        else:
+            # test-contract: seam hold the memory publisher without a stalled transport.
+            monkeypatch.setattr(control, "_notify", block)
+            with monkeypatch.context() as patch:
+                patch.setattr(server, "connections", object())
+                control._publish_memory_notice("session", "updated")
+        task = await await_or_fail(started, what="start the event task")
+        await await_or_fail(server.controllers.retire(record), what="retire with an event blocked")
+        assert task.done(), f"{source} event task outlived controller close"
+    finally:
+        release.set()
+        if task is not None and not task.cancelled():
+            await await_or_fail(task, what="clean up the event task")
+        await await_or_fail(server.close(), what="close serve")
+
+
 def _frame(connection: _ControllerConnection, label: str) -> bytes:
     return connection.codec.notification(
         EventDescriptor.ASSISTANT_DELTA, "session", delta=label
@@ -143,9 +203,8 @@ async def test_memory_updated_during_pre_hello_claim_is_delivered_after_hello() 
         connection, "controller", "1.2", frozenset({"memory_updated"})
     )
     control = object.__new__(ServeControl)
-    control.server = SimpleNamespace(
-        connections=registry, controllers=SimpleNamespace(is_closing=lambda _control: False)
-    )
+    control.runtime = SimpleNamespace(opened=None)
+    control.server = SimpleNamespace(connections=registry, controllers=SessionControllers(control))
     control._notify = lambda event, session_id=None, **fields: (
         registry.publish_session(connection, event, session_id, wait_for_write=True, **fields).delivered()
     )

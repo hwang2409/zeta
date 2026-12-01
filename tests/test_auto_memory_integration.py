@@ -38,6 +38,7 @@ from zeta.runtime.composition import RuntimeComposition, compose_runtime
 from zeta.server.connections import ConnectionRegistry
 from zeta.server.control import ServeControl
 from zeta.server.protocol import EventDescriptor, FrameCodec
+from zeta.server.session_controllers import SessionControllers
 from zeta.skills import SkillCatalog
 from zeta.skills.agent_catalog import AgentCatalog
 from zeta.transcript_search.index import TranscriptIndex
@@ -362,10 +363,11 @@ async def test_login_required_notice_is_delivered_to_serve_client(
 ) -> None:
     composition, memory_backend = await _login_required_composition(tmp_path)
     control = object.__new__(ServeControl)
+    control.runtime = SimpleNamespace(opened=composition.opened)
     controller = SimpleNamespace(features=frozenset({"memory_updated"}))
     control.server = SimpleNamespace(
         connections=SimpleNamespace(controller_metadata=lambda: controller),
-        controllers=SimpleNamespace(is_closing=lambda _control: False),
+        controllers=SessionControllers(control),
     )
     events: list[tuple[str, str | None, dict[str, object]]] = []
 
@@ -429,9 +431,8 @@ async def test_serve_memory_event_requires_negotiated_feature() -> None:
         registry.register(connection)
         registry.negotiate_role(connection, "controller", "1.2", features)
         control = object.__new__(ServeControl)
-        control.server = SimpleNamespace(
-            connections=registry, controllers=SimpleNamespace(is_closing=lambda _control: False)
-        )
+        control.runtime = SimpleNamespace(opened=None)
+        control.server = SimpleNamespace(connections=registry, controllers=SessionControllers(control))
         control._notify = lambda event, session_id=None, **fields: (
             registry.publish_session(connection, event, session_id, wait_for_write=True, **fields).delivered()
         )

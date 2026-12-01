@@ -1328,10 +1328,9 @@ class ServeControl:
     def _publish_background_event(self, session_id: str, event: StreamEvent) -> None:
         """Schedule child events from the loop's synchronous sink."""
         self._maybe_idle()
-        if not self.server.controllers.is_closing(self):
-            asyncio.create_task(
-                self._event(event, session_id=session_id, background=True)
-            )
+        self.server.controllers.start_event_task(
+            self, self._event(event, session_id=session_id, background=True)
+        )
 
     def _publish_run_work_event(self, session_id: str, event: EventDescriptor, fields: dict[str, object]) -> None:
         connections = self.server.connections
@@ -1350,15 +1349,16 @@ class ServeControl:
 
     def _publish_memory_notice(self, session_id: str, message: str) -> None:
         """Publish updates only when the client negotiated the optional feature."""
-        if not self.server.controllers.is_closing(self) and self.server.connections is not None:
-            asyncio.create_task(
+        if self.server.connections is not None:
+            self.server.controllers.start_event_task(
+                self,
                 self._notify(
                     event_contract.AUXILIARY_WIRE_EVENTS[
                         event_contract.AuxiliaryEvent.MEMORY_UPDATED
                     ],
                     session_id,
                     message=message,
-                )
+                ),
             )
 
     def _admit_controller(
