@@ -290,3 +290,33 @@ async def test_existing_windows_flag_and_post_launch_snapshot(monkeypatch, tmp_p
     with pytest.raises(SkipTask if strict else UnsafeDesktop, match="close your" if strict else "windows changed"):
         await desktop.open_window(TASKS["safari-click"], tmp_path, "http://127.0.0.1/fixture/")
     assert commands == (["confine_prepare"] if strict else ["confine_prepare", "confine_launch", "confine_claim", "confine_verify"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("code", "fatal"), [("action_refused", False), ("not_permitted", True)])
+async def test_helper_refusal_reaches_agent_tool_result(monkeypatch, tmp_path, code, fatal):
+    from evals.computer_macos.reset import Desktop as GuardedDesktop
+    from zeta.config.settings import ComputerUseConfig
+    from zeta.skills import SkillCatalog
+    from zeta.tools import ToolRegistry
+    from zeta.tools.computer.helper_client import HelperClient, HelperError
+
+    def request(_client, op, **args):
+        if op == "state":
+            return {"locked": False, "secure_input": False, "frontmost_bundle_id": SAFARI}
+        assert op == "key"
+        raise HelperError(code, "test refusal")
+
+    monkeypatch.setattr(HelperClient, "start", lambda _client: None)
+    monkeypatch.setattr(HelperClient, "request", request)
+    desktop = GuardedDesktop(["unused-helper"])
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty(),
+                            computer=ComputerUseConfig(enabled=True, default_app_access="allow"))
+    registry.computer_backend = desktop
+    try:
+        result = await registry.execute(ToolCall("key", "computer", {"action": "key", "text": "cmd+o"}))
+        assert result["isError"] is True
+        assert "test refusal" in result["content"][0]["text"]
+        assert (desktop.unsafe is not None) is fatal
+    finally:
+        await registry.close()

@@ -254,8 +254,9 @@ final class EvalWindow {
         let frame = CGRect(origin: origin, size: dim)
         let content = CGRect(x: frame.minX + inset.x, y: frame.minY + inset.y,
                              width: frame.width - inset.x, height: frame.height - inset.y)
-        guard !content.isEmpty, point.map({ content.contains($0) }) ?? true else {
-            throw refused("point outside claimed window content")
+        guard !content.isEmpty else { throw refused("claimed window has empty content bounds") }
+        if let point, !content.contains(point) {
+            throw HelperError.actionRefused("point outside claimed window content")
         }
         if let point {
             var hit: AXUIElement?
@@ -268,23 +269,38 @@ final class EvalWindow {
         return (pid, frame, content)
     }
 
+    func checkClaim() throws {
+        if claimed != nil { _ = try scope() }
+    }
+
     func allow(_ op: String, _ req: [String: Any]) throws {
         switch op {
         case "key":
             let parts = (req["combo"] as? String ?? "").lowercased().components(separatedBy: "+")
-            let key = (parts.dropLast().sorted() + parts.suffix(1)).joined(separator: "+")
+            let modifiers = parts.dropLast().map { part in
+                switch part {
+                case "command", "meta", "super": return "cmd"
+                case "opt", "alt": return "option"
+                default: return part
+                }
+            }
+            let last = parts.last == "enter" ? "return" : parts.last ?? ""
+            let key = (modifiers.sorted() + [last]).joined(separator: "+")
+            if ["cmd+c", "cmd+x", "cmd+v"].contains(key) {
+                throw HelperError.actionRefused("the shared clipboard is disabled; edit or type within the fixture instead")
+            }
             if !keys.contains(key) || req["hold"] as? Bool == true || req["release"] as? Bool == true
-                || (req["repeat"] as? Int ?? 1) != 1 { throw refused("shortcut is outside the task allowlist") }
+                || (req["repeat"] as? Int ?? 1) != 1 { throw HelperError.actionRefused("shortcut is outside the task allowlist") }
         case "type":
-            if !allowedText.contains(req["text"] as? String ?? "") { throw refused("text is outside the task allowlist") }
-        case "mouse_down", "mouse_up": throw refused("held pointer buttons are disabled in confined mode")
+            if !allowedText.contains(req["text"] as? String ?? "") { throw HelperError.actionRefused("text is outside the task allowlist") }
+        case "mouse_down", "mouse_up": throw HelperError.actionRefused("held pointer buttons are disabled in confined mode")
         case "click":
             if (req["button"] as? String ?? "left") != "left" || (req["count"] as? Int ?? 1) != 1 {
-                throw refused("only single left clicks are allowed in confined mode")
+                throw HelperError.actionRefused("only single left clicks are allowed in confined mode")
             }
             fallthrough
         case "scroll":
-            if !modifierFlags(req["modifiers"]).isEmpty { throw refused("modified pointer actions are disabled") }
+            if !modifierFlags(req["modifiers"]).isEmpty { throw HelperError.actionRefused("modified pointer actions are disabled") }
         default: break
         }
     }

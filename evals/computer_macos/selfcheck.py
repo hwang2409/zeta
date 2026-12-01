@@ -18,7 +18,7 @@ async def _refused(backend: Desktop, op: str, message: str, **args) -> None:
     try:
         await MacBackend._call(backend, op, **args)
     except ComputerError as exc:
-        if exc.code == "not_permitted" and message in exc.message:
+        if exc.code in {"not_permitted", "action_refused"} and message in exc.message:
             print(f"{op}: refused ({exc.message})", flush=True)
             return
         raise

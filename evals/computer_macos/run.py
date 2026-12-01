@@ -127,6 +127,8 @@ async def agent_run(provider, backend, workspace: Path, home: Path, prompt: str,
                     raise RuntimeError(event.error.message if event.error else "agent error")
     finally:
         row["actions"] = dict(actions)
+        if shortcuts := getattr(backend, "refused_shortcuts", None):
+            row["refused_shortcuts"] = list(shortcuts)
 
 
 async def _bounded(tasks, force_stop, *, deadline=None) -> tuple[list[str], bool]:

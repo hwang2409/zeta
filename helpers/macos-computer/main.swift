@@ -21,6 +21,7 @@ enum HelperError: Error {
     case notPermitted(String)
     case killed
     case badRequest(String)
+    case actionRefused(String)
     case internalError(String)
 
     var code: String {
@@ -30,6 +31,7 @@ enum HelperError: Error {
         case .notPermitted: return "not_permitted"
         case .killed: return "killed"
         case .badRequest: return "bad_request"
+        case .actionRefused: return "action_refused"
         case .internalError: return "internal"
         }
     }
@@ -40,7 +42,7 @@ enum HelperError: Error {
         case .secureInput: return "secure input is enabled"
         case .notPermitted(let m): return m
         case .killed: return "kill switch engaged; restart the helper"
-        case .badRequest(let m): return m
+        case .badRequest(let m), .actionRefused(let m): return m
         case .internalError(let m): return m
         }
     }
@@ -555,6 +557,7 @@ func handle(_ op: String, _ req: [String: Any]) throws -> [String: Any] {
             "kill_switch": killSwitchInstalled,
         ]
     case "state":
+        if evalWindow.enabled { try evalWindow.checkClaim() }
         return [
             "locked": screenIsLocked(),
             "secure_input": secureInputEnabled() || securityPromptFrontmost(),

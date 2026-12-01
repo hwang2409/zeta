@@ -24,7 +24,9 @@ _NAV = {"tab", "shift+tab", "escape", "left", "right", "up", "down", "pageup", "
 _KEYS = {
     SAFARI: _NAV | {"return", "space", "backspace"},
     FINDER: _NAV | {"return", "backspace", "cmd+shift+n"},
-    TEXTEDIT: _NAV | {"return", "backspace", "cmd+a", "cmd+s"},
+    TEXTEDIT: _NAV | {"return", "delete", "backspace", "forwarddelete", "cmd+a", "cmd+s", "cmd+z", "cmd+shift+z"}
+    | {f"{modifier}+{arrow}" for modifier in ("shift", "cmd", "cmd+shift", "option", "option+shift")
+       for arrow in ("left", "right", "up", "down")},
 }
 _INSET = {SAFARI: [0, 115], FINDER: [182, 85], TEXTEDIT: [0, 35]}
 _SYSTEM_DIALOGS = {
@@ -41,6 +43,7 @@ class Desktop(MacBackend):
 
     def __init__(self, argv: list[str], *, require_no_windows: bool = False):
         self.require_no_windows = require_no_windows
+        self.refused_shortcuts: list[str] = []
         super().__init__([*argv, "--confine-to-window"], preserve_on_cancel=True)
 
     async def _call(self, op: str, **args: object) -> dict:
@@ -49,7 +52,9 @@ class Desktop(MacBackend):
         try:
             return await super()._call(op, **args)
         except ComputerError as exc:
-            if exc.code != "bad_request":
+            if exc.code == "action_refused" and op == "key":
+                self.refused_shortcuts.append(str(args.get("combo", ""))[:80])
+            if exc.code not in {"bad_request", "action_refused"}:
                 self.unsafe = UnsafeDesktop(f"helper refused {op} ({exc.code}): {exc.message}")
                 raise self.unsafe from exc
             raise
@@ -79,6 +84,7 @@ class Desktop(MacBackend):
             marker, target = task.document, str(folder / task.document)
         else:
             marker, target = folder.name, str(folder)
+        self.refused_shortcuts.clear()
         prepared = await self._call(
             "confine_prepare", bundle=task.app, marker=marker,
             document_root=str(folder / task.document) if task.document else "",
