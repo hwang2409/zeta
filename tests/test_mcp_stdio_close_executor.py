@@ -113,7 +113,9 @@ def _track_stderr_logs(monkeypatch: pytest.MonkeyPatch) -> tuple[list[tuple[int,
         closed.append((directory_fd, lock_fd))
         real_close_fds(directory_fd, lock_fd)
 
+    # test-contract: seam the stderr log fds are the resource a discarded connect must not leak.
     monkeypatch.setattr(RotatingStderrLog, "_prepare", classmethod(prepare))
+    # test-contract: seam count each fd close, so a double close or a leak both fail.
     monkeypatch.setattr(stderr_log_module, "_close_fds", close_fds)
     return prepared, closed
 
