@@ -3,6 +3,7 @@ from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
+from typing import Any
 
 import pytest
 
@@ -1157,43 +1158,150 @@ async def bash_rule_registry(tmp_path: Path) -> AsyncIterator[ToolRegistry]:
         await registry.close()
 
 
+_GIT_STATUS = {"always_allow": {"bash(git status*)"}}
+_GIT_PAIR = {"always_allow": {"bash(git status*)", "bash(git diff*)"}}
+_ANY_BASH_SUBJECT = {"always_allow": {"bash(*)"}}
+_BARE_BASH = {"always_allow": {"bash"}}
+_RM_DENY = {"always_deny": {"bash(rm *)"}}
+
+
 @pytest.mark.parametrize(
-    ("arguments", "rule", "expected"),
+    ("command", "rules", "expected"),
     [
-        ({"command": "git status -s"}, "bash(git status*)", ALLOW),
-        ({"command": "git status; printf marker | cat"}, "bash(git status*)", ASK),
-        ({"command": "git status && printf marker"}, "bash(git status*)", ASK),
-        ({"command": "git status$(printf marker)"}, "bash(git status*)", ASK),
-        ({"command": "git status${MODE}"}, "bash(git status*)", ASK),
-        ({"command": "git status || printf marker"}, "bash(git status*)", ASK),
-        ({"command": "git status &"}, "bash(git status*)", ASK),
-        ({"command": "git status`printf marker`"}, "bash(git status*)", ASK),
-        ({"command": "git status <(printf marker)"}, "bash(git status*)", ASK),
-        ({"command": "git status >(cat)"}, "bash(git status*)", ASK),
-        ({"command": "git status > status.txt"}, "bash(git status*)", ASK),
-        pytest.param({"command": "git status\t-s"}, "bash(git status*)", ALLOW, id="tab"),
+        pytest.param("git status", _GIT_STATUS, ALLOW, id="simple"),
+        pytest.param("git status; git diff", _GIT_PAIR, ALLOW, id="semicolon"),
+        pytest.param("git status && git diff", _GIT_PAIR, ALLOW, id="and"),
+        pytest.param("git status || git diff", _GIT_PAIR, ALLOW, id="or"),
+        pytest.param("git status | git diff", _GIT_PAIR, ALLOW, id="pipeline"),
+        pytest.param("git status\ngit diff", _GIT_PAIR, ALLOW, id="newline"),
+        pytest.param("git status; git diff", _GIT_STATUS, ASK, id="uncovered"),
+        pytest.param("git status | rm -rf /", _GIT_STATUS | _RM_DENY, DENY, id="deny-stage"),
+        pytest.param('cd /; "/bin/rm" -rf x', _BARE_BASH | _RM_DENY, DENY,
+                     id="deny-parsed-basename"),
+        pytest.param("cd / && rm -rf x $(true)", _RM_DENY, DENY, id="deny-fallback"),
+        pytest.param("rm -rf x $(true)", _RM_DENY | {"default": ALLOW}, DENY, id="deny-yolo"),
+        pytest.param("git status | cat", _ANY_BASH_SUBJECT | {
+            "always_deny": {"bash(git status | cat)"},
+        }, DENY, id="deny-raw"),
+        pytest.param("git status && git push", {
+            "always_allow": {"bash(git *)"}, "always_ask": {"bash(git push*)"},
+        }, ASK, id="ask-stage"),
+        pytest.param('"/usr/bin/git" push', _ANY_BASH_SUBJECT | {
+            "always_ask": {"bash(git push*)"},
+        }, ASK, id="ask-parsed-basename"),
+        pytest.param('"git" status', _GIT_STATUS, ALLOW, id="quoted-executable"),
+        pytest.param("/usr/bin/git status", _GIT_STATUS, ASK, id="absolute-executable"),
+        pytest.param("./git status", _GIT_STATUS, ASK, id="relative-executable"),
+        pytest.param("./git status", {"always_allow": {"bash(./git status*)"}}, ALLOW, id="named-path"),
+        pytest.param(" \tgit status\t-s \n", _GIT_STATUS, ALLOW, id="outer-whitespace-and-tab"),
+        pytest.param('echo "a b"', {"always_allow": {"bash(echo 'a b')"}}, ALLOW, id="quoted-arg"),
+        pytest.param("echo *.txt ~", {"always_allow": {"bash(echo *)"}}, ALLOW, id="glob-tilde-args"),
+        pytest.param("true && echo ok", {"always_allow": {"bash(true)", "bash(echo ok)"}},
+                     ALLOW, id="pure-builtins"),
+        pytest.param("test -v 'a[PATH=0]'; git status", {
+            "always_allow": {"bash(test *)", "bash(git status)"},
+        }, ASK, id="test-quoted-subscript"),
+        pytest.param("test -v a[PATH=0]; git status", {
+            "always_allow": {"bash(test *)", "bash(git status)"},
+        }, ASK, id="test-unquoted-subscript"),
+        pytest.param("[ -v 'a[PATH=0]' ]; git status", {
+            "always_allow": {"bash('[[]' *)", "bash(git status)"},
+        }, ASK, id="bracket-quoted-subscript"),
+        pytest.param("[ -v a[PATH=0] ]; git status", {
+            "always_allow": {"bash('[[]' *)", "bash(git status)"},
+        }, ASK, id="bracket-unquoted-subscript"),
+        pytest.param("trap 'printf HIDDEN' EXIT; true", {
+            "always_allow": {"bash(trap *)", "bash(true)"},
+        }, ASK, id="trap-exit"),
+        pytest.param("trap 'printf HIDDEN' ERR; false", {
+            "always_allow": {"bash(trap *)", "bash(false)"},
+        }, ASK, id="trap-err"),
+        pytest.param("trap 'printf HIDDEN' EXIT; true", _BARE_BASH, ALLOW, id="trap-bare"),
+        pytest.param("trap 'printf HIDDEN' EXIT; true", {"default": ALLOW}, ALLOW, id="trap-yolo"),
+        pytest.param("hash -p /tmp/x git; git status", {
+            "always_allow": {"bash(hash *)", "bash(git status)"},
+        }, ASK, id="hash-resolution"),
+        pytest.param("declare -x PATH=/tmp:/usr/bin; git status", {
+            "always_allow": {"bash(declare *)", "bash(git status)"},
+        }, ASK, id="declare-path"),
+        pytest.param("printf -v PATH /tmp:/usr/bin; git status", {
+            "always_allow": {"bash(printf *)", "bash(git status)"},
+        }, ASK, id="printf-path"),
+        pytest.param("cd sub && ./x", {
+            "always_allow": {"bash(cd sub)", "bash(./x)"},
+        }, ASK, id="cd-resolution"),
+        pytest.param("echo $(id)", _BARE_BASH, ALLOW, id="bare-unsupported"),
+        pytest.param(None, _BARE_BASH, ALLOW, id="bare-legacy"),
+        pytest.param(None, _GIT_STATUS, ASK, id="legacy-unreadable-allow"),
+        pytest.param(None, _BARE_BASH | _RM_DENY, DENY, id="legacy-unreadable-deny"),
+        pytest.param(None, _BARE_BASH | {"always_ask": {"bash(rm *)"}}, ASK, id="legacy-unreadable-ask"),
+        pytest.param("echo $(date)", {"default": ALLOW}, ALLOW, id="yolo-unsupported"),
+        pytest.param("git status; git diff", _GIT_STATUS | {"default": ALLOW}, ALLOW,
+                     id="yolo-uncovered"),
         *[
-            pytest.param(
-                {"command": f"git status{chr(code)}-s"},
-                "bash(git status*)",
-                ASK,
-                id=f"control-{code:02x}",
-            )
-            for code in (*range(32), 127)
-            if code != 9  # tab is ordinary shell whitespace
+            pytest.param(command, _ANY_BASH_SUBJECT, ASK, id=label)
+            for label, command in [
+                ("escape", r"git\ status"),
+                ("malformed-quote", 'echo "a'),
+                ("quoted-punctuation", 'echo ";"'),
+                ("quoted-newline", 'echo "a\nb"'),
+                ("comment", "git status # comment"),
+                ("background", "git status &"),
+                ("leading-separator", "; git status"),
+                ("trailing-separator", "git status;"),
+                ("repeated-separator", "git status ;; git diff"),
+                ("empty-executable", "'' git status"),
+                ("output", "git status > out"),
+                ("append", "git status >> out"),
+                ("input", "git status < in"),
+                ("read-write", "git status <> file"),
+                ("fd", "git status 2> out"),
+                ("fd-dup", "git status 2>&1"),
+                ("heredoc", "cat <<EOF\na\nEOF"),
+                ("herestring", "cat <<< a"),
+                ("command-substitution", "echo $(id)"),
+                ("process-substitution", "cat <(printf ok)"),
+                ("backticks", "echo `id`"),
+                ("parameter-expansion", "echo ${HOME}"),
+                ("dollar-expansion", "echo $HOME"),
+                ("subshell", "(git status)"),
+                ("group", "{ git status; }"),
+                ("function-definition", "f() { git status; }"),
+                ("test-expression", "[[ x ]]"),
+                ("arithmetic-expression", "(( 1 ))"),
+                ("assignment", "FOO=x git status"),
+                ("assignment-alone", "FOO=x"),
+                ("dynamic-executable", "./g?t status"),
+                ("brace-executable", "{git,cat} status"),
+                ("tilde-executable", "~/bin/git status"),
+                ("sh-c", "sh -c 'git status'"),
+                ("bash-c", "bash -c 'git status'"),
+                ("shell-combined-option", "/bin/zsh -lc 'git status'"),
+                ("find-exec", r"find . -exec rm {} \;"),
+                *[(name, f"{name} git status") for name in (
+                    "if", "then", "else", "elif", "fi", "for", "while", "until", "case", "esac",
+                    "in", "select", "do", "done", "function", "coproc", "!", "eval", ".", "source",
+                    "sudo", "env", "command", "builtin", "exec", "nohup", "time", "xargs", "find",
+                    "alias", "unalias", "set", "shopt",
+                )],
+            ]
         ],
-        pytest.param({"command": "git status\nprintf marker"}, "bash", ALLOW, id="bare"),
-        pytest.param({"cmd": "git status | cat"}, "bash", ALLOW, id="bare-legacy"),
+        *[
+            pytest.param(f"git status{chr(code)}-s", _GIT_STATUS, ASK, id=f"control-{code:02x}")
+            for code in (*range(32), 127)
+            if code not in (9, 10)  # tab and newline have their own cases
+        ],
     ],
 )
-def test_bash_allow_rules_only_match_simple_commands(
+def test_bash_command_policy(
     bash_rule_registry: ToolRegistry,
     tmp_path: Path,
-    arguments: dict[str, object],
-    rule: str,
+    command: str | None,
+    rules: dict[str, Any],
     expected: ApprovalDecision,
 ) -> None:
-    policy = ApprovalPolicy(always_allow={rule}, default=ASK)
+    policy = ApprovalPolicy(**rules)
+    arguments = {"command": command} if command is not None else {"cmd": "git status"}
     capability = bash_rule_registry.resolve_call("bash", arguments)
 
     assert (
@@ -1202,30 +1310,18 @@ def test_bash_allow_rules_only_match_simple_commands(
     ) == (expected, expected)
 
 
-@pytest.mark.parametrize(
-    ("command", "expected"),
-    [
-        ("/bin/echo marker", DENY),
-        ("printf prefix && echo marker", DENY),
-        ("printf prefix | /bin/echo marker", DENY),
-        ("printf prefix; /usr/bin/true", ASK),
-    ],
-)
-def test_bash_restrictive_rules_match_command_segments(
-    bash_rule_registry: ToolRegistry,
-    tmp_path: Path,
-    command: str,
-    expected: ApprovalDecision,
-) -> None:
-    policy = ApprovalPolicy(
-        always_deny={"bash(echo *)"}, always_ask={"bash(true)"}, default=ALLOW
-    )
-    capability = bash_rule_registry.resolve_call("bash", {"command": command})
-
-    assert (
-        policy.decide(capability),
-        policy.decide_for_child(capability, parent_cwd=tmp_path, child_cwd=tmp_path),
-    ) == (expected, expected)
+def test_bash_command_policy_limits_parsing() -> None:
+    prefix = "git status "
+    command = prefix + "a" * (8192 - len(prefix))
+    policy = ApprovalPolicy(**_GIT_STATUS)
+    assert policy.decide(_capability("bash", {"command": command})) is ALLOW
+    over_limit = _capability("bash", {"command": command + "a"})
+    assert policy.decide(over_limit) is ASK
+    assert ApprovalPolicy(**_BARE_BASH).decide(over_limit) is ALLOW
+    assert ApprovalPolicy(default=ALLOW, **_GIT_STATUS).decide(over_limit) is ALLOW
+    restricted = _capability("bash", {"command": command + "; /bin/rm x"})
+    assert ApprovalPolicy(**(_BARE_BASH | _RM_DENY)).decide(restricted) is DENY
+    assert ApprovalPolicy(default=ALLOW, always_ask={"bash(rm *)"}).decide(restricted) is ASK
 
 
 def test_bare_rules_still_match_any_valid_subject() -> None:
@@ -1378,13 +1474,11 @@ async def test_parent_relative_paths_use_live_session_cwd(tmp_path: Path) -> Non
         await registry.close()
 
 
-def test_scoped_matching_is_case_sensitive_and_literal() -> None:
+def test_scoped_matching_is_case_sensitive() -> None:
     policy = _scoped_policy(always_allow={"bash(git status*)"})
 
     assert policy.decide(_capability("bash", {"command": "git status"})) is ALLOW
     assert policy.decide(_capability("bash", {"command": "Git status"})) is ASK
-    assert policy.decide(_capability("bash", {"command": " git status"})) is ASK
-    assert policy.decide(_capability("bash", {"command": "sh -c 'git status'"})) is ASK
 
 
 def test_scoped_rule_matches_only_the_resolved_capability_subject() -> None:
