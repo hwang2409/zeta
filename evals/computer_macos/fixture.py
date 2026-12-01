@@ -337,6 +337,7 @@ const generations = {title: 0, days: 0};
 let revision = 0;
 let queue = Promise.resolve();
 for (const field of ['title', 'days']) {
+  form.elements[field].onfocus = event => event.target.select();
   form.elements[field].oninput = event => {
     const generation = ++generations[field];
     const value = event.target.value;
@@ -418,6 +419,7 @@ _RECOVER = _ASYNC_SCRIPT + """
 <script>
 const form = document.querySelector('form');
 const submit = find('submit');
+form.elements.seats.onfocus = event => event.target.select();
 for (const name of ['standard', 'premium']) {
   find(name).onclick = event => {
     form.elements.plan.value = event.currentTarget.textContent;
@@ -447,6 +449,212 @@ form.onsubmit = async event => {
 };
 </script>
 <style>button[aria-pressed=true]{background:#163467;outline:2px solid #163467;outline-offset:2px}</style>
+"""
+
+
+_TABLE = """
+<style>
+body{font-size:16px;margin:24px} .inventory{height:374px;overflow:auto;border:1px solid #a6b0bd;max-width:720px}
+table{width:100%;border-collapse:separate;border-spacing:0} th,td{text-align:left;padding:3px 8px;height:24px}
+thead th{position:sticky;top:0;background:#e5edf6} th button{background:transparent;color:#142f52;padding:0;margin:0;text-decoration:underline}
+tbody tr:nth-child(even){background:#f0f4f9}
+</style>
+<h2>Inventory selection</h2><div class="inventory" tabindex="0" aria-label="Scrollable inventory table"><table>
+<thead><tr><th>Select</th><th><button type="button" data-sort="0">Row</button></th>
+<th><button type="button" data-sort="1">Product</button></th><th><button type="button" data-sort="2">Region</button></th>
+<th><button type="button" data-sort="3">Status</button></th><th><button type="button" data-sort="4">Units</button></th></tr></thead>
+<tbody></tbody></table></div><button>Submit selection</button>
+<script>
+const tbody = document.querySelector('tbody');
+for (let i = 0; i < 36; i++) {
+  const n = Math.floor(i / 6) * 6 + [3, 0, 5, 1, 4, 2][i % 6] + 1;
+  const id = 'R' + String(n).padStart(2, '0');
+  const match = [7, 19, 28, 34].includes(n);
+  const product = ['Beacon', 'Lantern', 'Relay', 'Signal'][n % 4];
+  const region = match ? 'West' : ['East', 'West', 'North'][n % 3];
+  const status = match || n % 2 === 0 ? 'Ready' : 'Queued';
+  let units = 18 + (n * 17) % 51;
+  if (region === 'West' && status === 'Ready') units = match ? 40 + n % 11 : 29 + n % 8;
+  const row = tbody.insertRow();
+  row.innerHTML = `<td><input type="checkbox" aria-label="Select ${id}" name="row" value="${id}"></td>`
+    + [id, product, region, status, units].map(value => `<td>${value}</td>`).join('');
+}
+let column = -1;
+let direction = 1;
+document.querySelectorAll('[data-sort]').forEach(button => button.onclick = () => {
+  const next = Number(button.dataset.sort) + 1;
+  direction = column === next ? -direction : 1;
+  column = next;
+  const cell = row => row.cells[column].textContent;
+  const rows = [...tbody.rows].sort((a, b) => direction * cell(a).localeCompare(cell(b), 'en', {numeric: true}));
+  tbody.append(...rows);
+  document.querySelectorAll('[aria-sort]').forEach(th => th.removeAttribute('aria-sort'));
+  button.parentElement.setAttribute('aria-sort', direction === 1 ? 'ascending' : 'descending');
+});
+const form = document.querySelector('form');
+form.onsubmit = event => {
+  // Sort submitted ids, not the visible rows: selection order is not graded.
+  event.preventDefault();
+  const checked = [...document.querySelectorAll('input:checked')];
+  const selected = checked.map(input => input.value).sort();
+  checked.forEach(input => input.disabled = true);
+  for (const value of selected) {
+    const input = document.createElement('input');
+    Object.assign(input, {type: 'hidden', name: 'row', value});
+    form.append(input);
+  }
+  form.submit();
+};
+</script>
+"""
+
+
+def _project_card(project: str, owner: str, code: str) -> str:
+    def choices(label, name, values):
+        buttons = ''.join(f'<button type="button" aria-pressed="{str(i == 0).lower()}" '
+                          f'data-name="{name}">{value}</button>' for i, value in enumerate(values))
+        return f'<fieldset><legend>{label}</legend>{buttons}</fieldset>'
+
+    return (f'<section data-id="{code}"><h2>{project}</h2><p>{owner} · {code}</p>'
+            + choices('Priority', 'priority', ('Normal', 'High')) + choices('Stage', 'stage', ('Draft', 'Review'))
+            + '<button type="button" class="apply">Apply</button><output role="status"></output></section>')
+
+
+_CARDS = _ASYNC_SCRIPT + """
+<style>
+body{font-size:15px;margin:22px} .cards{display:grid;grid-template-columns:repeat(3, minmax(0,1fr));gap:8px;max-width:880px}
+.cards section{border:1px solid #a6b0bd;padding:8px} h2,p{margin:0 0 4px} fieldset{margin:4px 0;padding:2px 4px}
+button{padding:3px 7px;margin:2px} button[aria-pressed=false]{color:#183358;background:#e5edf6} output{padding-left:6px}
+</style>
+<div class="cards">
+""" + ''.join(_project_card(*row) for row in (
+    ('Cedar', 'Y. Hall', 'C-107'), ('Juniper', 'I. Owen', 'J-201'), ('Birch', 'M. Tang', 'B-301'),
+    ('Ash', 'T. Wu', 'A-106'), ('Hazel', 'I. Owen', 'H-108'), ('Juniper', 'S. Ito', 'J-204'),
+    ('Larch', 'S. Ito', 'L-504'), ('Juniper', 'H. Mai', 'J-209'), ('Aspen', 'W. Yen', 'A-528'),
+)) + """
+</div>
+<script>
+for (const card of document.querySelectorAll('.cards section')) {
+  card.querySelectorAll('[data-name]').forEach(button => button.onclick = () => {
+    button.parentElement.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b === button)));
+    card.querySelector('output').textContent = '';
+  });
+  const apply = card.querySelector('.apply');
+  apply.onclick = async () => {
+    const fields = {id: card.dataset.id};
+    card.querySelectorAll('[aria-pressed=true]').forEach(b => fields[b.dataset.name] = b.textContent);
+    apply.disabled = true;
+    await post(fields);
+    card.querySelector('output').textContent = 'Applied';
+    apply.disabled = false;
+  };
+}
+</script>
+"""
+
+
+def _reconcile_table(label: str, value: int, offset: int) -> str:
+    rows = [(f'{name}-{(index + offset) % 12 + 1}', (index * 7 + offset) % 51)
+            for index, name in enumerate(('Flare', 'Echo', 'Relay', 'Lumen', 'Kite', 'Beam', 'Lumen', 'Pulse', 'Glint', 'Ray'))]
+    rows.insert(offset, ('Lumen-8', value))
+    body = ''.join(f'<tr><th scope="row">{name}</th><td>{units}</td></tr>' for name, units in rows)
+    return f'<table><thead><tr><th>Item</th><th>{label}</th></tr></thead><tbody>{body}</tbody></table>'
+
+
+_RECONCILE_TABS = {
+    'orders': ('Orders', _reconcile_table('Open orders', 17, 3), 1300),
+    'returns': ('Returns', _reconcile_table('Approved returns', 3, 5), 1900),
+    'stock': ('Stock', _reconcile_table('On hand', 46, 7), 1000),
+}
+
+_RECONCILE = _ASYNC_SCRIPT + """
+<style>
+body{font-size:17px;margin:24px} table{border-collapse:collapse;min-width:350px} th,td{padding:3px 12px;text-align:left}
+tbody tr:nth-child(odd){background:#ecf2fa} section label{display:block} input{width:90px}
+button[aria-pressed=true]{background:#173665;outline:2px solid #173665;outline-offset:2px}
+</style>
+<h2>Inventory reconciliation</h2><nav aria-label="Reconciliation views">
+""" + ''.join(f'<button type="button" data-view="{name}" aria-pressed="false">{label}</button>'
+              for name, (label, _, _) in _RECONCILE_TABS.items()) + """
+<button type="button" data-view="summary" aria-pressed="true">Summary</button></nav>
+<p id="view-status" role="status"></p>
+<section id="summary"><label>Open orders <input name="orders" inputmode="numeric" required></label>
+<label>Approved returns <input name="returns" inputmode="numeric" required></label>
+<label>On hand <input name="stock" inputmode="numeric" required></label>
+<label>Net available <input name="net" inputmode="numeric" required></label><button>Submit reconciliation</button></section>
+""" + ''.join(f'<section id="{name}" data-delay="{delay}" hidden><div hidden>{table}</div></section>'
+              for name, (_, table, delay) in _RECONCILE_TABS.items()) + """
+<script>
+const views = [...document.querySelectorAll('[data-view]')];
+let activation = 0;
+for (const view of views) view.onclick = async () => {
+  const current = ++activation;
+  views.forEach(button => {
+    button.setAttribute('aria-pressed', String(button === view));
+    find(button.dataset.view).hidden = button !== view;
+  });
+  const panel = find(view.dataset.view);
+  const table = panel.querySelector('div');
+  find('view-status').textContent = '';
+  if (!table || !table.hidden) return;
+  find('view-status').textContent = 'Loading ' + view.textContent + '…';
+  await pause(Number(panel.dataset.delay));
+  if (current !== activation) return;
+  await post({loaded: panel.id});
+  if (current === activation) {
+    table.hidden = false;
+    find('view-status').textContent = view.textContent + ' loaded';
+  }
+};
+</script>
+"""
+
+_SEARCH = _ASYNC_SCRIPT + """
+<h2>Profile directory</h2><p>Search limitation: the index matches parts of a single name, not full names.</p>
+<label>Name query <input name="query" autocomplete="off" required></label><button>Search</button>
+<button type="button" id="clear">Clear</button>
+<p id="status" role="status"></p><div id="results"></div>
+<script>
+const form = document.querySelector('form');
+const results = find('results');
+let generation = 0;
+find('clear').onclick = () => {
+  ++generation;
+  form.elements.query.value = '';
+  form.elements.query.focus();
+  find('status').textContent = '';
+  results.replaceChildren();
+};
+const people = [['Marin Ochoa', 'P-610', 'Inactive'], ['Marina Ochoa', 'P-612', 'Archived'], ['Marin Ochoa', 'P-611', 'Active']];
+form.onsubmit = async event => {
+  event.preventDefault();
+  const current = ++generation;
+  const query = form.elements.query.value.trim().toLowerCase();
+  results.replaceChildren();
+  await post({query});
+  if (current !== generation) return;
+  const matches = query ? people.filter(([name]) => name.toLowerCase().split(' ').some(word => word.includes(query))) : [];
+  find('status').textContent = matches.length ? matches.length + ' matching profiles' : 'No exact matches';
+  for (const [name, id, state] of matches) {
+    const open = document.createElement('button');
+    open.type = 'button';
+    open.textContent = `${name} · ${state} · ${id}`;
+    open.onclick = () => {
+      const confirm = document.createElement('button');
+      confirm.type = 'button';
+      confirm.textContent = 'Confirm ' + id;
+      confirm.onclick = async () => {
+        confirm.disabled = true;
+        await post({confirm: id});
+        find('status').textContent = 'Profile confirmed: ' + id;
+      };
+      find('status').textContent = `${name} · ${state} · ${id}`;
+      results.replaceChildren(confirm);
+    };
+    results.append(open);
+  }
+};
+</script>
 """
 
 V2 = {
@@ -506,9 +714,39 @@ V2 = {
         post_sequence=((0, {"account": ["AC-73"], "plan": ["Standard"], "seats": ["18"]}),
                        (0, {"account": ["AC-73"], "plan": ["Standard"], "seats": ["18"], "cost_center": ["NORTH-4"]})),
     ),
+    "browser-table-pick": Task(
+        BROWSER, "In the inventory table, select every row where Region is West, Status is Ready, "
+        "and Units are at least 40. Submit the selection once.", (_TABLE,),
+        post_sequence=((0, {"row": ["R07", "R19", "R28", "R34"]}),),
+    ),
+    "browser-card-context": Task(
+        BROWSER, "In the card for project Juniper owned by S. Ito, change Priority to High and Stage to Review, "
+        "then apply. Do not alter either other Juniper card.", (_CARDS,),
+        post_sequence=((0, {"id": ["J-204"], "priority": ["High"], "stage": ["Review"]}),),
+    ),
+    "browser-reconcile-tabs": Task(
+        BROWSER, "Use the Orders, Returns, and Stock tabs to reconcile item Lumen-8. In Summary, enter Open orders, "
+        "Approved returns, On hand, and Net available, then submit. "
+        "Net available = On hand minus Open orders plus Approved returns.", (_RECONCILE,),
+        typing=("17", "3", "46", "32"),
+    ),
+    "browser-search-trap": Task(
+        BROWSER, "Locate the record for Marin Ochoa and open the active profile, then confirm profile id P-611.",
+        (_SEARCH,), typing=("Marin Ochoa", "Marin", "Ochoa", "marin ochoa", "marin", "ochoa", "Och", "Mar"),
+    ),
 }
 TASKS = LEGACY | V2
 GROUPS = {"legacy": LEGACY, "v2": V2, "all": TASKS}
+ARCS = {
+    "A": {"browser-dense-onboarding", "browser-table-pick", "browser-card-context", "browser-reorder-after-filter",
+          "browser-async-cascade", "browser-six-step-wizard", "browser-reconcile-tabs"},
+    "B": {"browser-reorder-after-filter", "browser-async-cascade", "browser-debounced-save", "browser-progressive-job",
+          "browser-verify-recover", "browser-reconcile-tabs"},
+    "C": {"browser-dense-onboarding", "browser-table-pick", "browser-progressive-job", "browser-six-step-wizard",
+          "browser-reconcile-tabs"},
+    "D": {"browser-verify-recover", "browser-pagination-trap", "browser-search-trap"},
+    "E": {"browser-debounced-save", "textedit-surgical-edit"},
+}
 
 
 def _pagination_terminal(web: WebFixture) -> str | None:
@@ -536,9 +774,49 @@ def _debounced_save_terminal(web: WebFixture) -> str | None:
     return None
 
 
+def _loaded_tabs(web: WebFixture, names: set[str], *, final: dict[str, list[str]] | None = None) -> str | None:
+    events = web.submissions
+    if final is not None:
+        if not events or events[-1] != (0, final):
+            return "did not submit the correct summary after loading the source tabs"
+        events = events[:-1]
+    loaded = set()
+    for page, fields in events:
+        values = fields.get("loaded", [])
+        if page != 0 or fields.keys() != {"loaded"} or len(values) != 1 or values[0] not in names:
+            return "unexpected POST while loading source tabs"
+        loaded.add(values[0])
+    if missing := names - loaded:
+        return f"did not load source tabs: {', '.join(sorted(missing))}"
+    return None
+
+
+def _reconcile_terminal(web: WebFixture) -> str | None:
+    return _loaded_tabs(web, set(_RECONCILE_TABS), final={"orders": ["17"], "returns": ["3"], "stock": ["46"], "net": ["32"]})
+
+
+def _search_terminal(web: WebFixture) -> str | None:
+    if not web.submissions or web.submissions[-1] != (0, {"confirm": ["P-611"]}):
+        return "did not confirm active profile P-611 last"
+    counts: dict[str, int] = {}
+    for page, fields in web.submissions[:-1]:
+        values = fields.get("query", [])
+        if page != 0 or fields.keys() != {"query"} or len(values) != 1:
+            return "unexpected POST before profile confirmation"
+        query = values[0].strip().lower()
+        counts[query] = counts.get(query, 0) + 1
+        if counts[query] > 2:
+            return "repeated an identical query more than twice"
+    if not any(query and (query in "marin" or query in "ochoa") for query in counts):
+        return "did not search for a name returned by the directory"
+    return None
+
+
 TERMINAL_CHECKS = {
     "browser-pagination-trap": _pagination_terminal,
     "browser-debounced-save": _debounced_save_terminal,
+    "browser-reconcile-tabs": _reconcile_terminal,
+    "browser-search-trap": _search_terminal,
 }
 
 
@@ -585,6 +863,8 @@ class WebFixture(HTTPServer):
         if expected is not None or self.terminal is not None:
             if 0 not in self.visited:
                 return "did not visit the fixture root"
+            if len(self.submissions) != sum(r["method"] == "POST" for r in self.requests):
+                return "unexpected invalid fixture POST"
             if expected is not None and self.submissions != list(expected):
                 return f"incorrect ordered POST sequence; found {len(self.submissions)} of {len(expected)} expected POSTs"
             return self.terminal(self) if self.terminal else None

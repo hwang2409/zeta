@@ -91,6 +91,35 @@ def test_publish_requires_completed_autosaves_and_latest_revision(title_revision
         assert (web.grade() is None) is passes
 
 
+@pytest.mark.parametrize(("posts", "passes"), [
+    ([b"loaded=stock", b"loaded=orders", b"loaded=returns", b"orders=17&returns=3&stock=46&net=32"], True),
+    ([b"loaded=stock", b"loaded=orders", b"orders=17&returns=3&stock=46&net=32", b"loaded=returns"], False),
+    ([b"loaded=stock", b"loaded=orders", b"orders=17&returns=3&stock=46&net=32"], False),
+])
+def test_tab_grader_requires_loaded_sources_before_a_single_final_submit(posts, passes):
+    task_id = "browser-reconcile-tabs"
+    with serve(TASKS[task_id], terminal=TERMINAL_CHECKS[task_id]) as web:
+        http(web.url)
+        for payload in posts:
+            http(web.url, payload)
+        assert (web.grade() is None) is passes
+
+
+@pytest.mark.parametrize(("queries", "passes"), [
+    ([b"Marin+Ochoa", b"Ochoa"], True),
+    ([b"Marin+Ochoa", b"Marin+Ochoa", b"marin+ochoa", b"Ochoa"], False),
+    ([b"Marin+Ochoa"], False),
+])
+def test_search_grader_counts_normalized_queries_and_requires_a_match(queries, passes):
+    task_id = "browser-search-trap"
+    with serve(TASKS[task_id], terminal=TERMINAL_CHECKS[task_id]) as web:
+        http(web.url)
+        for value in queries:
+            http(web.url, b"query=" + value)
+        http(web.url, b"confirm=P-611")
+        assert (web.grade() is None) is passes
+
+
 def test_file_grader_checks_names_contents_extras_and_symlinks(tmp_path):
     task = TASKS["finder-move-two"]
     folder = tmp_path / "files"
@@ -130,9 +159,14 @@ def test_readme_commands_parse_and_comparison_handles_partial_results(tmp_path):
     trial = {"task": "browser-click", "trial": 1, "success": False, "wall_seconds": 3, "screenshots": 2,
                  "actions": {"left_click": 1}, "input_tokens": None, "output_tokens": None}
     atomic_json(base, {"schema": SCHEMA, "trials": [trial]})
-    atomic_json(head, {"schema": SCHEMA, "trials": [dict(trial, success=True, input_tokens=55, output_tokens=5)]})
+    atomic_json(head, {"schema": SCHEMA, "trials": [dict(trial, success=True, input_tokens=55, output_tokens=5),
+                                                  dict(trial, task="browser-pagination-trap")]})
     table = compare(base, head)
     assert "| browser-click | 0/1 (0%) → 1/1 (100%) | 3.0 → 3.0 | 1 → 1 | 2 → 2 | — → 60 |" in table
+    assert "| **v2** | — → 0/1 (0%) |" in table
+    assert "| **legacy** | 0/1 (0%) → 1/1 (100%) |" in table
+    assert "| v2 arc D | — → 0/1 (0%) |" in table
+    assert "95% Wilson interval: — → 0%–79%" in table
     original = head.read_text()
     with pytest.raises(ValueError, match="Out of range"):
         atomic_json(head, {"bad": float("nan")})

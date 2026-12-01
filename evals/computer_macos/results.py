@@ -11,6 +11,8 @@ from statistics import median
 from tempfile import NamedTemporaryFile
 from typing import Any
 
+from .fixture import ARCS, LEGACY, V2
+
 SCHEMA = 1
 
 
@@ -78,13 +80,42 @@ def _metrics(rows: list[dict], *, totals: bool) -> list[str]:
             f"{measure(tokens):g}" if len(tokens) == n else "—"]
 
 
+def _wilson(rows: list[dict]) -> str:
+    measured = [r for r in rows if not r.get("skip_reason")]
+    n = len(measured)
+    if not n:
+        return "—"
+    p = sum(r["success"] for r in measured) / n
+    z = 1.96
+    scale = 1 + z**2 / n
+    center = (p + z**2 / (2 * n)) / scale
+    radius = z * math.sqrt(p * (1 - p) / n + z**2 / (4 * n**2)) / scale
+    return f"{max(0, center - radius):.0%}–{min(1, center + radius):.0%}"
+
+
 def compare(base: Path, head: Path) -> str:
     before, after = _load(base), _load(head)
     lines = ["| task | success | wall (s) | actions | screenshots | tokens |",
              "| --- | --- | ---: | ---: | ---: | ---: |"]
-    for task in sorted(before.keys() | after.keys()) + ["**total**"]:
-        totals = task == "**total**"
-        left, right = [_metrics([r for rows in g.values() for r in rows] if totals else g.get(task, []),
-                                totals=totals) for g in (before, after)]
-        lines.append("| " + " | ".join([task, *(f"{a} → {b}" for a, b in zip(left, right, strict=True))]) + " |")
+
+    def append(label: str, ids, *, totals: bool = False) -> tuple[list[dict], list[dict]]:
+        left, right = ([row for task in ids for row in g.get(task, [])] for g in (before, after))
+        base_metrics, head_metrics = (_metrics(rows, totals=totals) for rows in (left, right))
+        lines.append("| " + " | ".join([label, *(f"{a} → {b}" for a, b in zip(base_metrics, head_metrics, strict=True))]) + " |")
+        return left, right
+
+    present = before.keys() | after.keys()
+    interval = None
+    if present & V2.keys():
+        left, right = append("**v2**", V2, totals=True)
+        interval = f"v2 success, 95% Wilson interval: {_wilson(left)} → {_wilson(right)}."
+        for arc, ids in ARCS.items():
+            if present & ids:
+                append(f"v2 arc {arc}", ids, totals=True)
+    if present & LEGACY.keys():
+        append("**legacy**", LEGACY, totals=True)
+    for task in sorted(present):
+        append(task, (task,))
+    if interval:
+        lines.extend(("", interval))
     return "\n".join(lines)

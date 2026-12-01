@@ -245,7 +245,17 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
         errors.extend(storage_errors)
         interrupted |= storage_interrupted
         if web is not None:
-            row["fixture_requests"] = list(web.requests)
+            requests = row["fixture_requests"] = list(web.requests)
+            identical = Counter((r["method"], r["path"], tuple(sorted((k, tuple(v)) for k, v in r["fields"].items())))
+                                for r in requests)
+            row["fixture_diagnostics"] = {
+                "repeated_identical_requests": sum(n - 1 for n in identical.values()),
+                "invalid_posts": sum(r["method"] == "POST" for r in requests) - len(web.submissions) + sum(
+                    fields.get("state") == ["invalid"] or ("capacity_version" in fields and fields["capacity_version"] != ["3"])
+                    for _, fields in web.submissions
+                ),
+                "loaded_states": [name for _, fields in web.submissions for name in fields.get("loaded", [])],
+            }
         row["wall_seconds"] = round(time.monotonic() - start, 3)
         if errors:
             row["cleanup_error"] = "; ".join(errors)
