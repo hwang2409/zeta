@@ -16,6 +16,7 @@ error mapping without a real desktop. Behavior is driven by the request op:
 
 import base64
 import json
+import os
 import sys
 
 # a complete 1x1 PNG so MacBackend.screenshot decodes real image bytes.
@@ -31,6 +32,7 @@ def respond(obj):
 
 
 def main():
+    kill_switch = not os.getenv("FAKE_COMPUTER_KILL_WARNING")
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -38,9 +40,14 @@ def main():
         req = json.loads(line)
         rid = req.get("id", 0)
         op = req.get("op")
+        if path := os.getenv("FAKE_COMPUTER_OPS"):
+            with open(path, "a") as ops:
+                print(op, file=ops)
         if op == "hello":
-            respond({"id": rid, "ok": True, "version": "fake", "screen_recording": False,
-                     "accessibility": False})
+            missing = os.getenv("FAKE_COMPUTER_MISSING")
+            respond({"id": rid, "ok": True, "version": "fake",
+                     "screen_recording": missing != "screen_recording",
+                     "accessibility": missing != "accessibility", "kill_switch": kill_switch})
         elif op == "state":
             respond({"id": rid, "ok": True, "locked": False, "secure_input": False,
                      "frontmost_bundle_id": "dev.zeta.fake"})
@@ -65,8 +72,13 @@ def main():
         elif op == "block":
             # Wait for another line; the client must terminate this process on deadline.
             sys.stdin.readline()
-        elif op == "crash":
-            sys.exit(1)
+        elif op in ("crash", "noisy"):
+            print("old stderr marker", file=sys.stderr)
+            print("x" * 500000, file=sys.stderr)
+            print("last stderr marker", file=sys.stderr, flush=True)
+            if op == "crash":
+                sys.exit(1)
+            respond({"id": rid, "ok": True})
         elif op == "garbage":
             sys.stdout.write("this is not json\n")
             sys.stdout.flush()
@@ -85,6 +97,10 @@ def main():
         else:
             respond({"id": rid, "ok": False,
                      "error": {"code": "bad_request", "message": f"unknown op: {op}"}})
+
+    if not kill_switch:
+        # Force stderr after the first action receipt. Hello itself has the readiness result.
+        print("zeta-computer-helper: kill switch unavailable (grant Accessibility)", file=sys.stderr)
 
 
 if __name__ == "__main__":

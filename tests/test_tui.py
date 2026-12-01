@@ -18312,7 +18312,7 @@ async def test_child_activation_discards_stale_slow_target_and_returns_to_root(
 @pytest.mark.parametrize(
     ("running", "control", "bundle", "shortcut", "expected"),
     [
-        (True, "active", None, "ctrl+opt+cmd+esc", ("computer", "screenshot", "active", "ctrl+opt+cmd+esc")),
+        (True, "active", None, None, ("computer", "screenshot", "active")),
         (False, "idle", None, None, ("computer", "screenshot", "idle")),
         (False, "denied", "com.denied.exact", None, ("computer", "denied", "com.denied.exact", "screenshot")),
         (False, "killed", None, "ctrl+opt+cmd+esc", ("computer", "killed", "screenshot", "ctrl+opt+cmd+esc")),
@@ -18352,6 +18352,8 @@ def test_computer_card_renders_bounded_state_at_normal_and_narrow_widths(
     rendered = render_event(event)
     assert rendered is not None
     semantic = renderable_plain(rendered)
+    if running:
+        assert "ctrl+opt+cmd+esc" not in semantic
     assert all(value in semantic for value in expected)
     assert all(value not in semantic for value in ("secret input", "unrelated result", "raw-base64", "secret output", "thumbnail"))
 

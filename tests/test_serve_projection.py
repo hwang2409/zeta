@@ -197,7 +197,6 @@ def test_computer_start_end_frame_projection_is_bounded_and_uses_existing_names(
         assert start["computer"] == {
             "action": "type",
             "control": "active",
-            "kill_switch": "ctrl+opt+cmd+esc",
         }
         assert end["computer"] == {
             "action": "type",
@@ -434,7 +433,9 @@ async def test_ax_write_completed_even_when_helper_blocks_capture(tmp_path, code
 import json, sys
 for line in sys.stdin:
     req = json.loads(line)
-    if req["op"] == "state":
+    if req["op"] == "hello":
+        reply = {"ok": True, "accessibility": True, "screen_recording": True, "kill_switch": True}
+    elif req["op"] == "state":
         reply = {"ok": True, "frontmost_bundle_id": "dev.zeta.fake", "locked": False, "secure_input": False}
     elif req["op"] == "ax_action":
         reply = {"ok": False, "error": {"code": sys.argv[1], "message": sys.argv[2], "completed": True}}

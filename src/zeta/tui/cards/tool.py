@@ -142,7 +142,12 @@ def computer_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     shortcut = state.get("kill_switch")
     if shortcut:
         parts.append(f"kill {shortcut}")
-    return Text(" · ".join(parts), style=theme.RECEIPT, overflow="fold")
+    if warning := state.get("warning"):
+        parts.append(warning)
+    receipt = Text(" · ".join(parts), style=theme.RECEIPT, overflow="fold")
+    if diagnostic := state.get("helper_diagnostic"):
+        receipt.append("\n" + strip_terminal_controls(diagnostic))
+    return receipt
 
 
 def read_tool_card(event: StreamEvent, running: bool) -> RenderableType:
