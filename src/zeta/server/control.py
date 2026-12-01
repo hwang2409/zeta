@@ -1129,18 +1129,6 @@ class ServeControl:
         if outcome is TurnOutcome.COMPLETED:
             await self.deliveries.continue_after_turn(session_id, state)
 
-    async def _publish_config_changed(
-        self, event: StreamEvent, session_id: str | None
-    ) -> None:
-        if self.server.connections is None:
-            return
-        self._end_stale_approvals(session_id)
-        await self._notify(
-            event_contract.STREAM_EVENT_WIRE_EVENTS[event.type],
-            session_id,
-            **event_contract.config_changed_wire_fields(event),
-        )
-
     async def _event(
         self,
         event: StreamEvent,
@@ -1158,9 +1146,15 @@ class ServeControl:
             and session_id is not None
             and state.session_id == session_id
         )
+        notify = functools.partial(self._notify, keep_admitted=True) if background else self._notify
         kind = event.type
         if kind is StreamEventType.CONFIG_CHANGED:
-            await self._publish_config_changed(event, session_id)
+            if self.server.connections is not None:
+                self._end_stale_approvals(session_id)
+                await notify(
+                    event_contract.STREAM_EVENT_WIRE_EVENTS[kind], session_id,
+                    **event_contract.config_changed_wire_fields(event),
+                )
             return
         if foreground:
             state.usage_tracker.record(kind, state.model)
@@ -1189,7 +1183,7 @@ class ServeControl:
                 delta = bounded(delta)
                 if in_flight is not None:
                     in_flight.delta(session_id, delta, stream_kind)
-                await self._notify(
+                await notify(
                     wire_event,
                     session_id,
                     delta=delta,
@@ -1202,7 +1196,7 @@ class ServeControl:
             usage = event.data.get("usage")
             if foreground and isinstance(usage, Mapping) and usage:
                 state.usage.update(usage)
-                await self._notify(
+                await notify(
                     event_contract.AUXILIARY_WIRE_EVENTS[
                         event_contract.AuxiliaryEvent.USAGE
                     ],
@@ -1212,7 +1206,7 @@ class ServeControl:
             if in_flight is not None:
                 in_flight.end_message()
             if event.message is not None:
-                await self._notify(
+                await notify(
                     wire_event,
                     session_id,
                     replay_row=RowFacts(seq=self._row_mark()),
@@ -1222,13 +1216,13 @@ class ServeControl:
         if kind is StreamEventType.TURN_START:
             data = dict(event.data)
             overrides = {"served_turn_end": {"data": {**data, "turn_id": turn_id}}} if turn_id is not None else None
-            await self._notify(wire_event, session_id, data=data, feature_fields=overrides)
+            await notify(wire_event, session_id, data=data, feature_fields=overrides)
             return
         if kind is StreamEventType.TOOL_EXECUTION_UPDATE:
             fields = event_contract.tool_output(event)
             if in_flight is not None:
                 in_flight.tool_output(session_id, fields)
-            await self._notify(
+            await notify(
                 wire_event, session_id, **fields,
                 feature_fields={"session_history_fidelity": event_contract.tool_output(event, fidelity=True)},
             )
@@ -1236,7 +1230,7 @@ class ServeControl:
         if kind is StreamEventType.TOOL_EXECUTION_START:
             if foreground:
                 state.tool_started()
-            await self._notify(
+            await notify(
                 wire_event, session_id, **event_contract.tool_start(event, approval_origin=True),
                 feature_fields={"session_history_fidelity": event_contract.tool_start(event, fidelity=True, approval_origin=True)},
             )
@@ -1251,7 +1245,7 @@ class ServeControl:
                 _approval_key(event), session_id, fields
             ):
                 return
-            await self._notify(
+            await notify(
                 wire_event, session_id, replay_row=RowFacts(seq=event.row_seq), **fields,
                 feature_fields={"session_history_fidelity": event_contract.tool_end(event, fidelity=True)},
             )
@@ -1271,7 +1265,7 @@ class ServeControl:
                 session_id,
                 event.data,
                 self._protocol_version(),
-                self._notify,
+                notify,
                 row_seq=event.row_seq,
             )
             return
@@ -1294,20 +1288,19 @@ class ServeControl:
                         login_provider = failed_provider
             login_hint = {"login_provider": login_provider} if login_provider else {}
             overrides = event_contract.auth_error_feature_fields(event, login_hint)
-            notify = self._notify
             if overrides:
                 notify = functools.partial(notify, feature_fields=overrides)
             await notify(wire_event, session_id, error=error, data={**event.data, **login_hint})
             return
         if kind is StreamEventType.COMPACTION_START:
-            await self._notify(wire_event, session_id, data=dict(event.data))
+            await notify(wire_event, session_id, data=dict(event.data))
             return
         if kind is StreamEventType.COMPACTION_END:
-            await self._notify(wire_event, session_id, data=dict(event.data))
+            await notify(wire_event, session_id, data=dict(event.data))
             return
         if foreground and kind is StreamEventType.AGENT_END:
             state.turn_finished()
-        await self._notify(wire_event, session_id, data=dict(event.data))
+        await notify(wire_event, session_id, data=dict(event.data))
         if kind is StreamEventType.TURN_END:
             self._turn_end_published = True
 
@@ -1329,7 +1322,9 @@ class ServeControl:
         """Schedule child events from the loop's synchronous sink."""
         self._maybe_idle()
         self.server.controllers.start_event_task(
-            self, self._event(event, session_id=session_id, background=True)
+            self, self._event(event, session_id=session_id, background=True),
+            # Start owns the admission gate; end settlement already has its own owner.
+            settle_on_close=event.type is StreamEventType.TOOL_APPROVAL_START,
         )
 
     def _publish_run_work_event(self, session_id: str, event: EventDescriptor, fields: dict[str, object]) -> None:
@@ -1357,7 +1352,7 @@ class ServeControl:
                         event_contract.AuxiliaryEvent.MEMORY_UPDATED
                     ],
                     session_id,
-                    message=message,
+                    message=message, keep_admitted=True,
                 ),
             )
 
@@ -1374,7 +1369,7 @@ class ServeControl:
 
     async def _notify(
         self, event: EventDescriptor, session_id: str | None = None, *, admitted: bool = False,
-        feature_fields: event_contract.FeatureFields | None = None, **fields: object,
+        feature_fields: event_contract.FeatureFields | None = None, keep_admitted: bool = False, **fields: object,
     ) -> bool:
         if admitted:
             return True
@@ -1383,7 +1378,8 @@ class ServeControl:
         if not self.attached:
             self._maybe_idle()
         return await self.server.publish_session_event(
-            self.event_source(session_id), event, wait_for_write=True, feature_fields=feature_fields, **fields,
+            self.event_source(session_id), event, wait_for_write=True, keep_admitted=keep_admitted,
+            feature_fields=feature_fields, **fields,
         ).delivered()
 
     async def _end_approval(

@@ -44,6 +44,7 @@ from zeta.protocol.types import (
 from zeta.providers.completion import owned_completion
 from zeta.server import ZetaServer
 from zeta.server.protocol import EventDescriptor
+from zeta.server.server import _Client
 
 pytest_plugins = ("tests.support.socket_fixtures",)
 
@@ -53,6 +54,54 @@ PNG = bytes.fromhex(
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
     "0000000d49444154789c6360f8cf00000004000101a2e0c4b00000000049454e44ae426082"
 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", ["memory_updated", "agent_end"])
+async def test_shutdown_flushes_admitted_event(tmp_path, monkeypatch, event) -> None:
+    server = replay_server(tmp_path, "unix", lambda _p, model, _h: (FakeBackend([]), model or "offline"))
+    client = None
+    release = asyncio.Event()
+    try:
+        client = await connect_replay(server, "unix")
+        await negotiate(client, replay=False, extra=("memory_updated",), protocol_version="1.2")
+        created = await client.request(2, "new_session", {"provider": "codex"})
+        session_id = created["result"]["session"]["session_id"]
+        control = server.controllers.attached().control
+        entered = asyncio.Event()
+        pattern = f'"event":"{event}"'.encode()
+        write = _Client._write_physical
+        registry = server.connections
+        assert registry is not None
+        flush = registry.flush
+
+        async def hold(connection, payload):
+            if pattern in payload:
+                entered.set()
+                await asyncio.wait_for(release.wait(), 10)
+            return await write(connection, payload)
+
+        async def release_on_flush(connection):
+            release.set()
+            await flush(connection)
+
+        # test-contract: seam hold an admitted frame inside the physical writer.
+        monkeypatch.setattr(_Client, "_write_physical", hold)
+        monkeypatch.setattr(registry, "flush", release_on_flush)
+        if event == "memory_updated":
+            control._publish_memory_notice(session_id, "queued notice")
+        else:
+            control._publish_background_event(session_id, StreamEvent(StreamEventType.AGENT_END))
+        await await_or_fail(entered.wait(), what="admit the event to the writer")
+        await await_or_fail(server.close(), what="flush and close serve")
+        # test-contract: transport inspect the remaining raw frames through EOF.
+        wire = await await_or_fail(client.reader.read(), what="read the shutdown frames")
+        assert pattern in wire, f"admitted {event} event dropped: {wire!r}"
+    finally:
+        release.set()
+        if client is not None:
+            await await_or_fail(client.close(), what="close the client")
+        await await_or_fail(server.close(), what="close serve")
 
 
 class Gates:

@@ -496,6 +496,7 @@ class ConnectionRegistry(ReplayOutput):
         covers: int | None = None,
         legacy_observers: bool = False,
         wait_for_write: bool = False,
+        keep_admitted: bool = False,
         finalizer: bool = False,
         **fields: object,
     ) -> Admission:
@@ -529,22 +530,30 @@ class ConnectionRegistry(ReplayOutput):
             coverage, scope=replay_scope, replay_row=replay_row,
         ):
             return outcome
-        return self._publish_local(state, output, frame, wait_for_write=wait_for_write)
+        return self._publish_local(
+            state, output, frame, wait_for_write=wait_for_write, keep_admitted=keep_admitted,
+        )
 
     def _publish_local(
-        self, state: _Connection, output: _OutputState, frame: _Frame, *, wait_for_write: bool
+        self, state: _Connection, output: _OutputState, frame: _Frame, *, wait_for_write: bool,
+        keep_admitted: bool = False,
     ) -> Admission:
         if wait_for_write and output.phase == "ready":
-            return Admission("admitted", state.connection, self._write_event(state, output, frame))
+            return Admission(
+                "admitted", state.connection,
+                self._write_event(state, output, frame, keep_admitted=keep_admitted),
+            )
         if not self._admit(state, frame):
             return Admission("capacity_rejected")
         self._enqueue(output, _OutputFrame(frame), wake=self._phase_allows_writes(output))
         return Admission("admitted", state.connection)
 
-    async def _write_event(self, state: _Connection, output: _OutputState, frame: _Frame) -> bool:
+    async def _write_event(
+        self, state: _Connection, output: _OutputState, frame: _Frame, *, keep_admitted: bool,
+    ) -> bool:
         if output.phase != "ready" or state.paused or not self._admit(state, frame):
             return False
-        return await self._send_frame(output, frame)
+        return await self._send_frame(output, frame, keep_admitted=keep_admitted)
 
     def publish_connection(
         self, connection: Any, event: EventDescriptor, session_id: str | None,
@@ -639,14 +648,21 @@ class ConnectionRegistry(ReplayOutput):
         finally:
             self._finish_caller(output)
 
-    async def _send_frame(self, output: _OutputState, frame: _Frame) -> bool:
+    async def _send_frame(
+        self, output: _OutputState, frame: _Frame, *, keep_admitted: bool = False,
+    ) -> bool:
         future = self.loop.create_future()
         item = _OutputFrame(frame, future)
         self._enqueue(output, item)
         self._begin_caller(output)
         try:
+            if keep_admitted:
+                # The connection owns this frame even when the publisher stops waiting.
+                return await future
             return await asyncio.shield(future)
         except asyncio.CancelledError:
+            if keep_admitted:
+                raise
             result, cancelled = await self._cancel_frame(output, item)
             if cancelled is not None:
                 raise cancelled

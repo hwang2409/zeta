@@ -73,7 +73,7 @@ class SessionController:
     parked_by: object | None = None
     parked_scoped: bool = False
     parked_last_sent: dict[str, object] | None = None
-    _event_tasks: set[asyncio.Task[object]] = field(default_factory=set, repr=False)
+    _event_tasks: dict[asyncio.Task[object], bool] = field(default_factory=dict, repr=False)
 
     @property
     def runtime(self) -> ServerRuntime:
@@ -721,7 +721,9 @@ class SessionControllers:
         record = self._records.get(control)
         return record is None or record.closing
 
-    def start_event_task(self, control: ServeControl, work: Coroutine[Any, Any, object]) -> None:
+    def start_event_task(
+        self, control: ServeControl, work: Coroutine[Any, Any, object], *, settle_on_close: bool = False,
+    ) -> None:
         """Schedule publication without making it a session use that delays retirement."""
         record = self._records.get(control)
         if record is None or record.closing:
@@ -729,12 +731,12 @@ class SessionControllers:
             return
 
         def finished(task: asyncio.Task[object]) -> None:
-            record._event_tasks.discard(task)
+            record._event_tasks.pop(task, None)
             if not task.cancelled() and (exc := task.exception()) is not None:
                 logger.error("serve controller event task failed", exc_info=exc)
 
         task = asyncio.create_task(work)
-        record._event_tasks.add(task)
+        record._event_tasks[task] = settle_on_close
         task.add_done_callback(finished)
 
     def retire_for_reopen(self, record: SessionController) -> asyncio.Task[None]:
@@ -782,12 +784,12 @@ class SessionControllers:
             if grace is not None:
                 await asyncio.wait((grace.release,))
             await attempt(control.close())
-            # Do not wait for event delivery on a retiring connection.
-            event_tasks = tuple(record._event_tasks)
-            for task in event_tasks:
-                task.cancel()
-            if event_tasks:
-                await attempt(asyncio.gather(*event_tasks, return_exceptions=True))
+            # Settle approval state, but leave admitted frames to the connection flush.
+            if record._event_tasks:
+                for task, settle in record._event_tasks.items():
+                    if not settle:
+                        task.cancel()
+                await attempt(asyncio.gather(*record._event_tasks, return_exceptions=True))
             await attempt(control.wait_for_approval_settlement(settlement_timeout))
             if self._frozen:
                 await self._record_drain.wait()
