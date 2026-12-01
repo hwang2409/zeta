@@ -8,6 +8,7 @@ from ...agent.receipt import valid_killed_task_fields
 from ...project_inbox_sent.notifications import NEUTRAL_INBOX_TEXT
 from ...protocol.types import MessageOrigin
 from ..checkpoints import ConversationEntry
+from ..child_questions import reply_prefix
 from ._async_writes import (
     _PresentNotificationsCommand,
     _RecordNotificationDeliveryCommand,
@@ -242,8 +243,8 @@ class NotificationStateMixin:
             "status": "pending",
             "text": (
                 f"child {child_instance_id} asks: {question}\n"
-                f"Answer with agent_send to {child_instance_id}; you can reference "
-                f"question id {question_id} in the message."
+                f'Answer with agent_send to {child_instance_id}; start the message '
+                f'with "{reply_prefix(question_id)}".'
             ),
         }
         if options is not None:

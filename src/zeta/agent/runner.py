@@ -71,6 +71,7 @@ from .child_context import (
     resolve_child_backend,
 )
 from .child_run_owner import ChildControlError, ChildRunTransitionOwner
+from .child_stream import ChildStream
 from .conversation_channel import NO_HOLD_WAKE, HoldWake, has_follow_up_loop
 from .explicit_finish import eligible as explicit_finish_eligible
 from .explicit_finish import register_handoff
@@ -159,19 +160,14 @@ async def consume_child(
             return terminal_result(state="idle", text="", status="running")
         return terminal_result(state="failed", text=text)
 
-    def lifecycle_depth(call: ToolCall | None) -> int:
-        if call is not None and call.name.casefold() == "agent":
-            return child_loop.agent_depth + 1
-        return child_loop.agent_depth
-
-    def emit_lifecycle(
-        kind: str, event: StreamEvent, *, tool_result: ToolResult | None = None
-    ) -> None:
+    def emit_lifecycle(kind: str, event: StreamEvent, *, tool_result: ToolResult | None = None) -> None:
         publish_lifecycle(
             kind,
             event.tool_call,
             tool_result=tool_result,
-            depth=lifecycle_depth(event.tool_call),
+            depth=child_loop.agent_depth + int(
+                event.tool_call is not None and event.tool_call.name.casefold() == "agent"
+            ),
             owner=event.data.get("agent_instance_id"),
             approval_origin=event.data.get("approval_origin"),
         )
@@ -183,6 +179,7 @@ async def consume_child(
         nonlocal failure_error, failure_message, final_message, last_message, explicit_report
         final_message = None
         async for event in events:
+            stream.observe(event)
             forward_nested_agent_start(child_loop, event)
             if await hold_wake.observe(event):
                 if not background and caller_outwaited(event.data):
@@ -249,6 +246,7 @@ async def consume_child(
             if task.running
         )
 
+    stream = ChildStream(child_path, child_loop.agent_instance_id)
     try:
         if notification_turn:
             events = child_loop.run_notification_turn()
@@ -362,6 +360,8 @@ async def consume_child(
         return terminal_result(state="failed", text=str(held))
     except Exception as exc:  # noqa: BLE001 - child failures become receipts
         failure_message = error_message(exc)
+    finally:
+        stream.close()
     if failure_message is not None:
         if failure_error is not None and failure_error[0] in {
             "account_lock_timeout",
