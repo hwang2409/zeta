@@ -87,6 +87,41 @@ def child_cleanup_details(
     return f"{scope} child {action} cleanup", f"child {action}"
 
 
+def killed_task_notice(close_event: str, task_ids: Sequence[str], child_path: str) -> str:
+    """Return the receipt line for background tasks stopped with a child."""
+
+    return (
+        f"\nbackground tasks killed on {close_event}: {', '.join(task_ids)}"
+        f" (background commands; output archive: {child_path}/background-output.archive)"
+    )
+
+
+# Matches killed_task_notice, the notice stored by older sessions, and the
+# bounded _notice_summary form at the end of a receipt answer.
+_KILLED_NOTICE_RE = re.compile(
+    r"\n(?:background tasks killed on [^:;\n]+: (?P<ids>[^\n]+?)"
+    r" \(background commands; output archive: [^\n]*\)"
+    r"|background tasks killed on [^;\n]+; cause: [^:\n]+: (?P<legacy>[^\n]+)"
+    r"|killed (?P<count>\d+) tasks(?:: [^\n]*)?)$"
+)
+
+
+def split_killed_task_notice(answer: str) -> tuple[str, str]:
+    """Split a receipt answer into its text and a short summary of killed tasks."""
+
+    match = _KILLED_NOTICE_RE.search(answer)
+    if match is None:
+        return answer, ""
+    if match["count"]:
+        count = int(match["count"])
+    elif match["ids"]:
+        count = match["ids"].count(", ") + 1
+    else:
+        count = match["legacy"].count("(background command; archive: ")
+    noun = "command" if count == 1 else "commands"
+    return answer[: match.start()], f"stopped {count} background {noun}"
+
+
 MAX_AGENT_RESULT_BYTES = 10_000
 # A terminal agent receipt has a fixed persisted-message envelope even when its
 # text and metadata are empty. Receipt call sites clamp configured tool-output

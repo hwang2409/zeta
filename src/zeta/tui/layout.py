@@ -99,8 +99,11 @@ class CommandMenuFloat(Float):
 class ComposerPadding(Container):
     """Add collapsible filled rows around the prompt window."""
 
-    def __init__(self, content: AnyContainer) -> None:
+    def __init__(
+        self, content: AnyContainer, *, reserved_rows: Callable[[], int]
+    ) -> None:
         self.content = to_container(content)
+        self._reserved_rows = reserved_rows
         self._pad = Window(char=" ", style="class:text-area")
         self._ypos = 0
 
@@ -118,9 +121,10 @@ class ComposerPadding(Container):
 
     def preferred_height(self, width: int, max_available_height: int) -> Dimension:
         content_height = self.content.preferred_height(width, max_available_height)
+        preferred = content_height.preferred + 2 * COMPOSER_PAD_Y
         return Dimension(
-            min=content_height.min,
-            preferred=content_height.preferred + 2 * COMPOSER_PAD_Y,
+            min=max(content_height.min, min(preferred, self._reserved_rows())),
+            preferred=preferred,
             max=content_height.max + 2 * COMPOSER_PAD_Y,
         )
 
@@ -635,7 +639,14 @@ def full_screen_content(
             Window(width=COMPOSER_CONTENT_PADDING, char=" "),
         ]
     )
-    composer = ComposerPadding(HSplit(list(composer_rows)))
+
+    def composer_budget() -> int:
+        if picker_card is None or not picker_card.min_rows():
+            return 0
+        # Reserve the padded input before the picker claims its minimum.
+        return rows_left_for_picker_and_composer()
+
+    composer = ComposerPadding(HSplit(list(composer_rows)), reserved_rows=composer_budget)
     padded_composer_rows = [composer] if composer_rows else []
 
     def viewed_queue() -> QueuedPanel:
@@ -654,18 +665,28 @@ def full_screen_content(
     )
     bottom_rows = [spacer, todo_panel, queued_rows]
     picker_row: AnyContainer | None = None
+
+    def rows_left_for_picker_and_composer() -> int:
+        size = get_app().output.get_size()
+        others = sum(
+            row.preferred_height(size.columns, size.rows).min
+            for row in [*content_rows, *bottom_rows]
+            if row is not bottom and row is not picker_row and row is not composer
+        )
+        return size.rows - others
+
     if picker_card is not None:
 
         def picker_height(card: PickerCardControl = picker_card) -> Dimension:
-            # The card's minimum fits in the rows the other rows' minimums
-            # leave: a sum over the screen draws "Window too small" instead.
+            # Keep the split's total minimum within the terminal height.
+            requested = card.min_rows()
+            if not requested:
+                return Dimension(min=0)
             size = get_app().output.get_size()
-            others = sum(
-                row.preferred_height(size.columns, size.rows).min
-                for row in [*content_rows, *bottom_rows]
-                if row is not bottom and row is not picker_row
-            )
-            return Dimension(min=max(0, min(card.min_rows(), size.rows - others)))
+            available = rows_left_for_picker_and_composer()
+            if composer_rows:
+                available -= composer.preferred_height(size.columns, size.rows).min
+            return Dimension(min=max(0, min(requested, available)))
 
         # Above the composer, where the picker's keys act.
         picker_row = VSplit(
