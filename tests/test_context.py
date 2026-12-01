@@ -6,13 +6,13 @@ from zeta.providers.completion import owned_completion
 from pathlib import Path
 import asyncio
 import base64
-import gc
 import hashlib
 import json
 import threading
 import weakref
 from tempfile import TemporaryDirectory
 from collections.abc import Callable
+from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -63,12 +63,6 @@ _SCREENSHOT_DATA = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg"
     "YGD4DwABBAEAHnOcQAAAAABJRU5ErkJggg=="
 )
-_SECOND_SCREENSHOT_DATA = (
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg"
-    "+M8AAAAEAAEBouDEsAAAAABJRU5ErkJggg=="
-)
-
-
 def _computer_result(call_id: str, data: str = _SCREENSHOT_DATA) -> ToolResult:
     return ToolResult(
         call_id,
@@ -98,7 +92,7 @@ def _computer_loop(tmp_path: Path, *, persist: bool = False) -> AgentLoop:
 
 def _append_computer_result(loop: AgentLoop, result: ToolResult) -> None:
     loop._finalize_tool_results(
-        [ToolCall(result.tool_call_id, "computer", {"action": "screenshot"})],
+        [ToolCall(result.tool_call_id, "computer", {"action": result.structured_content["computer"].get("action", "screenshot")})],
         [result],
     )
 
@@ -194,91 +188,65 @@ async def test_registered_computer_receipt_does_not_persist_screenshot(
         store.close()
 
 
-@pytest.mark.asyncio
-async def test_computer_screenshots_are_live_latest_only_and_not_persisted(
-    tmp_path: Path,
-) -> None:
-    loop = _computer_loop(tmp_path)
-    first = _computer_result("shot-1")
-    _append_computer_result(loop, first)
-    first_owner = weakref.ref(loop.computer_screenshot_retention._latest)
-    del first
-    second = _computer_result("shot-2", _SECOND_SCREENSHOT_DATA)
-    _append_computer_result(loop, second)
-    stored = branch_messages(loop.store)
-    before = json.dumps(
-        [message.to_dict() for message in stored],
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    projected = loop.computer_screenshot_retention.project(stored)
-    after = json.dumps(
-        [message.to_dict() for message in stored],
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    assembled = await loop.context_assembler.assemble_context()
-    session_json = (loop.store.session_dir / "conversation.jsonl").read_text()
-    try:
-        gc.collect()
-        assert after == before
-        assert _SCREENSHOT_DATA not in session_json
-        assert _context_image_data(projected) == [_SECOND_SCREENSHOT_DATA]
-        assert _context_image_data(assembled.messages) == [_SECOND_SCREENSHOT_DATA]
-        assert first_owner() is None
-    finally:
-        await loop.close()
-        loop.store.close()
+@pytest.mark.parametrize("persist", [False, True], ids=["default", "opt-in"])
+async def test_computer_context_prunes_images_and_ax_together(tmp_path: Path, persist: bool) -> None:
+    class LiveBlocks(list):
+        pass
 
-
-@pytest.mark.asyncio
-async def test_computer_screenshot_reopen_has_only_durable_stub(tmp_path: Path) -> None:
-    loop = _computer_loop(tmp_path)
-    _append_computer_result(loop, _computer_result("shot"))
+    loop = _computer_loop(tmp_path, persist=persist)
     session_dir = loop.store.session_dir
-    await loop.close()
-    loop.store.close()
-
-    reopened = ConversationStore(
-        session_dir.parent, session_id=session_dir.name, _must_exist=True
-    )
+    user_image = ImageContent(_SCREENSHOT_DATA, "image/png")
+    owners = []
     try:
-        messages = branch_messages(reopened)
-        result = next(message.tool_result for message in messages if message.tool_result)
-        computer = result.structured_content["computer"]
-        assembled = await ContextAssembler(reopened).assemble_context()
-        assert result.content_blocks[0]["type"] == "text"
-        assert computer["screenshot"] == {
-            "type": "image",
-            "mimeType": "image/png",
-            "width": 1,
-            "height": 1,
-            "size": 70,
-            "data_omitted": True,
-        }
-        assert _context_image_data(assembled.messages) == []
-    finally:
-        reopened.close()
-
-
-@pytest.mark.asyncio
-async def test_persisted_computer_screenshots_still_project_latest_only(
-    tmp_path: Path,
-) -> None:
-    loop = _computer_loop(tmp_path, persist=True)
-    _append_computer_result(loop, _computer_result("shot-1"))
-    _append_computer_result(
-        loop, _computer_result("shot-2", _SECOND_SCREENSHOT_DATA)
-    )
-    try:
-        session_json = (loop.store.session_dir / "conversation.jsonl").read_text()
-        assembled = await loop.context_assembler.assemble_context()
-        assert _SCREENSHOT_DATA in session_json
-        assert _SECOND_SCREENSHOT_DATA in session_json
-        assert _context_image_data(assembled.messages) == [_SECOND_SCREENSHOT_DATA]
+        loop.store.append_message(with_message_origin(Message(MessageRole.USER, [user_image]), MessageOrigin.USER))
+        for count, expected in [
+            (1, (1,)), (2, (1, 2)), (3, (1, 2, 3)), (4, (1, 2, 3, 4)), (5, (1, 2, 3, 4, 5)),
+            (6, (5, 6)), (7, (5, 6, 7)), (8, (5, 6, 7, 8)), (9, (5, 6, 7, 8, 9)), (10, (9, 10)),
+        ]:
+            marker = f"AX-private-{count:02d}"
+            image = _computer_result(f"shot-{count}").content_blocks[-1]
+            blocks = [image, {"type": "text", "text": marker, "truncated": False, "full_size": len(marker)}]
+            if not persist:
+                blocks = LiveBlocks(blocks)
+                owners.append(weakref.ref(blocks))
+            _append_computer_result(loop, ToolResult(
+                f"shot-{count}", marker, content_blocks=blocks,
+                structured_content={"computer": {"action": "observe", "has_screenshot": True}},
+            ))
+            del blocks
+            if count == 5:
+                bad = _computer_result("failed")
+                _append_computer_result(loop, replace(bad, is_error=True))
+                _append_computer_result(loop, replace(bad, tool_call_id="canceled", is_canceled=True))
+            stored = branch_messages(loop.store)
+            before = [message.to_dict() for message in stored]
+            projected = loop.computer_screenshot_retention.project(stored)
+            assembled = await loop.context_assembler.assemble_context()
+            for messages in (projected, assembled.messages):
+                assert [
+                    result.tool_call_id for message in messages
+                    if (result := message.tool_result) and _images_data(result)
+                ] == [f"shot-{i}" for i in expected]
+                wire = json.dumps([message.to_dict() for message in messages])
+                assert [i for i in range(1, count + 1) if f"AX-private-{i:02d}" in wire] == list(expected)
+                assert any(user_image in message.content for message in messages)
+            assert before == [message.to_dict() for message in stored]
+            del projected, assembled, messages
+            if not persist:
+                assert [i for i, owner in enumerate(owners, 1) if owner() is not None] == list(expected)
+        for message in branch_messages(loop.store):
+            if result := message.tool_result:
+                assert bool(_images_data(result)) is persist
+                assert ("AX-private-" in json.dumps(message.to_dict())) is (persist and result.tool_call_id.startswith("shot-"))
     finally:
         await loop.close()
         loop.store.close()
+
+    with ConversationStore(session_dir.parent, session_id=session_dir.name, _must_exist=True) as reopened:
+        assembled = await ContextAssembler(reopened).assemble_context()
+        assert _context_image_data(assembled.messages) == []
+        assert "AX-private-" not in json.dumps([message.to_dict() for message in assembled.messages])
+        assert any(user_image in message.content for message in assembled.messages)
 
 
 @pytest.mark.parametrize(

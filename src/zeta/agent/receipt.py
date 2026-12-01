@@ -798,7 +798,7 @@ def _append_tool_result(
     receipt = owner.store.append_message(
         Message(
             MessageRole.TOOL_RESULT,
-            [TextContent(result.content)],
+            [TextContent(durable_result.content)],
             tool_result=durable_result,
             metadata=(
                 {"zeta.approval_origin": approval_origin}
