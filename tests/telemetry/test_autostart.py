@@ -298,6 +298,7 @@ def test_a_flush_before_the_first_health_check_sends_nothing_to_a_foreign_home(t
         instance.shutdown()
 
 
+@pytest.mark.skipif(not hasattr(os, "waitid"), reason="requires os.waitid")
 def test_launched_receivers_that_exit_while_the_starter_lives_are_reaped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home = tmp_path / "home"
     barrier = threading.Barrier(2)
