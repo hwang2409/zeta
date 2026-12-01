@@ -261,8 +261,8 @@ def _key_combo(args: dict[str, Any]) -> str:
     named = [part for part in lowered if part in _MODIFIER_NAMES]
     if len(named) != len(set(named)):
         raise _BadAction("duplicate modifier")
-    keys = set(lowered) - _MODIFIER_NAMES
-    if not keys or not keys <= _KEY_NAMES:
+    pressed = [part for part in lowered if part not in _MODIFIER_NAMES]
+    if not pressed or not all(part in _KEY_NAMES for part in pressed):
         raise _BadAction("invalid key combo")
     return "+".join(parts)
 
