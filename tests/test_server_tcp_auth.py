@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.support.server_client import request
+from tests.support.server_client import read, request
 from zeta.server import ZetaServer
 
 
@@ -17,19 +17,28 @@ async def test_tcp_discovers_private_token_and_authenticates_hello(tmp_path: Pat
     try:
         await server.start()
         assert server.port is not None
-        for method, credential in (
-            ("hello", {}),
-            ("status", {}),
-            ("hello", {"token": ""}),
-            ("hello", {"token": "wrong"}),
-            ("hello", {"token": "é"}),
-            ("hello", {"token": 42}),
+        for request_id, method, credential in (
+            (1, "hello", {}),
+            (1, "status", {}),
+            (None, "status", {}),
+            (1, "hello", {"token": ""}),
+            (1, "hello", {"token": "wrong"}),
+            (1, "hello", {"token": "é"}),
+            (1, "hello", {"token": 42}),
         ):
             reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
             try:
-                frames = await request(reader, writer, 1, method, {"protocol_version": "1.0", **credential})
-                assert frames[0].get("error", {}).get("code") == -32015, (
-                    "TCP hello without a valid token was not refused"
+                if request_id is None:
+                    # test-contract: transport a notification has no request id
+                    writer.write(b'{"jsonrpc":"2.0","method":"status"}\n')
+                    await writer.drain()
+                    frame = await read(reader)
+                    assert frame["id"] is None
+                else:
+                    params = {"protocol_version": "1.0", **credential}
+                    frame, = await request(reader, writer, request_id, method, params)
+                assert frame.get("error", {}).get("code") == -32015, (
+                    "TCP request without an authenticated hello was not refused"
                 )
                 assert await asyncio.wait_for(reader.read(), 10) == b""
             finally:

@@ -817,7 +817,9 @@ class _Client:
                     break
                 self._last_frame_at = time.monotonic()
                 try:
-                    request = self.codec.parse_request(line)
+                    request = self.codec.parse_request(
+                        line, awaiting_token=self._tcp and not self.handshaken
+                    )
                 except ProtocolError as exc:
                     await self._write(
                         self.codec.error_response(
