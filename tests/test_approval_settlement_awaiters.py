@@ -198,6 +198,132 @@ async def test_settlement_awaiters_report_once(
         await close_serve(server, writer)
 
 
+
+async def _approval_session(tmp_path, call: ToolCall):
+    server = ZetaServer(
+        provider="codex", home=tmp_path, socket_path=_socket_path(tmp_path),
+        backend_factory=lambda provider, model, home: (
+            FakeBackend([ScriptedTurn(tool_calls=[call])]), model or "offline",
+        ),
+    )
+    reader, writer = await _ready(server)
+    await _request(reader, writer, 3, "send", {"text": "read it"})
+    request_id = (await _event(reader, "approval_request"))["request_id"]
+    return server, writer, server.controllers.attached().control._approvals, request_id
+
+
+# closing x settles is the table's abort_gate xfail row; publish behind it fails at the reason
+_GATE_ROWS = [
+    pytest.param(branch, outcome, marks=_REASON_FIX if branch == "closing" else ())
+    for branch, outcome in (
+        *((branch, outcome) for branch in ("live", "recovered")
+          for outcome in ("settles", "durable", "publish")),
+        ("closing", "publish"),
+    )
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("branch", "outcome"), _GATE_ROWS)
+async def test_abort_gate_is_released_once(tmp_path, monkeypatch, caplog, branch, outcome) -> None:
+    """Every runtime abort gate settles, and its failure has exactly one report."""
+    error = ConversationIntegrityError("private-gate-error")
+    server, writer, lifecycle, request_id = await _approval_session(
+        tmp_path, ToolCall("call-1", "read", {"path": str(tmp_path / "input")}),
+    )
+    for name in _LOGGERS:
+        caplog.set_level(logging.ERROR, logger=name)
+    caplog.set_level(logging.ERROR, logger="tests.awaiters_flush")
+    loop = asyncio.get_running_loop()
+    flushed = asyncio.Event()
+
+    def observe(record: logging.LogRecord) -> bool:
+        if record.name == "tests.awaiters_flush":
+            loop.call_soon_threadsafe(flushed.set)
+        return True
+
+    caplog.handler.addFilter(observe)
+    resolve = ConversationStore.resolve_approval_async
+
+    async def settle(store, request_id, decision, **kwargs):
+        if outcome == "durable":
+            raise error
+        return await resolve(store, request_id, decision, **kwargs)
+
+    admit = lifecycle._admit
+
+    def fail_end(event, *args, **kwargs):
+        if outcome == "publish" and event is EventDescriptor.APPROVAL_END:
+            raise error
+        return admit(event, *args, **kwargs)
+
+    try:
+        if branch != "live":
+            # test-contract: seam drop the live record as a restart does.
+            lifecycle._remove(lifecycle.core_key(request_id))
+        if branch == "closing":
+            # test-contract: seam the record built for the abort is born while close began.
+            monkeypatch.setattr(lifecycle, "_is_closing", lambda: True)
+        # test-contract: durability fail or pass the abort's durable write.
+        monkeypatch.setattr(ConversationStore, "resolve_approval_async", settle)
+        # test-contract: seam fail or pass the abort's approval_end publication.
+        monkeypatch.setattr(lifecycle, "_admit", fail_end)
+        gate = asyncio.ensure_future(lifecycle.request_approval_abort(request_id))
+        await await_or_fail(asyncio.wait((gate,)), what="release the abort gate")
+        if outcome == "settles":
+            assert gate.result()["decision"] == "abort"
+        elif branch == "live":
+            # a live gate carries the error to the core, which fails the turn without a traceback
+            assert gate.exception() is error
+        else:
+            # the outer waiter falls back to the durable state; it is not a second report
+            assert gate.result() is None
+        store = lifecycle._policy().store
+        await await_or_fail(server.close(), what="serve close")
+        assert not lifecycle._settlement_tasks, "a settlement outlived close"
+        await _flush(loop, flushed)
+        logged = [
+            (record.name, record.getMessage()) for record in caplog.records
+            if record.exc_info and record.exc_info[1] is error
+        ]
+        assert len(logged) == (outcome != "settles"), f"one report per failed settlement: {logged}"
+        if outcome != "durable":
+            state = store.approval_state_now(request_id)
+            assert state is not None and state[1] == "abort", state
+    finally:
+        caplog.handler.removeFilter(observe)
+        await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_write_failed_finish_releases_the_gate(tmp_path, monkeypatch) -> None:
+    """A write-failed finish cancelled before it ran still releases the gate."""
+    server, writer, lifecycle, request_id = await _approval_session(
+        tmp_path, ToolCall("call-1", "read", {"path": str(tmp_path / "input")}),
+    )
+
+    async def store_down(store, request_id, decision, **kwargs):
+        raise OSError("store down")
+
+    start = lifecycle._start_settlement
+
+    def cancel_finish(record, operation, *args, **kwargs):
+        task = start(record, operation, *args, **kwargs)
+        if getattr(operation, "__name__", "") == "_finish_record":
+            task.cancel()
+        return task
+
+    try:
+        # test-contract: durability the store is down, so the abort finishes write-failed.
+        monkeypatch.setattr(ConversationStore, "resolve_approval_async", store_down)
+        # test-contract: seam cancel the write-failed finish before it runs.
+        monkeypatch.setattr(lifecycle, "_start_settlement", cancel_finish)
+        gate = lifecycle.request_approval_abort(request_id)
+        resolution = await await_or_fail(gate, what="release the abort gate")
+        assert resolution == {"request_id": request_id, "decision": "abort", "reason": "turn_canceled"}
+    finally:
+        await close_serve(server, writer)
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["settles", "fails"])
 async def test_cancelled_join_keeps_the_owned_task(caplog, outcome) -> None:
@@ -234,6 +360,9 @@ _TASK_STARTS = {"_start_settlement", "_install_abort", "_settlement_for_end"}
 
 
 def test_owned_settlements_are_awaited_only_through_join() -> None:
+    """Scope: approval_lifecycle.py. approval_grants.py shields an owned task too,
+    but it hands the report to the request through ``disposition`` (the decide pattern).
+    """
     found = []
     for node in ast.walk(ast.parse(_LIFECYCLE.read_text())):
         if isinstance(node, ast.Await):
@@ -247,10 +376,13 @@ def test_owned_settlements_are_awaited_only_through_join() -> None:
             isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
             and isinstance(node.func.value, ast.Name) and node.func.value.id == "asyncio"
         ):
+            first = node.args[0] if node.args else None
             if node.func.attr in {"wait", "gather", "as_completed"} or (
-                node.func.attr in {"shield", "wait_for"} and node.args
-                and not isinstance(node.args[0], ast.Call)
-                and ast.unparse(node.args[0]) not in _GATE_FUTURES
+                node.func.attr in {"shield", "wait_for"} and first is not None and (
+                    (isinstance(first, ast.Call) and isinstance(first.func, ast.Attribute)
+                     and first.func.attr in _TASK_STARTS)
+                    or (not isinstance(first, ast.Call) and ast.unparse(first) not in _GATE_FUTURES)
+                )
             ):
                 found.append((node.lineno, ast.unparse(node)))
     assert not found, (

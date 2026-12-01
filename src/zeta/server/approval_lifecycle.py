@@ -789,11 +789,16 @@ class ApprovalLifecycle:
         token = record.token
         generation = record.generation
         target = record.target
-        result = await approval_settlement.finish_despite_cancellation(
-            lambda: approval_settlement.persist_durably(
-                target.store, target.store_request_id, decision, reason
+        try:
+            result = await approval_settlement.finish_despite_cancellation(
+                lambda: approval_settlement.persist_durably(
+                    target.store, target.store_request_id, decision, reason
+                )
             )
-        )
+        except Exception as exc:
+            # an unexpected store error: no later settlement releases this gate
+            self._release_gate(record, error=exc)
+            raise
         resolution = result.resolution
         current = self._state.records.get(target.key)
         owns_record = (
@@ -868,6 +873,8 @@ class ApprovalLifecycle:
             return
         if error is not None:
             record.admitted.set_exception(error)
+            # the settlement's owner reports the error; a gate nobody awaits stays silent
+            record.admitted.exception()
         else:
             assert resolution is not None
             record.admitted.set_result(resolution)
@@ -910,7 +917,12 @@ class ApprovalLifecycle:
             admitted = self._begin_cancel(key, reason)
         if admitted is None:
             return None
-        return await asyncio.shield(admitted)
+        try:
+            return await asyncio.shield(admitted)
+        except Exception:
+            # the settlement that failed the gate is its one report; the core
+            # falls back to the durable state
+            return None
 
     async def _finish_external(self, record: ApprovalRecord) -> None:
         resolution = record.target.store.approval_resolution_now(
