@@ -290,11 +290,12 @@ class TUIApp(
             self.loop.store,
             replay_provider_loader=lambda: session_replay_provider(session_dir),
         )
-        history_pager = PagedTranscriptHistory(self._history_source)
+        self._root_pager = PagedTranscriptHistory(self._history_source)
         self._user_nav_presses: deque[str] = deque()
         self._user_nav_task: asyncio.Task[None] | None = None
         # Root view from before the finder opened: (follow tail, top row, pages).
         self._finder_return: tuple[bool, Any, tuple[str, ...]] | None = None
+        self._presenting_notifications: set[str] = set()
         self._history_marker_tasks: set[asyncio.Task[None]] = set()
         self._rendering_history = False
         self._live_sequence = 0
@@ -382,7 +383,7 @@ class TUIApp(
         self._mcp_manager = MCPManager(self.loop._mcp_management)
         self._status_restore_text = ""
         self._status_restore_cursor = 0
-        self._agent_navigation = AgentNavigation(self.loop.store, history_pager)
+        self._agent_navigation = AgentNavigation(self.loop.store, self._root_pager)
         self._root_notices = RootNoticeRows(app)
         self._agent_navigation._main_transcript_widget = self._transcript
         self._agent_navigation._on_view_change = lambda: app._viewed_session_changed()
@@ -398,7 +399,6 @@ class TUIApp(
             rollback_path=self._agent_navigation._rollback_view_transition,
             finish_path=self._agent_navigation._finish_view_transition,
             render_active=lambda: app._render_active_resident_history(),
-            root_endpoint=lambda: self.loop.store.active_branch_head_id(),
             invalidate=lambda: app._invalidate_prompt(),
         )
         self._agent_navigation.transcript_control.on_history_edge = (
@@ -710,14 +710,17 @@ class TUIApp(
                 self._agent_navigation.transcript_control.history_pager.pages
             )
         else:
-            self._render_resident_history()
-            if self._loop_state == "approval":
-                self._approval_units.clear()
-                self._present_pending_approvals()
+            self._render_root_resident_history()
         # The redraw replaced the units an open finder's rows point at.
         transcript = self._viewed_transcript()
         if self._active_finder is transcript and transcript.finder_active:
             self._publish_history_search_target(transcript, None, self._finder_field.text)
+
+    def _render_root_resident_history(self) -> None:
+        self._render_resident_history()
+        if self._loop_state == "approval":
+            self._approval_units.clear()
+            self._present_pending_approvals()
 
     def _request_history_edge(self, direction: str) -> None:
         """Load the page at the edge the viewed transcript met."""
@@ -786,7 +789,9 @@ class TUIApp(
     async def _reveal_adjacent_user(self, direction: str) -> None:
         """Page to the adjacent prompt the resident rows cannot put on the top row."""
 
-        pager = self._agent_navigation.transcript_control.history_pager
+        owner = self._agent_navigation.transcript_control
+        pager = owner.history_pager
+        path = self._viewed_session_path()
         transcript = self._viewed_transcript()
         if direction == "newer" and not pager.can_load_newer:
             # The session tail is resident, so the next prompt is too close to
@@ -810,6 +815,8 @@ class TUIApp(
                 target = await pager.navigate_user(
                     durable[0 if direction == "older" else -1], direction
                 )
+        if path != self._viewed_session_path() or pager is not owner.history_pager:
+            return
         if target is not None:
             self._render_active_resident_history()
             if transcript.restore_durable_scroll_anchor((target, 0, 0)):
@@ -817,8 +824,9 @@ class TUIApp(
                 return
         if direction == "newer":
             await self._load_transcript_page(reset=True)
-            transcript.scroll_to_bottom()
-            self._invalidate_prompt()
+            if path == self._viewed_session_path() and pager is owner.history_pager:
+                transcript.scroll_to_bottom()
+                self._invalidate_prompt()
 
     def _resident_page_keys(self) -> tuple[str, ...]:
         pager = self._agent_navigation.transcript_control.history_pager
@@ -981,7 +989,7 @@ class TUIApp(
             if self._terminal_restored
             else None
         )
-        await self._agent_navigation.transcript_control.history_pager.close()
+        await self._root_pager.close()
 
     def _restore_closed_history(self) -> None:
         snapshot = getattr(self, "_closed_history_snapshot", None)
@@ -1232,12 +1240,11 @@ class TUIApp(
         self._agent_navigation.focus_list()
 
     def _append_transcript(self, renderable: RenderableType | None) -> None:
-        # The shared pager holds the child's pages; root reloads from its anchor on return.
-        if renderable is not None and not self._agent_navigation.child_view_active:
+        if renderable is not None:
             self._transcript.append(renderable)
             if not self._rendering_history:
                 entry_id = self.loop.store.active_branch_head_id()
-                if entry_id is None or entry_id == self._agent_navigation.transcript_control.history_pager.endpoint_id:
+                if entry_id is None or entry_id == self._root_pager.endpoint_id:
                     self._live_sequence += 1
                     entry_id = f"live:{self._live_sequence}"
                     unit_ordinal = 0
@@ -1247,7 +1254,7 @@ class TUIApp(
                         self._live_unit_ordinal = 0
                     unit_ordinal = self._live_unit_ordinal
                     self._live_unit_ordinal += 1
-                self._agent_navigation.transcript_control.history_pager.append_live(
+                self._root_pager.append_live(
                     entry_id, renderable, unit_ordinal=unit_ordinal
                 )
 

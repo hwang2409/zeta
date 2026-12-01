@@ -32,20 +32,28 @@ from tests.support.tui_child_view_home import (
     ChildViewHome,
     generate_child_view_home,
 )
+from zeta.core.approval import ApprovalRequest
 from zeta.core.checkpoints.mutation import AppendConversationRows, ConversationRow
+from zeta.core.commands.custom_commands import CustomCommand
+from zeta.core.hooks import HookManager
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
+    ErrorInfo,
     Message,
     MessageRole,
     StreamEvent,
     StreamEventType,
     TextContent,
+    ThinkingContent,
     ToolCall,
+    ToolResult,
+    ToolUseContent,
 )
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 from zeta.tools._shared.background_task_types import BackgroundTaskNotice
 from zeta.tui.app import TUIApp
+from zeta.tui.fork_session import OwnedApproval, RuntimeResult
 
 
 async def _wait_until(check: Callable[[], bool], *, what: str) -> None:
@@ -371,55 +379,215 @@ async def test_running_child_streams_text_in_real_tui(
 
 
 @pytest.mark.asyncio
-async def test_root_follows_latest_tail_after_child_view(tmp_path: Path) -> None:
-    # Use a private fixture: this journey adds durable rows to the root log.
-    fixture = await asyncio.to_thread(generate_child_view_home, tmp_path)
-    with await asyncio.to_thread(
-        ConversationStore, fixture.home / "sessions", session_id=fixture.session_id
-    ) as store:
-        async def append_root_rows(count: int, marker: str) -> None:
-            texts = [f"root update {i}" for i in range(count - 1)] + [marker]
-            rows = tuple(
-                ConversationRow("message", {"message": Message(
-                    MessageRole.ASSISTANT, [TextContent(text)]
-                ).to_dict()})
-                for text in texts
-            )
-            delta = await store.commit_async(AppendConversationRows(rows), store.conversation_generation)
-            entry = delta.committed_entries[-1]
-            assert store.active_branch_head_id() == entry.id
-            assert entry.data["message"]["content"][0]["text"] == marker
+@pytest.mark.parametrize("producer", [
+    "hook", "retry", "account", "notification", "thought", "failure",
+    "cancel", "cancel-partial", "passthrough", "macro", "tool", "nested", "approval", "fork", "parked", "sustained",
+])
+async def test_root_paint_survives_child_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, producer: str,
+) -> None:
+    visible = await _run_root_paint_case(tmp_path / "visible", monkeypatch, producer, hidden=False)
+    hidden = await _run_root_paint_case(tmp_path / "hidden", monkeypatch, producer, hidden=True)
+    assert visible == hidden
 
-        # Fill the first page with enough rendered units to use virtual history.
-        initial_tail = "root-tail-before-child-view"
-        await append_root_rows(128, initial_tail)
-        app = TUIApp(
-            AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
-            provider="codex", model="offline", resumed=True, zeta_home=fixture.home,
-        )
-        output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=120), enable_cpr=False)
+
+async def _run_root_paint_case(
+    home: Path, monkeypatch: pytest.MonkeyPatch, producer: str, *, hidden: bool,
+) -> list[str]:
+    rows = ["root-B5R-first", f"root-B5R-{producer}", "root-B5R-last"]
+    call = ToolCall("call", "bash", {"command": "true"})
+    with ConversationStore(home / "sessions", session_id="root") as store:
+        with ConversationStore(store.session_dir / "agents", session_id="1") as child:
+            child.start_agent_lifecycle(
+                handle="root:1", started_at="2026-01-01T00:00:00+00:00",
+                depth=1, agent_type="worker", description="worker 1",
+            )
+            child.append_message(Message(MessageRole.ASSISTANT, [TextContent("child fixture")]))
+        hooks = HookManager((), session_id="root")
+        loop = AgentLoop(FakeBackend([]), store, hooks=hooks, skill_catalog=SkillCatalog.empty())
+        app = TUIApp(loop, provider="codex", model="offline", resumed=True, zeta_home=home)
+
+        async def foreground_turn(*args, **kwargs):
+            if producer == "retry":
+                yield StreamEvent(StreamEventType.RETRY, data={"text": rows[1]})
+            elif producer == "account":
+                yield StreamEvent(StreamEventType.ACCOUNT_LIMIT, data={"account": rows[1]})
+            elif producer == "thought":
+                yield StreamEvent(StreamEventType.MESSAGE_UPDATE, content=ThinkingContent(rows[1]))
+                answer = Message(MessageRole.ASSISTANT, [TextContent("root-B5R-answer")])
+                yield StreamEvent(StreamEventType.MESSAGE_UPDATE, content=answer.content[0])
+                store.append_message(answer)
+                yield StreamEvent(StreamEventType.MESSAGE_END, message=answer)
+            elif producer in {"cancel", "cancel-partial", "failure"}:
+                body = TextContent("root-B5R-partial")
+                if producer != "cancel":
+                    yield StreamEvent(StreamEventType.MESSAGE_UPDATE, content=body)
+                if producer == "cancel-partial":
+                    loop._persist_partial_for_control([body], None)
+                if producer != "failure":
+                    raise asyncio.CancelledError
+                error = ErrorInfo("backend_error", rows[1])
+                loop._persist_partial_with_cancelled_tools(
+                    [body, ToolUseContent(call)], None, failure=error,
+                )
+                yield StreamEvent(StreamEventType.ERROR, error=error)
+
+        async def shell_macro(registry, call, log_path, *, lifecycle_sink, **kwargs):
+            lifecycle_sink("execution_start")
+            return ToolResult(call.id, rows[1], structured_content={"exit_code": 0})
+
+        monkeypatch.setattr(loop, "run_turn", foreground_turn)
+        monkeypatch.setattr("zeta.tui.slash_handlers.command_runtime.run_shell_macro", shell_macro)
+        width = 120
+        output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=width), enable_cpr=False)
         with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
             session = app._make_session()
             run_task = asyncio.create_task(app.run(session))
             try:
-                await _wait_until(lambda: session.app.is_running, what="running TUIApp")
-                await _wait_for_screen(app, initial_tail, "initial root tail")
-                transcript = app._transcript
-                assert transcript.follow_tail
-                assert len(transcript.units) >= 128
-                assert transcript.durable_scroll_anchor is not None
+                await _wait_until(lambda: session.app.is_running and app.interaction_ready(), what="ready TUI")
 
-                await _enter_child(app, pipe)
-                final_tail = "root-tail-after-child-view"
-                # The old anchor's one newer page cannot reach this marker.
-                await append_root_rows(260, final_tail)
-                await _return_to_root(app, pipe)
+                def notice(text: str) -> None:
+                    loop._publish_background_event(StreamEvent(
+                        StreamEventType.CONFIG_CHANGED, data={"message": text},
+                    ))
 
-                assert transcript.follow_tail, "returning from a child stopped root tail-follow"
-                await _wait_for_screen(app, final_tail, "latest root tail after returning with h")
+                def tool_event(kind: StreamEventType, tool_call: ToolCall, **kwargs) -> None:
+                    loop._publish_background_event(StreamEvent(kind, tool_call=tool_call, **kwargs))
+
+                with set_app(session.app):
+                    if producer != "sustained":
+                        notice(rows[0])
+                    if producer in {"tool", "nested"}:
+                        tool_event(StreamEventType.TOOL_EXECUTION_START, call)
+                    if producer == "parked":
+                        for index in range(64):
+                            notice(f"parked fixture {index:02}")
+                        await _terminal_text(app)
+                        app._transcript.scroll_to_top()
+                        app._invalidate_prompt()
+                        await _wait_for_screen(app, rows[0], "parked root before switching")
+                        anchor = app._transcript.scroll_anchor
+                    if hidden:
+                        await _enter_child(app, pipe, child_id="1")
+                    if producer == "fork":
+                        app.request_open_fork("discussion")
+                        assert await await_or_fail(run_task, what="main suspends for discussion") is RuntimeResult.OPEN_CHILD
+                        assert app.take_open_fork() == "discussion"
+                        with ConversationStore(home / "sessions", session_id="discussion") as fork_store:
+                            fork = TUIApp(
+                                AgentLoop(FakeBackend([]), fork_store, skill_catalog=SkillCatalog.empty()),
+                                provider="codex", model="offline", zeta_home=home,
+                            )
+                            fork_session = fork._make_session()
+                            fork_task = asyncio.create_task(fork.run(fork_session))
+                            try:
+                                await _wait_until(lambda: fork_session.app.is_running and fork.interaction_ready(), what="discussion ready")
+                                notice(rows[1])
+                                assert not re.findall(r"root-B5R-[a-z]+", await _terminal_text(fork))
+                                fork.request_return_to_main()
+                                assert await await_or_fail(fork_task, what="discussion returns to main") is RuntimeResult.RETURN_TO_PARENT
+                            finally:
+                                if not fork_task.done():
+                                    fork.request_exit()
+                                    await await_or_fail(fork_task, what="discussion shutdown")
+                                await fork.leave_fork()
+                        session = app._make_session()
+
+                        run_task = asyncio.create_task(app.run(session, resume_ui=True))
+                        await _wait_until(lambda: session.app.is_running and app.interaction_ready(), what="main resumed")
+                    elif producer == "parked":
+                        width = 100
+                        app._invalidate_prompt()
+                    elif producer == "hook":
+                        hooks.notice_sink(rows[1])
+                    elif producer == "notification":
+                        delta = await store.commit_async(AppendConversationRows((
+                            ConversationRow("notification", {
+                                "kind": "task_exited", "origin": "notification", "task_id": "b5r",
+                                "headline": rows[1], "exit_code": 0, "output_tail": "",
+                            }),
+                        )), store.conversation_generation)
+                        entry = delta.committed_entries[-1]
+                        event = StreamEvent(StreamEventType.AGENT_NOTIFICATION, data={
+                            **entry.data, "notification_id": entry.id,
+                        })
+                        loop._publish_background_event(event)
+                        loop._publish_background_event(event)
+                    elif producer == "passthrough":
+                        await app._run_shell_passthrough("printf fixture")
+                    elif producer == "macro":
+                        command = CustomCommand(rows[1], "", "true", home / "fixture.md", "test", kind="exec")
+                        await app.slash_exec_macro(command, "")
+                    elif producer in {"tool", "nested"}:
+                        if producer == "nested":
+                            nested = ToolCall("nested", "bash", {"command": "true"})
+                            data = {"code_parent_id": call.id}
+                            tool_event(StreamEventType.TOOL_EXECUTION_START, nested, data=data)
+                            tool_event(StreamEventType.TOOL_EXECUTION_END, nested, data=data,
+                                       tool_result=ToolResult(nested.id, "root-B5R-inner"))
+                        tool_event(StreamEventType.TOOL_EXECUTION_END, call,
+                                   tool_result=ToolResult(call.id, rows[1]))
+                    elif producer == "approval":
+                        approval = OwnedApproval(app, ApprovalRequest("fixture", call, label=rows[1]))
+                        app.sync_visible_approvals((approval,))
+                    elif producer == "sustained":
+                        for batch in range(20):
+                            for index in range(75):
+                                notice(f"fixture output {batch}/{index}")
+                            await asyncio.sleep(0)  # let the runtime publish and trim this batch
+                        assert len(app._transcript.units) <= app._root_notices.MAX_UNITS
+                        assert len(app._root_pager.descriptors) == 4
+                        assert app._transcript.follow_tail
+                        assert "older transcript rows omitted" in Text.from_ansi(app._transcript.render(120)).plain
+                        notice(rows[0])
+                        notice(rows[1])
+                    elif producer.startswith("cancel"):
+                        with pytest.raises(asyncio.CancelledError):
+                            await app._consume_turn("offline foreground fixture")
+                    else:
+                        await app._consume_turn("offline foreground fixture")
+                    if producer != "parked":
+                        notice(rows[-1])
+                    app._invalidate_prompt()
+
+                pattern = r"root-B5R-[a-z]+|\[aborted\]"
+                if hidden and producer != "fork":
+                    assert not re.findall(pattern, await _terminal_text(app))
+                    await _return_to_root(app, pipe)
+                    assert not app._agent_navigation.transcript_control._child_pager.descriptors
+                if producer == "parked":
+                    await _wait_for_screen(app, rows[0], "parked root after resize")
+                    assert app._transcript.scroll_anchor == anchor
+                    with set_app(session.app):
+                        app._transcript.scroll_to_bottom()
+                        notice(rows[0])
+                        notice(rows[1])
+                        notice(rows[-1])
+                        app._invalidate_prompt()
+                drawn = re.findall(pattern, await _terminal_text(app))
+                expected_middle = {
+                    "thought": [rows[1], "root-B5R-answer"],
+                    "cancel": ["[aborted]"],
+                    "cancel-partial": ["root-B5R-partial", "[aborted]"],
+                    "failure": ["root-B5R-partial", rows[1]],
+                    "nested": [rows[1], "root-B5R-inner"],
+                }.get(producer, [rows[1]])
+                assert drawn == [rows[0], *expected_middle, rows[-1]], f"{producer} row must return once in order: {drawn!r}"
+                if producer != "fork":
+                    await _enter_child(app, pipe, child_id="1")
+                    await _return_to_root(app, pipe)
+                with set_app(session.app):
+                    app._invalidate_prompt()
+                assert re.findall(pattern, await _terminal_text(app)) == drawn
+                if producer == "approval":
+                    with set_app(session.app):
+                        app.sync_visible_approvals(())
+                    assert re.findall(pattern, await _terminal_text(app)) == [rows[0], rows[-1]]
+                return drawn
             finally:
-                app.request_exit()
-                await await_or_fail(run_task, what="root tail regression TUI shutdown")
+                with set_app(session.app):
+                    app.request_exit()
+                await await_or_fail(run_task, what="root paint regression TUI shutdown")
 
 
 @pytest.mark.asyncio
@@ -1044,12 +1212,9 @@ async def test_real_tui_child_view_journey(
                 assert restored_rows == scrolled_rows, (
                     "child-return: the drawn top rows changed from the parked view"
                 )
-                assert not app._transcript.units, (
-                    "child-return: the inactive root widget still holds rendered units"
-                )
-                assert len(
-                    app._agent_navigation.transcript_control.history_pager.descriptors
-                ) <= 4, "child-return: retained pages exceed the global four-page budget"
+                assert app._transcript.units, "child-return: root paint was not retained"
+                assert len(app._root_pager.descriptors) <= 4
+                assert len(control.history_pager.descriptors) <= 4
                 assert session.default_buffer.text == CHILD_PROMPT, (
                     "child-return: selected prompt was not restored"
                 )

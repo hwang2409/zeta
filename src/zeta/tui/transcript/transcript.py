@@ -203,7 +203,8 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         *,
         max_lines: int | None = None,
     ) -> None:
-        self._units: list[_TranscriptUnit | None] = []
+        self._units: list[_TranscriptUnit] = []
+        self._insert = self._insert_unit
         self._tools: dict[ToolLifecycleKey, _ToolUnit] = {}
         self._background_tools: set[ToolLifecycleKey] = set()
         self._card_units: dict[ToolLifecycleKey, _ToolUnit] = {}
@@ -299,13 +300,23 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         self._search_cache.clear()
         self._highlight_cache = None
 
+    def bind_insert_owner(self, owner: Callable) -> None:
+        """Bind the widget's insertion policy once, before the first paint."""
+        assert not self._next_key and self._insert == self._insert_unit
+        self._insert = owner(self._insert_unit)
+
     def _append_unit(self, value: RenderableType | _ToolUnit | None) -> _TranscriptUnit:
+        return self._insert(value)
+
+    def _insert_unit(
+        self, value: RenderableType | _ToolUnit | None, index: int | None = None,
+    ) -> _TranscriptUnit:
         history_identity = None
-        if self._history_entry_id is not None and value is not None:
+        if index is None and self._history_entry_id is not None and value is not None:
             history_identity = (self._history_entry_id, self._history_unit_ordinal)
             self._history_unit_ordinal += 1
         unit = _TranscriptUnit(self._next_key, value, history_identity)
-        self._units.append(unit)
+        self._units.insert(len(self._units) if index is None else index, unit)
         self._unit_set.add(unit)
         self._next_key += 1
         self._bump_revision()
@@ -382,6 +393,11 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
             previous = self._units[index - 1] if index > 0 else None
             if previous is not None and previous.value is None:
                 self.remove(previous)
+        if isinstance(unit.value, _ToolUnit):
+            for key, card_unit in tuple(self._card_units.items()):
+                if card_unit is unit.value:
+                    card_unit.card.release_transcript_source()
+                    del self._card_units[key]
         self._units.remove(unit)
         if unit not in self._units:
             self._unit_set.remove(unit)
@@ -396,6 +412,7 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         self._unit_locations_cache.pop(unit.key, None)
         self._unit_search_cache.pop(unit.key, None)
         self._height_indexes.clear()
+        self._unit_heights.clear()
         self._bump_revision()
 
     def append_blank(self) -> None:

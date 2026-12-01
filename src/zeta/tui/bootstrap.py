@@ -158,8 +158,8 @@ def background_notice(
     else:
         message = notice.message if not isinstance(notice, str) else notice
     if message is not None:
-        app._root_notices.publish(Text(message, style=_theme.DIM), blank_before=None)
         try:
+            app._print(Text(message, style=_theme.DIM))
             app._invalidate_background_prompt()
         except (ValueError, BrokenPipeError, OSError):
             pass
