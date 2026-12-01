@@ -929,8 +929,10 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
                     self._tools.pop(name, None)
                 self._mcp_owned.clear()
                 self._mcp_hidden.clear()
-                done, _ = await asyncio.wait({self._spill_close}, timeout=2.5)
-                if done:
+                # A repeated close can run after the task's event loop has closed.
+                if not self._spill_close.done():
+                    await asyncio.wait({self._spill_close}, timeout=2.5)
+                if self._spill_close.done():
                     self._spill_close.result()
                 else:
                     logger.warning("tool registry spill cleanup is still pending")
