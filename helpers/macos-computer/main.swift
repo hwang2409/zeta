@@ -318,6 +318,7 @@ final class EventGate {
     }
 
     private let validation: (CGPoint?) throws -> Destination?
+    private let browserPressValidation: ((CGPoint) throws -> Destination?)?
     private let addressedPoster: (CGEvent, WindowIdentity.Key) -> Void
     private let press: (AXUIElement) throws -> Void
     private var addressedReleases: [CGMouseButton: (CGEvent, WindowIdentity.Key)] = [:]
@@ -342,6 +343,7 @@ final class EventGate {
     private var cursor = CGPoint.zero
 
     init(killed: Flag, validation: @escaping (CGPoint?) throws -> Destination? = { _ in nil },
+         browserPressValidation: ((CGPoint) throws -> Destination?)? = nil,
          addressedPoster: @escaping (CGEvent, WindowIdentity.Key) -> Void = { $0.postToPid($1.pid) },
          press: @escaping (AXUIElement) throws -> Void = { hit in
              let status = AXUIElementPerformAction(hit, kAXPressAction as CFString)
@@ -351,6 +353,7 @@ final class EventGate {
          }, poster: @escaping (CGEvent) -> Void) {
         self.killed = killed
         self.validation = validation
+        self.browserPressValidation = browserPressValidation
         self.addressedPoster = addressedPoster
         self.press = press
         self.poster = poster
@@ -361,7 +364,12 @@ final class EventGate {
         defer { lock.unlock() }
         do {
             try checkKilled(killed)
-            let target = try validation(input.point)
+            let target: Destination?
+            if case let .press(point) = input, let browserPressValidation {
+                target = try browserPressValidation(point)
+            } else {
+                target = try validation(input.point)
+            }
             try checkKilled(killed)
             if let target {
                 try confined(input, to: target)
@@ -388,6 +396,8 @@ final class EventGate {
         switch input {
         case .press:
             guard let hit = target.hit else { throw HelperError.actionRefused("browser click has no claimed hit") }
+            try guardInput()
+            try checkKilled(killed)
             try press(hit)
         case let .element(_, claim, verify, write):
             guard target.window == claim else { throw HelperError.staleElement }
@@ -493,6 +503,10 @@ final class EventGate {
 var eventGate = EventGate(killed: killed, validation: { point in
     guard evalWindow.enabled else { return nil }
     let scope = try evalWindow.scope(point: point)
+    return .init(window: scope.target, hit: scope.hit)
+}, browserPressValidation: { point in
+    guard evalWindow.isBrowserTrial else { return nil }
+    let scope = try evalWindow.scope(point: point, browserPress: true)
     return .init(window: scope.target, hit: scope.hit)
 }) { $0.post(tap: .cghidEventTap) }
 var activeKill = killed
@@ -1058,9 +1072,10 @@ func selfTestConfinement() throws {
           canonicalDocumentPath("https://example.test/doc.txt") == nil else {
         throw HelperError.internalError("fixture path canonicalization failed")
     }
-    func row(_ pid: pid_t, _ id: CGWindowID, _ title: String? = nil, x: CGFloat = 0, onscreen: Bool = true, height: CGFloat = 200) throws -> WindowIdentity {
+    func row(_ pid: pid_t, _ id: CGWindowID, _ title: String? = nil, x: CGFloat = 0, onscreen: Bool = true,
+             height: CGFloat = 200, layer: Int = 0) throws -> WindowIdentity {
         var fields: [String: Any] = [
-            kCGWindowOwnerPID as String: pid, kCGWindowNumber as String: id, kCGWindowLayer as String: 0,
+            kCGWindowOwnerPID as String: pid, kCGWindowNumber as String: id, kCGWindowLayer as String: layer,
             kCGWindowBounds as String: CGRect(x: x, y: 0, width: 200, height: height).dictionaryRepresentation,
             kCGWindowIsOnscreen as String: onscreen,
         ]
@@ -1169,6 +1184,52 @@ func selfTestConfinement() throws {
         }
         guard (outcome, validations, writes) == expected else {
             throw HelperError.internalError("confined semantic delivery failed: \(row), \(outcome), \(validations), \(writes)")
+        }
+    }
+    let popup = try row(1, 8, layer: 101)
+    let foreignPopup = try row(2, 8, layer: 101)
+    let popupPoint = CGPoint(x: 120, y: 100)
+    let baseline: Set<WindowIdentity.Key> = [claimed.key]
+    let popupCases: [(String, Set<WindowIdentity.Key>?, pid_t, [WindowIdentity], String, Int)] = [
+        ("new CfT item", baseline, 1, [popup], "success", 1),
+        ("other AX pid", baseline, 2, [popup], "not_permitted", 0),
+        ("other window pid", baseline, 1, [foreignPopup], "not_permitted", 0),
+        ("present at claim", baseline.union([popup.key]), 1, [popup], "not_permitted", 0),
+        ("TextEdit", nil, 1, [popup], "not_permitted", 0),
+        ("secondary top-level window", baseline, 1, [otherWindow], "not_permitted", 0),
+        ("closed", baseline, 1, [], "not_permitted", 0),
+        ("obscured", baseline, 1, [otherApp, popup], "not_permitted", 0),
+        ("ambiguous", baseline, 1, [popup, try row(1, 9, layer: 101)], "not_permitted", 0),
+        ("scroll", baseline, 1, [popup], "not_permitted", 0),
+        ("kill during validation", baseline, 1, [popup], "killed", 0),
+        ("kill during press", baseline, 1, [popup], "killed", 1),
+        ("AXPress failure", baseline, 1, [popup], "action_refused", 1),
+    ]
+    for (name, baseline, pid, windows, expected, count) in popupCases {
+        let flag = Flag()
+        var presses = 0
+        var posts = 0
+        let gate = EventGate(killed: flag, validation: { _ in
+            throw HelperError.notPermitted("not the claimed window")
+        }, browserPressValidation: { point in
+            guard WindowIdentity.isBrowserPopup(claimed.key, baseline: baseline, pid: pid, role: kAXMenuItemRole,
+                                                window: nil, point: point, onscreen: windows) else {
+                throw HelperError.notPermitted("not a browser popup")
+            }
+            if name == "kill during validation" { flag.set() }
+            return .init(window: claimed.key, hit: hit)
+        }, addressedPoster: { _, _ in posts += 1 }, press: { element in
+            guard CFEqual(element, hit) else { throw HelperError.internalError("wrong popup AX hit") }
+            presses += 1
+            if name == "kill during press" { flag.set() }
+            if name == "AXPress failure" { throw HelperError.actionRefused("injected popup press failure") }
+        }) { _ in posts += 1 }
+        let input: EventGate.Input = name == "scroll" ? .pointer(event, .scrollWheel, popupPoint, .left) : .press(popupPoint)
+        let outcome: String
+        do { try gate.deliver(input); outcome = "success" }
+        catch let error as HelperError { outcome = error.code }
+        guard outcome == expected, presses == count, posts == 0 else {
+            throw HelperError.internalError("popup delivery table failed: \(name), \(outcome), presses=\(presses), posts=\(posts)")
         }
     }
     for route in ["pid", "AXPress"] {

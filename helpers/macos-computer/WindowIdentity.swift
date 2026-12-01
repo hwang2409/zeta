@@ -104,4 +104,16 @@ struct WindowIdentity: Equatable {
     static func isHit(_ claim: Key, pid: pid_t, window: Key?) -> Bool {
         pid == claim.pid && window == claim
     }
+
+    static func isBrowserPopup(_ claim: Key, baseline: Set<Key>?, pid: pid_t, role: String,
+                               window: Key?, point: CGPoint, onscreen: [Self]) -> Bool {
+        // Only registerBrowser's birth-verified child with a disposable profile gets a baseline.
+        // Unlike TextEdit, user windows cannot open into that isolated CfT process.
+        guard let baseline, pid == claim.pid, role == kAXMenuItemRole else { return false }
+        let covering = onscreen.filter { $0.onscreen && $0.bounds.contains(point) }
+        // Quartz lists front to back. 101 is the native select layer measured on CfT.
+        guard let popup = covering.first, popup.key.pid == pid, popup.layer == 101,
+              !baseline.contains(popup.key), window == nil || window == popup.key else { return false }
+        return covering.dropFirst().allSatisfy { $0.key.pid != pid || $0.layer != 101 }
+    }
 }
