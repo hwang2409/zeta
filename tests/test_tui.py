@@ -348,7 +348,8 @@ def test_app_reexports_backend_helpers() -> None:
     assert callable(background_notice)
 
 
-def test_mcp_background_notice_is_dim_in_forced_terminal() -> None:
+@pytest.mark.asyncio
+async def test_mcp_background_notice_is_dim_in_forced_terminal(tmp_path: Path) -> None:
     output = StringIO()
     console = _test_console(output)
     rendered: list[Text] = []
@@ -357,10 +358,11 @@ def test_mcp_background_notice_is_dim_in_forced_terminal() -> None:
         rendered.append(value)
         console.print(value)
 
-    background_notice(
-        SimpleNamespace(_print=print_notice, _invalidate_background_prompt=lambda: None),
-        "mcp · server mounted",
-    )
+    with ConversationStore(tmp_path / "sessions") as store:
+        app = _test_tui_app(store, output)
+        async with owned_app(app):
+            app._print = print_notice
+            background_notice(app, "mcp · server mounted")
 
     assert rendered[0].style == DIM
     assert "\x1b[" in output.getvalue()
@@ -977,13 +979,14 @@ def test_shutdown_does_not_surface_task_kill_notification_after_snapshot(
     store.close()
 
 
-def test_other_background_notices_remain_visible() -> None:
-    rendered: list[Text] = []
-    background_notice(
-        SimpleNamespace(_print=rendered.append, _invalidate_background_prompt=lambda: None),
-        "background task task-1 killed",
-    )
-    assert [item.plain for item in rendered] == ["background task task-1 killed"]
+@pytest.mark.asyncio
+async def test_other_background_notices_remain_visible(tmp_path: Path) -> None:
+    output = StringIO()
+    with ConversationStore(tmp_path / "sessions") as store:
+        app = _test_tui_app(store, output)
+        async with owned_app(app):
+            background_notice(app, "background task task-1 killed")
+    assert Text.from_ansi(output.getvalue()).plain.strip() == "background task task-1 killed"
 
 
 @pytest.mark.asyncio
