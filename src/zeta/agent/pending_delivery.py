@@ -18,6 +18,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..core.checkpoints import ConversationEntry
+from ..core.child_questions import answer_question_id
 from ..core.child_runs import read_agent_status
 from ..core.store import (
     ConversationStore,
@@ -26,7 +27,6 @@ from ..core.store import (
 )
 from ..core.store._pending_prompts import (
     PENDING_PROMPT_ID_METADATA,
-    QUESTION_ANSWER_PATTERN,
     PendingPromptWriterReloadedError,
 )
 from ..core.store._step_delivery import (
@@ -916,8 +916,7 @@ async def send_to_run(
     if rejection is not None:
         return rejection
     transition = owner.run_transition(child_instance_id)
-    match = QUESTION_ANSWER_PATTERN.match(message)
-    question_id = match.group(1) if match is not None else None
+    question_id = answer_question_id(message)
 
     async def enqueue() -> None:
         await channel.produce_to(
