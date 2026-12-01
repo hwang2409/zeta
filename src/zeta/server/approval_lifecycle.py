@@ -919,7 +919,7 @@ class ApprovalLifecycle:
             return None
         try:
             return await asyncio.shield(admitted)
-        except Exception:
+        except Exception:  # noqa: BLE001
             # the settlement that failed the gate is its one report; the core
             # falls back to the durable state
             return None
