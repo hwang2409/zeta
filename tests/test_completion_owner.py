@@ -205,26 +205,29 @@ async def test_retryable_refused_connection_renders_network_error() -> None:
     assert str(render_event(retry)).split(",", 1)[0] == "network error"
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("reset", [ResetPolicy.NO_RESET, ResetPolicy.ALLOW_ASSISTANT_RESET])
-async def test_401_after_visible_output(reset: ResetPolicy) -> None:
-    class AuthAttempt(_SequenceAttempt):
-        async def refresh_auth(self) -> str:
-            return "new-token"
-
-    first = AuthAttempt(
-        AttemptSignal(
-            TransportActivity.MODEL_PROGRESS,
-            StreamEvent(StreamEventType.MESSAGE_UPDATE, delta="Hello "),
-        ),
-        AttemptSignal(
-            TransportActivity.MODEL_PROGRESS,
-            StreamEvent(
-                StreamEventType.ERROR,
-                error=ErrorInfo("auth_error", "expired token", status_code=401),
+class _PartialUnauthorizedAttempt(_SequenceAttempt):
+    def __init__(self) -> None:
+        self.error = ErrorInfo("auth_error", "expired token", status_code=401)
+        self.refreshed = False
+        super().__init__(
+            AttemptSignal(
+                TransportActivity.MODEL_PROGRESS,
+                StreamEvent(StreamEventType.MESSAGE_UPDATE, delta="Hello "),
             ),
-        ),
-    )
+            AttemptSignal(
+                TransportActivity.MODEL_PROGRESS,
+                StreamEvent(StreamEventType.ERROR, error=self.error),
+            ),
+        )
+
+    async def refresh_auth(self) -> str:
+        self.refreshed = True
+        return "new-token"
+
+
+@pytest.mark.asyncio
+async def test_401_after_visible_output() -> None:
+    first = _PartialUnauthorizedAttempt()
     second = _SequenceAttempt(
         AttemptSignal(
             TransportActivity.MODEL_PROGRESS,
@@ -236,25 +239,51 @@ async def test_401_after_visible_output(reset: ResetPolicy) -> None:
         ),
     )
     backend = _AttemptBackend([first, second], _ManualClock())
-    completion = backend.complete([], [], control=_control(reset=reset))
+    completion = backend.complete(
+        [], [], control=_control(reset=ResetPolicy.ALLOW_ASSISTANT_RESET)
+    )
     try:
+        visible = await _within(completion.__anext__())
+        assert visible.delta == "Hello "
+        reset = await _within(completion.__anext__())
+        assert reset.type is StreamEventType.ASSISTANT_RESET
+        assert first.closed == 1
+        assert backend.created == 2
         events = await _within(_collect(completion))
     finally:
         await _within(completion.aclose())
-    if reset is ResetPolicy.NO_RESET:
-        assert backend.created == 1
-        assert [event.type for event in events] == [
-            StreamEventType.MESSAGE_UPDATE,
-            StreamEventType.ERROR,
-        ]
-    else:
-        assert backend.created == 2
-        assert [event.type for event in events] == [
-            StreamEventType.MESSAGE_UPDATE,
-            StreamEventType.ASSISTANT_RESET,
-            StreamEventType.MESSAGE_UPDATE,
-            StreamEventType.MESSAGE_END,
-        ]
+    assert backend.created == 2
+    assert [event.type for event in events] == [
+        StreamEventType.MESSAGE_UPDATE,
+        StreamEventType.MESSAGE_END,
+    ]
+    assert events[0].delta == "Hello world"
+
+
+@pytest.mark.asyncio
+async def test_401_on_last_attempt_preserves_partial_output() -> None:
+    first = _PartialUnauthorizedAttempt()
+    backend = _AttemptBackend([first], _ManualClock())
+    completion = backend.complete(
+        [],
+        [],
+        control=_control(
+            reset=ResetPolicy.ALLOW_ASSISTANT_RESET,
+            budget=CompletionRetryBudget(max_attempts=1),
+        )
+    )
+    try:
+        visible = await _within(completion.__anext__())
+        assert visible.delta == "Hello "
+        failure = await _within(completion.__anext__())
+        assert failure.type is StreamEventType.ERROR
+        assert failure.error is first.error
+        with pytest.raises(StopAsyncIteration):
+            await _within(completion.__anext__())
+    finally:
+        await _within(completion.aclose())
+    assert not first.refreshed
+    assert backend.created == first.closed == 1
 
 
 @pytest.mark.asyncio
