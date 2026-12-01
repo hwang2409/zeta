@@ -16,6 +16,7 @@ from pathlib import Path
 from types import MappingProxyType, TracebackType
 from typing import Any
 
+from .._unix_permissions import prepare_socket_directory
 from ..config.settings import load_settings
 from ..core.session import SessionError
 from ..locking import socket_lock
@@ -125,7 +126,7 @@ class _UnixSocketListener:
         path: Path,
         accept: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]],
     ) -> _UnixSocketListener:
-        cls._prepare_parent(path)
+        await asyncio.to_thread(prepare_socket_directory, path.parent)
         lock_fd = os.open(
             f"{path}.lock",
             os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW,
@@ -144,10 +145,10 @@ class _UnixSocketListener:
                 unix_socket.bind(str(path))
                 socket_stat = path.lstat()
                 identity = (socket_stat.st_dev, socket_stat.st_ino)
+                os.chmod(path, 0o600)
                 server = await asyncio.start_unix_server(
                     accept, sock=unix_socket, limit=MAX_FRAME_BYTES + 1
                 )
-                os.chmod(path, 0o600)
                 return cls(path, server, lock_fd, identity)
             except BaseException:
                 unix_socket.close()
@@ -165,16 +166,6 @@ class _UnixSocketListener:
             self._unlink_if_owned(self.path, self._identity)
         finally:
             os.close(self._lock_fd)
-
-    @staticmethod
-    def _prepare_parent(path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        try:
-            parent_stat = path.parent.stat()
-            if parent_stat.st_uid == os.getuid():
-                os.chmod(path.parent, 0o700)
-        except OSError:
-            pass
 
     @classmethod
     def _prepare_path(cls, path: Path) -> None:
@@ -348,6 +339,7 @@ class ZetaServer:
         self._close_task: asyncio.Task[None] | None = None
         self.turn_contexts = PendingTurnContexts()
         self.foreground_event_publisher = foreground_event_publisher or ForegroundEventPublisher()
+        self._account_homes = None if self._borrowed else runtime.account_homes
         control = ServeControl(self, runtime, self.foreground_event_publisher)
         # every pair shares this manager; sessionless reads use it with no record
         self.manager = runtime.manager
@@ -524,6 +516,9 @@ class ZetaServer:
         return str(self.socket_path)
 
     async def start(self) -> None:
+        if self.port is None and self._prebound_socket is None:
+            # Account migration can chmod ZETA_HOME; prove privacy before that side effect.
+            await asyncio.to_thread(prepare_socket_directory, self.socket_path.parent)
         if not self._borrowed and not self.telemetry.enabled():
             try:
                 self.telemetry = await asyncio.to_thread(
@@ -624,6 +619,8 @@ class ZetaServer:
             registry.stop_admission()
         self.controllers.freeze()
         self.account_operations.freeze()
+        if self._account_homes is not None:
+            self._account_homes.freeze()
         clients = () if registry is None else registry.clients()
         records = self.controllers.records()
         if registry is not None:
@@ -658,6 +655,8 @@ class ZetaServer:
 
         # The record owner waits for setup and transferred read completions.
         await attempt(self.controllers.close(records, approval_settlement_timeout))
+        if self._account_homes is not None:
+            await attempt(self._account_homes.close())
         if registry is not None:
             for client in clients:
                 await attempt(registry.flush(client))

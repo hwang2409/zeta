@@ -18,7 +18,7 @@ from ..accounts import (
     AccountId,
     AccountStore,
 )
-from ..codex import CodexCredentialDriver
+from ..accounts.home import AccountHome
 from ..config.settings import load_settings
 from ..core.session import account_home, env_home
 from ..core.slash import context_window
@@ -29,7 +29,6 @@ from .anthropic import (
     AnthropicAuthError,
     AnthropicBackend,
     AnthropicCredential,
-    AnthropicCredentialDriver,
 )
 from .codex import DEFAULT_CODEX_MODEL, CodexBackend
 from .completion import MAX_STALL_RETRIES, TRANSPORT_IDLE_SECONDS
@@ -54,27 +53,19 @@ def credential_store(
     *,
     home: str | Path | None = None,
     account: AccountId | None = None,
+    account_runtime: AccountHome | None = None,
 ) -> AccountCredentials | None:
     """Return the account credential adapter, or None for credential-free providers."""
 
     if provider not in {"claude", "codex"}:
         return None
-    auth_home = account_home(home)
-    registry = AccountStore(auth_home)
-    canonical = "anthropic" if provider == "claude" else provider
-    if account is not None and account.provider != canonical:
-        raise ValueError("account provider does not match")
-    selected = account or registry.resolve_account(provider)
-    driver = (
-        AnthropicCredentialDriver()
-        if provider == "claude"
-        else CodexCredentialDriver()
-    )
-    return AccountCredentials(registry, selected, driver)
+    if account_runtime is None:
+        account_runtime = AccountHome(AccountStore(account_home(home)))
+    return account_runtime.credentials(provider, account)
 
 
 def _anthropic_credential(
-    runtime_home: Path, account: AccountId | None = None
+    runtime_home: Path, account: AccountId | None, account_runtime: AccountHome | None
 ) -> AnthropicCredential:
     """Pick Claude's credential source, defaulting to subscription OAuth.
 
@@ -84,7 +75,9 @@ def _anthropic_credential(
     """
 
     if os.environ.get(API_KEY_OPT_IN_VAR) != "1":
-        credential = credential_store("claude", home=runtime_home, account=account)
+        credential = credential_store(
+            "claude", home=runtime_home, account=account, account_runtime=account_runtime
+        )
         assert credential is not None
         return credential
     api_key = os.environ.get("ANTHROPIC_API_KEY")
@@ -122,6 +115,7 @@ def build_backend(
     ollama_base_url: str | None = None,
     token_budget: int | None = None,
     account: AccountId | None = None,
+    account_runtime: AccountHome | None = None,
 ) -> tuple[CompletionBackend, str]:
     """Build a network provider backend and report the model it settled on."""
 
@@ -135,7 +129,7 @@ def build_backend(
         ),
     }
     if provider == "claude":
-        credential = _anthropic_credential(runtime_home, account)
+        credential = _anthropic_credential(runtime_home, account, account_runtime)
         selected_model = model or DEFAULT_CLAUDE_MODEL
         if require_credentials:
             _require_credentials(credential)
@@ -150,7 +144,9 @@ def build_backend(
             **stall_kwargs,
         ), selected_model
     if provider == "codex":
-        credential = credential_store("codex", home=runtime_home, account=account)
+        credential = credential_store(
+            "codex", home=runtime_home, account=account, account_runtime=account_runtime
+        )
         assert credential is not None
         if require_credentials:
             _require_credentials(credential)
