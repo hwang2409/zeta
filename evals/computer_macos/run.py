@@ -191,10 +191,15 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
             except (SkipTask, UnsafeDesktop):
                 pass  # The trial already reports the setup error.
             finally:
-                await backend.close_window()
-                row["window_check"] = await backend.verify_windows()
-                if row["window_check"] == "changed":
-                    raise UnsafeDesktop("pre-existing app windows changed; stopping the suite")
+                try:
+                    await backend.close_window()
+                    row["window_check"] = await backend.verify_windows()
+                    if row["window_check"] == "changed":
+                        raise UnsafeDesktop("pre-existing app windows changed; stopping the suite")
+                finally:
+                    if changes := getattr(backend, "window_changes", None):
+                        row["window_check"] = "changed"
+                        row["window_changes"] = list(changes)
 
     async def close_runtime():
         if not execution.done():

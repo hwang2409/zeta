@@ -50,6 +50,7 @@ class Desktop(MacBackend):
         self.require_no_windows = require_no_windows
         self.browser: subprocess.Popen | None = None
         self.refused_shortcuts: list[str] = []
+        self.window_changes: list[dict] = []
         super().__init__([*argv, "--confine-to-window"], preserve_on_cancel=True)
 
     async def _call(self, op: str, **args: object) -> dict:
@@ -104,9 +105,15 @@ class Desktop(MacBackend):
             raise UnsafeDesktop(f"could not start isolated Chrome for Testing: {exc}") from exc
         return self.browser.pid
 
+    def _window_check(self, reply: dict) -> str | None:
+        if reply.get("window_check") == "changed":
+            self.window_changes.extend(row for row in reply.get("window_changes", []) if row not in self.window_changes)
+        return reply.get("window_check")
+
     async def open_window(self, task: Task, folder: Path, url: str) -> str:
         target = url if task.app == BROWSER else str(folder / task.document) if task.document else str(folder)
         self.refused_shortcuts.clear()
+        self.window_changes.clear()
         prepared = await self._call(
             "confine_prepare", bundle=task.app, fixture_target=target,
             require_no_windows=self.require_no_windows,
@@ -115,7 +122,7 @@ class Desktop(MacBackend):
         if prepared["has_windows"]:
             raise SkipTask(f"close your {task.app} windows or remove --require-no-existing-windows")
         launch = await self._call("confine_launch", target=target)
-        if launch.get("window_check") == "changed":
+        if self._window_check(launch) == "changed":
             raise UnsafeDesktop("pre-existing windows changed before fixture launch")
         if reason := launch.get("skip"):
             raise SkipTask(reason)
@@ -144,7 +151,7 @@ class Desktop(MacBackend):
                         raise UnsafeDesktop(f"isolated browser exited before claim (status {self.browser.returncode})")
                     claim = await self._call("confine_claim", **claim_args)
                     if claim["claimed"]:
-                        if (await self._call("confine_verify", exclude_claim=True))["window_check"] != "unchanged":
+                        if self._window_check(await self._call("confine_verify", exclude_claim=True)) != "unchanged":
                             raise UnsafeDesktop("pre-existing windows changed during fixture launch")
                         return method
                     if "new_windows" in claim:
@@ -179,7 +186,7 @@ class Desktop(MacBackend):
             await asyncio.sleep(0.05)
 
     async def verify_windows(self) -> str:
-        return (await super()._call("confine_verify", finish=True))["window_check"]
+        return self._window_check(await super()._call("confine_verify", finish=True)) or "not_checked"
 
     def stop_input(self) -> None:
         self._client.signal(signal.SIGUSR1)

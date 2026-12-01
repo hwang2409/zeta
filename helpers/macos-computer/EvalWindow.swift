@@ -11,6 +11,8 @@ final class EvalWindow {
     private var claimFrame = CGRect.null
     private var ownedTextEdit: NSRunningApplication?
     private var ownedBrowser: NSRunningApplication?
+    // Retain ownership after cleanup so teardown cannot reclassify these windows as user windows.
+    private var ownedApps: [pid_t: NSRunningApplication] = [:]
     private let browser = "com.google.chrome.for.testing"
     private let textEdit = "com.apple.TextEdit"
     private var bundleID = ""
@@ -106,6 +108,7 @@ final class EvalWindow {
                     throw refused("browser is not a child of this harness")
                 }
                 ownedBrowser = app
+                ownedApps[browserPID] = app
             }
         }
         let metadata = try WindowIdentity.list(.optionAll)
@@ -138,8 +141,29 @@ final class EvalWindow {
     private func snapshot(excluding: WindowIdentity.Key? = nil) throws -> [WindowIdentity.Key: WindowIdentity] {
         let pids = Set(NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
             .map(\.processIdentifier))
-            .subtracting([ownedTextEdit?.processIdentifier, ownedBrowser?.processIdentifier].compactMap { $0 })
-        return WindowIdentity.snapshot(try WindowIdentity.list(.optionAll), pids: pids, excluding: excluding)
+        return WindowIdentity.snapshot(try WindowIdentity.list(.optionAll), pids: pids, excluding: excluding,
+                                       ownedPIDs: Set(ownedApps.keys))
+    }
+
+    private func ownedAppsSettled() throws -> Bool {
+        if ownedApps.isEmpty { return true }
+        guard ownedApps.values.allSatisfy(\.isTerminated) else { return false }
+        // WindowServer may report the old windows briefly after the processes exit.
+        return try WindowIdentity.snapshot(WindowIdentity.list(.optionAll), pids: Set(ownedApps.keys)).isEmpty
+    }
+
+    private func prepareSnapshot() throws -> [WindowIdentity.Key: WindowIdentity] {
+        let deadline = DispatchTime.now() + 2
+        while try !ownedAppsSettled() {
+            guard DispatchTime.now() < deadline else {
+                throw HelperError.internalError("previously owned fixture processes or windows did not exit")
+            }
+            try guardSafety()
+            try checkKilled(currentKill())
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        try guardSafety()
+        return try snapshot()
     }
 
     private func launchTextEdit(_ target: String) throws -> [String: Any] {
@@ -171,22 +195,26 @@ final class EvalWindow {
         ownedTextEdit = result
         if timedOut && result == nil {
             abandoned = true
-            throw refused("timed out launching isolated TextEdit")
+            throw HelperError.internalError("timed out launching isolated TextEdit")
         }
         guard let result else { throw refused(failure) }
+        ownedApps[result.processIdentifier] = result
         return ["launch": "isolated-textedit", "pid": result.processIdentifier]
     }
 
-    private func verify(excludingClaim: Bool) throws -> String {
-        guard let before else { return "not_checked" }
-        return try snapshot(excluding: excludingClaim ? ownedKey : nil) == before ? "unchanged" : "changed"
+    private func verify(excludingClaim: Bool) throws -> [String: Any] {
+        guard let before else { return ["window_check": "not_checked"] }
+        let after = try snapshot(excluding: excludingClaim ? ownedKey : nil)
+        if after == before { return ["window_check": "unchanged"] }
+        return ["window_check": "changed", "window_changes": WindowIdentity.changes(from: before, to: after, bundle: bundleID)]
     }
 
     private func launch(_ target: String) throws -> [String: Any] {
         guard before != nil, (bundleID == browser ? target : canonicalDocumentPath(target)) == fixtureTarget else {
             throw refused("window launch target differs from the prepared fixture")
         }
-        guard try verify(excludingClaim: false) == "unchanged" else { return ["window_check": "changed"] }
+        let verification = try verify(excludingClaim: false)
+        guard verification["window_check"] as? String == "unchanged" else { return verification }
         if bundleID == textEdit { return try launchTextEdit(target) }
         if bundleID == browser { return ["launch": "isolated-browser"] }
         guard bundleID == "com.apple.finder" else { throw refused("unsupported fixture app") }
@@ -194,7 +222,8 @@ final class EvalWindow {
         let permission = AEDeterminePermissionToAutomateTarget(address.aeDesc, typeWildCard, typeWildCard, false)
         if permission != noErr {
             if before?.isEmpty == true {
-                return try snapshot().isEmpty ? ["launch": "open"] : ["window_check": "changed"]
+                let current = try verify(excludingClaim: false)
+                return current["window_check"] as? String == "unchanged" ? ["launch": "open"] : current
             }
             return ["skip": "Finder automation not granted and user Finder windows open (OSStatus \(permission))"]
         }
@@ -235,7 +264,7 @@ final class EvalWindow {
         }
     }
 
-    func scope(point: CGPoint? = nil) throws -> (pid_t, CGRect, CGRect) {
+    func scope(point: CGPoint? = nil) throws -> (target: WindowIdentity.Key, frame: CGRect, content: CGRect, hit: AXUIElement?) {
         try guardSafety()
         guard let window = claimed, let ownedKey, WindowIdentity.Key(window) == ownedKey,
               let app = try application(bundleID),
@@ -247,10 +276,10 @@ final class EvalWindow {
               let size: AXValue = attr(window, kAXSizeAttribute) else { throw refused("claimed window has no bounds") }
         var origin = CGPoint.zero
         var dim = CGSize.zero
-        var pid: pid_t = 0
-        guard AXValueGetValue(pos, .cgPoint, &origin), AXValueGetValue(size, .cgSize, &dim),
-              AXUIElementGetPid(window, &pid) == .success else { throw refused("invalid claimed window geometry") }
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+        guard AXValueGetValue(pos, .cgPoint, &origin), AXValueGetValue(size, .cgSize, &dim) else {
+            throw refused("invalid claimed window geometry")
+        }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == ownedKey.pid else {
             throw refused("claimed window is not frontmost")
         }
         let frame = CGRect(origin: origin, size: dim)
@@ -260,10 +289,10 @@ final class EvalWindow {
         if let point, !content.contains(point) {
             throw HelperError.actionRefused("point outside claimed window content")
         }
+        var hit: AXUIElement?
         if let point {
-            var element: AXUIElement?
-            let status = AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &element)
-            guard status == .success, let element else { throw refused("AX hit test failed (AX error \(status.rawValue))") }
+            let status = AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit)
+            guard status == .success, let element = hit else { throw refused("AX hit test failed (AX error \(status.rawValue))") }
             var hitPID: pid_t = 0
             let role: String = attr(element, kAXRoleAttribute) ?? "unknown"
             let hitWindow: AXUIElement? = role == kAXWindowRole ? element : attr(element, kAXWindowAttribute)
@@ -273,13 +302,22 @@ final class EvalWindow {
                 throw refused("point hits \(app) (pid \(hitPID), role \(role)), not the claimed window")
             }
         }
-        return (pid, frame, content)
+        return (ownedKey, frame, content, hit)
+    }
+
+    func pressBrowserHit(at point: CGPoint) throws {
+        guard let hit = try scope(point: point).hit else { throw refused("browser click has no claimed hit") }
+        try checkKilled(currentKill())
+        // Chrome does not dispatch the addressed Quartz button pair, even with both window fields set.
+        let status = AXUIElementPerformAction(hit, kAXPressAction as CFString)
+        guard status == .success else {
+            throw HelperError.actionRefused("browser hit did not accept AXPress (AX error \(status.rawValue))")
+        }
     }
 
     func captureScope() throws -> (pid_t, CGRect, CGRect) {
-        let (pid, axFrame, target) = try scope()
-        guard let ownedKey, ownedKey.pid == pid,
-              let current = WindowIdentity.resolve(ownedKey, in: try WindowIdentity.list(.optionOnScreenOnly)),
+        let (owner, axFrame, target, _) = try scope()
+        guard let current = WindowIdentity.resolve(owner, in: try WindowIdentity.list(.optionOnScreenOnly)),
               current.layer == 0 else {
             throw refused("pinned capture window ID is not visible for the claimed process")
         }
@@ -287,7 +325,7 @@ final class EvalWindow {
         guard frame == axFrame else {
             throw refused("pinned capture bounds differ: claim=\(claimFrame), AX now=\(axFrame), CG now=\(frame)")
         }
-        return (pid, frame, target)
+        return (owner.pid, frame, target)
     }
 
     func checkClaim() throws {
@@ -329,7 +367,7 @@ final class EvalWindow {
     func cleanup() throws -> Bool {
         if bundleID == browser {
             // The harness terminates and reaps its own child, even if this helper fails.
-            if let ownedBrowser, !ownedBrowser.isTerminated { return false }
+            guard try ownedAppsSettled() else { return false }
             claimed = nil
             ownedBrowser = nil
             return true
@@ -339,6 +377,7 @@ final class EvalWindow {
                 app.forceTerminate()
                 return false
             }
+            guard try ownedAppsSettled() else { return false }
             claimed = nil
             ownedTextEdit = nil
             return true
@@ -389,7 +428,7 @@ final class EvalWindow {
         case "confine_verify":
             let status = try verify(excludingClaim: req["exclude_claim"] as? Bool == true)
             if req["finish"] as? Bool == true && claimed == nil { before = nil; bundleID = "" }
-            return ["window_check": status]
+            return status
         case "confine_launch":
             guard let target = req["target"] as? String else { throw refused("missing launch target") }
             return try launch(target)
@@ -413,7 +452,7 @@ final class EvalWindow {
             keys = Set(shortcuts)
             allowedText = Set(texts)
             inset = CGPoint(x: offsets[0], y: offsets[1])
-            before = try snapshot()
+            before = try prepareSnapshot()
             // Finder is shared; the strict flag can also skip isolated launches.
             if req["require_no_windows"] as? Bool == true && before?.isEmpty == false {
                 return ["has_windows": true]

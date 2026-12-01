@@ -294,37 +294,77 @@ final class EventGate {
     private let lock = NSLock()
     private let killed: Flag
     private let poster: (CGEvent) -> Void
-    private let validation: (CGPoint?) throws -> pid_t?
-    private func send(_ event: CGEvent, point: CGPoint? = nil, browserClick: Bool = false) throws {
-        let pid = try validation(point)
+    private let validation: (CGPoint?) throws -> WindowIdentity.Key?
+    private let addressedPoster: (CGEvent, WindowIdentity.Key) -> Void
+    private var addressedReleases: [CGMouseButton: (CGEvent, WindowIdentity.Key)] = [:]
+
+    private func destination(_ point: CGPoint? = nil) throws -> WindowIdentity.Key? {
         try checkKilled(killed)
-        if browserClick {
-            guard point != nil, pid != nil else { throw HelperError.notPermitted("browser click requires a claimed hit") }
-            // Chromium did not dispatch clicks posted directly to its PID. Use the
-            // HID route only for a browser click just checked against the claimed window.
-            poster(event)
-        } else if let pid {
-            event.postToPid(pid)
-        } else { poster(event) }
+        let target = try validation(point)
+        try checkKilled(killed)
+        return target
+    }
+
+    private func postAddressedMouse(_ event: CGEvent, at point: CGPoint, to target: WindowIdentity.Key) {
+        event.location = point
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(target.id))
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(target.id))
+        addressedPoster(event, target)
+    }
+
+    // Release only to the original owner, even when focus, the AX hit, or the kill flag changed.
+    private func releaseAddressedButtons() {
+        for (event, target) in addressedReleases.values {
+            postAddressedMouse(event, at: event.location, to: target)
+        }
+        addressedReleases.removeAll()
     }
 
     private var held: Set<CGMouseButton> = []
     private var heldKeys: [CGKeyCode: CGEventFlags] = [:]
     private var cursor = CGPoint.zero
 
-    init(killed: Flag, validation: @escaping (CGPoint?) throws -> pid_t? = { _ in nil },
+    init(killed: Flag, validation: @escaping (CGPoint?) throws -> WindowIdentity.Key? = { _ in nil },
+         addressedPoster: @escaping (CGEvent, WindowIdentity.Key) -> Void = { $0.postToPid($1.pid) },
          poster: @escaping (CGEvent) -> Void) {
         self.killed = killed
         self.validation = validation
+        self.addressedPoster = addressedPoster
         self.poster = poster
     }
 
-    func post(_ event: CGEvent, type: CGEventType, point: CGPoint, button: CGMouseButton,
-              browserClick: Bool = false) throws {
+    func post(_ event: CGEvent, type: CGEventType, point: CGPoint, button: CGMouseButton) throws {
         lock.lock()
         defer { lock.unlock() }
-        guard !killed.isSet else { throw HelperError.killed }
-        try send(event, point: point, browserClick: browserClick)
+        do {
+            if let target = try destination(point) {
+                if let (_, owner) = addressedReleases[button], owner != target {
+                    throw HelperError.notPermitted("pointer gesture target changed")
+                }
+                switch type {
+                case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+                    let up: CGEventType = type == .leftMouseDown ? .leftMouseUp :
+                        type == .rightMouseDown ? .rightMouseUp : .otherMouseUp
+                    guard addressedReleases[button] == nil, let release = event.copy() else {
+                        throw HelperError.notPermitted("could not reserve an addressed mouse release")
+                    }
+                    release.type = up
+                    release.location = point
+                    addressedReleases[button] = (release, target)
+                case .leftMouseUp, .rightMouseUp, .otherMouseUp:
+                    guard addressedReleases.removeValue(forKey: button) != nil else { return }
+                case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+                    addressedReleases[button]?.0.location = point
+                default: break
+                }
+                postAddressedMouse(event, at: point, to: target)
+                return
+            }
+        } catch {
+            releaseAddressedButtons()
+            throw error
+        }
+        poster(event)
         if type == .mouseMoved || type == .leftMouseDown || type == .leftMouseDragged ||
             type == .leftMouseUp || type == .rightMouseDown || type == .rightMouseDragged ||
             type == .rightMouseUp || type == .otherMouseDown || type == .otherMouseDragged ||
@@ -341,38 +381,45 @@ final class EventGate {
     func postKey(_ event: CGEvent, keycode: CGKeyCode, flags: CGEventFlags, down: Bool) throws {
         lock.lock()
         defer { lock.unlock() }
-        guard !killed.isSet else { throw HelperError.killed }
-        try send(event)
+        guard try destination() == nil else { throw HelperError.actionRefused("held keys are disabled in confined mode") }
+        poster(event)
         if down { heldKeys[keycode] = flags } else { heldKeys.removeValue(forKey: keycode) }
     }
 
     func postKeyPair(_ down: CGEvent, _ up: CGEvent, keycode: CGKeyCode, flags: CGEventFlags) throws {
         lock.lock()
         defer { lock.unlock() }
-        guard !killed.isSet else { throw HelperError.killed }
-        try send(down)
-        heldKeys[keycode] = flags
-        try send(up)
-        heldKeys.removeValue(forKey: keycode)
+        if let target = try destination() {
+            addressedPoster(down, target)
+            defer { addressedPoster(up, target) }
+            guard try destination() == target else { throw HelperError.notPermitted("key pair target changed") }
+        } else {
+            poster(down)
+            heldKeys[keycode] = flags
+            _ = try destination()
+            poster(up)
+            heldKeys.removeValue(forKey: keycode)
+        }
     }
 
     func kill() {
         lock.lock()
         defer { lock.unlock() }
+        releaseAddressedButtons()
         for button in held {
             let type: CGEventType = button == .left ? .leftMouseUp :
                 button == .right ? .rightMouseUp : .otherMouseUp
             if let event = CGEvent(mouseEventSource: eventSource, mouseType: type,
                                    mouseCursorPosition: cursor, mouseButton: button) {
                 // cleanup is committed under the same lock, at the current cursor position.
-                if !evalWindow.enabled { poster(event) }
+                poster(event)
             }
         }
         held.removeAll()
         for (keycode, flags) in heldKeys {
             if let event = CGEvent(keyboardEventSource: eventSource, virtualKey: keycode, keyDown: false) {
                 event.flags = flags
-                if !evalWindow.enabled { poster(event) }
+                poster(event)
             }
         }
         heldKeys.removeAll()
@@ -381,7 +428,7 @@ final class EventGate {
 
 var eventGate = EventGate(killed: killed, validation: { point in
     guard evalWindow.enabled else { return nil }
-    return try evalWindow.scope(point: point).0
+    return try evalWindow.scope(point: point).target
 }) { $0.post(tap: .cghidEventTap) }
 var activeKill = killed
 killed.observe { DispatchQueue.global().async { eventGate.kill() } }
@@ -404,12 +451,12 @@ func modifierFlags(_ raw: Any?) -> CGEventFlags {
 }
 
 func postMouse(_ type: CGEventType, _ point: CGPoint, _ button: CGMouseButton, clickState: Int = 1,
-               flags: CGEventFlags = [], browserClick: Bool = false) throws {
+               flags: CGEventFlags = []) throws {
     guard let event = CGEvent(mouseEventSource: eventSource, mouseType: type,
                               mouseCursorPosition: point, mouseButton: button) else { return }
-    if clickState > 1 { event.setIntegerValueField(.mouseEventClickState, value: Int64(clickState)) }
+    if clickState > 1 || evalWindow.enabled { event.setIntegerValueField(.mouseEventClickState, value: Int64(clickState)) }
     event.flags = flags
-    try eventGate.post(event, type: type, point: point, button: button, browserClick: browserClick)
+    try eventGate.post(event, type: type, point: point, button: button)
 }
 
 func moveMouse(_ point: CGPoint) throws {
@@ -430,11 +477,15 @@ func runInterruptibleSteps<Step>(
 }
 
 func click(_ point: CGPoint, button name: String, count: Int, flags: CGEventFlags = []) throws {
+    if evalWindow.isBrowserTrial {
+        try evalWindow.pressBrowserHit(at: point)
+        return
+    }
     let b = try mouseButton(name)
     let n = max(1, min(count, 3))
     try runInterruptibleSteps(1...n, killSource: currentKill()) { i in
-        try postMouse(b.down, point, b.button, clickState: i, flags: flags, browserClick: evalWindow.isBrowserTrial)
-        try postMouse(b.up, point, b.button, clickState: i, flags: flags, browserClick: evalWindow.isBrowserTrial)
+        try postMouse(b.down, point, b.button, clickState: i, flags: flags)
+        try postMouse(b.up, point, b.button, clickState: i, flags: flags)
     }
 }
 
@@ -629,7 +680,7 @@ func handle(_ op: String, _ req: [String: Any]) throws -> [String: Any] {
             return CGPoint(x: try num(pair[0]), y: try num(pair[1]))
         }
         if evalWindow.enabled {
-            let content = try evalWindow.scope().2
+            let content = try evalWindow.scope().content
             guard path.allSatisfy({ content.contains($0) }) else {
                 throw HelperError.notPermitted("drag path leaves claimed window content")
             }
@@ -948,6 +999,26 @@ func selfTestConfinement() throws {
             throw HelperError.internalError("window identity table failed: \(name)")
         }
     }
+    // Same-bundle windows from a current and an earlier owned process can coexist during teardown.
+    let previousFixture = try row(3, 6, "old fixture")
+    let userWindow = try row(4, 7, "user title")
+    let ownedPIDs: Set<pid_t> = [1, 3]
+    let pre = WindowIdentity.snapshot([claimed, otherWindow, previousFixture, userWindow],
+                                      pids: [1, 3, 4], ownedPIDs: ownedPIDs)
+    let post = WindowIdentity.snapshot([userWindow], pids: [4], ownedPIDs: ownedPIDs)
+    guard pre == post, Set(pre.keys) == [userWindow.key] else {
+        throw HelperError.internalError("departing fixture pids changed the user-window snapshot")
+    }
+    let added = try row(4, 8, "another user title")
+    let moved = try row(4, 7, x: 5)
+    let changes = WindowIdentity.changes(from: pre, to: [moved.key: moved, added.key: added], bundle: "fixture.bundle")
+    let removed = WindowIdentity.changes(from: pre, to: [:], bundle: "fixture.bundle")
+    guard changes.compactMap({ $0["change"] as? String }) == ["bounds-changed", "added"],
+          removed.first?["change"] as? String == "removed",
+          (changes + removed).allSatisfy({
+              Set($0.keys) == ["bundle_id", "pid", "window_number", "layer", "change"] &&
+                  $0["bundle_id"] as? String == "fixture.bundle" && $0["pid"] as? pid_t == 4
+          }) else { throw HelperError.internalError("window diff attribution failed") }
     var frontmost = "com.apple.TextEdit"
     var posts = 0
     let gate = EventGate(killed: Flag(), validation: { _ in
@@ -965,19 +1036,45 @@ func selfTestConfinement() throws {
         guard posts == 1 else { throw HelperError.internalError("posted input under system dialog") }
     }
     let point = CGPoint(x: 132, y: 417)
-    var steps: [String] = []
-    let ownedHit = EventGate(killed: Flag(), validation: { candidate in
-        steps.append("check")
-        guard candidate == point, steps.count == 1 else { throw HelperError.secureInput }
-        return 1
-    }) { _ in steps.append("HID") }
-    let click = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left)!
-    try ownedHit.post(click, type: .leftMouseDown, point: point, button: .left, browserClick: true)
-    do {
-        try ownedHit.post(click, type: .leftMouseUp, point: point, button: .left, browserClick: true)
-        throw HelperError.internalError("browser HID route skipped validation")
-    } catch HelperError.secureInput {
-        guard steps == ["check", "HID", "check"] else { throw HelperError.internalError("browser click posted without a claimed hit") }
+    let dragPoint = CGPoint(x: 134, y: 419)
+    for stop in ["refusal", "kill", "shutdown"] {
+        var steps: [String] = []
+        var routed: [(CGEventType, CGPoint, WindowIdentity.Key, Int64, Int64)] = []
+        let flag = Flag()
+        let ownedHit = EventGate(killed: flag, validation: { candidate in
+            steps.append("check")
+            guard candidate == point || candidate == dragPoint, steps.count <= 2 else { throw HelperError.secureInput }
+            return claimed.key
+        }, addressedPoster: { event, target in
+            routed.append((event.type, event.location, target,
+                           event.getIntegerValueField(.mouseEventWindowUnderMousePointer),
+                           event.getIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent)))
+        }) { _ in steps.append("HID") }
+        for (type, at) in [(CGEventType.leftMouseDown, point), (.leftMouseDragged, dragPoint)] {
+            let mouse = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: at, mouseButton: .left)!
+            try ownedHit.post(mouse, type: type, point: at, button: .left)
+        }
+        if stop == "refusal" {
+            let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)!
+            do {
+                try ownedHit.post(up, type: .leftMouseUp, point: point, button: .left)
+                throw HelperError.internalError("addressed release skipped validation")
+            } catch HelperError.secureInput {
+                guard routed.count == 3 else { throw HelperError.internalError("refusal did not release held button") }
+            }
+        } else if stop == "kill" {
+            flag.set()
+            ownedHit.kill()
+        } else {
+            shutdown(eventGate: ownedHit, kill: flag, queue: DispatchQueue(label: "selftest.confinement"))
+        }
+        ownedHit.kill()
+        guard steps == Array(repeating: "check", count: stop == "refusal" ? 3 : 2),
+              routed.map({ $0.0 }) == [.leftMouseDown, .leftMouseDragged, .leftMouseUp],
+              routed.map({ $0.1 }) == [point, dragPoint, dragPoint],
+              routed.allSatisfy({ $0.2 == claimed.key && $0.3 == Int64(claimed.key.id) && $0.4 == Int64(claimed.key.id) }) else {
+            throw HelperError.internalError("\(stop) did not release only to the claimed window")
+        }
     }
     print("confinement self-test ok")
 }
