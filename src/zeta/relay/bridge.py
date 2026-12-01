@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import aclosing, suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -26,12 +27,19 @@ from .credential import CredentialError, load_credential
 _RELAY_ERRORS = (RelayError, RelayProtocolError, RelayTransportError)
 _RECONNECT_ERRORS = (*_RELAY_ERRORS, InboxError)
 _REVOKED = "relay authorization failed after rejoin; check machine enrollment"
+_LEASE_LOST = "relay lease expired before it could be renewed"
 
 RelayNotice = Literal["revoked", "import_degraded", "rejoined"]
 
 
 class RelayNotEnrolled(CredentialError):
     """No relay credential exists for this machine."""
+
+
+@dataclass
+class _StreamAttempt:
+    opened: bool = False
+    acked: bool = False
 
 
 def _inbox_message(message: Message) -> dict[str, Any]:
@@ -89,6 +97,9 @@ class RelayBridge:
         self._owner: asyncio.Task[None] | None = None
         self._requests: set[asyncio.Task[Any]] = set()
         self._join: Join | None = None
+        self._opened_join: Join | None = None
+        self._lease_expires_at: datetime
+        self._renew_error: str | None = None
         self._client: RelayClient
         self._name = ""
         self._state: Literal["off", "joining", "live", "reconnecting", "revoked", "closed"] = "off"
@@ -97,10 +108,13 @@ class RelayBridge:
         self._degraded_cursor: int | None = None
 
     def status(self) -> dict[str, str | None]:
+        state, error = self._state, self._last_error
+        if state == "live" and self._lease_remaining() <= 0:
+            state, error = "reconnecting", _LEASE_LOST
         return {
-            "state": self._state,
+            "state": state,
             "address": self._join.address if self._join is not None else None,
-            "last_error": self._last_error,
+            "last_error": error or self._renew_error,
         }
 
     async def join(self, name: str) -> str:
@@ -115,6 +129,7 @@ class RelayBridge:
             self._started.clear()
             self._state, self._last_error = "joining", None
             self._degraded_cursor = None
+            self._renew_error = None
             try:
                 self._join = await self._initial_join(name)
             except (*_RELAY_ERRORS, CredentialError) as exc:
@@ -125,7 +140,7 @@ class RelayBridge:
                 raise
             self._name = name
             self._backoff = 1
-            self._state = "live"
+            self._lease_expires_at = self._join.lease_expires_at
             address = self._join.address
             self._owner = self._start_task(self._supervise())
             try:
@@ -157,6 +172,7 @@ class RelayBridge:
                 await self._stop_owner()
             finally:
                 self._state, self._last_error = "closed", None
+                self._renew_error = None
 
     async def _stop_owner(self) -> None:
         self._stop.set()
@@ -222,12 +238,16 @@ class RelayBridge:
             current = self._active_join()
             if failed is not current:
                 return current
+            self._state = "reconnecting"
             try:
                 self._join = await self._client.join(self._project_id, self._session_id, self._name)
             except RelayError as exc:
                 if exc.status == 401:
                     self._revoke()
                 raise
+            self._opened_join = None
+            self._lease_expires_at = self._join.lease_expires_at
+            self._renew_error = None
             self._notice("rejoined")
             return self._join
 
@@ -268,67 +288,113 @@ class RelayBridge:
         finally:
             with suppress(*_RELAY_ERRORS):
                 await self._client.aclose()
-            self._join = None
+            self._join = self._opened_join = None
+            self._renew_error = None
             if self._state != "revoked":
                 self._state, self._last_error = "off", None
 
+    def _lease_remaining(self) -> float:
+        return (self._lease_expires_at - self._now()).total_seconds()
+
     async def _renew(self) -> None:
+        delay = 30
         while not self._stop.is_set():
-            await self._sleep(30)
+            remaining = self._lease_remaining()
+            # Once expired, a failed replacement still needs a delay before retrying.
+            await self._sleep(min(delay, remaining) if remaining > 0 else delay)
             if self._stop.is_set():
                 return
             try:
-                await self._authorized(self._active_join(), self._client.renew)
-            except _RELAY_ERRORS as exc:
-                if self._state == "live":
-                    self._last_error = str(exc)
+                await self._renew_or_rejoin(self._active_join())
+            except (*_RELAY_ERRORS, TimeoutError) as exc:
+                if not self._stop.is_set():
+                    self._state = "reconnecting"
+                    self._renew_error = str(exc) or "relay renewal timed out"
+                delay = min(5, delay * 2) if delay < 30 else 1
+            else:
+                delay = 30
+
+    async def _renew_or_rejoin(self, join: Join) -> None:
+        if self._lease_remaining() <= 0:
+            self._state, self._renew_error = "reconnecting", _LEASE_LOST
+            await self._reauthenticate(join)
+            return
+        await self._authorized(join, self._renew_lease)
+
+    async def _renew_lease(self, join: Join) -> None:
+        async with asyncio.timeout(min(5, self._lease_remaining())):
+            expiry = await self._client.renew(join)
+        if self._stream_current(join):
+            self._lease_expires_at = expiry
+            self._renew_error = None
+            self._mark_live()
+
+    def _stream_current(self, join: Join) -> bool:
+        return not self._stop.is_set() and join is self._join
+
+    def _mark_live(self) -> None:
+        if self._stop.is_set() or self._opened_join is not self._join or self._renew_error is not None:
+            return
+        if self._degraded_cursor is None and self._lease_remaining() > 0:
+            self._state, self._last_error = "live", None
 
     async def _stream(self) -> None:
         replacement: Join | None = None
         retrying_ack = False
         while not self._stop.is_set():
             join = self._active_join()
-            opened = False
+            attempt = _StreamAttempt()
+            error = await self._stream_once(join, attempt)
+            if self._stop.is_set():
+                return
+            if attempt.acked or (attempt.opened and not retrying_ack):
+                replacement = None
+            if isinstance(error, RelayError) and error.status == 401:
+                try:
+                    replacement = await self._recover_stream(join, replacement)
+                except _RELAY_ERRORS as exc:
+                    error = exc
+                else:
+                    retrying_ack = attempt.opened
+                    continue
+            await self._reconnect(error)
 
-            def stream_open(current: Join = join, pending_ack: bool = retrying_ack) -> None:
-                nonlocal opened, replacement
-                opened = True
-                if not pending_ack:
-                    replacement = None
-                if not self._stop.is_set() and current is self._join and self._degraded_cursor is None:
-                    self._state, self._last_error = "live", None
+    async def _reconnect(self, error: Exception) -> None:
+        if not self._stop.is_set():
+            self._state, self._last_error = "reconnecting", str(error)
+            await self._sleep(self._backoff)
+            self._backoff = min(30, self._backoff * 2)
 
-            try:
-                async with aclosing(self._client.stream(join, on_open=stream_open)) as frames:
-                    async for cursor, message in frames:
-                        if self._stop.is_set() or join is not self._join:
-                            break
-                        if message.expires_at > self._now():
-                            await self._import(cursor, message)
-                        if self._stop.is_set() or join is not self._join:
-                            break
-                        await self._client.ack(join, cursor)
-                        if self._degraded_cursor is not None and cursor >= self._degraded_cursor:
-                            self._degraded_cursor = None
-                        replacement = None
-                        retrying_ack = False
-                        self._backoff = 1
-                        self._state, self._last_error = "live", None
-                error = "relay stream ended"
-            except _RECONNECT_ERRORS as exc:
-                error = str(exc)
-                if isinstance(exc, RelayError) and exc.status == 401:
-                    try:
-                        replacement = await self._recover_stream(join, replacement)
-                        retrying_ack = opened
-                    except _RELAY_ERRORS as rejoin_error:
-                        error = str(rejoin_error)
-                    else:
-                        continue
-            if not self._stop.is_set():
-                self._state, self._last_error = "reconnecting", error
-                await self._sleep(self._backoff)
-                self._backoff = min(30, self._backoff * 2)
+    async def _stream_once(self, join: Join, attempt: _StreamAttempt) -> Exception:
+        def on_open() -> None:
+            attempt.opened = True
+            if self._stream_current(join):
+                self._opened_join = join
+                self._mark_live()
+
+        try:
+            async with aclosing(self._client.stream(join, on_open=on_open)) as frames:
+                async for cursor, message in frames:
+                    if not self._stream_current(join):
+                        break
+                    if message.expires_at > self._now():
+                        await self._import(cursor, message)
+                    if not self._stream_current(join):
+                        break
+                    await self._client.ack(join, cursor)
+                    attempt.acked = True
+                    self._acked(cursor)
+        except _RECONNECT_ERRORS as exc:
+            return exc
+        finally:
+            self._opened_join = None
+        return RelayTransportError("relay stream ended")
+
+    def _acked(self, cursor: int) -> None:
+        if self._degraded_cursor is not None and cursor >= self._degraded_cursor:
+            self._degraded_cursor = None
+        self._backoff = 1
+        self._mark_live()
 
     async def _recover_stream(self, failed: Join, replacement: Join | None) -> Join | None:
         # A cursor is issued to one join only. Reopen before attempting its ack again.

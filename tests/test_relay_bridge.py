@@ -98,7 +98,7 @@ class _Harness:
         self.wakes = asyncio.Queue()
         self.tasks = []
         self.notices = []
-        self.now = _NOW
+        self.clock_offset = timedelta()
         self.project = project
         self.address = f"runner/{project}/receiver"
         self.bridge = self.make_bridge(home)
@@ -107,7 +107,7 @@ class _Harness:
         return RelayBridge(
             home, self.inbox, project_id=self.project, session_id=session,
             notify=lambda: self.owner_loop.call_soon_threadsafe(self.wakes.put_nowait, True),
-            notice=self.notices.append, now=lambda: self.now, sleep=self.clock.sleep, transport=self.wire, start_task=self.start_task,
+            notice=self.notices.append, now=lambda: _NOW + timedelta(seconds=self.wire.time) + self.clock_offset, sleep=self.clock.sleep, transport=self.wire, start_task=self.start_task,
         )
 
     def start_task(self, coroutine):
@@ -166,6 +166,60 @@ async def _lease_and_busy_inbox(h):
     assert await h.wire.next("ack") == {"cursor": 1}
     assert await asyncio.wait_for(h.wakes.get(), 10)
     assert h.inbox.results == ["imported"]
+
+
+async def _held_handshake(h):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def hold(request):
+        entered.set()
+        await asyncio.wait_for(release.wait(), 10)
+        return await h.wire.fake.handle(request)
+
+    h.wire.faults["stream"].append(hold)
+    try:
+        assert await h.bridge.join("receiver") == h.address
+        await asyncio.wait_for(entered.wait(), 10)
+        assert h.bridge.status()["state"] == "joining", "live before HTTP 200"
+    finally:
+        release.set()
+    await h.wire.next("stream")
+    assert h.bridge.status()["state"] == "live"
+
+
+async def _renew_failure(h, past_deadline):
+    async def fail(_):
+        raise httpx.ReadTimeout("renew response lost")
+
+    h.wire.faults["renew"].append(fail)
+    h.wire.time = 30
+    await h.clock.release(30)
+    await h.wire.next("renew")
+    assert h.bridge.status()["state"] == "reconnecting", "failed renewal still reports live"
+    gate = await h.clock.pending(1)
+    if past_deadline:
+        h.wire.faults["renew"].append(fail)
+        h.wire.time = 89
+        gate.set()
+        await h.wire.next("renew")
+        # The second backoff would be two seconds, but the lease has one left.
+        gate = await h.clock.pending(1)
+        h.wire.time = 90
+        gate.set()
+        await h.wire.next("join")
+        h.wire.fake.tick()  # Wake the fake stream so it observes the lease deadline.
+        await h.clock.release(1)
+        await h.wire.next("stream")
+        assert h.notices == ["rejoined"]
+        assert h.wire.calls["renew"] == 2
+    else:
+        h.wire.time = 31
+        gate.set()
+        await h.wire.next("renew")
+        h.wire.time = 91  # Past the original deadline, inside the renewed lease.
+        assert (await h.bridge.addresses()).items == (h.address,)
+        assert h.wire.calls["join"] == 1 and h.notices == []
+    assert h.bridge.status() == {"state": "live", "address": h.address, "last_error": None}
 
 
 async def _conflict(h):
@@ -236,10 +290,10 @@ async def _lost_ack(h):
 
 async def _expired(h):
     h.wire.fake.pause_streams()
-    h.now = _NOW + timedelta(days=1)
     await h.send()
     h.wire.time += 1
     live = await h.send()
+    h.clock_offset = timedelta(days=1, seconds=-1)
     h.wire.fake.resume_streams()
     assert await h.wire.next("ack") == {"cursor": 1}
     assert await h.wire.next("ack") == {"cursor": 2}
@@ -371,13 +425,23 @@ async def _join_conflict(h):
 
 
 @pytest.mark.parametrize("scenario,args", [
-    (_lease_and_busy_inbox, ()), (_conflict, ()), (_reconnect, ()), (_lost_ack, ()),
-    (_notice_after_recovery, ()), (_not_enrolled, ()), (_expired, ()), (_send_retry, ()), (_close_drains, ()), (_join_conflict, ()),
-    *[(_rejoin_then_revoke, (route,)) for route in ("send", "ack", "renew", "stream")],
-], ids=["lease-and-wake", "conflict", "backoff", "ack-replay", "notices-reset", "not-enrolled", "expired", "send-retry", "close-drains",
-        "join-conflict", "send-401", "ack-401", "renew-401", "stream-401"])
+    pytest.param(_held_handshake, (), id="held-handshake"),
+    pytest.param(_renew_failure, (False,), id="renew-recovers"),
+    pytest.param(_renew_failure, (True,), id="lease-deadline"),
+    pytest.param(_lease_and_busy_inbox, (), id="lease-and-wake"),
+    pytest.param(_conflict, (), id="conflict"),
+    pytest.param(_reconnect, (), id="backoff"),
+    pytest.param(_lost_ack, (), id="ack-replay"),
+    pytest.param(_notice_after_recovery, (), id="notices-reset"),
+    pytest.param(_not_enrolled, (), id="not-enrolled"),
+    pytest.param(_expired, (), id="expired"),
+    pytest.param(_send_retry, (), id="send-retry"),
+    pytest.param(_close_drains, (), id="close-drains"),
+    pytest.param(_join_conflict, (), id="join-conflict"),
+    *[pytest.param(_rejoin_then_revoke, (route,), id=f"{route}-401") for route in ("send", "ack", "renew", "stream")],
+])
 @pytest.mark.asyncio
 async def test_bridge(harness, scenario, args):
-    if scenario is not _not_enrolled:
+    if scenario not in (_not_enrolled, _held_handshake):
         await harness.join()
     await scenario(harness, *args)
