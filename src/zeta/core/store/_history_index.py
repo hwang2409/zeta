@@ -18,6 +18,7 @@ from ...agent.receipt import encode_json
 from ...protocol.types import ToolCall
 from .. import history_status
 from ..checkpoints import ConversationEntry
+from ..session_files import SessionError, open_session_file
 from ..transcript_recovery import recovery_status
 from . import _row_history
 
@@ -140,6 +141,17 @@ class HistoryIndex:
         read_only = self._observer or not write
         if (self._observer and write) or (read_only and not self._exists()):
             raise HistoryIndexUnavailableError("observer index is unavailable")
+        if not self._observer:
+            # Warm reopen can read the index without ever making a write connection.
+            flags = os.O_RDONLY if read_only else os.O_RDWR | os.O_CREAT
+            try:
+                fd = open_session_file(self._directory_fd, self._NAME, flags)
+            except SessionError as exc:
+                raise HistoryIndexUnavailableError("invalid history index file") from exc
+            try:
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
         uri = f"file:{self.path}?mode=ro" if read_only else str(self.path)
         connection = sqlite3.connect(
             uri,
