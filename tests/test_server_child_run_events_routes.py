@@ -9,6 +9,7 @@ with a real store and the real agent runtime. A wire reducer counts lifecycle fa
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 from collections.abc import Collection, Sequence
 from contextlib import aclosing
@@ -41,6 +42,7 @@ from zeta.protocol.types import (
 from zeta.providers.completion import owned_completion
 from zeta.runtime.loop import AgentLoop
 from zeta.server import ZetaServer
+from zeta.server.approval_settlement.owner import queue_traceback
 
 pytest_plugins = ("tests.support.socket_fixtures",)
 
@@ -797,7 +799,14 @@ async def test_recovery_that_loses_the_receipt_race_publishes_nothing(
 
 
 @pytest.mark.asyncio
-async def test_close_settles_background_approval_after_history_write(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize(("history", "settlement"), [
+    ("held", "settles"),
+    ("held", "fails"),
+    ("fails", "fails"),
+])
+async def test_close_settles_background_approval_after_history_write(
+    tmp_path, monkeypatch, caplog, history, settlement,
+) -> None:
     write = ToolCall("call-write", "write", {"path": str(tmp_path / "approved.txt"), "content": "written"})
     backend = Actors({
         "delegate": [ScriptedTurn(tool_calls=[_agent("agent-1", "child-work", True)]), _text("parent done")],
@@ -807,6 +816,9 @@ async def test_close_settles_background_approval_after_history_write(tmp_path, m
     entered = asyncio.Event()
     release = threading.Event()
     commit = ConversationStore._run_committed_mutation
+    append = ConversationStore.append_approval_history_async
+    failure = RuntimeError("approval settlement failed")
+    settled = asyncio.Event()
 
     def hold(store, command, *args):
         if isinstance(command, _AppendApprovalHistoryCommand) and command.payload["event"] == "approval_request":
@@ -814,13 +826,30 @@ async def test_close_settles_background_approval_after_history_write(tmp_path, m
             assert release.wait(10), "release the approval history writer"
         return commit(store, command, *args)
 
-    # test-contract: durability hold the submitted history mutation through controller close.
-    monkeypatch.setattr(ConversationStore, "_run_committed_mutation", hold)
+    async def fail_history(store, payload):
+        if payload["event"] == "approval_request":
+            entered.set()
+            raise OSError("approval history write failed")
+        return await append(store, payload)
+
+    async def fail_settlement(*args, **kwargs):
+        settled.set()
+        raise failure
+
+    if history == "held":
+        # test-contract: durability hold the submitted history mutation through controller close.
+        monkeypatch.setattr(ConversationStore, "_run_committed_mutation", hold)
+    else:
+        # test-contract: durability fail the approval history write before admission.
+        monkeypatch.setattr(ConversationStore, "append_approval_history_async", fail_history)
     serve = await _open(tmp_path, "unix", backend)
     close = None
     try:
         controller = serve.server.controllers.attached()
         control = controller.control
+        if settlement == "fails":
+            # test-contract: seam fail the settlement task its owner starts and logs.
+            monkeypatch.setattr(control._approvals, "_settle_record", fail_settlement)
         await serve.controller.request(serve.request_id(), "send", {"text": "delegate"})
         await await_or_fail(backend.entered["child-work"].wait(), what="start the background child")
         await serve.controller.event("agent_end")
@@ -829,26 +858,46 @@ async def test_close_settles_background_approval_after_history_write(tmp_path, m
         # test-contract: seam observe the admission gate on the held approval.
         approval = next(record for record in control._approvals._state.records.values()
                         if isinstance(record.target.key, tuple))
-        released = asyncio.Event()
-        close_control = control.close
+        if history == "held":
+            released = asyncio.Event()
+            close_control = control.close
 
-        async def signal_control_closed():
-            await close_control()
-            released.set()
+            async def signal_control_closed():
+                await close_control()
+                released.set()
 
-        monkeypatch.setattr(control, "close", signal_control_closed)
-        close = serve.server.controllers.retire(controller)
-        await await_or_fail(released.wait(), what="release the controller")
-        release.set()
+            monkeypatch.setattr(control, "close", signal_control_closed)
+            close = serve.server.controllers.retire(controller)
+            await await_or_fail(released.wait(), what="release the controller")
+            release.set()
+        else:
+            await await_or_fail(settled.wait(), what="fail the approval settlement")
+            close = serve.server.controllers.retire(controller)
         await await_or_fail(asyncio.shield(close), what="retire the controller")
-        assert approval.admitted.done(), "background approval admission was not settled"
+        if settlement == "settles":
+            assert approval.admitted.done(), "background approval admission was not settled"
+        # every traceback queued before this flush record is written before it
+        flushed = asyncio.Event()
+
+        class _Flush(logging.Handler):
+            def emit(self, record):
+                loop.call_soon_threadsafe(flushed.set)
+
+        flush, handler = logging.getLogger("tests.approval_publisher_flush"), _Flush()
+        flush.addHandler(handler)
+        try:
+            queue_traceback(flush, "flush", exc_info=(Exception, Exception("flush"), None))
+            await await_or_fail(flushed.wait(), what="flush the traceback writer")
+        finally:
+            flush.removeHandler(handler)
+        logged = [entry.name for entry in caplog.records if entry.exc_info and entry.exc_info[1] is failure]
+        assert len(logged) == (1 if settlement == "fails" else 0), f"one owner logs a settlement failure: {logged}"
     finally:
         release.set()
         backend.release_all()
         if close is not None:
             await await_or_fail(asyncio.shield(close), what="finish controller retirement")
         await await_or_fail(_close(serve), what="close serve and its client")
-
 
 
 def _consecutive(events: list[dict[str, Any]], stream_id: str) -> None:

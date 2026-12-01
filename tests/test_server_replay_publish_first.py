@@ -836,9 +836,10 @@ async def test_retire_preserves_admitted_frame_and_receipt(
         # test-contract: seam the recorded publisher must have settled when close returns.
         assert publisher is not None and publisher.done(), "publisher outlived controller close"
         if source == "child":
-            # Another caller cannot enqueue the same receipt while its first copy is retained.
+            # Another caller cannot enqueue the same receipt while its first copy is retained;
+            # its distinct text shows which copy reached the wire.
             assert await server.connections.publish_session(
-                owner, descriptor, session_id, data=event.data,
+                owner, descriptor, session_id, data={**event.data, "text": "overlap-copy"},
             ).delivered()
         release.set()
         await client.event(match={"event": descriptor.value})
@@ -850,6 +851,7 @@ async def test_retire_preserves_admitted_frame_and_receipt(
         await client.request(4, "status", {})  # writer barrier: the duplicate would precede this reply
         count = sum(marker.decode() in str(frame.get("params", {})) for frame in client.wire_received)
         assert count == 1, client.wire_received
+        assert "overlap-copy" not in str(client.wire_received), "the retained frame was dropped"
     finally:
         release.set()
         if closing is not None:
