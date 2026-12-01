@@ -1044,15 +1044,18 @@ func selfTestConfinement() throws {
     let owner = WindowIdentity.Ownership(pid: 1, started: start, windows: [claimed.key])
     let offscreen = try row(1, 5, onscreen: false)
     let menuSurface = try row(1, 6, height: 30)
-    for (name, windows, birth, wanted, terminates) in [
-        ("fixture only", [claimed], start, Set<WindowIdentity.Key>(), true),
-        ("internal surfaces only", [claimed, offscreen, menuSurface], start, [], true),
-        ("unclaimed onscreen window", [claimed, offscreen, menuSurface, otherWindow], start, [otherWindow.key], false),
-        ("reused pid and window number", [claimed], start.addingTimeInterval(1), [claimed.key], false),
-    ] {
+    let ownershipCases: [(String, [WindowIdentity], [WindowIdentity.Key?], Date, Set<WindowIdentity.Key>, Bool)] = [
+        ("fixture only", [claimed], [claimed.key], start, [], true),
+        ("internal surfaces only", [claimed, offscreen, menuSurface], [claimed.key], start, [], true),
+        ("unclaimed onscreen window", [claimed, otherWindow], [claimed.key, otherWindow.key], start, [otherWindow.key], false),
+        ("minimized or other-Space window", [claimed, offscreen], [claimed.key, offscreen.key], start, [], false),
+        ("unmapped AX window", [claimed], [claimed.key, nil], start, [], false),
+        ("reused pid and window number", [claimed], [claimed.key], start.addingTimeInterval(1), [claimed.key], false),
+    ]
+    for (name, windows, topLevelWindows, birth, wanted, terminates) in ownershipCases {
         let excluded = owner.windows.filter { owner.owns($0, currentStart: birth) }
         let snapshot = WindowIdentity.snapshot(windows, pids: [1], excluding: excluded)
-        guard Set(snapshot.keys) == wanted, owner.canTerminate(windows, currentStart: birth) == terminates else {
+        guard Set(snapshot.keys) == wanted, owner.canTerminate(topLevelWindows, currentStart: birth) == terminates else {
             throw HelperError.internalError("ownership table failed: \(name)")
         }
     }

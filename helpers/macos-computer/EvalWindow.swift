@@ -43,7 +43,7 @@ final class EvalWindow {
     }
 
     private func windows() throws -> [AXUIElement] {
-        guard let app = application() else { return [] }
+        guard let app = application() else { throw refused("fixture process is unavailable") }
         var value: CFTypeRef?
         let status = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value)
         if status != .success { throw AXWindowsUnavailable(code: status) }
@@ -330,11 +330,11 @@ final class EvalWindow {
 
     func cleanup() throws -> Bool {
         if let owner, let app = runningOwner(owner) {
-            let windows = try WindowIdentity.list(.optionAll)
-            guard owner.canTerminate(windows, currentStart: processBirth(owner.pid)?.started) else {
-                // Keep unknown windows alive and visible in the final diff.
-                claimed = nil
-                return true
+            let topLevelWindows: [WindowIdentity.Key?]
+            do { topLevelWindows = try windows().map { WindowIdentity.Key($0) } }
+            catch { throw refused("left fixture PID \(owner.pid) running: could not verify its AX windows") }
+            guard owner.canTerminate(topLevelWindows, currentStart: processBirth(owner.pid)?.started) else {
+                throw refused("left fixture PID \(owner.pid) running: top-level AX window ownership could not be confirmed")
             }
             app.forceTerminate()
             return false

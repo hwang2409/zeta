@@ -68,9 +68,10 @@ struct WindowIdentity: Equatable {
             currentStart == started && key.pid == pid && windows.contains(key)
         }
 
-        func canTerminate(_ windows: [WindowIdentity], currentStart: Date?) -> Bool {
-            currentStart == started && windows.allSatisfy {
-                $0.key.pid != pid || !$0.isUserWindow || owns($0.key, currentStart: currentStart)
+        func canTerminate(_ topLevelWindows: [Key?], currentStart: Date?) -> Bool {
+            currentStart == started && topLevelWindows.allSatisfy { key in
+                guard let key else { return false }
+                return owns(key, currentStart: currentStart)
             }
         }
     }
