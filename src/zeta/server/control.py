@@ -1216,10 +1216,11 @@ class ServeControl:
             await self._start_approval(event, session_id, wire_event)
             return
         if kind is StreamEventType.AGENT_NOTIFICATION:
+            notification_event = event_contract.notification_wire_event(
+                event.data.get("kind", "agent_completion"), self._protocol_version()
+            )
             await self._notify(
-                event_contract.notification_wire_event(
-                    event.data.get("kind", "agent_completion"), self._protocol_version()
-                ),
+                notification_event,
                 session_id,
                 data=event_contract.notification_payload(event.data),
                 replay_row=RowFacts(seq=event.row_seq),
