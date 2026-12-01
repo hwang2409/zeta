@@ -21,8 +21,8 @@ private struct Scope: Equatable {
             throw HelperError.notPermitted("frontmost app changed during visual verification")
         }
         if evalWindow.enabled {
-            let (pid, frame, _) = try evalWindow.captureScope()
-            return Self(key: .init(pid: pid, id: evalWindow.claimedWindowID), window: nil, bounds: frame)
+            let (key, frame, _) = try evalWindow.captureScope()
+            return Self(key: key, window: nil, bounds: frame)
         }
         guard let (window, bounds) = focusedWindowGeometry(app.processIdentifier),
               let key = WindowIdentity.Key(window), key.pid == app.processIdentifier else {
@@ -81,10 +81,15 @@ private final class Probe {
     func sample(deadline: UInt64) async throws -> Fingerprint {
         if cachedSource?.matches(scope) != true {
             let content = try await shareableContent()
-            let window = try resolveProbeWindow(content.windows, key: scope.key, bounds: scope.bounds, identity: {
-                guard let pid = $0.owningApplication?.processID else { return nil }
-                return .init(pid: pid, id: $0.windowID)
-            }, frame: \.frame)
+            let window: SCWindow
+            if evalWindow.enabled {
+                window = try claimedCaptureWindow(content.windows, key: scope.key, frame: scope.bounds)
+            } else {
+                window = try resolveProbeWindow(content.windows, key: scope.key, bounds: scope.bounds, identity: {
+                    guard let pid = $0.owningApplication?.processID else { return nil }
+                    return .init(pid: pid, id: $0.windowID)
+                }, frame: \.frame)
+            }
             cachedSource = ProbeSource(scope: scope, filter: SCContentFilter(desktopIndependentWindow: window), created: uptime())
         }
         guard let source = cachedSource else { throw HelperError.internalError("missing probe source") }

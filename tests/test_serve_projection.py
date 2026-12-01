@@ -8,6 +8,7 @@ from typing import Self
 import pytest
 from rich.console import Console
 
+from evals.computer_macos.reset import Desktop
 from zeta.agent.tool_results import validated_tool_result
 from zeta.config.settings import ComputerUseConfig
 from zeta.core.retention.computer import ComputerScreenshotRetention
@@ -438,17 +439,18 @@ def test_element_action_renders_target_without_disclosing_set_value_text() -> No
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("backend", [MacBackend, Desktop])
 @pytest.mark.parametrize(("code", "message"), [
     ("secure_input", "secure input is enabled"),
     ("not_permitted", "frontmost app changed during AX action"),
 ])
-async def test_ax_write_completed_even_when_helper_blocks_capture(tmp_path, code: str, message: str) -> None:
+async def test_ax_write_completed_even_when_helper_blocks_capture(tmp_path, backend, code: str, message: str) -> None:
     helper = """
 import json, sys
 for line in sys.stdin:
     req = json.loads(line)
     if req["op"] == "hello":
-        reply = {"ok": True, "screen_recording": True, "accessibility": True, "kill_switch": True}
+        reply = {"ok": True, "accessibility": True, "screen_recording": True, "kill_switch": True}
     elif req["op"] == "state":
         reply = {"ok": True, "frontmost_bundle_id": "dev.zeta.fake", "locked": False, "secure_input": False}
     elif req["op"] == "fingerprint":
@@ -462,7 +464,7 @@ for line in sys.stdin:
     registry = ToolRegistry(
         tmp_path, skill_catalog=SkillCatalog.empty(), computer=ComputerUseConfig(enabled=True, default_app_access="allow"),
     )
-    registry.computer_backend = MacBackend([sys.executable, "-c", helper, code, message])
+    registry.computer_backend = backend([sys.executable, "-c", helper, code, message])
     call = ToolCall("press", "computer", {"action": "press", "element_id": "10000000-0000-0000-0000-000000000000:12"})
     try:
         result = validated_tool_result(await registry.execute(call), call.id)

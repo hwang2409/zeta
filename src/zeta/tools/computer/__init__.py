@@ -41,8 +41,8 @@ _REFUSAL_REASON = {"locked": "the screen is locked", "secure_input": "a password
 
 
 class _GuardError(ComputerError):
-    def __init__(self, code: str, message: str, state: ScreenState) -> None:
-        super().__init__(code, message)
+    def __init__(self, code: str, message: str, state: ScreenState, *, show_in_receipt: bool = False) -> None:
+        super().__init__(code, message, show_in_receipt=show_in_receipt)
         self.state = state
 
 
@@ -139,7 +139,7 @@ async def _capture_followup(
     except _GuardError:
         raise
     except ComputerError as exc:
-        raise _GuardError(exc.code, exc.message, state) from exc
+        raise _GuardError(exc.code, exc.message, state, show_in_receipt=exc.show_in_receipt) from exc
     except (ValueError, OSError) as exc:
         raise _GuardError("internal", str(exc), state) from exc
 
@@ -442,7 +442,7 @@ def _control(exc: Exception | None) -> str:
 
 def _failure_message(exc: Exception) -> str:
     if isinstance(exc, ComputerError):
-        return _REFUSAL_REASON.get(exc.code, exc.message)
+        return exc.message if exc.show_in_receipt else _REFUSAL_REASON.get(exc.code, exc.message)
     return str(exc)
 
 
@@ -527,13 +527,16 @@ async def _batch(registry: ToolRegistry, backend: ComputerBackend, args: dict[st
         receipt += f"; screenshot failed: {_failure_message(capture_failure)}"
     if unchanged:
         receipt += "; no visible change for members " + ", ".join(map(str, unchanged))
+    diagnostic = next((exc.message for exc in (capture_failure, failure)
+                       if isinstance(exc, ComputerError) and exc.show_in_receipt), None)
     return _result(
         "batch", state=state, control=_control(capture_failure or failure),
         content=[text_block(receipt), *(frame.content or []), *(
             text_block(note) for enabled, note in ((unavailable, _SETTLE_UNAVAILABLE), (bool(unchanged), _NO_VISIBLE_CHANGE)) if enabled
         )],
         structured={"computer": progress},
-        screenshot=frame.screenshot, error=completed != total,
+        screenshot=frame.screenshot, error=completed != total, diagnostic=diagnostic,
+        kill_switch_available=backend.kill_switch_available,
     )
 
 
@@ -559,6 +562,7 @@ def _result(
         computer["helper_diagnostic"] = diagnostic
     if kill_switch_available is False:
         computer["kill_switch_unavailable"] = True
+        content = [*(content or []), text_block(KILL_SWITCH_WARNING)]
     structured_content: dict[str, Any] = {"computer": computer}
     if structured:
         computer = structured.get("computer", {})
@@ -647,8 +651,6 @@ async def _computer(registry: ToolRegistry, args: dict[str, Any]) -> StructuredT
         if action != "wait" and _unchanged(run.outcome):
             content.append(text_block(_NO_VISIBLE_CHANGE))
     kill_switch_available = backend.kill_switch_available if backend is not None else None
-    if kill_switch_available is False:
-        content.append(text_block(KILL_SWITCH_WARNING))
     return _result(
         action,
         state=state,

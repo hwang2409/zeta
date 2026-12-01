@@ -23,6 +23,8 @@ ElementAction = Literal["press", "focus", "set_value"]
 ELEMENT_ACTIONS = frozenset(get_args(ElementAction))
 Button = Literal["left", "right", "middle"]
 Modifiers = tuple[str, ...]
+KILL_SHORTCUT = "ctrl+opt+cmd+esc"
+KILL_SWITCH_WARNING = "warning: kill switch unavailable"
 
 
 class ComputerError(Exception):

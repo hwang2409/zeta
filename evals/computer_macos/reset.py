@@ -63,7 +63,8 @@ class Desktop(MacBackend):
         except ComputerError as exc:
             if exc.code == "action_refused" and op == "key":
                 self.refused_shortcuts.append(str(args.get("combo", ""))[:80])
-            if exc.code == "settle_unavailable" and op in {"fingerprint", "settle"}:
+            if ((exc.code == "settle_unavailable" and op in {"fingerprint", "settle"})
+                    or (op == "ax_action" and (exc.code == "stale_element" or exc.completed))):
                 raise
             if exc.code not in {"bad_request", "action_refused"}:
                 stop = TaskSafetyStop if exc.code == "not_permitted" else UnsafeDesktop

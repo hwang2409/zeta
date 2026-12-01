@@ -221,6 +221,19 @@ func captureSynchronously<T>(_ capture: @escaping () async throws -> T) throws -
     return try result.get()
 }
 
+func claimedCaptureWindow(_ windows: [SCWindow], key: WindowIdentity.Key, frame: CGRect) throws -> SCWindow {
+    let matches = windows.filter {
+        $0.windowID == key.id && $0.owningApplication?.processID == key.pid && $0.windowLayer == 0
+    }
+    guard matches.count == 1, let window = matches.first else {
+        throw HelperError.notPermitted("could not identify claimed capture window")
+    }
+    guard window.frame == frame else {
+        throw HelperError.notPermitted("pinned capture bounds differ: AX/CG=\(frame), ScreenCaptureKit=\(window.frame)")
+    }
+    return window
+}
+
 func captureDisplay(_ index: Int) throws -> Capture {
     let confined = evalWindow.enabled
     if confined { _ = try evalWindow.captureScope() }
@@ -230,15 +243,9 @@ func captureDisplay(_ index: Int) throws -> Capture {
         let bounds: CGRect
         let crop: CGRect?
         if confined {
-            let (pid, frame, target) = try evalWindow.captureScope()
-            let windows = content.windows.filter {
-                $0.windowID == evalWindow.claimedWindowID && $0.owningApplication?.processID == pid && $0.windowLayer == 0
-            }
-            guard windows.count == 1 else { throw HelperError.notPermitted("could not identify claimed capture window") }
-            guard windows[0].frame == frame else {
-                throw HelperError.notPermitted("pinned capture bounds differ: AX/CG=\(frame), ScreenCaptureKit=\(windows[0].frame)")
-            }
-            filter = SCContentFilter(desktopIndependentWindow: windows[0])
+            let (key, frame, target) = try evalWindow.captureScope()
+            let window = try claimedCaptureWindow(content.windows, key: key, frame: frame)
+            filter = SCContentFilter(desktopIndependentWindow: window)
             bounds = target
             crop = CGRect(x: target.minX - frame.minX, y: target.minY - frame.minY,
                           width: target.width, height: target.height)
@@ -315,10 +322,11 @@ final class EventGate {
         case key(CGEvent, CGKeyCode, CGEventFlags, Bool)
         case keyPair(CGEvent, CGEvent, CGKeyCode, CGEventFlags)
         case press(CGPoint)
+        case element(CGPoint, WindowIdentity.Key, verify: (AXUIElement) -> Bool, write: () throws -> Void)
 
         var point: CGPoint? {
             switch self {
-            case let .pointer(_, _, point, _), let .press(point): return point
+            case let .pointer(_, _, point, _), let .press(point), let .element(point, _, _, _): return point
             default: return nil
             }
         }
@@ -372,7 +380,16 @@ final class EventGate {
             try checkKilled(killed)
             if let target {
                 try confined(input, to: target)
-                try checkKilled(killed)
+                do {
+                    try checkKilled(killed)
+                    if case .element = input, try validation(nil)?.window != target.window {
+                        throw HelperError.notPermitted("claimed window changed during AX action")
+                    }
+                    try checkKilled(killed)
+                } catch let error as HelperError {
+                    if case .element = input { throw PostAXGuardError(cause: error) }
+                    throw error
+                }
             } else {
                 try global(input)
             }
@@ -387,6 +404,14 @@ final class EventGate {
         case .press:
             guard let hit = target.hit else { throw HelperError.actionRefused("browser click has no claimed hit") }
             try press(hit)
+        case let .element(_, claim, verify, write):
+            guard target.window == claim else { throw HelperError.staleElement }
+            guard let hit = target.hit, verify(hit) else {
+                throw HelperError.actionRefused("AX element is outside the claimed hit; observe again")
+            }
+            try checkKilled(killed)
+            try guardInput()
+            try write()
         case let .keyPair(down, up, _, _):
             addressedPoster(down, target.window)
             defer { addressedPoster(up, target.window) }
@@ -422,8 +447,8 @@ final class EventGate {
 
     private func global(_ input: Input) throws {
         switch input {
-        case .press:
-            throw HelperError.actionRefused("AXPress requires a confined hit")
+        case .press, .element:
+            throw HelperError.actionRefused("confined AX input requires a claimed hit")
         case let .key(event, keycode, flags, down):
             poster(event)
             if down { heldKeys[keycode] = flags } else { heldKeys.removeValue(forKey: keycode) }
@@ -673,6 +698,7 @@ func handle(_ op: String, _ req: [String: Any]) throws -> [String: Any] {
     if evalWindow.enabled { try evalWindow.allow(op, req) }
     switch op {
     case "confine_prepare", "confine_launch", "confine_claim", "confine_close", "confine_verify":
+        invalidateAXGeneration()
         return try evalWindow.run(op, req)
     case "hello":
         // A stalled install must not advertise a shortcut or hold the request indefinitely.
@@ -1033,6 +1059,11 @@ func selfTestLifecycle() {
 }
 
 func selfTestConfinement() throws {
+    selfTestMode = true
+    do {
+        try evalWindow.allow("ax_action", ["action": "set_value", "text": "outside task"])
+        throw HelperError.internalError("unlisted AX text allowed in confinement")
+    } catch HelperError.actionRefused(_) {}
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: folder) }
@@ -1128,6 +1159,35 @@ func selfTestConfinement() throws {
     }
     let point = CGPoint(x: 132, y: 417)
     let hit = AXUIElementCreateApplication(claimed.key.pid)
+    for row in ["success", "outside", "claim lost", "kill during", "claim lost during"] {
+        let flag = Flag()
+        var validations = 0
+        var writes = 0
+        let gate = EventGate(killed: flag, validation: { candidate in
+            validations += 1
+            if row == "claim lost" || (row == "claim lost during" && candidate == nil) { return nil }
+            return .init(window: claimed.key, hit: candidate == point ? hit : nil)
+        }) { _ in writes += 100 }
+        let input = EventGate.Input.element(point, claimed.key, verify: { element in
+            row != "outside" && CFEqual(element, hit)
+        }, write: {
+            writes += 1
+            if row == "kill during" { flag.set() }
+        })
+        let outcome: String
+        do { try gate.deliver(input); outcome = "success" }
+        catch let error as PostAXGuardError { outcome = error.cause.code }
+        catch HelperError.actionRefused { outcome = "refused" }
+        let expected = switch row {
+        case "success": ("success", 2, 1)
+        case "kill during": ("killed", 1, 1)
+        case "claim lost during": ("not_permitted", 2, 1)
+        default: ("refused", 1, 0)
+        }
+        guard (outcome, validations, writes) == expected else {
+            throw HelperError.internalError("confined semantic delivery failed: \(row), \(outcome), \(validations), \(writes)")
+        }
+    }
     for route in ["pid", "AXPress"] {
         for stop in ["success", "before", "validation-kill", "delivery-kill", "refusal", "failure", "duplicate", "concurrent-kill", "shutdown"] {
             if route == "AXPress" && ["duplicate", "shutdown"].contains(stop) { continue }

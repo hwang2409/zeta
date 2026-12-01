@@ -864,7 +864,7 @@ async def test_batch_guards_stop_and_capture(tmp_path: Path, stop: str) -> None:
 
         async def key(self, *args):
             if stop == "input_error":
-                raise ComputerError("internal", "key failed")
+                raise ComputerError("internal", "key failed", show_in_receipt=True)
             await super().key(*args)
 
         async def screenshot(self, display=None):
@@ -874,6 +874,7 @@ async def test_batch_guards_stop_and_capture(tmp_path: Path, stop: str) -> None:
             return frame
 
     backend = BatchBackend()
+    backend.kill_switch_available = stop != "input_error"
     async with _computer_registry(tmp_path, backend=backend) as registry:
         registry.computer_config = ComputerUseConfig(enabled=True, bundle_ids={"com.example.app": "allow", "com.example.other": "allow"})
         result = await registry.execute(ToolCall("batch", "computer", {"action": "batch", "actions": [
@@ -884,6 +885,12 @@ async def test_batch_guards_stop_and_capture(tmp_path: Path, stop: str) -> None:
     state = result["structuredContent"]["computer"]
     assert result["isError"] is not complete
     assert state["batch_total"] == 3
+    if stop == "input_error":
+        assert state["kill_switch_unavailable"] is True
+        assert state["helper_diagnostic"] == "key failed"
+        assert result["content"][-1]["text"] == "warning: kill switch unavailable"
+    else:
+        assert state["kill_switch"] == "ctrl+opt+cmd+esc"
     assert state["batch_completed"] == (3 if complete else 1)
     assert state["has_screenshot"] is (stop in {"none", "input_error"})
     assert _ops(backend) == [

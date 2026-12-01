@@ -18,8 +18,9 @@ private let axContainerRoles: Set<String> = [
     "AXGroup", "AXLayoutArea", "AXLayoutItem", "AXScrollArea", "AXSplitGroup", "AXUnknown",
 ]
 
-private func walkAX<Node>(
-    _ root: Node, withinBudget: () -> Bool, visit: (Node) throws -> Bool,
+private func walkAX<Node, Target>(
+    _ root: Node, withinBudget: () -> Bool, inScope: (Node) -> Bool,
+    classify: (Node) throws -> Target?, readDetails: (Node, Target) -> Bool,
     children: (Node, Int) -> [Node]
 ) rethrows -> Bool {
     var queue = [(root, 0)]
@@ -29,9 +30,11 @@ private func walkAX<Node>(
         guard withinBudget() else { return true }
         let (node, depth) = queue[index]
         index += 1
+        guard inScope(node), let target = try classify(node),
+              inScope(node), readDetails(node, target) else { continue }
         // Read one extra child to detect truncation without copying a large child array.
-        guard try visit(node) else { continue }
         let room = depth < axMaxDepth ? axMaxNodes - queue.count : 0
+        guard inScope(node) else { continue }
         let next = children(node, room + 1)
         partial = partial || next.count > room
         queue.append(contentsOf: next.prefix(room).map { ($0, depth + 1) })
@@ -81,6 +84,7 @@ private struct AXTarget {
 private struct AXGeneration {
     let pid: pid_t
     let window: AXUIElement
+    let claim: WindowIdentity.Key?
     let targets: [String: AXTarget]
 }
 
@@ -144,6 +148,17 @@ private final class AXReader {
         return AXTarget(element: element, role: role, subrole: axText(base[kAXSubroleAttribute]))
     }
 
+    func descends(_ element: AXUIElement, from root: AXUIElement) -> Bool {
+        var node = element
+        for _ in 0..<axMaxDepth {
+            if CFEqual(node, root) { return true }
+            guard let parent = related(node, kAXParentAttribute), let target = classify(parent),
+                  !secureRole(target.role, target.subrole) else { return false }
+            node = parent
+        }
+        return CFEqual(node, root)
+    }
+
     deinit { AXUIElementSetMessagingTimeout(systemWide, 0) }
 }
 
@@ -169,16 +184,27 @@ func accessibilitySnapshot(_ req: [String: Any]) throws -> [String: Any] {
     var nodes: [[String: Any]] = []
     var targets: [String: AXTarget] = [:]
     var partial = false
-    let window = reader.related(application, kAXFocusedWindowAttribute)
+    let scope = evalWindow.enabled ? try evalWindow.scope() : nil
+    guard scope == nil || scope?.target.pid == pid else { throw HelperError.staleElement }
+    let window = scope?.root ?? reader.related(application, kAXFocusedWindowAttribute)
     if let window {
-        partial = try walkAX(window, withinBudget: { reader.available }) { element in
+        partial = try walkAX(window, withinBudget: { reader.available }, inScope: { element in
+            guard let scope else { return true }
+            var elementPID: pid_t = 0
+            guard AXUIElementGetPid(element, &elementPID) == .success, elementPID == scope.target.pid else { return false }
+            if CFEqual(element, scope.root) { return true }
+            return reader.related(element, kAXWindowAttribute).map { CFEqual($0, scope.root) } ?? false
+        }, classify: { element -> AXTarget? in
             try checkKilled(currentKill())
-            // Do not read fields or descendants if the AX server could not classify the node.
-            guard let target = reader.classify(element) else { return false }
+            guard let target = reader.classify(element) else { return nil }
+            if let scope, !CFEqual(element, scope.root), [kAXWindowRole, kAXSheetRole].contains(target.role) { return nil }
+            return target
+        }, readDetails: { element, target in
             let role = target.role
             let subrole = target.subrole
             let secure = secureRole(role, subrole)
-            let keys = secure ? Array(axDetailAttributes.dropFirst(3)) : axDetailAttributes
+            var keys = secure ? Array(axDetailAttributes.dropFirst(3)) : axDetailAttributes
+            if !secure, axValueRoles.contains(role) { keys.append(kAXValueAttribute) }
             let details = reader.attributes(element, keys)
             let labels = [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute].compactMap { axText(details[$0]) }
             if !axContainerRoles.contains(role) || !labels.isEmpty {
@@ -189,7 +215,7 @@ func accessibilitySnapshot(_ req: [String: Any]) throws -> [String: Any] {
                 if !secure {
                     targets[id] = target
                     if axValueRoles.contains(role) {
-                        let value = reader.attributes(element, [kAXValueAttribute])[kAXValueAttribute]
+                        let value = details[kAXValueAttribute]
                         node["value"] = axText(value) ?? (value as? NSNumber).flatMap { axText($0.stringValue) }
                     }
                 }
@@ -199,17 +225,18 @@ func accessibilitySnapshot(_ req: [String: Any]) throws -> [String: Any] {
                 nodes.append(node)
             }
             return !secure
-        } children: { element, limit in
+        }, children: { element, limit in
             var result: CFArray?
             guard reader.query({ AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString, 0, limit, &result) }) == .success
             else { return [] }
             return (result as? [AXUIElement]) ?? []
-        }
+        })
     }
     guard try checkedAXFrontmost(bundle) == pid else {
         throw HelperError.notPermitted("frontmost app changed; observe again")
     }
-    if let window { latestAXGeneration = AXGeneration(pid: pid, window: window, targets: targets) }
+    if let scope, try evalWindow.scope().target != scope.target { throw HelperError.staleElement }
+    if let window { latestAXGeneration = AXGeneration(pid: pid, window: window, claim: scope?.target, targets: targets) }
     return ["nodes": nodes, "partial": partial || reader.partial, "has_window": window != nil]
 }
 
@@ -235,17 +262,9 @@ func accessibilityAction(_ req: [String: Any]) throws {
         return CFEqual(focused, generation.window)
     }
     guard sameWindow() else { throw HelperError.staleElement }
-    // Re-attest ancestry instead of trusting a detached element handle or an old window.
-    var ancestor = target.element
-    for _ in 0..<axMaxDepth {
-        if CFEqual(ancestor, generation.window) { break }
-        guard let parent = reader.related(ancestor, kAXParentAttribute), let classified = reader.classify(parent),
-            !secureRole(classified.role, classified.subrole)
-        else { throw HelperError.staleElement }
-        ancestor = parent
-    }
-    guard CFEqual(ancestor, generation.window) else { throw HelperError.staleElement }
-    let fallback = HelperError.notPermitted("AX \(operation) is unavailable for this element; use a coordinate action if appropriate")
+    guard reader.descends(target.element, from: generation.window) else { throw HelperError.staleElement }
+    let unavailable = "AX \(operation) is unavailable for this element; use a coordinate action if appropriate"
+    let fallback = generation.claim != nil ? HelperError.actionRefused(unavailable) : .notPermitted(unavailable)
     let status = reader.attributes(target.element, [kAXEnabledAttribute])[kAXEnabledAttribute]
     if status as? Bool == false { throw fallback }
     var attribute: String?
@@ -264,51 +283,88 @@ func accessibilityAction(_ req: [String: Any]) throws {
         if result == .invalidUIElement { throw HelperError.staleElement }
         guard result == .success, settable.boolValue else { throw fallback }
     }
-    guard sameWindow(), let current = reader.classify(target.element),
-        current.role == target.role, current.subrole == target.subrole,
-        !secureRole(current.role, current.subrole), try checkedAXFrontmost(bundle) == generation.pid
-    else {
-        try checkKilled(currentKill())
-        throw HelperError.staleElement
-    }
-    // A dispatched write consumes the snapshot, even when the OS cannot confirm the result.
-    invalidateAXGeneration()
-    let result = reader.query {
-        if let attribute, let value {
-            return AXUIElementSetAttributeValue(target.element, attribute as CFString, value)
+    func write() throws {
+        guard let current = reader.classify(target.element), current.role == target.role, current.subrole == target.subrole,
+              !secureRole(current.role, current.subrole), try checkedAXFrontmost(bundle) == generation.pid
+        else {
+            try checkKilled(currentKill())
+            throw HelperError.staleElement
         }
-        return AXUIElementPerformAction(target.element, kAXPressAction as CFString)
+        // A dispatched write consumes the snapshot, even when the OS cannot confirm the result.
+        invalidateAXGeneration()
+        let result = reader.query {
+            // Like confined browser AXPress, AX cannot make the ancestry check and write atomic.
+            // The harness verifies the launched PID's birth and vetoes cleanup if any window is not owned;
+            // a reparent within that process can only reach another harness-owned window.
+            if let attribute, let value {
+                return AXUIElementSetAttributeValue(target.element, attribute as CFString, value)
+            }
+            return AXUIElementPerformAction(target.element, kAXPressAction as CFString)
+        }
+        switch result {
+        case .success: return
+        case .invalidUIElement: throw HelperError.staleElement
+        case .actionUnsupported, .attributeUnsupported, .notImplemented: throw fallback
+        default: throw HelperError.internalError("AX action result is uncertain; observe again before retrying")
+        }
+    }
+    if let claim = generation.claim {
+        let attrs = reader.attributes(target.element, [kAXPositionAttribute, kAXSizeAttribute])
+        guard !CFEqual(target.element, generation.window),
+              let bounds = axBounds(attrs[kAXPositionAttribute], attrs[kAXSizeAttribute])
+        else { throw HelperError.actionRefused("AX element has no claimed content hit") }
+        let point = CGPoint(x: bounds[0] + bounds[2] / 2, y: bounds[1] + bounds[3] / 2)
+        try eventGate.deliver(.element(point, claim, verify: { hit in
+            sameWindow() && reader.descends(target.element, from: generation.window) && reader.descends(hit, from: target.element)
+        }, write: write))
+    } else {
+        guard !evalWindow.enabled, sameWindow() else { throw HelperError.staleElement }
+        try write()
     }
     do {
         guard try checkedAXFrontmost(bundle) == generation.pid else {
             throw HelperError.notPermitted("frontmost app changed during AX action")
         }
-    } catch let error as HelperError where result == .success {
+    } catch let error as HelperError {
         throw PostAXGuardError(cause: error)
-    }
-    switch result {
-    case .success: return
-    case .invalidUIElement: throw HelperError.staleElement
-    case .actionUnsupported, .attributeUnsupported, .notImplemented: throw fallback
-    default: throw HelperError.internalError("AX action result is uncertain; observe again before retrying")
     }
 }
 
 func selfTestAXSnapshot() {
     var visited = 0
-    precondition(walkAX(0, withinBudget: { true }, visit: { _ in visited += 1; return true },
+    precondition(walkAX(0, withinBudget: { true }, inScope: { _ in true }, classify: { $0 },
+        readDetails: { _, _ in visited += 1; return true },
         children: { node, limit in node == 0 ? Array(1...limit) : [] }))
     precondition(visited == 300)
     visited = 0
-    precondition(walkAX(0, withinBudget: { true }, visit: { _ in visited += 1; return true },
+    precondition(walkAX(0, withinBudget: { true }, inScope: { _ in true }, classify: { $0 },
+        readDetails: { _, _ in visited += 1; return true },
         children: { node, _ in [node + 1] }))
     precondition(visited == 13)
     visited = 0
-    precondition(walkAX(0, withinBudget: { visited < 2 }, visit: { _ in visited += 1; return true },
+    precondition(walkAX(0, withinBudget: { visited < 2 }, inScope: { _ in true }, classify: { $0 },
+        readDetails: { _, _ in visited += 1; return true },
         children: { node, _ in [node + 1] }))
     precondition(visited == 2)
-    precondition(!walkAX(0, withinBudget: { true }, visit: { _ in false },
+    precondition(!walkAX(0, withinBudget: { true }, inScope: { _ in true }, classify: { $0 }, readDetails: { _, _ in false },
         children: { _, _ in preconditionFailure("visited secure descendants") }))
+    let phases = ["classify", "details/value", "children"]
+    for readsBeforeMove in 0...phases.count {
+        var reads: [String] = []
+        var visitedSibling = false
+        func read(_ node: Int, _ phase: String) {
+            if node == 1 { reads.append(phase) }
+            if node == 2 { visitedSibling = true }
+        }
+        // Node 1 is queued by the root, then changes windows after the selected number of reads.
+        _ = walkAX(0, withinBudget: { true }, inScope: { $0 != 1 || reads.count < readsBeforeMove },
+            classify: { read($0, phases[0]); return $0 }, readDetails: { node, _ in read(node, phases[1]); return true },
+            children: { node, _ in read(node, phases[2]); return node == 0 ? [1, 2] : [] })
+        guard reads == Array(phases.prefix(readsBeforeMove)), visitedSibling else {
+            FileHandle.standardError.write(Data("scoped AX walk read outside the claim after \(readsBeforeMove) reads: \(reads)\n".utf8))
+            exit(1)
+        }
+    }
     precondition(axText(String(repeating: "🙂", count: 121))?.utf8.count == 480)
     precondition(secureRole("AXTextField", "AXSecureTextField") && secureRole("AXSecureTextField", nil))
     precondition(!readableSubrole(nil))
