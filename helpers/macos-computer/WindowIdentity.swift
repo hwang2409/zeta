@@ -101,16 +101,4 @@ struct WindowIdentity: Equatable {
     static func isHit(_ claim: Key, pid: pid_t, window: Key?) -> Bool {
         pid == claim.pid && window == claim
     }
-
-    static func cleanupIndex(_ claim: Key?, before: Set<Key>, candidates: [(key: Key, fixture: Bool)]) throws -> Int? {
-        if let claim, let index = candidates.firstIndex(where: { $0.key == claim && !before.contains($0.key) }) {
-            return index
-        }
-        let matches = candidates.indices.filter { index in
-            let candidate = candidates[index]
-            return candidate.fixture && !before.contains(candidate.key) && (claim == nil || claim?.pid == candidate.key.pid)
-        }
-        guard matches.count <= 1 else { throw HelperError.notPermitted("ambiguous fixture location during cleanup") }
-        return matches.first
-    }
 }

@@ -30,12 +30,11 @@ class SkipTask(RuntimeError):
 _NAV = {"tab", "shift+tab", "escape", "left", "right", "up", "down", "pageup", "pagedown", "home", "end"}
 _KEYS = {
     BROWSER: _NAV | {"return", "space", "backspace"},
-    FINDER: _NAV | {"return", "backspace", "cmd+shift+n"},
     TEXTEDIT: _NAV | {"return", "delete", "backspace", "forwarddelete", "cmd+a", "cmd+s", "cmd+z", "cmd+shift+z"}
     | {f"{modifier}+{arrow}" for modifier in ("shift", "cmd", "cmd+shift", "option", "option+shift")
        for arrow in ("left", "right", "up", "down")},
 }
-_INSET = {BROWSER: [0, 115], FINDER: [182, 85], TEXTEDIT: [0, 35]}
+_INSET = {BROWSER: [0, 115], TEXTEDIT: [0, 35]}
 _SYSTEM_DIALOGS = {
     "com.apple.SecurityAgent", "com.apple.LocalAuthentication.UIAgent", "com.apple.UserNotificationCenter",
     "com.apple.CoreServicesUIAgent",
@@ -149,6 +148,8 @@ class Desktop(MacBackend):
         return reply.get("window_check")
 
     async def open_window(self, task: Task, folder: Path, url: str) -> str:
+        if task.app == FINDER:
+            raise SkipTask("finder runs only in a VM target")
         target = url if task.app == BROWSER else str(folder / task.document) if task.document else str(folder)
         self.refused_shortcuts.clear()
         self.window_changes.clear()
@@ -163,24 +164,11 @@ class Desktop(MacBackend):
         launch = await self._call("confine_launch", target=target)
         if self._window_check(launch) == "changed":
             raise UnsafeDesktop("pre-existing windows changed before fixture launch")
-        if reason := launch.get("skip"):
-            raise SkipTask(reason)
         method = launch["launch"]
-        launch_detail = ""
         claim_args = {}
         if method == "isolated-browser":
             await self.preflight()
             claim_args["pid"] = await self._launch_browser(folder, target)
-        elif method == "open":
-            try:
-                opened = await asyncio.to_thread(subprocess.run, ["/usr/bin/open", "-b", task.app, target],
-                                                 timeout=4, capture_output=True, text=True)
-            except (subprocess.SubprocessError, OSError) as exc:
-                raise UnsafeDesktop(f"could not open the local fixture: {exc}") from exc
-            launch_detail = f"open target={target!r}, status={opened.returncode}, stderr={opened.stderr.strip()!r}"
-            print(launch_detail, flush=True)
-            if opened.returncode:
-                raise UnsafeDesktop(launch_detail)
         last_ax_error = None
         diagnostics = "no matching AX window"
         try:
@@ -190,7 +178,7 @@ class Desktop(MacBackend):
                         raise UnsafeDesktop(f"isolated browser exited before claim (status {self.browser.returncode})")
                     claim = await self._call("confine_claim", **claim_args)
                     if claim["claimed"]:
-                        if self._window_check(await self._call("confine_verify", exclude_claim=True)) != "unchanged":
+                        if self._window_check(await self._call("confine_verify")) != "unchanged":
                             raise UnsafeDesktop("pre-existing windows changed during fixture launch")
                         return method
                     if "new_windows" in claim:
@@ -202,8 +190,6 @@ class Desktop(MacBackend):
                     await asyncio.sleep(0.1)
         except TimeoutError as exc:
             detail = f"; last AX error {last_ax_error}" if last_ax_error is not None else ""
-            if launch_detail:
-                detail += f"; {launch_detail}"
             raise TaskSafetyStop(f"could not claim the opened fixture window by its identity and fixture location ({diagnostics}{detail})") from exc
 
     async def close_window(self) -> None:

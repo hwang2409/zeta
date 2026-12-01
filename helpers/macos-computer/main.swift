@@ -1020,27 +1020,23 @@ func selfTestConfinement() throws {
     let claimed = try row(1, 2, "fixture")
     let otherApp = try row(2, 3)
     let otherWindow = try row(1, 4)
-    let before: Set<WindowIdentity.Key> = [otherWindow.key]
-    let cases: [(String, [WindowIdentity], WindowIdentity.Key?, WindowIdentity.Key?, Bool, Bool, Int?)] = [
-        ("claimed", [claimed], claimed.key, nil, true, true, 0),
-        ("title changed", [try row(1, 2, "next page")], claimed.key, nil, true, true, 0),
-        ("untitled", [try row(1, 2)], claimed.key, nil, true, true, 0),
-        ("bounds changed", [try row(1, 2, x: 5)], claimed.key, nil, false, true, 0),
-        ("gone", [], nil, nil, false, false, nil),
-        ("foreign hit", [otherApp, claimed], otherApp.key, otherApp.key, true, false, 1),
-        ("same-pid second window", [otherWindow, claimed], otherWindow.key, otherWindow.key, false, false, 1),
-        ("overlay not returned by AX", [otherApp, claimed], claimed.key, nil, true, true, 1),
-        ("new id at fixture location", [otherWindow, try row(1, 6)], nil, .init(pid: 1, id: 6), false, false, 1),
-        ("never fall back to pre-existing window", [otherWindow], nil, otherWindow.key, false, false, nil),
+    let cases: [(String, [WindowIdentity], WindowIdentity.Key?, Bool, Bool)] = [
+        ("claimed", [claimed], claimed.key, true, true),
+        ("title changed", [try row(1, 2, "next page")], claimed.key, true, true),
+        ("untitled", [try row(1, 2)], claimed.key, true, true),
+        ("bounds changed", [try row(1, 2, x: 5)], claimed.key, false, true),
+        ("gone", [], nil, false, false),
+        ("foreign hit", [otherApp, claimed], otherApp.key, true, false),
+        ("same-pid second window", [otherWindow, claimed], otherWindow.key, false, false),
+        ("overlay not returned by AX", [otherApp, claimed], claimed.key, true, true),
+        ("new id at fixture location", [otherWindow, try row(1, 6)], nil, false, false),
+        ("never fall back to pre-existing window", [otherWindow], nil, false, false),
     ]
     let snapshot = WindowIdentity.snapshot([claimed], pids: [1])
-    for (name, windows, hit, fixture, same, actionable, expectedClose) in cases {
+    for (name, windows, hit, same, actionable) in cases {
         let unchanged = WindowIdentity.snapshot(windows, pids: [1]) == snapshot
         let canAct = WindowIdentity.isHit(claimed.key, pid: hit?.pid ?? 0, window: hit)
-        let close = try WindowIdentity.cleanupIndex(claimed.key, before: before, candidates: windows.map {
-            (key: $0.key, fixture: $0.key == fixture)
-        })
-        guard unchanged == same, canAct == actionable, close == expectedClose else {
+        guard unchanged == same, canAct == actionable else {
             throw HelperError.internalError("window identity table failed: \(name)")
         }
     }

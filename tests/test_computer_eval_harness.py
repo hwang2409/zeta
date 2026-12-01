@@ -270,6 +270,20 @@ async def test_trial_abort_has_one_cleanup_budget(monkeypatch, tmp_path, stalls)
 
 
 @pytest.mark.asyncio
+async def test_host_finder_skips_without_starting_helper(monkeypatch, tmp_path):
+    from evals.computer_macos.reset import Desktop, SkipTask
+    from zeta.tools.computer.helper_client import HelperClient
+
+    def unexpected_start(_client):
+        pytest.fail("a host Finder trial must not start window setup")
+
+    monkeypatch.setattr(HelperClient, "start", unexpected_start)
+    desktop = Desktop(["unused-helper"])
+    with pytest.raises(SkipTask, match="^finder runs only in a VM target$"):
+        await desktop.open_window(TASKS["finder-folder"], tmp_path, "")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("strict", [False, True])
 async def test_existing_windows_flag_and_post_launch_snapshot(monkeypatch, tmp_path, strict):
     from evals.computer_macos.reset import Desktop as GuardedDesktop
@@ -283,7 +297,7 @@ async def test_existing_windows_flag_and_post_launch_snapshot(monkeypatch, tmp_p
         if op == "confine_prepare":
             return {"has_windows": args.get("require_no_windows", False)}
         if op == "confine_launch":
-            return {"launch": "appleevent"}
+            return {"launch": "isolated-textedit"}
         if op == "confine_claim":
             return {"claimed": True}
         assert op == "confine_verify"
@@ -293,7 +307,7 @@ async def test_existing_windows_flag_and_post_launch_snapshot(monkeypatch, tmp_p
     monkeypatch.setattr(HelperClient, "request", request)
     desktop = GuardedDesktop(["unused-helper"], require_no_windows=strict)
     with pytest.raises(SkipTask if strict else UnsafeDesktop, match="close your" if strict else "windows changed"):
-        await desktop.open_window(TASKS["finder-move-two"], tmp_path, "")
+        await desktop.open_window(TASKS["textedit-fill"], tmp_path, "")
     assert commands == (["confine_prepare"] if strict else ["confine_prepare", "confine_launch", "confine_claim", "confine_verify"])
 
 
