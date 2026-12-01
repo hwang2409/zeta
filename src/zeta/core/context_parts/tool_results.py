@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 
 from ...protocol.types import Message, ToolResult, flatten_tool_content
+from ..retention.computer import ComputerScreenshotRetention
 
 
 def truncate_tool_results(
@@ -38,6 +39,11 @@ def truncate_tool_results(
         original = result[index].tool_result
         if original is None:
             continue
+        # An excerpt cannot keep a screenshot, so do not excerpt its AX text.
+        durable = ComputerScreenshotRetention.durable_message(result[index])
+        if durable is not result[index]:
+            assert durable.tool_result is not None
+            content = durable.tool_result.content
         low = 0
         high = len(content)
         best: tuple[Message, int] | None = None

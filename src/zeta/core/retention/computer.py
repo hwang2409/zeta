@@ -85,7 +85,8 @@ class ComputerScreenshotRetention:
 
         return result if self.persist_screenshots else _without_images(result)
 
-    def durable_message(self, message: Message) -> Message:
+    @staticmethod
+    def durable_message(message: Message) -> Message:
         """Return a message safe for durable compaction views."""
 
         result = message.tool_result
