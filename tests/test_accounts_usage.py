@@ -360,7 +360,7 @@ async def test_refresh_has_total_deadline_and_releases_locks(
     async def budget_after_response(request, timeout):
         # Start the 50 ms total budget once the body drips, not while locks and tokens load.
         request = asyncio.ensure_future(request)
-        started = asyncio.ensure_future(response_started.wait())
+        started = asyncio.ensure_future(asyncio.wait_for(response_started.wait(), 10))
         try:
             await asyncio.wait(
                 {request, started}, timeout=10, return_when=asyncio.FIRST_COMPLETED
@@ -379,7 +379,7 @@ async def test_refresh_has_total_deadline_and_releases_locks(
         async def __aiter__(self):
             response_started.set()
             yield b"x"
-            await asyncio.Event().wait()
+            await asyncio.wait_for(asyncio.Event().wait(), 10)
 
         async def aclose(self) -> None:
             pass

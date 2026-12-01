@@ -82,16 +82,30 @@ class Home:
         return tokens.refresh_token
 
 
-async def own_client(home: Home, credentials: AccountCredentials | None = None) -> str:
+async def own_client(
+    home: Home, credentials: AccountCredentials | None = None, *, force: bool = False
+) -> str:
     """Usage, CLI, and probe callers: the refresh runs on the caller's client."""
 
+    credentials = credentials or home.adapter()
     async with home.client() as client:
-        return await (credentials or home.adapter()).access_token(client, lock_timeout=10)
+        if force:  # a 401 retry refreshes even a token that looks valid
+            return await credentials.refresh_token(client)
+        return await credentials.access_token(client, lock_timeout=10)
 
 
 async def own_client_refresh(home: Home) -> str:
-    async with home.client() as client:
-        return await home.adapter().refresh_token(client)
+    return await own_client(home, force=True)
+
+
+def closing(home: Home) -> tuple[asyncio.Task[None], int]:
+    """Start final close; report how many in-flight refreshes its frozen drain must join."""
+
+    home.homes.freeze()
+    draining = sum(not receipt.done() for receipt in home.homes._drain or ())
+    close = asyncio.create_task(home.homes.close())
+    close.add_done_callback(lambda _done: home.order.append("home closed"))
+    return close, draining
 
 
 async def lent_client(home: Home, credentials: AccountCredentials | None = None) -> str:
@@ -192,7 +206,9 @@ async def backend_close(home: Home) -> dict[str, object]:
         home.allow()
         await await_or_fail(backend_closed, what="backend close")
         # The refresh released the account lock before its transport borrow.
-        at_close = await asyncio.to_thread(home.adapter().read, lock_timeout=0)
+        at_close = await await_or_fail(
+            asyncio.to_thread(home.adapter().read, lock_timeout=0), what="read at close"
+        )
         await attempt.aclose()
     after = await outcome(asyncio.create_task(own_client(home)))
     assert at_close is not None
@@ -202,12 +218,11 @@ async def backend_close(home: Home) -> dict[str, object]:
 async def server_freeze(home: Home) -> dict[str, object]:
     sweep = on_thread_loop(home, own_client)
     await home.next_exchange()
-    close = asyncio.create_task(home.homes.close())
-    await asyncio.sleep(0)
-    joined = not close.done()
+    close, draining = closing(home)
     home.allow()
     await await_or_fail(close, what="home close")
-    return {"waiters": (await outcome(sweep),), "close joined refresh": joined}
+    result = await outcome(sweep)
+    return {"waiters": (result,), "draining": draining, "order": tuple(home.order)}
 
 
 async def refresh_after_freeze(home: Home) -> dict[str, object]:
@@ -221,9 +236,9 @@ async def aliased_adapters(home: Home) -> dict[str, object]:
     alias = home.path.parent.parent / "alias"
     alias.symlink_to(home.path.parent, target_is_directory=True)
     other = await asyncio.to_thread(home.homes.open, alias / home.path.name)
-    first = asyncio.create_task(own_client(home, home.adapter()))
+    first = asyncio.create_task(own_client(home, home.adapter(), force=True))
     await home.next_exchange()
-    second = asyncio.create_task(own_client(home, home.adapter(other)))
+    second = asyncio.create_task(own_client(home, home.adapter(other), force=True))
     await asyncio.sleep(0)
     home.allow(2)
     return {"waiters": (await outcome(first), await outcome(second))}
@@ -236,15 +251,12 @@ async def two_loops(home: Home) -> dict[str, object]:
     home.allow()
     first = await outcome(turn)
     await home.next_exchange()
-    close = asyncio.create_task(home.homes.close())
-    await asyncio.sleep(0)
-    joined = not close.done()
+    close, draining = closing(home)
     home.allow()
     await await_or_fail(close, what="home close")
-    return {
-        "waiters": (first, await outcome(sweep)), "loops": len(set(home.exchanges)),
-        "close joined refresh": joined,
-    }
+    second = await outcome(sweep)
+    return {"waiters": (first, second), "loops": len(set(home.exchanges)),
+            "draining": draining, "order": tuple(home.order)}
 
 
 async def refresh_failure(home: Home, caplog: pytest.LogCaptureFixture) -> dict[str, object]:
@@ -269,7 +281,8 @@ async def rotated_token(home: Home) -> dict[str, object]:
     reader = asyncio.create_task(home.durable())
     await asyncio.sleep(0)
     home.allow()
-    return {"waiters": (await outcome(waiter),), "read at lock release": await reader}
+    read = await await_or_fail(reader, what="locked reader")
+    return {"waiters": (await outcome(waiter),), "read at lock release": read}
 
 
 async def websearch_deadline(home: Home, monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
@@ -310,13 +323,15 @@ ROWS = {
     "backend-close": (backend_close, 1, {
         "waiters": ("cancelled", "new-access-1"), "read at backend close": "new-refresh-1"}),
     "server-freeze": (server_freeze, 1, {
-        "waiters": ("new-access-1",), "close joined refresh": True}),
+        "waiters": ("new-access-1",), "draining": 1,
+        "order": ("exchange returned", "home closed")}),
     "refresh-after-freeze": (refresh_after_freeze, 0, {
         "waiters": ("account home is closing", "account home is closing")}),
     "two-aliased-adapters": (aliased_adapters, 1, {
         "waiters": ("new-access-1", "new-access-1")}),
     "two-loops": (two_loops, 2, {
-        "waiters": ("new-access-1", "new-access-2"), "loops": 2, "close joined refresh": True}),
+        "waiters": ("new-access-1", "new-access-2"), "loops": 2, "draining": 1,
+        "order": ("exchange returned", "exchange returned", "home closed")}),
     "refresh-failure": (refresh_failure, 1, {
         "waiters": ("cancelled", "refresh failed"), "failure logs": 1, "shield logs": 0}),
     "rotated-token": (rotated_token, 1, {
