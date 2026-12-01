@@ -177,7 +177,10 @@ def _canonical_path(value: str, cwd: str | None) -> str:
             raise ValueError("invalid approval cwd")
         expanded = os.path.join(cwd, expanded)
     # File tools normalize lexically before opening the path.
-    candidate = os.path.normpath(expanded)
+    return _resolve_existing_ancestor(os.path.normpath(expanded))
+
+
+def _resolve_existing_ancestor(candidate: str) -> str:
     missing: list[str] = []
     while True:
         try:
@@ -211,6 +214,34 @@ def _canonical_path_pattern(pattern: str, cwd: str | None) -> str:
         raise ValueError("invalid approval path glob")
     canonical = glob.escape(_canonical_path(prefix or ".", cwd))
     return os.path.join(canonical, suffix)
+
+
+def _match_path_pattern(
+    pattern: str,
+    target: str | None,
+    rule_cwd: str | None,
+    raw: str | None,
+    restrictive: bool,
+) -> bool | None:
+    # A wildcard can name an alias that disappears on resolution.
+    if restrictive and raw is not None and _matches_restrictive_path(raw, pattern):
+        return True
+    if target is None:
+        return None
+    try:
+        canonical = _canonical_path_pattern(pattern, rule_cwd)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if restrictive:
+        return _matches_restrictive_path(target, canonical)
+    return fnmatch.fnmatchcase(target, canonical)
+
+
+def _matches_restrictive_path(value: str, pattern: str) -> bool:
+    # Folding a negated character class must not erase an existing veto.
+    return fnmatch.fnmatchcase(value, pattern) or fnmatch.fnmatchcase(
+        value.casefold(), pattern.casefold()
+    )
 
 
 def _bind_approved_path(target: str) -> ApprovedPathExecution | None:
@@ -755,38 +786,43 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             (self._always_ask, ApprovalDecision.ASK),
             (self.always_allow, ApprovalDecision.ALLOW),
         ):
-            # A wildcard can name an alias that disappears on resolution.
-            if (
-                preserve_raw_restrictions
-                and decision is not ApprovalDecision.ALLOW
-                and isinstance(value, str)
-                and self._matches(rules, capability, unreadable=False)
+            result = self._match_path_tier(
+                rules,
+                capability,
+                decision,
+                target=target,
+                rule_cwd=rule_cwd,
+                raw=value if preserve_raw_restrictions and isinstance(value, str) else None,
+            )
+            if result is not None:
+                return result
+        return (self.default if target is not None else ApprovalDecision.ASK), None
+
+    @staticmethod
+    def _match_path_tier(
+        rules: frozenset[ApprovalRule],
+        capability: ApprovalCapability,
+        decision: ApprovalDecision,
+        *,
+        target: str | None,
+        rule_cwd: str | None,
+        raw: str | None,
+    ) -> tuple[ApprovalDecision, str | None] | None:
+        restrictive = decision is not ApprovalDecision.ALLOW
+        unsafe = False
+        for rule in sorted(rules, key=lambda candidate: candidate.pattern is not None):
+            if rule.tool != capability.tool or (
+                rule.action is not None and rule.action != capability.action
             ):
-                return decision, None
-            unsafe_pattern = False
-            for rule in sorted(rules, key=lambda candidate: candidate.pattern is not None):
-                if rule.tool != capability.tool or (
-                    rule.action is not None and rule.action != capability.action
-                ):
-                    continue
-                if target is None:
-                    if rule.pattern is None and decision is ApprovalDecision.DENY:
-                        return decision, None
-                    return ApprovalDecision.ASK, None
-                if rule.pattern is None:
-                    return decision, None
-                try:
-                    pattern = _canonical_path_pattern(rule.pattern, rule_cwd)
-                except (OSError, ValueError, RecursionError):
-                    unsafe_pattern = True
-                    continue
-                if fnmatch.fnmatchcase(target, pattern):
-                    return decision, target if decision is ApprovalDecision.ALLOW else None
-            if unsafe_pattern:
-                return ApprovalDecision.ASK, None
-        if target is None:
-            return ApprovalDecision.ASK, None
-        return self.default, None
+                continue
+            if rule.pattern is None:
+                return (decision if restrictive or target is not None else ApprovalDecision.ASK), None
+            matches = _match_path_pattern(rule.pattern, target, rule_cwd, raw, restrictive)
+            if matches is None:
+                unsafe = True
+            elif matches:
+                return decision, None if restrictive else target
+        return (ApprovalDecision.ASK, None) if unsafe else None
 
     @staticmethod
     def _matches(

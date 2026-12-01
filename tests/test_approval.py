@@ -1251,6 +1251,26 @@ def test_parent_restrictive_path_rules_match_canonical_aliases(
     assert policy.decide(capability) is decision
 
 
+@pytest.mark.parametrize("tier, decision", [("always_deny", DENY), ("always_ask", ASK)])
+def test_parent_restrictive_path_rules_match_case_aliases(
+    tmp_path: Path, tier: str, decision: ApprovalDecision
+) -> None:
+    rule = f"write({tmp_path}/CaseScope/Secret.txt)"
+    alias = _capability("write", {"path": str(tmp_path / "casescope" / "secret.txt")})
+    restricted = ApprovalPolicy(always_allow={"write"}, **{tier: {rule}})
+
+    assert restricted.decide(alias) is decision
+    normalized_alias = _capability(
+        "write", {"path": str(tmp_path / "other" / ".." / "casescope" / "secret.txt")}
+    )
+    assert restricted.decide(normalized_alias) is decision
+
+    allowed = ApprovalPolicy(always_allow={rule})
+    exact = _capability("write", {"path": str(tmp_path / "CaseScope" / "Secret.txt")})
+    assert allowed.decide(exact) is ALLOW
+    assert allowed.decide(alias) is ASK
+
+
 def test_parent_unresolvable_path_cannot_use_default_allow(tmp_path: Path) -> None:
     loop = tmp_path / "loop"
     loop.symlink_to(loop)

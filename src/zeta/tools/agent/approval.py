@@ -177,25 +177,34 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
             return Path(self.child_store.bash_cwd)
         return self.child_cwd
 
-    def _capture_pending_binding(
+    async def _evaluate_new_request(
         self,
         tool_call: ToolCall,
         capability: ApprovalCapability,
-    ) -> None:
-        """Capture an approval's object identity once, before persistence."""
-        if tool_call.id in self._pending_bindings:
-            return
-        capture = getattr(self.parent, "capture_child_binding", None)
-        if not callable(capture):
-            return
-        binding, required = capture(
-            capability,
-            child_cwd=self._effective_cwd(tool_call.name, tool_call.arguments),
+    ) -> tuple[ApprovalDecision, ApprovedExecution | None]:
+        effective_cwd = self._effective_cwd(capability.tool, capability.arguments)
+        if not self._binding_required(capability):
+            return self._decide_with_binding(capability, effective_cwd)
+
+        capture_cwd = (
+            None if tool_call.id in self._pending_bindings
+            else self._effective_cwd(tool_call.name, tool_call.arguments)
         )
-        if required:
-            # Store failed captures too.  A later filesystem state must not turn
-            # a request that was unsafe to bind when shown into an executable one.
-            self._pending_bindings[tool_call.id] = binding
+
+        def evaluate() -> tuple[ApprovalDecision, ApprovedExecution | None, bool]:
+            decision, binding = self._decide_with_binding(capability, effective_cwd)
+            if decision is ApprovalDecision.ASK and capture_cwd is not None:
+                binding, captured = self.capture_child_binding(
+                    capability, child_cwd=capture_cwd
+                )
+                return decision, binding, captured
+            return decision, binding, False
+
+        decision, binding, captured = await asyncio.to_thread(evaluate)
+        if captured and self.child_store.approval_state_now(tool_call.id) is None:
+            # Never replace an earlier capture, including a failed one.
+            self._pending_bindings.setdefault(tool_call.id, binding)
+        return decision, binding
 
     def _request(
         self,
@@ -245,9 +254,14 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
             if state[0] != tool_call:
                 raise ValueError(f"approval request tool call mismatch: {tool_call.id}")
             return None
-        if self.decide(capability) is not ApprovalDecision.ASK:
+        decision, _ = await self._evaluate_new_request(tool_call, capability)
+        state = self.child_store.approval_state_now(tool_call.id)
+        if state is not None:
+            if state[0] != tool_call:
+                raise ValueError(f"approval request tool call mismatch: {tool_call.id}")
             return None
-        self._capture_pending_binding(tool_call, capability)
+        if decision is not ApprovalDecision.ASK:
+            return None
         request = self._request(tool_call, capability)
         if request is None:
             self._deny_unavailable_binding(tool_call)
@@ -269,6 +283,10 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
         capability: ApprovalCapability,
     ) -> ApprovalDecision | None:
         state = self.child_store.approval_state_now(tool_call.id)
+        decision, binding = ApprovalDecision.ASK, None
+        if state is None:
+            decision, binding = await self._evaluate_new_request(tool_call, capability)
+            state = self.child_store.approval_state_now(tool_call.id)
         if state is not None:
             if state[0] != tool_call:
                 raise ValueError(f"approval request tool call mismatch: {tool_call.id}")
@@ -288,9 +306,6 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
                 abort_signal.abort()
                 return None
         else:
-            decision, binding = self._decide_with_binding(
-                capability, self._effective_cwd(tool_call.name, tool_call.arguments)
-            )
             if decision is not ApprovalDecision.ASK:
                 if (
                     decision is ApprovalDecision.ALLOW
@@ -302,7 +317,6 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
             # Direct callers that did not run prepare() still capture before the
             # request becomes durable or visible.  Existing durable requests are
             # deliberately never reconstructed here (not even after restart).
-            self._capture_pending_binding(tool_call, capability)
             request = self._request(tool_call, capability)
             if request is None:
                 return self._deny_unavailable_binding(tool_call)
