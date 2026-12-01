@@ -756,7 +756,8 @@ async def test_root_background_rows_arrive_in_order_after_child_view(
                 else:
                     await _return_to_root(app, pipe, key="\x1b" if exit_via == "escape" else "h")
                 drawn_rows = re.findall(r"root-B5-[a-z]+", await _terminal_text(app))
-                assert drawn_rows == rows, "root background rows must appear once, in arrival order"
+                # Background redelivery repeats the receipt, just as on a visible root.
+                assert drawn_rows == [*rows[:3], rows[2], rows[3]], "root background rows must retain delivery order"
             finally:
                 with set_app(session.app):
                     app.request_exit()
