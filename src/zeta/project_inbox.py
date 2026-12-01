@@ -842,18 +842,19 @@ class ProjectInbox:
             new_fd, claimed_fd, _done_fd, bodies_fd = dirs[:4]
             try:
                 record = self._read_record(new_fd, name, bodies_fd, resolve_body=False)
-                if delegation_enabled(self.registry) and not is_trusted(decorate(self.registry, target.project_id, record, self._delegations(target.project_id))):
-                    raise InboxError("inbox message is information, not an authorized assignment")
-                target_session = record.get("to_session")
-                if target_session is not None and target_session != session_id:
-                    return None
-                self.generation.advance(dirs[5])
-                os.rename(name, name, src_dir_fd=new_fd, dst_dir_fd=claimed_fd)
             except FileNotFoundError:
                 return None
             except InboxError as exc:
                 self._report_invalid([], new_fd, "new", name, exc)
                 return None
+            # claiming only acknowledges a message; the result keeps its
+            # authority, so claimed information is still never an assignment.
+            target_session = record.get("to_session")
+            if target_session is not None and target_session != session_id:
+                raise InboxError("message is addressed to another session")
+            try:
+                self.generation.advance(dirs[5])
+                os.rename(name, name, src_dir_fd=new_fd, dst_dir_fd=claimed_fd)
             except OSError as exc:
                 if exc.errno in {2, 17}:
                     return None
@@ -862,7 +863,9 @@ class ProjectInbox:
             record["claimed_at"] = _now()
             self._publish_record(claimed_fd, name, record)
             os.fsync(new_fd)
-            return self._read_record(claimed_fd, name, bodies_fd)
+            return self.decorate(
+                target.project_id, self._read_record(claimed_fd, name, bodies_fd)
+            )
 
     def _select_terminal_records(self, project_id, remove_ids, charge):
         selected = []
@@ -1016,7 +1019,9 @@ class ProjectInbox:
                 os.fsync(done_fd)
                 os.fsync(claimed_fd)
                 self._prune_done(done_fd, bodies_fd)
-            completed = self._read_record(done_fd, name, bodies_fd)
+            completed = self.decorate(
+                target.project_id, self._read_record(done_fd, name, bodies_fd)
+            )
         sent_outcome = None
         if reply is not None:
             sender = record["from"]
