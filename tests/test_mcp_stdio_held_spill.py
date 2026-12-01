@@ -267,7 +267,9 @@ def _exit_after_reply_client(size: int, mode: str, monkeypatch) -> tuple[StdioMC
         await real_kill(process, tasks)
         seen["reaped"].set()
 
+    # test-contract: seam the exit signal and the reap are the moments the race needs.
     monkeypatch.setattr(stdio_module, "_create_process", create)
+    # test-contract: seam the reap is where retirement closes pipes.
     monkeypatch.setattr(stdio_module, "_kill_and_reap", kill)
     return StdioMCPClient(config, capture_stderr=False), seen
 
@@ -319,7 +321,8 @@ async def test_close_joins_exit_eligible_append_without_default_executor(monkeyp
     """Close joins the eligible reader's spill writes; they must not need the default executor."""
     loop = asyncio.get_running_loop()
     client, seen = _exit_after_reply_client(1 << 20, "partial", monkeypatch)
-    monkeypatch.setattr(envelope_module, "_SPILL_WRITE_SIZE", 1)  # every append flushes
+    # test-contract: seam every append flushes, so the first append needs the flush pool.
+    monkeypatch.setattr(envelope_module, "_SPILL_WRITE_SIZE", 1)
     release = threading.Event()
 
     async def exit_child() -> None:
