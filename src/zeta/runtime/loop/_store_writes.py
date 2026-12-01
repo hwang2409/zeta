@@ -46,9 +46,9 @@ class StoreWriteMixin:
         self: AgentLoop,
         partial_blocks: list[ContentBlock],
         assistant_message: Message | None,
-    ) -> None:
+    ) -> int | None:
         try:
-            self._persist_partial_with_cancelled_tools(
+            return self._persist_partial_with_cancelled_tools(
                 partial_blocks, assistant_message
             )
         except Exception as exc:  # noqa: BLE001 - warn when persistence fails
@@ -60,6 +60,7 @@ class StoreWriteMixin:
                 )
             except BaseException:  # noqa: BLE001, S110 - warning failure is ignored
                 pass
+            return None
 
     def _indexable_project_session(self: AgentLoop) -> bool:
         return (

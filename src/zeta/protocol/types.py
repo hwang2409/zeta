@@ -896,6 +896,8 @@ class StreamEvent:
     row_seq: int | None = None
     # Live-only projection from the credential adapter, never persisted.
     auth_account: dict[str, str] | None = None
+    # Exact result row for local transcript projection, not a serve replay cursor.
+    transcript_entry_id: str | None = None
 
     @property
     def kind(self) -> StreamEventType:

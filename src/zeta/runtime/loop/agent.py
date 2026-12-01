@@ -719,6 +719,7 @@ class AgentLoop(
                         StreamEventType.TOOL_EXECUTION_END,
                         tool_call=tool_call,
                         tool_result=result,
+                        transcript_entry_id=self.store.tool_result_row_id(tool_call.id),
                     )
                 )
             raise
@@ -734,6 +735,7 @@ class AgentLoop(
                     StreamEventType.TOOL_EXECUTION_END,
                     tool_call=tool_call,
                     tool_result=result,
+                    transcript_entry_id=self.store.tool_result_row_id(tool_call.id),
                 )
             )
         return result
@@ -1142,10 +1144,12 @@ class AgentLoop(
                             "provider stream ended before completion",
                             retryable=True,
                         )
-                except (asyncio.CancelledError, GeneratorExit):
+                except (asyncio.CancelledError, GeneratorExit) as exc:
                     if completion is not None:
                         await completion.aclose()
-                    self._persist_partial_for_control(partial_blocks, assistant_message)
+                    seq = self._persist_partial_for_control(partial_blocks, assistant_message)
+                    if isinstance(exc, asyncio.CancelledError):
+                        exc.row_seq = seq
                     raise
                 except ProviderAccountSwitched as exc:  # redispatch through the new account's backend
                     inference.error = exc
@@ -1159,8 +1163,9 @@ class AgentLoop(
                     if completion is not None:
                         await completion.aclose()
                     if task_is_cancelling():
-                        self._persist_partial_for_control(partial_blocks, assistant_message)
-                        raise asyncio.CancelledError() from exc
+                        canceled = asyncio.CancelledError()
+                        canceled.row_seq = self._persist_partial_for_control(partial_blocks, assistant_message)
+                        raise canceled from exc
                     error = _error_info(
                         exc, provider_error=getattr(exc, "provider_error", True)
                     )
@@ -1176,8 +1181,9 @@ class AgentLoop(
                     except BaseException as exc:  # noqa: BLE001 - preserve close errors
                         cleanup_error = exc
                 if task_is_cancelling():
-                    self._persist_partial_for_control(partial_blocks, assistant_message)
-                    raise asyncio.CancelledError()
+                    canceled = asyncio.CancelledError()
+                    canceled.row_seq = self._persist_partial_for_control(partial_blocks, assistant_message)
+                    raise canceled
                 if cleanup_error is not None and provider_error is None:
                     provider_error = _error_info(cleanup_error, provider_error=True)
                     provider_error_source = cleanup_error

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import wraps
 from typing import TYPE_CHECKING
 
 from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
@@ -55,6 +56,14 @@ class _SuspensionNotice:
         yield self.card
 
 
+def _preview(method):
+    @wraps(method)
+    def paint(self, *args, **kwargs):
+        return self._paint_preview(lambda: method(self, *args, **kwargs))
+
+    return paint
+
+
 class TranscriptPresenter:
     """Own transcript output and tool-card presentation for the TUI."""
 
@@ -101,14 +110,18 @@ class TranscriptPresenter:
             unit.active_card for unit in self._tool_region_units.values()
         )
 
+    @_preview
     def append_blank(self) -> None:
-        if self._show_history_projection():
-            self.transcript.append_blank()
+        self.transcript.append_blank()
 
     def print(self, renderable: RenderableType | None) -> None:
-        if renderable is None:
-            return
-        self._print_callback(renderable)
+        if renderable is not None:
+            self._emit(renderable, lambda: self._print_callback(renderable), blank_before=None)
+
+    def _emit(self, row, paint, *, entry_id=None, blank_before=False):
+        if self._root_rows is None:
+            return paint()
+        return self._root_rows.emit(row, entry_id=entry_id, blank_before=blank_before, paint=paint)
 
     def print_unit(
         self,
@@ -116,13 +129,18 @@ class TranscriptPresenter:
         *,
         user: bool = False,
         blank_before: bool = False,
+        entry_id: str | None = None,
     ) -> _TranscriptUnit | None:
         if renderable is None:
             return None
-        if self._root_rows is not None and self._root_rows.hold(
-            renderable, blank_before=blank_before
-        ):
-            return None
+        return self._emit(
+            renderable, lambda: self._paint_unit(renderable, user=user, blank_before=blank_before),
+            blank_before=blank_before, entry_id=entry_id,
+        )
+
+    def _paint_unit(
+        self, renderable: RenderableType, *, user: bool = False, blank_before: bool = False,
+    ) -> _TranscriptUnit | None:
         if self._printed_units:
             if self._full_screen_active():
                 if not blank_before or not (
@@ -130,10 +148,10 @@ class TranscriptPresenter:
                     and self.transcript._units[-1] is not None
                     and self.transcript._units[-1].value is None
                 ):
-                    self.append_blank()
+                    self.transcript.append_blank()
             else:
                 self.console.print()
-        self.print(renderable)
+        self._print_callback(renderable)
         self._printed_units = True
         if self._full_screen_active() and self.transcript._units:
             unit = self.transcript._units[-1]
@@ -143,20 +161,22 @@ class TranscriptPresenter:
         return None
 
     def print_user(self, renderable: RenderableType | None) -> None:
-        if self._show_history_projection():
-            self.print_unit(renderable, user=True)
+        # The submission echo precedes the store write; history owns the stored user row.
+        if renderable is not None:
+            self._paint_preview(lambda: self._paint_unit(renderable, user=True))
 
-    def _show_history_projection(self) -> bool:
-        return self._root_rows is None or self._root_rows.showing_root
+    def _paint_preview(self, paint):
+        if self._root_rows is None:
+            return paint()
+        return self._root_rows.preview(paint)
 
     def _remember_assistant_region(self, unit_start: int) -> None:
         self._assistant_message_region.extend(self.transcript._units[unit_start:])
 
+    @_preview
     def append_assistant(self, value: str) -> None:
         """Append a delta without rebuilding the active assistant renderable."""
 
-        if not self._show_history_projection():
-            return
         if self._assistant_stream is None:
             self._assistant_stream = _StreamingText(
                 theme.BODY, palette_role="body"
@@ -174,11 +194,10 @@ class TranscriptPresenter:
         else:
             self.update_assistant(self._assistant_stream)
 
+    @_preview
     def update_assistant(self, rendered: RenderableType) -> None:
         """Replace the one mutable unit used by an in-flight assistant message."""
 
-        if not self._show_history_projection():
-            return
         if self._full_screen_active():
             if self._assistant_unit is None:
                 unit_start = len(self.transcript._units)
@@ -205,6 +224,15 @@ class TranscriptPresenter:
                 )
 
     def finish_assistant(
+        self, rendered: RenderableType, *, preserve_inline: bool = False,
+        entry_id: str | None = None,
+    ) -> None:
+        if preserve_inline:
+            self._emit(rendered, lambda: self._paint_assistant(rendered, preserve_inline=True), entry_id=entry_id)
+        else:
+            self._paint_preview(lambda: self._paint_assistant(rendered))
+
+    def _paint_assistant(
         self,
         rendered: RenderableType,
         *,
@@ -212,11 +240,9 @@ class TranscriptPresenter:
     ) -> None:
         """Commit the completed assistant message into its existing unit."""
 
-        if not self._show_history_projection():
-            return
         if self._full_screen_active():
             if self._assistant_unit is None:
-                self._assistant_unit = self.print_unit(rendered)
+                self._assistant_unit = self._paint_unit(rendered)
             else:
                 self._assistant_unit = self.transcript.replace(
                     self._assistant_unit, rendered
@@ -226,15 +252,18 @@ class TranscriptPresenter:
                 self._assistant_live.stop()
                 self._assistant_live = None
             if preserve_inline:
-                self.print_unit(rendered)
+                self._paint_unit(rendered)
         self._assistant_unit = None
         self._assistant_stream = None
 
+    @_preview
     def finish_assistant_message(self, rendered: RenderableType | None) -> None:
+        # MESSAGE_END finishes the preview before the runtime commits to history.
+        self._paint_assistant_message(rendered)
+
+    def _paint_assistant_message(self, rendered: RenderableType | None) -> None:
         """Render the complete assistant message in one transcript unit."""
 
-        if not self._show_history_projection():
-            return
         if self._full_screen_active():
             if rendered is not None:
                 unit = next(
@@ -246,7 +275,7 @@ class TranscriptPresenter:
                     None,
                 )
                 if unit is None:
-                    unit = self.print_unit(rendered)
+                    unit = self._paint_unit(rendered)
                 else:
                     unit = self.transcript.replace(unit, rendered)
                 for candidate in self._assistant_message_units:
@@ -260,7 +289,7 @@ class TranscriptPresenter:
                 self._assistant_live.stop()
                 self._assistant_live = None
             if rendered is not None:
-                self.print_unit(rendered)
+                self._paint_unit(rendered)
         self._assistant_message_units.clear()
         self._assistant_message_region.clear()
         self._assistant_unit = None
@@ -297,11 +326,10 @@ class TranscriptPresenter:
         self.reset_assistant_unit()
         self.discard_tool_region()
 
+    @_preview
     def append_thinking(self, value: str) -> None:
         """Append a sanitized thinking delta without rebuilding prior text."""
 
-        if not self._show_history_projection():
-            return
         if self._thinking_stream is None:
             self._thinking_stream = _StreamingText(
                 theme.THOUGHT, palette_role="thought"
@@ -322,9 +350,8 @@ class TranscriptPresenter:
                 Padding(self._thinking_stream, (0, CONTENT_MARGIN, 0, CONTENT_MARGIN))
             )
 
+    @_preview
     def start_thinking(self, rendered: RenderableType) -> None:
-        if not self._show_history_projection():
-            return
         self.reset_assistant_unit()
         if self._full_screen_active():
             unit_start = len(self.transcript._units)
@@ -339,9 +366,8 @@ class TranscriptPresenter:
             )
             self._thinking_live.start()
 
+    @_preview
     def update_thinking(self, rendered: Text) -> None:
-        if not self._show_history_projection():
-            return
         if self._full_screen_active():
             if self._thinking_unit is None:
                 unit_start = len(self.transcript._units)
@@ -357,12 +383,13 @@ class TranscriptPresenter:
             )
 
     def finish_thinking(self, rendered: Text) -> None:
-        if not self._show_history_projection():
-            return
+        self._emit(rendered, lambda: self._paint_thinking(rendered))
+
+    def _paint_thinking(self, rendered: Text) -> None:
         if self._full_screen_active():
             if self._thinking_unit is None:
                 unit_start = len(self.transcript._units)
-                self._thinking_unit = self.print_unit(rendered)
+                self._thinking_unit = self._paint_unit(rendered)
                 self._remember_assistant_region(unit_start)
             else:
                 self._thinking_unit = self.transcript.replace(
@@ -373,7 +400,7 @@ class TranscriptPresenter:
         elif self._thinking_live is not None:
             self._thinking_live.stop()
             self._thinking_live = None
-            self.print_unit(rendered)
+            self._paint_unit(rendered)
         self._thinking_stream = None
         self.reset_assistant_unit()
 
@@ -456,9 +483,8 @@ class TranscriptPresenter:
             return notice
         return rendered
 
+    @_preview
     def update_tool_region(self, event: StreamEvent) -> bool:
-        if not self._show_history_projection():
-            return False
         rendered = self.render_event(event)
         if not isinstance(rendered, Text):
             return False
@@ -529,53 +555,55 @@ class TranscriptPresenter:
         aborted: bool,
         entry_id: str | None = None,
     ) -> ToolEventPresentation | None:
-        if not self._show_history_projection():
-            # Start/update events paint a mutable preview, not a completed row.
-            if event.type is not StreamEventType.TOOL_EXECUTION_END:
-                return ToolEventPresentation()
-            lifecycle_key = _event_tool_lifecycle_key(event)
-            if lifecycle_key is not None:
-                self._active_tool_calls.discard(lifecycle_key)
-                self._background_tool_ids.discard(lifecycle_key)
-            rendered = self.render_event(event)
-            self._root_rows.publish(rendered, entry_id=entry_id)
-            return ToolEventPresentation(
-                visible_output=rendered is not None, stop_after_tool=aborted,
-            )
         if event.type is StreamEventType.TOOL_EXECUTION_START:
-            self.reset_assistant_unit()
-            lifecycle_key = _event_tool_lifecycle_key(event)
-            if lifecycle_key is not None:
-                self._active_tool_calls.add(lifecycle_key)
-            rendered = self.render_event(event)
-            if rendered is None:
-                return ToolEventPresentation()
-            if self._full_screen_active() and event.tool_call is not None:
-                if self._printed_units:
-                    self.append_blank()
-                self.transcript.start_tool(
-                    event.tool_call.id,
-                    event.tool_call,
-                    rendered,
-                    event,
-                )
-                self._printed_units = True
-            else:
-                self.print_unit(rendered)
-            if (
-                not self._full_screen_active()
-                and event.tool_call is not None
-                and lifecycle_key is not None
-            ):
-                self._tool_region_units[lifecycle_key] = _ToolUnit(
-                    event.tool_call, rendered, event
-                )
-            return ToolEventPresentation(visible_output=True)
+            return self._start_tool(event)
         if event.type is StreamEventType.TOOL_EXECUTION_UPDATE:
-            return ToolEventPresentation(visible_output=self.update_tool_region(event))
+            return ToolEventPresentation(visible_output=bool(self.update_tool_region(event)))
         if event.type is not StreamEventType.TOOL_EXECUTION_END:
             return None
+        rendered = self.render_event(event)
+        presentation = self._emit(
+            rendered, lambda: self._finish_tool(event, rendered, aborted=aborted),
+            entry_id=entry_id,
+        )
+        return presentation or ToolEventPresentation(
+            visible_output=rendered is not None, stop_after_tool=aborted,
+        )
 
+    @_preview
+    def _start_tool(self, event: StreamEvent) -> ToolEventPresentation:
+        self.reset_assistant_unit()
+        lifecycle_key = _event_tool_lifecycle_key(event)
+        if lifecycle_key is not None:
+            self._active_tool_calls.add(lifecycle_key)
+        rendered = self.render_event(event)
+        if rendered is None:
+            return ToolEventPresentation()
+        if self._full_screen_active() and event.tool_call is not None:
+            if self._printed_units:
+                self.append_blank()
+            self.transcript.start_tool(
+                event.tool_call.id,
+                event.tool_call,
+                rendered,
+                event,
+            )
+            self._printed_units = True
+        else:
+            self.print_unit(rendered)
+        if (
+            not self._full_screen_active()
+            and event.tool_call is not None
+            and lifecycle_key is not None
+        ):
+            self._tool_region_units[lifecycle_key] = _ToolUnit(
+                event.tool_call, rendered, event
+            )
+        return ToolEventPresentation(visible_output=True)
+
+    def _finish_tool(
+        self, event: StreamEvent, rendered: RenderableType | None, *, aborted: bool,
+    ) -> ToolEventPresentation:
         structured = (
             event.tool_result.structured_content
             if event.tool_result is not None
@@ -605,7 +633,6 @@ class TranscriptPresenter:
                         if unit is not None:
                             unit.card.set_child_session_path(path)
                 return ToolEventPresentation(visible_output=True)
-        rendered = self.render_event(event)
         if not self._full_screen_active() and event.tool_call is not None:
             lifecycle_key = _event_tool_lifecycle_key(event)
             unit = self._tool_region_units.get(lifecycle_key)
@@ -637,11 +664,10 @@ class TranscriptPresenter:
             stop_after_tool=aborted,
         )
 
+    @_preview
     def replay_tool_result(self, event: StreamEvent) -> None:
         """Render a persisted tool result with the live card lifecycle."""
 
-        if not self._show_history_projection():
-            return
 
         call = event.tool_call
         if not self._full_screen_active():
@@ -665,11 +691,10 @@ class TranscriptPresenter:
         if rendered is not None:
             self.transcript.finish_tool(call.id, rendered, event)
 
+    @_preview
     def replay_tool_start(self, event: StreamEvent) -> None:
         """Render a persisted tool start without marking it as live."""
 
-        if not self._show_history_projection():
-            return
 
         call = event.tool_call
         if call is None:

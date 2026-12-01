@@ -42,6 +42,7 @@ from zeta.protocol.types import (
     StreamEvent,
     StreamEventType,
     TextContent,
+    ThinkingContent,
     ToolCall,
     ToolResult,
     ToolUseContent,
@@ -50,6 +51,7 @@ from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 from zeta.tools._shared.background_task_types import BackgroundTaskNotice
 from zeta.tui.app import TUIApp
+from zeta.tui.transcript.transcript_presenter import TranscriptPresenter
 
 
 async def _wait_until(check: Callable[[], bool], *, what: str) -> None:
@@ -494,8 +496,33 @@ async def test_root_background_rows_arrive_in_order_after_child_view(
                 await await_or_fail(run_task, what="root background row regression TUI shutdown")
 
 
+_ROOT_ROW_CASES = ("hook", "retry", "passthrough", "failure", "thought", "cancel")
+
+
+def test_transcript_presenter_has_no_unclassified_public_methods() -> None:
+    producers = {
+        "print": "retry", "print_unit": "hook", "finish_assistant": "cancel",
+        "finish_thinking": "thought", "handle_tool_event": "passthrough",
+        "commit_tool_region": "passthrough",
+    }
+    projections_and_state = {
+        "append_blank", "print_user", "append_assistant", "update_assistant",
+        "finish_assistant_message", "reset_assistant_unit", "reset_assistant_message",
+        "discard_assistant_message", "append_thinking", "start_thinking",
+        "update_thinking", "watch_child_activity", "render_event", "update_tool_region",
+        "refresh_active_agents", "refresh_active_agent_transcripts", "replay_tool_start",
+        "replay_tool_result", "discard_tool_region", "clear_active_tool_calls", "clear",
+    }
+    public_methods = {
+        name for name, method in vars(TranscriptPresenter).items()
+        if not name.startswith("_") and callable(method)
+    }
+    assert public_methods == producers.keys() | projections_and_state
+    assert set(producers.values()) <= set(_ROOT_ROW_CASES)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("producer", ["hook", "retry", "passthrough", "failure"])
+@pytest.mark.parametrize("producer", _ROOT_ROW_CASES)
 async def test_live_root_row_returns_in_order_after_child_view(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, producer: str,
 ) -> None:
@@ -511,6 +538,20 @@ async def test_live_root_row_returns_in_order_after_child_view(
             if producer == "retry":
                 yield StreamEvent(StreamEventType.RETRY, data={"text": rows[1]})
                 return
+            if producer == "thought":
+                yield StreamEvent(StreamEventType.MESSAGE_UPDATE, content=ThinkingContent(rows[1]))
+                yield StreamEvent(StreamEventType.MESSAGE_END, message=Message(
+                    MessageRole.ASSISTANT, [TextContent("offline answer")],
+                ))
+                return
+            if producer == "cancel":
+                body = TextContent("offline partial")
+                yield StreamEvent(StreamEventType.MESSAGE_UPDATE, content=body)
+                seq = store.active_branch_head_sequence() + 1
+                loop._persist_partial_for_control([body], None)
+                exc = asyncio.CancelledError()
+                exc.row_seq = seq
+                raise exc
             error = ErrorInfo("backend_error", rows[1])
             failed_seq = store.active_branch_head_sequence() + 1
             loop._persist_partial_with_cancelled_tools(
@@ -543,6 +584,9 @@ async def test_live_root_row_returns_in_order_after_child_view(
                         hooks.notice_sink(rows[1])
                     elif producer == "passthrough":
                         await app._run_shell_passthrough("printf fixture")
+                    elif producer == "cancel":
+                        with pytest.raises(asyncio.CancelledError):
+                            await app._consume_turn("offline foreground fixture")
                     else:
                         await app._consume_turn("offline foreground fixture")
                         if producer == "failure":
@@ -553,14 +597,18 @@ async def test_live_root_row_returns_in_order_after_child_view(
                     ))
                 assert not re.findall(r"root-B5C-[a-z]+", await _terminal_text(app))
                 await _return_to_root(app, pipe)
-                drawn_rows = re.findall(r"root-B5C-[a-z]+", await _terminal_text(app))
-                expected = [rows[1], rows[0], rows[2]] if producer == "failure" else rows
+                pattern = r"root-B5C-[a-z]+|\[aborted\]" if producer == "cancel" else r"root-B5C-[a-z]+"
+                drawn_rows = re.findall(pattern, await _terminal_text(app))
+                if producer == "cancel":
+                    expected = ["[aborted]", rows[0], rows[2]]
+                else:
+                    expected = [rows[1], rows[0], rows[2]] if producer == "failure" else rows
                 assert drawn_rows == expected, f"{producer} row must appear once in root"
-                if producer == "failure":
+                if producer in {"failure", "cancel"}:
                     with set_app(session.app):
                         app._render_active_resident_history()
                         app._invalidate_prompt()
-                    assert re.findall(r"root-B5C-[a-z]+", await _terminal_text(app)) == expected
+                    assert re.findall(pattern, await _terminal_text(app)) == expected
             finally:
                 with set_app(session.app):
                     app.request_exit()

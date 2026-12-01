@@ -409,7 +409,7 @@ class TUIApp(
             self._transcript,
             self.console,
             lambda: app._full_screen_active(),
-            lambda renderable: app._print(renderable),
+            lambda renderable: app._paint_raw(renderable),
             self.loop.store.agent_children,
             root_rows=self._root_notices,
         )
@@ -1230,9 +1230,12 @@ class TUIApp(
         self._agent_navigation.focus_list()
 
     def _print(self, renderable: RenderableType | None) -> None:
+        self._root_notices.emit(renderable, blank_before=None)
+
+    def _paint_raw(self, renderable: RenderableType | None) -> None:
         if renderable is not None:
             if self._full_screen_active():
-                self._root_notices.append(renderable)
+                self._root_notices.paint_raw(renderable)
             else:
                 self.console.print(
                     Padding(renderable, (0, CONTENT_MARGIN, 0, CONTENT_MARGIN))

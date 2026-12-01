@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Callable
+from typing import TYPE_CHECKING, TypeVar
 
 from rich.console import RenderableType
 
 if TYPE_CHECKING:
     from .app import TUIApp
+
+
+_T = TypeVar("_T")
 
 
 class RootNoticeRows:
@@ -26,40 +30,30 @@ class RootNoticeRows:
         self._live_entry_id: str | None = None
         self._live_unit_ordinal = 0
 
-    @property
-    def showing_root(self) -> bool:
-        return not self._app._agent_navigation.child_view_active
+    def preview(self, paint: Callable[[], _T]) -> _T | None:
+        """Apply mutable projection work only while root owns the pager."""
+        if not self._app._agent_navigation.child_view_active:
+            return paint()
+        return None
 
-    def hold(
-        self,
-        row: RenderableType,
-        *,
-        blank_before: bool | None = None,
-        entry_id: str | None = None,
-        receipt_id: str | None = None,
-    ) -> bool:
-        """While root is hidden, queue live rows and leave persisted rows to history."""
-        if self.showing_root:
-            return False
-        if entry_id is None:
-            self._pending.append((row, receipt_id, blank_before))
-        return True
-
-    def publish(
+    def emit(
         self,
         row: RenderableType | None,
         *,
-        receipt_id: str | None = None,
         entry_id: str | None = None,
+        receipt_id: str | None = None,
         blank_before: bool | None = False,
-    ) -> None:
-        """Print or hold a notice. None for blank_before keeps raw layout."""
-        if row is None:
-            return
-        if not self.hold(
-            row, blank_before=blank_before, entry_id=entry_id, receipt_id=receipt_id
-        ):
+        paint: Callable[[], _T] | None = None,
+    ) -> _T | None:
+        """Paint a row, or queue it if history will not render it on return."""
+        if self._app._agent_navigation.child_view_active:
+            if row is not None and entry_id is None:
+                self._pending.append((row, receipt_id, blank_before))
+        elif paint is not None:
+            return paint()
+        elif row is not None:
             self._print(row, blank_before)
+        return None
 
     def pending_receipt_ids(self) -> set[str]:
         """History must leave these copies for live replay in arrival order."""
@@ -75,10 +69,8 @@ class RootNoticeRows:
                 seen_receipts.add(receipt_id)
             self._print(row, blank_before)
 
-    def append(self, row: RenderableType) -> None:
+    def paint_raw(self, row: RenderableType) -> None:
         """Full-screen root sink; never write to the child-owned pager."""
-        if self.hold(row):
-            return
         app = self._app
         app._transcript.append(row)
         if app._rendering_history:
@@ -100,7 +92,7 @@ class RootNoticeRows:
     def _print(self, row: RenderableType, blank_before: bool | None) -> None:
         if blank_before is None:
             try:
-                self._app._print(row)
+                self._app._paint_raw(row)
             except (ValueError, BrokenPipeError, OSError):
                 pass
         else:

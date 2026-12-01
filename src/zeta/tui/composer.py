@@ -261,9 +261,7 @@ class TurnConsumerMixin:
                     self._update_usage(event)
                     self._usage_tracker.record(event.type, self.model)
                     self._prepare_stream_event(event)
-                    stop_after_tool = self._handle_tool_event(
-                        event, entry_id=self._persisted_tool_result_id(event)
-                    )
+                    stop_after_tool = self._handle_tool_event(event)
                     if self.verbose:
                         self._print(
                             Text(
@@ -327,12 +325,13 @@ class TurnConsumerMixin:
                     self._invalidate_prompt()
                     if event.type is StreamEventType.TOOL_EXECUTION_END and stop_after_tool:
                         break
-        except asyncio.CancelledError:
-            self._flush_stream_kind(preserve_inline=True)
+        except asyncio.CancelledError as exc:
+            entry_id = self._stream_entry_id(getattr(exc, "row_seq", None))
+            self._flush_stream_kind(preserve_inline=True, entry_id=entry_id)
             self._presenter.reset_assistant_unit()
             self._reset_stream_state()
             self._loop_state = "interrupted"
-            self._print_unit(Text("[aborted]", style=theme.WARNING))
+            self._root_notices.emit(Text("[aborted]", style=theme.WARNING), entry_id=entry_id)
             raise
         except Exception as exc:
             if notification:
@@ -369,7 +368,7 @@ class TurnConsumerMixin:
             or self.loop.store.is_agent_notification_presented_to_tui(notification_id)
         ):
             return True
-        self._root_notices.publish(
+        self._root_notices.emit(
             rendered,
             receipt_id=notification_id if isinstance(notification_id, str) else None,
             blank_before=True,
@@ -405,11 +404,8 @@ class TurnConsumerMixin:
             return False
         if not (suppress_errors and event.type is StreamEventType.ERROR):
             if event.type is StreamEventType.ERROR:
-                entry_id = (
-                    self.loop.store.row_id_at(event.row_seq)
-                    if event.row_seq is not None else None
-                )
-                self._root_notices.publish(rendered, entry_id=entry_id)
+                entry_id = self._stream_entry_id(event.row_seq)
+                self._root_notices.emit(rendered, entry_id=entry_id)
                 self._turn_had_visible_output = True
             else:
                 self._print_unit(rendered)

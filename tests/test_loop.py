@@ -1906,8 +1906,9 @@ async def test_cancellation_persists_partial_state(tmp_path: Path) -> None:
     await asyncio.wait_for(update_seen.wait(), timeout=10)
     task.cancel()
 
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(asyncio.CancelledError) as caught:
         await asyncio.wait_for(task, 10)
+    assert caught.value.row_seq == store.last_message_ref().seq
     assert backend.completion_close_count == 1
     assert len(branch_messages(store)) == 2
     assert branch_messages(store)[-1].role is MessageRole.ASSISTANT

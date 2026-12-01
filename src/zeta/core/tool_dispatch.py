@@ -191,6 +191,15 @@ async def dispatch_tool_calls(
 ) -> AsyncIterator[StreamEvent]:
     """Execute one tool batch and yield its lifecycle and result events."""
 
+    def completed_event(call: ToolCall, result: ToolResult) -> StreamEvent:
+        # Only finalization knows this result is the one installed for the call.
+        return StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=call,
+            tool_result=result,
+            transcript_entry_id=loop.store.tool_result_row_id(call.id),
+        )
+
     completed_tool_indexes: set[int] = set()
     execution_owner = asyncio.current_task()
     # Advisory output is capped below; lifecycle events must never be dropped.
@@ -268,11 +277,7 @@ async def dispatch_tool_calls(
                 )
                 result = loop._finalize_tool_results([tool_call], [result])[0]
                 completed_tool_indexes.add(call_index)
-                yield StreamEvent(
-                    StreamEventType.TOOL_EXECUTION_END,
-                    tool_call=tool_call,
-                    tool_result=result,
-                )
+                yield completed_event(tool_call, result)
                 call_index += 1
                 continue
             parallel_calls: list[ToolCall] = []
@@ -350,11 +355,7 @@ async def dispatch_tool_calls(
                         while not stream_updates.empty():
                             yield stream_updates.get_nowait()
                         for tool_call, result in finished:
-                            yield StreamEvent(
-                                StreamEventType.TOOL_EXECUTION_END,
-                                tool_call=tool_call,
-                                tool_result=result,
-                            )
+                            yield completed_event(tool_call, result)
                 while not stream_updates.empty():
                     yield stream_updates.get_nowait()
                 call_index += len(parallel_calls)
@@ -406,11 +407,7 @@ async def dispatch_tool_calls(
                 result = ToolResult(tool_call.id, str(exc), is_error=True)
             result = loop._finalize_tool_results([tool_call], [result])[0]
             completed_tool_indexes.add(call_index)
-            yield StreamEvent(
-                StreamEventType.TOOL_EXECUTION_END,
-                tool_call=tool_call,
-                tool_result=result,
-            )
+            yield completed_event(tool_call, result)
             call_index += 1
     except (asyncio.CancelledError, GeneratorExit):
         pending_tasks: list[asyncio.Task[StructuredToolResult]] = []

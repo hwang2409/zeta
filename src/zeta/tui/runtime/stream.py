@@ -22,12 +22,10 @@ from ..transcript import stream_key
 class StreamEventMixin:
     """Render model, tool, and background stream events."""
 
-    def _persisted_tool_result_id(self, event: StreamEvent) -> str | None:
-        if event.type is StreamEventType.TOOL_EXECUTION_END and event.tool_result is not None:
-            return self.loop.store.tool_result_row_id(event.tool_result.tool_call_id)
-        return None
+    def _stream_entry_id(self, row_seq: int | None) -> str | None:
+        return self.loop.store.row_id_at(row_seq) if row_seq is not None else None
 
-    def _handle_tool_event(self, event: StreamEvent, *, entry_id: str | None = None) -> bool:
+    def _handle_tool_event(self, event: StreamEvent) -> bool:
         self._refresh_decisions_for_event(event)
         if event.type is StreamEventType.TOOL_APPROVAL_START:
             if event.tool_call is not None and not event.data.get("inline_shell"):
@@ -86,7 +84,7 @@ class StreamEventMixin:
         presentation = self._presenter.handle_tool_event(
             event,
             aborted=aborted,
-            entry_id=entry_id,
+            entry_id=event.transcript_entry_id,
         )
         if presentation is not None and presentation.visible_output:
             self._turn_had_visible_output = True
@@ -114,7 +112,7 @@ class StreamEventMixin:
                     if event.type is StreamEventType.AGENT_NOTIFICATION
                     else None
                 )
-                self._root_notices.publish(
+                self._root_notices.emit(
                     rendered, receipt_id=receipt_id if isinstance(receipt_id, str) else None
                 )
                 self._invalidate_background_prompt()
@@ -136,7 +134,7 @@ class StreamEventMixin:
             if event.type is StreamEventType.TOOL_EXECUTION_START:
                 self._agent_navigation.request_refresh()
             presentation = self._presenter.handle_tool_event(
-                event, aborted=False, entry_id=self._persisted_tool_result_id(event)
+                event, aborted=False, entry_id=event.transcript_entry_id
             )
             if presentation is not None and presentation.visible_output:
                 if event.type is StreamEventType.TOOL_EXECUTION_END:
@@ -189,7 +187,9 @@ class StreamEventMixin:
             return
         get_app().invalidate()
 
-    def _flush_stream_kind(self, *, preserve_inline: bool = False) -> None:
+    def _flush_stream_kind(
+        self, *, preserve_inline: bool = False, entry_id: str | None = None
+    ) -> None:
         if (
             self._stream_kind in {"thinking", "redacted-thinking"}
             and self._thinking_chunks
@@ -199,6 +199,7 @@ class StreamEventMixin:
             self._presenter.finish_assistant(
                 Text("".join(self._assistant_chunks), style=theme.BODY),
                 preserve_inline=preserve_inline,
+                entry_id=entry_id,
             )
         self._stream_kind = self._stream_identity = None
         self._partial = ""
