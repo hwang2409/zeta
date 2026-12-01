@@ -106,11 +106,12 @@ struct WindowIdentity: Equatable {
     }
 
     static func isBrowserPopup(_ claim: Key, baseline: Set<Key>?, pid: pid_t, role: String,
-                               window: Key?, point: CGPoint, onscreen: [Self]) -> Bool {
+                               window: Key?, point: CGPoint, onscreen: [Self], indicatorWindows: Set<Key>) -> Bool {
         // Only registerBrowser's birth-verified child with a disposable profile gets a baseline.
         // Unlike TextEdit, user windows cannot open into that isolated CfT process.
         guard let baseline, pid == claim.pid, role == kAXMenuItemRole else { return false }
-        let covering = onscreen.filter { $0.onscreen && $0.bounds.contains(point) }
+        // Only the helper's own click-through indicator is not an occluder.
+        let covering = onscreen.filter { $0.onscreen && $0.bounds.contains(point) && !indicatorWindows.contains($0.key) }
         // Quartz lists front to back. 101 is the native select layer measured on CfT.
         guard let popup = covering.first, popup.key.pid == pid, popup.layer == 101,
               !baseline.contains(popup.key), window == nil || window == popup.key else { return false }

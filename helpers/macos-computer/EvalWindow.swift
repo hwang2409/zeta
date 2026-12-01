@@ -243,7 +243,7 @@ final class EvalWindow {
         return children.filter { (attr($0, kAXRoleAttribute) as String?) == "AXSheet" }
     }
 
-    func scope(point: CGPoint? = nil, browserPress: Bool = false) throws -> (target: WindowIdentity.Key, frame: CGRect, content: CGRect, hit: AXUIElement?, root: AXUIElement) {
+    func scope(point: CGPoint? = nil, browserPressIgnoring indicatorWindows: Set<WindowIdentity.Key>? = nil) throws -> (target: WindowIdentity.Key, frame: CGRect, content: CGRect, hit: AXUIElement?, root: AXUIElement) {
         try guardSafety()
         guard let window = claimed, let ownedKey, WindowIdentity.Key(window) == ownedKey,
               let app = application(),
@@ -278,10 +278,11 @@ final class EvalWindow {
             let hitKey = hitWindow.flatMap(WindowIdentity.Key.init)
             let hasPID = AXUIElementGetPid(element, &hitPID) == .success
             if hasPID, !WindowIdentity.isHit(ownedKey, pid: hitPID, window: hitKey),
-               browserPress, isBrowserTrial, let browserClaimWindows,
+               let indicatorWindows, isBrowserTrial, let browserClaimWindows,
                hitPID == ownedKey.pid, role == kAXMenuItemRole,
                try WindowIdentity.isBrowserPopup(ownedKey, baseline: browserClaimWindows, pid: hitPID,
-                   role: role, window: hitKey, point: point, onscreen: WindowIdentity.list(.optionOnScreenOnly)) {
+                   role: role, window: hitKey, point: point, onscreen: WindowIdentity.list(.optionOnScreenOnly),
+                   indicatorWindows: indicatorWindows) {
                 guard try scope().target == ownedKey else { throw refused("popup claim changed") }
                 return (ownedKey, frame, content, hit, window)
             }

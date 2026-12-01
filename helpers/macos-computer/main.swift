@@ -506,7 +506,8 @@ var eventGate = EventGate(killed: killed, validation: { point in
     return .init(window: scope.target, hit: scope.hit)
 }, browserPressValidation: { point in
     guard evalWindow.isBrowserTrial else { return nil }
-    let scope = try evalWindow.scope(point: point, browserPress: true)
+    let indicatorWindows = DispatchQueue.main.sync { indicator.activeWindowKeys }
+    let scope = try evalWindow.scope(point: point, browserPressIgnoring: indicatorWindows)
     return .init(window: scope.target, hit: scope.hit)
 }) { $0.post(tap: .cghidEventTap) }
 var activeKill = killed
@@ -822,6 +823,13 @@ final class Indicator {
         killed.observe { [weak self] in
             DispatchQueue.main.async { self?.showKilled() }
         }
+    }
+
+    var activeWindowKeys: Set<WindowIdentity.Key> {
+        Set(windows.compactMap { window in
+            guard window.ignoresMouseEvents, let id = CGWindowID(exactly: window.windowNumber), id != 0 else { return nil }
+            return .init(pid: getpid(), id: id)
+        })
     }
 
     func showActive() {
@@ -1192,6 +1200,8 @@ func selfTestConfinement() throws {
     let baseline: Set<WindowIdentity.Key> = [claimed.key]
     let popupCases: [(String, Set<WindowIdentity.Key>?, pid_t, [WindowIdentity], String, Int)] = [
         ("new CfT item", baseline, 1, [popup], "success", 1),
+        ("own click-through indicator above popup", baseline, 1, [try row(3, 10, layer: 1000), popup], "success", 1),
+        ("unlisted helper window above popup", baseline, 1, [try row(3, 11, layer: 1000), popup], "not_permitted", 0),
         ("other AX pid", baseline, 2, [popup], "not_permitted", 0),
         ("other window pid", baseline, 1, [foreignPopup], "not_permitted", 0),
         ("present at claim", baseline.union([popup.key]), 1, [popup], "not_permitted", 0),
@@ -1213,7 +1223,8 @@ func selfTestConfinement() throws {
             throw HelperError.notPermitted("not the claimed window")
         }, browserPressValidation: { point in
             guard WindowIdentity.isBrowserPopup(claimed.key, baseline: baseline, pid: pid, role: kAXMenuItemRole,
-                                                window: nil, point: point, onscreen: windows) else {
+                                                window: nil, point: point, onscreen: windows,
+                                                indicatorWindows: [.init(pid: 3, id: 10)]) else {
                 throw HelperError.notPermitted("not a browser popup")
             }
             if name == "kill during validation" { flag.set() }
