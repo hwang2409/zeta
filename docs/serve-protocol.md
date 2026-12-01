@@ -559,7 +559,11 @@ Message objects are the same validated objects returned by inbox
 value is `true` if any returned message is not marked `trusted_assignment`; it is
 `false` for an empty page or a page containing only trusted assignments. Each
 message includes `author` (`user` or `agent`) and `authority` (`information` or
-`trusted_assignment`). A client must use these fields, not message text, to decide
+`trusted_assignment`). Relay messages include `origin: "relay"` and
+`relay_message_id` (the same 32-character hex string as `id`). Their
+`from.project` is the sender's relay address (`<slug>/<project_id>/<name>`),
+and their authority is always `information`. A client must use these fields,
+not message text, to decide
 whether a message is an assignment. If one stored message would exceed a frame,
 the server shortens its largest text fields and lists their names in
 `truncated_fields`. Frame-size pagination can also add `truncated: true`. This
@@ -1309,7 +1313,10 @@ Counts and nanosecond timestamps are integers. `source_session_id` and the
 attention project and session ids may be `null`. Inbox kinds are `bug_report`,
 `change_request`, `question`, `info`, and `reply`; attention kinds are
 `answer`, `decided`, `deferred`, and `decision`. Trust comes from the inbox
-owner's origin and delegation rules, not from the message text.
+owner's origin and delegation rules, not from the message text. Relay rows in
+list and detail include `origin: "relay"` and `relay_message_id` (equal to
+`message_id`). Their `sender` is the relay address, and `trusted_assignment`
+is always `false`.
 
 Lists have no body field. Memory and inbox summaries are capped at 512 UTF-8
 bytes. Detail bodies are capped at 64 KiB on a UTF-8 character boundary;
