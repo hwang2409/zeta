@@ -7,6 +7,7 @@ import fnmatch
 import glob
 import os
 import re
+import shlex
 import stat
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -27,14 +28,26 @@ from .store import ConversationStore
 PRECEDENCE = ("deny", "ask", "allow", "default")
 PENDING_APPROVAL_LIMIT = 64
 
-# Shell syntax plus ASCII controls, except tab (ordinary shell whitespace).
-_BASH_SCOPED_ALLOW_BLOCKERS = re.compile(r"[;&|`$<>()\\\x00-\x08\x0a-\x1f\x7f]")
 _BASH_COMMAND_SEPARATORS = re.compile(r"[;&|\n`()]+")
+_BASH_PUNCTUATION = ";&|<>()\n"
+_BASH_SEPARATORS = {";", "&&", "||", "|", "\n"}
+_BASH_UNSUPPORTED_CHARS = re.compile(r"[\\$`#\x00-\x08\x0b-\x1f\x7f]")
+_BASH_DYNAMIC_EXECUTABLE = re.compile(r"[?*\[~{}]|^[a-zA-Z_][a-zA-Z0-9_]*\+?=")
+_BASH_RESERVED_OR_INDIRECT = {
+    "if", "then", "else", "elif", "fi", "for", "while", "until", "case", "esac", "in",
+    "select", "do", "done", "function", "coproc", "!",
+    "eval", ".", "source", "sudo", "env", "command", "builtin", "exec", "nohup", "time",
+    "xargs", "find", "alias", "unalias", "set", "shopt",
+}
+_SHELL_NAMES = {
+    "ash", "bash", "busybox", "csh", "dash", "fish", "ksh", "ksh93", "mksh", "nu",
+    "powershell", "pwsh", "rbash", "rksh", "sh", "tcsh", "yash", "zsh",
+}
 
 
 def _bash_restrictive_subjects(command: str) -> Iterable[str]:
     yield command
-    # shortcut: scan separators without interpreting quotes until slice 1b parses shell.
+    # Keep the 1a quote-blind vetoes, including on unsupported shell syntax.
     for part in _BASH_COMMAND_SEPARATORS.split(command):
         segment = part.strip(" \t")
         if not segment:
@@ -46,15 +59,59 @@ def _bash_restrictive_subjects(command: str) -> Iterable[str]:
             yield name + segment[len(argv0):]
 
 
-def _bash_rule_subjects(value: object, *, restrictive: bool) -> tuple[str, ...]:
-    # A missing or empty canonical command (including legacy `cmd`) is unreadable.
-    if not isinstance(value, str) or not value:
-        return ()
-    if restrictive:
-        return tuple(_bash_restrictive_subjects(value))
-    if _BASH_SCOPED_ALLOW_BLOCKERS.search(value):
-        return ()
-    return (value,)
+def _bash_quotes_supported(command: str) -> bool:
+    if _BASH_UNSUPPORTED_CHARS.search(command):
+        return False
+    quote = ""
+    for char in command:
+        if quote:
+            if char in _BASH_PUNCTUATION:
+                return False  # shlex cannot distinguish a quoted operator after lexing
+            if char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+    return not quote
+
+
+def _bash_argv_supported(argv: list[str]) -> bool:
+    if not argv or not argv[0] or _BASH_DYNAMIC_EXECUTABLE.search(argv[0]):
+        return False
+    name = argv[0].rsplit("/", 1)[-1]
+    if name in _BASH_RESERVED_OR_INDIRECT:
+        return False
+    return name not in _SHELL_NAMES or not any(
+        arg.startswith("--command=") or arg == "--command"
+        or (arg.startswith("-") and not arg.startswith("--") and "c" in arg)
+        for arg in argv[1:]
+    )
+
+
+def _parse_bash_commands(command: str) -> list[list[str]] | None:
+    # shortcut: accept a small shell subset; use a Bash AST if richer syntax needs scoped allows.
+    if not _bash_quotes_supported(command):
+        return None
+    lexer = shlex.shlex(command.strip(" \t\n"), posix=True, punctuation_chars=_BASH_PUNCTUATION)
+    lexer.whitespace = " \t"
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    commands: list[list[str]] = []
+    argv: list[str] = []
+    try:
+        for token in lexer:
+            if token and token[0] in _BASH_PUNCTUATION:
+                if token not in _BASH_SEPARATORS or not _bash_argv_supported(argv):
+                    return None
+                commands.append(argv)
+                argv = []
+            else:
+                argv.append(token)
+    except ValueError:
+        return None
+    if not _bash_argv_supported(argv):
+        return None
+    commands.append(argv)
+    return commands
 
 
 def child_instance_in_subtree(candidate: str, root: str) -> bool:
@@ -700,6 +757,9 @@ class ApprovalPolicy(ApprovalAbortPolicy):
     def decide(self, capability: ApprovalCapability) -> ApprovalDecision:
         """Match one registry-resolved capability against parsed rules."""
 
+        if capability.tool == "bash":
+            decision, _ = self._decide_bash(capability)
+            return decision
         if str(capability.binding) == "path":
             cwd = capability.path_cwd
             decision, _ = self._decide_path(
@@ -772,29 +832,81 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             return decision, binding
 
         if binding_kind == "cwd":
-            if self._matches(self._always_deny, capability, unreadable=True):
-                return ApprovalDecision.DENY, None
-            if self._matches(self._always_ask, capability, unreadable=True):
-                return ApprovalDecision.ASK, None
-            same_cwd = same_physical_path(parent_cwd, child_cwd)
-            matching_rules = [
-                rule
-                for rule in self.always_allow
-                if (rule.tool != capability.tool or rule.pattern is None or same_cwd)
-                and self._matches(
-                    frozenset({rule}), capability, unreadable=False
+            if capability.tool == "bash":
+                decision, scoped_allow = self._decide_bash(
+                    capability, allow_scoped=same_physical_path(parent_cwd, child_cwd)
                 )
-            ]
-            if matching_rules:
+                if not scoped_allow:
+                    return decision, None
+            else:
+                if self._matches(self._always_deny, capability, unreadable=True):
+                    return ApprovalDecision.DENY, None
+                if self._matches(self._always_ask, capability, unreadable=True):
+                    return ApprovalDecision.ASK, None
+                same_cwd = same_physical_path(parent_cwd, child_cwd)
+                matching_rules = [
+                    rule
+                    for rule in self.always_allow
+                    if (rule.tool != capability.tool or rule.pattern is None or same_cwd)
+                    and self._matches(frozenset({rule}), capability, unreadable=False)
+                ]
+                if not matching_rules:
+                    return self.default, None
                 if any(rule.pattern is None for rule in matching_rules):
                     return ApprovalDecision.ALLOW, None
-                binding = _bind_approved_cwd(os.path.realpath(child_cwd))
-                if binding is None:
-                    return ApprovalDecision.ASK, None
-                return ApprovalDecision.ALLOW, binding
-            return self.default, None
+            binding = _bind_approved_cwd(os.path.realpath(child_cwd))
+            if binding is None:
+                return ApprovalDecision.ASK, None
+            return ApprovalDecision.ALLOW, binding
 
         return self.decide(capability), None
+
+    def _decide_bash(
+        self, capability: ApprovalCapability, *, allow_scoped: bool = True
+    ) -> tuple[ApprovalDecision, bool]:
+        """Decide once for both callers; report whether the allow needs cwd binding."""
+
+        deny, ask, allow = (
+            {
+                rule.pattern
+                for rule in rules
+                if rule.tool == capability.tool
+                and (rule.action is None or rule.action == capability.action)
+            }
+            for rules in (self._always_deny, self._always_ask, self.always_allow)
+        )
+        if not (deny or ask or allow):
+            return self.default, False
+        value = capability.subject_value  # Legacy cmd alone has no canonical approval subject.
+        command = value if isinstance(value, str) and value else None
+        argvs = _parse_bash_commands(command) if command is not None else None
+        normalized = [shlex.join(argv) for argv in argvs or ()]
+        subjects = set(normalized)
+        if command is not None and (deny or ask):
+            subjects.update(_bash_restrictive_subjects(command))
+            subjects.update(
+                shlex.join([argv[0].rsplit("/", 1)[-1], *argv[1:]])
+                for argv in argvs or () if "/" in argv[0]
+            )
+        for patterns, decision in ((deny, ApprovalDecision.DENY), (ask, ApprovalDecision.ASK)):
+            if not patterns:
+                continue
+            if None in patterns or command is None:
+                return decision, False
+            if any(
+                fnmatch.fnmatchcase(subject, pattern)
+                for pattern in patterns if pattern is not None
+                for subject in subjects
+            ):
+                return decision, False
+        if None in allow:
+            return ApprovalDecision.ALLOW, False
+        if allow_scoped and normalized and all(
+            any(fnmatch.fnmatchcase(subject, pattern) for pattern in allow if pattern is not None)
+            for subject in normalized
+        ):
+            return ApprovalDecision.ALLOW, True
+        return self.default, False
 
     def _decide_path(
         self,
@@ -866,10 +978,6 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         if not rules:
             return False
         value = capability.subject_value
-        if capability.tool == "bash":
-            subjects = _bash_rule_subjects(value, restrictive=unreadable)
-        else:
-            subjects = (value,) if isinstance(value, str) else ()
         for rule in rules:
             if rule.tool != capability.tool or (
                 rule.action is not None and rule.action != capability.action
@@ -877,9 +985,10 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 continue
             if rule.pattern is None:
                 return True
-            if not subjects and unreadable:
-                return True
-            if any(fnmatch.fnmatchcase(subject, rule.pattern) for subject in subjects):
+            if isinstance(value, str):
+                if fnmatch.fnmatchcase(value, rule.pattern):
+                    return True
+            elif unreadable:
                 return True
         return False
 
