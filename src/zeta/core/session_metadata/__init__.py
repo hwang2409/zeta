@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from ...config.tool_policy import validate_tool_patterns
-from ...relay.client import valid_address
+from ...relay.address import valid_address
 from ...skills import SkillCatalog
 from ...skills.agent_catalog import AgentCatalog
 from ..session_execution import SessionExecutionLease

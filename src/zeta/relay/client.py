@@ -11,7 +11,8 @@ from typing import Any, Self
 
 import httpx
 
-from .credential import BEARER, ID, SLUG, Credential, validate_origin
+from .address import valid_address
+from .credential import BEARER, ID, Credential, validate_origin
 
 KINDS = frozenset({"bug_report", "change_request", "question", "info", "reply"})
 _MAX_CURSOR = 2**63 - 1
@@ -19,8 +20,6 @@ _MAX_REQUEST = 70 * 1024
 # Even ASCII-escaped JSON control characters expand by at most six bytes each.
 _MAX_LINE = 6 * _MAX_REQUEST
 _LINE_END = re.compile(rb"\r\n?|\n")
-_PROJECT = re.compile(r"(?!\.{1,2}$)[a-zA-Z0-9_.-]{1,128}")
-_NAME = re.compile(r"[a-zA-Z0-9_-]{1,32}")
 _CODES = frozenset({
     "unauthorized", "address_in_use", "join_limit", "recipient_not_joined", "id_conflict",
     "cursor_not_issued", "capacity", "busy", "request_too_large", "invalid_request",
@@ -108,13 +107,6 @@ def _matched(row: dict, name: str, pattern: re.Pattern[str]) -> str:
     if isinstance(value, str) and pattern.fullmatch(value):
         return value
     raise RelayProtocolError(f"invalid relay {name}")
-
-
-def valid_address(value: str) -> bool:
-    parts = value.split("/")
-    return len(parts) == 3 and all(
-        regex.fullmatch(part) for regex, part in zip((SLUG, _PROJECT, _NAME), parts)
-    )
 
 
 def _address(row: dict, name: str) -> str:
