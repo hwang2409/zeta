@@ -556,6 +556,9 @@ def render_agent_notification(
     if event.data.get("tui_presented") is True:
         return None
     kind = event.data.get("kind", "agent_completion")
+    if kind == "harness_notice":
+        text = event.data.get("text")
+        return Text(text, style=theme.NOTICE) if isinstance(text, str) else None
     if kind == "project_inbox":
         text = event.data.get("text")
         if not isinstance(text, str):
