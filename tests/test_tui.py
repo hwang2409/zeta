@@ -2386,6 +2386,7 @@ def test_agent_notification_elapsed_normalizes_after_rounding(
         StreamEvent(
             StreamEventType.AGENT_NOTIFICATION,
             data={
+                "background_owner": "background_macro",
                 "description": "inspect repository",
                 "status": "completed",
                 "text": "ignored",
@@ -2416,6 +2417,7 @@ def test_agent_notification_conflicting_state_fails_closed(
         StreamEvent(
             StreamEventType.AGENT_NOTIFICATION,
             data={
+                "background_owner": "background_macro",
                 "description": "inspect repository",
                 "status": status,
                 "text": "child reason",
@@ -2435,6 +2437,7 @@ def test_agent_notification_omits_missing_stats() -> None:
         StreamEvent(
             StreamEventType.AGENT_NOTIFICATION,
             data={
+                "background_owner": "background_macro",
                 "description": "inspect repository",
                 "status": "completed",
                 "text": "ignored",
