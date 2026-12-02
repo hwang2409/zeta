@@ -7,13 +7,14 @@ import binascii
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
+import secrets
 import shlex
 import shutil
-import signal
 import stat
-import tempfile
+import sys
 from pathlib import Path
 
 from zeta.tools.computer.backend import ComputerError
@@ -143,19 +144,47 @@ if ($op eq "bootstrap") {
     exit;
 }
 my $home_fd = enter($home);
-eval {
-    enter(".zeta-cu-owner");
-    my $marker = regular("owner", 256);
-    my @st = stat($marker);
-    die "marker mismatch\n" unless ($st[2] & 0777) == 0600 && bounded($marker, 256) eq $record;
-    chdir($home_fd) or die "home anchor failed\n";
-    die "helper digest mismatch\n" unless installed() eq $sha;
-};
-die "identity: $@" if $@;
+sub acting_identity {
+    die "identity: guest NIC MAC mismatch\n" unless nic() eq $mac;
+    eval {
+        chdir($home_fd) or die "home anchor failed\n";
+        enter(".zeta-cu-owner");
+        my $marker = regular("owner", 256);
+        my @st = stat($marker);
+        die "marker mismatch\n" unless ($st[2] & 0777) == 0600 && bounded($marker, 256) eq $record;
+        chdir($home_fd) or die "home anchor failed\n";
+        die "helper digest mismatch\n" unless installed() eq $sha;
+    };
+    die "identity: $@" if $@;
+}
+acting_identity();
 if ($op eq "exec") {
     die "refusing helper flags\n" unless @args == 1 && $args[0] eq "--confine-to-window";
+    my $pid = open2(my $reply, my $request, $helper, "--confine-to-window");
+    $request->autoflush(1);
+    STDOUT->autoflush(1);
     alarm(0);
-    exec {$helper} $helper, "--confine-to-window" or die "helper exec failed\n";
+    my $ok = eval {
+        while (defined(my $line = <STDIN>)) {
+            alarm(8);
+            acting_identity();
+            die "invalid helper request\n" unless length($line) <= 1048576 && $line =~ /\n\z/;
+            print {$request} $line or die "helper write failed\n";
+            my $response = <$reply>;
+            die "helper closed\n" unless defined($response) && $response =~ /\n\z/;
+            print $response or die "helper reply failed\n";
+            alarm(0);
+        }
+        1;
+    };
+    my $error = $@;
+    alarm(0);
+    kill('KILL', $pid) unless $ok;
+    close($request);
+    close($reply);
+    waitpid($pid, 0);
+    die $error unless $ok;
+    exit($? ? 1 : 0);
 }
 if ($op eq "stage") {
     my $data = bounded(\*STDIN, 65536);
@@ -212,9 +241,9 @@ async def _joined(coro):
     return result
 
 
-def _kill_group(proc):
+def _kill_transport(proc):
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
+        proc.kill()
     except ProcessLookupError:
         pass
 
@@ -228,7 +257,7 @@ async def _reap(spawn, *, graceful=False):
                     return True
         except (TimeoutError, OSError):
             pass
-    _kill_group(proc)
+    _kill_transport(proc)
     # Drain to EOF even when an oversized frame paused the asyncio pipe.
     await proc.communicate()
     return False
@@ -238,7 +267,7 @@ async def _output(argv, payload, limit):
     """One deadline is set by the caller; no subprocess escapes on cancellation."""
     spawn = asyncio.create_task(asyncio.create_subprocess_exec(
         *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE, start_new_session=True,
+        stderr=asyncio.subprocess.PIPE,
     ))
     proc = None
     try:
@@ -292,9 +321,86 @@ def _file(path, limit):
         return data, info
 
 
+def _marker_pairs(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError('duplicate owner marker field')
+    return fields
+
+
+def _host_marker(root, name, generation, mac, owner_pid):
+    state = Path(root) / 'tart-home/cu-v2-managed'
+    raw, st = _file(state / f'{name}.owned', 4096)
+    row = json.loads(raw, object_pairs_hook=_marker_pairs)
+    if (st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o600 or not isinstance(row, dict)
+            or row.keys() != {'schema', 'name', 'generation', 'mac', 'owner_pid', 'created_at'}
+            or type(row['schema']) is not int or row['schema'] != 1
+            or (row['name'], row['generation'], row['mac']) != (name, generation, mac)
+            or type(row['owner_pid']) is not int or row['owner_pid'] != int(owner_pid) or row['owner_pid'] <= 1
+            or type(row['created_at']) not in (int, float) or not 0 < row['created_at'] < math.inf):
+        raise ValueError('owner marker mismatch')
+    with os.fdopen(os.open(state / f'{name}.lock', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as lock:
+        if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
+            raise ValueError('invalid owner lock')
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        raise ValueError('owner lock not held')
+
+
+def _storage_work(op, *args):
+    if op == 'owner':
+        _host_marker(*args)
+        return
+    path = Path(args[0])
+    if op == 'seed':
+        sys.stdout.buffer.write(_file(path, FILE_CAP)[0])
+        return
+    if op == 'reserve':
+        if path.suffix != '.json':
+            raise ValueError('result path must end in .json')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
+        return
+    if shutil.disk_usage(path.parent).free < 20 * (1 << 30):
+        raise ValueError('VM copy refused: less than 20 GiB free')
+    if op == 'artifact':
+        sys.stdout.buffer.write(_file(path, HELPER_CAP)[0])
+    elif op == 'candidate':
+        data = sys.stdin.buffer.read(FILE_CAP + 1)
+        if len(data) > FILE_CAP:
+            raise ValueError('candidate too large')
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), 'wb') as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+    else:
+        raise ValueError('unknown VM storage operation')
+
+
+def _storage_argv(op, *args):
+    return [sys.executable, '-c',
+            'import sys; from evals.computer_macos.vm_textedit import _storage_work; _storage_work(*sys.argv[1:])',
+            op, *map(str, args)]
+
+
+async def _storage(op, *args, payload=b'', limit=0):
+    try:
+        async with asyncio.timeout(OP_SECONDS):
+            return await _output(_storage_argv(op, *args), payload, limit)
+    except UnsafeDesktop as exc:
+        detail = 'output reservation refused (requires a new .json path)' if op == 'reserve' else f'{op} storage refused'
+        raise UnsafeDesktop(f'VM {detail}') from exc
+
+
+async def reserve_vm_output(path):
+    await _storage('reserve', path)
+
+
 class VmTextEdit:
     def __init__(self, name, lane):
-        self.root = (Path.home() / '.zeta/scratch/cu-improve/vm').resolve()
+        self.root = Path.home() / '.zeta/scratch/cu-improve/vm'
         self.name = name
         self.generation = os.environ.get('ZETA_EVAL_VM_GENERATION', '')
         self.mac = os.environ.get('ZETA_EVAL_VM_MAC', '')
@@ -308,41 +414,21 @@ class VmTextEdit:
         self.artifact = lane / 'vm/helper/zeta-computer-helper'
         self.retirement_required = False
         self.staged = False
-        self._marker()
-
-    def _marker(self):
-        state = self.root / 'tart-home/cu-v2-managed'
-        try:
-            data, st = _file(state / f'{self.name}.owned', 4096)
-            marker = json.loads(data)
-            if (st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o600 or not isinstance(marker, dict)
-                    or marker.get('schema') != 1 or marker.get('name') != self.name
-                    or marker.get('generation') != self.generation or marker.get('mac') != self.mac
-                    or marker.get('owner_pid') != os.getppid()
-                    or not isinstance(marker.get('created_at'), (float, int))):
-                raise ValueError('marker mismatch')
-            with os.fdopen(os.open(state / f'{self.name}.lock', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as lock:
-                if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
-                    raise ValueError('invalid owner lock')
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    return
-                raise ValueError('owner lock not held')
-        except (OSError, ValueError) as exc:
-            raise UnsafeDesktop('VM host owner identity mismatch') from exc
+        self.trial_deadline = math.inf
 
     async def check_owner(self):
-        self._marker()
+        pid = os.getppid()
         async with asyncio.timeout(OP_SECONDS):
             raw = await _output([str(self.root / 'tart-local'), 'get', self.name, '--format', 'json'], b'', 8192)
-        try:
-            info = json.loads(raw)
-            if info['Running'] is not True or info['MACAddress'].lower() != self.mac:
-                raise ValueError('Tart mismatch')
-        except (KeyError, ValueError, TypeError, AttributeError) as exc:
-            raise UnsafeDesktop('VM Tart identity mismatch') from exc
-        self._marker()
+            try:
+                info = json.loads(raw)
+                if info['Running'] is not True or info['MACAddress'].lower() != self.mac:
+                    raise ValueError('Tart mismatch')
+            except (KeyError, ValueError, TypeError, AttributeError) as exc:
+                raise UnsafeDesktop('VM Tart identity mismatch') from exc
+            await _storage('owner', self.root, self.name, self.generation, self.mac, pid)
+            if os.getppid() != pid:
+                raise UnsafeDesktop('VM foreground owner exited')
 
     def _ssh_argv(self, op):
         return [str(self.root / 'v2-ssh'), self.name,
@@ -360,9 +446,7 @@ class VmTextEdit:
 
     async def bootstrap(self):
         await self.check_owner()
-        if shutil.disk_usage(self.artifact.parent).free < 20 * (1 << 30):
-            raise UnsafeDesktop('VM helper copy refused: less than 20 GiB free')
-        data, _ = _file(self.artifact, HELPER_CAP)
+        data = await _storage('artifact', self.artifact, limit=HELPER_CAP)
         self.sha = hashlib.sha256(data).hexdigest()
         proof = json.loads(await self._ssh('bootstrap', data))
         if (proof.get('generation'), proof.get('mac'), proof.get('sha')) != (self.generation, self.mac, self.sha):
@@ -380,7 +464,7 @@ class VmTextEdit:
     async def stage(self, folder, task):
         if task is not TASKS['textedit-fill']:
             raise UnsafeDesktop('VM stage only supports textedit-fill')
-        initial, _ = _file(folder / 'tide.txt', FILE_CAP)
+        initial = await _storage('seed', folder / 'tide.txt', limit=FILE_CAP)
         if initial != b'':
             raise UnsafeDesktop('VM TextEdit seed must be blank')
         self.staged = True
@@ -399,18 +483,16 @@ class VmTextEdit:
                 raise ValueError('unexpected inventory or length')
         except (KeyError, ValueError, TypeError, binascii.Error) as exc:
             raise UnsafeDesktop('VM saved fixture frame refused') from exc
-        if shutil.disk_usage(folder).free < 20 * (1 << 30):
-            raise UnsafeDesktop('VM publish refused: less than 20 GiB free')
-        with tempfile.NamedTemporaryFile(dir=folder, delete=False) as out:
-            path = Path(out.name)
-            try:
-                out.write(data)
-                out.flush()
-                os.fsync(out.fileno())
-                out.close()
-                path.replace(folder / 'tide.txt')
-            finally:
-                path.unlink(missing_ok=True)
+        pending = folder / f'.tide-{secrets.token_hex(16)}'
+        try:
+            async with asyncio.timeout_at(self.trial_deadline):
+                await _storage('candidate', pending, payload=data)
+                await asyncio.sleep(0)
+                if asyncio.get_running_loop().time() >= self.trial_deadline or asyncio.current_task().cancelling():
+                    raise UnsafeDesktop('VM publication missed the trial deadline')
+                pending.replace(folder / 'tide.txt')
+        finally:
+            pending.unlink(missing_ok=True)
 
     async def cleanup_fixture(self):
         if self.staged:
@@ -426,14 +508,17 @@ class _VmWire(MacBackend):
             raise UnsafeDesktop('VM helper session unavailable; clone retirement required')
         try:
             async with asyncio.timeout(timeout):
-                if self._spawn is None:
-                    await self.vm.check_owner()
-                    self._spawn = asyncio.create_task(asyncio.create_subprocess_exec(
-                        *self._client._argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.DEVNULL, start_new_session=True, limit=24 * 1024 * 1024,
-                    ))
-                proc = await asyncio.shield(self._spawn)
                 async with self._wire_lock:
+                    if not self.responsive:
+                        raise UnsafeDesktop('VM helper session unavailable; clone retirement required')
+                    if self._spawn is None:
+                        await self.vm.check_owner()
+                        self._spawn = asyncio.create_task(asyncio.create_subprocess_exec(
+                            *self._client._argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.DEVNULL, limit=24 * 1024 * 1024,
+                        ))
+                    proc = await asyncio.shield(self._spawn)
+                    await self.vm.check_owner()
                     self._request_id += 1
                     number = self._request_id
                     proc.stdin.write(json.dumps({'id': number, 'op': op, **args}).encode() + b'\n')
@@ -449,7 +534,7 @@ class _VmWire(MacBackend):
                 return reply
         except HelperError as exc:
             raise ComputerError(exc.code, exc.message, completed=op == 'ax_action' and exc.completed) from exc
-        except (asyncio.CancelledError, OSError, TimeoutError, ValueError, HelperProtocolError) as exc:
+        except (asyncio.CancelledError, OSError, RuntimeError, ValueError, HelperProtocolError) as exc:
             self.force_stop()
             await self.shutdown()
             if isinstance(exc, asyncio.CancelledError):

@@ -30,7 +30,7 @@ from .fixture import (
     serve,
 )
 from .results import SCHEMA, atomic_json, compare
-from .vm_textedit import VmDesktop, VmTextEdit
+from .vm_textedit import VmDesktop, VmTextEdit, reserve_vm_output
 
 DEFAULT_PROVIDER = "codex"
 DEFAULT_MODEL = "gpt-5.6-luna"
@@ -315,6 +315,8 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
             await asyncio.wait({execution})
         await runtime.aclose()
 
+    if vm is not None:
+        vm.trial_deadline = asyncio.get_running_loop().time() + TRIAL_SECONDS
     execution = asyncio.create_task(work())
     try:
         async with asyncio.timeout(TRIAL_SECONDS):
@@ -471,7 +473,9 @@ async def suite(args, lane: Path, output: Path) -> dict:
     if vm is None and not helper.is_file():
         raise RuntimeError(f"helper not found: {helper}; run scripts/build-computer-helper.sh first")
     with (desktop_lock(lane / "desktop.lock") if vm is None else nullcontext()), TemporaryDirectory(prefix="zeta-cu-") as directory:
-        if output.suffix != ".json" or output.exists() or output.is_symlink():
+        if vm is not None:
+            await reserve_vm_output(output)
+        elif output.suffix != ".json" or output.exists() or output.is_symlink():
             raise ValueError("--output must be a new .json path")
         root = Path(directory).resolve()
         try:
