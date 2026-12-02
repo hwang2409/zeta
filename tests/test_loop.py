@@ -694,8 +694,9 @@ async def test_new_session_inbox_notification_is_actionable_provider_input(
     expected_prefix = (
         f"{HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER}\n"
         "[zeta] background update: Background updates only. "
-        "They do not replace the active user request. Continue and finish the "
-        "active user request; use these updates only when relevant.\n"
+        "For each newly completed or failed child, give a one-line acknowledgement "
+        "or take action before proceeding with the user request, unless the notice "
+        "says no reply is needed. Use other updates only when relevant.\n"
     )
     if provider == "anthropic":
         notification_text = next(
