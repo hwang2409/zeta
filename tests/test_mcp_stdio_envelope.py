@@ -204,16 +204,14 @@ for line in sys.stdin:
     expected = make_error_result("MCP tool deadline__echo exceeded the 300s deadline")
     if deadline_type is not None:
         mount._actors["deadline"]._deadline_clock = clock
+    client = mount._clients["deadline"]
     try:
-        mount._clients["deadline"].set_notification_sink(
-            lambda _method: notification_seen.set()
-        )
+        client.set_notification_sink(lambda _method: notification_seen.set())
         results = await asyncio.gather(
             mount.call_tool("deadline", "echo", {"call": 1}, signals[0]),
             mount.call_tool("deadline", "echo", {"call": 2}, signals[1]),
         )
         assert results == [expected, expected]
-        client = mount._clients["deadline"]
         assert client._invalidation is not None
         await asyncio.shield(client._invalidation.task)
         clock_offset = 0.0
