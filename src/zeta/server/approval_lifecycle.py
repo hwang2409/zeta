@@ -944,7 +944,9 @@ class ApprovalLifecycle:
         """End one record: release its gate once with the outcome, then drop it if current.
 
         Every exit of a record comes here (or to Replace), published or not, so
-        no settlement route can leave an abort's waiter on an open gate.
+        no settlement route can leave an abort's waiter on an open gate. A
+        builder that exits before it hands its record off comes through
+        ``_owned_start``.
         """
         self._release_gate(record, outcome)
         if self._owns(record):
