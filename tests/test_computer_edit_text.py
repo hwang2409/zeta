@@ -12,11 +12,15 @@ import pytest
 from evals.computer_macos.reset import Desktop
 from tests.support.owned import await_or_fail
 from tests.test_computer_helper_client import FAKE
+from tests.test_computer_mac_backend import _compose
 from tests.test_computer_tool import _computer_registry
 from tests.test_serve_projection import _wire
 from zeta.agent.tool_results import validated_tool_result
+from zeta.config.settings import ComputerUseConfig
 from zeta.protocol.types import StreamEvent, StreamEventType, ToolCall
+from zeta.runtime.cleanup import close_session
 from zeta.server.handlers.history_projection import _history_entry_rows
+from zeta.tools.computer import mac as mac_module
 from zeta.tools.computer.backend import ComputerError
 from zeta.tools.computer.mac import MacBackend
 from zeta.tui.render import render_event
@@ -83,10 +87,11 @@ async def test_cancel_before_edit_dispatch(tmp_path: Path, monkeypatch: pytest.M
     entered = asyncio.Event()
     preflight = backend._preflight
     state_checked = False
+    released = asyncio.Event()
 
     async def hold():
         entered.set()
-        await asyncio.wait_for(asyncio.Event().wait(), 10)
+        await asyncio.wait_for(released.wait(), 10)
 
     async def edit_preflight():
         if state_checked:
@@ -112,9 +117,10 @@ async def test_cancel_before_edit_dispatch(tmp_path: Path, monkeypatch: pytest.M
         try:
             await await_or_fail(entered.wait(), what="pre-dispatch gate reached")
             registry.abort()
+            released.set()
             result = await await_or_fail(task, what="edit cancelled before dispatch")
-            assert result["isError"] and "cancel" in result["content"][0]["text"].lower()
             assert ops.read_text().splitlines() == ["hello", "state"]
+            assert result["isError"] and "cancel" in result["content"][0]["text"].lower()
         finally:
             task.cancel()
             await await_or_fail(asyncio.gather(task, return_exceptions=True), what="cancelled tool drained")
@@ -154,48 +160,89 @@ async def test_cancel_after_edit_dispatch_does_not_stop_helper(tmp_path: Path, m
 
 
 @pytest.mark.asyncio
-async def test_lost_edit_request_stops_and_drains_helper(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("mode", ["block", "malformed_utf8"])
+async def test_edit_transport_loss_restarts_for_next_observation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode) -> None:
     ops = tmp_path / "ops"
     monkeypatch.setenv("FAKE_COMPUTER_OPS", str(ops))
-    monkeypatch.setenv("FAKE_COMPUTER_EDIT_REPLY", "block")
+    monkeypatch.setenv("FAKE_COMPUTER_EDIT_REPLY", mode)
     backend = MacBackend([sys.executable, str(FAKE)])
-    loop = asyncio.get_running_loop()
-    entered = asyncio.Event()
-    submit = loop.run_in_executor
-    future = None
-
-    def observe_submit(executor, work, *args):
-        nonlocal future
-        submitted = submit(executor, work, *args)
-        if future is None:
-            future = submitted
-        return submitted
-
-    read_line = backend._client._read_line
-
-    def awaiting_reply(deadline):
-        loop.call_soon_threadsafe(entered.set)
-        return read_line(deadline)
-
     try:
         await await_or_fail(backend.state(), what="helper ready")
-        # test-contract: seam lose the settlement future, not the edit's caller
-        monkeypatch.setattr(loop, "run_in_executor", observe_submit)
-        # test-contract: seam observe that real framing reached the blocking read
-        monkeypatch.setattr(backend._client, "_read_line", awaiting_reply)
-        task = asyncio.create_task(backend.edit_text(ELEMENT, "dev.zeta.fake", [{"append": "x"}]))
-        try:
-            await await_or_fail(entered.wait(), what="request written and waiting for reply")
-            assert future is not None
-            future.cancel()
-            with pytest.raises(ComputerError, match="outcome_unverified"):
-                await await_or_fail(task, what="lost settlement consumed")
-            assert ops.read_text().splitlines() == ["hello", "state", "ax_action"]
-            monkeypatch.delenv("FAKE_COMPUTER_EDIT_REPLY")
-            await await_or_fail(backend.state(), what="clean helper can restart")
-            assert ops.read_text().splitlines()[-2:] == ["hello", "state"]
-        finally:
-            task.cancel()
-            await await_or_fail(asyncio.gather(task, return_exceptions=True), what="edit drained")
+        # test-contract: seam shorten the real transport deadline, still exercise pipe/selector timeout
+        monkeypatch.setattr(backend._client, "_timeout", 0.3)
+        with pytest.raises(ComputerError, match="outcome_unverified"):
+            await await_or_fail(backend.edit_text(ELEMENT, "dev.zeta.fake", [{"append": "x"}]), what="edit transport lost")
+        await await_or_fail(backend.state(), what="observation restarts the helper")
+        assert ops.read_text().splitlines() == ["hello", "state", "ax_action", "hello", "state"]
     finally:
         await asyncio.to_thread(backend.close)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["direct close", "session close", "lost wrapper"])
+async def test_close_drains_edit_before_replacing_helper(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode) -> None:
+    ops = tmp_path / "ops"
+    monkeypatch.setenv("FAKE_COMPUTER_OPS", str(ops))
+    backend = MacBackend([sys.executable, str(FAKE)])
+    loop = asyncio.get_running_loop()
+    entered, closing = asyncio.Event(), asyncio.Event()
+    send = Event()
+    request, close = backend._client.request, backend.close
+
+    def held(op, **args):
+        if op == "ax_action":
+            loop.call_soon_threadsafe(entered.set)
+            assert send.wait(10)
+        return request(op, **args)
+
+    wrap_future = asyncio.wrap_future
+    wrapped = []
+
+    def observe_wrapper(worker):
+        request_wrapper = wrap_future(worker)
+        wrapped.append(request_wrapper)
+        return request_wrapper
+
+    def close_backend():
+        loop.call_soon_threadsafe(closing.set)
+        close()
+
+    # test-contract: seam hold the edit before the real client lock and witness close entry
+    monkeypatch.setattr(backend._client, "request", held)
+    monkeypatch.setattr(backend, "close", close_backend)
+    if mode == "lost wrapper":
+        # test-contract: seam cancel the asyncio wrapper while its actual worker is still held
+        monkeypatch.setattr(asyncio, "wrap_future", observe_wrapper)
+    monkeypatch.setattr(mac_module, "make_mac_backend", lambda _config=None: backend)
+    runtime = await asyncio.to_thread(
+        _compose, tmp_path, ComputerUseConfig(enabled=True, default_app_access="allow")
+    ) if mode == "session close" else None
+    await await_or_fail(backend.state(), what="original helper ready")
+    edit = asyncio.create_task(backend.edit_text(ELEMENT, "dev.zeta.fake", [{"append": "x"}]))
+    shutdown = None
+    try:
+        await await_or_fail(entered.wait(), what="submitted edit held before client lock")
+        if mode == "lost wrapper":
+            wrapped[0].cancel()
+            draining = edit
+        else:
+            shutdown = asyncio.create_task(close_session(runtime.loop) if runtime else asyncio.to_thread(backend.close))
+            await await_or_fail(closing.wait(), what="backend close entered")
+            draining = shutdown
+        done, _ = await asyncio.wait({draining}, timeout=0.25)
+        assert not done, "helper close returned while its submitted edit was still held"
+        send.set()
+        if mode == "lost wrapper":
+            with pytest.raises(ComputerError, match="outcome_unverified"):
+                await await_or_fail(edit, what="lost wrapper drains actual worker")
+        else:
+            assert await await_or_fail(edit, what="edit settles on original helper") == EDIT_RECEIPT
+            await await_or_fail(shutdown, what="close drains original helper")
+        await await_or_fail(backend.state(), what="replacement helper ready")
+        assert ops.read_text().splitlines() == ["hello", "state", "ax_action", "hello", "state"]
+    finally:
+        send.set()
+        await await_or_fail(asyncio.gather(edit, *([shutdown] if shutdown else []), return_exceptions=True), what="workers drained")
+        if runtime and shutdown is None:
+            await close_session(runtime.loop)
+        await asyncio.to_thread(close)

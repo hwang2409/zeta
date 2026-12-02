@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from io import BytesIO
 from uuid import uuid4
 
+from ...core.abort import AbortSignal
 from .backend import (
     AccessibilitySnapshot,
     Button,
@@ -131,7 +132,10 @@ class FakeBackend:
         self._input((action, element_id, text) if occurrence is None else (action, element_id, text, occurrence))
         return action == "set_value" and self.set_value_differs
 
-    async def edit_text(self, element_id: str, frontmost_bundle_id: str, edits: list[dict[str, str | int]]) -> EditReceipt:
+    async def edit_text(
+        self, element_id: str, frontmost_bundle_id: str, edits: list[dict[str, str | int]], *,
+        abort_signal: AbortSignal | None = None,
+    ) -> EditReceipt:
         raise ComputerError("action_refused", "fake AX edit requires a scripted reply")
 
     async def read_text(self, element_id: str, frontmost_bundle_id: str) -> str:

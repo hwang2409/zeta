@@ -794,6 +794,8 @@ private func selfTestExactEdit() throws {
             "private: ab xyz \r\nend\rX\r\nz\n", nil),
         ("ambiguous", [["old": "ab", "new": "z"]], nil, "text occurs 2 times"),
         ("explicit occurrence", [["old": "ab", "new": "z", "occurrence": 2]], "private: ab z 😀\r\nend\rX\r\n", nil),
+        ("overlapping anchor ambiguous", [["old": "aa", "new": "z"]], nil, "text occurs 2 times"),
+        ("overlapping anchor occurrence", [["old": "aa", "new": "z", "occurrence": 2]], "az", nil),
         ("missing", [["old": "missing", "new": "z"]], nil, "text not found"),
         ("overlap", [["old": "private", "new": "z"], ["old": "ivate:", "new": "q"]], nil, "ranges overlap"),
         ("suffix", [["append": "x", "require_suffix": "end\n"]], nil, "required suffix"),
@@ -807,7 +809,12 @@ private func selfTestExactEdit() throws {
         ("oversize output", [["append": "x"]], nil, "result must fit"),
     ]
     for (name, raw, expected, error) in rows {
-        let source = name == "oversize output" ? String(repeating: "x", count: axReadMaxBytes) : original
+        let source: String
+        switch name {
+        case "oversize output": source = String(repeating: "x", count: axReadMaxBytes)
+        case "overlapping anchor ambiguous", "overlapping anchor occurrence": source = "aaa"
+        default: source = original
+        }
         var value = source
         var calls: [String] = []
         do {
@@ -833,8 +840,8 @@ private func selfTestExactEdit() throws {
             })
             precondition(error == nil && value.utf8.elementsEqual(expected!.utf8), name)
             precondition(receipt["changed_operations"] as? Int == raw.count, name)
-            precondition(receipt["final_chars"] as? Int == (raw.count == 3 ? 27 : 24), name)
-            precondition(receipt["final_lines"] as? Int == (raw.count == 3 ? 3 : 2), name)
+            precondition(receipt["final_chars"] as? Int == expected!.unicodeScalars.count, name)
+            precondition(receipt["final_lines"] as? Int == (raw.count == 3 ? 3 : expected == "az" ? 1 : 2), name)
             precondition((receipt["revision"] as? String)?.count == 64, name)
             precondition(calls == ["read", "write", "readback"], name)
         } catch let failure as HelperError {

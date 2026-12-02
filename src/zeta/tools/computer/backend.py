@@ -12,6 +12,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, NotRequired, Protocol, TypedDict, get_args
 
+from ...core.abort import AbortSignal
+
 AUTOMATIC_SETTLE_S = 0.75
 MAX_WAIT_S = 10
 MAX_SETTLE_SAMPLES = 125  # 10 seconds at 80 ms per probe
@@ -151,7 +153,10 @@ class ComputerBackend(Protocol):
         """Perform one element action; True means set_value did not read back the requested text."""
         ...
 
-    async def edit_text(self, element_id: str, frontmost_bundle_id: str, edits: list[dict[str, str | int]]) -> EditReceipt:
+    async def edit_text(
+        self, element_id: str, frontmost_bundle_id: str, edits: list[dict[str, str | int]], *,
+        abort_signal: AbortSignal | None = None,
+    ) -> EditReceipt:
         """Validate against one live value and write once; outcome_unverified means a write may have occurred."""
         ...
 

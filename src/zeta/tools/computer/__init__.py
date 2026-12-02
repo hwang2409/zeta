@@ -10,6 +10,7 @@ from functools import partial
 from typing import Any
 
 from ...config.settings import computer_allow_guidance
+from ...core.abort import AbortSignal
 from ...media.image_normalization import normalize_image_bytes
 from ...protocol.types import StructuredToolResult
 from .._results import text_block
@@ -189,7 +190,9 @@ async def _read_text(registry: ToolRegistry, backend: ComputerBackend, args: dic
     return _Handled([text_block(header), *([text_block(window)] if window else [])], structured)
 
 
-async def _edit_text(backend: ComputerBackend, args: dict[str, Any], state: ScreenState) -> _Handled:
+async def _edit_text(
+    backend: ComputerBackend, args: dict[str, Any], state: ScreenState, abort_signal: AbortSignal,
+) -> _Handled:
     element_id = args.get("element_id")
     edits = args.get("edits")
     if args.keys() - {"action", "element_id", "edits"} or not valid_element_id(element_id) or edits is None:
@@ -207,7 +210,7 @@ async def _edit_text(backend: ComputerBackend, args: dict[str, Any], state: Scre
     bundle = state.frontmost_bundle_id
     if not bundle:
         raise _BadAction("no frontmost app; take a fresh observation with observe")
-    receipt = await backend.edit_text(element_id, bundle, edits)
+    receipt = await backend.edit_text(element_id, bundle, edits, abort_signal=abort_signal)
     summary = (f"edit_text: {receipt['changed_operations']} changed operations, "
                f"{receipt['final_chars']} chars, {receipt['final_lines']} lines; revision {receipt['revision']}")
     return _Handled([text_block(summary)], {"computer": dict(receipt)})
@@ -642,7 +645,7 @@ def _validation_error_result(
     return _result(action, content=[text_block(message)])
 
 
-async def _computer(registry: ToolRegistry, args: dict[str, Any]) -> StructuredToolResult:
+async def _computer(registry: ToolRegistry, args: dict[str, Any], abort_signal: AbortSignal) -> StructuredToolResult:
     action = args["action"]
     state: ScreenState | None = None
     control = "idle"
@@ -682,7 +685,7 @@ async def _computer(registry: ToolRegistry, args: dict[str, Any]) -> StructuredT
             state = None
             handled, state = await _capture_followup(registry, backend, args, run.capture_bundle)
         elif action == "edit_text":
-            handled = await _edit_text(backend, args, state)
+            handled = await _edit_text(backend, args, state, abort_signal)
         elif reader := _READ_ACTIONS.get(action):
             handled = await reader(registry, backend, args)
         else:
