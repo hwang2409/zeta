@@ -374,7 +374,7 @@ class ProjectInbox:
         return result
 
     def decorate(self, project_id: str, record: dict[str, Any]) -> dict[str, Any]:
-        return decorate(self.registry, project_id, record, self._delegations(project_id))
+        return decorate(self.registry, project_id, record, self._delegations(project_id), self.sessions_root)
 
     def send(
         self,
@@ -500,6 +500,8 @@ class ProjectInbox:
         origin: str = AGENT_ORIGIN,
     ) -> tuple[str, str, str, str | None, str, dict[str, Any]]:
         try:
+            if origin not in {AGENT_ORIGIN, USER_ORIGIN, LEGACY_LOCAL_ORIGIN}:
+                raise InboxError("invalid outgoing message origin")
             sender = self._resolve_project(from_project)
             target = self._resolve_project(to_project)
             session = _id(from_session, "session id")
@@ -640,9 +642,11 @@ class ProjectInbox:
                     if record.get("to_session") in {None, session_id}
                 ]
         result["done"].sort(key=lambda item: item.get("done_at", ""), reverse=True)
+        delegations = self._delegations(target.project_id)
         for status in ("new", "claimed", "done"):
             result[status] = [
-                decorate(self.registry, target.project_id, item, self._delegations(target.project_id)) for item in result[status]
+                decorate(self.registry, target.project_id, item, delegations, self.sessions_root)
+                for item in result[status]
             ]
         return result
 
@@ -748,7 +752,7 @@ class ProjectInbox:
                         if record["to_project"] != project_id:
                             raise InboxError("inbox recipient does not match project")
                         body = record["body"]
-                        decorated = decorate(self.registry, project_id, record, delegations)
+                        decorated = decorate(self.registry, project_id, record, delegations, self.sessions_root)
                         row = {
                             "message_id": record["id"], "project_id": project_id,
                             "kind": record["kind"], "status": state,

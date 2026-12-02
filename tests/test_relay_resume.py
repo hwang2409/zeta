@@ -13,7 +13,7 @@ import pytest
 
 from tests.support.fake_backend import FakeBackend
 from tests.support.fake_relay import ORIGIN, FakeRelay
-from tests.support.server_client import open_serve_tcp, request
+from tests.support.server_client import event, open_serve_tcp, request
 from zeta.core.slash import UsageTracker, build_slash_status
 from zeta.project_inbox import ProjectInbox
 from zeta.project_registry import ProjectRegistry
@@ -41,8 +41,10 @@ async def _serve(home, cwd, backend):
                 assert "result" in response, response
                 return response["result"]
 
-            await rpc("hello", {"protocol_version": "1.2", "features": ["resume_attach"]})
-            yield server, rpc
+            await rpc("hello", {"protocol_version": "1.2", "features": [
+                "resume_attach", "projects", "state_read_v1", "session_cwd",
+            ]})
+            yield server, rpc, lambda name: event(reader, name)
         finally:
             writer.close()
             await writer.wait_closed()
@@ -100,13 +102,13 @@ async def test_headless_serve_resume_restores_one_relay_owner(tmp_path, monkeypa
 
     def wake(inbox, project_id, message_ids):
         outcome = claim_wake(inbox, project_id, message_ids)
-        wakes.append(tuple(message_ids))
+        wakes.append((tuple(message_ids), outcome))
         event_loop.call_soon_threadsafe(wake_claimed.set)
         return outcome
 
     monkeypatch.setattr(ProjectInbox, "claim_wake", wake)
     address = f"receiver/{project.project_id}/runner"
-    async with _serve(home, cwd, backend) as (first, rpc):
+    async with _serve(home, cwd, backend) as (first, rpc, _):
         session_id = (await rpc("new_session"))["session"]["session_id"]
         loop = first.controllers.attached().runtime.loop
         assert loop is not None
@@ -125,7 +127,7 @@ async def test_headless_serve_resume_restores_one_relay_owner(tmp_path, monkeypa
     session_dir = home / "sessions" / session_id
     metadata = session_dir / "meta.json"
 
-    async with _serve(home, cwd, backend) as (restarted, rpc):
+    async with _serve(home, cwd, backend) as (restarted, rpc, _):
         await rpc("resume", {"session_id": session_id})
         assert calls["join"] == 2, "headless resume must rejoin without a model turn"
         assert not backend.calls
@@ -152,7 +154,8 @@ async def test_headless_serve_resume_restores_one_relay_owner(tmp_path, monkeypa
             inbox = ProjectInbox(restarted.manager.project_registry, sessions_root=home / "sessions")
             imported = (await asyncio.wait_for(asyncio.to_thread(inbox.read, project.project_id), 10))["new"]
             assert [(row["id"], row["origin"]) for row in imported] == [("a" * 32, "relay")]
-            assert wakes == [("a" * 32,)]
+            assert all(ids == ("a" * 32,) for ids, _ in wakes)
+            assert sum(outcome is True for _, outcome in wakes) == 1
             assert len(relay._active_streams(address)) == 1
         assert f"relay: {status['state']} {address}" in _render_status(loop, session_id)
         assert "relay:" not in _render_status(loop, "viewed-child")

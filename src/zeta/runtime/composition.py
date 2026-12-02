@@ -330,8 +330,8 @@ def compose_runtime(
         )
         if project_registry is not None and metadata.project_id and not metadata.parent_session_id:
             register_relay(registry, lambda: loop.relay_bridge)
-        if durable_relay and metadata.project_id and not metadata.parent_session_id:
-            loop.configure_relay(manager, metadata)
+        if metadata.project_id and not metadata.parent_session_id:
+            loop.configure_relay(manager, metadata, durable=durable_relay)
         loop.explicit_finish = config.agents_explicit_finish
 
         def prepare_project_context(projection: Any) -> ProjectContext:

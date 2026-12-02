@@ -412,7 +412,7 @@ async def set_settings(client, request_id, params, controller):
     mode = validation.required_string(params, "approval_mode")
     model_selection.validate(model, mode)
     await model_selection.apply_rpc(runtime, model, mode)
-    return settings.settings(runtime, telemetry=settings.telemetry(client))
+    return settings.settings(runtime, include_relay_authority=False, telemetry=settings.telemetry(client))
 
 
 async def set_compaction(client, request_id, params, controller):

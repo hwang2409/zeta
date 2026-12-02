@@ -88,7 +88,7 @@ async def _read_during_replay_eviction(
     joined = await observer.response(4)
     assert "result" in joined, joined
     reply = await observer.request(5, "session_settings", {"session_id": other})
-    assert reply.get("result") == {"model": b_model, "approval_mode": "ask"}, reply
+    assert reply.get("result") == {"model": b_model, "approval_mode": "ask", "relay_authority": "information"}, reply
 
 
 @pytest.mark.parametrize("transport", ("unix", "websocket"))
@@ -185,7 +185,7 @@ async def test_observer_view_table(
         if method == "status":
             assert (result["session"] or {}).get("session_id") == sid, reply
         elif method == "session_settings":
-            assert result == {"model": a_model, "approval_mode": "ask"}, reply
+            assert result == {"model": a_model, "approval_mode": "ask", "relay_authority": "information"}, reply
         elif method == "content_read":
             assert result["data"] == base64.b64encode(_PNG).decode(), reply
         elif method == "delivery_status":
@@ -260,7 +260,7 @@ async def test_observer_session_settings_honors_session_id(tmp_path: Path) -> No
 
         # matching id: the viewed session's real settings.
         matched = await observer.request(3, "session_settings", {"session_id": sid})
-        assert matched.get("result") == {"model": a_model, "approval_mode": "ask"}, matched
+        assert matched.get("result") == {"model": a_model, "approval_mode": "ask", "relay_authority": "information"}, matched
 
         # a different, live session must error, not leak the viewed session's settings.
         mismatched = await observer.request(4, "session_settings", {"session_id": other})

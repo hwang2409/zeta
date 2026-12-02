@@ -888,6 +888,14 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         current = self._mutate(metadata.session_id, update, execution_lease=metadata._execution_lease)
         self._copy_metadata(metadata, current)
 
+    def set_relay_authority(self, metadata: SessionMetadata, authority: str) -> None:
+        def update(item: SessionMetadata) -> SessionMetadata:
+            item.relay_authority = authority
+            return item
+
+        current = self._mutate(metadata.session_id, update, execution_lease=metadata._execution_lease)
+        self._copy_metadata(metadata, current)
+
     def refresh_recency(
         self,
         session_id: str,
