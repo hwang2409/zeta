@@ -7,8 +7,9 @@ import logging
 import os
 import threading
 import weakref
-from collections.abc import Coroutine
+from collections.abc import AsyncIterator, Coroutine
 from concurrent.futures import Future
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -41,13 +42,34 @@ class _RefreshTasks:
         self._lock = threading.Lock()
         self._frozen = False
         self._pending: set[Future[None]] = set()
-        self._tasks: dict[
-            tuple[AccountStore, asyncio.AbstractEventLoop, AccountId], asyncio.Task[str]
+        self._slots: dict[
+            tuple[AccountStore, asyncio.AbstractEventLoop, AccountId],
+            asyncio.Future[asyncio.Task[str] | None],
         ] = {}
 
-    def get(self, store: AccountStore, account: AccountId) -> asyncio.Task[str] | None:
-        with self._lock:
-            return self._tasks.get((store, asyncio.get_running_loop(), account))
+    @asynccontextmanager
+    async def reserve(
+        self, store: AccountStore, account: AccountId
+    ) -> AsyncIterator[asyncio.Task[str] | None]:
+        """Yield the admitted task, or let this waiter prepare it cancellably."""
+        loop = asyncio.get_running_loop()
+        key = (store, loop, account)
+        while True:
+            with self._lock:
+                slot = self._slots.get(key)
+                if slot is None:
+                    slot = self._slots[key] = loop.create_future()
+                    break
+            if (task := await asyncio.shield(slot)) is not None:
+                yield task
+                return
+        try:
+            yield None
+        finally:
+            if not slot.done():
+                with self._lock:
+                    del self._slots[key]
+                slot.set_result(None)  # Nothing was admitted; another waiter can prepare.
 
     def start(
         self, store: AccountStore, account: AccountId, operation: Coroutine[None, None, str]
@@ -59,6 +81,7 @@ class _RefreshTasks:
             if self._frozen:
                 operation.close()
                 raise AccountError("account home is closing")
+            slot = self._slots[key]
             self._pending.add(receipt)
         try:
             # The existing refresh hands off locks and the transport borrow eagerly.
@@ -66,16 +89,14 @@ class _RefreshTasks:
         except BaseException:
             self._settle(receipt)
             raise
-        with self._lock:
-            self._tasks[key] = task
+        slot.set_result(task)
 
         def done(finished: asyncio.Task[str]) -> None:
             if not finished.cancelled() and (error := finished.exception()) is not None:
                 # The one log for this refresh; waiters only re-raise it to their callers.
                 logger.info("%s credential refresh failed: %r", account, error)
             with self._lock:
-                if self._tasks.get(key) is finished:
-                    del self._tasks[key]
+                del self._slots[key]
             self._settle(receipt)
 
         task.add_done_callback(done)

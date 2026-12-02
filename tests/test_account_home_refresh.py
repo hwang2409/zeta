@@ -6,7 +6,7 @@ import asyncio
 import logging
 import threading
 from collections.abc import Awaitable, Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -92,10 +92,6 @@ async def own_client(
         if force:  # a 401 retry refreshes even a token that looks valid
             return await credentials.refresh_token(client)
         return await credentials.access_token(client, lock_timeout=10)
-
-
-async def own_client_refresh(home: Home) -> str:
-    return await own_client(home, force=True)
 
 
 def closing(home: Home) -> tuple[asyncio.Task[None], int]:
@@ -185,10 +181,10 @@ async def waiter_cancelled_after(home: Home) -> dict[str, object]:
     await home.next_exchange()
     joined = asyncio.create_task(own_client(home))
     await asyncio.sleep(0)
-    task = home.homes._refreshes.get(home.bound.store, ACCOUNT)
-    assert task is not None
-    # Cancel the joined waiter after the refresh settled but before it resumes.
-    task.add_done_callback(lambda _done: joined.cancel())
+    async with home.homes._refreshes.reserve(home.bound.store, ACCOUNT) as task:
+        assert task is not None
+        # Cancel the joined waiter after the refresh settled but before it resumes.
+        task.add_done_callback(lambda _done: joined.cancel())
     home.allow()
     return {"waiters": (await outcome(starter), await outcome(joined))}
 
@@ -244,19 +240,75 @@ async def aliased_adapters(home: Home) -> dict[str, object]:
     return {"waiters": (await outcome(first), await outcome(second))}
 
 
-async def two_loops(home: Home) -> dict[str, object]:
-    turn = asyncio.create_task(lent_client(home))
-    await home.next_exchange()
-    sweep = on_thread_loop(home, own_client_refresh)
-    home.allow()
-    first = await outcome(turn)
-    await home.next_exchange()
-    close, draining = closing(home)
-    home.allow()
+async def simultaneous_adapters(home: Home) -> dict[str, object]:
+    first = asyncio.create_task(own_client(home, home.adapter(), force=True))
+    second = asyncio.create_task(own_client(home, home.adapter(), force=True))
+    try:
+        await home.next_exchange()
+    finally:
+        home.allow(2)
+        results = (await outcome(first), await outcome(second))
+    return {"waiters": results, "exchanges": len(home.exchanges)}
+
+
+async def durable_generation(home: Home, monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+    credentials = home.adapter()
+    guard = credentials._async_guard
+    waiting = asyncio.Event()
+    published = asyncio.Event()
+
+    @asynccontextmanager
+    async def after_publication(*, registry: bool, timeout: float):
+        waiting.set()
+        await await_or_fail(published.wait(), what="external token publication")
+        async with guard(registry=registry, timeout=timeout) as home_fd:
+            yield home_fd
+
+    # test-contract: seam place an external publication between the snapshot and guard
+    monkeypatch.setattr(credentials, "_async_guard", after_publication)
+    waiter = asyncio.create_task(own_client(home, credentials, force=True))
+    try:
+        await await_or_fail(waiting.wait(), what="refresh reaching credential guard")
+        await asyncio.to_thread(
+            home.adapter().save, OAuthTokens("external-access", "external-refresh", 4_000_000_000)
+        )
+    finally:
+        published.set()
+        home.allow()  # let a redundant base exchange finish, then assert on the result
+        result = await outcome(waiter)
+    return {"waiters": (result,), "durable refresh token": await home.durable()}
+
+
+async def two_loops(home: Home, monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+    credentials = home.adapter()
+    guard = credentials._async_guard
+    published = asyncio.Event()
+    settle = asyncio.Event()
+
+    @asynccontextmanager
+    async def pause_after_release(*, registry: bool, timeout: float):
+        async with guard(registry=registry, timeout=timeout) as home_fd:
+            yield home_fd
+        published.set()
+        await await_or_fail(settle.wait(), what="first loop settling")
+
+    # test-contract: seam keep the first task live after releasing its filesystem guard
+    monkeypatch.setattr(credentials, "_async_guard", pause_after_release)
+    turn = asyncio.create_task(lent_client(home, credentials))
+    try:
+        await home.next_exchange()
+        home.allow()
+        await await_or_fail(published.wait(), what="first loop publishing")
+        # The first task is still live, but this loop sees the new generation.
+        sweep = on_thread_loop(home, lambda h: own_client(h, force=True))
+        await home.next_exchange()
+        close, draining = closing(home)
+    finally:
+        settle.set()
+        home.allow(2)
     await await_or_fail(close, what="home close")
-    second = await outcome(sweep)
-    return {"waiters": (first, second), "loops": len(set(home.exchanges)),
-            "draining": draining, "order": tuple(home.order)}
+    return {"waiters": (await outcome(turn), await outcome(sweep)),
+            "loops": len(set(home.exchanges)), "draining": draining, "order": tuple(home.order)}
 
 
 async def refresh_failure(home: Home, caplog: pytest.LogCaptureFixture) -> dict[str, object]:
@@ -329,8 +381,12 @@ ROWS = {
         "waiters": ("account home is closing", "account home is closing")}),
     "two-aliased-adapters": (aliased_adapters, 1, {
         "waiters": ("new-access-1", "new-access-1")}),
+    "simultaneous-adapters": (simultaneous_adapters, 1, {
+        "waiters": ("new-access-1", "new-access-1"), "exchanges": 1}),
+    "durable-generation": (durable_generation, 0, {
+        "waiters": ("external-access",), "durable refresh token": "external-refresh"}),
     "two-loops": (two_loops, 2, {
-        "waiters": ("new-access-1", "new-access-2"), "loops": 2, "draining": 1,
+        "waiters": ("new-access-1", "new-access-2"), "loops": 2, "draining": 2,
         "order": ("exchange returned", "exchange returned", "home closed")}),
     "refresh-failure": (refresh_failure, 1, {
         "waiters": ("cancelled", "refresh failed"), "failure logs": 1, "shield logs": 0}),
@@ -352,7 +408,10 @@ async def test_account_home_owns_refresh_and_publish(
     homes = AccountHomes()
     home = Home(path, homes, await asyncio.to_thread(homes.open, path), asyncio.get_running_loop())
     await asyncio.to_thread(home.adapter().save, OAuthTokens("old-access", "old-refresh", 1))
-    extra = {"refresh_failure": (caplog,), "websearch_deadline": (monkeypatch,)}
+    extra = {
+        "refresh_failure": (caplog,), "websearch_deadline": (monkeypatch,),
+        "durable_generation": (monkeypatch,), "two_loops": (monkeypatch,),
+    }
     try:
         observed = await scenario(home, *extra.get(scenario.__name__, ()))
         # Only the root's final close drains; every refresh above settled on its own.
@@ -367,4 +426,4 @@ async def test_account_home_owns_refresh_and_publish(
     if refreshes and home.status == 200:
         assert await home.durable() == f"new-refresh-{refreshes}", "rotated token is durable"
     else:
-        assert await home.durable() == "old-refresh"
+        assert await home.durable() == expected.get("durable refresh token", "old-refresh")
