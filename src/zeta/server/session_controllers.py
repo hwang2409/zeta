@@ -799,6 +799,7 @@ class SessionControllers:
             if grace is not None:
                 await asyncio.wait((grace.release,))
             await attempt(control.close())
+            # Unbounded: an approval publisher finishes a durable history write; abandoning it leaves an admitted task after close.
             await attempt(record.retire_publishers())
             await attempt(control.wait_for_approval_settlement(settlement_timeout))
             if self._frozen:

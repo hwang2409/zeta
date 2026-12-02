@@ -20,6 +20,7 @@ from .._unix_permissions import prepare_socket_directory
 from ..config.settings import load_settings
 from ..core.session import SessionError
 from ..locking import socket_lock
+from ..runtime.cleanup import CloseOnce
 from ..runtime.foreground_events import (
     ForegroundEventPublisher,
     ServeEvent,
@@ -78,6 +79,10 @@ from .transport import TcpDiscovery, WebSocketServer, token_matches
 from .turn_context import PendingTurnContexts
 
 logger = logging.getLogger(__name__)
+
+
+def _report_close_failure(error: BaseException) -> None:
+    queue_traceback(logger, "serve close failed", exc_info=(type(error), error, error.__traceback__))
 
 
 def _redacted(error: Exception, traceback: TracebackType | None) -> ExcInfo:
@@ -336,7 +341,7 @@ class ZetaServer:
         self._prebound_socket = prebound_socket
         self._frame_writes = FrameWriteOwner()
         self._idle_drain: asyncio.Task[None] | None = None
-        self._close_task: asyncio.Task[None] | None = None
+        self._close_task: CloseOnce | None = None
         self.turn_contexts = PendingTurnContexts()
         self.foreground_event_publisher = foreground_event_publisher or ForegroundEventPublisher()
         self._account_homes = None if self._borrowed else runtime.account_homes
@@ -584,23 +589,13 @@ class ZetaServer:
 
     async def close(self, *, approval_settlement_timeout: float | None = None) -> None:
         if self._close_task is None:
-            self._close_task = asyncio.create_task(
-                self._close_all(approval_settlement_timeout)
+            self._close_task = CloseOnce(
+                self._close_all(approval_settlement_timeout), _report_close_failure
             )
         elif self._close_task.done():
             return
         # Waiting must not cancel the one coordinator, even on repeated cancels.
-        cancelled: asyncio.CancelledError | None = None
-        while not self._close_task.done():
-            try:
-                await asyncio.wait((self._close_task,))
-            except asyncio.CancelledError as exc:
-                cancelled = cancelled or exc
-        if cancelled is not None:
-            if not self._close_task.cancelled():
-                self._close_task.exception()
-            raise cancelled
-        self._close_task.result()
+        await self._close_task.wait(finish_before_cancel=True)
 
     async def _close_all(self, approval_settlement_timeout: float | None) -> None:
         first: BaseException | None = None
