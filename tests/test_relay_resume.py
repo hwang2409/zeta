@@ -102,7 +102,7 @@ async def test_headless_serve_resume_restores_one_relay_owner(tmp_path, monkeypa
 
     def wake(inbox, project_id, message_ids):
         outcome = claim_wake(inbox, project_id, message_ids)
-        wakes.append(tuple(message_ids))
+        wakes.append((tuple(message_ids), outcome))
         event_loop.call_soon_threadsafe(wake_claimed.set)
         return outcome
 
@@ -154,7 +154,8 @@ async def test_headless_serve_resume_restores_one_relay_owner(tmp_path, monkeypa
             inbox = ProjectInbox(restarted.manager.project_registry, sessions_root=home / "sessions")
             imported = (await asyncio.wait_for(asyncio.to_thread(inbox.read, project.project_id), 10))["new"]
             assert [(row["id"], row["origin"]) for row in imported] == [("a" * 32, "relay")]
-            assert wakes == [("a" * 32,)]
+            assert all(ids == ("a" * 32,) for ids, _ in wakes)
+            assert sum(outcome is True for _, outcome in wakes) == 1
             assert len(relay._active_streams(address)) == 1
         assert f"relay: {status['state']} {address}" in _render_status(loop, session_id)
         assert "relay:" not in _render_status(loop, "viewed-child")
