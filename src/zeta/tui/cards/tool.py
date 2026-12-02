@@ -161,6 +161,10 @@ def computer_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     if element_id := state.get("element_id"):
         generation, index = element_id.split(":")
         parts.append(f"element {generation[:8]}:{index}")
+    if state.get("outcome_unverified"):
+        parts.append("write outcome unverified; observe and read_text")
+    elif edit := state.get("edit_receipt"):
+        parts.append(f"{edit['changed_operations']} changed · {edit['final_chars']} chars · {edit['final_lines']} lines · rev {edit['revision'][:12]}")
     if state.get("value_differs"):
         parts.append("value differs")
     parts.extend(_settle_labels(state))

@@ -15,7 +15,10 @@ from ...protocol.types import StructuredToolResult
 from .._results import text_block
 from ..registry import ToolRegistry
 from .backend import (
+    EDIT_OUTCOME_UNVERIFIED,
     ELEMENT_ACTIONS,
+    MAX_EDIT_BYTES,
+    MAX_EDIT_OPERATIONS,
     KILL_SHORTCUT,
     KILL_SWITCH_WARNING,
     MAX_WAIT_S,
@@ -184,6 +187,30 @@ async def _read_text(registry: ToolRegistry, backend: ComputerBackend, args: dic
     header, window, lines, complete = describe_text(value, start_line, text_budget(registry.max_output_chars))
     structured = {"computer": {"text_lines": lines, "text_chars": len(value), "text_complete": complete}}
     return _Handled([text_block(header), *([text_block(window)] if window else [])], structured)
+
+
+async def _edit_text(backend: ComputerBackend, args: dict[str, Any], state: ScreenState) -> _Handled:
+    element_id = args.get("element_id")
+    edits = args.get("edits")
+    if args.keys() - {"action", "element_id", "edits"} or not valid_element_id(element_id) or edits is None:
+        raise _BadAction("edit_text requires only a fresh element_id and edits")
+    for edit in edits:
+        keys = edit.keys()
+        if keys not in ({"old", "new"}, {"old", "new", "occurrence"}, {"append"}, {"append", "require_suffix"}):
+            raise _BadAction("each edit must have old/new or append, with only its optional precondition")
+    try:
+        size = sum(len(value.encode("utf-8")) for edit in edits for value in edit.values() if isinstance(value, str))
+    except UnicodeEncodeError:
+        raise _BadAction("edits must contain valid UTF-8 text") from None
+    if size > MAX_EDIT_BYTES:
+        raise _BadAction(f"edits exceed {MAX_EDIT_BYTES} UTF-8 bytes")
+    bundle = state.frontmost_bundle_id
+    if not bundle:
+        raise _BadAction("no frontmost app; take a fresh observation with observe")
+    receipt = await backend.edit_text(element_id, bundle, edits)
+    summary = (f"edit_text: {receipt['changed_operations']} changed operations, "
+               f"{receipt['final_chars']} chars, {receipt['final_lines']} lines; revision {receipt['revision']}")
+    return _Handled([text_block(summary)], {"computer": dict(receipt)})
 
 
 def _element_action(action: ElementAction) -> _PrepareInput:
@@ -630,8 +657,8 @@ async def _computer(registry: ToolRegistry, args: dict[str, Any]) -> StructuredT
     try:
         if backend is None:
             raise _BadAction("no computer backend is available on this machine")
-        if "element_id" in args and action not in ELEMENT_ACTIONS and action != "read_text":
-            raise _BadAction("element_id is only for press, focus, set_value, select_text, and read_text")
+        if "element_id" in args and action not in ELEMENT_ACTIONS and action not in {"read_text", "edit_text"}:
+            raise _BadAction("element_id is only for press, focus, set_value, select_text, read_text, and edit_text")
         if "occurrence" in args and action != "select_text":
             raise _BadAction("occurrence is only for select_text")
         if "start_line" in args and action != "read_text":
@@ -642,6 +669,8 @@ async def _computer(registry: ToolRegistry, args: dict[str, Any]) -> StructuredT
             if args.keys() - {"action", "actions", "display"}:
                 raise _BadAction("put member fields inside actions")
             return await _batch(registry, backend, args)
+        if "edits" in args and action != "edit_text":
+            raise _BadAction("edits is only for edit_text")
         if "actions" in args:
             raise _BadAction("actions is only for batch")
         state = await _guard(registry, backend)
@@ -652,6 +681,8 @@ async def _computer(registry: ToolRegistry, args: dict[str, Any]) -> StructuredT
             ))
             state = None
             handled, state = await _capture_followup(registry, backend, args, run.capture_bundle)
+        elif action == "edit_text":
+            handled = await _edit_text(backend, args, state)
         elif reader := _READ_ACTIONS.get(action):
             handled = await reader(registry, backend, args)
         else:
@@ -669,7 +700,10 @@ async def _computer(registry: ToolRegistry, args: dict[str, Any]) -> StructuredT
             state = None
         control = _control(exc)
         completed = run.completed or exc.completed
-        if exc.show_in_receipt:
+        if action == "edit_text" and exc.code == "outcome_unverified":
+            structured = {"computer": {"outcome_unverified": True}}
+            message = EDIT_OUTCOME_UNVERIFIED
+        elif exc.show_in_receipt:
             diagnostic = message = exc.message
         else:
             message = _REFUSAL_REASON.get(exc.code, exc.message)
@@ -728,8 +762,21 @@ _FIELDS = {
 _PARAMETERS = {
     "type": "object", "required": ["action"], "additionalProperties": False,
     "properties": {
-        "action": {"type": "string", "enum": [*_READ_ACTIONS, *_INPUT_ACTIONS, "batch"]},
+        "action": {"type": "string", "enum": [*_READ_ACTIONS, *_INPUT_ACTIONS, "edit_text", "batch"]},
         **_FIELDS,
+        "edits": {
+            "type": "array", "minItems": 1, "maxItems": MAX_EDIT_OPERATIONS,
+            "items": {
+                "type": "object", "additionalProperties": False,
+                "properties": {
+                    "old": {"type": "string", "minLength": 1},
+                    "new": {"type": "string"},
+                    "occurrence": {"type": "integer", "minimum": 1, "maximum": 1_000},
+                    "append": {"type": "string", "minLength": 1},
+                    "require_suffix": {"type": "string"},
+                },
+            },
+        },
         "actions": {
             "type": "array", "minItems": BATCH_MIN, "maxItems": BATCH_MAX,
             "items": {
@@ -754,7 +801,12 @@ def register(registry: ToolRegistry) -> None:
             "Use press, focus, or set_value with a fresh element_id; if unsupported, use a separate coordinate action. "
             "Use read_text with a text element_id for its exact text, a window of lines; continue with start_line. "
             "read_text keeps the element_id valid until the next input. "
-            "To edit text, select_text selects exact existing text (pass occurrence if it repeats), then keystrokes edit it: "
+            "edit_text takes a fresh editable element_id and up to 32 literal edits (16 KiB total): "
+            "{old, new, occurrence?} replaces exact text (new='' deletes; pass a 1-based occurrence if old repeats), "
+            "or {append, require_suffix?} appends. All anchors and suffixes match the same live value before one write. "
+            "The result is a receipt, not the text. If the write outcome is unverified, observe and read_text before retrying. "
+            "Saving requires a separate key action. "
+            "For selection-based editing, select_text selects exact existing text (pass occurrence if it repeats): "
             "replace with batch[select_text, type], delete with batch[select_text, key delete], "
             "insert after with batch[select_text, key right, type], insert before with batch[select_text, key left, type]. "
             "Input returns a fresh screenshot. Batch 2–5 discrete actions with one final screenshot; "

@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import os
+import signal
 import sys
 import time
 from collections.abc import Sequence
@@ -24,16 +25,19 @@ from pathlib import Path
 from ...config.settings import ComputerUseConfig
 from .backend import (
     AUTOMATIC_SETTLE_S,
+    EDIT_OUTCOME_UNVERIFIED,
     MAX_READ_TEXT_BYTES,
     MAX_SETTLE_SAMPLES,
     AccessibilitySnapshot,
     Button,
     ComputerError,
+    EditReceipt,
     ElementAction,
     Modifiers,
     ScreenFrame,
     ScreenState,
     SettleOutcome,
+    edit_receipt,
 )
 from .helper_client import HelperClient, HelperError, HelperProtocolError, HelperTimeout
 
@@ -115,10 +119,13 @@ class MacBackend:
         return self._kill_switch_available
 
     async def _call(self, op: str, **args: object) -> dict:
+        edit = op == "ax_action" and args.get("action") == "edit_text"
         try:
             hello = await self._preflight()
             if op == "hello":
                 return hello
+            if edit:
+                return await self._request_edit(op, **args)
             return await asyncio.to_thread(self._client.request, op, **args)
         except asyncio.CancelledError:
             if self._preserve_on_cancel:
@@ -137,12 +144,41 @@ class MacBackend:
             await cleanup
             raise
         except HelperError as exc:
+            if edit:
+                raise ComputerError(exc.code, exc.message) from None
             raise ComputerError(
                 exc.code, exc.with_stderr(exc.message), show_in_receipt=bool(exc.stderr_tail),
                 completed=op == "ax_action" and exc.completed,
             ) from exc
         except (HelperTimeout, HelperProtocolError, OSError) as exc:
             raise ComputerError("internal", str(exc), show_in_receipt=True) from exc
+
+    async def _request_edit(self, op: str, **args: object) -> dict:
+        request = asyncio.create_task(asyncio.to_thread(self._client.request, op, **args))
+        interrupted = False
+        try:
+            while True:
+                try:
+                    return await asyncio.shield(request)
+                except asyncio.CancelledError:
+                    if not interrupted:
+                        interrupted = True
+                        # Use the helper's stop flag, not process termination, so it can report the commit outcome.
+                        try:
+                            self._client.signal(signal.SIGUSR1)
+                        except OSError:
+                            pass
+        except (HelperTimeout, HelperProtocolError, OSError, RuntimeError):
+            raise ComputerError("outcome_unverified", EDIT_OUTCOME_UNVERIFIED) from None
+        finally:
+            if interrupted and not self._preserve_on_cancel:
+                self._cleanup_task = cleanup = asyncio.create_task(self._cleanup())
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        continue
+                cleanup.result()
 
     async def _cleanup(self) -> None:
         try:
@@ -211,6 +247,14 @@ class MacBackend:
             "ax_action", action=action, element_id=element_id, frontmost_bundle_id=frontmost_bundle_id, text=text, occurrence=occurrence,
         )
         return reply.get("value_differs") is True
+
+    async def edit_text(self, element_id: str, frontmost_bundle_id: str, edits: list[dict[str, str | int]]) -> EditReceipt:
+        reply = await self._call(
+            "ax_action", action="edit_text", element_id=element_id, frontmost_bundle_id=frontmost_bundle_id, edits=edits,
+        )
+        if receipt := edit_receipt(reply, len(edits)):
+            return receipt
+        raise ComputerError("outcome_unverified", EDIT_OUTCOME_UNVERIFIED)
 
     async def read_text(self, element_id: str, frontmost_bundle_id: str) -> str:
         reply = await self._call("ax_read", element_id=element_id, frontmost_bundle_id=frontmost_bundle_id)

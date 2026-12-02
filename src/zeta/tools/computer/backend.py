@@ -8,7 +8,7 @@ so the real client stays a thin translation and coordinates line up.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, NotRequired, Protocol, TypedDict, get_args
 
@@ -20,9 +20,32 @@ ElementAction = Literal["press", "focus", "set_value", "select_text"]
 ELEMENT_ACTIONS = frozenset(get_args(ElementAction))
 Button = Literal["left", "right", "middle"]
 Modifiers = tuple[str, ...]
+MAX_EDIT_BYTES = 16_384
+MAX_EDIT_OPERATIONS = 32
 MAX_READ_TEXT_BYTES = 262_144  # the helper refuses longer AX text
 KILL_SHORTCUT = "ctrl+opt+cmd+esc"
 KILL_SWITCH_WARNING = "warning: kill switch unavailable"
+
+
+class EditReceipt(TypedDict):
+    changed_operations: int
+    final_chars: int
+    final_lines: int
+    revision: str
+
+
+def edit_receipt(reply: Mapping[str, object], limit: int = MAX_EDIT_OPERATIONS) -> EditReceipt | None:
+    changed, chars, lines, revision = (reply.get(k) for k in ("changed_operations", "final_chars", "final_lines", "revision"))
+    if (type(changed) is int and 0 <= changed <= limit
+            and type(chars) is int and 0 <= chars <= MAX_READ_TEXT_BYTES
+            and type(lines) is int and (1 <= lines <= chars if chars else lines == 0)
+            and isinstance(revision, str) and len(revision) == 64
+            and all(c in "0123456789abcdef" for c in revision)):
+        return EditReceipt(changed_operations=changed, final_chars=chars, final_lines=lines, revision=revision)
+    return None
+
+
+EDIT_OUTCOME_UNVERIFIED = "AX edit outcome unverified; observe and read_text before retrying"
 
 
 class ComputerError(Exception):
@@ -126,6 +149,10 @@ class ComputerBackend(Protocol):
         occurrence: int | None = None,
     ) -> bool:
         """Perform one element action; True means set_value did not read back the requested text."""
+        ...
+
+    async def edit_text(self, element_id: str, frontmost_bundle_id: str, edits: list[dict[str, str | int]]) -> EditReceipt:
+        """Validate against one live value and write once; outcome_unverified means a write may have occurred."""
         ...
 
     async def read_text(self, element_id: str, frontmost_bundle_id: str) -> str:

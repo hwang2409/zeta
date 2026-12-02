@@ -23,6 +23,7 @@ enum HelperError: Error {
     case staleElement
     case badRequest(String)
     case actionRefused(String)
+    case outcomeUnverified
     case settleUnavailable
     case internalError(String)
 
@@ -35,6 +36,7 @@ enum HelperError: Error {
         case .staleElement: return "stale_element"
         case .badRequest: return "bad_request"
         case .actionRefused: return "action_refused"
+        case .outcomeUnverified: return "outcome_unverified"
         case .settleUnavailable: return "settle_unavailable"
         case .internalError: return "internal"
         }
@@ -48,6 +50,7 @@ enum HelperError: Error {
         case .killed: return "kill switch engaged; restart the helper"
         case .staleElement: return "stale element id; take a fresh observation with observe"
         case .badRequest(let m), .actionRefused(let m): return m
+        case .outcomeUnverified: return "AX edit outcome unverified; observe and read_text before retrying"
         case .settleUnavailable: return "settle unavailable"
         case .internalError(let m): return m
         }
@@ -80,8 +83,8 @@ final class Flag {
 
     var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
 
-    // The reply commit is the linearization point. stdout is written after this lock is released.
-    func commitReply() -> Bool {
+    // Linearize dispatch or reply against a concurrent stop without holding the lock across I/O.
+    func claimIfLive() -> Bool {
         lock.lock()
         defer { lock.unlock() }
         return !value
@@ -938,10 +941,14 @@ func runRequest(
         payload["id"] = id
         payload["ok"] = true
         beforeCommit?()
-        if currentKill().commitReply() {
+        if currentKill().claimIfLive() {
             sink(payload)
         } else if op == "ax_action" {
-            sink(errorResponse(id, PostAXGuardError(cause: .killed)))
+            if request["action"] as? String == "edit_text" {
+                sink(errorResponse(id, HelperError.outcomeUnverified))
+            } else {
+                sink(errorResponse(id, PostAXGuardError(cause: .killed)))
+            }
         } else {
             sink(errorResponse(id, HelperError.killed))
         }
@@ -1399,12 +1406,11 @@ if CommandLine.arguments.contains("--selftest-confinement") {
     catch { print(error); exit(1) }
 }
 installKillSwitch()
-let confinementStop: DispatchSourceSignal? = evalWindow.enabled ? DispatchSource.makeSignalSource(signal: SIGUSR1) : nil
-if let confinementStop {
-    signal(SIGUSR1, SIG_IGN)
-    confinementStop.setEventHandler { killed.set() }
-    confinementStop.resume()
-}
+// Also used by the client to stop a cancelled AX edit before its commit point.
+signal(SIGUSR1, SIG_IGN)
+let clientStop = DispatchSource.makeSignalSource(signal: SIGUSR1)
+clientStop.setEventHandler { killed.set() }
+clientStop.resume()
 
 Thread {
     while let line = readLine(strippingNewline: true) {

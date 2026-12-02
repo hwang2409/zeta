@@ -53,7 +53,7 @@ def test_indicator_lifecycle_and_interruptible_steps_are_present() -> None:
     assert 'runInterruptibleSteps(path.dropFirst()' in source
     assert 'try checkKilled(currentKill())' in source
     assert 'final class EventGate' in source
-    assert 'commitReply()' in source
+    assert 'currentKill().claimIfLive()' in source
     assert 'runInterruptibleSteps(Array(text)' in source
 
 
