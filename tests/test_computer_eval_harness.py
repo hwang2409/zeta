@@ -1623,6 +1623,14 @@ for line in sys.stdin:
             worker = run.vm_io._storage_argv
             receipt = tmp_path / 'publish-started'
             graded = []
+            publish_children = []
+            create_subprocess_exec = asyncio.create_subprocess_exec
+
+            async def track_publish_child(*argv, **kwargs):
+                child = await create_subprocess_exec(*argv, **kwargs)
+                if str(receipt) in argv:
+                    publish_children.append(child)
+                return child
 
             def stall_publish(op, *values):
                 if op == 'grade':
@@ -1634,6 +1642,8 @@ for line in sys.stdin:
 
             # test-contract: seam stall the final rename worker and observe grade entry
             monkeypatch.setattr(run.vm_io, '_storage_argv', stall_publish)
+            # test-contract: seam record the real publish child without changing its lifecycle
+            monkeypatch.setattr(asyncio, 'create_subprocess_exec', track_publish_child)
             publish_timeout = None
             timeout_at = asyncio.timeout_at
 
@@ -1663,11 +1673,24 @@ for line in sys.stdin:
                     publish_timeout.reschedule(asyncio.get_running_loop().time())
                     with pytest.raises(UnsafeDesktop, match=f'task exceeded {run.TRIAL_SECONDS}s'):
                         await asyncio.wait_for(suite_task, 10)
+                assert not graded and output.exists() and output.read_bytes() == b''
+                assert len(publish_children) == 1
+                child = publish_children[0]
+                returncode = child.returncode
+                assert returncode is not None, 'fixture publish child was not reaped'
+                assert child.stdin.is_closing() and child.stdout.at_eof() and child.stderr.at_eof()
+                # test-contract: latency a terminal child must be immediately waitable
+                assert await asyncio.wait_for(child.wait(), 0.1) == returncode
+                assert not [path for path in tmp_path.rglob('.zeta-cu-*') if path != tmp_path / '.zeta-cu-owner']
             finally:
                 if not suite_task.done():
                     suite_task.cancel()
                     await asyncio.wait_for(asyncio.gather(suite_task, return_exceptions=True), 10)
-            assert not graded and output.read_bytes() == b''
+                # Clean up a leaked sleeper only after checking production teardown.
+                for child in publish_children:
+                    if child.returncode is None:
+                        child.kill()
+                        await asyncio.wait_for(child.communicate(), 10)
             return
         result = await asyncio.wait_for(run.suite(args, tmp_path, output), 20)
     finally:
