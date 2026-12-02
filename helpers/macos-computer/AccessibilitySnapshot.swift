@@ -334,14 +334,18 @@ func accessibilitySnapshot(_ req: [String: Any]) throws -> [String: Any] {
     return ["nodes": nodes, "partial": partial || rowsPartial || reader.partial, "has_window": window != nil]
 }
 
+private func observedAXTarget(_ id: String, pid: pid_t?) throws -> (AXGeneration, AXTarget) {
+    guard let generation = latestAXGeneration, pid == generation.pid, let target = generation.targets[id] else {
+        throw HelperError.staleElement
+    }
+    return (generation, target)
+}
+
 /// Resolves an element id of the current generation while its observed window is still focused and holds it.
 private func resolveAXTarget(
     _ id: String, _ bundle: String, _ reader: AXReader
 ) throws -> (AXGeneration, AXTarget, () -> Bool) {
-    let pid = try checkedAXFrontmost(bundle)
-    guard let generation = latestAXGeneration, pid == generation.pid, let target = generation.targets[id] else {
-        throw HelperError.staleElement
-    }
+    let (generation, target) = try observedAXTarget(id, pid: checkedAXFrontmost(bundle))
     let application = AXUIElementCreateApplication(generation.pid)
     func sameWindow() -> Bool {
         guard let focused = reader.related(application, kAXFocusedWindowAttribute) else { return false }
@@ -359,6 +363,15 @@ private let axReadMaxBytes = 262_144
 private func axTextReadable(_ role: String, _ subrole: String?, live: AXTarget?) -> Bool {
     guard let live else { return false }
     return axReadRoles.contains(role) && live.role == role && live.subrole == subrole && !secureRole(live.role, live.subrole)
+}
+
+private func requireAXTextScope(
+    _ target: AXTarget, inWindow: () throws -> Bool, classify: () -> AXTarget?
+) throws {
+    guard try inWindow(), axTextReadable(target.role, target.subrole, live: classify()) else {
+        try checkKilled(currentKill())
+        throw HelperError.staleElement
+    }
 }
 
 private func axReadTooLarge(_ size: Int) -> HelperError {
@@ -383,13 +396,10 @@ func accessibilityRead(_ req: [String: Any]) throws -> [String: Any] {
         } else if evalWindow.enabled {
             throw HelperError.staleElement
         }
-        guard try checkedAXFrontmost(bundle) == generation.pid, sameWindow(),
-              reader.descends(target.element, from: generation.window),
-              axTextReadable(target.role, target.subrole, live: reader.classify(target.element))
-        else {
-            try checkKilled(currentKill())
-            throw HelperError.staleElement
-        }
+        try requireAXTextScope(target, inWindow: {
+            try checkedAXFrontmost(bundle) == generation.pid && sameWindow() &&
+                reader.descends(target.element, from: generation.window)
+        }, classify: { reader.classify(target.element) })
     }
     try checkScope()
     var count: CFTypeRef?
@@ -481,12 +491,12 @@ private enum AXTextEdit {
 
 /// The only text that leaves this module on success is a digest of the exact readback.
 private func performExactEdit(
-    _ edits: [AXTextEdit], read: () throws -> String, write: (String) throws -> Void, readback: () throws -> String
+    _ edits: [AXTextEdit], read: () throws -> String, beforeWrite: () throws -> Void,
+    write: (String) throws -> Void, readback: () throws -> String
 ) throws -> [String: Any] {
     let original = try read()
-    var size = original.utf8.count
     let tooLarge = HelperError.actionRefused("edit_text source and result must fit within 256 KiB")
-    guard size <= axReadMaxBytes else { throw tooLarge }
+    guard original.utf8.count <= axReadMaxBytes else { throw tooLarge }
     var replacements: [(NSRange, String)] = []
     var appends: [String] = []
     var changed = 0
@@ -495,18 +505,15 @@ private func performExactEdit(
         case let .replace(old, new, occurrence):
             let range = try anchorRange(original, old, occurrence: occurrence, includeOverlapping: true)
             replacements.append((range, new))
-            size += new.utf8.count - old.utf8.count
             if !old.utf8.elementsEqual(new.utf8) { changed += 1 }
         case let .append(text, suffix):
             if let suffix, !original.utf8.suffix(suffix.utf8.count).elementsEqual(suffix.utf8) {
                 throw HelperError.actionRefused("required suffix does not match live text")
             }
             appends.append(text)
-            size += text.utf8.count
             changed += 1
         }
     }
-    guard size <= axReadMaxBytes else { throw tooLarge }
     replacements.sort { $0.0.location < $1.0.location }
     var end = 0
     for (range, _) in replacements {
@@ -519,10 +526,11 @@ private func performExactEdit(
     let text = edited as String
     let bytes = Data(text.utf8)
     guard bytes.count <= axReadMaxBytes else { throw tooLarge }
+    try beforeWrite()
     try write(text)
     guard let actual = try? readback(), actual.utf8.elementsEqual(bytes) else { throw HelperError.outcomeUnverified }
-    let lines = text.reduce(0) { $0 + ($1.isNewline ? 1 : 0) } + (text.last?.isNewline == false ? 1 : 0)
-    return ["changed_operations": changed, "final_chars": text.count, "final_lines": lines,
+    let lines = bytes.reduce(0) { $0 + ($1 == 10 ? 1 : 0) } + (bytes.last.map { $0 != 10 } == true ? 1 : 0)
+    return ["changed_operations": changed, "final_chars": text.unicodeScalars.count, "final_lines": lines,
             "revision": SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()]
 }
 
@@ -575,13 +583,10 @@ func accessibilityAction(_ req: [String: Any]) throws -> [String: Any] {
     var valueDiffers = false
     var editReceipt: [String: Any]?
     func editScope() throws {
-        guard try checkedAXFrontmost(bundle) == generation.pid, sameWindow(),
-              reader.descends(target.element, from: generation.window),
-              axTextReadable(target.role, target.subrole, live: reader.classify(target.element))
-        else {
-            try checkKilled(currentKill())
-            throw HelperError.staleElement
-        }
+        try requireAXTextScope(target, inWindow: {
+            try checkedAXFrontmost(bundle) == generation.pid && sameWindow() &&
+                reader.descends(target.element, from: generation.window)
+        }, classify: { reader.classify(target.element) })
         if let claim = generation.claim {
             guard try evalWindow.scope().target == claim else { throw HelperError.staleElement }
         }
@@ -613,8 +618,10 @@ func accessibilityAction(_ req: [String: Any]) throws -> [String: Any] {
                 }
                 try editScope()
                 return try readValue()
-            }, write: { final in
+            }, beforeWrite: {
+                _ = try observedAXTarget(id, pid: generation.pid)
                 try editScope()
+            }, write: { final in
                 let value = final as CFString
                 var dispatched = false
                 let result = reader.query {
@@ -779,21 +786,23 @@ private func selfTestCompactRow() {
 }
 
 private func selfTestExactEdit() throws {
-    let original = "private: ab ab 😀\r\nend\r\n"
+    let original = "private: ab ab 😀\r\nend\rX\r\n"
     typealias Row = (String, [[String: Any]], String?, String?)
     let rows: [Row] = [
         ("replace, delete, append", [["old": "ab", "new": "xyz", "occurrence": 2],
-            ["old": "😀", "new": ""], ["append": "z\n", "require_suffix": "end\r\n"]],
-            "private: ab xyz \r\nend\r\nz\n", nil),
+            ["old": "😀", "new": ""], ["append": "z\n", "require_suffix": "end\rX\r\n"]],
+            "private: ab xyz \r\nend\rX\r\nz\n", nil),
         ("ambiguous", [["old": "ab", "new": "z"]], nil, "text occurs 2 times"),
-        ("explicit occurrence", [["old": "ab", "new": "z", "occurrence": 2]], "private: ab z 😀\r\nend\r\n", nil),
+        ("explicit occurrence", [["old": "ab", "new": "z", "occurrence": 2]], "private: ab z 😀\r\nend\rX\r\n", nil),
         ("missing", [["old": "missing", "new": "z"]], nil, "text not found"),
         ("overlap", [["old": "private", "new": "z"], ["old": "ivate:", "new": "q"]], nil, "ranges overlap"),
         ("suffix", [["append": "x", "require_suffix": "end\n"]], nil, "required suffix"),
         ("duplicate", [["append": "x"], ["append": "x"]], nil, "duplicate edit operation"),
         ("write failure", [["append": "x"]], nil, "outcome unverified"),
         ("readback mismatch", [["append": "é"]], original + "e\u{301}", "outcome unverified"),
-        ("stop before commit", [["append": "x"]], nil, "kill switch"),
+        ("stale generation", [["append": "x"]], nil, "stale element"),
+        ("stale window", [["append": "x"]], nil, "stale element"),
+        ("secure role", [["append": "x"]], nil, "stale element"),
         ("oversize input", [["append": String(repeating: "é", count: 8_193)]], nil, "up to 16384"),
         ("oversize output", [["append": "x"]], nil, "result must fit"),
     ]
@@ -802,8 +811,19 @@ private func selfTestExactEdit() throws {
         var value = source
         var calls: [String] = []
         do {
-            let receipt = try performExactEdit(AXTextEdit.parse(raw), read: { calls.append("read"); return value }, write: {
-                if name == "stop before commit" { throw HelperError.killed }
+            let element = AXUIElementCreateSystemWide()
+            let target = AXTarget(element: element, role: "AXTextArea", subrole: nil)
+            latestAXGeneration = AXGeneration(pid: 1, window: element, claim: nil, targets: ["observed": target])
+            defer { invalidateAXGeneration() }
+            let receipt = try performExactEdit(AXTextEdit.parse(raw), read: { calls.append("read"); return value }, beforeWrite: {
+                if name == "stale generation" {
+                    invalidateAXGeneration()
+                }
+                let (_, current) = try observedAXTarget("observed", pid: 1)
+                try requireAXTextScope(current, inWindow: { name != "stale window" }, classify: {
+                    name == "secure role" ? AXTarget(element: element, role: "AXTextArea", subrole: "AXSecureTextField") : target
+                })
+            }, write: {
                 calls.append("write")
                 if name == "write failure" { throw HelperError.outcomeUnverified }
                 value = $0
@@ -813,7 +833,7 @@ private func selfTestExactEdit() throws {
             })
             precondition(error == nil && value.utf8.elementsEqual(expected!.utf8), name)
             precondition(receipt["changed_operations"] as? Int == raw.count, name)
-            precondition(receipt["final_chars"] as? Int == value.count, name)
+            precondition(receipt["final_chars"] as? Int == (raw.count == 3 ? 27 : 24), name)
             precondition(receipt["final_lines"] as? Int == (raw.count == 3 ? 3 : 2), name)
             precondition((receipt["revision"] as? String)?.count == 64, name)
             precondition(calls == ["read", "write", "readback"], name)

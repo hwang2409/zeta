@@ -71,6 +71,8 @@ class Desktop(MacBackend):
                 self.refused_shortcuts.append(str(args.get("combo", ""))[:80])
             if exc.code == "action_refused" and "claimed window is not frontmost" in exc.message:
                 self.frontmost_refused = True
+            if op == "ax_action" and args.get("action") == "edit_text" and exc.code == "outcome_unverified":
+                raise
             if ((exc.code == "settle_unavailable" and op in {"fingerprint", "settle"})
                     or (op == "ax_action" and (exc.code == "stale_element" or exc.completed))):
                 raise

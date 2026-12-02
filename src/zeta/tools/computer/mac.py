@@ -16,10 +16,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import os
-import signal
 import sys
 import time
 from collections.abc import Sequence
+from functools import partial
 from pathlib import Path
 
 from ...config.settings import ComputerUseConfig
@@ -78,6 +78,15 @@ def _missing_grants(reply: dict) -> list[str]:
     return [name for key, name in grants.items() if not reply[key]]
 
 
+async def _wait_for_terminal(work: asyncio.Future) -> None:
+    # Unlike awaiting the future itself, this wait neither cancels it nor raises its exception.
+    while not work.done():
+        try:
+            await asyncio.wait({work})
+        except asyncio.CancelledError:
+            continue
+
+
 class MacBackend:
     """Implements :class:`ComputerBackend` by talking to the Swift helper."""
 
@@ -89,12 +98,13 @@ class MacBackend:
         self._hello: dict | None = None
         self._kill_switch_available: bool | None = None
         self._start_lock = asyncio.Lock()
-        self._cleanup_task: asyncio.Task[None] | None = None
+        self._cleanup_done: asyncio.Future[None] | None = None
+        self._edits: set[asyncio.Future] = set()
 
     async def _preflight(self) -> dict:
         async with self._start_lock:
-            if self._cleanup_task is not None and not self._cleanup_task.done():
-                await asyncio.shield(self._cleanup_task)
+            if self._cleanup_done is not None and not self._cleanup_done.done():
+                await asyncio.shield(self._cleanup_done)
             if self._hello is None:
                 if self._spawn is None:
                     self._spawn = asyncio.create_task(asyncio.to_thread(self._client.start))
@@ -128,20 +138,8 @@ class MacBackend:
                 return await self._request_edit(op, **args)
             return await asyncio.to_thread(self._client.request, op, **args)
         except asyncio.CancelledError:
-            if self._preserve_on_cancel:
-                raise
-            cleanup = self._cleanup_task
-            if cleanup is None or cleanup.done():
-                cleanup = asyncio.create_task(self._cleanup())
-                self._cleanup_task = cleanup
-            # Cleanup is owned by one task. Repeated cancellation may interrupt
-            # the wait, but never the cancel/close/reset sequence itself.
-            while not cleanup.done():
-                try:
-                    await asyncio.shield(cleanup)
-                except asyncio.CancelledError:
-                    continue
-            await cleanup
+            if not self._preserve_on_cancel:
+                await self._stop_helper()
             raise
         except HelperError as exc:
             if edit:
@@ -154,48 +152,52 @@ class MacBackend:
             raise ComputerError("internal", str(exc), show_in_receipt=True) from exc
 
     async def _request_edit(self, op: str, **args: object) -> dict:
-        request = asyncio.create_task(asyncio.to_thread(self._client.request, op, **args))
-        interrupted = False
+        # Submission is the commit point for caller cancellation, even if the worker is queued.
+        request = asyncio.get_running_loop().run_in_executor(None, partial(self._client.request, op, **args))
+        self._edits.add(request)
         try:
-            while True:
-                try:
-                    return await asyncio.shield(request)
-                except asyncio.CancelledError:
-                    if not interrupted:
-                        interrupted = True
-                        # Use the helper's stop flag, not process termination, so it can report the commit outcome.
-                        try:
-                            self._client.signal(signal.SIGUSR1)
-                        except OSError:
-                            pass
+            await _wait_for_terminal(request)
+            return request.result()
+        except asyncio.CancelledError:
+            # The request future itself was lost, not just its waiter. Stop and drain the transport.
+            await self._stop_helper()
+            raise ComputerError("outcome_unverified", EDIT_OUTCOME_UNVERIFIED) from None
         except (HelperTimeout, HelperProtocolError, OSError, RuntimeError):
             raise ComputerError("outcome_unverified", EDIT_OUTCOME_UNVERIFIED) from None
         finally:
-            if interrupted and not self._preserve_on_cancel:
-                self._cleanup_task = cleanup = asyncio.create_task(self._cleanup())
-                while not cleanup.done():
-                    try:
-                        await asyncio.shield(cleanup)
-                    except asyncio.CancelledError:
-                        continue
-                cleanup.result()
+            self._edits.discard(request)
 
-    async def _cleanup(self) -> None:
+    async def _stop_helper(self) -> None:
+        if self._cleanup_done is not None:
+            await _wait_for_terminal(self._cleanup_done)
+            return
+        loop = asyncio.get_running_loop()
+        self._cleanup_done = done = loop.create_future()
         try:
-            try:
-                if self._spawn is not None:
-                    await self._spawn
-                await asyncio.to_thread(self._client.cancel)
-            except (OSError, RuntimeError, HelperError, HelperTimeout, HelperProtocolError) as exc:
-                _ = exc
-            try:
-                await asyncio.to_thread(self._client.close)
-            except (OSError, RuntimeError) as exc:
-                _ = exc
+            # Do not stop an edit that still has a settlement owner.
+            for request in self._edits.copy():
+                await _wait_for_terminal(request)
+            if self._spawn is not None:
+                await _wait_for_terminal(self._spawn)
+            cleanup = loop.run_in_executor(None, self._close_after_cancel)
+            await _wait_for_terminal(cleanup)
+            cleanup.result()
         finally:
             self._spawn = None
             self._hello = None
             self._kill_switch_available = None
+            self._cleanup_done = None
+            done.set_result(None)
+
+    def _close_after_cancel(self) -> None:
+        try:
+            self._client.cancel()
+        except (OSError, RuntimeError):
+            pass
+        try:
+            self._client.close()
+        except (OSError, RuntimeError):
+            pass
 
     async def screenshot(self, display: int | None = None) -> ScreenFrame:
         args = {} if display is None else {"display": display}

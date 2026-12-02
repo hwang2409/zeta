@@ -17,10 +17,10 @@ from ..registry import ToolRegistry
 from .backend import (
     EDIT_OUTCOME_UNVERIFIED,
     ELEMENT_ACTIONS,
-    MAX_EDIT_BYTES,
-    MAX_EDIT_OPERATIONS,
     KILL_SHORTCUT,
     KILL_SWITCH_WARNING,
+    MAX_EDIT_BYTES,
+    MAX_EDIT_OPERATIONS,
     MAX_WAIT_S,
     Button,
     ComputerBackend,
@@ -804,6 +804,7 @@ def register(registry: ToolRegistry) -> None:
             "edit_text takes a fresh editable element_id and up to 32 literal edits (16 KiB total): "
             "{old, new, occurrence?} replaces exact text (new='' deletes; pass a 1-based occurrence if old repeats), "
             "or {append, require_suffix?} appends. All anchors and suffixes match the same live value before one write. "
+            "Cancellation before dispatch prevents a write; afterward the tool waits for the one helper outcome. "
             "The result is a receipt, not the text. If the write outcome is unverified, observe and read_text before retrying. "
             "Saving requires a separate key action. "
             "For selection-based editing, select_text selects exact existing text (pass occurrence if it repeats): "

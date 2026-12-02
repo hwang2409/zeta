@@ -1406,11 +1406,12 @@ if CommandLine.arguments.contains("--selftest-confinement") {
     catch { print(error); exit(1) }
 }
 installKillSwitch()
-// Also used by the client to stop a cancelled AX edit before its commit point.
-signal(SIGUSR1, SIG_IGN)
-let clientStop = DispatchSource.makeSignalSource(signal: SIGUSR1)
-clientStop.setEventHandler { killed.set() }
-clientStop.resume()
+let confinementStop: DispatchSourceSignal? = evalWindow.enabled ? DispatchSource.makeSignalSource(signal: SIGUSR1) : nil
+if let confinementStop {
+    signal(SIGUSR1, SIG_IGN)
+    confinementStop.setEventHandler { killed.set() }
+    confinementStop.resume()
+}
 
 Thread {
     while let line = readLine(strippingNewline: true) {

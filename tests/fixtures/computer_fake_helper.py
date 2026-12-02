@@ -69,6 +69,20 @@ def main():
                      "changed": True, "timed_out": False})
         elif op in ("move", "click", "mouse_down", "mouse_up", "drag", "type", "key", "scroll"):
             respond({"id": rid, "ok": True})
+        elif op == "ax_action" and req.get("action") == "edit_text":
+            mode = os.getenv("FAKE_COMPUTER_EDIT_REPLY")
+            if mode == "block":
+                sys.stdin.readline()
+            elif mode == "malformed_utf8":
+                sys.stdout.buffer.write(b'{"private-reply":"\xff"}\n')
+                sys.stdout.buffer.flush()
+            elif mode in {"stale", "unverified"}:
+                code, message = ("stale_element", "stale element id") if mode == "stale" else (
+                    "outcome_unverified", "AX edit outcome unverified")
+                respond({"id": rid, "ok": False, "error": {"code": code, "message": message}})
+            else:
+                respond({"id": rid, "ok": True, "changed_operations": 1, "final_chars": 6,
+                         "final_lines": 2, "revision": "a" * 64})
         elif op == "ax_read":
             # element_id picks the reply: a valid text, a non-string, or an oversized string.
             text = {"text": "a\n🙂", "number": 7, "huge": "x" * 262_145}[req.get("element_id")]

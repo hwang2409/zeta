@@ -69,6 +69,13 @@ def batch_action_names(arguments: Mapping[str, object]) -> tuple[str, ...]:
     return tuple(names)
 
 
+def _project_edit(state: Mapping[str, object], projected: ComputerProjection) -> None:
+    if state.get("outcome_unverified") is True:
+        projected["outcome_unverified"] = True
+    elif receipt := edit_receipt(state):
+        projected["edit_receipt"] = receipt
+
+
 def computer_state(
     tool_name: object,
     arguments: object,
@@ -118,10 +125,7 @@ def computer_state(
             and (lines == [0, 0, 0] if chars == 0 else 1 <= lines[0] <= lines[1] <= lines[2] <= chars)):
         projected.update(text_lines=list(lines), text_chars=chars, text_complete=complete)
     if not running and action == "edit_text":
-        if state.get("outcome_unverified") is True:
-            projected["outcome_unverified"] = True
-        elif receipt := edit_receipt(state):
-            projected["edit_receipt"] = receipt
+        _project_edit(state, projected)
     element_id = args.get("element_id")
     if action in (*ELEMENT_ACTIONS, "read_text", "edit_text") and isinstance(element_id, str) and valid_element_id(element_id):
         projected["element_id"] = element_id
