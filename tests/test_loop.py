@@ -734,6 +734,48 @@ async def test_new_session_inbox_notification_is_actionable_provider_input(
 
 
 @pytest.mark.asyncio
+async def test_user_request_includes_one_child_completion_batch_with_instruction(
+    tmp_path: Path,
+) -> None:
+    backend = FakeBackend([ScriptedTurn([TextContent("response")])])
+    store = ConversationStore(tmp_path)
+    loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty())
+    try:
+        completion = store.append_agent_notification(
+            "child-1",
+            child_session_path="/tmp/child-1",
+            description="background work",
+            status="completed",
+            text="done",
+        )
+        await collect(loop.run_turn("next request", origin=MessageOrigin.USER))
+
+        (messages, _), = backend.calls
+        assert any(
+            message.role == MessageRole.USER
+            and TextContent("next request") in message.content
+            for message in messages
+        )
+        (batch,) = [
+            message
+            for message in messages
+            if message.metadata.get("zeta_event") == "agent_notifications"
+        ]
+        assert batch.role == MessageRole.SYSTEM
+        assert batch.metadata["zeta.step_delivery"]["notification_ids"] == [completion.id]
+        (content,) = batch.content
+        assert isinstance(content, TextContent)
+        assert (
+            "For each newly completed or failed child, give a one-line acknowledgement "
+            "or take action before proceeding with the user request, unless the notice "
+            "says no reply is needed."
+        ) in content.text.split("\n", 1)[0]
+    finally:
+        await loop.close()
+        store.close()
+
+
+@pytest.mark.asyncio
 async def test_fake_usage_reports_cache_reads_on_consecutive_turns(tmp_path: Path) -> None:
     backend = FakeBackend(
         [
