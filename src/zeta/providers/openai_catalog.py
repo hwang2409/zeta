@@ -37,9 +37,9 @@ def _positive(value):
     return value
 
 
-def _labels(value, default=()):
+def _labels(value):
     if value is None:
-        return default
+        return ()
     if not isinstance(value, list) or any(
         not isinstance(item, str) or not _LABEL.fullmatch(item) for item in value
     ):
@@ -55,7 +55,9 @@ def _price(value):
     return value
 
 
-def _table(value):
+def _table(value, *, optional=False):
+    if value is None and optional:
+        return {}
     if not isinstance(value, dict):
         raise TypeError
     return value
@@ -63,11 +65,11 @@ def _table(value):
 
 def _metadata(record, *, dialect):
     if dialect == "generic":
-        return OpenAIModelMetadata()
+        return OpenAIModelMetadata(input_modalities=())
     if dialect == "openrouter":
-        architecture = _table(record.get("architecture") or {})
-        pricing = _table(record.get("pricing") or {})
-        top_provider = _table(record.get("top_provider") or {})
+        architecture = _table(record.get("architecture"), optional=True)
+        pricing = _table(record.get("pricing"), optional=True)
+        top_provider = _table(record.get("top_provider"), optional=True)
         record = {
             "context_window": record.get("context_length"),
             "input_modalities": architecture.get("input_modalities"),
@@ -79,7 +81,7 @@ def _metadata(record, *, dialect):
     parameters = _labels(record.get("supported_parameters"))
     return OpenAIModelMetadata(
         context_window=_positive(record.get("context_window")),
-        input_modalities=_labels(record.get("input_modalities"), ("text",)),
+        input_modalities=_labels(record.get("input_modalities")),
         tools="tools" in parameters,
         supported_parameters=parameters,
         max_completion_tokens=_positive(record.get("max_completion_tokens")),
@@ -172,17 +174,16 @@ def refresh_openai_catalog(
         for profile, endpoint in endpoints.items():
             models = _load_profile(home, profile, endpoint, client, now)
             for remote_id, override in endpoint.models.items():
-                model = models.get(remote_id, OpenAIModelMetadata())
+                model = models.get(remote_id, OpenAIModelMetadata(input_modalities=()))
                 models[remote_id] = replace(
                     model,
                     context_window=model.context_window or override.context_window,
-                    input_modalities=(
-                        model.input_modalities if remote_id in models and endpoint.catalog == "openrouter"
-                        else override.input_modalities or model.input_modalities
-                    ),
+                    input_modalities=model.input_modalities or override.input_modalities or (),
                     tools=model.tools or override.tools,
                 )
             for remote_id, model in models.items():
-                result[str(OpenAIModelName(profile, remote_id))] = model
+                result[str(OpenAIModelName(profile, remote_id))] = (
+                    model if model.input_modalities else replace(model, input_modalities=("text",))
+                )
         publish_openai_metadata(result)
     return result

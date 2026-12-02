@@ -525,6 +525,9 @@ def status_toolbar(app: Any, terminal_width: int | None = None) -> list[tuple[st
     )
     transcript = app._viewed_transcript()
     metadata = openai_model_metadata(app.model) if app.provider == "openai" else None
+    context_warning = metadata.warning if metadata else None
+    if context_warning and app._agent_navigation.child_view_active:
+        context_warning = f"main: {context_warning}"
     status = format_status(
         app.provider,
         app.model,
@@ -539,7 +542,7 @@ def status_toolbar(app: Any, terminal_width: int | None = None) -> list[tuple[st
         spinner_frame=app._spinner_frame,
         spinner_active=app._spinner_active,
         model_window=metadata.window if metadata else context_window(app.provider, app.model),
-        context_warning=metadata.warning if metadata else None,
+        context_warning=context_warning,
         vim_state=vim_state_label(app.vim_mode),
         plan_state="PLAN" if app.loop.plan_mode else None,
         background_count=app.loop.tool_registry.background_tasks.running_count,

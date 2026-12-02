@@ -26,7 +26,16 @@ from zeta.models.catalog import (
     provider_for_model,
     publish_openai_metadata,
 )
-from zeta.protocol.types import Message, MessageRole, TextContent
+from zeta.protocol.types import (
+    Message,
+    MessageOrigin,
+    MessageRole,
+    TextContent,
+    ToolCall,
+    ToolResult,
+    ToolUseContent,
+    with_message_origin,
+)
 from zeta.providers.openai_catalog import refresh_openai_catalog
 from zeta.runtime.loop.agent import AgentLoop
 from zeta.server import ZetaServer
@@ -110,7 +119,15 @@ def test_project_can_select_but_not_define_an_endpoint(tmp_path):
 
 
 def test_catalog_cache_and_fallback(tmp_path):
-    endpoints = validate_home_settings((ROUTER + LOCAL).encode(), tmp_path).openai_endpoints
+    overrides = """
+[openai.endpoints.router.models."vendor/nested/model:free"]
+context_window = 16384
+input_modalities = ["text"]
+
+[openai.endpoints.router.models."vendor/unknown"]
+input_modalities = ["text", "image"]
+"""
+    endpoints = validate_home_settings((ROUTER + overrides + LOCAL).encode(), tmp_path).openai_endpoints
     calls = []
     reply = ROUTER_MODELS
 
@@ -133,8 +150,9 @@ def test_catalog_cache_and_fallback(tmp_path):
     router = first[MODEL]
     assert (router.window, router.tools, router.input_modalities) == (32768, True, ("text", "image"))
     assert (router.input_price, router.output_price, router.max_completion_tokens) == ("0.0000000100", "0", 4096)
-    a = first["openai:local/repo/custom"]
-    assert (a.window, a.tools, a.input_modalities) == (16384, True, ("text", "image"))
+    assert first["openai:router/vendor/unknown"].input_modalities == ("text", "image")
+    custom = first["openai:local/repo/custom"]
+    assert (custom.window, custom.tools, custom.input_modalities) == (16384, True, ("text", "image"))
     unknown = first["openai:local/repo/unknown"]
     assert (unknown.window, unknown.tools, unknown.input_modalities) == (8192, False, ("text",))
     assert unknown.warning == "unknown context; using 8,192 tokens"
@@ -156,9 +174,10 @@ def test_catalog_cache_and_fallback(tmp_path):
     for corrupt in ("{broken", json.dumps({**cache, "version": 999})):
         path.write_text(corrupt)
         before = len(calls)
-        assert MODEL not in refresh_openai_catalog(tmp_path, endpoints, transport=transport)
+        fallback = refresh_openai_catalog(tmp_path, endpoints, transport=transport)[MODEL]
         assert len(calls) == before + 1
-        assert context_window("openai", MODEL) == 8192
+        assert fallback.window == 16384 and not fallback.tools and fallback.input_price is None
+        assert context_window("openai", "openai:router/unlisted") == 8192
     reply = ROUTER_MODELS
     assert refresh_openai_catalog(tmp_path, endpoints, transport=transport) == first
     assert json.loads(path.read_text())["version"] == 1
@@ -231,3 +250,34 @@ async def test_catalog_warning_and_window_reach_tui_and_serve(tmp_path, monkeypa
             visible = "\n".join("".join(screen.data_buffer[row][column].char for column in range(120)) for row in range(24))
             assert ("unknown context; using 8,192 tokens" in visible) == (model == unknown)
             assert "(50%)" in visible
+
+
+@pytest.mark.asyncio
+async def test_prepared_openai_budget_controls_eviction_and_admission(tmp_path):
+    from types import SimpleNamespace
+
+    from zeta.core.context import ContextAssembler
+    from zeta.models.catalog import OpenAIModelMetadata
+    from zeta.runtime.backend_state import prepare_backend_state
+
+    publish_openai_metadata({MODEL: OpenAIModelMetadata(context_window=12_000)})
+    backend = MetadataBackend(MODEL)
+    store = ConversationStore(tmp_path / "sessions")
+    try:
+        assembler = ContextAssembler(store, backend=backend)
+        state = prepare_backend_state(SimpleNamespace(context_assembler=assembler), backend)
+        assembler.update_token_budget(state.token_budget)
+        user = with_message_origin(Message(MessageRole.USER, [TextContent("inspect the files")]), MessageOrigin.USER)
+        await store.append_message_async(user)
+        for i in range(10):
+            call = ToolCall(f"call-{i}", "read", {"path": f"file-{i}"})
+            await store.append_message_async(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+            await store.append_message_async(Message(MessageRole.TOOL_RESULT, tool_result=ToolResult(call.id, "word " * 4000)))
+        context = await assembler.assemble_context()
+        admitted = await assembler.admit_request(context.messages, [])
+        assert context.compacted
+        assert any(message.metadata.get("context_evicted") for message in context.messages)
+        assert admitted.estimated_tokens <= admitted.token_budget == 12_000
+        assert not backend.calls
+    finally:
+        store.close()
