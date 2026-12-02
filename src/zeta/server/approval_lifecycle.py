@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Awaitable, Callable, Coroutine, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Any
@@ -666,6 +666,7 @@ class ApprovalLifecycle:
 
     def _cleanup_delegated(self, child_instance_id: str) -> Awaitable[object] | None:
         settlements: list[asyncio.Task[object]] = []
+        starts: list[ApprovalKey] = []
         for key, record in tuple(self._state.records.items()):
             if not isinstance(key, tuple) or not child_instance_in_subtree(
                 key[0], child_instance_id):
@@ -674,6 +675,7 @@ class ApprovalLifecycle:
                 if reserved.phase == "starting":
                     if reserved.settlement is not None:
                         settlements.append(reserved.settlement)
+                        starts.append(key)
                     continue
                 task = self._start_settlement(
                     reserved, self._settle_record(reserved, "abort", "child_cleanup")
@@ -682,7 +684,21 @@ class ApprovalLifecycle:
                 settlements.append(task)
         if not settlements:
             return None
-        return self._task_owner.join(*settlements)
+        return self._join_cleanup(settlements, starts)
+
+    async def _join_cleanup(
+        self, settlements: list[asyncio.Task[object]], starts: list[ApprovalKey]
+    ) -> bool:
+        joined = await self._task_owner.join(*settlements)
+        # a start that ended without finishing handed its record to an owned abort
+        handed = [
+            record.settlement
+            for key in starts
+            if (record := self._state.records.get(key)) is not None
+            and record.settlement is not None
+            and not record.settlement.done()
+        ]
+        return await self._task_owner.join(*handed) and joined if handed else joined
 
     def _reserve(self, record: ApprovalRecord, decision: str) -> ApprovalRecord | None:
         if record.phase == "starting":
@@ -780,35 +796,36 @@ class ApprovalLifecycle:
         if record is not None or not isinstance(core_key, str):
             return record
         record = self._new_record(_ApprovalTarget(core_key, policy.store, core_key))
-        token = record.token
-        generation = record.generation
-        state = record.target.store.approval_state_now(core_key)
-        label = None if state is None else await policy.display_label(state[0])
-        current = self._state.records.get(core_key)
-        if (
-            current is None
-            or current.token != token
-            or generation != self._state.generation
-            or state is None
-            or state[1] is not None
-        ):
-            self._end_record(record)
-            return None
-        record = current
-        if record.disposition != "active":
-            reason = _abort_reason(record.disposition)
-            # the decision lost to this abort either way: the caller sees the
-            # approval as unavailable, and the abort's owner reports its failure
-            await self._task_owner.join(
-                self._install_abort(self._reserve_record(record, reason), reason)
-            )
-            return None
-        request = policy.request_from_store(core_key, state[0], label=label)
-        record = self._change(record, request=request)
-        record = self._mark_pending(record)
-        record = self._change(record, published=True)
-        self.observe(request)
-        return record
+        with self._owned_start(record):
+            token = record.token
+            generation = record.generation
+            state = record.target.store.approval_state_now(core_key)
+            label = None if state is None else await policy.display_label(state[0])
+            current = self._state.records.get(core_key)
+            if (
+                current is None
+                or current.token != token
+                or generation != self._state.generation
+                or state is None
+                or state[1] is not None
+            ):
+                self._end_record(record)
+                return None
+            record = current
+            if record.disposition != "active":
+                reason = _abort_reason(record.disposition)
+                # the decision lost to this abort either way: the caller sees the
+                # approval as unavailable, and the abort's owner reports its failure
+                await self._task_owner.join(
+                    self._install_abort(self._reserve_record(record, reason), reason)
+                )
+                return None
+            request = policy.request_from_store(core_key, state[0], label=label)
+            record = self._change(record, request=request)
+            record = self._mark_pending(record)
+            record = self._change(record, published=True)
+            self.observe(request)
+            return record
 
     async def _settle_record(
         self,
@@ -1203,7 +1220,7 @@ class ApprovalLifecycle:
         generation = record.generation
         target = record.target
 
-        try:
+        with self._owned_start(record):
             durable_state = target.store.approval_state_now(
                 target.store_request_id
             )
@@ -1226,11 +1243,6 @@ class ApprovalLifecycle:
                 session_id,
                 wire_event,
             )
-        except asyncio.CancelledError:
-            # a cancelled caller must not strand a starting record and its gate:
-            # the abort settles it in an owned task and ends it there
-            self._abort_start(key, token)
-            raise
 
     async def _complete_approval_start(
         self,
@@ -1270,7 +1282,7 @@ class ApprovalLifecycle:
                     {"event": "approval_request", **payload}
                 )
             except OSError:
-                if (settlement := self._abort_start(target.key, token)) is not None:
+                if (settlement := self._end_start(target.key, token)) is not None:
                     await self._task_owner.join(settlement)
                 return
             record = self._change(record, history_published=True)
@@ -1285,7 +1297,10 @@ class ApprovalLifecycle:
         if record.disposition == "external":
             resolution = target.store.approval_resolution_now(target.store_request_id)
             if resolution is not None:
-                await asyncio.shield(self._finish_record(record, resolution))
+                # an owned finish: a cancelled start leaves it to end the record
+                finish = self._start_settlement(record, self._finish_record(record, resolution))
+                self._change(record, settlement=finish)
+                await self._task_owner.join(finish)
             else:
                 self._end_record(record)
             return
@@ -1306,17 +1321,37 @@ class ApprovalLifecycle:
         self._change(record, settlement=None, published=True)
         self._admit(wire_event, session_id, **payload)
 
-    def _abort_start(self, key: ApprovalKey, token: int) -> asyncio.Task[object] | None:
-        """Settle a start that cannot finish with an owned abort, which ends its record."""
+    @contextlib.contextmanager
+    def _owned_start(self, record: ApprovalRecord) -> Iterator[None]:
+        """Own a starting record for the coroutine that builds it.
+
+        The builder hands the record off by marking it pending, reserving it for
+        a settlement, or ending it. Any other exit (a return, an error, or a
+        cancel at any await) ends it here, so no gate stays open on a record
+        that nobody will finish.
+        """
+        try:
+            yield
+        finally:
+            self._end_start(record.target.key, record.token)
+
+    def _end_start(self, key: ApprovalKey, token: int) -> asyncio.Task[object] | None:
+        """End a start that cannot finish; return the owned abort that ends it, if any."""
         current = self._state.records.get(key)
         if (
             current is None
             or current.token != token
             or current.phase != "starting"
-            # an external end already publishing ends the record itself
-            or current.publication_owner is not None
+            # the builder handed the record to an owned settlement, which ends it
+            or current.settlement not in {None, asyncio.current_task()}
         ):
             return None
+        if current.disposition == "active" and isinstance(key, str):
+            # no abort waits: the durable request stays pending, and a later
+            # decision or abort rebuilds the record from it
+            self._end_record(current)
+            return None
+        # a delegated record cannot be rebuilt, and a reserved abort waits on it
         reason = _abort_reason(current.disposition)
         return self._install_abort(self._reserve_record(current, reason), reason)
 

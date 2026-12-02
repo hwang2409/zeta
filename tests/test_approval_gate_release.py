@@ -37,12 +37,14 @@ from zeta.server import ZetaServer
 from zeta.server.approval_lifecycle import (
     ApprovalLifecycle,
     Close,
+    Decide,
     ExternalEnd,
     Replace,
     Start,
+    Terminate,
 )
 from zeta.server.connections import Admission
-from zeta.server.protocol import EventDescriptor, ProtocolError
+from zeta.server.protocol import ApprovalDecision, EventDescriptor, ProtocolError
 
 CALL = ToolCall("call-1", "read", {"path": "input"})
 CHILD = "session:1"
@@ -331,3 +333,173 @@ async def test_a_failed_gate_reaches_the_client_without_store_text(
         assert ended["tool_result"]["content"] == "approval failed: approval persistence failed", ended
     finally:
         await close_serve(server, writer)
+
+
+# every record builder x every await it can be cancelled at: (builder, where the
+# builder is held when cancelled, what reserved the record first, the durable end)
+_BUILDER_ROWS = [
+    ("start", "label", None, None),
+    ("start", "label", "abort", ("abort", "turn_canceled")),
+    ("start", "write", "abort", ("abort", "turn_canceled")),
+    ("delegated_start", "label", None, ("abort", "turn_canceled")),
+    ("delegated_start", "history", None, ("abort", "turn_canceled")),
+    ("delegated_start", "history", "cleanup", ("abort", "child_cleanup")),
+    # the external end is publishing: it ends the record, and no abort writes
+    ("delegated_start", "publishing", "external", ("deny", None)),
+    ("decide", "label", None, None),
+    ("decide", "label", "abort", ("abort", "turn_canceled")),
+    ("decide", "write", "abort", ("abort", "turn_canceled")),
+    # a recovered abort runs in an owned task: a settlement drain cancels it
+    ("recovered_abort", "label", None, None),
+    ("recovered_abort", "label", "terminate", ("abort", "turn_canceled")),
+    ("recovered_abort", "write", None, ("abort", "turn_canceled")),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("builder", "held", "reserve", "durable"), _BUILDER_ROWS)
+async def test_a_cancelled_record_builder_ends_its_record(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    builder: str,
+    held: str,
+    reserve: str | None,
+    durable: tuple[str, str | None] | None,
+) -> None:
+    """A builder cancelled before it hands its starting record off still ends it.
+
+    An active root record ends with its durable request still pending, so a
+    later decision rebuilds it; any other record ends through an owned abort.
+    Either way the gate opens, and the next abort does not hang.
+    """
+    store = ConversationStore(tmp_path / "store")
+    store.append_message_with_approval_requests(
+        Message(MessageRole.ASSISTANT, [ToolUseContent(CALL)]), [(CALL.id, CALL)]
+    )
+    parent = ConversationStore(tmp_path / "parent")
+    policy = ApprovalPolicy(store=store)
+    child = CHILD if builder == "delegated_start" else None
+    key = CALL.id if child is None else (child, CALL.id)
+    # a reserve or external end arrives while the builder is in its label; a row
+    # held later then releases the label and holds the history or durable write
+    label_entered, label_release = asyncio.Event(), asyncio.Event()
+    entered, release = asyncio.Event(), asyncio.Event()
+    holds_label = reserve not in {None, "cleanup"} or held == "label"
+    writes: list[str] = []
+    resolve = ConversationStore.resolve_approval_async
+    append = parent.append_approval_history_async
+
+    async def label(_call: ToolCall) -> str:
+        if holds_label:
+            label_entered.set()
+            await await_or_fail(label_release.wait(), what="release the held label")
+        return "label"
+
+    async def hold() -> None:
+        entered.set()
+        await await_or_fail(release.wait(), what="release the held builder")
+
+    async def history(payload: dict[str, object]) -> None:
+        if (held, payload["event"]) in {
+            ("history", "approval_request"), ("publishing", "approval_end"),
+        }:
+            await hold()
+        await append(payload)
+
+    async def write(target, request_id, decision, **kwargs):
+        writes.append(decision)
+        if held == "write":
+            await hold()
+        return await resolve(target, request_id, decision, **kwargs)
+
+    async def offload(job: Callable[[], object]) -> object:
+        return job()
+
+    policy.bind_label_resolver(label)
+    # test-contract: durability hold the parent's delegated history writes.
+    monkeypatch.setattr(parent, "append_approval_history_async", history)
+    approvals = ApprovalLifecycle(
+        admit=lambda *_args, **_kwargs: Admission("admitted"),
+        request_turn_failure=lambda: None,
+        policy=lambda: policy,
+        session_id=lambda: "session",
+        parent_store=lambda: parent,
+        offload=offload,
+        is_closing=lambda: False,
+    )
+    built = waiter = cleanup = None
+    try:
+        if child is not None:
+            approvals.register_delegated(ApprovalRequest(CALL.id, CALL), store, child)
+        if builder in {"start", "delegated_start"}:
+            built = asyncio.ensure_future(approvals.transition(_start(child)))
+        elif builder == "decide":
+            built = asyncio.ensure_future(approvals.transition(
+                Decide(ApprovalDecision.APPROVE, CALL.id, "once", lambda _future: None)
+            ))
+        else:
+            built = asyncio.ensure_future(approvals.request_approval_abort(CALL.id))
+        if holds_label:
+            await await_or_fail(label_entered.wait(), what="hold the label")
+        if reserve == "external":
+            store.resolve_approval(CALL.id, "deny")
+            await await_or_fail(
+                approvals.transition(ExternalEnd(key, "session", {}, False)),
+                what="the external end",
+            )
+        # test-contract: durability count and hold the durable writes.
+        monkeypatch.setattr(ConversationStore, "resolve_approval_async", write)
+        if reserve == "abort":
+            waiter = asyncio.ensure_future(approvals.request_approval_abort(
+                CALL.id, child_instance_id=child))
+        elif reserve == "cleanup":
+            await await_or_fail(entered.wait(), what="hold the history write")
+            cleanup = asyncio.ensure_future(approvals.cleanup_delegated(CHILD))
+        if held != "label":
+            label_release.set()
+            await await_or_fail(entered.wait(), what="hold the builder")
+        await asyncio.sleep(0)
+        if reserve == "terminate":
+            # the turn abort's settlement drain cancels the held recovered abort
+            await await_or_fail(
+                approvals.transition(Terminate(False, True, "turn_canceled")),
+                what="terminate",
+            )
+        elif builder == "recovered_abort":
+            await approvals.wait_for_approval_settlement(0.01)
+        else:
+            built.cancel()
+        await await_or_fail(asyncio.wait((built,)), what="end the builder")
+        if cleanup is not None:
+            await await_or_fail(cleanup, what="the child cleanup")
+            # cleanup returns after the abort its cancelled start handed off wrote
+            assert store.approval_state_now(CALL.id)[1] == "abort"
+        label_release.set()
+        release.set()
+        if waiter is not None:
+            resolution = await await_or_fail(waiter, what="the reserved abort")
+            assert resolution is not None and resolution["decision"] == "abort", resolution
+        await await_or_fail(approvals.wait_for_approval_settlement(), what="settle")
+
+        assert key not in approvals.state.records, "the builder left its record"
+        resolution = store.approval_resolution_now(CALL.id)
+        ended = None if resolution is None else (
+            resolution["decision"], resolution.get("reason"))
+        assert ended == durable, ended
+        if reserve == "external":
+            assert writes == [], "an abort wrote under the publishing external end"
+        # the next abort finds no stranded starting record
+        await await_or_fail(
+            approvals.request_approval_abort(CALL.id, child_instance_id=child),
+            what="the next abort",
+        )
+        await await_or_fail(approvals.wait_for_approval_settlement(), what="settle again")
+        assert not approvals._settlement_tasks, "a settlement outlived its record"
+    finally:
+        label_release.set()
+        release.set()
+        if built is not None:
+            await await_or_fail(asyncio.gather(built, return_exceptions=True), what="end")
+        await await_or_fail(approvals.wait_for_approval_settlement(), what="clean up")
+        store.close()
+        parent.close()
