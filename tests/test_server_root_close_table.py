@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import json
 import logging
 import sys
@@ -23,7 +24,8 @@ from tests.test_server import _connect, _request
 from zeta.accounts import AccountError
 from zeta.accounts.home import AccountHomes
 from zeta.core.abort import AbortSignal
-from zeta.mcp import StdioMCPClient
+from zeta.mcp import MCPMount, MCPServerConfig, StdioMCPClient
+from zeta.mcp import mount as mcp_mount
 from zeta.oauth import OAuthTokens
 from zeta.protocol.types import StreamEvent, StreamEventType
 from zeta.server import ZetaServer
@@ -368,43 +370,74 @@ async def test_root_close_joins_nested_owners(
     assert observed == expected
 
 
-# Nested close owners on the same CloseOnce rule: owner type, its close body, its report.
+# Nested close owners on the same CloseOnce rule: a factory, its close body seam, its report.
 NESTED = {
-    "account-homes": (AccountHomes, "_close", "account homes close failed"),
-    "web-clients": (SessionWebClients, "_close_clients", "web clients close failed"),
+    "account-homes": (AccountHomes, AccountHomes, "_close", "account homes close failed"),
+    "web-clients": (SessionWebClients, SessionWebClients, "_close_clients", "web clients close failed"),
+    "mcp-stdio-client": (
+        lambda: StdioMCPClient(MCPServerConfig("nested", "stdio", sys.executable, ("-c", ""))),
+        StdioMCPClient, "_dispose_client", "MCP stdio client close failed",
+    ),
+    "mcp-mount": (lambda: MCPMount(()), mcp_mount, "_close_actors", "MCP mount close failed"),
 }
+# Waiters at the close failure: every one cancelled (nobody else reports it), or one live.
+WAITERS = {"all-cancelled": (["cancelled", "cancelled"], 1), "one-live": (["cancelled", "raised"], 0)}
 
 
+@pytest.mark.parametrize("waiters", WAITERS, ids=list(WAITERS))
 @pytest.mark.parametrize("row", NESTED, ids=list(NESTED))
 @pytest.mark.asyncio
 async def test_nested_close_reports_a_failure_no_waiter_received_once(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, row: str
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, row: str, waiters: str
 ) -> None:
-    owner_type, body, message = NESTED[row]
+    factory, target, body, message = NESTED[row]
+    expected_outcomes, expected_reports = WAITERS[waiters]
     entered, release = asyncio.Event(), asyncio.Event()
     error = RuntimeError("nested close failed")
+    loop = asyncio.get_running_loop()
+    unretrieved: list[dict[str, Any]] = []
+    previous_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: unretrieved.append(context))
 
     async def failing(*_args: object) -> None:
         entered.set()
         await await_or_fail(release.wait(), what="release the failing close body")
         raise error
 
-    # test-contract: seam fail the owner's close body once every waiter is cancelled.
-    monkeypatch.setattr(owner_type, body, failing)
+    async def outcome(task: asyncio.Task[None]) -> str:
+        try:
+            await await_or_fail(task, what="close waiter")
+        except asyncio.CancelledError:
+            return "cancelled"
+        except RuntimeError as exc:
+            assert exc is error
+            return "raised"
+        return "returned"
+
+    # test-contract: seam fail the owner's close body while the waiters wait.
+    monkeypatch.setattr(target, body, failing)
     caplog.set_level(logging.ERROR)
-    owner = owner_type()
-    waiters = [asyncio.create_task(owner.close()) for _ in range(2)]
-    await await_or_fail(entered.wait(), what="close body entered")
-    closer = owner._close_task
-    assert closer is not None
-    for waiter in waiters:
-        waiter.cancel()
-    outcomes = [await outcome(waiter) for waiter in waiters]
-    release.set()
-    async with asyncio.timeout(10):
-        # test-contract: seam nobody waits, so the close has no public end signal.
-        while not closer.done():
-            await asyncio.sleep(0)
-    await asyncio.sleep(0)  # the task's done callbacks run before this resumes
+    try:
+        owner = factory()
+        tasks = [asyncio.create_task(owner.close()) for _ in range(2)]
+        await await_or_fail(entered.wait(), what="close body entered")
+        closer = owner._close_task
+        assert closer is not None
+        cancelled = tasks if waiters == "all-cancelled" else tasks[:1]
+        for task in cancelled:
+            task.cancel()
+        outcomes = [await outcome(task) for task in cancelled]
+        release.set()
+        outcomes += [await outcome(task) for task in tasks[len(cancelled):]]
+        async with asyncio.timeout(10):
+            # test-contract: seam nobody may wait, so the close has no public end signal.
+            while not closer.done():
+                await asyncio.sleep(0)
+        await asyncio.sleep(0)  # the task's done callbacks run before this resumes
+        del closer, owner, tasks
+        gc.collect()
+    finally:
+        loop.set_exception_handler(previous_handler)
     reports = [r.getMessage() for r in caplog.records if r.exc_info and r.exc_info[1] is error]
-    assert (outcomes, reports) == (["cancelled", "cancelled"], [message])
+    assert (outcomes, reports) == (expected_outcomes, [message] * expected_reports)
+    assert unretrieved == [], "a close failure reached no owner (never retrieved)"

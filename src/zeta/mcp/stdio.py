@@ -14,6 +14,7 @@ from typing import Literal
 from ..core.abort import AbortSignal
 from ..core.process_env import subprocess_env
 from ..protocol.types import StructuredToolResult
+from ..runtime.cleanup import CloseOnce
 from ..tools._shared.background_spawn import _kill_and_reap as _reap_process_group
 from ..tools._spill import SpillStore
 from .blocking_io import mcp_blocking_io
@@ -163,6 +164,10 @@ def _observe_failure(future: asyncio.Future[object]) -> None:
         future.exception()
 
 
+def _report_close_failure(error: BaseException) -> None:
+    logger.error("MCP stdio client close failed", exc_info=(type(error), error, error.__traceback__))
+
+
 def _log_disposal_failure(task: asyncio.Task[None]) -> None:
     if not task.cancelled() and (error := task.exception()) is not None:
         logger.warning("MCP stdio spill disposal failed", exc_info=error)
@@ -214,7 +219,7 @@ class StdioMCPClient(MCPClient):
         self._next_id = 0
         self._pending: dict[int, _PendingCall] = {}
         self._reader_error: BaseException | None = None
-        self._close_task: asyncio.Task[None] | None = None
+        self._close_task: CloseOnce | None = None
         self._spawn_lock = asyncio.Lock()
         self._failure_sink: Callable[[str], None] | None = None
         self._notification_sink: Callable[[str], None] | None = None
@@ -422,9 +427,8 @@ class StdioMCPClient(MCPClient):
 
     async def close(self) -> None:
         if self._close_task is None:
-            self._close_task = asyncio.create_task(self._dispose_client())
-            self._close_task.add_done_callback(_observe_failure)
-        await asyncio.shield(self._close_task)
+            self._close_task = CloseOnce(self._dispose_client(), _report_close_failure)
+        await self._close_task.wait(finish_before_cancel=False)
 
     async def _dispose_client(self) -> None:
         # A close racing spawn cannot miss the process that spawn hands over.
