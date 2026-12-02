@@ -29,6 +29,7 @@ from ..protocol.types import (
 from . import event_contract
 from .handlers import validation
 from .protocol import ErrorDescriptor, ProtocolError
+from .session_replay import image_echo_handles
 from .session_replay.rows import RowFacts
 
 logger = logging.getLogger(__name__)
@@ -204,7 +205,7 @@ class DeliveryRequests:
         message = prepared.message
         text = params.get("text", "")
         assert isinstance(text, str)
-        if delivery_id is None:
+        if delivery_id is None and not image_echo_handles(features):
             try:
                 await control.user_message(text, "send", features, prepared.attachments)
             except asyncio.CancelledError:
@@ -217,22 +218,37 @@ class DeliveryRequests:
             )
             return {"accepted": True, "session_id": runtime.session_id}
 
-        tagged = tag_client_delivery(message, delivery_id, prepared.payload_digest)
+        if delivery_id is not None:
+            message = tag_client_delivery(message, delivery_id, prepared.payload_digest)
         outcome: dict[str, object] = {
             "accepted": True,
             "session_id": runtime.session_id,
         }
+        store = runtime.opened.store
+        attachment_row: tuple[int, str] | None = None
+
+        def capture_attachment_row() -> None:
+            nonlocal attachment_row
+            # The message is the last row of this commit, including when tagged.
+            row_id = store.active_branch_head_id()
+            assert row_id is not None
+            attachment_row = (store.active_branch_head_sequence(), row_id)
+
         canceled_after_commit = False
         try:
-            await runtime.opened.store.append_client_delivery_async(
-                delivery_id,
-                "send",
-                "delivered",
-                outcome,
-                message=tagged,
-            )
+            if delivery_id is None:
+                await store.append_message_async(message, on_persisted=capture_attachment_row)
+            else:
+                await store.append_client_delivery_async(
+                    delivery_id,
+                    "send",
+                    "delivered",
+                    outcome,
+                    message=message,
+                    on_persisted=capture_attachment_row,
+                )
         except asyncio.CancelledError:
-            if runtime.opened.store.client_delivery(delivery_id) is None:
+            if attachment_row is None:
                 await asyncio.to_thread(
                     send_images.cleanup_image_delivery, runtime, prepared
                 )
@@ -246,10 +262,11 @@ class DeliveryRequests:
                 features,
                 prepared.attachments,
                 delivery_id=delivery_id,
+                attachment_row=attachment_row,
             ),
             lambda: control.start_turn(
                 text,
-                tagged,
+                message,
                 persist_user_message=False,
                 allow_assistant_reset="assistant_reset" in features,
             ),

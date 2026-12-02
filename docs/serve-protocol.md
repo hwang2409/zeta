@@ -2281,9 +2281,12 @@ when it accepts `send`, `steer`, or `send_images`, before the acknowledgement.
 It carries `text` (the user text, bounded to 262,144 UTF-8 bytes), `mode`
 (`"send"` or `"steer"`; `send_images` uses `"send"`), and `attachments`, an
 array of `{name, mime_type, size}` objects (empty for text-only messages; no
-image data). Observers and reconnecting clients use it to rebuild the
-transcript. When `user_message_delivery_id`, `delivery_id`, and
-`user_message_event` are all negotiated, an accepted `send`, `steer`, or
+image data). With `session_history_fidelity` and `content_read`, each attachment
+instead has the same `{type: "attachment", name, size, handle}` shape and
+`content_read` handle as the matching committed history attachment. Observers
+and reconnecting clients use the echo to rebuild the transcript. When
+`user_message_delivery_id`, `delivery_id`, and `user_message_event` are all
+negotiated, an accepted `send`, `steer`, or
 `send_images` that carried a delivery ID also has `delivery_id`; `send_images`
 also requires `send_images_delivery_id`. The field is omitted for requests
 without an ID. The same opt-in field appears on matching user rows from
