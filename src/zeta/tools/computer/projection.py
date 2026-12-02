@@ -12,6 +12,8 @@ from .backend import (
     MAX_READ_TEXT_BYTES,
     MAX_SETTLE_SAMPLES,
     MAX_WAIT_S,
+    EditReceipt,
+    edit_receipt,
 )
 from .observation import MAX_AX_NODES, valid_element_id
 
@@ -48,6 +50,8 @@ class ComputerProjection(TypedDict):
     settle: NotRequired[SettleProjection]
     settle_unavailable: NotRequired[bool]
     value_differs: NotRequired[bool]
+    edit_receipt: NotRequired[EditReceipt]
+    outcome_unverified: NotRequired[bool]
 
 
 def _optional_text(value: object, limit: int) -> str | None:
@@ -63,6 +67,13 @@ def batch_action_names(arguments: Mapping[str, object]) -> tuple[str, ...]:
         action = member.get("action") if isinstance(member, Mapping) else None
         names.append(action if isinstance(action, str) and action in BATCH_ACTIONS else "invalid")
     return tuple(names)
+
+
+def _project_edit(state: Mapping[str, object], projected: ComputerProjection) -> None:
+    if state.get("outcome_unverified") is True:
+        projected["outcome_unverified"] = True
+    elif receipt := edit_receipt(state):
+        projected["edit_receipt"] = receipt
 
 
 def computer_state(
@@ -113,8 +124,10 @@ def computer_state(
             and type(chars) is int and 0 <= chars <= MAX_READ_TEXT_BYTES
             and (lines == [0, 0, 0] if chars == 0 else 1 <= lines[0] <= lines[1] <= lines[2] <= chars)):
         projected.update(text_lines=list(lines), text_chars=chars, text_complete=complete)
+    if not running and action == "edit_text":
+        _project_edit(state, projected)
     element_id = args.get("element_id")
-    if action in (*ELEMENT_ACTIONS, "read_text") and isinstance(element_id, str) and valid_element_id(element_id):
+    if action in (*ELEMENT_ACTIONS, "read_text", "edit_text") and isinstance(element_id, str) and valid_element_id(element_id):
         projected["element_id"] = element_id
     if action == "batch":
         total = state.get("batch_total") if not running else None

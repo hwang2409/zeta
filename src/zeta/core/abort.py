@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True, slots=True, init=False)
 class AbortSignal:
-    """Immutable token for one abort generation."""
+    """Token with immutable abort identity and execution-local delivery state."""
 
     _registry: AbortGenerationRegistry
     generation: int
+    terminal_delivery_required: bool = field(init=False, compare=False, repr=False)
 
     def __init__(
         self,
@@ -25,6 +26,10 @@ class AbortSignal:
             raise ValueError("abort signal requires a generation")
         object.__setattr__(self, "_registry", registry)
         object.__setattr__(self, "generation", generation)
+        object.__setattr__(self, "terminal_delivery_required", False)
+
+    def require_terminal_delivery(self) -> None:
+        object.__setattr__(self, "terminal_delivery_required", True)
 
     def abort(self) -> None:
         self._registry.abort(self.generation)

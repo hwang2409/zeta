@@ -2107,6 +2107,17 @@ total]` line numbers of the returned window; `[0, 0, 0]` for empty text),
 projections, and durable history stores it as `Desktop text omitted.` unless
 `computer.persist_screenshots` is on.
 
+A verified `computer` `edit_text` call exposes `computer.edit_receipt` on
+`tool_end` and fidelity history: `changed_operations`, `final_chars`,
+`final_lines`, and `revision` (a lowercase SHA-256 of the exact UTF-8 readback).
+The execution projections omit the edit literals and document text. Counts use
+Unicode scalars and LF line breaks, as in `read_text`. Cancellation before
+Python dispatches the helper request prevents a write. After dispatch, caller
+cancellation waits for that request; it does not stop, retry, or roll back the
+write. If the result cannot be verified, `computer.outcome_unverified: true`
+replaces the receipt and the call is an error. Observe and read the live value
+before retrying.
+
 For `computer(batch)`, `computer.batch_total` is the requested member count
 (2–5). On `tool_end` and in fidelity history, `batch_completed` counts the
 members that completed, even when the final screenshot was withheld. When a

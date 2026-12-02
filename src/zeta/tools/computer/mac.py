@@ -19,21 +19,27 @@ import os
 import sys
 import time
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Lock
 
 from ...config.settings import ComputerUseConfig
+from ...core.abort import AbortSignal
 from .backend import (
     AUTOMATIC_SETTLE_S,
+    EDIT_OUTCOME_UNVERIFIED,
     MAX_READ_TEXT_BYTES,
     MAX_SETTLE_SAMPLES,
     AccessibilitySnapshot,
     Button,
     ComputerError,
+    EditReceipt,
     ElementAction,
     Modifiers,
     ScreenFrame,
     ScreenState,
     SettleOutcome,
+    edit_receipt,
 )
 from .helper_client import HelperClient, HelperError, HelperProtocolError, HelperTimeout
 
@@ -74,6 +80,15 @@ def _missing_grants(reply: dict) -> list[str]:
     return [name for key, name in grants.items() if not reply[key]]
 
 
+async def _wait_for_terminal(work: asyncio.Future) -> None:
+    # Unlike awaiting the future itself, this wait neither cancels it nor raises its exception.
+    while not work.done():
+        try:
+            await asyncio.wait({work})
+        except asyncio.CancelledError:
+            continue
+
+
 class MacBackend:
     """Implements :class:`ComputerBackend` by talking to the Swift helper."""
 
@@ -85,58 +100,73 @@ class MacBackend:
         self._hello: dict | None = None
         self._kill_switch_available: bool | None = None
         self._start_lock = asyncio.Lock()
-        self._cleanup_task: asyncio.Task[None] | None = None
+        self._cleanup_done: asyncio.Future[None] | None = None
+        self._edit_lock = asyncio.Lock()
+        self._lifecycle = Lock()
+        self._generation = 0
+        self._edit_worker: ThreadPoolExecutor | None = None
 
     async def _preflight(self) -> dict:
         async with self._start_lock:
-            if self._cleanup_task is not None and not self._cleanup_task.done():
-                await asyncio.shield(self._cleanup_task)
-            if self._hello is None:
-                if self._spawn is None:
-                    self._spawn = asyncio.create_task(asyncio.to_thread(self._client.start))
-                await asyncio.shield(self._spawn)
-                reply = await asyncio.to_thread(self._client.request, "hello")
-                missing = _missing_grants(reply)
-                self._kill_switch_available = reply.get("kill_switch") is True
-                if missing:
-                    settings = "; ".join(f"System Settings > Privacy & Security > {name}" for name in missing)
-                    raise ComputerError(
-                        "not_permitted",
-                        f"Grant {', '.join(missing)} to {self._binary} in {settings}. "
-                        "A rebuilt helper may need you to re-toggle its grant. "
-                        "If macOS attributes the helper to its launcher, grant it to the launcher instead.",
-                        show_in_receipt=True,
-                    )
-                self._hello = reply
-            return self._hello
+            if self._cleanup_done is not None and not self._cleanup_done.done():
+                await asyncio.shield(self._cleanup_done)
+            if (hello := self._hello) is not None:
+                return hello
+            if self._spawn is None:
+                self._spawn = asyncio.create_task(asyncio.to_thread(self._start_helper, self._generation))
+            spawn = self._spawn
+            await asyncio.shield(spawn)
+            reply = await asyncio.to_thread(self._client.request, "hello")
+            self._record_hello(spawn, reply)
+            return reply
+
+    def _record_hello(self, spawn: asyncio.Task[None], reply: dict) -> None:
+        if not self._lifecycle.acquire(blocking=False):
+            raise ComputerError("stale_element", "helper changing; observe again")
+        try:
+            if self._spawn is not spawn:
+                raise ComputerError("stale_element", "helper changed; observe again")
+            missing = _missing_grants(reply)
+            self._kill_switch_available = reply.get("kill_switch") is True
+            if missing:
+                settings = "; ".join(f"System Settings > Privacy & Security > {name}" for name in missing)
+                raise ComputerError(
+                    "not_permitted",
+                    f"Grant {', '.join(missing)} to {self._binary} in {settings}. "
+                    "A rebuilt helper may need you to re-toggle its grant. "
+                    "If macOS attributes the helper to its launcher, grant it to the launcher instead.",
+                    show_in_receipt=True,
+                )
+            self._hello = reply
+        finally:
+            self._lifecycle.release()
+
+    def _start_helper(self, generation: int) -> None:
+        with self._lifecycle:
+            if generation != self._generation:
+                raise ComputerError("stale_element", "helper changed; observe again")
+            self._client.start()
 
     @property
     def kill_switch_available(self) -> bool | None:
         return self._kill_switch_available
 
-    async def _call(self, op: str, **args: object) -> dict:
+    async def _call(self, op: str, *, abort_signal: AbortSignal | None = None, **args: object) -> dict:
+        edit = op == "ax_action" and args.get("action") == "edit_text"
         try:
             hello = await self._preflight()
             if op == "hello":
                 return hello
+            if edit:
+                return await self._request_edit(hello, abort_signal, **args)
             return await asyncio.to_thread(self._client.request, op, **args)
         except asyncio.CancelledError:
-            if self._preserve_on_cancel:
-                raise
-            cleanup = self._cleanup_task
-            if cleanup is None or cleanup.done():
-                cleanup = asyncio.create_task(self._cleanup())
-                self._cleanup_task = cleanup
-            # Cleanup is owned by one task. Repeated cancellation may interrupt
-            # the wait, but never the cancel/close/reset sequence itself.
-            while not cleanup.done():
-                try:
-                    await asyncio.shield(cleanup)
-                except asyncio.CancelledError:
-                    continue
-            await cleanup
+            if not edit and not self._preserve_on_cancel:
+                await self._stop_helper()
             raise
         except HelperError as exc:
+            if edit:
+                raise ComputerError(exc.code, exc.message) from None
             raise ComputerError(
                 exc.code, exc.with_stderr(exc.message), show_in_receipt=bool(exc.stderr_tail),
                 completed=op == "ax_action" and exc.completed,
@@ -144,19 +174,68 @@ class MacBackend:
         except (HelperTimeout, HelperProtocolError, OSError) as exc:
             raise ComputerError("internal", str(exc), show_in_receipt=True) from exc
 
-    async def _cleanup(self) -> None:
+    async def _request_edit(
+        self, hello: dict, abort_signal: AbortSignal | None, **args: object,
+    ) -> dict:
+        if not self._lifecycle.acquire(blocking=False):
+            raise ComputerError("stale_element", "helper changing; observe again")
         try:
-            try:
-                if self._spawn is not None:
-                    await self._spawn
-                await asyncio.to_thread(self._client.cancel)
-            except (OSError, RuntimeError, HelperError, HelperTimeout, HelperProtocolError) as exc:
-                _ = exc
-            try:
-                await asyncio.to_thread(self._client.close)
-            except (OSError, RuntimeError) as exc:
-                _ = exc
+            if hello is not self._hello:
+                raise ComputerError("stale_element", "helper changed; observe again")
+            generation = self._generation
+            if self._edit_worker is None:
+                self._edit_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="zeta-ax-edit")
+            if abort_signal is not None and abort_signal.is_set():
+                raise asyncio.CancelledError
+            # Submission commits the request, not the cancellable asyncio wrapper.
+            worker = self._edit_worker.submit(self._client.request, "ax_action", **args)
+            if abort_signal is not None:
+                abort_signal.require_terminal_delivery()
         finally:
+            self._lifecycle.release()
+        request = asyncio.wrap_future(worker)
+        try:
+            await _wait_for_terminal(request)
+            reply = request.result()
+            edits = args.get("edits")
+            if isinstance(edits, list) and (receipt := edit_receipt(reply, len(edits))):
+                return receipt
+        except (asyncio.CancelledError, HelperTimeout, HelperProtocolError, OSError, RuntimeError):
+            pass
+        await self._stop_helper(generation)
+        raise ComputerError("outcome_unverified", EDIT_OUTCOME_UNVERIFIED)
+
+    async def _stop_helper(self, generation: int | None = None) -> None:
+        if self._cleanup_done is not None:
+            await _wait_for_terminal(self._cleanup_done)
+            return
+        loop = asyncio.get_running_loop()
+        self._cleanup_done = done = loop.create_future()
+        try:
+            cleanup = loop.run_in_executor(None, self._retire_helper, self._generation if generation is None else generation)
+            await _wait_for_terminal(cleanup)
+            cleanup.result()
+        finally:
+            self._cleanup_done = None
+            done.set_result(None)
+
+    def _retire_helper(self, generation: int) -> None:
+        with self._lifecycle:
+            if generation != self._generation:
+                return
+            # Joining the worker also covers edits held before the client's request lock.
+            if self._edit_worker is not None:
+                self._edit_worker.shutdown()
+                self._edit_worker = None
+            try:
+                self._client.cancel()
+            except (OSError, RuntimeError):
+                pass
+            try:
+                self._client.close()
+            except (OSError, RuntimeError):
+                pass
+            self._generation += 1
             self._spawn = None
             self._hello = None
             self._kill_switch_available = None
@@ -212,6 +291,16 @@ class MacBackend:
         )
         return reply.get("value_differs") is True
 
+    async def edit_text(
+        self, element_id: str, frontmost_bundle_id: str, edits: list[dict[str, str | int]], *,
+        abort_signal: AbortSignal | None = None,
+    ) -> EditReceipt:
+        async with self._edit_lock:
+            return await self._call(
+                "ax_action", action="edit_text", element_id=element_id, frontmost_bundle_id=frontmost_bundle_id,
+                edits=edits, abort_signal=abort_signal,
+            )
+
     async def read_text(self, element_id: str, frontmost_bundle_id: str) -> str:
         reply = await self._call("ax_read", element_id=element_id, frontmost_bundle_id=frontmost_bundle_id)
         text = reply.get("text")
@@ -262,7 +351,4 @@ class MacBackend:
         return ScreenState(bool(reply["locked"]), bool(reply["secure_input"]), bundle)
 
     def close(self) -> None:
-        self._client.close()
-        self._spawn = None
-        self._hello = None
-        self._kill_switch_available = None
+        self._retire_helper(self._generation)
