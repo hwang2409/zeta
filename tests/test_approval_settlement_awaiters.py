@@ -204,10 +204,12 @@ async def _approval_session(tmp_path, call: ToolCall):
     return server, writer, server.controllers.attached().control._approvals, request_id
 
 
+# a record born while close began never published its request, so it has no end to publish
 _GATE_ROWS = [
     (branch, outcome)
     for branch in ("live", "recovered", "closing")
     for outcome in ("settles", "durable", "publish")
+    if (branch, outcome) != ("closing", "publish")
 ]
 
 
@@ -258,7 +260,10 @@ async def test_abort_gate_is_released_once(tmp_path, monkeypatch, caplog, branch
         monkeypatch.setattr(lifecycle, "_admit", fail_end)
         gate = asyncio.ensure_future(lifecycle.request_approval_abort(request_id))
         await await_or_fail(asyncio.wait((gate,)), what="release the abort gate")
-        if outcome == "settles":
+        if branch == "closing":
+            # the decision path joins the abort and the outer waiter reads the durable state
+            assert gate.result() is None
+        elif outcome == "settles":
             assert gate.result()["decision"] == "abort"
         elif branch == "live":
             # a live gate carries the error to the core, which fails the turn without a traceback
