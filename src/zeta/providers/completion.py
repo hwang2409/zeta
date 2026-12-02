@@ -1252,6 +1252,8 @@ def retryable_provider_error(
         return False
     if code in _TERMINAL_ERROR_CODES:
         return False
+    if status_code == 402:
+        return is_rate_limit_hold(error, retry_after_seconds(error, event_data))
     if type(status_code) is int and 400 <= status_code < 500 and status_code not in {408, 409, 425, 429}:
         return False
     return bool(

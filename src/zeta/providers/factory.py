@@ -22,7 +22,7 @@ from ..accounts.home import AccountHome
 from ..config.settings import load_settings
 from ..core.session import account_home, env_home
 from ..core.slash import context_window
-from ..models.catalog import provider_for_model
+from ..models.catalog import OpenAIModelName, openai_model_metadata, provider_for_model
 from ..protocol.types import CompletionBackend
 from .anthropic import (
     AnthropicApiKeyCredential,
@@ -38,6 +38,8 @@ from .ollama import (
     OllamaBackend,
     model_context_window,
 )
+from .openai_compat import OpenAICompatBackend
+from .openai_errors import OpenAICompatError
 
 DEFAULT_CLAUDE_MODEL = "claude-sonnet-4-6"
 
@@ -157,6 +159,19 @@ def build_backend(
             diagnostics_path=runtime_home / "logs" / "stream-diagnostics.jsonl",
             **stall_kwargs,
         ), selected_model
+    if provider == "openai":
+        if model is None:
+            raise ValueError("OpenAI-compatible backend requires a canonical model name")
+        name = OpenAIModelName.parse(model)
+        endpoint = load_settings(home=runtime_home).settings.openai_endpoints.get(name.profile)
+        if endpoint is None:
+            raise ValueError("OpenAI endpoint profile is not configured")
+        if endpoint.auth != "none":
+            raise OpenAICompatError("OpenAI-compatible authentication is not available yet", code="auth_error")
+        return OpenAICompatBackend(
+            model=model, base_url=endpoint.base_url,
+            capabilities=openai_model_metadata(model), **stall_kwargs,
+        ), model
     if provider == "ollama":
         selected_model = model or DEFAULT_OLLAMA_MODEL
         configured_url = load_settings(home=runtime_home).settings.ollama_base_url

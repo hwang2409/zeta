@@ -30,7 +30,7 @@ def retry_after_seconds(
 
 def is_rate_limit_hold(error: BaseException | object, retry_after: float | None) -> bool:
     """Return whether a retry should wait as a rate-limit hold."""
-    return retry_after is not None and getattr(error, "status_code", None) in {429, 503, 529}
+    return retry_after is not None and getattr(error, "status_code", None) in {402, 429, 503, 529}
 
 
 def credential_fingerprint(token_store: object) -> tuple[int, int] | None:
