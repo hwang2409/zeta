@@ -173,6 +173,30 @@ async def test_stream_heartbeat_cursor_replay_and_cumulative_ack():
 
 
 @pytest.mark.asyncio
+async def test_stream_open_callback_requires_valid_handshake_and_precedes_frames():
+    fake = FakeRelay()
+    responses = iter((httpx.Response(401), httpx.Response(200, headers={"Content-Type": "text/plain"})))
+
+    async def handle(request):
+        if request.url.path.endswith("/stream") and (response := next(responses, None)) is not None:
+            return response
+        return await fake.handle(request)
+
+    opened = []
+    async with RelayClient(await _enroll(fake), transport=httpx.MockTransport(handle)) as client:
+        join = await client.join("project", SESSION, "runner")
+        await client.send(join, MESSAGE_ID, join.address, "info", "title", "body")
+        for error in (RelayError, RelayProtocolError):
+            async with aclosing(client.stream(join, on_open=lambda: opened.append(True))) as stream:
+                with pytest.raises(error):
+                    await anext(stream)
+        assert not opened
+        async with asyncio.timeout(10), aclosing(client.stream(join, on_open=lambda: opened.append(True))) as stream:
+            assert (await anext(stream))[1].id == MESSAGE_ID
+            assert opened == [True]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("id_chunks", "separator"), [
     ((b"id: 1",), b"\r\n"),
     ((b"id:1",), b"\n"),
