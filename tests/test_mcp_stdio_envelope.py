@@ -429,11 +429,24 @@ async def test_simultaneous_stdio_overflows_invalidate_once_and_detach_before_aw
         await real_kill(process, tasks)
 
     monkeypatch.setattr(stdio_module, "_kill_and_reap", checked_kill)
+    # Hold the retired frame's disposal: callers settle first, quota frees after.
+    dispose_release = asyncio.Event()
+    real_close = MCPCallEnvelope.close
+
+    async def held_close(envelope: MCPCallEnvelope) -> None:
+        if envelope._reserved and client._invalidation is not None:
+            await asyncio.wait_for(dispose_release.wait(), 10)
+        await real_close(envelope)
+
+    monkeypatch.setattr(MCPCallEnvelope, "close", held_close)
     try:
         await client.connect()
-        results = await asyncio.gather(
-            client.call_tool("echo", {"n": 1}, AbortSignal()),
-            client.call_tool("echo", {"n": 2}, AbortSignal()),
+        results = await asyncio.wait_for(
+            asyncio.gather(
+                client.call_tool("echo", {"n": 1}, AbortSignal()),
+                client.call_tool("echo", {"n": 2}, AbortSignal()),
+            ),
+            10,
         )
         expected = make_error_result(
             f"MCP tool single__echo exceeded the {LIMIT} bytes response limit"
@@ -443,8 +456,12 @@ async def test_simultaneous_stdio_overflows_invalidate_once_and_detach_before_aw
         assert detached_before_cleanup == [True]
         assert len(failures) == 1
         assert client._pending == {}
+        dispose_release.set()
+        assert client._invalidation is not None
+        await asyncio.wait_for(asyncio.shield(client._invalidation.task), 10)
         assert spill._transient_bytes == 0
     finally:
+        dispose_release.set()
         await client.close()
         spill.close()
 
