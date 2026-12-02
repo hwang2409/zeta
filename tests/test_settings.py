@@ -50,6 +50,32 @@ def test_missing_files_are_silent(tmp_path: Path) -> None:
     assert loaded.notices == ()
 
 
+def test_env_passthrough_is_home_only(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    _write(home, 'env_passthrough = ["GH_TOKEN"]\ntools = ["bash"]')
+    _write(project, 'env_passthrough = ["ANTHROPIC_API_KEY"]')
+
+    loaded = load_settings(home=home, project_dir=project)
+
+    assert loaded.notices == (), "home env_passthrough must be recognized"
+    assert loaded.settings.env_passthrough == ("GH_TOKEN",)
+    assert loaded.settings.tool_allow == ("bash",)
+    assert any("env_passthrough" in warning for warning in loaded.warnings)
+
+
+@pytest.mark.parametrize("value", ['"GH_TOKEN"', '["GH_TOKEN", 1]', '["GH_TOKEN", "*_KEY"]'])
+def test_invalid_env_passthrough_is_ignored(tmp_path: Path, value: str) -> None:
+    _write(tmp_path, f"env_passthrough = {value}")
+
+    loaded = load_settings(home=tmp_path)
+
+    assert loaded.notices == (
+        "settings · ignored key 'env_passthrough': expected a list of exact environment variable names",
+    )
+    assert loaded.settings.env_passthrough == ()
+
+
 def test_anthropic_oauth_compat_reads_from_global(tmp_path: Path) -> None:
     _write(tmp_path / "home", "[anthropic]\noauth_compat = true\n")
     loaded = load_settings(home=tmp_path / "home")

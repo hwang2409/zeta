@@ -12,6 +12,7 @@ from pathlib import Path
 from time import monotonic
 
 from ..accounts.exhaustion import classify_subscription_limit
+from ..accounts.store import AccountCredentials
 from ..codex import (
     CODEX_API_URL,
     DEFAULT_CODEX_MODEL,
@@ -243,10 +244,16 @@ class CodexBackend(CompletionBackend):
         self._lease.retire()
 
     async def aclose(self, *, report_failure=None):
-        self._lease.start_close()
-        return await close_transport_resources(
-            self._lease.aclose(report_failure), report_failure=report_failure
-        )
+        self._lease.retire()
+        try:
+            if isinstance(self.token_store, AccountCredentials):
+                await self.token_store.store.aclose()
+        finally:
+            self._lease.start_close()
+            outcome = await close_transport_resources(
+                self._lease.aclose(report_failure), report_failure=report_failure
+            )
+        return outcome
 
     async def _refresh_token(self) -> str:
         return await self._lease.refresh(self.token_store.refresh_token)
@@ -283,11 +290,12 @@ class CodexBackend(CompletionBackend):
         completed = False
         primary_exception: BaseException | None = None
         try:
-            access_token = (
-                token
-                if token is not None
-                else await self.token_store.access_token(client)
-            )
+            if token is None:
+                if probe:
+                    token = await self.token_store.access_token(client)
+                else:
+                    token = await self._lease.turn_token(self.token_store.access_token)
+            access_token = token
             payload = build_responses_payload(
                 messages,
                 tool_schemas,

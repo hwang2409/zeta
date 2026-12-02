@@ -19,7 +19,8 @@ during `hello`, then the connection closes. Clients that negotiate
 listeners share the same limits.
 The server uses a Unix socket by default: `$ZETA_HOME/run/serve.sock`.
 `zeta serve --socket PATH` selects another Unix socket. `zeta serve --port N`
-selects `127.0.0.1:N`. `zeta serve --approval-reconnect-grace SECONDS` sets the
+selects `127.0.0.1:N`; see [TCP authentication](#tcp-authentication).
+`zeta serve --approval-reconnect-grace SECONDS` sets the
 negotiated approval and turn reconnect grace, and the idle
 multi-controller grace, and defaults to `90`. Set
 `ZETA_ACCOUNT_HOME` to an absolute directory when
@@ -30,6 +31,23 @@ On shutdown, serve stops accepting requests and cancels outstanding reads.
 It drops queued reads and discards late results from detached snapshot reads.
 It waits for reads that still use a live session, then settles approvals before
 closing the session runtime. Client transports and listeners close last.
+
+### TCP authentication
+
+`zeta serve --port N` publishes `port`, `pid`, and `token` in
+`$ZETA_HOME/run/serve.tcp.<port>.json` (default home: `~/.zeta`). Use the port
+that the client dials in the filename. If `N` is `0`, use the actual bound
+port, not `0`. Each listener replaces its file atomically with mode `0600`
+and removes it on normal shutdown. Read it again after serve restarts because
+the token is new on every start.
+
+The first frame on every TCP connection must be a valid JSON-RPC `hello`
+request with the matching `params.token`, or serve sends one error `-32015`
+(`missing or invalid TCP serve token`) with `id: null` and closes the connection.
+After a successful `hello`, a second `hello` is an invalid
+request (`-32600`) and does not change the connection's role. Unix socket
+clients do not send a token. WebSocket clients continue to use WebSocket
+discovery and upgrade authentication.
 
 ### WebSocket transport
 
@@ -2297,9 +2315,12 @@ when it accepts `send`, `steer`, or `send_images`, before the acknowledgement.
 It carries `text` (the user text, bounded to 262,144 UTF-8 bytes), `mode`
 (`"send"` or `"steer"`; `send_images` uses `"send"`), and `attachments`, an
 array of `{name, mime_type, size}` objects (empty for text-only messages; no
-image data). Observers and reconnecting clients use it to rebuild the
-transcript. When `user_message_delivery_id`, `delivery_id`, and
-`user_message_event` are all negotiated, an accepted `send`, `steer`, or
+image data). With `session_history_fidelity` and `content_read`, each attachment
+instead has the same `{type: "attachment", name, size, handle}` shape and
+`content_read` handle as the matching committed history attachment. Observers
+and reconnecting clients use the echo to rebuild the transcript. When
+`user_message_delivery_id`, `delivery_id`, and `user_message_event` are all
+negotiated, an accepted `send`, `steer`, or
 `send_images` that carried a delivery ID also has `delivery_id`; `send_images`
 also requires `send_images_delivery_id`. The field is omitted for requests
 without an ID. The same opt-in field appears on matching user rows from
@@ -2982,6 +3003,7 @@ Error descriptors are:
 | `connection_capacity` | `-32001` | none | requested controller or observer connection role is at capacity |
 | `session_controlled` | `-32014` | `session_controlled` | the requested session is controlled by another client; the connection stays open |
 | `protocol_mismatch` | `-32002` | none | handshake is missing or the protocol version does not match |
+| `authentication_required` | `-32015` | none | TCP serve token is missing or invalid |
 | `no_active_session` | `-32003` | none | no active session, or the active session requires a host binding |
 | `operation_busy` | `-32004` | none | operation is blocked by active turn, tool, or background-agent work |
 | `state_unavailable` | `-32005` | none | requested turn or account state is unavailable |

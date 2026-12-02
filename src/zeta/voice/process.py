@@ -11,6 +11,7 @@ import threading
 from collections.abc import Callable, Sequence
 from typing import Protocol
 
+from ..core.process_env import subprocess_env
 from ..core.thread_call import run_must_complete_thread_call
 
 TERMINATE_SECONDS = 2.0
@@ -64,6 +65,7 @@ class OwnedProcess:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            env=subprocess_env(),
             start_new_session=True,
         )
         process = cls(popen, stdout_limit, stderr_limit)

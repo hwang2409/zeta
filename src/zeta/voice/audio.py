@@ -18,6 +18,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
 
+from ..core.process_env import subprocess_env
 from ..core.thread_call import run_owned_thread_call
 from .process import OwnedProcess
 
@@ -182,7 +183,7 @@ def process_identity(pid: int) -> str | None:
     try:
         result = subprocess.run(
             ["ps", "-o", "lstart=,comm=", "-p", str(pid)],
-            capture_output=True, text=True, timeout=5, check=False, env={**os.environ, "LC_ALL": "C"},
+            capture_output=True, text=True, timeout=5, check=False, env=subprocess_env({"LC_ALL": "C"}),
         )
     except (OSError, subprocess.TimeoutExpired):
         return None

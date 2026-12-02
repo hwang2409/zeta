@@ -17,7 +17,7 @@ from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
 from tests.support.raw_frames import assert_raw_frames_preserved
 from tests.support.serve_close import close_serve
-from tests.support.server_client import read_until, send
+from tests.support.server_client import open_serve_tcp, read_until, send
 from tests.support.sockets import short_socket_path as _socket_path
 from tests.test_server import TIMEOUT, _connect, _read, _request
 from zeta.core.session import SessionManager
@@ -50,7 +50,7 @@ async def _observer(
     elif server.port is None:
         reader, writer = await asyncio.open_unix_connection(str(server.socket_path))
     else:
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        reader, writer = await open_serve_tcp(server)
     requested_features = features or ["serve_observers"]
     hello = (
         await _request(

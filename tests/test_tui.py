@@ -350,7 +350,8 @@ def test_app_reexports_backend_helpers() -> None:
     assert callable(background_notice)
 
 
-def test_mcp_background_notice_is_dim_in_forced_terminal() -> None:
+@pytest.mark.asyncio
+async def test_mcp_background_notice_is_dim_in_forced_terminal(tmp_path: Path) -> None:
     output = StringIO()
     console = _test_console(output)
     rendered: list[Text] = []
@@ -359,10 +360,11 @@ def test_mcp_background_notice_is_dim_in_forced_terminal() -> None:
         rendered.append(value)
         console.print(value)
 
-    background_notice(
-        SimpleNamespace(_print=print_notice, _invalidate_background_prompt=lambda: None),
-        "mcp · server mounted",
-    )
+    with ConversationStore(tmp_path / "sessions") as store:
+        app = _test_tui_app(store, output)
+        async with owned_app(app):
+            app._print = print_notice
+            background_notice(app, "mcp · server mounted")
 
     assert rendered[0].style == DIM
     assert "\x1b[" in output.getvalue()
@@ -979,13 +981,14 @@ def test_shutdown_does_not_surface_task_kill_notification_after_snapshot(
     store.close()
 
 
-def test_other_background_notices_remain_visible() -> None:
-    rendered: list[Text] = []
-    background_notice(
-        SimpleNamespace(_print=rendered.append, _invalidate_background_prompt=lambda: None),
-        "background task task-1 killed",
-    )
-    assert [item.plain for item in rendered] == ["background task task-1 killed"]
+@pytest.mark.asyncio
+async def test_other_background_notices_remain_visible(tmp_path: Path) -> None:
+    output = StringIO()
+    with ConversationStore(tmp_path / "sessions") as store:
+        app = _test_tui_app(store, output)
+        async with owned_app(app):
+            background_notice(app, "background task task-1 killed")
+    assert Text.from_ansi(output.getvalue()).plain.strip() == "background task task-1 killed"
 
 
 @pytest.mark.asyncio
@@ -12642,6 +12645,43 @@ async def test_vi_composer_normal_enter_submits_without_losing_buffer() -> None:
         await task
 
     assert submitted == ["keep this buffer"]
+
+
+@pytest.mark.asyncio
+async def test_full_screen_emacs_escape_dismisses_only_slash_popup(tmp_path: Path) -> None:
+    app = TUIApp(
+        AgentLoop(FakeBackend([]), ConversationStore(tmp_path), skill_catalog=SkillCatalog.empty()),
+        provider="codex",
+        model="offline",
+        vim_mode=False,
+    )
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        async with owned_app(app) as owner:
+            session = app._make_session()
+            buffer = session.default_buffer
+            owner.task(asyncio.create_task(session.prompt_async()))
+            await wait_until(lambda: session.app.is_running)
+            pipe.send_text("/")
+            await wait_until(lambda: buffer.complete_state is not None)
+            assert buffer.complete_state is not None
+            assert any(item.display_text == "/status" for item in buffer.complete_state.completions)
+            before = buffer.document
+
+            key_processed = asyncio.Event()
+            session.app.key_processor.after_key_press += lambda _: key_processed.set()
+            pipe.send_text("\x1b")
+            await await_or_fail(key_processed.wait(), what="composer Esc key")
+
+            assert buffer.complete_state is None, "Esc should close the slash popup"
+            assert buffer.document == before
+
+            pipe.send_text("sta")
+            await wait_until(lambda: buffer.text == "/sta" and buffer.complete_state is not None)
+            key_processed.clear()
+            pipe.send_text("\x1bb")
+            await await_or_fail(key_processed.wait(), what="composer Alt+b chord")
+            assert buffer.text == "/sta", "Alt+b should move the cursor, not insert b"
+            assert buffer.cursor_position == 1
 
 
 @pytest.mark.asyncio

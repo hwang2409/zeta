@@ -14,6 +14,7 @@ from typing import Any, ClassVar, TypeVar
 
 import httpx
 
+from ..accounts.store import refresh_client_borrow
 from ..runtime._async_close import (
     CloseFailureReporter,
     CloseOutcome,  # noqa: F401 - preserve the provider transport import
@@ -279,8 +280,15 @@ class HTTPClientLease:
     async def refresh(
         self, refresh_token: Callable[[httpx.AsyncClient], Awaitable[str]]
     ) -> str:
-        async with self.borrow("token refresh") as client:
-            return await refresh_token(client)
+        async with self.borrow("token refresh"):
+            return await self.turn_token(refresh_token)
+
+    async def turn_token(
+        self, get_token: Callable[[httpx.AsyncClient], Awaitable[str]]
+    ) -> str:
+        """Acquire a token during a caller borrow, with a separate borrow for OAuth."""
+        with refresh_client_borrow(self.client, self.borrow("OAuth refresh")):
+            return await get_token(self.client)
 
 
 async def build_response_error[ErrorT: RuntimeError](

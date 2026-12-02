@@ -22,6 +22,7 @@ from tests.support.fake_backend import (
 from tests.support.live_home import files_containing
 from tests.support.owned import await_or_fail
 from tests.support.server_client import event as _event
+from tests.support.server_client import open_serve_tcp
 from tests.test_server import TIMEOUT, _connect, _request
 from zeta.core.session import SessionManager
 from zeta.mcp import MCPMount, MCPServerConfig, StreamableHTTPMCPClient
@@ -1223,7 +1224,7 @@ async def test_socket_approved_tool_after_turn_end_runs_once(
         await writer.wait_closed()
         await _wait_for_controller_release(server)
         reader2, writer2 = await asyncio.wait_for(
-            asyncio.open_connection("127.0.0.1", server.port), TIMEOUT
+            open_serve_tcp(server), TIMEOUT
         )
         await _request(reader2, writer2, 7, "hello", {
             "protocol_version": "1.2", "features": features,
@@ -1317,7 +1318,7 @@ async def test_reconnect_rebind_runs_only_the_pending_approved_tool(
         await writer.wait_closed()
         await _wait_for_controller_release(server)
         reader2, writer2 = await asyncio.wait_for(
-            asyncio.open_connection("127.0.0.1", server.port), TIMEOUT
+            open_serve_tcp(server), TIMEOUT
         )
         await _request(reader2, writer2, 5, "hello", {
             "protocol_version": "1.2",
@@ -1339,7 +1340,7 @@ async def test_reconnect_rebind_runs_only_the_pending_approved_tool(
         await writer2.wait_closed()
         await _wait_for_controller_release(server)
         reader3, writer3 = await asyncio.wait_for(
-            asyncio.open_connection("127.0.0.1", server.port), TIMEOUT
+            open_serve_tcp(server), TIMEOUT
         )
         await _request(reader3, writer3, 8, "hello", {
             "protocol_version": "1.2",
@@ -1448,7 +1449,7 @@ async def test_session_mcp_binding_disconnect_requires_resume(tmp_path: Path) ->
 
         await asyncio.wait_for(wait_for_release(), 10)
         assert not server.controllers.attached().runtime.loop._mcp_bindings
-        reader2, writer2 = await asyncio.open_connection("127.0.0.1", server.port)
+        reader2, writer2 = await open_serve_tcp(server)
         try:
             await _request(reader2, writer2, 3, "hello", {"protocol_version": "1.2", "features": ["session_mcp_bindings"]})
             blocked = (await _request(reader2, writer2, 4, "send", {"text": "needs tools"}))[-1]
@@ -1504,7 +1505,7 @@ async def test_session_mcp_binding_reconnect_keeps_authenticated_tools(
         await asyncio.wait_for(mcp.auth_received.wait(), TIMEOUT)
         writer.close()
         await writer.wait_closed()
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        reader, writer = await open_serve_tcp(server)
         await _request(reader, writer, 4, "hello", {
             "protocol_version": "1.2", "features": ["session_mcp_bindings"]
         })
@@ -1772,7 +1773,7 @@ async def test_session_mcp_binding_reconnect_uses_only_new_header(
         await asyncio.wait_for(mcp.notification_closed.wait(), TIMEOUT)
         request_boundary = len(mcp.headers)
 
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        reader, writer = await open_serve_tcp(server)
         await _request(reader, writer, 4, "hello", {
             "protocol_version": "1.2", "features": ["session_mcp_bindings"]
         })
@@ -2031,7 +2032,7 @@ async def test_resume_without_binding_keeps_required_guard(tmp_path: Path) -> No
         writer.close()
         await writer.wait_closed()
         await _wait_for_controller_release(server)
-        reader2, writer2 = await asyncio.open_connection("127.0.0.1", server.port)
+        reader2, writer2 = await open_serve_tcp(server)
         try:
             await _request(reader2, writer2, 3, "hello", {"protocol_version": "1.2"})
             resumed = (await _request(reader2, writer2, 4, "resume", {
@@ -2173,7 +2174,7 @@ async def test_reconnect_rebinds_mcp_during_pending_approval(
         await _wait_for_controller_release(server)
 
         reader2, writer2 = await asyncio.wait_for(
-            asyncio.open_connection("127.0.0.1", server.port), TIMEOUT
+            open_serve_tcp(server), TIMEOUT
         )
         hello = await _request(reader2, writer2, 5, "hello", {
             "protocol_version": "1.2", "features": features,
@@ -2245,7 +2246,7 @@ async def test_reconnect_rebind_removed_tool_returns_error_once(
         await _wait_for_controller_release(server)
         mcp.include_x = False
         reader2, writer2 = await asyncio.wait_for(
-            asyncio.open_connection("127.0.0.1", server.port), TIMEOUT
+            open_serve_tcp(server), TIMEOUT
         )
         await _request(reader2, writer2, 5, "hello", {
             "protocol_version": "1.2", "features": features,

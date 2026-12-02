@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import json
 import logging
-import os
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
@@ -45,7 +44,7 @@ from .client import (
     traced_params,
     translate_call_result,
 )
-from .config import MCPServerConfig
+from .config import MCPServerConfig, mcp_env_reference
 from .envelope import (
     MCPCallEnvelope,
     MCPCallLimits,
@@ -793,7 +792,10 @@ class StreamableHTTPMCPClient(MCPClient):
         def resolve(value: str) -> str:
             def replace(match: re.Match[str]) -> str:
                 variable = match.group(1)
-                resolved = os.environ.get(variable)
+                try:
+                    resolved = mcp_env_reference(variable, self.config.project_env_passthrough)
+                except ValueError as exc:
+                    raise MCPHTTPError(0, str(exc)) from None
                 if resolved is None:
                     raise MCPHTTPError(
                         0, f"missing environment variable for MCP header: {variable}"

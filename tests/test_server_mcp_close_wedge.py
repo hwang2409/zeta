@@ -12,7 +12,7 @@ import pytest
 import zeta.mcp.mount as mount_module
 import zeta.mcp.server_actor as server_actor_module
 from tests.support.owned import await_or_fail
-from tests.support.server_client import TIMEOUT
+from tests.support.server_client import TIMEOUT, open_serve_tcp
 from tests.test_server import _connect, _event, _request
 from tests.test_server_mcp_bindings import (
     LocalMCP,
@@ -152,7 +152,7 @@ async def test_resume_rebind_replies_though_bound_close_wedges(
             what="controller slot release after A disconnects",
         )
         reader2, writer2 = await asyncio.wait_for(
-            asyncio.open_connection("127.0.0.1", server.port), TIMEOUT
+            open_serve_tcp(server), TIMEOUT
         )
         hello2 = await await_or_fail(
             _request(

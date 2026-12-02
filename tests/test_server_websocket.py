@@ -682,7 +682,9 @@ async def test_observer_credential_cannot_claim_controller_before_or_after_disco
 async def test_websocket_discovery_file_has_one_owner(tmp_path: Path) -> None:
     token_path = tmp_path / "run" / "serve.ws.json"
     first = ZetaServer(home=tmp_path, port=0, ws_port=0, provider="codex")
-    second = ZetaServer(home=tmp_path, port=0, ws_port=0, provider="codex")
+    second = ZetaServer(
+        home=tmp_path, socket_path=_socket_path(tmp_path, "second"), ws_port=0, provider="codex"
+    )
     await first.start()
     first_value = token_path.read_bytes()
     assert stat.S_IMODE((tmp_path / "run" / "serve.ws.lock").stat().st_mode) == 0o600
@@ -715,7 +717,7 @@ async def test_websocket_custom_discovery_allows_a_second_server(tmp_path: Path)
     first = ZetaServer(home=tmp_path, port=0, ws_port=0, provider="codex")
     second = ZetaServer(
         home=tmp_path,
-        port=0,
+        socket_path=_socket_path(tmp_path, "second"),
         ws_port=0,
         ws_discovery=custom_path,
         provider="codex",
@@ -732,7 +734,7 @@ async def test_websocket_custom_discovery_allows_a_second_server(tmp_path: Path)
 
         duplicate = ZetaServer(
             home=tmp_path,
-            port=0,
+            socket_path=_socket_path(tmp_path, "duplicate"),
             ws_port=0,
             ws_discovery=custom_path,
             provider="codex",

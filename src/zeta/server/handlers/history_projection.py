@@ -455,6 +455,19 @@ def _attach_row_handle(
     return block
 
 
+def message_image_attachment(
+    path: str, size: int, entry_id: str, index: int, *, fidelity: bool, content_read: bool
+) -> dict[str, object]:
+    return _attach_row_handle(
+        {"type": "attachment", "name": Path(path or "image").name, "size": size},
+        entry_id,
+        "message.content",
+        index,
+        fidelity=fidelity,
+        content_read=content_read,
+    )
+
+
 def _project_tool_call_arguments(
     call: dict[str, object], *, fidelity: bool
 ) -> dict[str, object]:
@@ -566,16 +579,11 @@ def _history_entry_rows(
     content = []
     for index, block in enumerate(message.get("content", [])):
         if block.get("type") == "image":
-            attachment = {
-                "type": "attachment",
-                "name": Path(block.get("path") or "image").name,
-                "size": block.get("size") or 0,
-            }
             content.append(
-                _attach_row_handle(
-                    attachment,
+                message_image_attachment(
+                    block.get("path") or "",
+                    block.get("size") or 0,
                     entry.id,
-                    "message.content",
                     index,
                     fidelity=fidelity,
                     content_read=content_read,

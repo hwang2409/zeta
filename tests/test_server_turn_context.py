@@ -8,6 +8,7 @@ import pytest
 from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.serve_close import close_serve
+from tests.support.server_client import open_serve_tcp
 from tests.test_server import (
     _connect,
     _frames_until_event,
@@ -456,7 +457,7 @@ async def test_reconnect_keeps_context_released_after_persistence_failure(
     await asyncio.sleep(0.05)
     monkeypatch.setattr(type(store), "_stage_delivery_request", original_stage)
     try:
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        reader, writer = await open_serve_tcp(server)
         await _request(
             reader,
             writer,
