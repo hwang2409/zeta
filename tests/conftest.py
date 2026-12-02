@@ -1174,9 +1174,9 @@ def approval_settlement_tasks_do_not_leak(
     original_start = TaskOwner.start
 
     def track_start(
-        owner: TaskOwner, key: object, operation: object, kind: str
+        owner: TaskOwner, key: object, operation: object, kind: str, *, disposition: asyncio.Future[bool] | None = None
     ) -> asyncio.Task[object]:
-        task = original_start(owner, key, operation, kind)  # type: ignore[arg-type]
+        task = original_start(owner, key, operation, kind, disposition=disposition)  # type: ignore[arg-type]
         tasks.append(task)
         return task
 

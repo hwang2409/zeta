@@ -1339,7 +1339,8 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         settlement = self._request_serve_abort(request_id)
         if settlement is None:
             return await self.abort_or_winner(request_id, capability=capability)
-        resolution = await asyncio.shield(settlement)
+        # the serve gate is cancel-safe: a cancelled turn leaves the abort running
+        resolution = await settlement
         return _resolved_decision(
             resolution["decision"] if resolution is not None else None
         )

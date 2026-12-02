@@ -3,10 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable
 
-from ..runtime.cleanup import close_session
+from ..accounts.home import AccountHomes
+from ..runtime.cleanup import CloseOnce, close_session
 from .bootstrap import surface_shutdown_notifications
+
+logger = logging.getLogger(__name__)
+
+
+def _report_close_failure(error: BaseException) -> None:
+    logger.error("tui runtime close failed", exc_info=(type(error), error, error.__traceback__))
 
 
 class RuntimeCloseMixin:
@@ -18,15 +26,16 @@ class RuntimeCloseMixin:
     def _init_runtime_close(self) -> None:
         self._closed = False
         self._closing = False
-        self._close_task: asyncio.Task[None] | None = None
+        self._account_homes: AccountHomes | None = None
+        self._close_task: CloseOnce | None = None
         self._stop_child_activity_watch: Callable[[], None] | None = None
 
     async def close(self) -> None:
         if self._closed:
             return
         if self._close_task is None:
-            self._close_task = asyncio.create_task(self._close_runtime())
-        await asyncio.shield(self._close_task)
+            self._close_task = CloseOnce(self._close_runtime(), _report_close_failure)
+        await self._close_task.wait(finish_before_cancel=False)
 
     async def _cancel_account_switch(self) -> None:
         task = getattr(self, "_account_switch_task", None)
@@ -47,6 +56,8 @@ class RuntimeCloseMixin:
 
     async def _close_runtime(self) -> None:
         self._closing = True
+        if self._account_homes is not None:
+            self._account_homes.freeze()
         first_error: BaseException | None = None
 
         def attempt(action: Callable[[], object]) -> object | None:
@@ -138,6 +149,8 @@ class RuntimeCloseMixin:
                 )
             )
         finally:
+            if self._account_homes is not None:
+                await attempt_async(self._account_homes.close)
             attempt(lambda: self._finder_field.close())
             attempt(lambda: self._decisions_answer_field.close())
             self._workspace_snapshot_store = None

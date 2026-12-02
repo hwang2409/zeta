@@ -572,6 +572,7 @@ class SlashHandlerMixin:
                 self.model,
                 home=context.home,
                 account=selected,
+                account_runtime=context.account_runtime,
                 token_budget=self.loop.context_assembler.token_budget,
             )
             return backend
