@@ -1775,6 +1775,7 @@ async def test_every_session_mode_tool_renders_start_and_end(tmp_path: Path) -> 
     from zeta.agent.explicit_finish import register_handoff
     from zeta.tools.ask_parent import register_ask_parent
     from zeta.tools.finish import register as register_finish
+    from zeta.tools.relay import register_relay
     from zeta.tools.resolve_attention import register_fork
 
     stores = [
@@ -1833,6 +1834,7 @@ async def test_every_session_mode_tool_renders_start_and_end(tmp_path: Path) -> 
     )
     attention_fork.unregister("request_attention")
     register_fork(attention_fork)
+    register_relay(top_level, lambda: pytest.fail("tool rendering must not access relay"))
     registries = {
         "top-level": top_level,
         "serve": top_level,

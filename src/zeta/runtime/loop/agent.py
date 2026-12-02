@@ -128,6 +128,7 @@ from .plan_mode_runtime import PlanModeRuntimeMixin
 from .pre_dispatch import PreDispatchTimeout, PreDispatchWatchdog
 from .project_context_recovery import ProjectContextRecoveryMixin
 from .project_inbox import ProjectInboxNotificationMixin
+from .relay import RelayMixin
 from .tool_schema import canonical_tool_schemas
 from .turn_persistence import TurnPersistenceMixin
 
@@ -143,6 +144,7 @@ class AgentLoop(
     StoreWriteMixin,
     AgentNotificationMixin,
     ProjectInboxNotificationMixin,
+    RelayMixin,
     ProjectContextRecoveryMixin,
     MCPSession,
 ):
@@ -553,6 +555,7 @@ class AgentLoop(
         if self.agent_depth == 0:
             self._background_owner.set_wake_callback(None)
         try:
+            await self._close_relay()
             await self._drain_transcript_refreshes()
             if cancel_background and self.agent_depth == 0:
                 self.tool_registry.background_tasks.begin_shutdown(
