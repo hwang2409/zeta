@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Self
 
 from ..runtime.foreground_events import SessionEventSource
+from .approval_settlement.owner import queue_traceback
 from .protocol import ErrorDescriptor, ProtocolError
 
 if TYPE_CHECKING:
@@ -84,7 +85,8 @@ class SessionController:
     def publisher_finished(self, task: asyncio.Task[None]) -> None:
         kind = self.publishers.pop(task)
         if not task.cancelled() and (error := task.exception()) is not None:
-            logger.error("serve %s event publisher failed", kind, exc_info=error)
+            queue_traceback(logger, "serve %s event publisher failed", kind,
+                            exc_info=(type(error), error, error.__traceback__))
 
     async def retire_publishers(self) -> None:
         # Approval transitions own a durable history write and an admission gate.
