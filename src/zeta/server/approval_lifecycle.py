@@ -319,6 +319,9 @@ class ApprovalLifecycle:
         self._request_turn_failure()
 
     def _replace_state(self) -> None:
+        for record in self._state.records.values():
+            # every record ends here: its gate is released with no decision
+            self._release_gate(record, None)
         self._swap({}, health=None, generation=self._state.generation + 1)
 
     def transition(self, event: ApprovalEvent) -> Awaitable[object]:
@@ -779,7 +782,7 @@ class ApprovalLifecycle:
             or state is None
             or state[1] is not None
         ):
-            self._remove(core_key)
+            self._end_record(record)
             return None
         record = current
         if record.disposition != "active":
@@ -803,19 +806,35 @@ class ApprovalLifecycle:
         decision: str,
         reason: str | None = None,
     ) -> dict[str, str]:
+        """Settle one record; it ends here on every exit but a health retry."""
+        try:
+            resolution = await self._settle_durably(record, decision, reason)
+        except Exception as exc:
+            # a finish that failed already ended the record; an unexpected store
+            # error keeps it settling (its failed gate answers later aborts)
+            self._release_gate(record, exc)
+            raise
+        if resolution is None:
+            # the record stays settling: the health retry's write-failed end ends it
+            raise OSError("approval decision could not be persisted")
+        self._end_record(record, resolution)
+        return resolution
+
+    async def _settle_durably(
+        self,
+        record: ApprovalRecord,
+        decision: str,
+        reason: str | None,
+    ) -> dict[str, str] | None:
+        """Persist and publish one decision; None leaves the owned record to a health retry."""
         token = record.token
         generation = record.generation
         target = record.target
-        try:
-            result = await approval_settlement.finish_despite_cancellation(
-                lambda: approval_settlement.persist_durably(
-                    target.store, target.store_request_id, decision, reason
-                )
+        result = await approval_settlement.finish_despite_cancellation(
+            lambda: approval_settlement.persist_durably(
+                target.store, target.store_request_id, decision, reason
             )
-        except Exception as exc:
-            # an unexpected store error: no later settlement releases this gate
-            self._release_gate(record, error=exc)
-            raise
+        )
         resolution = result.resolution
         current = self._state.records.get(target.key)
         owns_record = (
@@ -824,8 +843,10 @@ class ApprovalLifecycle:
             and token == current.token
         )
         if resolution is None:
+            if not owns_record:
+                raise OSError("approval decision could not be persisted")
             # a gone delegated child store publishes live-only, not a session fail
-            if owns_record and decision == "abort" and (self.state.health is not None or isinstance(target.key, tuple)):
+            if decision == "abort" and (self.state.health is not None or isinstance(target.key, tuple)):
                 synthetic = {
                     "request_id": target.store_request_id,
                     "decision": "abort",
@@ -838,26 +859,17 @@ class ApprovalLifecycle:
                 await approval_settlement.finish_despite_cancellation(
                     lambda: self._task_owner.join(finish)
                 )
-                if finish.cancelled():
-                    # a finish cancelled before it ran never released the gate
-                    self._release_gate(record, resolution=synthetic)
                 return synthetic
-            if owns_record:
-                await self._report_persistence_failure(
-                    record, "approval decision could not be persisted"
-                )
-                record = self._health_abort(record, reason or "turn_canceled")
-                self._change(record, settlement=None)
-            error = OSError("approval decision could not be persisted")
-            if not owns_record:
-                self._release_gate(record, error=error)
-            raise error
-        if not owns_record:
-            self._release_gate(record, resolution=resolution)
-            return resolution
-        await approval_settlement.finish_despite_cancellation(
-            lambda: self._finish_record(record, resolution)
-        )
+            await self._report_persistence_failure(
+                record, "approval decision could not be persisted"
+            )
+            record = self._health_abort(record, reason or "turn_canceled")
+            self._change(record, settlement=None)
+            return None
+        if owns_record:
+            await approval_settlement.finish_despite_cancellation(
+                lambda: self._finish_record(record, resolution)
+            )
         return resolution
 
     def request_approval_abort(
@@ -880,21 +892,35 @@ class ApprovalLifecycle:
         assert not isinstance(settlement, _Completed)
         return self._start_settlement(key, settlement)
 
-    def _release_gate(
+    def _end_record(
         self,
         record: ApprovalRecord,
-        resolution: dict[str, str] | None = None,
-        error: BaseException | None = None,
+        outcome: dict[str, str] | Exception | None = None,
+    ) -> None:
+        """End one record: release its gate once with the outcome, then drop it if current.
+
+        Every exit of a record comes here (or to Replace), published or not, so
+        no settlement route can leave an abort's waiter on an open gate.
+        """
+        self._release_gate(record, outcome)
+        if self._owns(record):
+            current = self._state.records[record.target.key]
+            if current.terminal_watchdog is not None:
+                current.terminal_watchdog.cancel()
+            self._remove(record.target.key)
+
+    @staticmethod
+    def _release_gate(
+        record: ApprovalRecord, outcome: dict[str, str] | Exception | None
     ) -> None:
         if record.admitted.done():
             return
-        if error is not None:
-            record.admitted.set_exception(error)
+        if isinstance(outcome, Exception):
+            record.admitted.set_exception(outcome)
             # the settlement's owner reports the error; a gate nobody awaits stays silent
             record.admitted.exception()
         else:
-            assert resolution is not None
-            record.admitted.set_result(resolution)
+            record.admitted.set_result(outcome)
 
     def _begin_cancel(
         self, key: ApprovalKey, reason: str
@@ -948,7 +974,7 @@ class ApprovalLifecycle:
         if resolution is not None:
             await self._finish_record(record, resolution)
         else:
-            self._remove(record.target.key)
+            self._end_record(record)
 
     async def _append_delegated_history(
         self, record: ApprovalRecord, payload: dict[str, object] | None
@@ -977,8 +1003,8 @@ class ApprovalLifecycle:
         self._change(record, terminal_result=result, terminal=None)
         if record.terminal_watchdog is not None:
             record.terminal_watchdog.cancel()
-        if self._owns(record) and record.live_end is not None:
-            self._remove(record.target.key)
+        if record.live_end is not None:
+            self._end_record(record)
         return result
 
     async def _terminal_bound(self, key: ApprovalKey, token: int) -> None:
@@ -1010,8 +1036,7 @@ class ApprovalLifecycle:
         if record.live_end is not None:
             result = self._admit(EventDescriptor.TOOL_END, session_id, **fields)
             self._change(record, terminal_result=result, terminal=None)
-            if self._owns(record):
-                self._remove(key)
+            self._end_record(record)
             return True
         record = self._change(
             record,
@@ -1033,7 +1058,7 @@ class ApprovalLifecycle:
             or current.token != record.token
             or current.live_end is not None
         ):
-            self._release_gate(record, resolution=resolution)
+            self._end_record(record, resolution)
             return
         owner = asyncio.current_task()
         assert owner is not None
@@ -1044,19 +1069,16 @@ class ApprovalLifecycle:
             return
         record = self._change(current, publication_owner=owner)
         grant_cancelled = False
+        outcome: dict[str, str] | Exception = resolution
         try:
             grant_cancelled = await self._publish_end(record, resolution, row)
         except Exception as exc:
-            # every publisher exit releases the gate; approve reports the error
-            self._release_gate(record, error=exc)
+            # approve reports the error; the gate carries it to an abort's waiter
+            outcome = exc
             raise
         finally:
-            if self._owns(record):
-                current = self._state.records.get(record.target.key)
-                if current is not None:
-                    if current.terminal_watchdog is not None:
-                        current.terminal_watchdog.cancel()
-                    self._remove(record.target.key)
+            # an unpublished record has no end to publish, but its gate still opens
+            self._end_record(record, outcome)
         # approval_end is already published after a cancelled history await; do not
         # retry it. Only a deferred grant-publication cancellation is propagated.
         if grant_cancelled:
@@ -1109,7 +1131,6 @@ class ApprovalLifecycle:
                     else None
                 )
                 record = self._change(record, live_end=end_result)
-                self._release_gate(record, resolution=resolution)
                 if terminal is not None:
                     record = self._change(
                         record, terminal_result=terminal_result, terminal=None
@@ -1124,10 +1145,8 @@ class ApprovalLifecycle:
                     **payload,
                 )
                 record = self._change(record, live_end=admission)
-                self._release_gate(record, resolution=resolution)
         elif isinstance(record.target.key, tuple):
             self._release_terminal(record)
-            self._release_gate(record, resolution=resolution)
         if isinstance(history_outcome, OSError):
             await self._report_persistence_failure(
                 record, "approval history could not be persisted"
@@ -1193,7 +1212,7 @@ class ApprovalLifecycle:
     ) -> None:
         target = record.target
         if durable_state is None:
-            self._remove(target.key)
+            self._end_record(record)
             self._admit(
                 EventDescriptor.ERROR,
                 session_id,
@@ -1205,7 +1224,7 @@ class ApprovalLifecycle:
             )
             return
         if durable_state[1] is not None:
-            self._remove(target.key)
+            self._end_record(record)
             return
         request = target.request or policy.request_from_store(
             target.store_request_id, durable_state[0], label=label
@@ -1234,7 +1253,7 @@ class ApprovalLifecycle:
             if resolution is not None:
                 await asyncio.shield(self._finish_record(record, resolution))
             else:
-                self._remove(target.key)
+                self._end_record(record)
             return
         if record.disposition in {"grace", "reclaiming"}:
             record = self._mark_pending(record)
