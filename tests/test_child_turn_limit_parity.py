@@ -313,7 +313,7 @@ async def test_child_without_max_turns_matches_origin_main_snapshot(
             "system",
             "assistant",
         ],
-        "messages_sha256": "5f8600eefe5eb754bd2ba0e86495a4f7d0d0ca051b14da210b53083a654e953d",
+        "messages_sha256": "8a5161273359753c6975e3492c2c90078fa58ad7436750c9f097bf858e68c36f",
         "notice_count": 0,
         "result": {
             "content": "settled final · 6 turns · <ELAPSED> · 0 tool calls · error=false · canceled=false",
