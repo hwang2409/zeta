@@ -1,0 +1,142 @@
+name: macOS pressure diagnostic (do not merge)
+
+on:
+  pull_request:
+    branches: [feature/computer-use]
+    types: [opened]
+
+permissions:
+  contents: read
+
+jobs:
+  subjects:
+    if: github.head_ref == 'cu/macos-pressure-diagnostic' && github.run_attempt == '1'
+    name: pressure (${{ matrix.name }})
+    runs-on: macos-latest
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: feature
+            sha: '999943d55932e2bb63e60d4a4cdfa843346bfbfb'
+          - name: main
+            sha: 'b83b1ad3e3c6383bcd384597893b3fd69b7c3f49'
+    env:
+      SUBJECT_SHA: ${{ matrix.sha }}
+      DIAGNOSTIC_SHA: ${{ github.event.pull_request.head.sha }}
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: Keep generated state outside the subject
+        env:
+          SUBJECT_NAME: ${{ matrix.name }}
+        run: |
+          root="$RUNNER_TEMP/macos-pressure"
+          mkdir -p "$root/$SUBJECT_NAME" "$root/tmp"
+          {
+            echo "PRESSURE_OUTPUT=$root/$SUBJECT_NAME"
+            echo "TMPDIR=$root/tmp"
+            echo "UV_PROJECT_ENVIRONMENT=$root/venv"
+            echo "UV_CACHE_DIR=$root/uv-cache"
+            echo "XDG_CACHE_HOME=$root/xdg"
+            echo "PYTEST_ADDOPTS=-o \"cache_dir=$root/pytest-cache\""
+            echo "ZETA_OWNER_COUNTS=$root/owner-counts.txt"
+            echo "PYTHONPATH=$GITHUB_WORKSPACE/instrumentation/.github/diagnostics"
+          } >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: instrumentation
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          path: subject
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify immutable inputs
+        shell: bash
+        run: |
+          actual=$(git -C subject rev-parse HEAD)
+          printf 'requested=%s\nactual=%s\n' "$SUBJECT_SHA" "$actual" > "$PRESSURE_OUTPUT/subject-status.txt"
+          test "$actual" = "$SUBJECT_SHA"
+          test "$(git -C instrumentation rev-parse HEAD)" = "$DIAGNOSTIC_SHA"
+          test -z "$(git -C subject status --porcelain)"
+          tree=$(git -C subject rev-parse 'HEAD^{tree}')
+          printf 'initial_tree=%s\n' "$tree" >> "$PRESSURE_OUTPUT/subject-status.txt"
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: '0.13.7'
+          enable-cache: false
+      - name: Prepare frozen environment
+        working-directory: subject
+        run: uv sync --frozen --extra otel --extra code
+      - name: Run matched suite
+        id: suite
+        working-directory: subject
+        timeout-minutes: 58
+        run: |
+          python3 ../instrumentation/.github/diagnostics/macos_pressure.py run --subject . --output "$PRESSURE_OUTPUT" -- \
+            uv run --frozen --extra otel --extra code pytest -q -n 4 --dist worksteal --durations=25 -p macos_pressure
+      - name: Record terminal subject state
+        if: always()
+        shell: bash
+        run: |
+          PRESSURE_OUTPUT="${PRESSURE_OUTPUT:-$RUNNER_TEMP/macos-pressure/$SUBJECT_NAME}"
+          mkdir -p "$PRESSURE_OUTPUT"
+          {
+            echo "suite_step=$SUITE_OUTCOME"
+            result=0
+            final=$(git -C subject rev-parse 'HEAD^{tree}') || result=1
+            echo "final_tree=$final"
+            git -C subject status --porcelain --untracked-files=all | { head -c 65536; cat >/dev/null; } || result=1
+            echo
+            git -C subject diff --quiet --exit-code HEAD -- || result=1
+            test "$(git -C subject rev-parse HEAD)" = "$SUBJECT_SHA" || result=1
+            grep -qx "initial_tree=$final" "$PRESSURE_OUTPUT/subject-status.txt" || result=1
+            echo "tracked_check=$result"
+          } >> "$PRESSURE_OUTPUT/subject-status.txt" 2>&1
+          exit "$result"
+        env:
+          SUBJECT_NAME: ${{ matrix.name }}
+          SUITE_OUTCOME: ${{ steps.suite.outcome }}
+      - name: Upload subject evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-pressure-${{ matrix.name }}
+          path: ${{ runner.temp }}/macos-pressure/${{ matrix.name }}
+          if-no-files-found: error
+          retention-days: 7
+
+  compare:
+    if: always() && github.head_ref == 'cu/macos-pressure-diagnostic' && github.run_attempt == '1'
+    needs: subjects
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: instrumentation
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: macos-pressure-*
+          path: ${{ runner.temp }}/subjects
+      - name: Compare available evidence
+        if: always()
+        run: |
+          python3 instrumentation/.github/diagnostics/macos_pressure.py compare \
+            --feature "$RUNNER_TEMP/subjects/macos-pressure-feature" \
+            --main "$RUNNER_TEMP/subjects/macos-pressure-main" --output "$RUNNER_TEMP/comparison"
+          cat "$RUNNER_TEMP/comparison/comparison.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload comparison
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-pressure-comparison
+          path: ${{ runner.temp }}/comparison
+          if-no-files-found: error
+          retention-days: 7
