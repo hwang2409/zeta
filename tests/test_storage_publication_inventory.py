@@ -61,6 +61,8 @@ _RAW_PUBLICATION = {
     ("core/session_files.py", "bump_generation", "os.replace"),
     # immutable model cache: published only after its pinned sha256 matches
     ("voice/whisper_cpp.py", "download_model", "os.replace"),
+    # Rebuildable model metadata cache, not stored session state.
+    ("providers/openai_catalog.py", "_write_cache", "os.replace"),
     ("core/transcript_recovery/__init__.py", "repair_transcript", "os.replace"),
     ("memory/reconciliation_state.py", "_write_receipt_archive", "os.replace"),
     ("memory/reconciliation_state.py", "_publish_bytes", "os.replace"),
