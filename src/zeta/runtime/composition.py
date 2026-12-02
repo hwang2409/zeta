@@ -107,6 +107,7 @@ def compose_runtime(
     memory_notice: Callable[[str], None] | None = None,
     require_selected_account: bool = True,
     telemetry: Telemetry | None = None,
+    durable_relay: bool = False,
 ) -> RuntimeComposition:
     """Build one session, policy, loop, and tool registry for any frontend."""
 
@@ -328,7 +329,9 @@ def compose_runtime(
             **loop_kwargs,
         )
         if project_registry is not None and metadata.project_id and not metadata.parent_session_id:
-            register_relay(registry, loop._get_relay_bridge)
+            register_relay(registry, lambda: loop.relay_bridge)
+        if durable_relay and metadata.project_id and not metadata.parent_session_id:
+            loop.configure_relay(manager, metadata)
         loop.explicit_finish = config.agents_explicit_finish
 
         def prepare_project_context(projection: Any) -> ProjectContext:

@@ -87,7 +87,7 @@ async def test_relay_transport_error_does_not_expose_authorization(tmp_path):
     assert result["content"][0]["text"] == "cannot reach the relay; try again later"
     assert status == before, "a failed join must not change the public status while off"
     assert status["structuredContent"] == {
-        "state": "off", "address": None, "text": "relay is off; join an address to become reachable",
+        "state": "off", "address": None, "last_error": None, "text": "relay is off; join an address to become reachable",
     }
     assert bearer not in repr((result, status))
     assert "Authorization" not in repr((result, status))

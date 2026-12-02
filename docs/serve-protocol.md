@@ -1951,6 +1951,23 @@ The result contains `session` (full metadata or `null`), `state` (`idle`,
 instance that owns the approval. An approval may also carry `label`, an optional
 display-only string naming the call's target; it is absent when there is none.
 
+On protocol 1.1 and later, `status` includes `relay` when the viewed session
+has initialized a relay bridge or has saved relay presence. The shape is
+`{"state": string, "address": string | null, "last_error": string | null}`.
+The states are `off`, `joining`, `live`, `reconnecting`, `degraded`, and
+`closed`. Only `live` means relay-ready: the lease is valid and the
+message stream has opened. `degraded` is stable after an enrollment or
+address failure; check enrollment and explicitly join again, or leave to
+clear the saved address.
+
+Native `zeta serve` saves only the desired relay address
+(`<slug>/<project_id>/<name>`) on an approved join by a top-level project
+session. An explicit `resume` after restart restores that address without a
+model turn and waits for the first `live`, `reconnecting`, or `degraded`
+result. Starting the listener does not select a session. `leave` clears the
+saved address; process shutdown does not. Session data never stores the
+relay lease or bearer. TUI and `-p` do not restore served presence.
+
 `state` is `"running"` whenever a state-changing request would refuse with
 `-32004` (`a turn is already running`): during a turn, and while a queued
 notification turn runs its setup before its `turn_start`. With `session_park`,

@@ -38,6 +38,7 @@ def capture_slash_status(
     hooks = loop.hooks
     transcript_store = loop.store
     transcript_refs = transcript_store.branch_refs()
+    relay = loop.relay_status() if transcript_session_id in (None, session_id) else None
     return SlashStatusSnapshot(
         base=SlashStatus(
             session_id=session_id,
@@ -90,6 +91,10 @@ def capture_slash_status(
                 else ()
             ),
             project_context_health=project_context_health,
+            relay_status=(
+                " ".join(value for key in ("state", "address", "last_error") if (value := relay[key]))
+                if relay is not None else None
+            ),
             otel_status=otel_status,
             otel_receiver=otel_receiver,
         ),

@@ -547,6 +547,7 @@ class SlashStatus:
     automatic_memory_failure: str | None = None
     transcript_index_failure: str | None = None
     project_context_health: str | None = None
+    relay_status: str | None = None
     explicit_finish: bool = False
     connection_setup_counts: tuple[Mapping[str, object], ...] = ()
     max_agent_depth: int = 3
@@ -796,6 +797,8 @@ def _format_status(status: SlashStatus) -> str:
             f"project_context_health: {status.project_context_health or 'healthy'}",
         ]
     )
+    if status.relay_status is not None:
+        lines.append(f"relay: {status.relay_status}")
     if status.todo_counts is not None:
         pending, in_progress, completed, canceled = status.todo_counts
         lines.append(
