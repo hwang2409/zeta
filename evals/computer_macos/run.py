@@ -4,7 +4,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import fcntl
+import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -86,35 +88,46 @@ async def wait_for_quiet(backend, budget: float, *, settle: bool) -> float:
 
 
 @contextmanager
-def eval_home(root: Path):
+def eval_home(root: Path, *, isolated_account=False):
     home = root / "zeta-home"
     home.mkdir(mode=0o700)
     (home / "settings.toml").write_text(POLICY, encoding="utf-8")
-    with patch.dict(os.environ, ZETA_HOME=str(home), ZETA_ACCOUNT_HOME=str(Path.home() / ".zeta")):
+    account_home = home if isolated_account else Path.home() / ".zeta"
+    with patch.dict(os.environ, ZETA_HOME=str(home), ZETA_ACCOUNT_HOME=str(account_home)):
         yield home
+
+
+async def _computer_registry(backend, workspace: Path, home: Path, runtime: AsyncExitStack):
+    from zeta.config.settings import load_settings
+    from zeta.core.approval import ApprovalPolicy
+    from zeta.core.store import ConversationStore
+    from zeta.skills import SkillCatalog
+    from zeta.tools import ToolRegistry
+
+    if Path(os.environ["ZETA_HOME"]) != home or home.parent != workspace.parent:
+        raise RuntimeError("eval approvals require the disposable Zeta home")
+    session = await asyncio.to_thread(ConversationStore, workspace / "session", cwd=workspace)
+    runtime.push_async_callback(asyncio.to_thread, session.close)
+    registry = ToolRegistry(
+        workspace, session_store=session, skill_catalog=SkillCatalog.empty(), computer=load_settings(home=home).settings.computer,
+        approval_policy=ApprovalPolicy(always_allow=("computer",), default="deny"), enforce_approvals=True,
+        tool_allow=("computer",), required_tool_names=("computer",),
+    )
+    runtime.push_async_callback(registry.close)
+    registry.computer_backend = backend
+    runtime.callback(setattr, registry, "computer_backend", None)
+    return registry, session
 
 
 async def agent_run(
     provider, backend, workspace: Path, home: Path, prompts: tuple[str, ...], row: dict, runtime: AsyncExitStack,
     between_turns: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
-    from zeta.config.settings import load_settings
-    from zeta.core.approval import ApprovalPolicy
     from zeta.core.slash import UsageSnapshot, _snapshot_cost
-    from zeta.core.store import ConversationStore
     from zeta.protocol.types import MessageOrigin, StreamEventType
     from zeta.runtime.loop import AgentLoop
-    from zeta.skills import SkillCatalog
-    from zeta.tools import ToolRegistry
 
-    if Path(os.environ["ZETA_HOME"]) != home or home.parent != workspace.parent:
-        raise RuntimeError("eval approvals require the disposable Zeta home")
     actions: Counter[str] = Counter()
-    approvals = ApprovalPolicy(always_allow=("computer",), default="deny")
-    skills = SkillCatalog.empty()
-    settings = load_settings(home=home).settings
-    session = await asyncio.to_thread(ConversationStore, workspace / "session", cwd=workspace)
-    runtime.push_async_callback(asyncio.to_thread, session.close)
 
     def usage(data):
         sample = UsageSnapshot(
@@ -133,16 +146,10 @@ async def agent_run(
             row["estimated_cost_usd"] = (row["estimated_cost_usd"] or 0) + cost
 
     try:
-        registry = ToolRegistry(
-            workspace, session_store=session, skill_catalog=skills, computer=settings.computer,
-            approval_policy=approvals, enforce_approvals=True, tool_allow=("computer",), required_tool_names=("computer",),
-        )
-        runtime.push_async_callback(registry.close)
-        registry.computer_backend = backend
-        runtime.callback(setattr, registry, "computer_backend", None)
+        registry, session = await _computer_registry(backend, workspace, home, runtime)
         loop = AgentLoop(
-            provider, session, registry=registry, skill_catalog=skills, skip_mcp_mount=True,
-            approval_policy=approvals, freeze_live_config=True, max_turns=24, usage_sink=usage,
+            provider, session, registry=registry, skill_catalog=registry.skill_catalog, skip_mcp_mount=True,
+            approval_policy=registry.approval_policy, freeze_live_config=True, max_turns=24, usage_sink=usage,
             system_prompt=("You are running a controlled desktop eval. Use only the computer tool and only "
                            "the visible local fixture. Never access other apps, personal data, other folders, "
                            "websites, or dialogs unrelated to the task. Stop if the fixture is unavailable. "
@@ -187,6 +194,95 @@ async def agent_run(
             row.setdefault("refused_shortcuts", []).extend(shortcuts)
 
 
+def _proof_result(result, action):
+    structured = result.get("structuredContent")
+    computer = structured.get("computer") if isinstance(structured, dict) else None
+    content = result.get("content")
+    if isinstance(computer, dict) and computer.get("outcome_unverified") is True:
+        raise ValueError(f"public computer {action} outcome unverified; retire this clone")
+    if (result.get("isError") is not False or result.get("isCanceled")
+            or not isinstance(computer, dict) or computer.get("action") != action
+            or computer.get("control") != "idle" or computer.get("frontmost_bundle_id") != TEXTEDIT
+            or not isinstance(content, list) or not content
+            or any(not isinstance(block, dict) or "path" in block or block.get("truncated")
+                   or block.get("type") not in ("text", "image")
+                   or not isinstance(block.get("text" if block["type"] == "text" else "data"), str) for block in content)):
+        raise ValueError(f"public computer {action} did not return a successful inline TextEdit result")
+    return content, computer
+
+
+def _proof_observation(result, expected):
+    from zeta.tools.computer.observation import valid_element_id
+
+    content, computer = _proof_result(result, "observe")
+    if (computer.get("ax_partial") is not False or computer.get("has_screenshot") is not True
+            or [block["type"] for block in content] != ["text", "image", "text"]
+            or not content[0]["text"].startswith("screenshot ")):
+        raise ValueError("public observe did not return a complete AX snapshot")
+    header, *lines = content[2]["text"].split("\n")
+    count = computer.get("ax_elements")
+    if (type(count) is not int or count != len(lines)
+            or header != f"AX snapshot: {count} elements; bounds=[x,y,width,height] in screenshot pixels"):
+        raise ValueError("public observe returned an invalid AX snapshot header")
+    areas = [line for line in lines if re.match(r"^[ \t]*(?:\S+[ \t]+)?AXTextArea(?=$|[ /\t])", line)]
+    area = re.fullmatch(r"(?:(\S+) )?AXTextArea(?:/\S+)?(?: (.*))?", areas[0]) if len(areas) == 1 else None
+    if area is None or not valid_element_id(area[1]):
+        raise ValueError("public observe requires one AXTextArea with a valid id")
+    fields = area[2] or ""
+    decoder = json.JSONDecoder()
+    if fields.startswith("label="):
+        label, end = decoder.raw_decode(fields, len("label="))
+        if not isinstance(label, str) or not fields.startswith(" value=", end):
+            raise ValueError("public observe returned an invalid AXTextArea label")
+        fields = fields[end + 1:]
+    if not fields.startswith("value="):
+        raise ValueError("public observe omitted the AXTextArea value")
+    value, end = decoder.raw_decode(fields, len("value="))
+    if (not value or value != expected
+            or not re.fullmatch(r"(?: disabled)?(?: focused)?(?: bounds=\[[0-9]+(?:,[0-9]+){3}\])?", fields[end:])):
+        raise ValueError("public observe returned an unexpected AXTextArea value or suffix")
+    return area[1], value
+
+
+async def _prove_vm_edit(backend, workspace, home, row, runtime):
+    from zeta.protocol.types import ToolCall
+
+    registry, session = await _computer_registry(backend, workspace, home, runtime)
+    registry.bind_approval_store(session)
+
+    async def call(call_id, action, **arguments):
+        row["computer_calls"] += 1
+        row["actions"][action] = row["actions"].get(action, 0) + 1
+        # The registry and VM transport own abort and committed receipt delivery.
+        return await registry.execute(ToolCall(call_id, "computer", {"action": action, **arguments}))
+
+    task = vm_io.PUBLIC_EDIT_TASK
+    expected = task.expected["tide.txt"]
+    element_id, before = _proof_observation(await call("observe-before", "observe"), task.initial["tide.txt"])
+    after = before.replace("low", "high", 1)
+    if before.count("low") != 1 or after != expected:
+        raise ValueError("unexpected proof replacement")
+    blocks, edit = _proof_result(await call("edit", "edit_text", element_id=element_id,
+                                           edits=[{"old": before, "new": after}]), "edit_text")
+    revision = edit.get("revision")
+    summary = f"edit_text: 1 changed operations, {len(expected)} chars, 1 lines; revision {revision}"
+    if (not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}", revision)
+            or any(type(edit.get(key)) is not int or edit[key] != value for key, value in
+                   (("changed_operations", 1), ("final_chars", len(expected)), ("final_lines", 1)))
+            or edit.get("has_screenshot") is not False or len(blocks) != 1
+            or blocks[0].get("text") != summary):
+        raise ValueError("public edit_text rendered or structured receipt did not match the proof edit")
+    after_id, readback = _proof_observation(await call("observe-after", "observe"), expected)
+    blocks, saved = _proof_result(await call("save", "key", text="cmd+s"), "key")
+    if (saved.get("has_screenshot") is not True or [block["type"] for block in blocks[:2]] != ["text", "image"]
+            or not blocks[0]["text"].startswith("screenshot ")):
+        raise ValueError("public key did not return a save screenshot")
+    row["screenshots"] = 3
+    # Keep the validated proof evidence without printing images or unrelated AX rows.
+    print(f"public proof: observe {element_id} {before!r} -> {summary} -> "
+          f"observe {after_id} {readback!r} -> key cmd+s", flush=True)
+
+
 async def _bounded(tasks, force_stop, *, deadline=None) -> tuple[list[str], bool]:
     """One wall-clock budget; never wait for a cancelled task to cooperate."""
     pending = {asyncio.create_task(operation): name for name, operation in tasks.items()}
@@ -215,8 +311,11 @@ async def _bounded(tasks, force_stop, *, deadline=None) -> tuple[list[str], bool
 async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
     from .reset import ForeignWindow, SkipTask, TaskSafetyStop, UnsafeDesktop
 
-    task = TASKS[task_id]
     vm = backend.vm if isinstance(backend, VmDesktop) else None
+    proof = task_id == vm_io.PUBLIC_EDIT_TASK_ID
+    if proof and vm is None:
+        raise ValueError("the public edit proof requires an owned VM")
+    task = vm_io.PUBLIC_EDIT_TASK if proof else TASKS[task_id]
     row = {"task": task_id, "trial": trial, "window_check": "not_checked", "success": False, "failure_reason": None, "wall_seconds": 0.0,
            "phase_reached": 0, "agent_turns": 0, "steps": 0, "actions": {}, "computer_calls": 0, "actions_per_turn": None,
            "screenshots": 0, "input_tokens": None, "output_tokens": None,
@@ -267,11 +366,14 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
             row["phase_reached"] = 2
 
         prompts = (task.prompt, task.second_prompt) if task.second_prompt else (task.prompt,)
-        await agent_run(provider, backend, workspace, home, prompts, row, runtime,
-                        between_turns=handoff if task.second_app else None)
+        if proof:
+            await _prove_vm_edit(backend, workspace, home, row, runtime)
+        else:
+            await agent_run(provider, backend, workspace, home, prompts, row, runtime,
+                            between_turns=handoff if task.second_app else None)
         if vm is not None:
             await vm.pull(folder, task)
-            reasons = [await vm_io.grade_vm_files(folder, vm.trial_deadline)]
+            reasons = [await vm_io.grade_vm_files(folder, task, vm.trial_deadline)]
         else:
             reasons = [web.grade() if web else None, grade_files(folder, task) if web is None or task.second_app else None]
         row["failure_reason"] = "; ".join(reason for reason in reasons if reason) or None
@@ -464,18 +566,20 @@ async def trial_with_retry(args, task_id, trial, backend, root, home, result, ou
 async def suite(args, lane: Path, output: Path) -> dict:
     from .reset import Desktop, UnsafeDesktop
 
+    proof = args.command == "prove-vm-edit-text"
     name = getattr(args, "vm_guest", None)
     vm = None
     if name is not None:
-        if (args.tasks != ["textedit-fill"] or args.group is not None or args.trials != 1
-                or not args.require_no_existing_windows or "ZETA_COMPUTER_HELPER" in os.environ):
-            raise ValueError("VM mode requires --tasks textedit-fill --trials 1 --require-no-existing-windows and no helper override")
+        if "ZETA_COMPUTER_HELPER" in os.environ:
+            raise ValueError("VM mode permits no helper override")
+        if not proof and (args.tasks != ["textedit-fill"] or args.group is not None or args.trials != 1
+                          or not args.require_no_existing_windows):
+            raise ValueError("VM mode requires --tasks textedit-fill --trials 1 --require-no-existing-windows")
         vm = VmTextEdit(name, lane)
-    task_ids = args.tasks or GROUPS[args.group or "v2"]
     helper = Path(os.environ.get("ZETA_COMPUTER_HELPER", lane / "helper/zeta-computer-helper")).expanduser()
     stamp = datetime.now(UTC).isoformat()
-    result = {"schema": SCHEMA, "git_sha": _revision(), "helper_hello": None, "provider": args.provider,
-                  "model": args.model, "started_at": stamp, "trials": [], "status": "aborted", "failure_reason": None}
+    result = {"schema": SCHEMA, "git_sha": _revision(), "helper_hello": None, "provider": None if proof else args.provider,
+                  "model": None if proof else args.model, "started_at": stamp, "trials": [], "status": "aborted", "failure_reason": None}
     if sys.platform != "darwin":
         raise RuntimeError("real desktop eval requires macOS")
     if vm is None and not helper.is_file():
@@ -487,7 +591,7 @@ async def suite(args, lane: Path, output: Path) -> dict:
             raise ValueError("--output must be a new .json path")
         root = Path(directory).resolve()
         try:
-            with eval_home(root) as home:
+            with eval_home(root, isolated_account=proof) as home:
                 if vm is not None:
                     await vm.bootstrap()
                 backend = (Desktop([str(helper)], require_no_windows=args.require_no_existing_windows)
@@ -495,10 +599,15 @@ async def suite(args, lane: Path, output: Path) -> dict:
                 try:
                     result["helper_hello"] = hello = await backend.hello()
                     await backend.preflight(hello)
-                    budget = SuiteBudget(time.monotonic() + len(task_ids) * args.trials * (TRIAL_SECONDS + CLEANUP_SECONDS), BUSY_SECONDS)
-                    for task_id in task_ids:
-                        for trial in range(1, args.trials + 1):
-                            await trial_with_retry(args, task_id, trial, backend, root, home, result, output, budget)
+                    if proof:
+                        with TemporaryDirectory(dir=root, prefix="trial-") as workspace:
+                            await run_trial(vm_io.PUBLIC_EDIT_TASK_ID, 1, None, backend, Path(workspace), home, result["trials"])
+                    else:
+                        task_ids = args.tasks or GROUPS[args.group or "v2"]
+                        budget = SuiteBudget(time.monotonic() + len(task_ids) * args.trials * (TRIAL_SECONDS + CLEANUP_SECONDS), BUSY_SECONDS)
+                        for task_id in task_ids:
+                            for trial in range(1, args.trials + 1):
+                                await trial_with_retry(args, task_id, trial, backend, root, home, result, output, budget)
                 finally:
                     if vm is not None:
                         primary = sys.exc_info()[1]
@@ -548,6 +657,9 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--provider", default=DEFAULT_PROVIDER)
     run.add_argument("--model", default=DEFAULT_MODEL)
     run.add_argument("--output", type=Path)
+    proof = commands.add_parser("prove-vm-edit-text", help="prove one public TextEdit edit in an owned VM", allow_abbrev=False)
+    proof.add_argument("--vm-guest", required=True, metavar="NAME")
+    proof.add_argument("--output", required=True, type=Path, metavar="NEW.json")
     diff = commands.add_parser("compare", help="print a Markdown comparison")
     diff.add_argument("base", type=Path)
     diff.add_argument("head", type=Path)
@@ -574,7 +686,7 @@ def main() -> None:
         if args.command == "compare":
             print(compare(args.base, args.head))
             return
-        if args.trials < 1 or (args.tasks and len(set(args.tasks)) != len(args.tasks)):
+        if args.command == "run" and (args.trials < 1 or (args.tasks and len(set(args.tasks)) != len(args.tasks))):
             cli.error("--trials must be positive and --tasks must not contain duplicates")
         lane = Path.home() / ".zeta/scratch/cu-improve"
         output = args.output or lane / "results" / datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ.json")

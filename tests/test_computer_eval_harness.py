@@ -1056,7 +1056,8 @@ async def test_vm_textedit_trial_fixture_seam(monkeypatch, tmp_path, stall):
         events.append('seed-host')
         seed(folder, task)
 
-    async def grade(folder, deadline):
+    async def grade(folder, task, deadline):
+        assert task is TASKS['textedit-fill']
         events.append('grade')
         return grade_files(folder, TASKS['textedit-fill'])
 
@@ -1537,44 +1538,198 @@ async def test_vm_storage_deadline_reaps_candidate_before_publish(monkeypatch, t
     assert list(host.iterdir()) == [host / 'tide.txt']
 
 
+_TEXTEDIT_ID = "11111111-1111-1111-1111-111111111111:1"
+_TEXT_AREA = f'{_TEXTEDIT_ID} AXTextArea value="The tide is low."'
+
+
+def _rendered_observation(lines):
+    header = f"AX snapshot: {len(lines)} elements; bounds=[x,y,width,height] in screenshot pixels"
+    return {"isError": False, "content": [
+        {"type": "text", "text": "screenshot 8x8 image/png scale=1 origin=0,0"},
+        {"type": "image", "data": "test image"},
+        {"type": "text", "text": "\n".join([header, *lines])},
+    ], "structuredContent": {"computer": {
+        "action": "observe", "control": "idle", "frontmost_bundle_id": TEXTEDIT,
+        "has_screenshot": True, "ax_partial": False, "ax_elements": len(lines),
+    }}}
+
+
+def test_vm_proof_observation_decodes_json_fields():
+    from evals.computer_macos.run import _proof_observation
+
+    row = fr'{_TEXTEDIT_ID} AXTextArea label="a quote: \"; value=literal" value="The tide is l\u006fw." focused bounds=[0,0,8,8]'
+    assert _proof_observation(_rendered_observation([row]), "The tide is low.") == (_TEXTEDIT_ID, "The tide is low.")
+
+
+@pytest.mark.parametrize("fault, lines, expected", [
+    ("partial", [_TEXT_AREA], "The tide is low."),
+    ("error", [_TEXT_AREA], "The tide is low."),
+    ("spill", [_TEXT_AREA], "The tide is low."),
+    ("rows", [], "The tide is low."),
+    ("rows", [_TEXT_AREA, _TEXT_AREA], "The tide is low."),
+    ("rows", [_TEXT_AREA, 'AXTextArea'], "The tide is low."),
+    ("rows", [_TEXT_AREA, _TEXT_AREA.replace(" AXTextArea", "  AXTextArea")], "The tide is low."),
+    ("id", [_TEXT_AREA.replace(_TEXTEDIT_ID, "bogus")], "The tide is low."),
+    ("missing", [_TEXT_AREA.split(" value=")[0]], "The tide is low."),
+    ("empty", [_TEXT_AREA.replace("The tide is low.", "")], "The tide is low."),
+    ("bad-json", [_TEXT_AREA[:-1]], "The tide is low."),
+    ("trailing", [_TEXT_AREA + ' value="second"'], "The tide is low."),
+    ("wrong-before", [_TEXT_AREA.replace("low", "high")], "The tide is low."),
+    ("wrong-after", [_TEXT_AREA], "The tide is high."),
+])
+def test_vm_proof_observation_refuses_ambiguous_or_malformed_results(fault, lines, expected):
+    from evals.computer_macos.run import _proof_observation
+
+    result = _rendered_observation(lines)
+    if fault == "partial":
+        result["structuredContent"]["computer"]["ax_partial"] = True
+    if fault == "error":
+        result["isError"] = True
+    if fault == "spill":
+        result["content"][-1]["path"] = "spill.txt"
+    with pytest.raises(ValueError):
+        _proof_observation(result, expected)
+
+
+def test_vm_proof_cli_requires_fixed_args_and_foreground_owner(monkeypatch, tmp_path):
+    from evals.computer_macos import run
+
+    proof = ["prove-vm-edit-text", "--vm-guest", "probe", "--output", str(tmp_path / "result.json")]
+    for argv in (proof[:-2], [proof[0], *proof[3:]], [*proof, "--model", "unused"],
+                 [*proof, "--provider", "unused"], [*proof, "--tasks", "textedit-fill"]):
+        with pytest.raises(SystemExit) as exc:
+            parser().parse_args(argv)
+        assert exc.value.code == 2
+    monkeypatch.setattr(run.sys, "argv", ["run.py", *proof])
+    monkeypatch.delenv("ZETA_EVAL_VM_NAME", raising=False)
+    monkeypatch.delenv("ZETA_COMPUTER_HELPER", raising=False)
+    with pytest.raises(SystemExit) as exc:
+        run.main()
+    assert exc.value.code == 2
+    assert not (tmp_path / "result.json").exists()
+
+
+def test_vm_proof_cli_retains_guest_on_unverified_teardown(monkeypatch, tmp_path):
+    from evals.computer_macos import run
+
+    async def unverified(*args):
+        raise run.vm_io.unverified_teardown()
+
+    # test-contract: seam simulate the existing VM teardown failure at the CLI's suite boundary
+    monkeypatch.setattr(run, "_interruptible", unverified)
+    monkeypatch.setattr(run.vm_io, "teardown_unverified", False)
+    monkeypatch.setattr(run.sys, "argv", [
+        "run.py", "prove-vm-edit-text", "--vm-guest", "probe", "--output", str(tmp_path / "result.json"),
+    ])
+    with pytest.raises(SystemExit) as exc:
+        run.main()
+    assert exc.value.code == 74
+
+
+def test_vm_proof_storage_rejects_unknown_selector(tmp_path):
+    from evals.computer_macos.vm_textedit import _storage_work
+
+    # test-contract: seam call the storage subprocess entrypoint with an invalid selector
+    with pytest.raises(ValueError, match="unsupported VM TextEdit fixture selector"):
+        _storage_work("grade", tmp_path / "unread", "arbitrary")
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize('stall', [None, 'cancel', 'deadline'])
-async def test_vm_valid_owned_suite_direct_type_save_without_provider(monkeypatch, tmp_path, stall):
+@pytest.mark.parametrize('scenario', ['pass', 'cancel', 'deadline', 'unsaved', 'wrong-receipt'])
+async def test_vm_valid_owned_suite_public_edit_save_without_provider(monkeypatch, tmp_path, scenario):
+    import base64
     import hashlib
+    import os
     import sys
+    from io import BytesIO
+
+    from PIL import Image
 
     from evals.computer_macos import run
     from evals.computer_macos.reset import UnsafeDesktop
     from zeta.providers import factory
+    from zeta.tools import ToolRegistry
+
+    calls = []
+    execute = ToolRegistry.execute
+    edit_signal = None
+
+    async def record_execute(self, call, **kwargs):
+        assert not kwargs and call.name == 'computer'
+        assert os.environ['ZETA_ACCOUNT_HOME'] == os.environ['ZETA_HOME'] != str(Path.home() / '.zeta')
+        nonlocal edit_signal
+        edit_signal = self.abort_signal
+        with events.open('a') as out:
+            print(f"public:{call.arguments['action']}", file=out)
+        result = await execute(self, call)
+        calls.append((call.arguments, result))
+        assert result["isError"] is False, result
+        if scenario == 'wrong-receipt' and call.arguments['action'] == 'edit_text':
+            result['content'][0]['text'] = result['content'][0]['text'].replace('1 changed', '0 changed')
+        return result
+
+    wire_call = run.VmDesktop._call
+
+    async def record_wire(self, op, **kwargs):
+        if op == 'ax_action':
+            assert edit_signal is not None and kwargs['abort_signal'] == edit_signal
+        return await wire_call(self, op, **kwargs)
+
+    # test-contract: seam record real public dispatch and check the same abort signal reaches the wire
+    monkeypatch.setattr(ToolRegistry, 'execute', record_execute)
+    # test-contract: seam inspect abort identity at the real VM wire entry
+    monkeypatch.setattr(run.VmDesktop, '_call', record_wire)
 
     transport = _fake_vm(monkeypatch, tmp_path, tmp_path / 'unused')
     helper = tmp_path / 'zeta-computer-helper'
     events = tmp_path / 'events'
-    task = TASKS['textedit-fill']
+    image = BytesIO()
+    Image.new('RGB', (8, 8)).save(image, format='PNG')
+
     script = '''import json, pathlib, sys
 assert sys.argv[1:] == ['--confine-to-window']
 root = pathlib.Path(__file__).parent
 claimed = False
+path = root / 'runs' / GENERATION / 'fixture' / 'tide.txt'
+text = None
+observations = 0
 for line in sys.stdin:
     req = json.loads(line)
     op = req['op']
     with (root / 'events').open('a') as out:
         print(op, file=out)
     reply = dict(id=req['id'], ok=True, version='0.1.0', kill_switch=True, accessibility=True,
-                 screen_recording=True, locked=False, secure_input=False, has_windows=False,
+                 screen_recording=True, locked=False, secure_input=False, frontmost_bundle_id='com.apple.TextEdit', has_windows=False,
                  launch='textedit', window_check='unchanged', closed=True)
     if op == 'confine_claim':
         claimed = True
         reply['claimed'] = True
-    if op in ('type', 'key'):
+        text = path.read_text()
+        assert text == 'The tide is low.'
+    if op == 'ax_snapshot':
         assert claimed
-    if op == 'type':
-        text = req['text']
+        observations += 1
+        reply.update(nodes=[dict(id=f'11111111-1111-1111-1111-111111111111:{observations}',
+                                 role='AXTextArea', value=text)], partial=False, has_window=True)
+    if op == 'ax_action':
+        assert claimed and observations == 1 and req['action'] == 'edit_text'
+        assert req['element_id'] == '11111111-1111-1111-1111-111111111111:1'
+        assert req['edits'] == [dict(old=text, new='The tide is high.')]
+        text = req['edits'][0]['new']
+        reply.update(changed_operations=1, final_chars=len(text), final_lines=1, revision='a' * 64)
+    if op == 'screenshot':
+        reply.update(png_b64=PNG, width=8, height=8, scale=1, origin_x=0, origin_y=0)
+    if op == 'fingerprint':
+        reply.update(ok=False, error=dict(code='settle_unavailable', message='visual settle unavailable'))
     if op == 'key':
-        (root / 'runs' / GENERATION / 'fixture' / 'tide.txt').write_text(text)
+        assert claimed and observations == 2 and req['combo'] == 'cmd+s', req
+        if SAVE:
+            path.write_text(text)
+    assert op != 'type'
     print(json.dumps(reply), flush=True)
 '''
-    helper.write_text(f'#!{sys.executable}\nGENERATION = {transport.generation!r}\n' + script)
+    helper.write_text(f'#!{sys.executable}\nGENERATION = {transport.generation!r}\n'
+                      f'SAVE = {scenario != "unsaved"!r}\nPNG = {base64.b64encode(image.getvalue()).decode()!r}\n' + script)
     helper.chmod(0o700)
     transport.sha = hashlib.sha256(helper.read_bytes()).hexdigest()
     (tmp_path / '.zeta-cu-owner' / 'owner').write_text(f'{transport.generation}\n{transport.mac}\n{transport.sha}\n')
@@ -1586,20 +1741,18 @@ for line in sys.stdin:
         def __init__(self, vm):
             super().__init__(vm, vm._ssh_argv('exec'))
 
+        async def shutdown(self):
+            assert not transport.fixture.exists()
+            assert output.read_bytes() == b''
+            await super().shutdown()
+            with events.open('a') as out:
+                print('shutdown', file=out)
+
     async def bootstrap():
         pass
 
     def no_provider(*args, **kwargs):
         pytest.fail('no-model journey reached provider construction')
-
-    async def direct_act(provider, backend, workspace, home, prompts, row, runtime, **kwargs):
-        await backend.type_text(task.expected['tide.txt'])
-        await backend.key('super+s')
-
-    async def one_trial(args, task_id, trial, backend, root, home, result, output, budget):
-        workspace = root / 'trial'
-        workspace.mkdir()
-        await run.run_trial(task_id, trial, None, backend, workspace, home, result['trials'])
 
     monkeypatch.setattr(run, 'VmDesktop', FakeVmDesktop)
     monkeypatch.setattr(transport, 'bootstrap', bootstrap)
@@ -1607,10 +1760,8 @@ for line in sys.stdin:
     # test-contract: seam substitute checkout provenance, not VM behavior
     monkeypatch.setattr(run, '_revision', lambda: 'test-revision')
     monkeypatch.setattr(run.sys, 'platform', 'darwin')
-    monkeypatch.setattr(run, 'agent_run', direct_act)
-    monkeypatch.setattr(run, 'trial_with_retry', one_trial)
     monkeypatch.setattr(factory, 'build_backend', no_provider)
-    args = parser().parse_args(['run', '--tasks', 'textedit-fill', '--require-no-existing-windows', '--vm-guest', 'probe'])
+    args = parser().parse_args(['prove-vm-edit-text', '--vm-guest', 'probe', '--output', str(tmp_path / 'result.json')])
     output = tmp_path / 'result.json'
     monkeypatch.setenv('ZETA_COMPUTER_HELPER', str(helper))
     with pytest.raises(ValueError, match='no helper override'):
@@ -1619,7 +1770,7 @@ for line in sys.stdin:
     monkeypatch.delenv('ZETA_COMPUTER_HELPER')
     owner = await _fake_foreground(transport)
     try:
-        if stall is not None:
+        if scenario in {'cancel', 'deadline'}:
             worker = run.vm_io._storage_argv
             receipt = tmp_path / 'publish-started'
             graded = []
@@ -1654,7 +1805,7 @@ for line in sys.stdin:
                     publish_timeout = timer
                 return timer
 
-            if stall == 'deadline':
+            if scenario == 'deadline':
                 # test-contract: seam retain the real fixture deadline to expire it after worker entry
                 monkeypatch.setattr(asyncio, 'timeout_at', track_publish_timeout)
             suite_task = asyncio.create_task(run.suite(args, tmp_path, output))
@@ -1664,7 +1815,7 @@ for line in sys.stdin:
                         # test-contract: latency receipt from the owned final-publication worker
                         await asyncio.sleep(0.01)
                 assert receipt.exists(), 'final fixture publish did not enter bounded worker'
-                if stall == 'cancel':
+                if scenario == 'cancel':
                     suite_task.cancel()
                     with pytest.raises(asyncio.CancelledError):
                         await asyncio.wait_for(suite_task, 10)
@@ -1692,13 +1843,31 @@ for line in sys.stdin:
                         child.kill()
                         await asyncio.wait_for(child.communicate(), 10)
             return
+        if scenario in {'unsaved', 'wrong-receipt'}:
+            reason = ('incorrect file contents: tide.txt' if scenario == 'unsaved'
+                      else 'rendered or structured receipt did not match')
+            with pytest.raises(UnsafeDesktop, match=reason):
+                await asyncio.wait_for(run.suite(args, tmp_path, output), 20)
+            actions = [args['action'] for args, _ in calls]
+            assert actions == (['observe', 'edit_text', 'observe', 'key'] if scenario == 'unsaved'
+                               else ['observe', 'edit_text'])
+            assert output.read_bytes() == b'' and not transport.fixture.exists()
+            return
         result = await asyncio.wait_for(run.suite(args, tmp_path, output), 20)
     finally:
         await _stop_fake_foreground(owner)
     assert result['status'] == 'complete' and result['trials'][0]['success']
+    assert [args['action'] for args, _ in calls] == ['observe', 'edit_text', 'observe', 'key']
+    before = calls[0][1]['content'][-1]['text']
+    assert calls[1][0]['edits'] == [{'old': json.loads(before.rsplit(' value=', 1)[1]), 'new': 'The tide is high.'}]
+    assert result['provider'] is result['model'] is None
+    assert result['trials'][0]['task'] == 'vm-public-edit-proof'
     assert json.loads(output.read_text()) == result
     ops = events.read_text().splitlines()
-    assert ops.index('confine_claim') < ops.index('type') < ops.index('key') < ops.index('confine_close')
+    assert [op for op in ops if op.startswith('public:') or op in {'confine_claim', 'ax_action', 'key', 'confine_close'}] == [
+        'confine_claim', 'public:observe', 'public:edit_text', 'ax_action', 'public:observe', 'public:key', 'key', 'confine_close',
+    ]
+    assert ops[-1] == 'shutdown' and ops.count('shutdown') == 1
     assert not transport.fixture.exists()
 
 
