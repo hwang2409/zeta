@@ -30,6 +30,7 @@ from zeta.server import ZetaServer
 from zeta.server.approval_settlement.owner import TaskOwner, queue_traceback
 from zeta.server.runtime import ServerRuntime
 from zeta.server.session_controllers import SessionController
+from zeta.tools._web_clients import SessionWebClients
 
 _ZETA = str(Path(zeta.__file__).parent)
 _LOGGERS = ("zeta.server.server", "zeta.server.session_controllers")
@@ -189,12 +190,15 @@ async def refresh_publish(root: Root, monkeypatch: pytest.MonkeyPatch) -> dict[s
     await asyncio.to_thread(home.adapter().save, OAuthTokens("old-access", "old-refresh", 1))
     closes = []
     real_close = AccountHomes._close
+    joining, joined_receipts = asyncio.Event(), asyncio.Event()
 
     async def counted(self: AccountHomes) -> None:
         closes.append(self)
+        joining.set()
         await real_close(self)
+        joined_receipts.set()
 
-    # test-contract: seam count the homes' one final drain.
+    # test-contract: seam count the homes' one final drain and mark its receipt join.
     monkeypatch.setattr(AccountHomes, "_close", counted)
     try:
         refresh = asyncio.create_task(own_client(home))
@@ -211,15 +215,19 @@ async def refresh_publish(root: Root, monkeypatch: pytest.MonkeyPatch) -> dict[s
             opened = "opened"
         except AccountError as exc:
             opened = str(exc)
-        held = not closing.done()
+        await await_or_fail(joining.wait(), what="close reaches the receipt join")
+        # the refresh is gated off-loop, so only the receipt join keeps the drain pending
+        await asyncio.to_thread(lambda: None)
+        held = not joined_receipts.is_set() and not closing.done()
         home.allow()
         await await_or_fail(closing, what="root close")
+        durable = await home.durable()
         late = await outcome(asyncio.create_task(own_client(home, force=True)))
     finally:
         home.allow(2)
     return {"open during close": opened, "close waited": held, "refresh": await outcome(refresh),
             "joined": await outcome(joined), "refresh after close": late,
-            "durable": await home.durable(), "home closes": len(closes),
+            "durable": durable, "home closes": len(closes),
             "runtime closes": len(root.runtime_closes)}
 
 
@@ -358,3 +366,45 @@ async def test_root_close_joins_nested_owners(
         with contextlib.suppress(BaseException):
             await await_or_fail(server.close(), what="dispose server")
     assert observed == expected
+
+
+# Nested close owners on the same CloseOnce rule: owner type, its close body, its report.
+NESTED = {
+    "account-homes": (AccountHomes, "_close", "account homes close failed"),
+    "web-clients": (SessionWebClients, "_close_clients", "web clients close failed"),
+}
+
+
+@pytest.mark.parametrize("row", NESTED, ids=list(NESTED))
+@pytest.mark.asyncio
+async def test_nested_close_reports_a_failure_no_waiter_received_once(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, row: str
+) -> None:
+    owner_type, body, message = NESTED[row]
+    entered, release = asyncio.Event(), asyncio.Event()
+    error = RuntimeError("nested close failed")
+
+    async def failing(*_args: object) -> None:
+        entered.set()
+        await await_or_fail(release.wait(), what="release the failing close body")
+        raise error
+
+    # test-contract: seam fail the owner's close body once every waiter is cancelled.
+    monkeypatch.setattr(owner_type, body, failing)
+    caplog.set_level(logging.ERROR)
+    owner = owner_type()
+    waiters = [asyncio.create_task(owner.close()) for _ in range(2)]
+    await await_or_fail(entered.wait(), what="close body entered")
+    closer = owner._close_task
+    assert closer is not None
+    for waiter in waiters:
+        waiter.cancel()
+    outcomes = [await outcome(waiter) for waiter in waiters]
+    release.set()
+    async with asyncio.timeout(10):
+        # test-contract: seam nobody waits, so the close has no public end signal.
+        while not closer.done():
+            await asyncio.sleep(0)
+    await asyncio.sleep(0)  # the task's done callbacks run before this resumes
+    reports = [r.getMessage() for r in caplog.records if r.exc_info and r.exc_info[1] is error]
+    assert (outcomes, reports) == (["cancelled", "cancelled"], [message])

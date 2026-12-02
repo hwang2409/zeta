@@ -12,12 +12,17 @@ from concurrent.futures import Future
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..runtime.cleanup import CloseOnce
 from .registry import AccountError, AccountId
 
 if TYPE_CHECKING:
     from .store import AccountCredentials, AccountStore
 
 logger = logging.getLogger(__name__)
+
+
+def _report_close_failure(error: BaseException) -> None:
+    logger.error("account homes close failed", exc_info=(type(error), error, error.__traceback__))
 
 
 def home_identity(fd: int) -> tuple[int, int]:
@@ -132,7 +137,7 @@ class AccountHomes:
         self._pins: list[weakref.finalize] = []
         self._refreshes = _RefreshTasks()
         self._drain: tuple[Future[None], ...] | None = None
-        self._close_task: asyncio.Task[None] | None = None
+        self._close_task: CloseOnce | None = None
 
     def open(self, home: str | Path) -> AccountHome:
         """Bind off-loop using the store's checked directory open, not a leaf resolve."""
@@ -166,8 +171,8 @@ class AccountHomes:
         """Freeze and join once, on the authoritative root's event loop."""
         self.freeze()
         if self._close_task is None:
-            self._close_task = asyncio.create_task(self._close())
-        await asyncio.shield(self._close_task)
+            self._close_task = CloseOnce(self._close(), _report_close_failure)
+        await self._close_task.wait(finish_before_cancel=False)
 
     async def _close(self) -> None:
         assert self._drain is not None
