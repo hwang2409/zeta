@@ -11,7 +11,7 @@ import pytest
 
 from tests import test_server_websocket as websocket
 from tests.support.serve_close import close_serve
-from tests.support.server_client import event, request
+from tests.support.server_client import event, open_serve_tcp, request
 from tests.support.sockets import short_socket_path
 from zeta.server import ZetaServer
 
@@ -115,7 +115,7 @@ async def _connect(server: ZetaServer) -> tuple[asyncio.StreamReader, asyncio.St
     await asyncio.wait_for(server.start(), TIMEOUT)
     assert server.port is not None
     return await asyncio.wait_for(
-        asyncio.open_connection("127.0.0.1", server.port), TIMEOUT
+        open_serve_tcp(server), TIMEOUT
     )
 
 

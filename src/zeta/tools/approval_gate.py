@@ -67,56 +67,41 @@ class ApprovalGate:
                 result, execution_signal if signal is None else signal, approval_origin
             )
         if self.policy is not None and not skip_approval:
-            # Ephemeral (inline-shell) approvals are never durable rows, so they
-            # need no store read here, which keeps the submission-to-registration
-            # path free of an off-loop hop and lets concurrent inline approvals
-            # register in submit order. Durable approvals keep the log-synced
-            # async pre-check, which a delegated child needs to see a resolution
-            # a parent (a different store instance) wrote.
-            already_decided = (
-                persist_request
-                and await self.policy.durable_decision(tool_call.id) is not None
-            )
-            approval_started = (
-                not already_decided
-                and self.policy.decide(capability) is ApprovalDecision.ASK
-            )
-            slot_acquired = False
             decision: ApprovalDecision | None = None
-            if approval_started:
-                slot_acquired = await self.policy.acquire_approval_slot()
+            asked_at: float | None = None
+
+            def announce_pending() -> None:
+                nonlocal asked_at
+                # A listener may resolve or abort synchronously on this event.
+                asked_at = time.monotonic()
                 if lifecycle is not None:
                     lifecycle("approval_start")
                 span.approval_requested(decision=ApprovalDecision.ASK.value)
-                asked_at = time.monotonic()
+
+            def mark_resolved() -> None:
+                nonlocal approval_origin
+                approval_origin = "user"
 
             try:
-                authorize = self.policy.authorize
-                parameters = inspect.signature(authorize).parameters
-                kwargs: dict[str, object] = {}
-                if not persist_request and "persist_request" in parameters:
-                    kwargs["persist_request"] = False
-                if execution_token is not None and "execution_token" in parameters:
-                    kwargs["execution_token"] = execution_token
-                if capability is not None and "capability" in parameters:
-                    kwargs["capability"] = capability
-                decision = await authorize(tool_call, signal, **kwargs)
-                if approval_started or already_decided:
-                    approval_origin = "user"
+                decision = await self.policy.authorize(
+                    tool_call, signal, persist_request=persist_request,
+                    execution_token=execution_token, capability=capability,
+                    on_pending=announce_pending, on_resolved=mark_resolved,
+                )
+                if asked_at is not None:
+                    mark_resolved()
             except Exception as exc:  # noqa: BLE001 - report approval failures
                 return done(ToolResult(
                     tool_call.id, f"approval failed: {exc}", True
                 ))
             finally:
-                if approval_started:
+                if asked_at is not None:
                     span.approval_resolved(
                         decision=None if decision is None else str(decision),
                         duration=round((time.monotonic() - asked_at) * 1000),
                     )
                     if lifecycle is not None:
                         lifecycle("approval_end")
-                    if slot_acquired:
-                        self.policy.release_approval_slot()
             if decision is None:
                 return done(canceled_result(tool_call.id))
             if signal.is_set():

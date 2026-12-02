@@ -153,6 +153,7 @@ async def _session_swap(
         incoming = reservation.record
         with incoming.control.reserve_session_swap():
             try:
+                await incoming.control.controller_claimed()
                 yield incoming, leaving
             except BaseException:
                 if (

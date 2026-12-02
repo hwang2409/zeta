@@ -13,7 +13,7 @@ from contextlib import AsyncExitStack
 from dataclasses import replace
 from functools import wraps
 from io import StringIO
-from itertools import pairwise
+from itertools import count, pairwise
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 from unittest.mock import create_autospec
@@ -390,6 +390,21 @@ def _approval_capability(name: str, arguments: dict[str, object]) -> ResolvedCap
         None,
         arguments,
     )
+
+
+_approval_probe_ids = count()
+
+
+async def _child_approval_decision(
+    policy: ChildApprovalPolicy, capability: ResolvedCapability,
+) -> ApprovalDecision | None:
+    call = ToolCall(f"probe-{next(_approval_probe_ids)}", capability.tool, dict(capability.arguments))
+    if await asyncio.wait_for(policy.prepare(call, capability=capability), 10) is not None:
+        policy.discard_authorization(call.id)
+        return ApprovalDecision.ASK
+    return await asyncio.wait_for(policy.authorize(
+        call, AbortGenerationRegistry().new_generation(), capability=capability,
+    ), 10)
 
 
 @pytest.mark.parametrize("error_event", [False, True])
@@ -7361,7 +7376,8 @@ async def test_delegated_approvals_use_child_instance_keys(tmp_path: Path) -> No
     child_b_signal.abort()
 
 
-def test_parent_relative_allow_rule_does_not_authorize_child_other_repo(
+@pytest.mark.asyncio
+async def test_parent_relative_allow_rule_does_not_authorize_child_other_repo(
     tmp_path: Path,
 ) -> None:
     parent_cwd = tmp_path / "parent"
@@ -7381,13 +7397,14 @@ def test_parent_relative_allow_rule_does_not_authorize_child_other_repo(
     )
 
     assert (
-        child_policy.decide(_approval_capability("write", {"path": "src/file.py"}))
+        await _child_approval_decision(child_policy, _approval_capability("write", {"path": "src/file.py"}))
         is ApprovalDecision.ASK
     )
 
 
 @pytest.mark.parametrize("tool_name", ["bash", "run_background"])
-def test_parent_shell_allow_does_not_authorize_child_other_cwd(
+@pytest.mark.asyncio
+async def test_parent_shell_allow_does_not_authorize_child_other_cwd(
     tmp_path: Path, tool_name: str
 ) -> None:
     parent_cwd = tmp_path / "parent"
@@ -7409,14 +7426,15 @@ def test_parent_shell_allow_does_not_authorize_child_other_cwd(
     )
 
     assert (
-        child_policy.decide(
+        await _child_approval_decision(child_policy,
             _approval_capability(tool_name, {"command": "git clean -fd"})
         )
         is ApprovalDecision.ASK
     )
 
 
-def test_parent_shell_allow_applies_in_same_cwd(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_parent_shell_allow_applies_in_same_cwd(tmp_path: Path) -> None:
     cwd = tmp_path / "repo"
     cwd.mkdir()
     parent_store = ConversationStore(tmp_path / "sessions", cwd=cwd)
@@ -7427,7 +7445,7 @@ def test_parent_shell_allow_applies_in_same_cwd(tmp_path: Path) -> None:
     )
 
     assert (
-        child_policy.decide(
+        await _child_approval_decision(child_policy,
             _approval_capability("bash", {"command": "git status --short"})
         )
         is ApprovalDecision.ALLOW
@@ -7444,14 +7462,15 @@ def test_parent_shell_allow_applies_in_same_cwd(tmp_path: Path) -> None:
         child_cwd=alias,
     )
     assert (
-        aliased_child.decide(
+        await _child_approval_decision(aliased_child,
             _approval_capability("bash", {"command": "git status --short"})
         )
         is ApprovalDecision.ALLOW
     )
 
 
-def test_child_shell_explicit_cwd_and_persisted_cd_respected(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_child_shell_explicit_cwd_and_persisted_cd_respected(tmp_path: Path) -> None:
     parent_cwd = tmp_path / "repo"
     other_cwd = parent_cwd / "other"
     other_cwd.mkdir(parents=True)
@@ -7468,19 +7487,20 @@ def test_child_shell_explicit_cwd_and_persisted_cd_respected(tmp_path: Path) -> 
     )
 
     assert (
-        child_policy.decide(
+        await _child_approval_decision(child_policy,
             _approval_capability("bash", {"command": "git status", "cwd": "other"})
         )
         is ApprovalDecision.ASK
     )
     child_store.set_bash_cwd(str(other_cwd))
     assert (
-        child_policy.decide(_approval_capability("bash", {"command": "git status"}))
+        await _child_approval_decision(child_policy, _approval_capability("bash", {"command": "git status"}))
         is ApprovalDecision.ASK
     )
 
 
-def test_parent_allow_rule_still_applies_when_child_path_resolves_inside_it(
+@pytest.mark.asyncio
+async def test_parent_allow_rule_still_applies_when_child_path_resolves_inside_it(
     tmp_path: Path,
 ) -> None:
     parent_cwd = tmp_path / "parent"
@@ -7499,12 +7519,13 @@ def test_parent_allow_rule_still_applies_when_child_path_resolves_inside_it(
     )
 
     assert (
-        child_policy.decide(_approval_capability("write", {"path": "nested/file.py"}))
+        await _child_approval_decision(child_policy, _approval_capability("write", {"path": "nested/file.py"}))
         is ApprovalDecision.ALLOW
     )
 
 
-def test_symlink_out_of_allowed_tree_not_auto_allowed(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_symlink_out_of_allowed_tree_not_auto_allowed(tmp_path: Path) -> None:
     parent_cwd = tmp_path / "parent"
     outside = tmp_path / "outside"
     (parent_cwd / "src").mkdir(parents=True)
@@ -7513,12 +7534,13 @@ def test_symlink_out_of_allowed_tree_not_auto_allowed(tmp_path: Path) -> None:
     policy = _child_path_policy(tmp_path, parent_cwd)
 
     assert (
-        policy.decide(_approval_capability("write", {"path": "src/link/file.py"}))
+        await _child_approval_decision(policy, _approval_capability("write", {"path": "src/link/file.py"}))
         is ApprovalDecision.ASK
     )
 
 
-def test_symlink_into_allowed_tree_behavior(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_symlink_into_allowed_tree_behavior(tmp_path: Path) -> None:
     """A child alias into the canonical allowed tree remains auto-allowed."""
 
     parent_cwd = tmp_path / "parent"
@@ -7529,12 +7551,13 @@ def test_symlink_into_allowed_tree_behavior(tmp_path: Path) -> None:
     policy = _child_path_policy(tmp_path, parent_cwd, child_cwd=child_cwd)
 
     assert (
-        policy.decide(_approval_capability("write", {"path": "alias/file.py"}))
+        await _child_approval_decision(policy, _approval_capability("write", {"path": "alias/file.py"}))
         is ApprovalDecision.ALLOW
     )
 
 
-def test_nonexistent_target_under_symlinked_ancestor_canonicalized(
+@pytest.mark.asyncio
+async def test_nonexistent_target_under_symlinked_ancestor_canonicalized(
     tmp_path: Path,
 ) -> None:
     parent_cwd = tmp_path / "parent"
@@ -7545,7 +7568,7 @@ def test_nonexistent_target_under_symlinked_ancestor_canonicalized(
     policy = _child_path_policy(tmp_path, parent_cwd)
 
     assert (
-        policy.decide(
+        await _child_approval_decision(policy,
             _approval_capability(
                 "write", {"path": "src/link/missing/directory/file.py"}
             )
@@ -7700,11 +7723,11 @@ async def test_child_policy_inherits_scoped_rules_and_delegates_prompts(
     child_policy = ChildApprovalPolicy(policy, child_store, "child", "child-1")
 
     assert (
-        child_policy.decide(_approval_capability("bash", {"command": "git status"}))
+        await _child_approval_decision(child_policy, _approval_capability("bash", {"command": "git status"}))
         is ApprovalDecision.ALLOW
     )
     assert (
-        child_policy.decide(_approval_capability("bash", {"command": "rm -rf /"}))
+        await _child_approval_decision(child_policy, _approval_capability("bash", {"command": "rm -rf /"}))
         is ApprovalDecision.DENY
     )
     prepared_call = ToolCall("ok", "bash", {"command": "git status"})

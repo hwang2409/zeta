@@ -15,11 +15,14 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import (
+    AbstractAsyncContextManager,
     AbstractContextManager,
+    AsyncExitStack,
     ExitStack,
     asynccontextmanager,
     contextmanager,
 )
+from contextvars import ContextVar
 from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol
@@ -78,6 +81,23 @@ from .registry import (
 logger = logging.getLogger(__name__)
 
 
+_refresh_client_borrow: ContextVar[
+    tuple[httpx.AsyncClient, AbstractAsyncContextManager[httpx.AsyncClient]] | None
+] = ContextVar("refresh_client_borrow", default=None)
+
+
+@contextmanager
+def refresh_client_borrow(
+    client: httpx.AsyncClient, borrow: AbstractAsyncContextManager[httpx.AsyncClient]
+) -> Iterator[None]:
+    """Lend a turn's client to the store for the duration of token acquisition."""
+    token = _refresh_client_borrow.set((client, borrow))
+    try:
+        yield
+    finally:
+        _refresh_client_borrow.reset(token)
+
+
 def credential_wait_timeout_seconds() -> float:
     # Leave one refresh-sized interval for durable publication and lock release.
     return OAUTH_REFRESH_TIMEOUT_SECONDS * 2
@@ -112,6 +132,35 @@ class AccountStore(_AccountRegistry):
         self.home = Path(home)
         self.registry = self.home / "accounts.json"
         self.accounts = self.home / "accounts"
+        # A usage worker can use the same store from a separate event loop.
+        self._refresh_tasks: dict[
+            tuple[asyncio.AbstractEventLoop, AccountId], asyncio.Task[str]
+        ] = {}
+
+    async def aclose(self) -> None:
+        """Cancel and join refreshes after the caller has stopped using this store."""
+        loop = asyncio.get_running_loop()
+        tasks = tuple(
+            task for (owner, _), task in self._refresh_tasks.copy().items() if owner is loop
+        )
+        for task in tasks:
+            if not task.cancelling():
+                task.cancel()
+        if tasks:
+            joined = asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                await asyncio.shield(joined)
+            except asyncio.CancelledError:
+                await joined
+                raise
+
+    def _refresh_done(
+        self, key: tuple[asyncio.AbstractEventLoop, AccountId], task: asyncio.Task[str]
+    ) -> None:
+        if self._refresh_tasks.get(key) is task:
+            del self._refresh_tasks[key]
+        if not task.cancelled():
+            task.exception()
 
     @contextmanager
     def _home(self) -> Iterator[int]:
@@ -815,7 +864,10 @@ class AccountCredentials:
             return tokens
 
     async def access_token(
-        self, client: httpx.AsyncClient, *, lock_timeout: float | None = None
+        self,
+        client: httpx.AsyncClient,
+        *,
+        lock_timeout: float | None = None,
     ) -> str:
         """Return a valid access token, refreshing it under the account lock.
 
@@ -823,42 +875,69 @@ class AccountCredentials:
         turn's retry loop pass ``credential_wait_timeout_seconds()``.
         """
         timeout = ACCOUNT_LOCK_TURN_WAIT_SECONDS if lock_timeout is None else lock_timeout
-        async with self._async_lock:
-            if not await self._contains(timeout):
-                return await self._bootstrap_access_token(client, timeout)
-            async with self._async_guard(registry=False, timeout=timeout) as home_fd:
-                tokens = _read_account_tokens(home_fd, self.account)
-                if tokens is None:
-                    raise self.login_required_error()
-                if tokens.is_valid():
-                    return tokens.access_token
-                return await self._refresh_locked(home_fd, tokens, client)
+        return await self._token(client, timeout, refresh=False)
 
     async def refresh_token(self, client: httpx.AsyncClient) -> str:
-        timeout = ACCOUNT_LOCK_TURN_WAIT_SECONDS
-        async with self._async_lock:
-            if not await self._contains(timeout):
-                return await self._bootstrap_access_token(client, timeout, refresh=True)
-            return await self._refresh_existing_token(client, timeout)
+        return await self._token(client, ACCOUNT_LOCK_TURN_WAIT_SECONDS, refresh=True)
 
     async def refresh_existing_token(self, client: httpx.AsyncClient) -> str:
         """Refresh a catalog account without registry lookup or bootstrap."""
-        async with self._async_lock:
-            return await self._refresh_existing_token(
-                client, credential_wait_timeout_seconds()
-            )
+        return await self._token(
+            client, credential_wait_timeout_seconds(), refresh=True, existing=True
+        )
 
-    async def _contains(self, timeout: float) -> bool:
-        return await asyncio.to_thread(self.store.contains, self.account, timeout=timeout)
-
-    async def _refresh_existing_token(
-        self, client: httpx.AsyncClient, timeout: float
+    async def _token(
+        self,
+        client: httpx.AsyncClient,
+        timeout: float,
+        *,
+        refresh: bool,
+        existing: bool = False,
     ) -> str:
-        async with self._async_guard(registry=False, timeout=timeout) as home_fd:
+        loop = asyncio.get_running_loop()
+        key = (loop, self.account)
+        lending = _refresh_client_borrow.get()
+        refresh_borrow = lending[1] if not existing and lending and lending[0] is client else None
+        if refresh_borrow is not None and (task := self.store._refresh_tasks.get(key)):
+            return await asyncio.shield(task)
+        async with AsyncExitStack() as guard:
+            await guard.enter_async_context(self._async_lock)
+            if not existing and not await asyncio.to_thread(
+                self.store.contains, self.account, timeout=timeout
+            ):
+                async with self._async_guard(registry=True, timeout=timeout) as home_fd:
+                    tokens = self.store._recover_account(home_fd, self.account)
+                    if tokens is None:
+                        tokens = self._driver.bootstrap()
+                        if tokens is None:
+                            raise self.login_required_error()
+                        self._publish(home_fd, tokens)
+                    if not refresh and tokens.is_valid():
+                        return tokens.access_token
+                refresh = True  # Preserve the bootstrap path's refresh after reacquiring.
+            home_fd = await guard.enter_async_context(
+                self._async_guard(registry=False, timeout=timeout)
+            )
             tokens = _read_account_tokens(home_fd, self.account)
             if tokens is None:
                 raise self.login_required_error()
-            return await self._refresh_locked(home_fd, tokens, client)
+            if not refresh and tokens.is_valid():
+                return tokens.access_token
+
+            if refresh_borrow is None:
+                return await self._refresh_locked(home_fd, tokens, client)
+
+            async def refresh_and_release() -> str:
+                async with refresh_borrow as refresh_client, guard.pop_all():
+                    return await self._refresh_locked(home_fd, tokens, refresh_client)
+
+            # Transfer the guards before caller cancellation can unwind this stack.
+            task = asyncio.Task(refresh_and_release(), loop=loop, eager_start=True)
+            self.store._refresh_tasks[key] = task
+            task.add_done_callback(
+                lambda done: self.store._refresh_done(key, done)
+            )
+            return await asyncio.shield(task)
 
     async def refresh(
         self, refresh_token: str, client: httpx.AsyncClient
@@ -887,28 +966,6 @@ class AccountCredentials:
             ) from exc
         self._write(home_fd, refreshed)
         return refreshed.access_token
-
-    async def _bootstrap_access_token(
-        self,
-        client: httpx.AsyncClient,
-        timeout: float,
-        *,
-        refresh: bool = False,
-    ) -> str:
-        async with self._async_guard(registry=True, timeout=timeout) as home_fd:
-            tokens = self.store._recover_account(home_fd, self.account)
-            if tokens is None:
-                tokens = self._driver.bootstrap()
-                if tokens is None:
-                    raise self.login_required_error()
-                self._publish(home_fd, tokens)
-            if not refresh and tokens.is_valid():
-                return tokens.access_token
-        async with self._async_guard(registry=False, timeout=timeout) as home_fd:
-            tokens = _read_account_tokens(home_fd, self.account)
-            if tokens is None:
-                raise self.login_required_error()
-            return await self._refresh_locked(home_fd, tokens, client)
 
     def _write(self, home_fd: int, tokens: OAuthTokens) -> None:
         with _account_directory(home_fd, self.account) as account_fd:
@@ -955,7 +1012,12 @@ class AccountCredentials:
         try:
             yield home_fd
         finally:
-            await asyncio.shield(asyncio.to_thread(stack.close))
+            release = asyncio.create_task(asyncio.to_thread(stack.close))
+            try:
+                await asyncio.shield(release)
+            except asyncio.CancelledError:
+                await release
+                raise
 
 
 @contextmanager

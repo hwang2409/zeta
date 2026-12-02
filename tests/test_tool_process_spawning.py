@@ -12,10 +12,23 @@ from pathlib import Path
 
 import pytest
 
-from zeta.tools._shared import tool_spawn
+from zeta.tools._shared import tool_process_record, tool_spawn
 from zeta.tools._shared.tool_spawn import create_tool_subprocess_shell
 
 _SENTINEL = "ATFORK_ESCAPE"
+
+
+def test_process_recovery_ps_does_not_inherit_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ps = tmp_path / "ps"
+    ps.write_text('#!/bin/sh\nif [ "${GH_TOKEN+x}" ]; then echo leaked; else echo zeta-test-process; fi\n')
+    ps.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("ZETA_HOME", str(tmp_path))
+    monkeypatch.setenv("GH_TOKEN", "fake-gh-token")
+
+    assert tool_process_record._executable_name(os.getpid()) == "zeta-test-process"
 
 
 @pytest.mark.parametrize("spawn_path", ["bash", "run_background", "approved_cwd"])

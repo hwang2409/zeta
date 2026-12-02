@@ -11,7 +11,13 @@ import pytest
 
 from tests.support.owned import await_or_fail
 from tests.support.replay_transport import replay_server
-from tests.support.server_client import event, frames_until_event, read, send
+from tests.support.server_client import (
+    event,
+    frames_until_event,
+    open_serve_tcp,
+    read,
+    send,
+)
 from tests.test_server import _connect
 from tests.test_server_in_flight_replay import HOLD, GatedBackend, _server
 from tests.test_server_turn_reconnect import RECONNECT, _close, _drop
@@ -68,7 +74,7 @@ async def _open(server: ZetaServer, features: list[str]) -> Client:
         reader, writer = await _connect(server)
     else:
         reader, writer = await asyncio.wait_for(
-            asyncio.open_connection("127.0.0.1", server.port), 10
+            open_serve_tcp(server), 10
         )
     client = Client(reader, writer)
     await client.call("hello", {"protocol_version": "1.2", "features": features})

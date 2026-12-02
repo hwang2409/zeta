@@ -171,6 +171,7 @@ async def consume_run(
     finish_lifecycle = kwargs.get("finish_lifecycle")
     child_turns = kwargs.get("child_turns")
     final_finish_lifecycle = finish_lifecycle
+    first_turn_notice = kwargs.pop("harness_notice_message", None)
     idle_clock = kwargs.pop("idle_clock", None) or asyncio.get_running_loop().time
     idle_lifecycle = IdleNudgeLifecycle(
         clock=idle_clock,
@@ -276,7 +277,8 @@ async def consume_run(
             )
         else:
             result = await consume_child(
-                child_loop, prompt, origin=MessageOrigin.AGENT_PROMPT, **kwargs
+                child_loop, prompt, origin=MessageOrigin.AGENT_PROMPT,
+                harness_notice_message=first_turn_notice, **kwargs,
             )
         while not result.get("isError"):
             if held_at_limit():

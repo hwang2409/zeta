@@ -612,6 +612,56 @@ def test_sk_lookalikes_are_not_secrets(text: str) -> None:
     assert not contains_secret(text)
 
 
+@pytest.mark.parametrize(
+    ("sensitive", "prefix", "suffix"),
+    [
+        pytest.param("DB_PASSWORD=hunter2hunter2", "export ", "", id="db-password"),
+        pytest.param("APP_API_KEY = obviously-fake", "", " next", id="prefixed-api-key"),
+        pytest.param("xoxb-" + "0-" + "fake" * 5, "token ", ";", id="slack-bot"),
+        pytest.param("xoxp-" + "0-" + "fake" * 5, "token ", ";", id="slack-user"),
+        pytest.param("xapp-" + "1-" + "fake" * 5, "token ", ";", id="slack-app"),
+        pytest.param("xoxa-" + "0-" + "fake" * 5, "", "", id="slack-legacy-app"),
+        pytest.param("xoxc-" + "0-" + "fake" * 5, "", "", id="slack-browser"),
+        pytest.param("xoxr-" + "0-" + "fake" * 5, "", "", id="slack-legacy-refresh"),
+        pytest.param("xoxs-" + "0-" + "fake" * 5, "", "", id="slack-legacy-session"),
+        pytest.param("xoxe-" + "1-" + "fake" * 5, "", "", id="slack-refresh"),
+        pytest.param("xoxe.xoxb-" + "1-" + "fake" * 5, "", "", id="slack-rotating"),
+        pytest.param("sk-learn-" + "0" * 20, "use ", ".", id="sk-learn-with-digits"),
+        pytest.param(
+            "sk-learn-pipeline-" + "fakejqwz" * 4, "", "", id="sk-learn-provider-length",
+        ),
+        pytest.param(
+            "sk-learn-prefix-" + "notalive" * 7 + "fakekey", "", "", id="sk-learn-long-key",
+        ),
+        pytest.param(
+            "sk-learn-" + "publications-collection-appendix", "", "", id="sk-learn-above-cap",
+        ),
+        pytest.param(
+            "sk-learn-" + "documentation-draft-notes", "", "", id="sk-learn-long-segment",
+        ),
+        pytest.param(
+            "sk-learn-" + "pipeline-tuning--notes", "", "", id="sk-learn-double-hyphen",
+        ),
+        pytest.param(
+            "sk-learn-" + "pipeline-FAKE0-notes", "", "", id="sk-learn-mixed-case-digit",
+        ),
+        pytest.param(None, "sk-learn-publications-collection-summary", "", id="prose-at-cap"),
+        pytest.param(None, "use sk-learn-pipeline-tuning-notes here", "", id="prose-slug"),
+        pytest.param(None, "password rotation and token budget", "", id="ordinary-words"),
+        pytest.param(None, "token xoxb-example", "", id="short-slack-lookalike"),
+    ],
+)
+def test_secret_detector_assignments_and_token_lookalikes(
+    sensitive: str | None, prefix: str, suffix: str
+) -> None:
+    from zeta.memory.safety import REDACTED_SECRET, contains_secret, redact_secrets
+
+    text = prefix + (sensitive or "") + suffix
+    expected = prefix + (REDACTED_SECRET if sensitive is not None else "") + suffix
+    assert contains_secret(text) is (sensitive is not None)
+    assert redact_secrets(text) == expected
+
+
 _JWT = (
     "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
     ".eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ"

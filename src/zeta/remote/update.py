@@ -8,6 +8,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from ..core.process_env import subprocess_env
+
 
 def _remote_script(target: str, host: str) -> str:
     qtarget = shlex.quote(target)
@@ -62,15 +64,16 @@ def _package_dir():
 
 def _target() -> tuple[str, str]:
     package = _package_dir()
+    env = subprocess_env()
     try:
         root = subprocess.check_output(
-            ["git", "-C", package, "rev-parse", "--show-toplevel"], text=True
+            ["git", "-C", package, "rev-parse", "--show-toplevel"], text=True, env=env
         ).strip()
         sha = subprocess.check_output(
-            ["git", "-C", root, "rev-parse", "origin/main"], text=True
+            ["git", "-C", root, "rev-parse", "origin/main"], text=True, env=env
         ).strip()
         subject = subprocess.check_output(
-            ["git", "-C", root, "show", "-s", "--format=%s", sha], text=True
+            ["git", "-C", root, "show", "-s", "--format=%s", sha], text=True, env=env
         ).strip()
     except subprocess.CalledProcessError as exc:
         detail = (exc.stderr or "").strip()
@@ -107,6 +110,7 @@ def update_remote(
         text=True,
         capture_output=True,
         check=False,
+        env=subprocess_env(),
     )
     output = f"target sha: {target} ({subject})\n{result.stdout}"
     if result.returncode:

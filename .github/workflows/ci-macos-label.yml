@@ -13,7 +13,7 @@ jobs:
     if: ${{ contains(github.event.pull_request.labels.*.name, 'macos') && (github.event.action != 'labeled' || github.event.label.name == 'macos') }}
     name: pytest (macos-latest)
     runs-on: macos-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     # Only jobs that request macOS enter this group. Main uses ci-macos-main.
     concurrency:
       group: ci-macos-pr-${{ github.event.pull_request.number }}
