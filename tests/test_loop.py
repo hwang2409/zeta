@@ -695,7 +695,7 @@ async def test_new_session_inbox_notification_is_actionable_provider_input(
         f"{HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER}\n"
         "[zeta] background update: Background updates only. "
         "One line per new child completion or failure: acknowledge or act before "
-        "handling the user request unless no reply is needed.\n"
+        "the user request unless no reply is needed. Other updates only if relevant.\n"
     )
     if provider == "anthropic":
         notification_text = next(
@@ -767,7 +767,7 @@ async def test_user_request_includes_one_child_completion_batch_with_instruction
         assert isinstance(content, TextContent)
         assert (
             "One line per new child completion or failure: acknowledge or act before "
-            "handling the user request unless no reply is needed."
+            "the user request unless no reply is needed."
         ) in content.text.split("\n", 1)[0]
     finally:
         await loop.close()

@@ -103,7 +103,8 @@ def _notification_message(
     }
     text = (
         "Background updates only. One line per new child completion or failure: "
-        "acknowledge or act before handling the user request unless no reply is needed.\n"
+        "acknowledge or act before the user request unless no reply is needed. "
+        "Other updates only if relevant.\n"
         + json.dumps(payload, ensure_ascii=False, sort_keys=True)
     )
     return harness_notice(
