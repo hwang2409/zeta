@@ -71,7 +71,11 @@ def _lease_step(state: _LeaseState, remaining: float) -> tuple[_LeaseOp, float, 
     return "sleep", min(30, remaining / 2), replace(state, result="due")
 
 
-def _lease_outcome(state: _LeaseState, op: _LeaseIO, outcome: _LeaseOutcome) -> _LeaseState:
+def _lease_outcome(
+    state: _LeaseState, op: _LeaseIO | Literal["replaced"], outcome: _LeaseOutcome | None,
+) -> _LeaseState:
+    if op == "replaced":
+        return _LeaseState()
     if outcome == "ok":
         return _LeaseState("due", validate_replacement=True) if op == "rejoin" else _LeaseState()
     if outcome == "unauthorized":
@@ -337,7 +341,7 @@ class RelayBridge:
         state, join = _LeaseState(), self._active_join()
         while not self._stop.is_set():
             if join is not self._join:
-                state, join = _LeaseState(), self._active_join()
+                state, join = _lease_outcome(state, "replaced", None), self._active_join()
             op, delay, state = _lease_step(state, self._lease_remaining())
             if op == "sleep":
                 await self._sleep(delay)

@@ -477,13 +477,25 @@ async def _join_conflict(h):
         (90, "validate", 0, "unauthorized"),
         (90, "revoke", 0, None),
     ], id="replacement-unauthorized"),
+    pytest.param([
+        (90, "sleep", 30, None),
+        (60, "renew", 0, "unauthorized"),
+        (60, "rejoin", 0, "ok"),
+        (90, "validate", 0, "failed"),
+        (90, "sleep", 1, "replaced"),
+        (90, "sleep", 30, None),
+        (60, "renew", 0, "failed"),
+        (60, "sleep", 1, None),
+    ], id="external-replacement-resets-validation-and-backoff"),
 ])
 def test_lease_transitions(steps):
     state = _LeaseState()
     for remaining, expected_op, expected_delay, outcome in steps:
         op, delay, state = _lease_step(state, remaining)
         assert (op, delay) == (expected_op, expected_delay)
-        if outcome is not None:
+        if outcome == "replaced":
+            state = _lease_outcome(state, "replaced", None)
+        elif outcome is not None:
             state = _lease_outcome(state, op, outcome)
 
 
