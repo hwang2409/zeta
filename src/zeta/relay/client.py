@@ -110,10 +110,16 @@ def _matched(row: dict, name: str, pattern: re.Pattern[str]) -> str:
     raise RelayProtocolError(f"invalid relay {name}")
 
 
+def valid_address(value: str) -> bool:
+    parts = value.split("/")
+    return len(parts) == 3 and all(
+        regex.fullmatch(part) for regex, part in zip((SLUG, _PROJECT, _NAME), parts)
+    )
+
+
 def _address(row: dict, name: str) -> str:
     value = row.get(name)
-    parts = value.split("/") if isinstance(value, str) else []
-    if len(parts) == 3 and all(regex.fullmatch(part) for regex, part in zip((SLUG, _PROJECT, _NAME), parts)):
+    if isinstance(value, str) and valid_address(value):
         return value
     raise RelayProtocolError(f"invalid relay {name} address")
 

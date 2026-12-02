@@ -926,6 +926,7 @@ class ServerRuntime:
             backend_builder=self._build_backend,
             account_homes=self.account_homes,
             auto_project=False,
+            durable_relay=True,
             project_id=project_id,
             on_plan_mode_change=persist_plan_mode,
             telemetry=self.telemetry,

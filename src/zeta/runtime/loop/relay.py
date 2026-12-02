@@ -4,9 +4,15 @@ from __future__ import annotations
 import asyncio
 import logging
 
+from ...core.session import (
+    SessionError,
+    SessionManager,
+    SessionMetadata,
+    persist_metadata_change,
+)
 from ...project_inbox import ProjectInbox
 from ...protocol.types import StreamEvent, StreamEventType, TextContent, harness_notice
-from ...relay.bridge import RelayBridge, RelayNotice
+from ...relay.bridge import RelayBridge, RelayNotice, RelayPersistenceError
 
 _NOTICE_TEXT = {
     "revoked": "access was revoked; ask henry to check machine enrollment",
@@ -19,6 +25,48 @@ class RelayMixin:
     _relay_bridge: RelayBridge | None = None
     _relay_notice_task: asyncio.Task[None] | None = None
 
+    _relay_session: tuple[SessionManager, SessionMetadata] | None = None
+    _relay_claimed = False
+
+    def configure_relay(self, manager: SessionManager, metadata: SessionMetadata) -> None:
+        self._relay_session = (manager, metadata)
+
+    async def _save_relay_address(self, address: str | None) -> None:
+        assert self._relay_session is not None
+        manager, metadata = self._relay_session
+        try:
+            await persist_metadata_change(
+                manager, metadata, lambda candidate: manager.set_relay_address(candidate, address),
+            )
+        except (SessionError, OSError):
+            raise RelayPersistenceError("cannot save relay presence") from None
+
+    async def _activate_relay(self) -> None:
+        if self._relay_session is None:
+            return
+        _, metadata = self._relay_session
+        if self.tool_registry.project_registry is None:
+            return
+        if metadata.relay_address is not None and self._claim_relay():
+            await self.relay_bridge.restore(metadata.relay_address)
+
+    def _claim_relay(self) -> bool:
+        if not self._relay_claimed:
+            self._relay_claimed = self.store.execution_lease.claim_relay(self)
+        return self._relay_claimed
+
+    def relay_status(self) -> dict[str, str | None] | None:
+        if self._relay_bridge is not None:
+            return self._relay_bridge.status()
+        if self._relay_session is not None and (address := self._relay_session[1].relay_address):
+            reason = (
+                "project registry is unavailable"
+                if self.tool_registry.project_registry is None
+                else "another runtime owns relay presence for this session"
+            )
+            return {"state": "degraded", "address": address, "last_error": reason}
+        return None
+
     @property
     def relay_bridge(self) -> RelayBridge:
         projects = self.tool_registry.project_registry
@@ -26,17 +74,17 @@ class RelayMixin:
         if self._closed or self.agent_depth > 0 or projects is None or project_id is None:
             raise RuntimeError("relay requires an open top-level project session")
         if self._relay_bridge is None:
+            if not self._claim_relay():
+                raise RuntimeError("another runtime owns relay presence for this session")
             home = projects.root.parent
             self._relay_bridge = RelayBridge(
                 home, ProjectInbox(projects, sessions_root=home / "sessions"),
                 project_id=project_id, session_id=self.store.session_id,
                 notify=self.notify_project_inbox_publication, notice=self._notice_relay,
+                save_address=self._save_relay_address if self._relay_session is not None else None,
                 start_task=self._create_task,
             )
         return self._relay_bridge
-
-    def _get_relay_bridge(self) -> RelayBridge:
-        return self.relay_bridge
 
     def _notice_relay(self, notice: RelayNotice) -> None:
         previous = self._relay_notice_task
@@ -60,7 +108,12 @@ class RelayMixin:
         self._relay_notice_task = self._create_task(publish())
 
     async def _close_relay(self) -> None:
-        if self._relay_bridge is not None:
-            await self._relay_bridge.aclose()
-        if self._relay_notice_task is not None:
-            await self._relay_notice_task
+        try:
+            if self._relay_bridge is not None:
+                await self._relay_bridge.aclose()
+            if self._relay_notice_task is not None:
+                await self._relay_notice_task
+        finally:
+            if self._relay_claimed:
+                self.store.execution_lease.release_relay(self)
+                self._relay_claimed = False
