@@ -100,6 +100,8 @@ _RAW_DELETION = {
     ("remote/descriptor.py", "_unlink_if_owned", "unlink"),
     # Removes only the unpublished temporary secret.
     ("relay/credential.py", "_publish", "unlink"),
+    # Removes only the metadata cache's unpublished temporary file.
+    ("providers/openai_catalog.py", "_write_cache", "unlink"),
     ("core/checkpoints/workspace.py", "_current_tree_sha", "unlink"),
     ("core/checkpoints/workspace.py", "_materialise_tree", "unlink"),
     ("core/checkpoints/workspace.py", "_prune_stale_entries", "unlink"),
