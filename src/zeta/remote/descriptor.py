@@ -11,6 +11,8 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 
+from .._unix_permissions import prepare_socket_directory
+
 MAX_SOCKET_BYTES = 90
 MAX_DESCRIPTOR_BYTES = 8192
 MAX_DISPLAY_BYTES = 256
@@ -20,24 +22,9 @@ class DescriptorError(ValueError):
     pass
 
 
-def observer_socket_dir(directory: Path | None = None) -> Path:
-    directory = directory or Path(f"/tmp/zeta-{os.getuid()}")
-    try:
-        directory.mkdir(mode=0o700, exist_ok=True)
-        info = directory.lstat()
-    except OSError as exc:
-        raise DescriptorError("observer socket directory is unavailable") from exc
-    if (
-        not stat.S_ISDIR(info.st_mode)
-        or info.st_uid != os.getuid()
-        or stat.S_IMODE(info.st_mode) != 0o700
-    ):
-        raise DescriptorError("observer socket directory has unsafe ownership, mode, or type")
-    return directory
-
-
 def create_observer_socket(path: Path) -> tuple[socket.socket, tuple[int, int]]:
-    observer_socket_dir(path.parent)
+    # Canonicalize the /tmp alias on macOS without following a socket-directory symlink.
+    prepare_socket_directory(path.parent.parent.resolve() / path.parent.name)
     try:
         path_stat = path.lstat()
     except FileNotFoundError:
@@ -61,10 +48,10 @@ def create_observer_socket(path: Path) -> tuple[socket.socket, tuple[int, int]]:
     identity: tuple[int, int] | None = None
     try:
         unix_socket.bind(str(path))
-        os.chmod(path, 0o600)
-        unix_socket.listen(socket.SOMAXCONN)
         socket_stat = path.lstat()
         identity = (socket_stat.st_dev, socket_stat.st_ino)
+        os.chmod(path, 0o600)
+        unix_socket.listen(socket.SOMAXCONN)
         return unix_socket, identity
     except BaseException:
         unix_socket.close()

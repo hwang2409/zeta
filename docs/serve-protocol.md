@@ -18,8 +18,16 @@ during `hello`, then the connection closes. Clients that negotiate
 [`multi_controller`](#multi_controller) use the limits below. All transport
 listeners share the same limits.
 The server uses a Unix socket by default: `$ZETA_HOME/run/serve.sock`.
-`zeta serve --socket PATH` selects another Unix socket. `zeta serve --port N`
-selects `127.0.0.1:N`; see [TCP authentication](#tcp-authentication).
+`zeta serve --socket PATH` selects another Unix socket. The path must be
+protected by an owner-only directory, either the immediate socket directory
+or an ancestor such as a private `$ZETA_HOME`. For example, an existing
+`0755` run directory under a `0700` `$ZETA_HOME` is allowed if the path cannot
+be replaced by another user and macOS ACLs do not grant access. Serve creates
+missing directories at `0700` but never changes the mode of existing ones.
+If serve cannot verify the path is private, it refuses to listen. Choose or
+create a private owner-only directory and try again.
+
+`zeta serve --port N` selects `127.0.0.1:N`; see [TCP authentication](#tcp-authentication).
 `zeta serve --approval-reconnect-grace SECONDS` sets the
 negotiated approval and turn reconnect grace, and the idle
 multi-controller grace, and defaults to `90`. Set
@@ -1692,6 +1700,14 @@ loaded session remains unhealthy and rejects later mutations with `-32000`. If
 an authoritative read finds that the requested decision was durable despite
 the write error, the server completes it once as a normal success.
 
+A decision for a request that the server is already aborting (for example, a
+request recovered after a restart while the session closes) returns `-32006`.
+The server's own abort owns any write failure; the decision reply does not
+report it. Likewise, an `abort`, `new_session`, or `resume` whose abort of
+pending approvals cannot be persisted returns `-32000` with
+`data.code` `approval_persistence_failed` and message
+`approval persistence failed`.
+
 If a delegated approval-history write fails, the server still emits
 `approval_end` first, then the existing `server_error` event with
 `data.request_id`. The session health becomes `approval_persistence_failed`,
@@ -2255,9 +2271,11 @@ The wake claims one notification batch without consuming it. Receipt events
 are streamed from that claim. Each receipt includes a stable
 `data.notification_id`. Within one serve process, the server sends at most one
 receipt per id after a successful write. A failed or canceled write remains
-retryable, so a receipt can repeat but is not lost. A canceled write to a
-client that does not read waits at most one second, then the server closes
-that connection. A still-pending notification can be sent again after a reconnect or serve
+retryable. If a controller retires after a receipt enters the output queue,
+the connection keeps the receipt and its deduplication key until the write
+settles. Retirement does not wait for that write; the existing bounded
+connection flush still applies. A canceled physical write to a client that
+does not read waits at most one second, then the server closes that connection. A still-pending notification can be sent again after a reconnect or serve
 restart, so clients must deduplicate receipts by `notification_id`.
 
 Model delivery remains exactly once and is acknowledged only after provider

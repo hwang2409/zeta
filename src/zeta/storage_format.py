@@ -23,6 +23,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, Self
 
+from ._unix_permissions import make_private_directory
 from .locking import format_lock, open_created, shape_lock
 
 WRITER_EPOCH: Final = 13
@@ -786,7 +787,7 @@ def _canonical_home(home: str | Path) -> Path:
 
 
 def _open_lock(home: Path) -> int:
-    home.mkdir(parents=True, exist_ok=True)
+    make_private_directory(home)
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
     fd = os.open(home / _LOCK, flags, 0o600)
     os.set_inheritable(fd, False)

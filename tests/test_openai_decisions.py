@@ -11,8 +11,16 @@ import pytest
 
 from zeta import decisions
 from zeta.accounts import AccountCredentials, AccountId, AccountStore
-from zeta.codex import CodexBackendError, CodexCredentialDriver, CodexHTTPError
+from zeta.accounts.home import AccountHomes
+from zeta.codex import (
+    CODEX_TOKEN_URL,
+    CodexAuthError,
+    CodexBackendError,
+    CodexCredentialDriver,
+    CodexHTTPError,
+)
 from zeta.oauth import OAuthTokens
+from zeta.providers.transport import HTTPClientLease
 
 _INPUT = "private-decisions-input-canary"
 _CLAIMS = base64.urlsafe_b64encode(
@@ -53,7 +61,9 @@ def fake_server(tmp_path, monkeypatch):
     reply = {"status": 200, "body": b"", "headers": {}}
     transport_logger = logging.getLogger("httpcore.http11")
 
-    def handle(request):
+    async def handle(request):
+        if str(request.url) == CODEX_TOKEN_URL and (oauth := reply.get("oauth")):
+            return await oauth(request)
         assert request.method == "POST"
         assert str(request.url) == "https://api.openai.com/v1/decisions"
         requests.append(request)
@@ -394,3 +404,111 @@ async def test_cancelled_constructor_closes_owned_client(fake_server, monkeypatc
             pass
         for lease in leases:
             await lease.aclose()
+
+
+@pytest.fixture
+def expired_credential(fake_server, tmp_path):
+    account = AccountId("codex", "selected")
+    disk = AccountCredentials(AccountStore(tmp_path), account, CodexCredentialDriver())
+    disk.save(OAuthTokens(_TOKEN, "fake-refresh", time.time() - 1))
+    return disk
+
+
+async def test_refresh_owner_does_not_log_private_errors(fake_server, expired_credential, caplog):
+    requests, reply = fake_server
+    caplog.set_level(logging.INFO, logger="zeta.accounts.home")
+
+    async def handle(_request):
+        raise RuntimeError(f"refresh diagnostic: {_TOKEN} {_INPUT}")
+
+    reply["oauth"] = handle
+    with pytest.raises(CodexAuthError, match="Could not load the Codex OAuth credential") as caught:
+        await decisions.decide({"input": _INPUT, "questions": [_PREDICATE]})
+    _assert_private(caught.value, caplog.text)
+    assert not requests
+
+
+async def test_cancelled_decisions_publishes_the_owned_refresh(
+    fake_server, expired_credential, tmp_path, monkeypatch,
+):
+    requests, reply = fake_server
+    disk = expired_credential
+    fresh_token = f"{_TOKEN}-rotated"
+    grant_started = asyncio.Event()
+    release_grant = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    grants = []
+
+    async def handle(request):
+        assert str(request.url) == CODEX_TOKEN_URL
+        grants.append(request)
+        if len(grants) > 1:
+            # The first grant already rotated the old refresh token.
+            return httpx.Response(400, json={"error": "invalid_grant"})
+        grant_started.set()
+        await asyncio.wait_for(release_grant.wait(), 10)
+        return httpx.Response(200, json={
+            "access_token": fresh_token, "refresh_token": "rotated-refresh", "expires_in": 3600,
+        })
+
+    reply["oauth"] = handle
+    opened = []
+    closed = []
+    clients_closed = []
+    open_home = AccountHomes.open
+    close_homes = AccountHomes.close
+    close_lease = HTTPClientLease.aclose
+
+    def track_open(owner, path):
+        bound = open_home(owner, path)
+        opened.append((owner, bound))
+        return bound
+
+    async def track_close(owner):
+        cleanup_started.set()
+        await close_homes(owner)
+        closed.append(owner)
+
+    async def track_client_close(lease, *args, **kwargs):
+        cleanup_started.set()
+        await close_lease(lease, *args, **kwargs)
+        clients_closed.append(lease.client.is_closed)
+
+    monkeypatch.setattr(AccountHomes, "open", track_open)
+    monkeypatch.setattr(AccountHomes, "close", track_close)
+    monkeypatch.setattr(HTTPClientLease, "aclose", track_client_close)
+    fallback = AccountHomes()
+    caller = asyncio.create_task(decisions.decide({"input": _INPUT, "questions": [_PREDICATE]}))
+    waiter = None
+    try:
+        await asyncio.wait_for(grant_started.wait(), 10)
+        # On the old route there is no owner to join. Still start a waiter on the same disk account.
+        bound = opened[0][1] if opened else await asyncio.to_thread(open_home, fallback, tmp_path)
+        credentials = await asyncio.to_thread(bound.credentials, "codex", disk.account)
+        async with httpx.AsyncClient() as client:
+            waiter = asyncio.create_task(credentials.access_token(client))
+            # The active refresh slot is ready; let the waiter join it before closing the owner.
+            await asyncio.sleep(0)
+            caller.cancel()
+            await asyncio.wait_for(cleanup_started.wait(), 10)
+            release_grant.set()
+            caller_result, waiter_result = await asyncio.wait_for(
+                asyncio.gather(caller, waiter, return_exceptions=True), 10
+            )
+        assert len(grants) == 1, "cancelling Decisions lost the first grant and triggered a second"
+        assert isinstance(caller_result, asyncio.CancelledError)
+        assert waiter_result == fresh_token
+        tokens = await asyncio.wait_for(asyncio.to_thread(disk.read), 10)
+        assert tokens is not None and tokens.is_valid()
+        assert (tokens.access_token, tokens.refresh_token) == (fresh_token, "rotated-refresh")
+        assert closed == [opened[0][0]]
+        assert clients_closed == [True]
+        assert not requests
+    finally:
+        release_grant.set()
+        caller.cancel()
+        await asyncio.wait_for(asyncio.gather(caller, return_exceptions=True), 10)
+        if waiter is not None:
+            waiter.cancel()
+            await asyncio.wait_for(asyncio.gather(waiter, return_exceptions=True), 10)
+        await fallback.close()

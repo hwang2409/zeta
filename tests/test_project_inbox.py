@@ -46,7 +46,6 @@ from zeta.protocol.types import (
 )
 from zeta.runtime.loop import AgentLoop
 from zeta.server.connections import ConnectionRegistry
-from zeta.server.control import NotificationPresentation
 from zeta.server.event_contract import notification_wire_event
 from zeta.server.protocol import EventDescriptor, FrameCodec
 from zeta.skills import SkillCatalog
@@ -3125,19 +3124,16 @@ async def test_p03a_runtime_health_event_reaches_tui_and_serve(tmp_path, monkeyp
     connections.register(connection)
     connections.negotiate_role(connection, "controller", "1.2", frozenset())
 
-    async def _send(event, session_id, **fields):
-        return await connections.publish_session(connection, event, session_id, wait_for_write=True, **fields).delivered()
-
-    presentation = NotificationPresentation()
     try:
         hello = connection.codec.notification(
             EventDescriptor.ASSISTANT_DELTA, health.data["session_id"], delta="hello"
         )
         assert await connections.send(connection, hello)
         connection.frames.clear()
-        await presentation.publish(
-            health.data["session_id"], health.data, "1.2", _send
-        )
+        await connections.publish_session(
+            connection, notification_wire_event(health.data["kind"], "1.2"),
+            health.data["session_id"], wait_for_write=True, data=health.data,
+        ).delivered()
         params = [json.loads(frame)["params"] for frame in connection.frames]
         health_params = [p for p in params if p.get("event") == "project_inbox_health"]
         assert len(health_params) == 1

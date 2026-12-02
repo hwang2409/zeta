@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections import OrderedDict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -10,8 +11,14 @@ from http.cookiejar import CookieJar
 import httpx
 
 from ..runtime._async_close import close_transport_resources
+from ..runtime.cleanup import CloseOnce
 
 _MAX_IDLE_ANONYMOUS_CLIENTS = 8
+logger = logging.getLogger(__name__)
+
+
+def _report_close_failure(error: BaseException) -> None:
+    logger.error("web clients close failed", exc_info=(type(error), error, error.__traceback__))
 
 
 @dataclass(slots=True)
@@ -35,7 +42,7 @@ class SessionWebClients:
         self._anonymous: OrderedDict[str, _ClientEntry] = OrderedDict()
         self._codex: _ClientEntry | None = None
         self._condition = asyncio.Condition()
-        self._close_task: asyncio.Task[None] | None = None
+        self._close_task: CloseOnce | None = None
         self._retired = False
         self._closed = False
 
@@ -101,8 +108,8 @@ class SessionWebClients:
         if self._closed:
             return
         if self._close_task is None:
-            self._close_task = asyncio.create_task(self._close_owned())
-        await asyncio.shield(self._close_task)
+            self._close_task = CloseOnce(self._close_owned(), _report_close_failure)
+        await self._close_task.wait(finish_before_cancel=False)
 
     async def _close_owned(self) -> None:
         try:

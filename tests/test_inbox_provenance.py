@@ -24,28 +24,11 @@ from zeta.protocol.types import (
     harness_notice,
 )
 from zeta.runtime.loop import AgentLoop
-from zeta.server.control import NotificationPresentation
+from zeta.server.event_contract import notification_payload
 from zeta.server.slash_commands import ServerSlashSession
 from zeta.skills import SkillCatalog
 from zeta.tui.render import render_event
 from zeta.tui.slash_handlers import SlashHandlerMixin
-
-
-async def _serve_payload(data: dict[str, object]) -> dict[str, object]:
-    sent: list[dict[str, object]] = []
-
-    async def send(
-        _event: object,
-        _session: object,
-        *,
-        data: dict[str, object],
-        replay_row: object = None,
-    ) -> bool:
-        sent.append(data)
-        return True
-
-    await NotificationPresentation().publish("session", data, "1.2", send)
-    return sent[0]
 
 
 def _rendered_text(data: dict[str, object]) -> str:
@@ -118,7 +101,7 @@ async def _run_live_route(
             DeliveryPublications((entry,), None)
         )[0]
         rendered = _rendered_text(event.data)
-        served = await _serve_payload(event.data)
+        served = notification_payload(event.data)
         assert served["text"] == rendered
         assert "Project inbox wake" in rendered
         assert "Requests are work to do" not in rendered

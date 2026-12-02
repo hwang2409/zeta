@@ -117,6 +117,7 @@ class HeldFrame:
     covers: Covers
     size: int
     seq: int | None = None
+    receipt: tuple[str, str] | None = None
 
 
 @dataclass(slots=True)
@@ -189,7 +190,8 @@ class _Scope:
 class SessionReplay:
     """Own replay stream state and its bounded charge ledger."""
 
-    def __init__(self) -> None:
+    def __init__(self, receipts: set[tuple[str, str]] | None = None) -> None:
+        self._receipts = set() if receipts is None else receipts
         self._subscriptions: dict[Any, _Subscription] = {}
         self._pending: dict[Any, PendingReplayJoin] = {}
         self._next_sequences: dict[Any, int] = {}
@@ -252,6 +254,8 @@ class SessionReplay:
             if pending.scope == scope:
                 pending.stale = True
                 self._pending.pop(connection, None)
+                for held in pending.frames:
+                    self._discard_receipt(held)
                 self._next_sequences.pop(connection, None)
         ended = [
             (connection, subscription)
@@ -363,14 +367,15 @@ class SessionReplay:
             )
         frontier = Frontier(frontier_seq, pending.reset_generation, frontier_row_id)
         kept: list[HeldFrame] = []
-        for held in pending.frames:
-            decision = decide(held.covers, frontier)
-            if decision is EVICT:
-                raise ProtocolError(
-                    ErrorDescriptor.STALE_EVENT_SEQUENCE,
-                    "replay continuity was invalidated",
-                )
+        decisions = [decide(held.covers, frontier) for held in pending.frames]
+        if EVICT in decisions:
+            raise ProtocolError(
+                ErrorDescriptor.STALE_EVENT_SEQUENCE,
+                "replay continuity was invalidated",
+            )
+        for held, decision in zip(pending.frames, decisions, strict=True):
             if decision is DROP:
+                self._discard_receipt(held)
                 self.release(pending.scope, held.size)
                 continue
             held.seq = self._next_sequences[connection]
@@ -468,6 +473,7 @@ class SessionReplay:
         published: PublishedSessionEvent,
         frame_size: int,
         covers: Covers = None,
+        *, receipt: tuple[str, str] | None = None,
     ) -> PublishedSessionEvent | None:
         current = self.prepare(connection, published.scope, covers)
         if current != published:
@@ -477,8 +483,10 @@ class SessionReplay:
         pending = self._pending.get(connection)
         if pending is not None:
             pending.frames.append(
-                HeldFrame(event, session_id, fields, covers, frame_size, published.seq)
+                HeldFrame(event, session_id, fields, covers, frame_size, published.seq, receipt)
             )
+            if receipt is not None:
+                self._receipts.add(receipt)
         return PublishedSessionEvent(
             published.stream_id, published.seq, published.scope, frame_size
         )
@@ -498,6 +506,10 @@ class SessionReplay:
         if owner.records <= 0:
             self._scopes.pop(scope, None)
 
+    def _discard_receipt(self, held: HeldFrame) -> None:
+        if held.receipt is not None:
+            self._receipts.discard(held.receipt)
+
     def connection_closed(self, connection: Any) -> _Subscription | None:
         """End one connection's streams; return its active stream if one ended."""
         pending = self._pending.pop(connection, None)
@@ -505,5 +517,6 @@ class SessionReplay:
         self._next_sequences.pop(connection, None)
         if pending is not None:
             for held in pending.frames:
+                self._discard_receipt(held)
                 self.release(pending.scope, held.size)
         return ended
