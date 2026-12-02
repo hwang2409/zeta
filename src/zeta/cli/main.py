@@ -139,7 +139,12 @@ class _ArgumentParser(argparse.ArgumentParser):
         if separator is not None:
             server_command = argv[separator + 1 :]
             del argv[separator:]
-        parsed = super().parse_args(argv, namespace)
+        parsed, extras = super().parse_known_args(argv, namespace)
+        if extras:
+            if getattr(parsed, "command", None) == "decisions":
+                # A misquoted --question can leave private text in argv extras.
+                self.error("unexpected arguments for decisions; see zeta decisions --help")
+            self.error(f"unrecognized arguments: {' '.join(extras)}")
         if server_command is not None:
             parsed.server_command = server_command
         return parsed
@@ -329,6 +334,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--refresh", dest="status_refresh", action="store_true"
     )
     accounts_parser.add_argument("--replace", action="store_true")
+    from .decisions import add_subcommand as _add_decisions_subcommand
     from .inbox import add_subcommand as _add_inbox_subcommand
     from .project import add_subcommand as _add_project_subcommand
     from .session import add_subcommand as _add_session_subcommand
@@ -336,6 +342,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_session_subcommand(commands)
     _add_project_subcommand(commands)
     _add_inbox_subcommand(commands)
+    _add_decisions_subcommand(commands)
 
     otel = commands.add_parser("otel", help="OpenTelemetry tools")
     otel_commands = otel.add_subparsers(dest="otel_action", required=True)
@@ -1114,6 +1121,10 @@ def _main(argv: list[str] | None = None) -> int:
         return _handle_login(args)
     if args.command == "accounts":
         return _handle_accounts(args)
+    if args.command == "decisions":
+        from .decisions import run
+
+        return run(args)
     if args.command == "mcp":
         from ..core.project_context import discover_repo_root
         from ..mcp.management import MCPManagementError, MCPManagementService
