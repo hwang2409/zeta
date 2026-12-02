@@ -825,7 +825,7 @@ class CheckpointTranscriptMixin:
                     raise RuntimeError("TUI message projection is missing its message")
                 if is_passive_harness_message(message):
                     notice_text = _visible_harness_notice_text(message)
-                    if notice_text is not None:
+                    if notice_text is not None and entry.id not in held_receipts:
                         self._print_system(notice_text)
                     yield
                     continue
