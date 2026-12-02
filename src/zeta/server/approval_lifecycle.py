@@ -1203,28 +1203,34 @@ class ApprovalLifecycle:
         generation = record.generation
         target = record.target
 
-        durable_state = target.store.approval_state_now(
-            target.store_request_id
-        )
-        # Look the label up before the ownership check, so a stale record is dropped.
-        label = None if durable_state is None else await policy.display_label(durable_state[0])
-        current = self._state.records.get(key)
-        if (
-            current is None
-            or current.token != token
-            or generation != self._state.generation
-        ):
-            return
-        await self._complete_approval_start(
-            current,
-            durable_state,
-            label,
-            policy,
-            token,
-            generation,
-            session_id,
-            wire_event,
-        )
+        try:
+            durable_state = target.store.approval_state_now(
+                target.store_request_id
+            )
+            # Look the label up before the ownership check, so a stale record is dropped.
+            label = None if durable_state is None else await policy.display_label(durable_state[0])
+            current = self._state.records.get(key)
+            if (
+                current is None
+                or current.token != token
+                or generation != self._state.generation
+            ):
+                return
+            await self._complete_approval_start(
+                current,
+                durable_state,
+                label,
+                policy,
+                token,
+                generation,
+                session_id,
+                wire_event,
+            )
+        except asyncio.CancelledError:
+            # a cancelled caller must not strand a starting record and its gate:
+            # the abort settles it in an owned task and ends it there
+            self._abort_start(key, token)
+            raise
 
     async def _complete_approval_start(
         self,
@@ -1264,7 +1270,8 @@ class ApprovalLifecycle:
                     {"event": "approval_request", **payload}
                 )
             except OSError:
-                await self._settle_failed_start(record)
+                if (settlement := self._abort_start(target.key, token)) is not None:
+                    await self._task_owner.join(settlement)
                 return
             record = self._change(record, history_published=True)
         current = self._state.records.get(target.key)
@@ -1299,14 +1306,13 @@ class ApprovalLifecycle:
         self._change(record, settlement=None, published=True)
         self._admit(wire_event, session_id, **payload)
 
-    async def _settle_failed_start(self, record: ApprovalRecord) -> None:
-        current = self._state.records.get(record.target.key)
-        if current is None or current.token != record.token:
-            return
-        record = current
-        reason = _abort_reason(record.disposition)
-        settlement = self._install_abort(self._reserve_record(record, reason), reason)
-        await self._task_owner.join(settlement)
+    def _abort_start(self, key: ApprovalKey, token: int) -> asyncio.Task[object] | None:
+        """Settle a start that cannot finish with an owned abort, which ends its record."""
+        current = self._state.records.get(key)
+        if current is None or current.token != token or current.phase != "starting":
+            return None
+        reason = _abort_reason(current.disposition)
+        return self._install_abort(self._reserve_record(current, reason), reason)
 
     async def _end_approval(
         self,

@@ -34,7 +34,13 @@ from zeta.protocol.types import (
     ToolUseContent,
 )
 from zeta.server import ZetaServer
-from zeta.server.approval_lifecycle import ApprovalLifecycle, Close, Replace, Start
+from zeta.server.approval_lifecycle import (
+    ApprovalLifecycle,
+    Close,
+    ExternalEnd,
+    Replace,
+    Start,
+)
 from zeta.server.connections import Admission
 from zeta.server.protocol import EventDescriptor, ProtocolError
 
@@ -42,8 +48,11 @@ CALL = ToolCall("call-1", "read", {"path": "input"})
 CHILD = "session:1"
 
 # how the record exists when the abort arrives: published and pending, still in
-# its start (the start awaits the label), or gone after a restart
-_BRANCHES = ("live", "live_starting", "delegated", "delegated_starting", "recovered")
+# its start (the start awaits the label), gone after a restart, or in a start
+# whose caller (the turn's event consumer) is then cancelled
+_BRANCHES = (
+    "live", "live_starting", "delegated", "delegated_starting", "recovered", "cancelled_start",
+)
 # how the abort's settlement ends
 _OUTCOMES = ("settles", "oserror", "error", "publish", "cancelled_finish", "close", "replace")
 _ROWS = [
@@ -72,7 +81,9 @@ async def test_abort_gate_is_released_once_on_every_end(
 ) -> None:
     error = ConversationIntegrityError("private-release-error")
     child = CHILD if branch.startswith("delegated") else None
-    starting = branch.endswith("_starting")
+    # a held start resumes when the label is released; a cancelled one never does
+    start_runs = branch.endswith("_starting")
+    starting = start_runs or branch == "cancelled_start"
     published = not starting
     loop = asyncio.get_running_loop()
     flushed = asyncio.Event()
@@ -165,9 +176,12 @@ async def test_abort_gate_is_released_once_on_every_end(
         await asyncio.sleep(0)
         if cancel_task:
             waiter.cancel()
+        if branch == "cancelled_start":
+            start.cancel()
+            await await_or_fail(asyncio.wait((start,)), what="cancel the approval start")
         closing = None
         if outcome in {"close", "replace"}:
-            if not starting:
+            if not start_runs:
                 await await_or_fail(write_entered.wait(), what="hold the abort's write")
             closing = asyncio.ensure_future(
                 approvals.transition(Close() if outcome == "close" else Replace())
@@ -178,7 +192,7 @@ async def test_abort_gate_is_released_once_on_every_end(
         await await_or_fail(asyncio.wait((gate,)), what="release the abort gate")
         if closing is not None:
             await await_or_fail(closing, what="close")
-        if start is not None:
+        if start_runs:
             await await_or_fail(start, what="finish the approval start")
         await await_or_fail(approvals.wait_for_approval_settlement(), what="settle")
         for retry in retries:
@@ -219,7 +233,7 @@ async def test_abort_gate_is_released_once_on_every_end(
         assert not approvals._settlement_tasks, "a settlement outlived its record"
         state = store.approval_state_now(CALL.id)
         written = outcome in {"settles", "publish", "close"} or (
-            outcome == "replace" and not starting
+            outcome == "replace" and not start_runs
         )
         assert state is not None and state[1] == ("abort" if written else None), state
 
@@ -235,6 +249,53 @@ async def test_abort_gate_is_released_once_on_every_end(
         caplog.handler.removeFilter(observe)
         if start is not None:
             await await_or_fail(asyncio.gather(start, return_exceptions=True), what="end the start")
+        await await_or_fail(approvals.wait_for_approval_settlement(), what="clean up")
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_task", [False, True])
+async def test_an_abort_during_an_external_end_gets_the_durable_decision(
+    tmp_path: Path, cancel_task: bool,
+) -> None:
+    """An abort that finds an external end in flight waits on that end's release."""
+    store = ConversationStore(tmp_path / "store")
+    store.append_message_with_approval_requests(
+        Message(MessageRole.ASSISTANT, [ToolUseContent(CALL)]), [(CALL.id, CALL)]
+    )
+    policy = ApprovalPolicy(store=store)
+
+    async def offload(job: Callable[[], object]) -> object:
+        return job()
+
+    approvals = ApprovalLifecycle(
+        admit=lambda *_args, **_kwargs: Admission("admitted"),
+        request_turn_failure=lambda: None,
+        policy=lambda: policy,
+        session_id=lambda: "session",
+        parent_store=lambda: None,
+        offload=offload,
+        is_closing=lambda: False,
+    )
+    try:
+        await await_or_fail(approvals.transition(_start(None)), what="publish the request")
+        store.resolve_approval(CALL.id, "deny")
+        end = asyncio.ensure_future(
+            approvals.transition(ExternalEnd(CALL.id, "session", {}, False))
+        )
+        await asyncio.sleep(0)
+        # the record is settling under the external end: the abort starts no settlement
+        abort = approvals.request_approval_abort(CALL.id)
+        waiter = asyncio.ensure_future(abort)
+        other = asyncio.ensure_future(abort)
+        await asyncio.sleep(0)
+        if cancel_task:
+            waiter.cancel()
+        await await_or_fail(end, what="the external end")
+        resolution = await await_or_fail(other, what="release the abort gate")
+        assert resolution is not None and resolution["decision"] == "deny", resolution
+        assert CALL.id not in approvals.state.records, "the ended record stayed"
+    finally:
         await await_or_fail(approvals.wait_for_approval_settlement(), what="clean up")
         store.close()
 
