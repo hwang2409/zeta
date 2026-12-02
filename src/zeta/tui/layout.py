@@ -33,7 +33,7 @@ import zeta
 from ..runtime.update_notice import process_update_monitor
 from ..core.session import _preview_text
 from ..core.slash import context_window
-from ..models.catalog import openai_model_metadata
+from ..models.catalog import OpenAIModelMetadata
 from . import theme
 from .agent_card import AgentNavigation
 from .cards.picker_card import PickerCardControl
@@ -524,7 +524,7 @@ def status_toolbar(app: Any, terminal_width: int | None = None) -> list[tuple[st
         app.loop.context_assembler.cache_creation_input_tokens_this_session,
     )
     transcript = app._viewed_transcript()
-    metadata = openai_model_metadata(app.model) if app.provider == "openai" else None
+    metadata = (app.loop.openai_metadata or OpenAIModelMetadata()) if app.provider == "openai" else None
     context_warning = metadata.warning if metadata else None
     if context_warning and app._agent_navigation.child_view_active:
         context_warning = f"main: {context_warning}"

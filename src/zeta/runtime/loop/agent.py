@@ -405,7 +405,10 @@ class AgentLoop(
         ]
     def set_token_budget(self, token_budget: int) -> None:
         """Align compaction and provider-side context budgets."""
-        token_budget = effective_backend_budget(self.backend, token_budget)
+        if self.openai_metadata is not None:
+            token_budget = min(token_budget, self.openai_metadata.window)
+        else:
+            token_budget = effective_backend_budget(self.backend, token_budget)
         self.context_assembler.update_token_budget(token_budget)
         if self.step_delivery is not None:
             self.step_delivery.capacity_changed()

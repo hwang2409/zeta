@@ -2,22 +2,53 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-from ..core.slash import effective_budget_for_model
+from ..config.settings import OpenAIEndpoint
+from ..core.slash import effective_budget_for_model, resolve_session_budget
+from ..models.catalog import OpenAIModelMetadata, OpenAIModelName
 from ..protocol.types import (
     CompletionBackend,
     ContextWindowBackend,
     OwnedCompletionBackend,
     is_owned_completion_backend,
 )
+from ..providers.openai_catalog import refresh_openai_catalog
 
 
 @dataclass(frozen=True, slots=True)
 class PreparedBackendState:
     backend: CompletionBackend
     token_budget: int
+    openai_metadata: OpenAIModelMetadata | None = None
+
+
+def prepare_session_budget(
+    home: Path,
+    endpoints: Mapping[str, OpenAIEndpoint],
+    provider: str,
+    model: str,
+    *,
+    stored_budget: int = 0,
+    stored_pin: bool = False,
+    override: int | None = None,
+) -> tuple[int, bool, OpenAIModelMetadata | None]:
+    """Resolve a session's catalog snapshot and budget together, off-loop."""
+    metadata = None
+    if provider == "openai":
+        profile = OpenAIModelName.parse(model).profile
+        if profile not in endpoints:
+            raise ValueError("OpenAI endpoint profile is not configured")
+        models = refresh_openai_catalog(home, endpoints)
+        metadata = models.get(model, OpenAIModelMetadata())
+    budget, pinned = resolve_session_budget(
+        stored_budget, stored_pin, provider, model, override,
+        openai_window=metadata.window if metadata is not None else None,
+    )
+    return budget, pinned, metadata
 
 
 def effective_backend_budget(
@@ -48,6 +79,7 @@ def apply_backend_state(
     if isinstance(state.backend, ContextWindowBackend):
         state.backend.set_token_budget(state.token_budget)
     previous = loop.backend
+    loop.openai_metadata = state.openai_metadata
     loop.backend = state.backend
     loop.context_assembler.update_backend(state.backend)
     loop.context_assembler.update_token_budget(state.token_budget)

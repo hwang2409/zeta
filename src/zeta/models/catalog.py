@@ -110,6 +110,7 @@ _OPENAI_METADATA: dict[str, OpenAIModelMetadata] = {}
 
 
 def publish_openai_metadata(metadata: dict[str, OpenAIModelMetadata]) -> None:
+    # The same snapshot owns metadata lookups and selectable names.
     global _OPENAI_METADATA
     _OPENAI_METADATA = metadata.copy()
 
@@ -145,14 +146,11 @@ def update_live_catalog(provider: str, models: frozenset[str]) -> None:
     _LIVE_MODELS[provider] = models
 
 
-def known_model_names() -> list[str]:
+def known_model_names(*, include_openai: bool = False) -> list[str]:
     """Return every known static or successfully loaded live model, sorted."""
 
-    return sorted(
-        model
-        for models in (*PROVIDER_MODELS.values(), *_LIVE_MODELS.values())
-        for model in models
-    )
+    models = (*PROVIDER_MODELS.values(), *_LIVE_MODELS.values())
+    return sorted(set().union(*models, _OPENAI_METADATA if include_openai else ()))
 
 
 def provider_for_model(model: str) -> str:

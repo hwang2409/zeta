@@ -23,7 +23,6 @@ from ..core.project_context import (
     resolve_project_context_from_projects,
 )
 from ..core.session import OpenedSession, SessionManager, account_home
-from ..core.slash import resolve_session_budget
 from ..mcp.envelope import MCPCallLimits
 from ..media.image_policy import image_policy_for_provider
 from ..memory.auto import AutoMemoryConfig, AutoMemoryReconciler
@@ -40,6 +39,7 @@ from ..tools._shared import tool_process_record
 from ..tools._shared.user_discovery import ExternalToolDiscovery, apply_external_tools
 from ..tools.registry import ToolRegistry
 from ..tools.relay import register_relay
+from .backend_state import prepare_session_budget
 from .loop import AgentLoop
 from .project_registry_state import ProjectRegistryState
 from .prompt import RuntimePrompt
@@ -122,26 +122,19 @@ def compose_runtime(
             allow_layers=config.tool_allow_layers,
         )
         session_model = model if opened is None else model or opened.metadata.model
-        budget_model = session_model or default_model(provider) or "unknown"
-        if opened is None:
-            effective_budget, budget_pinned = resolve_session_budget(
-                0, False, provider, budget_model, config.token_budget
-            )
-        else:
-            effective_budget, budget_pinned = resolve_session_budget(
-                opened.metadata.compaction_budget,
-                opened.metadata.budget_pinned,
-                provider,
-                budget_model,
-                config.token_budget,
-            )
+        selected_model = session_model or default_model(provider) or "unknown"
+        effective_budget, budget_pinned, openai_metadata = prepare_session_budget(
+            home, config.openai_endpoints, provider, selected_model,
+            stored_budget=opened.metadata.compaction_budget if opened else 0,
+            stored_pin=opened.metadata.budget_pinned if opened else False,
+            override=config.token_budget,
+        )
         backend_kwargs: dict[str, object] = {
             "home": home,
             "stall_seconds": config.stream_stall_seconds,
             "stall_retries": config.stream_stall_retries,
             "token_budget": effective_budget,
         }
-        selected_model = session_model or default_model(provider) or "unknown"
         if opened is None:
             opened = manager.create(
                 provider=provider,
@@ -329,6 +322,7 @@ def compose_runtime(
         )
         if project_registry is not None and metadata.project_id and not metadata.parent_session_id:
             register_relay(registry, loop._get_relay_bridge)
+        loop.openai_metadata = openai_metadata
         loop.explicit_finish = config.agents_explicit_finish
 
         def prepare_project_context(projection: Any) -> ProjectContext:

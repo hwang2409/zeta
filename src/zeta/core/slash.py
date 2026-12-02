@@ -299,6 +299,8 @@ def resolve_session_budget(
     provider: str,
     model: str,
     override: int | None,
+    *,
+    openai_window: int | None = None,
 ) -> tuple[int, bool]:
     """Choose a session's effective budget and whether the choice is pinned.
 
@@ -312,7 +314,9 @@ def resolve_session_budget(
     elif stored_pin:
         budget, pinned = stored_budget, True
     else:
-        budget, pinned = budget_for_model(provider, model), False
+        budget, pinned = openai_window or budget_for_model(provider, model), False
+    if openai_window is not None:
+        return min(budget, openai_window), pinned
     return effective_budget_for_model(provider, model, budget), pinned
 
 

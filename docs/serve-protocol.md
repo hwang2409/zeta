@@ -3815,7 +3815,7 @@ negotiate a feature sees the behavior from before the feature existed.
 
 | feature | effect |
 | --- | --- |
-| `openai_model_metadata` | `model_catalog` and `session_settings` add OpenAI-compatible context and capability metadata |
+| `openai_model_metadata` | `model_catalog`, `session_settings`, and `set_settings` add OpenAI-compatible context and capability metadata |
 | `otel` | `session_settings` adds `telemetry` with enabled, state, and reason; requests accept top-level `traceparent` and `tracestate` |
 | `session_cwd` | `new_session` accepts `cwd` |
 | `new_session_settings` | `new_session` accepts `approval_mode` (with `model`) as an initial setting |

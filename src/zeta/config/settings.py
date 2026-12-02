@@ -182,51 +182,57 @@ def _openai_endpoints(value: Any) -> Mapping[str, OpenAIEndpoint]:
     endpoints = value.get("endpoints", {})
     if not isinstance(endpoints, Mapping):
         raise SettingsError("openai.endpoints must be a table")
-    result = {}
-    for profile, endpoint in endpoints.items():
-        if (
-            not ENDPOINT_SLUG.fullmatch(profile) or not isinstance(endpoint, Mapping)
-            or endpoint.keys() - {"base_url", "account", "auth", "catalog", "models"}
-        ):
-            raise SettingsError("invalid openai endpoint profile or field")
-        auth = endpoint.get("auth", "key")
-        catalog = endpoint.get("catalog", "generic")
-        account = endpoint.get("account")
-        if (
-            auth not in ("key", "none") or catalog not in ("openrouter", "generic")
-            or (account is not None and (
-                auth == "none" or not isinstance(account, str) or not ENDPOINT_SLUG.fullmatch(account)
-            ))
-        ):
-            raise SettingsError("invalid openai endpoint auth, catalog or account reference")
-        overrides = endpoint.get("models", {})
-        if not isinstance(overrides, Mapping):
-            raise SettingsError("openai endpoint models must be a table")
-        models = {}
-        for remote_id, override in overrides.items():
-            try:
-                OpenAIModelName(profile, remote_id)
-            except ValueError as exc:
-                raise SettingsError("invalid openai remote model id") from exc
-            if not isinstance(override, Mapping) or override.keys() - {"context_window", "input_modalities", "tools"}:
-                raise SettingsError("invalid openai model override field")
-            window = override.get("context_window")
-            modalities = override.get("input_modalities")
-            tools = override.get("tools", False)
-            if (
-                (window is not None and (type(window) is not int or window <= 0))
-                or (modalities is not None and (
-                    not isinstance(modalities, list) or not modalities
-                    or any(item not in ("text", "image") for item in modalities)
-                ))
-                or type(tools) is not bool
-            ):
-                raise SettingsError("invalid openai model context_window, input_modalities or tools")
-            models[remote_id] = OpenAIModelOverride(window, tuple(modalities) if modalities else None, tools)
-        result[profile] = OpenAIEndpoint(
-            _openai_base_url(endpoint.get("base_url")), account, auth, catalog, MappingProxyType(models)
-        )
-    return MappingProxyType(result)
+    return MappingProxyType({profile: _openai_endpoint(profile, endpoint) for profile, endpoint in endpoints.items()})
+
+
+def _openai_endpoint(profile: str, endpoint: Any) -> OpenAIEndpoint:
+    if (
+        not ENDPOINT_SLUG.fullmatch(profile) or not isinstance(endpoint, Mapping)
+        or endpoint.keys() - {"base_url", "account", "auth", "catalog", "models"}
+    ):
+        raise SettingsError("invalid openai endpoint profile or field")
+    auth = endpoint.get("auth", "key")
+    catalog = endpoint.get("catalog", "generic")
+    account = endpoint.get("account")
+    if (
+        auth not in ("key", "none") or catalog not in ("openrouter", "generic")
+        or (account is not None and (
+            auth == "none" or not isinstance(account, str) or not ENDPOINT_SLUG.fullmatch(account)
+        ))
+    ):
+        raise SettingsError("invalid openai endpoint auth, catalog or account reference")
+    overrides = endpoint.get("models", {})
+    if not isinstance(overrides, Mapping):
+        raise SettingsError("openai endpoint models must be a table")
+    models = MappingProxyType({
+        remote_id: _openai_model_override(profile, remote_id, override)
+        for remote_id, override in overrides.items()
+    })
+    return OpenAIEndpoint(
+        _openai_base_url(endpoint.get("base_url")), account, auth, catalog, models
+    )
+
+
+def _openai_model_override(profile: str, remote_id: str, override: Any) -> OpenAIModelOverride:
+    try:
+        OpenAIModelName(profile, remote_id)
+    except ValueError as exc:
+        raise SettingsError("invalid openai remote model id") from exc
+    if not isinstance(override, Mapping) or override.keys() - {"context_window", "input_modalities", "tools"}:
+        raise SettingsError("invalid openai model override field")
+    window = override.get("context_window")
+    modalities = override.get("input_modalities")
+    tools = override.get("tools", False)
+    if (
+        (window is not None and (type(window) is not int or window <= 0))
+        or (modalities is not None and (
+            not isinstance(modalities, list) or not modalities
+            or any(item not in ("text", "image") for item in modalities)
+        ))
+        or type(tools) is not bool
+    ):
+        raise SettingsError("invalid openai model context_window, input_modalities or tools")
+    return OpenAIModelOverride(window, tuple(modalities) if modalities else None, tools)
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,6 +319,7 @@ class ResolvedConfig:
     voice_engine: str = DEFAULT_VOICE_ENGINE
     voice_model: str = DEFAULT_VOICE_MODEL
     configured_model: str | None = None
+    openai_endpoints: Mapping[str, OpenAIEndpoint] = field(default_factory=lambda: _EMPTY_MAPPING)
 
 
 @dataclass(frozen=True, slots=True)
@@ -540,6 +547,7 @@ def resolve(
         voice_engine=settings.voice_engine,
         voice_model=settings.voice_model,
         configured_model=settings.model,
+        openai_endpoints=settings.openai_endpoints,
     )
 
 

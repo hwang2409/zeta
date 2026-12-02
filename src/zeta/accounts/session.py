@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 from ..core.session import account_home
 from ..oauth import OAUTH_REFRESH_TIMEOUT_SECONDS
 from ..protocol.types import is_owned_completion_backend
+from ..runtime.backend_state import PreparedBackendState
 from .availability import AccountDisplay
 from .exhaustion import classify_subscription_limit, recovery_alternatives
 from .home import AccountHome
@@ -486,11 +487,12 @@ class SessionAccountContext:
                 metadata, compaction_budget=min(requested_budget, model_window)
             )
             backend.set_token_budget(metadata.compaction_budget)
-        backend_state = (
-            loop.current_backend_state()
-            if backend is None
-            else loop.prepare_backend_state(backend)
-        )
+        if isinstance(backend, PreparedBackendState):
+            backend_state = backend
+        elif backend is None:
+            backend_state = loop.current_backend_state()
+        else:
+            backend_state = loop.prepare_backend_state(backend)
         if hasattr(backend_state, "token_budget"):
             backend_state = replace(
                 backend_state, token_budget=metadata.compaction_budget

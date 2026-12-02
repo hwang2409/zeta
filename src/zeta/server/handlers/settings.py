@@ -10,7 +10,6 @@ from ...models.catalog import (
     OpenAIModelMetadata,
     OpenAIModelName,
     known_model_names,
-    openai_model_metadata,
 )
 from ...providers.openai_catalog import refresh_openai_catalog
 from ..runtime import ServerRuntime
@@ -44,8 +43,8 @@ def settings(
         result["plan_mode"] = (
             runtime.loop.plan_mode if runtime.loop is not None else False
         )
-    if include_openai_metadata and runtime.provider == "openai" and runtime.model:
-        result["model_metadata"] = _metadata(runtime.model, openai_model_metadata(runtime.model))
+    if include_openai_metadata and runtime.provider == "openai" and runtime.model and runtime.loop:
+        result["model_metadata"] = _metadata(runtime.model, runtime.loop.openai_metadata or OpenAIModelMetadata())
     return result
 
 
@@ -64,9 +63,6 @@ def catalog(runtime: ServerRuntime, *, include_openai_metadata: bool = False) ->
     if include_openai_metadata:
         endpoints = load_settings(home=runtime.home).settings.openai_endpoints
         metadata = refresh_openai_catalog(runtime.home, endpoints)
-        model = runtime.model
-        if runtime.provider == "openai" and model is not None and model not in metadata:
-            metadata[model] = openai_model_metadata(model)
         result["models"] = sorted(set(result["models"]) | metadata.keys())
         result["providers"].update(dict.fromkeys(metadata, "openai"))
         result["model_metadata"] = {model: _metadata(model, data) for model, data in metadata.items()}

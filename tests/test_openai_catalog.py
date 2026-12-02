@@ -192,14 +192,51 @@ class MetadataBackend(FakeBackend):
 
 
 @pytest.mark.asyncio
-async def test_catalog_warning_and_window_reach_tui_and_serve(tmp_path, monkeypatch):
-    from zeta.server.handlers import settings as serve_settings
+async def test_direct_openai_start_uses_configured_window(tmp_path, monkeypatch):
+    from zeta.tui import app as tui_app
 
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "settings.toml").write_text(LOCAL)
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(tui_app, "build_backend", lambda provider, model, **kwargs: (MetadataBackend(model), model))
+    def models(request):
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            asyncio.get_running_loop()
+        assert request.url.path == "/v1/models"
+        return httpx.Response(200, json={"data": []})
+
+    transport = httpx.MockTransport(models)
+    real_client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: real_client(**{**kwargs, "transport": transport}))
+    model = "openai:local/repo/custom"
+    args = build_parser().parse_args(["--model", model, "--no-session"])
+    app = await asyncio.to_thread(tui_app.create_app, args)
+    async with owned_app(app):
+        assert app.loop.context_assembler.token_budget == 16384
+        # Refresh the picker with a different catalog after startup; the active
+        # session must continue reporting the snapshot used for admission.
+        await asyncio.to_thread(refresh_openai_catalog, home, {})
+        assert app.loop.context_assembler.token_budget == 16384
+        session = app._make_session()
+        app._active_session = session
+        app._install_full_screen_layout(session)
+        app._usage["input_tokens"] = 8192
+        screen = render_full_screen(session, 120)
+        visible = "\n".join("".join(screen.data_buffer[row][col].char for col in range(120)) for row in range(24))
+        assert "(50%)" in visible
+        assert "unknown context" not in visible
+
+
+@pytest.mark.asyncio
+async def test_catalog_warning_and_window_reach_tui_and_serve(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
     (home / "settings.toml").write_text(ROUTER)
     transport = httpx.MockTransport(lambda request: httpx.Response(200, json=ROUTER_MODELS))
-    monkeypatch.setattr(serve_settings, "refresh_openai_catalog", lambda home, endpoints: refresh_openai_catalog(home, endpoints, transport=transport))
+    real_client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: real_client(**{**kwargs, "transport": transport}))
     server = ZetaServer(home=home, cwd=tmp_path, port=0, provider="openai", backend_factory=lambda provider, model, home: (MetadataBackend(model), model))
     await server.start()
     try:
@@ -224,6 +261,12 @@ async def test_catalog_warning_and_window_reach_tui_and_serve(tmp_path, monkeypa
                 settings = (await client.request("settings", "session_settings", {"session_id": session_id}))["result"]
                 assert settings["model_metadata"]["warning"] == "unknown context; using 8,192 tokens"
                 assert settings["model_metadata"]["context_window"] == 8192
+                assert MODEL in catalog["models"]
+                switched = await client.request("switch", "set_settings", {
+                    "session_id": session_id, "model": MODEL, "approval_mode": "ask",
+                })
+                assert switched.get("result", {}).get("model") == MODEL, switched
+                assert switched["result"]["model_metadata"]["context_window"] == 32768
             finally:
                 await client.close()
     finally:
@@ -232,6 +275,9 @@ async def test_catalog_warning_and_window_reach_tui_and_serve(tmp_path, monkeypa
     for model, window in ((MODEL, 32768), (unknown, 8192)):
         backend = MetadataBackend(model)
         loop = AgentLoop(backend, ConversationStore(tmp_path / "sessions"), skip_mcp_mount=True, skill_catalog=SkillCatalog.empty())
+        from zeta.models.catalog import openai_model_metadata
+
+        loop.openai_metadata = openai_model_metadata(model)
         app = TUIApp(loop, provider="openai", model=model)
         async with owned_app(app):
             loop.set_token_budget(250_000)
