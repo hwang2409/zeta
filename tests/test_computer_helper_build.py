@@ -28,6 +28,24 @@ pytestmark = [
 ]
 
 
+@pytest.fixture(scope="module")
+def helper_binary(tmp_path_factory: pytest.TempPathFactory, pytestconfig: pytest.Config) -> Path:
+    import fcntl
+
+    root = tmp_path_factory.getbasetemp()
+    # Work stealing can run this file on multiple workers, each with its own base temp.
+    if hasattr(pytestconfig, "workerinput"):
+        root = root.parent
+    binary = root / "zeta-computer-helper"
+    with (root / "zeta-computer-helper.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not binary.exists():
+            with tempfile.TemporaryDirectory(dir=root) as tmp:
+                subprocess.run(["sh", str(BUILD_SCRIPT), tmp], check=True, capture_output=True, timeout=300)
+                (Path(tmp) / binary.name).replace(binary)
+    return binary
+
+
 def test_cursor_position_uses_nearest_integer_rule() -> None:
     source = HELPER_SOURCE.read_text()
     assert 'Int(loc.x.rounded())' in source
@@ -61,62 +79,47 @@ def test_visual_probe_cannot_fall_back_to_the_display() -> None:
     assert "SCContentFilter(display:" not in source, "visual probes must not capture composite or fallback display pixels"
 
 
-def test_helper_builds_and_answers_hello() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        subprocess.run(
-            ["sh", str(BUILD_SCRIPT), tmp], check=True, capture_output=True, timeout=300
-        )
-        binary = Path(tmp) / "zeta-computer-helper"
-        assert binary.exists() and binary.stat().st_mode & 0o111
-        output = subprocess.check_output([str(binary), "--selftest-ax-snapshot"], text=True, timeout=15)
-        assert output.strip() == "AX snapshot self-test ok"
+def test_helper_builds_and_answers_hello(helper_binary: Path) -> None:
+    assert helper_binary.exists() and helper_binary.stat().st_mode & 0o111
+    output = subprocess.check_output([str(helper_binary), "--selftest-ax-snapshot"], text=True, timeout=15)
+    assert output.strip() == "AX snapshot self-test ok"
 
-        output = subprocess.check_output([str(binary), "--selftest-visual-settle"], text=True, timeout=15)
-        assert output.strip() == "visual settle self-test ok"
+    output = subprocess.check_output([str(helper_binary), "--selftest-visual-settle"], text=True, timeout=15)
+    assert output.strip() == "visual settle self-test ok"
 
-        with HelperClient([str(binary)], timeout=15.0) as client:
-            reply = client.request("hello")
+    with HelperClient([str(helper_binary)], timeout=15.0) as client:
+        reply = client.request("hello")
     assert reply["version"] == "0.1.0"
     assert isinstance(reply["screen_recording"], bool)
     assert isinstance(reply["accessibility"], bool)
     assert isinstance(reply["kill_switch"], bool)
 
 
-def test_selftest_confinement_excludes_existing_windows_and_checks_each_event() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        subprocess.run(["sh", str(BUILD_SCRIPT), tmp], check=True, capture_output=True, timeout=300)
-        binary = str(Path(tmp) / "zeta-computer-helper")
-        with HelperClient([binary, "--confine-to-window"], timeout=15.0) as client:
-            with pytest.raises(HelperError) as exc:
-                client.request("ax_action", action="set_value", text="unlisted café")
-            assert exc.value.code == "bad_request", str(exc.value)  # No destination was supplied.
-        output = subprocess.check_output([binary, "--selftest-confinement"], text=True, timeout=15)
+def test_selftest_confinement_excludes_existing_windows_and_checks_each_event(helper_binary: Path) -> None:
+    binary = str(helper_binary)
+    with HelperClient([binary, "--confine-to-window"], timeout=15.0) as client:
+        with pytest.raises(HelperError) as exc:
+            client.request("ax_action", action="set_value", text="unlisted café")
+        assert exc.value.code == "bad_request", str(exc.value)  # No destination was supplied.
+    output = subprocess.check_output([binary, "--selftest-confinement"], text=True, timeout=15)
     assert output.strip() == "confinement self-test ok"
 
 
-def test_selftest_scroll_reads_unposted_axis_values() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        subprocess.run(
-            ["sh", str(BUILD_SCRIPT), tmp], check=True, capture_output=True, timeout=300
-        )
-        output = subprocess.check_output(
-            [str(Path(tmp) / "zeta-computer-helper"), "--selftest-scroll"],
-            text=True,
-            timeout=15,
-        )
+def test_selftest_scroll_reads_unposted_axis_values(helper_binary: Path) -> None:
+    output = subprocess.check_output(
+        [str(helper_binary), "--selftest-scroll"],
+        text=True,
+        timeout=15,
+    )
     assert output.strip() == "scroll self-test ok"
 
 
-def test_selftest_lifecycle_refuses_raced_capture_and_orders_shutdown() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        subprocess.run(
-            ["sh", str(BUILD_SCRIPT), tmp], check=True, capture_output=True, timeout=300
-        )
-        output = subprocess.check_output(
-            [str(Path(tmp) / "zeta-computer-helper"), "--selftest-lifecycle"],
-            text=True,
-            timeout=15,
-        )
+def test_selftest_lifecycle_refuses_raced_capture_and_orders_shutdown(helper_binary: Path) -> None:
+    output = subprocess.check_output(
+        [str(helper_binary), "--selftest-lifecycle"],
+        text=True,
+        timeout=15,
+    )
     result = json.loads(output)
     assert result["capture"] == "refused"
     assert result["safety_calls"] == 2
@@ -125,14 +128,10 @@ def test_selftest_lifecycle_refuses_raced_capture_and_orders_shutdown() -> None:
     assert result["events"].count("key_up") == 1
 
 
-def test_selftest_kill_interrupts_steps_and_releases_drag() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        subprocess.run(
-            ["sh", str(BUILD_SCRIPT), tmp], check=True, capture_output=True, timeout=300
-        )
-        output = subprocess.check_output(
-            [str(Path(tmp) / "zeta-computer-helper"), "--selftest-kill"], text=True, timeout=15
-        )
+def test_selftest_kill_interrupts_steps_and_releases_drag(helper_binary: Path) -> None:
+    output = subprocess.check_output(
+        [str(helper_binary), "--selftest-kill"], text=True, timeout=15
+    )
     results = {item["name"]: item for item in map(json.loads, output.splitlines())}
     assert results["drag"] == {
         "name": "drag", "events": ["mouse_down", "drag_1", "mouse_up"],
@@ -151,13 +150,8 @@ def test_selftest_kill_interrupts_steps_and_releases_drag() -> None:
     assert results["kill_after_commit"]["later_reply"] == "killed"
 
 
-def test_helper_exits_when_stdin_reaches_eof() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        subprocess.run(
-            ["sh", str(BUILD_SCRIPT), tmp], check=True, capture_output=True, timeout=300
-        )
-        binary = Path(tmp) / "zeta-computer-helper"
-        process = subprocess.Popen([str(binary)], stdin=subprocess.PIPE)
-        assert process.stdin is not None
-        process.stdin.close()
-        assert process.wait(timeout=15) == 0
+def test_helper_exits_when_stdin_reaches_eof(helper_binary: Path) -> None:
+    process = subprocess.Popen([str(helper_binary)], stdin=subprocess.PIPE)
+    assert process.stdin is not None
+    process.stdin.close()
+    assert process.wait(timeout=15) == 0
