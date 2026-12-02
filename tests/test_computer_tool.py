@@ -7,10 +7,12 @@ import base64
 import json
 from collections import Counter
 from contextlib import asynccontextmanager
+from io import StringIO
 from pathlib import Path
 from textwrap import dedent
 
 import pytest
+from rich.console import Console
 
 from tests.support.owned import await_or_fail
 from zeta.agent.tool_results import validated_tool_result
@@ -21,12 +23,22 @@ from zeta.config.settings import (
     load_settings,
     resolve,
 )
+from zeta.core.abort import AbortSignal
 from zeta.core.approval import ApprovalPolicy
 from zeta.core.retention.computer import ComputerScreenshotRetention
 from zeta.core.store import ConversationStore
-from zeta.protocol.types import Message, MessageRole, ToolCall
+from zeta.protocol.types import (
+    Message,
+    MessageRole,
+    StreamEvent,
+    StreamEventType,
+    ToolCall,
+)
 from zeta.providers.anthropic import build_messages_payload
 from zeta.providers.codex import build_responses_payload
+from zeta.server.event_contract import tool_end
+from zeta.server.handlers.history_projection import _history_entry_rows
+from zeta.server.protocol import EventDescriptor, FrameCodec
 from zeta.skills import SkillCatalog
 from zeta.tools import ToolRegistry
 from zeta.tools import computer as computer_module
@@ -43,6 +55,7 @@ from zeta.tools.computer.observation import (
     valid_element_id,
 )
 from zeta.tools.computer.scaling import ScreenGeometry
+from zeta.tui.render import render_event
 
 
 @asynccontextmanager
@@ -1187,3 +1200,151 @@ async def test_read_text_refuses_secure_or_changed_target(tmp_path: Path, target
         result = await registry.execute(ToolCall("read", "computer", {"action": "read_text", "element_id": element_id}))
     assert result["isError"] and "stale element id" in result["content"][0]["text"]
     assert "private-data" not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", [
+    "none", "read", "changed", "input", "bundle", "read-bundle", "unavailable", "unsampled",
+    "failed", "refused", "invalid", "canceled", "in-flight-cancel", "unsampled-action", "capture-failed", "new-session",
+])
+async def test_repeated_noop_receipt(tmp_path: Path, boundary: str) -> None:
+    entered_settle = asyncio.Event()
+    release_settle = asyncio.Event()
+
+    class Backend(FakeBackend):
+        outcome = SettleOutcome(0, 1, False, False)
+        pause_settle = False
+        fail_capture = False
+
+        async def settle(self, bundle, *, token):
+            if self.pause_settle:
+                entered_settle.set()
+                await await_or_fail(release_settle.wait(), what="release pending settle")
+            if self.outcome is None:
+                raise ComputerError("settle_unavailable", "probe unavailable")
+            return self.outcome
+
+        async def type_text(self, text):
+            if text == "fail":
+                raise ComputerError("not_permitted", "input failed")
+            await super().type_text(text)
+
+        async def screenshot(self, display=None):
+            if self.fail_capture:
+                raise ComputerError("screenshot_failed", "no screenshot")
+            return await super().screenshot(display)
+
+    backend = Backend()
+    same = {"action": "type", "text": "same"}
+    receipt = "no progress after 3 identical inputs; do not repeat this input again without a different strategy"
+
+    async def attempt(registry, *, hard=False, display=None):
+        before = backend.actions.count(("type_text", "same"))
+        args = same if display is None else {**same, "display": display}
+        call = ToolCall("attempt", "computer", args)
+        result = await registry.execute(call)
+        assert backend.actions.count(("type_text", "same")) == before + 1
+        assert result["isError"] is hard, "the third dispatched sampled no-op must be a completed-action error"
+        assert result["structuredContent"]["computer"]["settle"]["changed"] is False
+        assert result["structuredContent"]["computer"]["has_screenshot"] is True
+        text = "\n".join(block["text"] for block in result["content"] if block["type"] == "text")
+        if hard:
+            assert f"type done; {receipt}" in text
+            if boundary == "none" and before == 2:
+                actual = validated_tool_result(result, call.id)
+                event = StreamEvent(StreamEventType.TOOL_EXECUTION_END, tool_call=call, tool_result=actual)
+                output = StringIO()
+                Console(file=output, force_terminal=False, width=120).print(render_event(event))
+                assert "type done; no progress after 3 identical inputs" in output.getvalue()
+
+                frame = FrameCodec().notification(EventDescriptor.TOOL_END, "session", **tool_end(event))
+                wire = json.loads(frame)["params"]["tool_result"]
+                assert wire["is_error"] is True
+                assert wire["content"] == f"type done; {receipt}"
+                assert wire["content_blocks"][0]["data_omitted"] is True
+
+                store = ConversationStore(tmp_path / "history")
+                try:
+                    store.append_message(Message(MessageRole.TOOL_RESULT, [], tool_result=ComputerScreenshotRetention().durable(actual)))
+                    entry = store.entry(store.branch_refs()[0])
+                    history = _history_entry_rows(entry, {}, fidelity=True)[0]["tool_result"]
+                    assert history["content"] == wire["content"]
+                    assert history["is_error"] is True
+                finally:
+                    store.close()
+        else:
+            assert "no visible change" in text
+            assert receipt not in text
+
+    async with _computer_registry(tmp_path, backend=backend) as registry:
+        await attempt(registry)
+        await attempt(registry, display=1)
+        if boundary == "new-session":
+            async with _computer_registry(tmp_path, backend=backend) as fresh:
+                await attempt(fresh)
+                await attempt(fresh)
+                await attempt(fresh, hard=True)
+            await attempt(registry, hard=True)
+            session = ConversationStore(tmp_path / "bound")
+            try:
+                registry.bind_session_store(session)
+                await attempt(registry)
+                await attempt(registry)
+                await attempt(registry, hard=True)
+            finally:
+                session.close()
+            return
+
+        old_outcome = backend.outcome
+        args = {
+            "read": {"action": "screenshot"},
+            "read-bundle": {"action": "screenshot"},
+            "input": {"action": "type", "text": "different"},
+            "failed": {"action": "type", "text": "fail"},
+            "invalid": {"action": "type", "text": 123},
+            "unsampled-action": {"action": "key", "text": "a", "hold": True},
+        }.get(boundary, same)
+        if boundary in {"bundle", "read-bundle"}:
+            backend.frontmost_bundle_id = "com.example.other"
+        if boundary == "changed":
+            backend.outcome = SettleOutcome(0, 1, True, False)
+        if boundary == "unsampled":
+            backend.outcome = SettleOutcome(0, 0, False, True)
+        if boundary == "unavailable":
+            backend.outcome = None
+        backend.locked = boundary == "refused"
+        backend.fail_capture = boundary == "capture-failed"
+        if boundary == "in-flight-cancel":
+            backend.pause_settle = True
+            signal = AbortSignal()
+            task = asyncio.create_task(registry.execute(ToolCall("boundary", "computer", same), abort_signal=signal))
+            try:
+                await await_or_fail(entered_settle.wait(), what="settle after dispatch")
+                assert backend.actions.count(("type_text", "same")) == 3
+                signal.abort()
+                middle = await await_or_fail(task, what="canceled tool result")
+                assert middle["isCanceled"] is True
+            finally:
+                release_settle.set()
+                if not task.done():
+                    task.cancel()
+                    await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 10)
+            backend.pause_settle = False
+        elif boundary != "none":
+            signal = AbortSignal()
+            if boundary == "canceled":
+                signal.abort()
+            middle = await registry.execute(ToolCall("boundary", "computer", args), abort_signal=signal)
+            assert middle["isError"] is (boundary in {"failed", "refused", "invalid", "canceled"})
+            if boundary == "changed":
+                assert middle["structuredContent"]["computer"]["settle"]["changed"] is True
+                assert backend.actions.count(("type_text", "same")) == 3
+        backend.outcome = old_outcome
+        backend.locked = backend.fail_capture = False
+        if boundary in {"bundle", "read-bundle"}:
+            backend.frontmost_bundle_id = "com.example.app"
+        if boundary not in {"none", "read"}:
+            await attempt(registry)
+            await attempt(registry)
+        await attempt(registry, hard=True)
+        await attempt(registry, hard=True)

@@ -2080,7 +2080,11 @@ Completed visual verification on `computer` can add `computer.settle` to
 (nonnegative integers), `changed`, and `timed_out` (booleans). For a batch, the
 numbers are sums across members that returned settle outcomes, and each boolean
 is true if any of those outcomes was true. Probe frames and baselines are not
-returned or stored. A timeout or lack of visible change is not an action error.
+returned or stored. A timeout or an isolated lack of visible change is not an
+action error. From the third consecutive identical ordinary input with sampled
+no change in the same app, the action still runs, but `tool_result` reports
+`is_error: true` and includes only the fixed completed-action receipt in its
+`content`, in both `tool_end` and fidelity history.
 When a probe cannot prove the focused window's identity or bounds, it captures
 no fallback display pixels. The result sets `computer.settle_unavailable: true`
 without treating the skipped verification as an input error. A batch can have

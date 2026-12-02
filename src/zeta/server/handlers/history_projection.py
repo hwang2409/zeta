@@ -20,7 +20,7 @@ from ...protocol.types import (
     is_visible_harness_notice,
 )
 from ...tools.computer.backend import ELEMENT_ACTIONS
-from ...tools.computer.projection import computer_state
+from ...tools.computer.projection import completed_noop_receipt, computer_state
 from .. import event_contract
 from ..protocol import MAX_FRAME_BYTES, MAX_REQUEST_ID_BYTES, FrameCodec, bounded
 from . import child_run_lifecycle
@@ -647,7 +647,7 @@ def _history_entry_rows(
             )
             if isinstance(screenshot, dict) and screenshot.get("type") == "image":
                 blocks.append(event_contract.image_stub(screenshot))
-            result["content"] = ""
+            result["content"] = completed_noop_receipt(state, result["content"], result.get("is_error"))
             result["structured_content"] = {"computer": state}
             result["structured_content_truncated"] = False
         elif fidelity and structured is not None:

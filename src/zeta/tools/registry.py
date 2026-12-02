@@ -294,6 +294,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         # Geometry of the most recent screenshot, so coordinate actions map the
         # model's downscaled coordinates back to global display points.
         self.computer_geometry: ScreenGeometry | None = None
+        self._computer_noop: tuple[str, dict[str, Any], int] | None = None
         cwd_fd, self._cwd_identity = _open_directory_fd(self.cwd)
         self._cwd_fd = cwd_fd
         self._cwd_finalizer = weakref.finalize(self, os.close, cwd_fd)
@@ -776,6 +777,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         clone._cleanup_callbacks = []
         # A child must capture its own desktop view before coordinate actions.
         clone.computer_geometry = None
+        clone._computer_noop = None
         # a child's cwd notice belongs in the child's transcript, not the parent's
         clone._cwd_recovery_notices = []
         clone.web_clients = SessionWebClients()
@@ -872,6 +874,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         return ApprovalRequest(tool_call.id, tool_call, action=action)
 
     def bind_session_store(self, store: ConversationStore) -> None:
+        self._computer_noop = None
         self._session_store = store
         if self._todo_store is None:
             self._todo_store = store
@@ -1081,7 +1084,11 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
 
         check_expected()
 
+        computer_handled = False
+
         async def finalize(result: StructuredToolResult) -> StructuredToolResult:
+            if tool_call.name == "computer" and not computer_handled:
+                self._computer_noop = None
             structured = result.get("structuredContent")
             terminal_agent = (
                 tool_call.name.casefold() == "agent"
@@ -1255,13 +1262,18 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             background=_background,
             capture_output=_capture_output,
         )
-        result = await run_handler_with_abort(
-            handler,
-            execution_arguments,
-            execution_signal,
-            stream_publisher,
-            tool_call.id,
-        )
+        try:
+            result = await run_handler_with_abort(
+                handler,
+                execution_arguments,
+                execution_signal,
+                stream_publisher,
+                tool_call.id,
+            )
+        except asyncio.CancelledError:
+            if tool_call.name == "computer":
+                self._computer_noop = None
+            raise
         if (
             isinstance(approved_execution, ApprovedPathExecution)
             and not execution_context.path_binding_consumed
@@ -1283,6 +1295,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         elif isinstance(result, Mapping):
             try:
                 normalized_result = validate_tool_result(result)
+                computer_handled = True
             except ValueError as exc:
                 normalized_result = _error_result(
                     f"invalid tool handler result: {exc}",

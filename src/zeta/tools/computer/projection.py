@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import NotRequired, TypedDict
 
-from . import BATCH_ACTIONS, BATCH_MAX, BATCH_MIN
+from . import _NO_PROGRESS, BATCH_ACTIONS, BATCH_MAX, BATCH_MIN
 from .backend import (
     ELEMENT_ACTIONS,
     KILL_SWITCH_WARNING,
@@ -52,6 +52,15 @@ class ComputerProjection(TypedDict):
     value_differs: NotRequired[bool]
     edit_receipt: NotRequired[EditReceipt]
     outcome_unverified: NotRequired[bool]
+
+
+def completed_noop_receipt(state: ComputerProjection, content: object, is_error: object) -> str:
+    # Project only the fixed receipt, never arbitrary computer output.
+    if is_error is True and isinstance(content, str):
+        receipt = f"{state['action']} done; {_NO_PROGRESS}"
+        if content.partition("\n")[0] == receipt:
+            return receipt
+    return ""
 
 
 def _optional_text(value: object, limit: int) -> str | None:

@@ -9,6 +9,7 @@ from ..protocol.types import Message, StreamEvent, StreamEventType
 from ..tools.computer.projection import (
     ComputerProjection,
     batch_action_names,
+    completed_noop_receipt,
     computer_state,
 )
 from .handlers.resources.account_list import FEATURE as ACCOUNT_FEATURE
@@ -357,8 +358,11 @@ def tool_end(event: StreamEvent, *, fidelity: bool = False) -> dict[str, object]
             if result is not None
             else None
         )
-        if safe_result is not None and image_stubs:
-            safe_result["content_blocks"] = image_stubs
+        if safe_result is not None and result is not None:
+            if image_stubs:
+                safe_result["content_blocks"] = image_stubs
+            if note := completed_noop_receipt(computer, result.get("content"), result.get("is_error")):
+                safe_result["content"] = note
         return {
             "tool_call": _computer_tool_call(event, computer),
             "tool_result": safe_result,

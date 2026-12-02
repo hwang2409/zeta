@@ -13,7 +13,11 @@ from rich.text import Text
 
 from ...core.context_parts.code_audit import code_projection
 from ...protocol.types import StreamEvent, ToolCall, flatten_tool_content
-from ...tools.computer.projection import ComputerProjection, computer_state
+from ...tools.computer.projection import (
+    ComputerProjection,
+    completed_noop_receipt,
+    computer_state,
+)
 from .. import theme
 from .base import (
     header_with_status,
@@ -174,6 +178,8 @@ def computer_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     if warning := state.get("warning"):
         parts.append(warning)
     receipt = Text(" · ".join(parts), style=theme.RECEIPT, overflow="fold")
+    if result is not None and (note := completed_noop_receipt(state, result.content, result.is_error)):
+        receipt.append("\n" + note)
     if diagnostic := state.get("helper_diagnostic"):
         receipt.append("\n" + strip_terminal_controls(diagnostic))
     return receipt
