@@ -190,8 +190,13 @@ class ReplayOutput:
 
     def _admit_deferred(self, record: DeferredFrame, covers: rows.Covers) -> None:
         """Send one deferred copy to every replay stream of its scope."""
+        fields = record.fields
+        if record.event is EventDescriptor.USER_MESSAGE and fields.get("attachments") and isinstance(covers, int):
+            store = self._replay_store(ReplayScopeId.top(record.session_id))
+            if store is not None:
+                fields = {**fields, "_attachment_row_id": store.row_id_at(covers)}
         self._publish_replay_subscribers(
-            record.event, record.session_id, record.required_feature, record.fields, covers,
+            record.event, record.session_id, record.required_feature, fields, covers,
         )
 
     def _replay_store(self, scope: ReplayScopeId) -> Any:

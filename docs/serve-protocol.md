@@ -567,7 +567,11 @@ Message objects are the same validated objects returned by inbox
 value is `true` if any returned message is not marked `trusted_assignment`; it is
 `false` for an empty page or a page containing only trusted assignments. Each
 message includes `author` (`user` or `agent`) and `authority` (`information` or
-`trusted_assignment`). A client must use these fields, not message text, to decide
+`trusted_assignment`). Relay messages include `origin: "relay"` and
+`relay_message_id` (the same 32-character hex string as `id`). Their
+`from.project` is the sender's relay address (`<slug>/<project_id>/<name>`),
+and their authority is always `information`. A client must use these fields,
+not message text, to decide
 whether a message is an assignment. If one stored message would exceed a frame,
 the server shortens its largest text fields and lists their names in
 `truncated_fields`. Frame-size pagination can also add `truncated: true`. This
@@ -1317,7 +1321,10 @@ Counts and nanosecond timestamps are integers. `source_session_id` and the
 attention project and session ids may be `null`. Inbox kinds are `bug_report`,
 `change_request`, `question`, `info`, and `reply`; attention kinds are
 `answer`, `decided`, `deferred`, and `decision`. Trust comes from the inbox
-owner's origin and delegation rules, not from the message text.
+owner's origin and delegation rules, not from the message text. Relay rows in
+list and detail include `origin: "relay"` and `relay_message_id` (equal to
+`message_id`). Their `sender` is the relay address, and `trusted_assignment`
+is always `false`.
 
 Lists have no body field. Memory and inbox summaries are capped at 512 UTF-8
 bytes. Detail bodies are capped at 64 KiB on a UTF-8 character boundary;
@@ -2160,6 +2167,14 @@ the project inbox poller state; its data has `kind` (`project_inbox_health`),
 (at most 200 characters, present only when degraded). It is live only: it is
 not persisted and is never replayed. Below 1.2 it rides `sub_agent_receipt`.
 
+Relay status changes use the existing `sub_agent_receipt` event. Their `data`
+has `kind: "harness_notice"`, `notification_id` (the transcript entry ID),
+and `text`. History shows the same notice as a harness-authored system
+message. The top-level project session's `relay` tool uses the ordinary
+`tool_start` and `tool_end` events with no relay-specific event fields. The
+`status` tool result contains `state`, `address` (or null), and `text`, a fixed
+message for that state. Failed calls report their errors in their own results.
+
 When project association cannot acquire the project registry lock during
 session setup, the server sends one live `project_registry_busy` notification
 for the new session or resumed session. Its `data` has `notification_id`,
@@ -2284,9 +2299,12 @@ when it accepts `send`, `steer`, or `send_images`, before the acknowledgement.
 It carries `text` (the user text, bounded to 262,144 UTF-8 bytes), `mode`
 (`"send"` or `"steer"`; `send_images` uses `"send"`), and `attachments`, an
 array of `{name, mime_type, size}` objects (empty for text-only messages; no
-image data). Observers and reconnecting clients use it to rebuild the
-transcript. When `user_message_delivery_id`, `delivery_id`, and
-`user_message_event` are all negotiated, an accepted `send`, `steer`, or
+image data). With `session_history_fidelity` and `content_read`, each attachment
+instead has the same `{type: "attachment", name, size, handle}` shape and
+`content_read` handle as the matching committed history attachment. Observers
+and reconnecting clients use the echo to rebuild the transcript. When
+`user_message_delivery_id`, `delivery_id`, and `user_message_event` are all
+negotiated, an accepted `send`, `steer`, or
 `send_images` that carried a delivery ID also has `delivery_id`; `send_images`
 also requires `send_images_delivery_id`. The field is omitted for requests
 without an ID. The same opt-in field appears on matching user rows from

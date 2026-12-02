@@ -24,6 +24,10 @@ def history_features(features: frozenset[str] | set[str]) -> frozenset[str]:
     return frozenset(features)
 
 
+def image_echo_handles(features: frozenset[str]) -> bool:
+    return {"user_message_event", "session_history_fidelity", "content_read"} <= history_features(features)
+
+
 async def join_history_and_subscribe(client: Any, params: dict[str, Any]) -> object:
     """Validate and atomically join a client's session history stream; the
     request selects its one record here, after the params are valid."""
