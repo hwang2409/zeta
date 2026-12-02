@@ -26,7 +26,7 @@ def effective_backend_budget(
     provider = getattr(backend, "provider", None)
     model = getattr(backend, "model", None)
     model_window = getattr(backend, "model_context_window", None)
-    if provider == "ollama" and type(model_window) is int and model_window > 0:
+    if type(model_window) is int and model_window > 0:
         return min(token_budget, model_window)
     if isinstance(provider, str) and isinstance(model, str):
         return effective_budget_for_model(provider, model, token_budget)

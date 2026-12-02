@@ -3562,7 +3562,15 @@ error code and message. Provider status and origin remain internal.
   catalogs, and `providers`, a model-name-to-provider map (`claude` or `codex`).
   Controllers can call it before attaching a session. Observers retain the
   existing active-session requirement.
+  With `openai_model_metadata` negotiated, the response also includes canonical
+  `openai:<profile>/<remote-model-id>` names and a `model_metadata` map for those
+  names. Entries contain the profile slug, effective `context_window`, an optional
+  `warning` (the 8,192-token fallback), input modalities, tool and supported
+  parameter metadata, optional maximum completion tokens, and optional decimal
+  string input/output prices per token. This read can refresh the unauthenticated
+  `/models` cache; it does not return account references or endpoint URLs.
 - `session_settings`: returns `model`, `approval_mode`, and `plan_mode`. with the negotiated `otel` feature it also returns `telemetry` (`enabled`, `state`, and `reason`); endpoint and exporter details are never returned.
+  With `openai_model_metadata` negotiated and an OpenAI-compatible model selected, `model_metadata` contains that model's entry.
   Controllers and observers must both pass `session_id`. A missing or empty
   `session_id` returns `-32602` (`session_id must be a nonempty string`). A
   `session_id` that is not the active session (for an observer, the session it
@@ -3807,6 +3815,7 @@ negotiate a feature sees the behavior from before the feature existed.
 
 | feature | effect |
 | --- | --- |
+| `openai_model_metadata` | `model_catalog` and `session_settings` add OpenAI-compatible context and capability metadata |
 | `otel` | `session_settings` adds `telemetry` with enabled, state, and reason; requests accept top-level `traceparent` and `tracestate` |
 | `session_cwd` | `new_session` accepts `cwd` |
 | `new_session_settings` | `new_session` accepts `approval_mode` (with `model`) as an initial setting |

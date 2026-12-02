@@ -33,6 +33,7 @@ import zeta
 from ..runtime.update_notice import process_update_monitor
 from ..core.session import _preview_text
 from ..core.slash import context_window
+from ..models.catalog import openai_model_metadata
 from . import theme
 from .agent_card import AgentNavigation
 from .cards.picker_card import PickerCardControl
@@ -523,6 +524,7 @@ def status_toolbar(app: Any, terminal_width: int | None = None) -> list[tuple[st
         app.loop.context_assembler.cache_creation_input_tokens_this_session,
     )
     transcript = app._viewed_transcript()
+    metadata = openai_model_metadata(app.model) if app.provider == "openai" else None
     status = format_status(
         app.provider,
         app.model,
@@ -536,7 +538,8 @@ def status_toolbar(app: Any, terminal_width: int | None = None) -> list[tuple[st
         width=width,
         spinner_frame=app._spinner_frame,
         spinner_active=app._spinner_active,
-        model_window=context_window(app.provider, app.model),
+        model_window=metadata.window if metadata else context_window(app.provider, app.model),
+        context_warning=metadata.warning if metadata else None,
         vim_state=vim_state_label(app.vim_mode),
         plan_state="PLAN" if app.loop.plan_mode else None,
         background_count=app.loop.tool_registry.background_tasks.running_count,

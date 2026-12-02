@@ -13,6 +13,7 @@ from typing import Protocol
 
 from ..mcp.prompt_commands import SlashPromptError
 from ..model_input import ModelInputEnvelope
+from ..models.catalog import openai_model_metadata
 from ..protocol.types import (
     Message,
     MessageOrigin,
@@ -267,6 +268,8 @@ Keep the file concise. Record useful commands, an architecture map, and project 
 def context_window(provider: str, model: str) -> int | None:
     """Return a model's published context window, or None when unknown."""
 
+    if provider == "openai":
+        return openai_model_metadata(model).window
     return MODEL_CONTEXT_WINDOWS.get(provider, {}).get(model)
 
 
@@ -285,7 +288,7 @@ def effective_budget_for_model(provider: str, model: str, budget: int) -> int:
     """Return the one budget used by persistence, compaction, and transport."""
 
     window = context_window(provider, model)
-    if provider == "ollama" and window is not None:
+    if provider in {"ollama", "openai"} and window is not None:
         return min(budget, window)
     return budget
 

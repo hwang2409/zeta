@@ -801,6 +801,7 @@ def format_status(
     spinner_frame: int = 0,
     spinner_active: bool | None = None,
     model_window: int | None = None,
+    context_warning: str | None = None,
     vim_state: str | None = None,
     plan_state: str | None = None,
     background_count: int = 0,
@@ -857,6 +858,8 @@ def format_status(
     else:
         state_text = state
     state_segment = f"{state_text}  {context_text}"
+    if context_warning:
+        state_segment = f"{context_warning}  {state_segment}"
     model_segment: str | None = None
     approval_segment = approval_mode
     cwd_segment: str | None = None
@@ -1024,6 +1027,8 @@ def format_status(
             value = fitted.plain.rstrip(" ·")
     rendered = Text(value, style=theme.CHROME)
     offset = 0
+    if context_warning and (start := value.find(context_warning)) >= 0:
+        rendered.stylize(theme.WARNING, start, start + len(context_warning))
     if decisions_error is not None:
         marker = f"decisions unavailable: {decisions_error}"
         marker_start = value.find(marker)

@@ -402,7 +402,8 @@ async def session_settings(client, request_id, params, controller):
         return await client.connections.read_settings(client, params, controller)
     validation.active(controller.runtime, params)
     return settings.settings(
-        controller.runtime, include_plan_mode=True, telemetry=settings.telemetry(client)
+        controller.runtime, include_plan_mode=True, telemetry=settings.telemetry(client),
+        include_openai_metadata="openai_model_metadata" in client.features,
     )
 
 
