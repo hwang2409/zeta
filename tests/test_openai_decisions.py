@@ -486,7 +486,9 @@ async def test_cancelled_decisions_publishes_the_owned_refresh(
         bound = opened[0][1] if opened else await asyncio.to_thread(open_home, fallback, tmp_path)
         credentials = await asyncio.to_thread(bound.credentials, "codex", disk.account)
         async with httpx.AsyncClient() as client:
-            waiter = asyncio.Task(credentials.access_token(client), eager_start=True)
+            waiter = asyncio.create_task(credentials.access_token(client))
+            # The active refresh slot is ready; let the waiter join it before closing the owner.
+            await asyncio.sleep(0)
             caller.cancel()
             await asyncio.wait_for(cleanup_started.wait(), 10)
             release_grant.set()
