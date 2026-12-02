@@ -873,8 +873,11 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
                 pass
         return ApprovalRequest(tool_call.id, tool_call, action=action)
 
-    def bind_session_store(self, store: ConversationStore) -> None:
+    def _reset_tool_continuity(self) -> None:
         self._computer_noop = None
+
+    def bind_session_store(self, store: ConversationStore) -> None:
+        self._reset_tool_continuity()
         self._session_store = store
         if self._todo_store is None:
             self._todo_store = store

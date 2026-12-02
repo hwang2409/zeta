@@ -14,6 +14,7 @@ from textwrap import dedent
 import pytest
 from rich.console import Console
 
+from tests.support.fake_backend import FakeBackend as FakeModelBackend
 from tests.support.owned import await_or_fail
 from zeta.agent.tool_results import validated_tool_result
 from zeta.config.settings import (
@@ -27,6 +28,7 @@ from zeta.core.abort import AbortSignal
 from zeta.core.approval import ApprovalPolicy
 from zeta.core.retention.computer import ComputerScreenshotRetention
 from zeta.core.store import ConversationStore
+from zeta.core.tool_dispatch import dispatch_tool_calls
 from zeta.protocol.types import (
     Message,
     MessageRole,
@@ -36,6 +38,7 @@ from zeta.protocol.types import (
 )
 from zeta.providers.anthropic import build_messages_payload
 from zeta.providers.codex import build_responses_payload
+from zeta.runtime.loop import AgentLoop
 from zeta.server.event_contract import tool_end
 from zeta.server.handlers.history_projection import _history_entry_rows
 from zeta.server.protocol import EventDescriptor, FrameCodec
@@ -1206,6 +1209,7 @@ async def test_read_text_refuses_secure_or_changed_target(tmp_path: Path, target
 @pytest.mark.parametrize("boundary", [
     "none", "read", "changed", "input", "bundle", "read-bundle", "unavailable", "unsampled",
     "failed", "refused", "invalid", "canceled", "in-flight-cancel", "unsampled-action", "capture-failed", "new-session",
+    "plan-dispatch", "plan-resumed-approval",
 ])
 async def test_repeated_noop_receipt(tmp_path: Path, boundary: str) -> None:
     entered_settle = asyncio.Event()
@@ -1277,6 +1281,37 @@ async def test_repeated_noop_receipt(tmp_path: Path, boundary: str) -> None:
             assert receipt not in text
 
     async with _computer_registry(tmp_path, backend=backend) as registry:
+        if boundary in {"plan-dispatch", "plan-resumed-approval"}:
+            store = ConversationStore(tmp_path / "plan", cwd=str(tmp_path))
+            try:
+                loop = AgentLoop(
+                    FakeModelBackend([]), store, registry=registry,
+                    skill_catalog=registry.skill_catalog, skip_mcp_mount=True,
+                )
+                try:
+                    await attempt(registry)
+                    await attempt(registry, display=1)
+                    call = ToolCall("denied", "computer", same)
+                    if boundary == "plan-resumed-approval":
+                        store.append_approval_request(call.id, call)
+                        await store.resolve_approval_async(call.id, "allow")
+                    loop.set_plan_mode(True)
+                    if boundary == "plan-resumed-approval":
+                        denied = await loop.resume_pending_tool(call.id)
+                    else:
+                        events = [event async for event in dispatch_tool_calls(loop, [call], validated_tool_result)]
+                        denied = events[-1].tool_result
+                    assert denied is not None and denied.is_error
+                    assert denied.content == "tool execution denied in plan mode: computer is not allowed"
+                    assert backend.actions.count(("type_text", "same")) == 2
+                    loop.set_plan_mode(False)
+                    await attempt(registry)
+                finally:
+                    await loop.close()
+            finally:
+                store.close()
+            return
+
         await attempt(registry)
         await attempt(registry, display=1)
         if boundary == "new-session":
