@@ -1,5 +1,8 @@
 import io
 import json
+import select
+import signal
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -133,6 +136,48 @@ def test_decisions_reports_safe_client_errors(error, status, message, monkeypatc
     assert message in out.err
     assert _INPUT.strip() not in out.err + caplog.text
     assert _SECRET not in out.err + caplog.text
+
+
+def test_decisions_ctrl_c_during_stdin_wait():
+    program = """
+import sys
+from zeta import decisions
+from zeta.cli.main import main
+
+async def no_request(request):
+    raise AssertionError('decide must not run when stdin is interrupted')
+
+decisions.decide = no_request
+read = sys.stdin.read
+
+def signal_ready_then_read():
+    print('reading stdin', flush=True)
+    return read()
+
+sys.stdin.read = signal_ready_then_read
+raise SystemExit(main())
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", program, "decisions", "--question", json.dumps(_QUESTIONS[0])],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as child:
+        try:
+            assert child.stdout is not None
+            assert select.select([child.stdout], [], [], 10)[0], "child did not reach stdin read"
+            assert child.stdout.readline() == "reading stdin\n"
+            child.send_signal(signal.SIGINT)
+            # Keep stdin open and empty until the child exits, so EOF cannot unblock it.
+            status = child.wait(timeout=10)
+            stdout, stderr = child.communicate()
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+    assert status == 130, stderr
+    assert stdout == stderr == ""
 
 
 def test_decisions_requires_explicit_invocation(monkeypatch, capsys, fake_client):

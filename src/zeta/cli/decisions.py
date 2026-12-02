@@ -37,41 +37,42 @@ def add_subcommand(commands: argparse._SubParsersAction) -> None:
 
 
 def run(args: argparse.Namespace) -> int:
-    from ..codex import CodexBackendError
-    from ..decisions import DecisionsRequest, decide
-
     try:
-        text = (
-            sys.stdin.read() if args.input == "-" else Path(args.input).read_text(encoding="utf-8")
-        )
-    except (OSError, ValueError):
-        print("zeta decisions: could not read input text", file=sys.stderr)
-        return 2
+        from ..codex import CodexBackendError
+        from ..decisions import DecisionsRequest, decide
 
-    try:
-        questions = (
-            json.loads(Path(args.questions).read_text(encoding="utf-8"))
-            if args.questions is not None
-            else [json.loads(question) for question in args.question]
-        )
-    except OSError:
-        print("zeta decisions: could not read the questions file", file=sys.stderr)
-        return 2
-    except (ValueError, RecursionError):
-        print("zeta decisions: could not parse questions as UTF-8 JSON", file=sys.stderr)
-        return 2
+        try:
+            text = (
+                sys.stdin.read() if args.input == "-" else Path(args.input).read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            print("zeta decisions: could not read input text", file=sys.stderr)
+            return 2
 
-    request: DecisionsRequest = {"input": text, "questions": questions}
-    try:
-        response = asyncio.run(decide(request))
-    except ValueError:
-        print("zeta decisions: invalid input or questions; see zeta decisions --help", file=sys.stderr)
-        return 2
-    except CodexBackendError as exc:
-        # The client exposes only sanitized error messages.
-        print(f"zeta decisions: {exc}", file=sys.stderr)
-        return 1
+        try:
+            questions = (
+                json.loads(Path(args.questions).read_text(encoding="utf-8"))
+                if args.questions is not None
+                else [json.loads(question) for question in args.question]
+            )
+        except OSError:
+            print("zeta decisions: could not read the questions file", file=sys.stderr)
+            return 2
+        except (ValueError, RecursionError):
+            print("zeta decisions: could not parse questions as UTF-8 JSON", file=sys.stderr)
+            return 2
+
+        request: DecisionsRequest = {"input": text, "questions": questions}
+        try:
+            response = asyncio.run(decide(request))
+        except ValueError:
+            print("zeta decisions: invalid input or questions; see zeta decisions --help", file=sys.stderr)
+            return 2
+        except CodexBackendError as exc:
+            # The client exposes only sanitized error messages.
+            print(f"zeta decisions: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(response["answers"], indent=2))
+        return 0
     except KeyboardInterrupt:
         return 130
-    print(json.dumps(response["answers"], indent=2))
-    return 0
