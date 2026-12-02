@@ -846,9 +846,8 @@ async def _read_json_body(
         async for chunk in response.aiter_bytes(chunk_size=65_536):
             await envelope.append(chunk)
         return await envelope.finish_json()
-    except BaseException:
+    finally:
         await envelope.close()
-        raise
 
 
 async def _response_detail(response: httpx.Response) -> str:
@@ -971,6 +970,7 @@ async def _iter_sse_event_records(
     async def parse_event() -> _SSEEvent:
         nonlocal envelope, event_id, has_data_line
         value = await envelope.finish_json()
+        await envelope.close()
         parsed = _SSEEvent(value, event_id)
         envelope = MCPCallEnvelope(limits, spill_store)
         has_data_line = False

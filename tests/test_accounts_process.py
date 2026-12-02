@@ -12,8 +12,11 @@ import pytest
 
 from tests.support.account_homes import build_account_home
 from tests.support.server_client import request
+from tests.support.sockets import short_socket_path
 from zeta.accounts import AccountId, AccountStore
 from zeta.oauth import OAuthTokens
+
+pytest_plugins = ("tests.support.socket_fixtures",)
 
 _PROCESS_TIMEOUT = 30
 
@@ -140,7 +143,7 @@ async def test_console_serve_refuses_a_session_with_missing_active_account(
     await asyncio.to_thread(
         build_account_home, tmp_path, (account,), defaults=(account,)
     )
-    socket_path = Path("/tmp") / f"zeta-accounts-missing-{os.getpid()}.sock"
+    socket_path = short_socket_path(tmp_path, "missing-active-account")
     process = await asyncio.create_subprocess_exec(
         _entrypoint(),
         "serve",
@@ -188,7 +191,6 @@ async def test_console_serve_refuses_a_session_with_missing_active_account(
                 await asyncio.wait_for(writer.wait_closed(), _PROCESS_TIMEOUT)
         finally:
             await _stop_process(process, output, "serve shutdown")
-            Path(f"{socket_path}.lock").unlink(missing_ok=True)
 
 
 @pytest.mark.asyncio
@@ -204,7 +206,7 @@ async def test_console_serve_starts_when_only_non_active_accounts_are_missing(
         available=(current,),
         defaults=(current,),
     )
-    socket_path = Path("/tmp") / f"zeta-accounts-{os.getpid()}.sock"
+    socket_path = short_socket_path(tmp_path, "missing-inactive-account")
     process = await asyncio.create_subprocess_exec(
         _entrypoint(),
         "serve",
@@ -232,7 +234,6 @@ async def test_console_serve_starts_when_only_non_active_accounts_are_missing(
         assert process.returncode is None
     finally:
         await _stop_process(process, output, "serve shutdown")
-        Path(f"{socket_path}.lock").unlink(missing_ok=True)
 
 
 def _account_files(home: Path) -> dict[str, bytes]:

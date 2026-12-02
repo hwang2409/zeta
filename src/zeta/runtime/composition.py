@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from ..accounts import SessionAccountContext, account_provider
+from ..accounts.home import AccountHomes
 from ..agent.recovery_lease import bootstrap_agent_children
 from ..config.settings import ResolvedConfig
 from ..config.tool_policy import ToolPolicy
@@ -21,7 +22,7 @@ from ..core.project_context import (
     load_project_context,
     resolve_project_context_from_projects,
 )
-from ..core.session import OpenedSession, SessionManager
+from ..core.session import OpenedSession, SessionManager, account_home
 from ..core.slash import resolve_session_budget
 from ..mcp.envelope import MCPCallLimits
 from ..media.image_policy import image_policy_for_provider
@@ -77,6 +78,7 @@ class RuntimeComposition:
     repo_root: Path
     external_tools: ExternalToolDiscovery
     budget_pinned: bool
+    account_homes: AccountHomes
     memory_reconciler: AutoMemoryReconciler | None = None
     project_registry_busy: bool = False
 
@@ -91,6 +93,7 @@ def compose_runtime(
     model: str | None,
     project_context: ProjectContext,
     backend_builder: BackendBuilder,
+    account_homes: AccountHomes | None = None,
     opened: OpenedSession | None = None,
     on_completion_success: Callable[[], Awaitable[None] | None] | None = None,
     on_plan_mode_change: Callable[[bool], Awaitable[None] | None] | None = None,
@@ -170,7 +173,10 @@ def compose_runtime(
             )
             cleanup.enter_context(opened.store)
         metadata = opened.metadata
-        account_context = SessionAccountContext.load(home, manager, metadata)
+        homes = account_homes if account_homes is not None else AccountHomes()
+        account_context = SessionAccountContext.load(
+            home, manager, metadata, account_runtime=homes.open(account_home(home))
+        )
         if require_selected_account:
             account_context.require_active_available(provider)
         backend_kwargs.update(account_context.backend_kwargs(provider))
@@ -400,6 +406,7 @@ def compose_runtime(
                                 config.memory_model,
                                 home=home,
                                 account=memory_account,
+                                account_runtime=account_context.account_runtime,
                                 require_credentials=True,
                                 stall_seconds=config.stream_stall_seconds,
                                 stall_retries=config.stream_stall_retries,
@@ -463,6 +470,7 @@ def compose_runtime(
         if background_event_sink is not None:
             loop.set_background_event_sink(background_event_sink)
         composition = RuntimeComposition(
+            account_homes=homes,
             opened=opened,
             loop=loop,
             policy=policy,

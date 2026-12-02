@@ -121,10 +121,8 @@ def _load_claude_model_catalog(
         if account_context is None
         else account_context.backend_kwargs("claude")
     )
-    auth_home = Path(backend_kwargs["home"])
-    account = backend_kwargs.get("account")
     try:
-        token_store = credential_store("claude", home=auth_home, account=account)
+        token_store = credential_store("claude", **backend_kwargs)
         assert token_store is not None
         tokens = token_store.read() or token_store.bootstrap()
         if tokens is None or not tokens.is_valid():

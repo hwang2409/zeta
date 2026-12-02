@@ -96,7 +96,7 @@ async def _start_after_close_began(case: _Case) -> Awaitable[object] | None:
 
 
 async def _failed_start_in_grace(case: _Case) -> Awaitable[object] | None:
-    # _settle_failed_start: the history write fails after the controller went into grace
+    # _end_start: the history write fails after the controller went into grace
     async def enter_grace(_call: ToolCall) -> None:
         case.approvals.transition(BeginGrace())
 

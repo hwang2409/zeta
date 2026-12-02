@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 import pty
-import secrets
 import selectors
 import socket
 import subprocess
@@ -16,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from tests.support.processes import read_pty_until, reap_process
+from tests.support.sockets import short_socket_path
 from tests.support.storage_homes import (
     STORAGE_HOME_SHAPES,
     StorageHomeShape,
@@ -30,6 +30,8 @@ from zeta.protocol.types import ToolCall
 from zeta.runtime.loop.persistence import DraftPersistence
 from zeta.storage_format import WRITER_EPOCH, StorageFormatError
 from zeta.tools._shared.process import BackgroundTaskRegistry
+
+pytest_plugins = ("tests.support.socket_fixtures",)
 
 
 def _inject(path: Path) -> None:
@@ -161,9 +163,7 @@ def _run_console_surface(
 ) -> tuple[bool, str, int]:
     console = Path(sys.executable).with_name("zeta")
     assert console.is_file(), f"installed zeta console entry is missing: {console}"
-    socket_path = Path("/tmp") / (
-        f"zeta-storage-{os.getpid()}-{secrets.token_hex(4)}.sock"
-    )
+    socket_path = short_socket_path(home, surface)
     commands = {
         "headless": [
             str(console),
@@ -220,8 +220,6 @@ def _run_console_surface(
             raise
         finally:
             os.close(master_fd)
-            socket_path.unlink(missing_ok=True)
-            Path(f"{socket_path}.lock").unlink(missing_ok=True)
         return False, stderr.decode(errors="replace"), process.returncode
 
     stderr_prefix = b""
@@ -250,8 +248,6 @@ def _run_console_surface(
         return_code = reap_process(process, timeout=60)
         _stdout, stderr_tail = process.communicate(timeout=60)
         os.close(master_fd)
-        socket_path.unlink(missing_ok=True)
-        Path(f"{socket_path}.lock").unlink(missing_ok=True)
     return True, (stderr_prefix + stderr_tail).decode(errors="replace"), return_code
 
 
