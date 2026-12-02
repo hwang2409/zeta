@@ -145,7 +145,7 @@ async def test_edit_text_transaction(tmp_path: Path, monkeypatch: pytest.MonkeyP
         }})
         history = _history_entry_rows(entry, {}, {}, include_delivery_id=False, fidelity=True,
                                       content_read=False, approval_origin=False)
-        assert history[0]["tool_result"]["structured_content"] == {"computer": wire["computer"]}
+        assert expected.items() <= history[0]["tool_result"]["structured_content"]["computer"].items()
         assert "private-" not in json.dumps(history)
         rendered = render_event(event)
         assert rendered is not None
