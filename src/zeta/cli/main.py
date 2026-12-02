@@ -26,6 +26,7 @@ from ..storage_format import (
     feature_enabled,
     writer_epoch,
 )
+from .relay import add_relay_parser
 from .retention import create_tui_app
 
 if TYPE_CHECKING:
@@ -466,6 +467,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="run trusted global command hooks in restricted served sessions",
     )
     add_remote_parser(commands)
+    add_relay_parser(commands)
     storage_format_parser = commands.add_parser(
         "storage-format", help="manage the home stored-format gate"
     )
@@ -1109,6 +1111,8 @@ def _main(argv: list[str] | None = None) -> int:
     entrypoint = sys.argv[0]
     parser = build_parser()
     args = parser.parse_args(original_argv)
+    if args.command == "relay":
+        return args.relay_handler(args)
     if args.command == "__remote_bridge":
         from ..remote.bridge import run as run_remote_bridge
 

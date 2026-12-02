@@ -29,6 +29,8 @@ def decorate(
     record: dict[str, Any],
     delegations: set[tuple[str, str]],
 ) -> dict[str, Any]:
+    if record.get("origin") == "relay":
+        return dict(record, author="agent", authority="information")
     if not delegation_enabled(registry):
         return dict(record)
     author = "user" if record.get("origin") == "user" else "agent"
