@@ -3089,7 +3089,8 @@ SessionMetadata = {
     prompt_recipe: string or null, prompt_components: object,
     tool_allow: array[string] or null, tool_deny: array[string],
     selected_accounts: object, account_switch_sequences: object,
-    native_context_boundaries: object
+    native_context_boundaries: object,
+    relay_authority: "information" or "trusted_assignment" (default "information")
   },
   optional: {
     tool_allow_layers: array[array[string]],
