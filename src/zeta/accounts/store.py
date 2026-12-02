@@ -871,12 +871,30 @@ class AccountCredentials:
         existing: bool = False,
     ) -> str:
         owner = self.store._refreshes
-        lending = _refresh_client_borrow.get()
-        refresh_borrow = lending[1] if not existing and lending and lending[0] is client else None
-        if owner is not None and (task := owner.get(self.store, self.account)):
-            return await owner.observe(task, join=False)
+        if owner is None:
+            async with self._async_lock:
+                return await self._prepare_token(client, timeout, refresh=refresh, existing=existing)
+        async with owner.reserve(self.store, self.account) as task:
+            if task is not None:
+                return await owner.observe(task, join=False)
+            lending = _refresh_client_borrow.get()
+            borrow = lending[1] if not existing and lending and lending[0] is client else None
+            return await self._prepare_token(
+                client, timeout, refresh=refresh, existing=existing, borrow=borrow
+            )
+
+    async def _prepare_token(
+        self,
+        client: httpx.AsyncClient,
+        timeout: float,
+        *,
+        refresh: bool,
+        existing: bool,
+        borrow: AbstractAsyncContextManager[httpx.AsyncClient] | None = None,
+    ) -> str:
+        owner = self.store._refreshes
+        observed = await asyncio.to_thread(self._token_snapshot) if owner is not None and refresh else None
         async with AsyncExitStack() as guard:
-            await guard.enter_async_context(self._async_lock)
             if not existing and not await asyncio.to_thread(
                 self.store.contains, self.account, timeout=timeout
             ):
@@ -904,16 +922,25 @@ class AccountCredentials:
 
             async def refresh_and_release() -> str:
                 # Publish, then release the guards, then the client borrow.
-                async with AsyncExitStack() as borrow, guard.pop_all():
+                async with AsyncExitStack() as transport, guard.pop_all():
+                    if observed is not None and tokens != observed and tokens.is_valid():
+                        return tokens.access_token
                     refresh_client = (
-                        client if refresh_borrow is None
-                        else await borrow.enter_async_context(refresh_borrow)
+                        client if borrow is None else await transport.enter_async_context(borrow)
                     )
                     return await self._refresh_locked(home_fd, tokens, refresh_client)
 
             # Transfer the guards before caller cancellation can unwind this stack.
             task = owner.start(self.store, self.account, refresh_and_release())
-            return await owner.observe(task, join=refresh_borrow is None)
+            return await owner.observe(task, join=borrow is None)
+
+    def _token_snapshot(self) -> OAuthTokens | None:
+        # Only the read under the credential guard is authoritative.
+        try:
+            with self.store._home() as home_fd:
+                return _read_account_tokens(home_fd, self.account)
+        except (AccountError, OSError):
+            return None
 
     async def refresh(
         self, refresh_token: str, client: httpx.AsyncClient
