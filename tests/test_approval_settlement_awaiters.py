@@ -17,7 +17,7 @@ from tests.test_server import _event, _ready, _request
 from zeta.core.store import ConversationIntegrityError, ConversationStore
 from zeta.protocol.types import ToolCall
 from zeta.server import ZetaServer
-from zeta.server.approval_lifecycle import ExternalEnd
+from zeta.server.approval_lifecycle import ApprovalLifecycle, ExternalEnd
 from zeta.server.approval_settlement.owner import TaskOwner, queue_traceback
 from zeta.server.protocol import EventDescriptor
 
@@ -35,6 +35,28 @@ _ROWS = [
     for settlement in ("settles", "fails")
     for loggers in ("enabled", "filtered")
 ] + [("end", settlement, "enabled", True) for settlement in ("settles", "fails")]
+
+
+@pytest.fixture(autouse=True)
+def gate_failures_are_retrieved(monkeypatch):
+    """A failed gate nobody retrieved is a second traceback, which asyncio writes at GC.
+
+    GC runs after the count (the test frame keeps the gate alive), so check the
+    flag asyncio logs from, as conftest does for settlement tasks.
+    """
+    gates: list[asyncio.Future[object]] = []
+    new_record = ApprovalLifecycle._new_record
+
+    def track(lifecycle, target):
+        record = new_record(lifecycle, target)
+        gates.append(record.admitted)
+        return record
+
+    # test-contract: seam observe every gate the lifecycle creates.
+    monkeypatch.setattr(ApprovalLifecycle, "_new_record", track)
+    yield
+    unretrieved = [gate for gate in gates if gate._log_traceback]
+    assert not unretrieved, f"failed gates nobody retrieved: {unretrieved!r}"
 
 
 async def _flush(loop: asyncio.AbstractEventLoop, flushed: asyncio.Event) -> None:
@@ -266,8 +288,9 @@ async def test_abort_gate_is_released_once(tmp_path, monkeypatch, caplog, branch
         elif outcome == "settles":
             assert gate.result()["decision"] == "abort"
         elif branch == "live":
-            # a live gate carries the error to the core, which fails the turn without a traceback
-            assert gate.exception() is error
+            # a live gate fails the core without the store text and without a traceback
+            assert gate.exception().__cause__ is error
+            assert str(gate.exception()) == "approval persistence failed"
         else:
             # the outer waiter falls back to the durable state; it is not a second report
             assert gate.result() is None
@@ -360,7 +383,7 @@ def test_owned_settlements_are_awaited_only_through_join() -> None:
     for node in ast.walk(ast.parse(_LIFECYCLE.read_text())):
         if isinstance(node, ast.Await):
             value = node.value
-            if isinstance(value, (ast.Name, ast.Attribute)) or (
+            if isinstance(value, (ast.Name, ast.Attribute, ast.Subscript)) or (
                 isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute)
                 and value.func.attr in _TASK_STARTS
             ):
@@ -371,7 +394,8 @@ def test_owned_settlements_are_awaited_only_through_join() -> None:
         ):
             first = node.args[0] if node.args else None
             if node.func.attr in {"wait", "gather", "as_completed"} or (
-                node.func.attr in {"shield", "wait_for"} and first is not None and (
+                node.func.attr in {"shield", "wait_for", "ensure_future", "create_task"}
+                and first is not None and (
                     (isinstance(first, ast.Call) and isinstance(first.func, ast.Attribute)
                      and first.func.attr in _TASK_STARTS)
                     or (not isinstance(first, ast.Call) and ast.unparse(first) not in _GATE_FUTURES)
