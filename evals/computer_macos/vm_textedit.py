@@ -19,7 +19,12 @@ import sys
 import time
 from pathlib import Path
 
-from zeta.tools.computer.backend import ComputerError
+from zeta.core.abort import AbortSignal
+from zeta.tools.computer.backend import (
+    EDIT_OUTCOME_UNVERIFIED,
+    ComputerError,
+    edit_receipt,
+)
 from zeta.tools.computer.helper_client import (
     HelperClient,
     HelperError,
@@ -262,8 +267,8 @@ print encode_json({inventory=>[sort @inventory], size=>length($bytes), data=>enc
 '''
 
 
-async def _joined(coro):
-    """Do not abandon process acquisition or reaping on repeated cancellation."""
+async def _joined(coro, *, deliver=False):
+    """Join owned work; a committed request must deliver its terminal result."""
     task = asyncio.ensure_future(coro)
     interrupted = False
     while not task.done():
@@ -272,7 +277,7 @@ async def _joined(coro):
         except asyncio.CancelledError:
             interrupted = True
     result = task.result()
-    if interrupted:
+    if interrupted and not deliver:
         raise asyncio.CancelledError
     return result
 
@@ -615,49 +620,84 @@ class _VmWire(MacBackend):
                 stderr=asyncio.subprocess.DEVNULL, limit=24 * 1024 * 1024,
             )
 
-    async def _call(self, op, *, timeout=OP_SECONDS, **args):
-        if not self.responsive:
-            raise UnsafeDesktop('VM helper session unavailable; clone retirement required')
-        try:
-            async with asyncio.timeout(timeout):
-                async with self._wire_lock:
-                    if not self.responsive:
-                        raise UnsafeDesktop('VM helper session unavailable; clone retirement required')
-                    if self._spawn is None:
-                        await self.vm.check_owner()
-                        self._spawn = asyncio.create_task(self._open_transport())
-                    proc = await asyncio.shield(self._spawn)
-                    self._request_id += 1
-                    number = self._request_id
-                    frame = f'PREPARE {number} '.encode() + json.dumps({**args, 'op': op}).encode() + b'\n'
-                    if number > 999_999_999 or len(frame) > REQUEST_CAP:
-                        raise HelperProtocolError('VM helper request exceeded cap')
-                    loop = asyncio.get_running_loop()
-                    await loop.sock_sendall(self._control, frame)
-                    ready = await proc.stdout.readuntil(b'\n')
-                    match = re.fullmatch(rb'READY ' + str(number).encode() + rb' ([0-9a-f]{64})\n', ready)
-                    if match is None:
-                        raise HelperProtocolError('invalid VM dispatch readiness frame')
-                    # READY attests guest checks; a fresh host check follows, before any authorization is sent.
+    async def _call(self, op, *, timeout=OP_SECONDS, abort_signal: AbortSignal | None = None, **args):
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        committed = False
+
+        def check_abort():
+            if abort_signal is not None and abort_signal.is_set():
+                raise asyncio.CancelledError
+
+        check_abort()
+        async with asyncio.timeout_at(deadline), self._wire_lock:
+            if not self.responsive:
+                raise UnsafeDesktop('VM helper session unavailable; clone retirement required')
+            check_abort()
+            try:
+                if self._spawn is None:
                     await self.vm.check_owner()
-                    await loop.sock_sendall(self._control, f'COMMIT {number} '.encode() + match[1] + b'\n')
-                    line = await proc.stdout.readline()
-                    if not line.endswith(b'\n'):
-                        raise HelperProtocolError('incomplete VM helper frame')
-                    reply = HelperClient._parse_response(line, number)
+                    check_abort()
+                    self._spawn = asyncio.create_task(self._open_transport())
+                proc = await asyncio.shield(self._spawn)
+                check_abort()
+                self._request_id += 1
+                number = self._request_id
+                frame = f'PREPARE {number} '.encode() + json.dumps({**args, 'op': op}).encode() + b'\n'
+                if number > 999_999_999 or len(frame) > REQUEST_CAP:
+                    raise HelperProtocolError('VM helper request exceeded cap')
+                await loop.sock_sendall(self._control, frame)
+                ready = await proc.stdout.readuntil(b'\n')
+                match = re.fullmatch(rb'READY ' + str(number).encode() + rb' ([0-9a-f]{64})\n', ready)
+                if match is None:
+                    raise HelperProtocolError('invalid VM dispatch readiness frame')
+                await self.vm.check_owner()
+                check_abort()
+                if loop.time() >= deadline:
+                    raise TimeoutError('VM helper request deadline expired before COMMIT')
+                commit = f'COMMIT {number} '.encode() + match[1] + b'\n'
+                # From submission onward a write may reach the owner; it cannot be withdrawn or replayed.
+                committed = True
+                if abort_signal is not None:
+                    abort_signal.require_terminal_delivery()
+                reply = await _joined(self._terminal_reply(proc, number, commit, deadline), deliver=True)
                 if op == 'hello':
                     self._kill_switch_available = reply.get('kill_switch') is True
                     if reply.get('version') != '0.1.0':
                         raise HelperProtocolError('VM helper version mismatch')
+                if op == 'ax_action' and args.get('action') == 'edit_text':
+                    receipt = edit_receipt(reply, len(args['edits']))
+                    if receipt is None:
+                        raise HelperProtocolError('invalid VM edit receipt')
+                    return receipt
                 return reply
-        except HelperError as exc:
-            raise ComputerError(exc.code, exc.message, completed=op == 'ax_action' and exc.completed) from exc
-        except (asyncio.CancelledError, OSError, RuntimeError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, HelperProtocolError) as exc:
-            self.force_stop()
-            await self.shutdown()
-            if isinstance(exc, asyncio.CancelledError):
-                raise
-            raise ComputerError('internal', 'VM helper operation failed; clone retirement required') from exc
+            except HelperError as exc:
+                raise ComputerError(exc.code, exc.message, completed=op == 'ax_action' and exc.completed) from exc
+            except (asyncio.CancelledError, OSError, RuntimeError, ValueError, asyncio.IncompleteReadError,
+                    asyncio.LimitOverrunError, HelperProtocolError) as exc:
+                self.force_stop()
+                try:
+                    await _joined(self._close_transport(), deliver=committed)
+                except UnsafeDesktop:
+                    if not committed:
+                        raise
+                if committed:
+                    raise ComputerError('outcome_unverified', EDIT_OUTCOME_UNVERIFIED if abort_signal is not None else
+                                        'VM helper outcome unverified; clone retirement required') from exc
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                raise ComputerError('internal', 'VM helper operation failed; clone retirement required') from exc
+
+    async def _terminal_reply(self, proc, number, commit, deadline):
+        loop = asyncio.get_running_loop()
+        async with asyncio.timeout_at(deadline):
+            if loop.time() >= deadline:
+                raise TimeoutError('VM helper request deadline expired at COMMIT')
+            await loop.sock_sendall(self._control, commit)
+            line = await proc.stdout.readline()
+            if not line.endswith(b'\n'):
+                raise HelperProtocolError('incomplete VM helper frame')
+            return HelperClient._parse_response(line, number)
 
 
 class VmDesktop(Desktop, _VmWire):
@@ -677,14 +717,23 @@ class VmDesktop(Desktop, _VmWire):
         self.responsive = False
 
     async def shutdown(self):
+        async with self._wire_lock:
+            await _joined(self._close_transport())
+
+    async def _close_transport(self):
         spawn, self._spawn = self._spawn, None
-        if spawn is None or (spawn.done() and (spawn.cancelled() or spawn.exception() is not None)):
-            return
-        if self._control is not None:
-            self._control.close()
-        if self.responsive and spawn.done() and not spawn.cancelled() and spawn.exception() is None:
-            if await _joined(_reap(spawn, graceful=True)):
+        responsive, self.responsive = self.responsive, False
+        try:
+            if spawn is None or (spawn.done() and (spawn.cancelled() or spawn.exception() is not None)):
                 return
-            self.force_stop()
-            raise UnsafeDesktop('VM helper shutdown required local SSH kill; clone retirement required')
-        await _joined(_reap(spawn))
+            if self._control is not None:
+                self._control.close()
+            if responsive and spawn.done():
+                if await _reap(spawn, graceful=True):
+                    return
+                self.force_stop()
+                raise UnsafeDesktop('VM helper shutdown required local SSH kill; clone retirement required')
+            await _reap(spawn)
+        finally:
+            if self._control is not None:
+                self._control.close()

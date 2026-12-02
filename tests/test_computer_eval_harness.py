@@ -1332,9 +1332,6 @@ async def test_vm_cancelled_input_reaps_ssh_without_remote_stop_claim(monkeypatc
     code = """import json, pathlib, sys, time
 prepare, number, raw = sys.stdin.readline().split(' ', 2)
 assert prepare == 'PREPARE'
-token = 'a' * 64
-print(f'READY {number} {token}', flush=True)
-assert sys.stdin.readline() == f'COMMIT {number} {token}\\n'
 pathlib.Path(sys.argv[1]).write_text(raw)
 time.sleep(30)
 """
@@ -1731,3 +1728,181 @@ time.sleep(30)
                 pass
         operation.cancel()
         await asyncio.wait_for(asyncio.gather(operation, return_exceptions=True), 10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', [
+    'success', 'aborted', 'cancel-owner', 'cancel-spawn', 'cancel-prepare', 'cancel-ready',
+    'cancel-recheck', 'cancel-commit', 'cancel-reply', 'fail-before', 'fail-after',
+    'bad-receipt', 'owner-restart', 'duplicate-commit', 'duplicate-input',
+])
+async def test_vm_edit_text_terminal_delivery(monkeypatch, tmp_path, case):
+    import hashlib
+    import sys
+
+    from evals.computer_macos.reset import UnsafeDesktop
+    from evals.computer_macos.vm_textedit import VmDesktop
+    from zeta.core.abort import AbortSignal
+    from zeta.tools.computer.backend import ComputerError
+
+    transport = _fake_vm(monkeypatch, tmp_path, tmp_path / 'fixture')
+    helper = tmp_path / 'zeta-computer-helper'
+    seen, release = tmp_path / 'seen', tmp_path / 'release'
+    receipt = {'changed_operations': 1, 'final_chars': 1, 'final_lines': 1, 'revision': 'a' * 64}
+    helper.write_text(f'''#!{sys.executable}
+import json, pathlib, sys, time
+seen, release = map(pathlib.Path, ({str(seen)!r}, {str(release)!r}))
+for line in sys.stdin:
+    req = json.loads(line)
+    assert 'abort_signal' not in req and req['action'] == 'edit_text'
+    with seen.open('a') as out:
+        print(req['id'], file=out)
+    if {case == 'cancel-reply'!r}:
+        while not release.exists():
+            time.sleep(.01)
+    if {case == 'fail-after'!r}:
+        sys.exit(1)
+    print(json.dumps(dict(id=req['id'], ok=True, **{({} if case == 'bad-receipt' else receipt)!r})), flush=True)
+''')
+    helper.chmod(0o700)
+    transport.sha = hashlib.sha256(helper.read_bytes()).hexdigest()
+    (tmp_path / '.zeta-cu-owner' / 'owner').write_text(f'{transport.generation}\n{transport.mac}\n{transport.sha}\n')
+    # test-contract: seam drive the actual guest guard through a private local endpoint
+    argv = transport._ssh_argv('exec')
+    owner = await _fake_foreground(transport)
+    desktop = VmDesktop(transport, argv)
+    signal = AbortSignal()
+    if case == 'aborted':
+        signal.abort()
+    entered, proceed = asyncio.Event(), asyncio.Event()
+
+    async def pause(phase):
+        if case == f'cancel-{phase}':
+            entered.set()
+            await asyncio.wait_for(proceed.wait(), 10)
+
+    checks = 0
+    replacement = None
+
+    async def check_owner():
+        nonlocal checks, replacement
+        checks += 1
+        await pause('owner' if checks == 1 else 'recheck')
+        if checks == 2 and case == 'fail-before':
+            raise RuntimeError('foreground identity changed')
+        if checks == 2 and case == 'owner-restart':
+            await _stop_fake_foreground(owner)
+            from types import SimpleNamespace
+
+            replacement = SimpleNamespace()
+            replacement.process = await _fake_foreground(replacement)
+            raise RuntimeError('foreground owner changed')
+
+    loop = asyncio.get_running_loop()
+    send = loop.sock_sendall
+
+    async def observe_send(sock, data):
+        prepare = data.startswith(b'PREPARE ')
+        await pause('prepare' if prepare else 'commit')
+        await send(sock, data)
+        if not prepare and case == 'duplicate-commit':
+            await send(sock, data)
+
+    spawn = asyncio.create_subprocess_exec
+
+    async def open_endpoint(*args, **kwargs):
+        child = await spawn(*args, **kwargs)
+        if case == 'cancel-ready' and child.stdout is not None:
+            real_read = child.stdout.readuntil
+
+            async def read(separator=b'\n'):
+                await pause('ready')
+                return await real_read(separator)
+
+            child.stdout.readuntil = read
+        return child
+
+    async def edit():
+        return await desktop.edit_text('window-element', 'com.apple.TextEdit', [{'op': 'append', 'text': 'x'}], abort_signal=signal)
+
+    # test-contract: seam place gates at real transport await points, not in edit_text
+    monkeypatch.setattr(transport, 'check_owner', check_owner)
+    monkeypatch.setattr(loop, 'sock_sendall', observe_send)
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', open_endpoint)
+    opened = desktop._open_transport
+
+    async def open_transport():
+        await pause('spawn')
+        return await opened()
+
+    # test-contract: seam gate transport acquisition before its owned child starts
+    monkeypatch.setattr(desktop, '_open_transport', open_transport)
+    request = asyncio.create_task(edit())
+    try:
+        if case.startswith('cancel-'):
+            if case == 'cancel-reply':
+                async with asyncio.timeout(3):
+                    while not seen.exists() and not request.done():
+                        # test-contract: latency receipt from a separate fake helper process
+                        await asyncio.sleep(.01)
+                assert seen.exists(), 'public VM edit never reached fake Swift'
+            else:
+                ready = asyncio.create_task(asyncio.wait_for(entered.wait(), 10))
+                try:
+                    await asyncio.wait({ready, request}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+                    assert entered.is_set(), f'public VM edit never reached {case}'
+                finally:
+                    ready.cancel()
+                    await asyncio.wait_for(asyncio.gather(ready, return_exceptions=True), 10)
+            signal.abort()
+            request.cancel()
+            # A callback after Task.cancel lets the owner observe cancellation before gates open.
+            await asyncio.sleep(0)
+            request.cancel()
+            if case in ['cancel-commit', 'cancel-reply']:
+                assert not request.done(), 'committed edit detached before terminal reply'
+            proceed.set()
+            release.touch()
+        outcome, = await asyncio.wait_for(asyncio.gather(request, return_exceptions=True), 10)
+        pre_cancel = ['aborted', 'cancel-owner', 'cancel-spawn', 'cancel-prepare', 'cancel-ready', 'cancel-recheck']
+        uncertain = ['fail-after', 'bad-receipt']
+        refused = ['fail-before', 'owner-restart']
+        if case in pre_cancel:
+            assert isinstance(outcome, asyncio.CancelledError), f'pre-commit edit was not cancelled: {outcome!r}'
+        elif case in uncertain:
+            assert isinstance(outcome, ComputerError) and outcome.code == 'outcome_unverified', repr(outcome)
+        elif case in refused:
+            assert isinstance(outcome, UnsafeDesktop) and 'clone retirement required' in str(outcome), repr(outcome)
+        else:
+            assert outcome == receipt, f'public VM edit did not deliver its receipt: {outcome!r}'
+        committed = case not in pre_cancel + refused
+        assert signal.terminal_delivery_required is committed
+        assert (seen.read_text().splitlines() if seen.exists() else []) == (['1'] if committed else [])
+        if case in ['duplicate-commit', 'owner-restart', 'fail-after', 'bad-receipt']:
+            with pytest.raises((RuntimeError, ComputerError)):
+                await asyncio.wait_for(edit(), 10)
+            assert (seen.read_text().splitlines() if seen.exists() else []) == (['1'] if committed else [])
+        if case == 'duplicate-input':
+            # Repeated public input is a new sequence, never a replay of the first COMMIT.
+            assert await asyncio.wait_for(edit(), 10) == receipt
+            assert seen.read_text().splitlines() == ['1', '2']
+    finally:
+        proceed.set()
+        release.touch()
+        if not request.done():
+            request.cancel()
+            await asyncio.wait_for(asyncio.gather(request, return_exceptions=True), 10)
+        try:
+            await asyncio.wait_for(desktop.shutdown(), 10)
+        finally:
+            await _stop_fake_foreground(owner)
+            if replacement is not None or checks < 1 or case == 'cancel-owner':
+                import os
+                holder = replacement if replacement is not None else transport
+                if replacement is not None:
+                    await _stop_fake_foreground(replacement.process)
+                for fd in (holder.control_fd, holder.reader_fd):
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
