@@ -1544,6 +1544,7 @@ async def test_vm_valid_owned_suite_direct_type_save_without_provider(monkeypatc
     import sys
 
     from evals.computer_macos import run
+    from evals.computer_macos.reset import UnsafeDesktop
     from zeta.providers import factory
 
     transport = _fake_vm(monkeypatch, tmp_path, tmp_path / 'unused')
@@ -1633,8 +1634,19 @@ for line in sys.stdin:
 
             # test-contract: seam stall the final rename worker and observe grade entry
             monkeypatch.setattr(run.vm_io, '_storage_argv', stall_publish)
-            # test-contract: seam shrink the real trial budget for a worker deadline test
-            monkeypatch.setattr(run, 'TRIAL_SECONDS', 4)
+            publish_timeout = None
+            timeout_at = asyncio.timeout_at
+
+            def track_publish_timeout(deadline):
+                nonlocal publish_timeout
+                timer = timeout_at(deadline)
+                if deadline == transport.trial_deadline:
+                    publish_timeout = timer
+                return timer
+
+            if stall == 'deadline':
+                # test-contract: seam retain the real fixture deadline to expire it after worker entry
+                monkeypatch.setattr(asyncio, 'timeout_at', track_publish_timeout)
             suite_task = asyncio.create_task(run.suite(args, tmp_path, output))
             try:
                 async with asyncio.timeout(10):
@@ -1644,8 +1656,13 @@ for line in sys.stdin:
                 assert receipt.exists(), 'final fixture publish did not enter bounded worker'
                 if stall == 'cancel':
                     suite_task.cancel()
-                with pytest.raises(asyncio.CancelledError if stall == 'cancel' else RuntimeError):
-                    await asyncio.wait_for(suite_task, 10)
+                    with pytest.raises(asyncio.CancelledError):
+                        await asyncio.wait_for(suite_task, 10)
+                else:
+                    assert publish_timeout is not None, 'fixture publication did not arm the trial deadline'
+                    publish_timeout.reschedule(asyncio.get_running_loop().time())
+                    with pytest.raises(UnsafeDesktop, match=f'task exceeded {run.TRIAL_SECONDS}s'):
+                        await asyncio.wait_for(suite_task, 10)
             finally:
                 if not suite_task.done():
                     suite_task.cancel()
