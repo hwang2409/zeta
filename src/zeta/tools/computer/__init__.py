@@ -63,6 +63,7 @@ class _Handled:
 
 
 _NO_VISIBLE_CHANGE = "no visible change; the action may have missed or the UI may still be updating"
+_NO_PROGRESS = "no progress after 3 identical inputs; do not repeat this input again without a different strategy"
 _VALUE_DIFFERS = "value differs after set_value; read_text to inspect"
 
 # An element action returns True when set_value read back a different value.
@@ -100,6 +101,8 @@ def app_access(registry: ToolRegistry, bundle_id: str | None) -> bool:
 
 async def _guard(registry: ToolRegistry, backend: ComputerBackend) -> ScreenState:
     state = await backend.state()
+    if (previous := registry._computer_noop) and previous[0] != state.frontmost_bundle_id:
+        registry._computer_noop = None
     if state.locked:
         raise _GuardError("locked", _REFUSAL_REASON["locked"], state)
     if state.secure_input:
@@ -502,6 +505,18 @@ def _unchanged(outcome: SettleOutcome) -> bool:
     return outcome.samples > 0 and not outcome.changed
 
 
+def _input_key(action: str, args: dict[str, Any]) -> dict[str, Any]:
+    # Display and fields ignored by the action cannot change the input.
+    defaults = {"modifiers": [], "repeat": 1, "hold": False, "release": False, "scroll_amount": 1}
+    key = {"action": action, **{field: args.get(field, defaults.get(field)) for field in _BATCH_FIELDS[action]}}
+    if action == "key":
+        key.update(text=_key_combo(args).lower(), modifiers=[])
+    elif action == "left_click_drag":
+        key["path"] = key["path"] or [key["start_coordinate"], key["coordinate"]]
+        del key["start_coordinate"], key["coordinate"]
+    return key
+
+
 def _control(exc: Exception | None) -> str:
     if isinstance(exc, ComputerError):
         return {"not_allowed": "denied", "killed": "killed"}.get(exc.code, "idle")
@@ -662,6 +677,7 @@ async def _computer(registry: ToolRegistry, args: dict[str, Any], abort_signal: 
     error = True
     diagnostic = None
     run = _InputRun()
+    handled: _Handled | None = None
     backend = registry.computer_backend
 
     try:
@@ -678,7 +694,9 @@ async def _computer(registry: ToolRegistry, args: dict[str, Any], abort_signal: 
                 raise _BadAction("batch requires actions")
             if args.keys() - {"action", "actions", "display"}:
                 raise _BadAction("put member fields inside actions")
-            return await _batch(registry, backend, args)
+            result = await _batch(registry, backend, args)
+            registry._computer_noop = None
+            return result
         if "edits" in args and action != "edit_text":
             raise _BadAction("edits is only for edit_text")
         if "actions" in args:
@@ -721,6 +739,20 @@ async def _computer(registry: ToolRegistry, args: dict[str, Any], abort_signal: 
         error = not completed
     except (ValueError, OSError) as exc:
         content = [text_block(f"{action} failed: {exc}")]
+
+    previous = registry._computer_noop
+    registry._computer_noop = None
+    if handled is not None and not error and state is not None:
+        bundle = state.frontmost_bundle_id
+        if run.completed and bundle and run.outcome is not None and _unchanged(run.outcome):
+            key = _input_key(action, args)
+            count = min(previous[2] + 1, 3) if previous and previous[:2] == (bundle, key) else 1
+            registry._computer_noop = (bundle, key, count)
+            if count == 3:
+                content.insert(0, text_block(f"{action} done; {_NO_PROGRESS}"))
+                error = True
+        elif action in _READ_ACTIONS and previous and previous[0] == bundle:
+            registry._computer_noop = previous
 
     if run.unavailable:
         structured = {"computer": {"settle_unavailable": True}}

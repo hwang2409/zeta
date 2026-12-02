@@ -53,6 +53,8 @@ class PlanModeRuntimeMixin:
                 assembler.update_system_prompt(self._plan_mode_prior_prompt)
             self._plan_mode_prior_prompt = None
         self._plan_mode = enabled
+        # Plan-mode denials bypass registry execution.
+        self.tool_registry._reset_tool_continuity()
         if self._on_plan_mode_change is not None:
             return self._on_plan_mode_change(enabled)
         return None
