@@ -22,7 +22,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ github.head_ref == 'cu/vm-macos-runner-diagnostic' && github.event.pull_request.head.sha || github.sha }}
       - uses: ./.github/workflows/pytest
+        env:
+          ZETA_MACOS_DIAGNOSTIC: ${{ github.head_ref == 'cu/vm-macos-runner-diagnostic' && format('{0}/macos-pytest-diagnostic', runner.temp) || '' }}
+      - name: Archive macOS pytest diagnostics
+        if: ${{ always() && github.head_ref == 'cu/vm-macos-runner-diagnostic' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-pytest-diagnostic-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/macos-pytest-diagnostic
+          if-no-files-found: warn
+          retention-days: 7
       - name: Start fresh zeta on old home
         id: fresh-old-home
         if: ${{ !cancelled() }}

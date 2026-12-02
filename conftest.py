@@ -8,6 +8,9 @@ from collections.abc import Generator
 import pytest
 from rich.console import Console
 
+if os.environ.get('ZETA_MACOS_DIAGNOSTIC'):
+    pytest_plugins = ('scripts.macos_pytest_diagnostic',)
+
 
 @pytest.fixture(autouse=True)
 def stable_terminal_defaults(
