@@ -1,9 +1,12 @@
-"""Text Decisions calls using the selected Codex account, independent of Responses."""
+"""Decisions calls using the selected Codex account, independent of Responses."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import re
+from collections.abc import Iterator
+from functools import partial
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast
 
@@ -12,16 +15,102 @@ import httpx
 from .accounts import AccountId
 from .codex import CodexAuthError, CodexHTTPError, CodexLoginRequiredError
 from .core.http_privacy import private_http_io
+from .core.thread_call import run_owned_thread_call
 from .providers.factory import credential_store
 from .providers.transport import HTTPClientLease, retry_after_seconds
 
 _URL = "https://api.openai.com/v1/decisions"
 _MODEL = "gpt-6-luna"
 _MAX_FIELD_LENGTH = 1_048_576
+_MAX_INPUT_TEXT = 10_485_760
+_MAX_PARTS = 16_384
+
+
+type JSONValue = None | bool | int | float | str | list[JSONValue] | dict[str, JSONValue]
+
+
+class InputText(TypedDict):
+    type: Literal["input_text"]
+    text: str
+
+
+class InputImage(TypedDict):
+    type: Literal["input_image"]
+    image_url: str
+    detail: NotRequired[Literal["low", "high", "auto", "original"] | None]
+
+
+class InputJSON(TypedDict):
+    type: Literal["input_json"]
+    data: dict[str, JSONValue] | list[dict[str, JSONValue]]
+
+
+type InputPart = InputText | InputImage | InputJSON
+
+
+class OutputText(TypedDict):
+    type: Literal["output_text"]
+    text: str
+
+
+class RefusalPart(TypedDict):
+    type: Literal["refusal"]
+    refusal: str
+
+
+class _Message(TypedDict):
+    type: NotRequired[Literal["message"]]
+
+
+class UserMessage(_Message):
+    role: Literal["user"]
+    content: str | list[InputPart]
+
+
+class InstructionMessage(_Message):
+    role: Literal["developer", "system"]
+    content: str | list[InputText]
+
+
+class AssistantMessage(_Message):
+    role: Literal["assistant"]
+    content: str | list[OutputText | RefusalPart]
+    phase: NotRequired[Literal["commentary", "final_answer"] | None]
+
+
+class _ToolItem(TypedDict):
+    call_id: str
+    id: NotRequired[str | None]
+    status: NotRequired[Literal["in_progress", "completed", "incomplete"] | None]
+
+
+class _ToolCall(_ToolItem):
+    name: str
+    namespace: NotRequired[str | None]
+
+
+class FunctionCall(_ToolCall):
+    type: Literal["function_call"]
+    arguments: str
+
+
+class CustomToolCall(_ToolCall):
+    type: Literal["custom_tool_call"]
+    input: str
+
+
+class ToolOutput(_ToolItem):
+    type: Literal["function_call_output", "custom_tool_call_output"]
+    output: str | list[InputText | InputImage]
+
+
+type InputItem = (
+    UserMessage | InstructionMessage | AssistantMessage | FunctionCall | CustomToolCall | ToolOutput
+)
 
 
 class _Question(TypedDict):
-    instructions: str
+    instructions: str | list[InputPart]
     name: NotRequired[str]
 
 
@@ -53,7 +142,7 @@ type Question = PredicateQuestion | ChoiceQuestion | ScoreQuestion
 
 
 class DecisionsRequest(TypedDict):
-    input: str
+    input: str | list[InputItem]
     questions: list[Question]
 
 
@@ -135,63 +224,240 @@ def _choice_value(value: object) -> bool:
     return type(value) is bool or _text(value)
 
 
-def _encode(request: DecisionsRequest) -> bytes:
-    if (
-        type(request) is not dict
-        or request.keys() != {"input", "questions"}
-        or not _text(request["input"], 10_485_760)
+def _array(value: object, minimum: int, maximum: int) -> bool:
+    return type(value) is list and minimum <= len(value) <= maximum
+
+
+def _compact_json(value: object) -> bytes:
+    return json.dumps(value, allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def _json_values(value: JSONValue, depth: int = 0) -> Iterator[JSONValue]:
+    yield value
+    if type(value) not in (dict, list):
+        if value is not None and type(value) not in (bool, int, float, str):
+            raise ValueError
+        return
+    if depth == 32:
+        raise ValueError
+    if type(value) is dict and any(type(key) is not str for key in value):
+        raise ValueError
+    for child in value.values() if type(value) is dict else value:
+        yield from _json_values(child, depth + 1)
+
+
+def _valid_json_part(data: object) -> bool:
+    if type(data) is not dict and not (
+        _array(data, 0, 9_999) and all(type(item) is dict for item in data)
     ):
-        raise ValueError("Decisions requires a text input and questions.")
+        return False
+    try:
+        return all(n < 10_000 for n, _ in enumerate(_json_values(data))) and (
+            len(_compact_json(data)) <= 256 * 1024
+        )
+    except ValueError:
+        return False
+
+
+_INPUT_PARTS = ("input_text", "input_image", "input_json")
+
+
+def _valid_part(part: object, kinds: tuple[str, ...]) -> bool:
+    if type(part) is not dict or part.get("type") not in kinds:
+        return False
+    match part["type"]:
+        case "input_text" | "output_text":
+            return part.keys() == {"type", "text"} and _text(part["text"], _MAX_INPUT_TEXT)
+        case "refusal":
+            return part.keys() == {"type", "refusal"} and _text(part["refusal"], _MAX_INPUT_TEXT)
+        case "input_json":
+            return part.keys() == {"type", "data"} and _valid_json_part(part["data"])
+        case "input_image":
+            return _valid_image(part)
+    return False
+
+
+def _valid_image(part: dict) -> bool:
+    url = part.get("image_url")
+    return (
+        part.keys() <= {"type", "image_url", "detail"}
+        and _text(url, 1_073_741_824)
+        and url.startswith(("data:", "http://", "https://"))
+        and part.get("detail") in (None, "low", "high", "auto", "original")
+    )
+
+
+def _valid_content(
+    value: object, kinds: tuple[str, ...], *, text_limit: int = _MAX_INPUT_TEXT, min_parts: int = 0
+) -> bool:
+    return _text(value, text_limit) or (
+        _array(value, min_parts, _MAX_PARTS) and all(_valid_part(part, kinds) for part in value)
+    )
+
+
+_MESSAGE_PARTS = {
+    "user": _INPUT_PARTS,
+    "developer": ("input_text",),
+    "system": ("input_text",),
+    "assistant": ("output_text", "refusal"),
+}
+
+
+def _valid_message(item: dict) -> bool:
+    role = item.get("role")
+    kinds = _MESSAGE_PARTS.get(role) if type(role) is str else None
+    fields = {"type", "role", "content"}
+    if role == "assistant":
+        fields.add("phase")
+    return (
+        kinds is not None
+        and item.keys() <= fields
+        and item.get("phase") in (None, "commentary", "final_answer")
+        and _valid_content(item.get("content"), kinds)
+    )
+
+
+_CALL_FIELDS = {"type", "call_id", "id", "status"}
+_CALL_OUTPUT_TYPES = {
+    "function_call_output": "function_call",
+    "custom_tool_call_output": "custom_tool_call",
+}
+
+
+def _optional_text(value: object) -> bool:
+    return value is None or _text(value)
+
+
+def _valid_tool_item(item: dict) -> bool:
+    call_id = item.get("call_id")
+    return (
+        _text(call_id, 64)
+        and bool(call_id)
+        and _optional_text(item.get("id"))
+        and item.get("status") in (None, "in_progress", "completed", "incomplete")
+    )
+
+
+def _identifier(value: object, limit: int, pattern: str) -> bool:
+    return _text(value, limit) and re.fullmatch(pattern, value) is not None
+
+
+def _valid_call(item: dict, kind: str) -> bool:
+    function = kind == "function_call"
+    field = "arguments" if function else "input"
+    limit = 128 if function else 64
+    namespace = item.get("namespace")
+    return (
+        item.keys() <= _CALL_FIELDS | {"name", "namespace", field}
+        and _text(item.get(field))
+        and _identifier(item.get("name"), limit, r"[a-zA-Z0-9_.-]+" if function else r"[a-zA-Z0-9_-]+")
+        and (namespace is None or _identifier(namespace, limit, r"[a-zA-Z0-9_-]+"))
+    )
+
+
+def _valid_output(item: dict, calls: set[tuple[str, str]], call_kind: str) -> bool:
+    return (
+        item.keys() <= _CALL_FIELDS | {"output"}
+        and (call_kind, item["call_id"]) in calls
+        and _valid_content(item.get("output"), ("input_text", "input_image"))
+    )
+
+
+def _valid_input_item(item: object, calls: set[tuple[str, str]]) -> bool:
+    if type(item) is not dict:
+        return False
+    kind = item.get("type", "message")
+    if kind == "message":
+        return _valid_message(item)
+    if type(kind) is not str or not _valid_tool_item(item):
+        return False
+    if kind in _CALL_OUTPUT_TYPES:
+        return _valid_output(item, calls, _CALL_OUTPUT_TYPES[kind])
+    if kind in ("function_call", "custom_tool_call") and _valid_call(item, kind):
+        calls.add((kind, item["call_id"]))
+        return True
+    return False
+
+
+def _valid_input(value: object) -> bool:
+    calls: set[tuple[str, str]] = set()
+    return _text(value, _MAX_INPUT_TEXT) or (
+        _array(value, 0, 131_072) and all(_valid_input_item(item, calls) for item in value)
+    )
+
+
+_QUESTION_FIELDS = {"type", "name", "instructions"}
+
+
+def _validate_predicate(question: dict) -> None:
+    if not question.keys() <= _QUESTION_FIELDS:
+        raise ValueError("Invalid Decisions predicate fields.")
+
+
+def _valid_option(option: object, key: str) -> bool:
+    return (
+        type(option) is dict
+        and option.keys() <= {key, "description"}
+        and ("description" not in option or _text(option["description"]))
+    )
+
+
+def _validate_choice(question: dict) -> None:
+    choices = question.get("choices")
+    if not _array(choices, 2, 255):
+        raise ValueError("A Decisions choice question requires 2–255 choices.")
+    if not question.keys() <= _QUESTION_FIELDS | {"choices"} or not all(
+        _valid_option(option, "value") and _choice_value(option.get("value")) for option in choices
+    ):
+        raise ValueError("Invalid Decisions choice.")
+    if len({option["value"] for option in choices}) != len(choices):
+        raise ValueError("Decisions choice values must be unique.")
+
+
+def _validate_score(question: dict) -> None:
+    levels = question.get("levels")
+    if not _array(levels, 2, 10):
+        raise ValueError("A Decisions score question requires 2–10 levels.")
+    if not question.keys() <= _QUESTION_FIELDS | {"levels"} or not all(
+        _valid_option(level, "label") and _text(level.get("label")) for level in levels
+    ):
+        raise ValueError("Invalid Decisions score level.")
+
+
+_QUESTION_VALIDATORS = {
+    "predicate": _validate_predicate,
+    "choice": _validate_choice,
+    "score": _validate_score,
+}
+
+
+def _validate_question(question: object) -> None:
+    if (
+        type(question) is not dict
+        or not _valid_content(
+            question.get("instructions"), _INPUT_PARTS, text_limit=_MAX_FIELD_LENGTH, min_parts=1
+        )
+        or ("name" in question and not _text(question["name"]))
+    ):
+        raise ValueError("Invalid Decisions question.")
+    kind = question.get("type")
+    if type(kind) is not str or kind not in _QUESTION_VALIDATORS:
+        raise ValueError("Unknown Decisions question type.")
+    _QUESTION_VALIDATORS[kind](question)
+
+
+def _encode(request: DecisionsRequest) -> bytes:
+    if type(request) is not dict or request.keys() != {"input", "questions"}:
+        raise ValueError("Decisions requires input and questions.")
+    if not _valid_input(request["input"]):
+        raise ValueError("Invalid Decisions input.")
     questions = request["questions"]
-    if type(questions) is not list or not 1 <= len(questions) <= 400:
+    if not _array(questions, 1, 400):
         raise ValueError("Decisions requires 1–400 questions.")
     for question in questions:
-        if (
-            type(question) is not dict
-            or not _text(question.get("instructions"))
-            or ("name" in question and not _text(question["name"]))
-        ):
-            raise ValueError("Invalid Decisions question.")
-        kind = question.get("type")
-        allowed = {"type", "name", "instructions"}
-        if type(kind) is not str:
-            raise ValueError("Unknown Decisions question type.")
-        if kind == "choice":
-            allowed.add("choices")
-            choices = question.get("choices")
-            if type(choices) is not list or not 2 <= len(choices) <= 255:
-                raise ValueError("A Decisions choice question requires 2–255 choices.")
-            for option in choices:
-                if (
-                    type(option) is not dict
-                    or not option.keys() <= {"value", "description"}
-                    or not _choice_value(option.get("value"))
-                    or ("description" in option and not _text(option["description"]))
-                ):
-                    raise ValueError("Invalid Decisions choice.")
-            if len({option["value"] for option in choices}) != len(choices):
-                raise ValueError("Decisions choice values must be unique.")
-        elif kind == "score":
-            allowed.add("levels")
-            levels = question.get("levels")
-            if type(levels) is not list or not 2 <= len(levels) <= 10:
-                raise ValueError("A Decisions score question requires 2–10 levels.")
-            for level in levels:
-                if (
-                    type(level) is not dict
-                    or not level.keys() <= {"label", "description"}
-                    or not _text(level.get("label"))
-                    or ("description" in level and not _text(level["description"]))
-                ):
-                    raise ValueError("Invalid Decisions score level.")
-        elif kind != "predicate":
-            raise ValueError("Unknown Decisions question type.")
-        if not question.keys() <= allowed:
-            raise ValueError("Invalid Decisions question fields.")
+        _validate_question(question)
     try:
-        return json.dumps(
-            {"model": _MODEL, **request}, ensure_ascii=False, separators=(",", ":")
-        ).encode()
+        return _compact_json({"model": _MODEL, **request})
     except UnicodeEncodeError:
         pass
     raise ValueError("Decisions text must be valid UTF-8.")
@@ -201,43 +467,63 @@ def _number(value: object, maximum: int) -> bool:
     return type(value) in (float, int) and 0 <= value <= maximum
 
 
+def _valid_predicate_answer(answer: dict, _question: Question) -> bool:
+    return _number(answer.get("probability"), 1)
+
+
+def _valid_refusal_answer(_answer: dict, _question: Question) -> bool:
+    return True
+
+
+def _probabilities(answer: dict, count: int) -> list[dict] | None:
+    entries = answer.get("probabilities")
+    if (
+        _number(answer.get("confidence"), 1)
+        and _array(entries, count, count)
+        and all(type(row) is dict and _number(row.get("probability"), 1) for row in entries)
+    ):
+        return entries
+    return None
+
+
+def _valid_choice_answer(answer: dict, question: Question) -> bool:
+    values = {option["value"] for option in cast(ChoiceQuestion, question)["choices"]}
+    choice = answer.get("choice")
+    entries = _probabilities(answer, len(values))
+    return (
+        entries is not None
+        and _choice_value(choice)
+        and choice in values
+        and all(_choice_value(row.get("value")) for row in entries)
+        and {row["value"] for row in entries} == values
+    )
+
+
+def _valid_score_answer(answer: dict, question: Question) -> bool:
+    levels = cast(ScoreQuestion, question)["levels"]
+    entries = _probabilities(answer, len(levels))
+    return (
+        entries is not None
+        and _number(answer.get("score"), len(levels) - 1)
+        and all(type(row.get("value")) is int for row in entries)
+        and {row["value"]: row.get("label") for row in entries}
+        == {index: level["label"] for index, level in enumerate(levels)}
+    )
+
+
+_ANSWER_VALIDATORS = {
+    "predicate": _valid_predicate_answer,
+    "choice": _valid_choice_answer,
+    "score": _valid_score_answer,
+    "refusal": _valid_refusal_answer,
+}
+
+
 def _valid_answer(answer: object, question: Question) -> bool:
     if type(answer) is not dict or "name" not in answer or answer["name"] != question.get("name"):
         return False
     kind = answer.get("type")
-    if kind == "refusal":
-        return True
-    if kind != question["type"]:
-        return False
-    if kind == "predicate":
-        return _number(answer.get("probability"), 1)
-    entries = answer.get("probabilities")
-    if (
-        not _number(answer.get("confidence"), 1)
-        or type(entries) is not list
-        or any(type(row) is not dict or not _number(row.get("probability"), 1) for row in entries)
-    ):
-        return False
-    if question["type"] == "choice":
-        values = {option["value"] for option in question["choices"]}
-        choice = answer.get("choice")
-        return (
-            _choice_value(choice)
-            and choice in values
-            and len(entries) == len(values)
-            and all(_choice_value(row.get("value")) for row in entries)
-            and {row["value"] for row in entries} == values
-        )
-    if question["type"] == "score":
-        levels = question["levels"]
-        return (
-            _number(answer.get("score"), len(levels) - 1)
-            and len(entries) == len(levels)
-            and all(type(row.get("value")) is int for row in entries)
-            and {row["value"]: row.get("label") for row in entries}
-            == {index: level["label"] for index, level in enumerate(levels)}
-        )
-    return False
+    return kind in (question["type"], "refusal") and _ANSWER_VALIDATORS[kind](answer, question)
 
 
 def _counts(value: object, *keys: str) -> bool:
@@ -275,9 +561,15 @@ async def decide(
     home: str | Path | None = None,
     account: AccountId | None = None,
 ) -> DecisionsResponse:
-    """Validate and send one text request; never retry or fall back to an API key."""
+    """Validate and send one request; never retry or fall back to an API key."""
     payload = await asyncio.to_thread(_encode, request)
-    lease = await asyncio.to_thread(HTTPClientLease, None, timeout=30.0)
+    loop = asyncio.get_running_loop()
+    # The handoff callback may run on the worker; the lease closes on the loop.
+    lease = await run_owned_thread_call(
+        partial(HTTPClientLease, None, timeout=30.0),
+        close_on_cancel=lambda abandoned: loop.call_soon_threadsafe(abandoned.start_close),
+        close_is_thread_safe=True,
+    )
     with private_http_io():
         try:
             async with lease.borrow("Decisions") as client:

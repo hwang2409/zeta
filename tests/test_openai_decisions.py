@@ -1,6 +1,8 @@
+import asyncio
 import base64
 import json
 import logging
+import threading
 import time
 import traceback
 
@@ -71,8 +73,8 @@ def fake_server(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     ("request_body", "match"),
     [
-        ({"input": [_INPUT], "questions": [_PREDICATE]}, "text input"),
-        ({"input": _INPUT, "questions": [_PREDICATE], "model": _INPUT}, "text input"),
+        ({"input": [_INPUT], "questions": [_PREDICATE]}, "Invalid Decisions input"),
+        ({"input": _INPUT, "questions": [_PREDICATE], "model": _INPUT}, "requires input and questions"),
         ({"input": _INPUT, "questions": []}, "1–400"),
         ({"input": _INPUT, "questions": [_PREDICATE] * 401}, "1–400"),
         ({"input": _INPUT, "questions": [{"type": _INPUT, "instructions": _INPUT}]}, "question type"),
@@ -94,12 +96,121 @@ async def test_invalid_request_stops_before_http(fake_server, caplog, request_bo
     _assert_private(caught.value, caplog.text)
 
 
+_TEXT_PART = {"type": "input_text", "text": _INPUT}
+_IMAGE_PART = {"type": "input_image", "image_url": "https://example.test/image.png", "detail": "original"}
+_JSON_PART = {"type": "input_json", "data": [{"evidence": [True, None, 3]}]}
+_FUNCTION = {
+    "type": "function_call", "call_id": "f", "name": "lookup.v1", "arguments": "{}",
+    "namespace": "f" * 128, "status": "completed",
+}
+_CUSTOM = {
+    "type": "custom_tool_call", "call_id": "c" * 64, "name": "c" * 64, "input": _INPUT,
+    "namespace": "c" * 64, "id": None,
+}
+_FUNCTION_OUTPUT = {"type": "function_call_output", "call_id": "f", "output": [_TEXT_PART, _IMAGE_PART]}
+_CUSTOM_OUTPUT = {"type": "custom_tool_call_output", "call_id": "c" * 64, "output": _INPUT}
+
+
+async def test_sends_ordered_input_and_structured_instructions(fake_server):
+    requests, reply = fake_server
+    parts = [_TEXT_PART, _IMAGE_PART, _JSON_PART]
+    items = [
+        {"role": "system", "content": ""},
+        {"type": "message", "role": "developer", "content": [_TEXT_PART]},
+        {"role": "user", "content": parts},
+        _FUNCTION, _CUSTOM, _CUSTOM_OUTPUT, _FUNCTION_OUTPUT,
+        {"role": "assistant", "phase": "final_answer", "content": [
+            {"type": "output_text", "text": "done"}, {"type": "refusal", "refusal": "declined"},
+        ]},
+    ]
+    questions = [{**question, "instructions": parts} for question in (_PREDICATE, _CHOICE, _SCORE)]
+    answers = [{"type": "refusal", "name": question.get("name")} for question in questions]
+    reply["body"] = json.dumps(_result(answers)).encode()
+    try:
+        response = await decisions.decide({"input": items, "questions": questions})
+    except ValueError:
+        response = None
+    assert len(requests) == 1, "documented structured request did not reach HTTP"
+    assert response == _result(answers)
+    assert json.loads(requests[0].content) == {"model": "gpt-6-luna", "input": items, "questions": questions}
+
+
+@pytest.mark.parametrize("items", [
+    pytest.param([{"role": "system", "content": [_IMAGE_PART]}], id="system-is-text-only"),
+    pytest.param([{"role": "assistant", "content": [_TEXT_PART]}], id="assistant-is-output-only"),
+    pytest.param([{"role": "user", "content": _INPUT, "phase": "commentary"}], id="phase-is-assistant-only"),
+    pytest.param([{"role": "user", "content": [_TEXT_PART] * 16_385}], id="too-many-parts"),
+    pytest.param([{"role": "user", "content": _INPUT}] * 131_073, id="too-many-items"),
+    pytest.param([_FUNCTION_OUTPUT, _FUNCTION], id="output-before-call"),
+    pytest.param([_FUNCTION, {**_FUNCTION_OUTPUT, "call_id": _INPUT}], id="unmatched-output"),
+    pytest.param([_FUNCTION, {**_FUNCTION_OUTPUT, "type": "custom_tool_call_output"}], id="wrong-tool-kind"),
+    pytest.param([_CUSTOM, {**_CUSTOM_OUTPUT, "output": [_JSON_PART]}], id="tool-output-no-json"),
+    pytest.param([{**_FUNCTION, "call_id": ""}], id="empty-call-id"),
+    pytest.param([{**_CUSTOM, "call_id": "x" * 65}], id="long-call-id"),
+    pytest.param([{**_CUSTOM, "name": "lookup.v1"}], id="custom-name-no-dot"),
+    pytest.param([{**_FUNCTION, "name": "n" * 129}], id="long-function-name"),
+    pytest.param([{**_CUSTOM, "namespace": "n" * 65}], id="long-custom-namespace"),
+    pytest.param([{**_FUNCTION, "arguments": "x" * 1_048_577}], id="long-arguments"),
+])
+async def test_invalid_structured_input_stops_before_http(fake_server, caplog, items):
+    requests, _ = fake_server
+    with pytest.raises(ValueError, match="Invalid Decisions input") as caught:
+        await decisions.decide({"input": items, "questions": [_PREDICATE]})
+    assert not requests
+    _assert_private(caught.value, caplog.text)
+
+
+@pytest.mark.parametrize("instructions", [
+    pytest.param([], id="empty-instructions"),
+    pytest.param([_TEXT_PART] * 16_385, id="too-many-parts"),
+    pytest.param("x" * 1_048_577, id="long-instructions"),
+    pytest.param([{**_TEXT_PART, "text": "x" * 10_485_761}], id="long-text-part"),
+    pytest.param([{**_IMAGE_PART, "image_url": "file-image-id"}], id="no-file-id"),
+    pytest.param([{**_IMAGE_PART, "detail": "medium"}], id="unknown-detail"),
+    pytest.param([{**_TEXT_PART, "prompt_cache_breakpoint": {"mode": "explicit"}}], id="no-cache-options"),
+    pytest.param([{**_JSON_PART, "data": [_INPUT]}], id="json-root-array-requires-objects"),
+    pytest.param([{**_JSON_PART, "data": {"x": [0] * 9_999}}], id="json-value-count"),
+    pytest.param([{**_JSON_PART, "data": {"x": "é" * 131_069}}], id="json-utf8-bytes"),
+    pytest.param([{**_JSON_PART, "data": {"x": float("nan")}}], id="non-json-number"),
+    pytest.param([{**_JSON_PART, "data": {"x": {1: _INPUT}}}], id="non-string-json-key"),
+])
+async def test_invalid_instructions_stop_before_http(fake_server, caplog, instructions):
+    requests, _ = fake_server
+    question = {**_PREDICATE, "instructions": instructions}
+    with pytest.raises(ValueError, match="Invalid Decisions question") as caught:
+        await decisions.decide({"input": _INPUT, "questions": [question]})
+    assert not requests
+    _assert_private(caught.value, caplog.text)
+
+
+async def test_json_depth_limit(fake_server, caplog):
+    requests, reply = fake_server
+    reply["body"] = json.dumps(_result([{"type": "refusal", "name": None}])).encode()
+    data = {}
+    for _ in range(31):
+        data = {"nested": data}
+    part = {**_JSON_PART, "data": data}
+    question = {**_PREDICATE, "instructions": [part]}
+    await decisions.decide({"input": _INPUT, "questions": [question]})
+    part["data"] = {"nested": data}
+    with pytest.raises(ValueError, match="Invalid Decisions question") as caught:
+        await decisions.decide({"input": _INPUT, "questions": [question]})
+    assert len(requests) == 1, "only the 32-container request should reach HTTP"
+    _assert_private(caught.value, caplog.text)
+
+
 async def test_request_accepts_documented_upper_limits(fake_server):
     requests, reply = fake_server
+    parts = [
+        {**_JSON_PART, "data": {"x": [0] * 9_998}},
+        {**_JSON_PART, "data": {"x": "é" * 131_068}},
+        *([_TEXT_PART] * 16_382),
+    ]
     questions = [
         {**_CHOICE, "choices": [{"value": str(i)} for i in range(255)]},
         {**_SCORE, "levels": [{"label": str(i)} for i in range(10)]},
-        *([_PREDICATE] * 398),
+        *([_PREDICATE] * 397),
+        {**_PREDICATE, "instructions": parts},
     ]
     answers = [{"type": "refusal", "name": question.get("name")} for question in questions]
     reply["body"] = json.dumps(_result(answers)).encode()
@@ -194,3 +305,51 @@ async def test_transport_error_does_not_chain_request_details(fake_server, caplo
         await decisions.decide({"input": _INPUT, "questions": [_PREDICATE]})
     assert caught.value.retryable
     _assert_private(caught.value, caplog.text)
+
+
+async def test_cancelled_constructor_closes_owned_client(fake_server, monkeypatch):
+    requests, _ = fake_server
+    loop = asyncio.get_running_loop()
+    constructed = asyncio.Event()
+    closed = asyncio.Event()
+    release = threading.Event()
+    leases = []
+    real_lease = decisions.HTTPClientLease
+
+    def blocked_handoff(*args, **kwargs):
+        lease = real_lease(*args, **kwargs)
+        leases.append(lease)
+        close = lease.client.aclose
+
+        async def track_close():
+            await close()
+            closed.set()
+
+        lease.client.aclose = track_close
+        loop.call_soon_threadsafe(constructed.set)
+        assert release.wait(10), "test did not release the constructor"
+        return lease
+
+    monkeypatch.setattr(decisions, "HTTPClientLease", blocked_handoff)
+    task = asyncio.create_task(decisions.decide({"input": _INPUT, "questions": [_PREDICATE]}))
+    try:
+        await asyncio.wait_for(constructed.wait(), 10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+        release.set()
+        try:
+            await asyncio.wait_for(closed.wait(), 10)
+        except TimeoutError:
+            pytest.fail("cancelled construction leaked its client")
+        assert leases[0].client.is_closed
+        assert not requests
+    finally:
+        release.set()
+        task.cancel()
+        try:
+            await asyncio.wait_for(task, 10)
+        except asyncio.CancelledError:
+            pass
+        for lease in leases:
+            await lease.aclose()
