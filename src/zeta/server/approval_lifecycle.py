@@ -181,6 +181,16 @@ class _Completed:
         return result().__await__()
 
 
+class _Deferred:
+    """An awaitable that builds its coroutine when awaited, so a caller may drop it."""
+
+    def __init__(self, operation: Callable[[], Coroutine[Any, Any, object]]) -> None:
+        self._operation = operation
+
+    def __await__(self):
+        return self._operation().__await__()
+
+
 def approval_display_fields(request: ApprovalRequest) -> dict[str, object]:
     """Return immutable trusted display facts for an approval request."""
 
@@ -886,12 +896,28 @@ class ApprovalLifecycle:
             if child_instance_id is not None
             else request_id
         )
-        admitted = self._begin_cancel(key, reason)
-        if admitted is not None:
-            return admitted
-        settlement = self.transition(Cancel(request_id, child_instance_id, reason))
-        assert not isinstance(settlement, _Completed)
-        return self._start_settlement(key, settlement)
+        gate: asyncio.Future[dict[str, str] | None] | None = self._begin_cancel(key, reason)
+        if gate is None:
+            settlement = self.transition(Cancel(request_id, child_instance_id, reason))
+            assert not isinstance(settlement, _Completed)
+            gate = self._start_settlement(key, settlement)
+        return _Deferred(lambda: self._abort_outcome(gate))
+
+    async def _abort_outcome(
+        self, gate: asyncio.Future[dict[str, str] | None]
+    ) -> dict[str, str] | None:
+        """Wait for an abort without cancelling its shared gate or logging its error.
+
+        A cancelled waiter leaves the gate alone (a shield would log the gate's
+        error once more on CPython 3.14.4). The store's error text stays in the
+        settlement owner's one report.
+        """
+        if not await self._task_owner.join(gate) and not gate.cancelled():
+            raise ProtocolError(
+                ErrorDescriptor.APPROVAL_PERSISTENCE_FAILED, "approval persistence failed"
+            ) from gate.exception()
+        # a gate cancelled by close raises CancelledError here, as an awaited gate did
+        return gate.result()
 
     def _end_record(
         self,

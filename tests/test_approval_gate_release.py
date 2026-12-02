@@ -36,7 +36,7 @@ from zeta.protocol.types import (
 from zeta.server import ZetaServer
 from zeta.server.approval_lifecycle import ApprovalLifecycle, Close, Replace, Start
 from zeta.server.connections import Admission
-from zeta.server.protocol import EventDescriptor
+from zeta.server.protocol import EventDescriptor, ProtocolError
 
 CALL = ToolCall("call-1", "read", {"path": "input"})
 CHILD = "session:1"
@@ -158,11 +158,10 @@ async def test_abort_gate_is_released_once_on_every_end(
             # test-contract: seam cancel the write-failed finish before it runs.
             monkeypatch.setattr(approvals, "_start_settlement", cancel_finish)
 
-        gate = asyncio.ensure_future(
-            approvals.request_approval_abort(CALL.id, child_instance_id=child)
-        )
-        # the core waits on the gate through a shield; a root abort may cancel that turn
-        waiter = asyncio.ensure_future(asyncio.shield(gate))
+        abort = approvals.request_approval_abort(CALL.id, child_instance_id=child)
+        gate = asyncio.ensure_future(abort)
+        # the core awaits the abort directly; a root abort may cancel that turn
+        waiter = asyncio.ensure_future(abort)
         await asyncio.sleep(0)
         if cancel_task:
             waiter.cancel()
@@ -188,7 +187,10 @@ async def test_abort_gate_is_released_once_on_every_end(
 
         fails = outcome == "error" or (outcome == "publish" and published)
         if fails and branch != "recovered":
-            assert gate.exception() is error
+            # the core learns only that it failed; the owner's report keeps the store text
+            failure = gate.exception()
+            assert isinstance(failure, ProtocolError) and failure.__cause__ is error, failure
+            assert str(failure) == "approval persistence failed"
         elif fails:
             # the restart path's waiter falls back to the durable state
             assert gate.result() is None
@@ -204,7 +206,7 @@ async def test_abort_gate_is_released_once_on_every_end(
         else:
             await await_or_fail(asyncio.wait((waiter,)), what="the core's waiter")
             if fails and branch != "recovered":
-                assert waiter.exception() is error
+                assert waiter.exception().__cause__ is error
             else:
                 assert waiter.result() == gate.result()
 

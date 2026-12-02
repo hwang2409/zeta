@@ -770,11 +770,11 @@ class ServeControl:
         child_instance_id: str | None = None,
         reason: str = "turn_canceled",
     ) -> Awaitable[object]:
-        return _AbortGate(self._approvals.request_approval_abort(
+        return self._approvals.request_approval_abort(
             request_id,
             child_instance_id=child_instance_id,
             reason=reason,
-        ))
+        )
 
     async def abort(
         self, scope: abort_scope.AbortScope = "session"
@@ -1361,28 +1361,6 @@ class ServeControl:
         await self._approvals.transition(
             Terminate(foreground_only, suppress_write_errors, reason)
         )
-
-
-class _AbortGate:
-    """Hand the core an approval abort's outcome without the store's error text.
-
-    The core may start an abort and never await it, so this is no coroutine.
-    """
-
-    def __init__(self, gate: Awaitable[object]) -> None:
-        self._gate = gate
-
-    def __await__(self):
-        return self._outcome().__await__()
-
-    async def _outcome(self) -> object:
-        try:
-            return await self._gate
-        except Exception as exc:
-            # the settlement's owner reported the error; the core learns only that it failed
-            raise ProtocolError(
-                ErrorDescriptor.APPROVAL_PERSISTENCE_FAILED, "approval persistence failed"
-            ) from exc
 
 
 def _approval_key(event: StreamEvent) -> ApprovalKey:

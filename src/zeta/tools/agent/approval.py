@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
@@ -208,7 +207,8 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
                 request_id,
                 capability=capability,
             )
-        resolution = await asyncio.shield(admitted)
+        # the serve gate is cancel-safe: a cancelled child leaves the abort running
+        resolution = await admitted
         return _approval_decision(resolution["decision"] if resolution is not None else None)
 
     async def cleanup(self) -> None:

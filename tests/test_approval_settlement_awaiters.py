@@ -288,8 +288,9 @@ async def test_abort_gate_is_released_once(tmp_path, monkeypatch, caplog, branch
         elif outcome == "settles":
             assert gate.result()["decision"] == "abort"
         elif branch == "live":
-            # a live gate carries the error to the core, which fails the turn without a traceback
-            assert gate.exception() is error
+            # a live gate fails the core without the store text and without a traceback
+            assert gate.exception().__cause__ is error
+            assert str(gate.exception()) == "approval persistence failed"
         else:
             # the outer waiter falls back to the durable state; it is not a second report
             assert gate.result() is None
