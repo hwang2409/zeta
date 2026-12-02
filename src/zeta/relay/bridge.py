@@ -42,6 +42,23 @@ class _StreamAttempt:
     acked: bool = False
 
 
+_LeaseResult = Literal["healthy", "due", "renew_failed", "rejoin_due", "rejoin_failed"]
+_LeaseAction = Literal["renew_at", "backoff", "renew_now", "rejoin_now"]
+
+
+def _lease_action(remaining: float, result: _LeaseResult, backoff: int) -> tuple[_LeaseAction, float]:
+    if result == "rejoin_failed":
+        return "backoff", backoff
+    if result == "rejoin_due" or remaining <= 0:
+        return "rejoin_now", 0
+    if result == "due":
+        return "renew_now", 0
+    # Use at most half the time left so a retry is scheduled before expiry.
+    if result == "renew_failed":
+        return "backoff", min(backoff, remaining / 2)
+    return "renew_at", min(30, remaining / 2)
+
+
 def _inbox_message(message: Message) -> dict[str, Any]:
     return {
         "id": message.id, "from": message.from_address, "from_session_id": message.from_session_id,
@@ -297,29 +314,61 @@ class RelayBridge:
         return (self._lease_expires_at - self._now()).total_seconds()
 
     async def _renew(self) -> None:
-        delay = 30
+        result: _LeaseResult = "healthy"
+        backoff = 1
+        replacement: Join | None = None
+        retry_unauthorized = False
+        join = self._active_join()
         while not self._stop.is_set():
-            remaining = self._lease_remaining()
-            # Once expired, a failed replacement still needs a delay before retrying.
-            await self._sleep(min(delay, remaining) if remaining > 0 else delay)
-            if self._stop.is_set():
-                return
-            try:
-                await self._renew_or_rejoin(self._active_join())
-            except (*_RELAY_ERRORS, TimeoutError) as exc:
-                if not self._stop.is_set():
-                    self._state = "reconnecting"
-                    self._renew_error = str(exc) or "relay renewal timed out"
-                delay = min(5, delay * 2) if delay < 30 else 1
-            else:
-                delay = 30
+            if join is not self._join:
+                join, result, backoff = self._active_join(), "healthy", 1
+                retry_unauthorized = False
+            action, delay = _lease_action(self._lease_remaining(), result, backoff)
+            if delay:
+                await self._sleep(delay)
+                if action == "backoff":
+                    backoff = min(5, backoff * 2)
+                result = "rejoin_due" if result == "rejoin_failed" else "due"
+                continue
+            if action == "rejoin_now":
+                result = await self._replace_lease(join)
+                if result == "healthy":
+                    join, backoff = self._active_join(), 1
+                    if retry_unauthorized:
+                        replacement, result = join, "due"
+                        retry_unauthorized = False
+                continue
+            result = await self._try_renew(join, replacement)
+            if result == "healthy":
+                replacement, backoff = None, 1
+            retry_unauthorized = result == "rejoin_due"
 
-    async def _renew_or_rejoin(self, join: Join) -> None:
+    async def _replace_lease(self, join: Join) -> _LeaseResult:
         if self._lease_remaining() <= 0:
             self._state, self._renew_error = "reconnecting", _LEASE_LOST
+        try:
             await self._reauthenticate(join)
-            return
-        await self._authorized(join, self._renew_lease)
+        except _RELAY_ERRORS as exc:
+            self._renew_failed(exc)
+            return "rejoin_failed"
+        return "healthy"
+
+    async def _try_renew(self, join: Join, replacement: Join | None) -> _LeaseResult:
+        try:
+            await self._renew_lease(join)
+        except (*_RELAY_ERRORS, TimeoutError) as exc:
+            if isinstance(exc, RelayError) and exc.status == 401:
+                if replacement is join and join is self._join:
+                    self._revoke()
+                return "rejoin_due"
+            self._renew_failed(exc)
+            return "renew_failed"
+        return "healthy"
+
+    def _renew_failed(self, exc: Exception) -> None:
+        if not self._stop.is_set():
+            self._state = "reconnecting"
+            self._renew_error = str(exc) or "relay renewal timed out"
 
     async def _renew_lease(self, join: Join) -> None:
         async with asyncio.timeout(min(5, self._lease_remaining())):

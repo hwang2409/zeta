@@ -14,7 +14,7 @@ import pytest_asyncio
 from tests.support.fake_relay import ORIGIN, FakeRelay
 from tests.test_project_inbox import _projects
 from zeta.project_inbox import InboxError, ProjectInbox
-from zeta.relay.bridge import RelayBridge, RelayNotEnrolled
+from zeta.relay.bridge import RelayBridge, RelayNotEnrolled, _lease_action
 from zeta.relay.client import RelayError, exchange_enrollment
 from zeta.relay.credential import save_credential
 
@@ -203,7 +203,7 @@ async def _renew_failure(h, past_deadline):
         gate.set()
         await h.wire.next("renew")
         # The second backoff would be two seconds, but the lease has one left.
-        gate = await h.clock.pending(1)
+        gate = await h.clock.pending(0.5)
         h.wire.time = 90
         gate.set()
         await h.wire.next("join")
@@ -220,6 +220,19 @@ async def _renew_failure(h, past_deadline):
         assert (await h.bridge.addresses()).items == (h.address,)
         assert h.wire.calls["join"] == 1 and h.notices == []
     assert h.bridge.status() == {"state": "live", "address": h.address, "last_error": None}
+
+
+async def _renew_crosses_deadline(h):
+    async def fail(_):
+        h.wire.time = 90
+        raise httpx.ReadTimeout("renew failed at expiry")
+
+    h.wire.faults["renew"].append(fail)
+    h.wire.time = 30
+    await h.clock.release(30)
+    await h.wire.next("renew")
+    assert h.wire.calls["join"] == 2, "lease expired during renew without immediate rejoin"
+    assert h.notices == ["rejoined"]
 
 
 async def _conflict(h):
@@ -424,10 +437,24 @@ async def _join_conflict(h):
     assert await h.bridge.join("other") != h.address
 
 
+@pytest.mark.parametrize("remaining,result,backoff,expected", [
+    pytest.param(70, "healthy", 1, ("renew_at", 30), id="renewed"),
+    pytest.param(10, "renew_failed", 2, ("backoff", 2), id="transient-error"),
+    pytest.param(1, "renew_failed", 5, ("backoff", 0.5), id="cap-before-deadline"),
+    pytest.param(0, "renew_failed", 1, ("rejoin_now", 0), id="expired-during-renew"),
+    pytest.param(60, "rejoin_due", 1, ("rejoin_now", 0), id="401"),
+    pytest.param(-1, "rejoin_failed", 5, ("backoff", 5), id="failed-rejoin"),
+    pytest.param(20, "healthy", 1, ("renew_at", 10), id="rejoined-new-deadline"),
+])
+def test_lease_action(remaining, result, backoff, expected):
+    assert _lease_action(remaining, result, backoff) == expected
+
+
 @pytest.mark.parametrize("scenario,args", [
     pytest.param(_held_handshake, (), id="held-handshake"),
     pytest.param(_renew_failure, (False,), id="renew-recovers"),
     pytest.param(_renew_failure, (True,), id="lease-deadline"),
+    pytest.param(_renew_crosses_deadline, (), id="renew-crosses-deadline"),
     pytest.param(_lease_and_busy_inbox, (), id="lease-and-wake"),
     pytest.param(_conflict, (), id="conflict"),
     pytest.param(_reconnect, (), id="backoff"),
