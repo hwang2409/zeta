@@ -208,9 +208,10 @@ async def test_abort_gate_is_released_once_on_every_end(
             else:
                 assert waiter.result() == gate.result()
 
-        if outcome == "error":
-            # an unexpected store error keeps the record settling behind its failed gate
-            assert approvals.state.records[key].admitted.exception() is error
+        if outcome in {"error", "cancelled_finish"}:
+            # the record stays settling behind its released gate: an unexpected store
+            # error, or a write-failed end that never ran
+            assert approvals.state.records[key].admitted.done()
         else:
             assert key not in approvals.state.records, "the ended record stayed"
         assert not approvals._settlement_tasks, "a settlement outlived its record"

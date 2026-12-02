@@ -806,18 +806,19 @@ class ApprovalLifecycle:
         decision: str,
         reason: str | None = None,
     ) -> dict[str, str]:
-        """Settle one record; it ends here on every exit but a health retry."""
+        """Settle one record and release its gate on every exit but a health retry."""
         try:
             resolution = await self._settle_durably(record, decision, reason)
         except Exception as exc:
-            # a finish that failed already ended the record; an unexpected store
-            # error keeps it settling (its failed gate answers later aborts)
+            # a failed finish already ended the record; an unexpected store error
+            # keeps it settling, and its failed gate answers later aborts
             self._release_gate(record, exc)
             raise
         if resolution is None:
             # the record stays settling: the health retry's write-failed end ends it
             raise OSError("approval decision could not be persisted")
-        self._end_record(record, resolution)
+        # a finish already ended the record; a write-failed finish that never ran did not
+        self._release_gate(record, resolution)
         return resolution
 
     async def _settle_durably(
@@ -1058,7 +1059,7 @@ class ApprovalLifecycle:
             or current.token != record.token
             or current.live_end is not None
         ):
-            self._end_record(record, resolution)
+            # whoever ended or superseded this record released its gate
             return
         owner = asyncio.current_task()
         assert owner is not None
