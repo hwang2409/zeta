@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Self
 
 from ..runtime.foreground_events import SessionEventSource
+from .approval_settlement.owner import queue_traceback
 from .protocol import ErrorDescriptor, ProtocolError
 
 if TYPE_CHECKING:
@@ -19,6 +20,8 @@ if TYPE_CHECKING:
     from .runtime import ServerRuntime
 
 logger = logging.getLogger(__name__)
+
+PublisherKind = Literal["child", "memory", "approval"]
 
 MAX_MULTI_CONTROLLERS = 16
 MAX_PARKED_RECORDS = 3
@@ -67,6 +70,7 @@ class SessionController:
     # record stays resident (and counts) until ``close_task`` ends
     closing: bool = False
     close_task: asyncio.Task[None] | None = None
+    publishers: dict[asyncio.Task[None], PublisherKind] = field(default_factory=dict)
     # the session the record held when its close began
     closing_session_id: str | None = None
     setup_by: object | None = None
@@ -77,6 +81,20 @@ class SessionController:
     @property
     def runtime(self) -> ServerRuntime:
         return self.control.runtime
+
+    def publisher_finished(self, task: asyncio.Task[None]) -> None:
+        kind = self.publishers.pop(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            queue_traceback(logger, "serve %s event publisher failed", kind,
+                            exc_info=(type(error), error, error.__traceback__))
+
+    async def retire_publishers(self) -> None:
+        # Approval transitions own a durable history write and an admission gate.
+        for task, kind in self.publishers.items():
+            if kind != "approval":
+                task.cancel()
+        if self.publishers:
+            await asyncio.gather(*self.publishers, return_exceptions=True)
 
 
 class SessionUse:
@@ -720,6 +738,22 @@ class SessionControllers:
         record = self._records.get(control)
         return record is None or record.closing
 
+    def admit_publisher(
+        self, control: ServeControl, publication: Coroutine[Any, Any, None], kind: PublisherKind,
+    ) -> bool:
+        record = self._records.get(control)
+        if self._frozen or record is None or record.closing:
+            publication.close()
+            return False
+        task = asyncio.create_task(publication)
+        record.publishers[task] = kind
+        task.add_done_callback(record.publisher_finished)
+        return True
+
+    def is_publisher(self, control: ServeControl) -> bool:
+        record = self._records.get(control)
+        return record is not None and asyncio.current_task() in record.publishers
+
     def retire_for_reopen(self, record: SessionController) -> asyncio.Task[None]:
         """Retire a free resident record that a multi resume reopens from disk."""
         if record is self._attached:
@@ -765,6 +799,8 @@ class SessionControllers:
             if grace is not None:
                 await asyncio.wait((grace.release,))
             await attempt(control.close())
+            # Unbounded: an approval publisher finishes a durable history write; abandoning it leaves an admitted task after close.
+            await attempt(record.retire_publishers())
             await attempt(control.wait_for_approval_settlement(settlement_timeout))
             if self._frozen:
                 await self._record_drain.wait()

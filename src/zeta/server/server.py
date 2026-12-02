@@ -13,15 +13,14 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, TracebackType
 from typing import Any
 
+from .._unix_permissions import prepare_socket_directory
 from ..config.settings import load_settings
 from ..core.session import SessionError
-from ..core.store import ConversationIntegrityError, TranscriptLoadError
-from ..core.transcript_recovery.runtime import TranscriptRepairRequiresUpgrade
 from ..locking import socket_lock
-from ..project_errors import ProjectRegistryBusyError
+from ..runtime.cleanup import CloseOnce
 from ..runtime.foreground_events import (
     ForegroundEventPublisher,
     ServeEvent,
@@ -41,19 +40,15 @@ from . import (
 )
 from . import control as control_module
 from .accounts import AccountOperations
+from .approval_settlement import RequestSettlement, request_settlement
+from .approval_settlement.owner import ExcInfo, queue_traceback
 from .connections import Admission, ConnectionRegistry
-from .control import (
-    NotificationPresentation,
-    ServeControl,
-)
+from .control import ServeControl
 from .diagnostics import capture_peer_identity, log_stuck_holder
-from .handlers.projects import (
-    PROJECT_REQUEST_EXCEPTIONS,
-    ProjectRequests,
-    project_request_error,
-)
+from .handlers.projects import ProjectRequests
 from .handlers.registry import dispatch as _dispatch_request
 from .handlers.registry import state_read_available
+from .handlers.request_errors import request_error_frame
 from .handlers.resources._mcp_auth import MCPAuth, MCPAuthConnection
 from .parking import ParkedPairs
 from .protocol import (
@@ -84,6 +79,16 @@ from .transport import TcpDiscovery, WebSocketServer, token_matches
 from .turn_context import PendingTurnContexts
 
 logger = logging.getLogger(__name__)
+
+
+def _report_close_failure(error: BaseException) -> None:
+    queue_traceback(logger, "serve close failed", exc_info=(type(error), error, error.__traceback__))
+
+
+def _redacted(error: Exception, traceback: TracebackType | None) -> ExcInfo:
+    """Request logs keep the stack and type, not messages, chains, or payloads."""
+    return (Exception, Exception(type(error).__name__), traceback)
+
 
 # A GC finalizer only queues a lease release; an idle serve must still run it,
 # or another process stays refused the session until serve's next lease call.
@@ -126,7 +131,7 @@ class _UnixSocketListener:
         path: Path,
         accept: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]],
     ) -> _UnixSocketListener:
-        cls._prepare_parent(path)
+        await asyncio.to_thread(prepare_socket_directory, path.parent)
         lock_fd = os.open(
             f"{path}.lock",
             os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW,
@@ -145,10 +150,10 @@ class _UnixSocketListener:
                 unix_socket.bind(str(path))
                 socket_stat = path.lstat()
                 identity = (socket_stat.st_dev, socket_stat.st_ino)
+                os.chmod(path, 0o600)
                 server = await asyncio.start_unix_server(
                     accept, sock=unix_socket, limit=MAX_FRAME_BYTES + 1
                 )
-                os.chmod(path, 0o600)
                 return cls(path, server, lock_fd, identity)
             except BaseException:
                 unix_socket.close()
@@ -166,16 +171,6 @@ class _UnixSocketListener:
             self._unlink_if_owned(self.path, self._identity)
         finally:
             os.close(self._lock_fd)
-
-    @staticmethod
-    def _prepare_parent(path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        try:
-            parent_stat = path.parent.stat()
-            if parent_stat.st_uid == os.getuid():
-                os.chmod(path.parent, 0o700)
-        except OSError:
-            pass
 
     @classmethod
     def _prepare_path(cls, path: Path) -> None:
@@ -346,10 +341,10 @@ class ZetaServer:
         self._prebound_socket = prebound_socket
         self._frame_writes = FrameWriteOwner()
         self._idle_drain: asyncio.Task[None] | None = None
-        self._close_task: asyncio.Task[None] | None = None
-        self.notification_presentations = NotificationPresentation()
+        self._close_task: CloseOnce | None = None
         self.turn_contexts = PendingTurnContexts()
         self.foreground_event_publisher = foreground_event_publisher or ForegroundEventPublisher()
+        self._account_homes = None if self._borrowed else runtime.account_homes
         control = ServeControl(self, runtime, self.foreground_event_publisher)
         # every pair shares this manager; sessionless reads use it with no record
         self.manager = runtime.manager
@@ -524,6 +519,9 @@ class ZetaServer:
         return str(self.socket_path)
 
     async def start(self) -> None:
+        if self.port is None and self._prebound_socket is None:
+            # Account migration can chmod ZETA_HOME; prove privacy before that side effect.
+            await asyncio.to_thread(prepare_socket_directory, self.socket_path.parent)
         if not self._borrowed and not self.telemetry.enabled():
             try:
                 self.telemetry = await asyncio.to_thread(
@@ -589,23 +587,13 @@ class ZetaServer:
 
     async def close(self, *, approval_settlement_timeout: float | None = None) -> None:
         if self._close_task is None:
-            self._close_task = asyncio.create_task(
-                self._close_all(approval_settlement_timeout)
+            self._close_task = CloseOnce(
+                self._close_all(approval_settlement_timeout), _report_close_failure
             )
         elif self._close_task.done():
             return
         # Waiting must not cancel the one coordinator, even on repeated cancels.
-        cancelled: asyncio.CancelledError | None = None
-        while not self._close_task.done():
-            try:
-                await asyncio.wait((self._close_task,))
-            except asyncio.CancelledError as exc:
-                cancelled = cancelled or exc
-        if cancelled is not None:
-            if not self._close_task.cancelled():
-                self._close_task.exception()
-            raise cancelled
-        self._close_task.result()
+        await self._close_task.wait(finish_before_cancel=True)
 
     async def _close_all(self, approval_settlement_timeout: float | None) -> None:
         first: BaseException | None = None
@@ -624,6 +612,8 @@ class ZetaServer:
             registry.stop_admission()
         self.controllers.freeze()
         self.account_operations.freeze()
+        if self._account_homes is not None:
+            self._account_homes.freeze()
         clients = () if registry is None else registry.clients()
         records = self.controllers.records()
         if registry is not None:
@@ -658,6 +648,8 @@ class ZetaServer:
 
         # The record owner waits for setup and transferred read completions.
         await attempt(self.controllers.close(records, approval_settlement_timeout))
+        if self._account_homes is not None:
+            await attempt(self._account_homes.close())
         if registry is not None:
             for client in clients:
                 await attempt(registry.flush(client))
@@ -688,13 +680,18 @@ class ZetaServer:
             raise first
 
     def _warn_connection(self, message: str, *args: object) -> None:
+        suppressed = self._take_log_window(message)
+        if suppressed is not None:
+            logger.warning(message + " (suppressed %d since last warning)", *args, suppressed)
+
+    def _take_log_window(self, message: str) -> int | None:
         now = time.monotonic()
         next_warning, suppressed = self._connection_warnings.get(message, (now, 0))
         if now < next_warning:
             self._connection_warnings[message] = (next_warning, suppressed + 1)
-            return
+            return None
         self._connection_warnings[message] = (now + 60.0, 0)
-        logger.warning(message + " (suppressed %d since last warning)", *args, suppressed)
+        return suppressed
 
     async def _accept(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *, tcp: bool = False
@@ -937,6 +934,12 @@ class _Client:
 
     async def _handle(self, request: dict[str, Any]) -> bool:
         """Return whether a rejected hello may be retried on this socket."""
+        with request_settlement() as settlement:
+            return await self._handle_request(request, settlement)
+
+    async def _handle_request(
+        self, request: dict[str, Any], settlement: RequestSettlement,
+    ) -> bool:
         retry_hello = False
         request_id = request["id"]
         self._request = (request["method"], request_id, time.monotonic())
@@ -955,62 +958,12 @@ class _Client:
                 # Don't promote the output queue to ready on a refused hello.
                 retry_hello = await self._write_physical(frame)
             else:
-                await self._write(frame)
+                await self._reply_error(settlement, frame)
                 if not self.handshaken:
                     self.connections.release(self)
-        except PROJECT_REQUEST_EXCEPTIONS as exc:
-            descriptor, message, data = project_request_error(exc)
-            await self._write(
-                self.codec.error_response(request_id, descriptor, message, data)
-            )
-        except ProjectRegistryBusyError as exc:
-            await self._write(
-                self.codec.error_response(
-                    request_id,
-                    ErrorDescriptor.PROJECT_REGISTRY_BUSY,
-                    str(exc),
-                    {"retryable": exc.retryable},
-                )
-            )
-        except TranscriptRepairRequiresUpgrade as exc:
-            await self._write(
-                self.codec.error_response(
-                    request_id,
-                    ErrorDescriptor.TRANSCRIPT_REPAIR_REQUIRES_UPGRADE,
-                    str(exc),
-                    {
-                        "home_epoch": exc.home_epoch,
-                        "required_epoch": exc.required_epoch,
-                    },
-                )
-            )
-        except TranscriptLoadError as exc:
-            await self._write(
-                self.codec.error_response(
-                    request_id,
-                    ErrorDescriptor.CORRUPT_TRANSCRIPT,
-                    str(exc),
-                    exc.protocol_data(),
-                )
-            )
-        except ConversationIntegrityError as exc:
-            await self._write(
-                self.codec.error_response(
-                    request_id, ErrorDescriptor.INTERNAL_ERROR, str(exc)
-                )
-            )
-        except (SessionError, ValueError) as exc:
-            await self._write(
-                self.codec.error_response(
-                    request_id, ErrorDescriptor.INVALID_PARAMS, str(exc)
-                )
-            )
         except Exception as exc:  # noqa: BLE001 - keep the socket alive
-            await self._write(
-                self.codec.error_response(
-                    request_id, ErrorDescriptor.INTERNAL_ERROR, str(exc)
-                )
-            )
+            frame, unexpected = request_error_frame(self.codec, request_id, exc)
+            await self._reply_error(settlement, frame, internal=exc if unexpected else None)
         else:
             if request["method"] in {"session_history_and_subscribe", "child_run_events"}:
                 baseline_builder = (
@@ -1039,6 +992,29 @@ class _Client:
                         await control.controller_ready(reconnect=True)
         self._request = None
         return retry_hello
+
+    async def _reply_error(
+        self, settlement: RequestSettlement, frame: _Frame, *, internal: Exception | None = None,
+    ) -> None:
+        if not await self._write(frame):
+            return
+        assert self._request is not None
+        method, request_id, _ = self._request
+        message = "serve request failed: %s id=%r"
+        if (failure := settlement.failure) is not None:
+            assert failure.request_disposition is not None
+            # Filtering is not logging: a filtered request logger leaves the owner to report.
+            emits = logger.isEnabledFor(logging.ERROR)
+            failure.request_disposition.set_result(emits)
+            if emits:
+                queue_traceback(logger, message, method, request_id,
+                                exc_info=_redacted(failure.error, failure.traceback))
+        elif internal is not None and logger.isEnabledFor(logging.ERROR):
+            suppressed = self.server._take_log_window(message)
+            if suppressed is not None:
+                queue_traceback(logger, message + " (suppressed %d since last error)",
+                                method, request_id, suppressed,
+                                exc_info=_redacted(internal, internal.__traceback__))
 
     @contextlib.contextmanager
     def _traced(self, request: dict[str, Any]) -> Iterator[None]:

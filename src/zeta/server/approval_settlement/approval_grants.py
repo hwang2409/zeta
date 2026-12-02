@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 from ...core.approval import ApprovalPolicy, ApprovalRequest
 from ...core.store import ConversationStore
@@ -85,16 +85,26 @@ async def finish_grant(
     committed: bool,
     event_published: bool,
     *,
-    start_task: Callable[[Awaitable[object], str], asyncio.Task[object]],
+    start_task: Callable[
+        [Coroutine[Any, Any, tuple[bool, bool]], asyncio.Future[bool]],
+        asyncio.Task[tuple[bool, bool]],
+    ],
 ) -> tuple[bool, bool, bool]:
     """Finish grant publication while deferring cancellation of the owner."""
-    operation = start_task(
-        publication.finish(request, committed, event_published), "grant publication"
-    )
+    forwarded = asyncio.get_running_loop().create_future()
+    operation = start_task(publication.finish(request, committed, event_published), forwarded)
     cancelled = False
     try:
-        committed, event_published = await asyncio.shield(operation)
-    except asyncio.CancelledError:
-        cancelled = True
-        committed, event_published = await asyncio.shield(operation)
+        try:
+            committed, event_published = await asyncio.shield(operation)
+        except asyncio.CancelledError:
+            cancelled = True
+            committed, event_published = await asyncio.shield(operation)
+    except Exception:
+        # The enclosing settlement now owns this failure and its traceback.
+        forwarded.set_result(True)
+        raise
+    finally:
+        if not forwarded.done():
+            forwarded.set_result(False)
     return committed, event_published, cancelled

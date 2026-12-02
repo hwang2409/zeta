@@ -2871,8 +2871,6 @@ tests/test_server.py::test_cross_provider_settings_preserve_session_and_budget[m
 tests/test_server.py::test_delegated_approval_wire_keys_are_unique::ConversationStore=3
 tests/test_server.py::test_images_persist_forward_and_reject_invalid_input::ConversationStore=1
 tests/test_server.py::test_live_approval_without_exact_pending_request_is_not_approvable::ConversationStore=1
-tests/test_server.py::test_notification_presentation_retries_after_cancel_before_write::ZetaServer=1
-tests/test_server.py::test_notification_presentation_retries_disconnected_codec_write::ZetaServer=1
 tests/test_server.py::test_plain_serve_resolves_provider_from_settings[model = "gpt-5.6-luna"\n-codex]::ConversationStore=1
 tests/test_server.py::test_plain_serve_resolves_provider_from_settings[provider = "claude"\n-claude]::ConversationStore=1
 tests/test_server.py::test_removed_provider_resume_is_rejected_without_session_mutation[claude]::ConversationStore=1

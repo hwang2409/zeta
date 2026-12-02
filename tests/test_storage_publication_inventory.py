@@ -67,6 +67,8 @@ _RAW_PUBLICATION = {
     ("memory/auto.py", "_append_diagnostic_record", "os.replace"),
     ("server/transport.py", "write_connection_file", "os.replace"),
     ("remote/descriptor.py", "publish", "os.replace"),
+    # Standalone enrollment secret, not session or project stored-format state.
+    ("relay/credential.py", "_publish", "os.replace"),
     ("mcp/management.py", "_atomic_json", "os.replace"),
     ("mcp/oauth_store.py", "_publish_locked", "os.replace"),
     ("mcp/stderr_log.py", "_rotate", "os.replace"),
@@ -94,6 +96,8 @@ _RAW_DELETION = {
     ("accounts/store.py", "_unlink_legacy_file", "unlink"),
     ("remote/descriptor.py", "remove", "unlink"),
     ("remote/descriptor.py", "_unlink_if_owned", "unlink"),
+    # Removes only the unpublished temporary secret.
+    ("relay/credential.py", "_publish", "unlink"),
     ("core/checkpoints/workspace.py", "_current_tree_sha", "unlink"),
     ("core/checkpoints/workspace.py", "_materialise_tree", "unlink"),
     ("core/checkpoints/workspace.py", "_prune_stale_entries", "unlink"),

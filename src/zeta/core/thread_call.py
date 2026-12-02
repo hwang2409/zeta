@@ -18,6 +18,7 @@ import threading
 import weakref
 from collections import deque
 from collections.abc import Callable
+from concurrent.futures import Executor
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -192,10 +193,12 @@ class _OwnedCall[T]:
             )
 
 
-async def run_must_complete_thread_call[T](function: Callable[[], T]) -> T:
+async def run_must_complete_thread_call[T](
+    function: Callable[[], T], *, executor: Executor | None = None
+) -> T:
     """Run blocking work to completion before propagating caller cancellation."""
 
-    worker = asyncio.get_running_loop().run_in_executor(None, function)
+    worker = asyncio.get_running_loop().run_in_executor(executor, function)
     cancelled = False
     while not worker.done():
         try:
