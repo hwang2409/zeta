@@ -11,7 +11,7 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable
-from contextlib import AsyncExitStack, ExitStack, aclosing, contextmanager
+from contextlib import AsyncExitStack, ExitStack, aclosing, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,6 +30,7 @@ from .fixture import (
     serve,
 )
 from .results import SCHEMA, atomic_json, compare
+from .vm_textedit import VmDesktop, VmTextEdit
 
 DEFAULT_PROVIDER = "codex"
 DEFAULT_MODEL = "gpt-5.6-luna"
@@ -214,6 +215,7 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
     from .reset import ForeignWindow, SkipTask, TaskSafetyStop, UnsafeDesktop
 
     task = TASKS[task_id]
+    vm = backend.vm if isinstance(backend, VmDesktop) else None
     row = {"task": task_id, "trial": trial, "window_check": "not_checked", "success": False, "failure_reason": None, "wall_seconds": 0.0,
            "phase_reached": 0, "agent_turns": 0, "steps": 0, "actions": {}, "computer_calls": 0, "actions_per_turn": None,
            "screenshots": 0, "input_tokens": None, "output_tokens": None,
@@ -232,12 +234,13 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
         directory = fixture.enter_context(TemporaryDirectory(dir=workspace.parent, prefix="fixture-"))
         folder = Path(directory) / Path(directory).name
         seed(folder, task)
+        target = await vm.stage(folder, task) if vm is not None else folder
         web = fixture.enter_context(serve(task, terminal=TERMINAL_CHECKS.get(task_id))) if task.pages else None
         await backend.preflight()
         # If interrupted during launch, let setup identify the one opened window before closing.
         window_pending = True
-        setup = asyncio.create_task(backend.open_window(task, folder, web.url if web else ""))
-        row["launch_method"] = await asyncio.shield(setup)
+        setup = asyncio.create_task(backend.open_window(task, target, web.url if web else ""))
+        row["launch_method"] = await (setup if vm is not None else asyncio.shield(setup))
         row["phase_reached"] = 1
 
         async def launch_second():
@@ -265,6 +268,8 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
         prompts = (task.prompt, task.second_prompt) if task.second_prompt else (task.prompt,)
         await agent_run(provider, backend, workspace, home, prompts, row, runtime,
                         between_turns=handoff if task.second_app else None)
+        if vm is not None:
+            await vm.pull(folder, task)
         reasons = [web.grade() if web else None, grade_files(folder, task) if web is None or task.second_app else None]
         row["failure_reason"] = "; ".join(reason for reason in reasons if reason) or None
 
@@ -330,19 +335,43 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
     except Exception as exc:  # noqa: BLE001 - preserve and grade provider and setup errors
         row["failure_reason"] = f"{type(exc).__name__}: {exc}"
     finally:
-        if setup is not None and setup.done() and not execution.done():
-            backend.stop_input()
-        deadline = asyncio.get_running_loop().time() + CLEANUP_SECONDS
-        backend.cleanup_deadline = deadline
-        errors, interrupted = await _bounded(
-            {"window reset": reset_window(), "runtime close": close_runtime()},
-            backend.force_stop, deadline=deadline - min(1, CLEANUP_SECONDS / 2),
-        )
-        storage_errors, storage_interrupted = await _bounded(
-            {"fixture storage reset": asyncio.to_thread(fixture.close)}, backend.force_stop, deadline=deadline,
-        )
-        errors.extend(storage_errors)
-        interrupted |= storage_interrupted
+        if vm is not None:
+            errors, interrupted = [], False
+            if not execution.done():
+                backend.stop_input()
+                execution.cancel()
+            # Joining work also joins a cancelled stage, helper request, or pull before cleanup.
+            await asyncio.gather(execution, return_exceptions=True)
+            for label, cleanup in (("window reset", close_and_verify), ("guest fixture reset", vm.cleanup_fixture),
+                                   ("runtime close", runtime.aclose)):
+                try:
+                    async with asyncio.timeout(CLEANUP_SECONDS):
+                        if label == "window reset":
+                            if not window_pending or not backend.responsive:
+                                continue
+                            await vm.check_owner()
+                        await cleanup()
+                except asyncio.CancelledError:
+                    interrupted = True
+                    backend.stop_input()
+                except Exception as exc:  # noqa: BLE001 - preserve the trial error and record cleanup separately
+                    backend.stop_input()
+                    errors.append(f"{label}: {str(exc) or type(exc).__name__}")
+            fixture.close()
+        else:
+            if setup is not None and setup.done() and not execution.done():
+                backend.stop_input()
+            deadline = asyncio.get_running_loop().time() + CLEANUP_SECONDS
+            backend.cleanup_deadline = deadline
+            errors, interrupted = await _bounded(
+                {"window reset": reset_window(), "runtime close": close_runtime()},
+                backend.force_stop, deadline=deadline - min(1, CLEANUP_SECONDS / 2),
+            )
+            storage_errors, storage_interrupted = await _bounded(
+                {"fixture storage reset": asyncio.to_thread(fixture.close)}, backend.force_stop, deadline=deadline,
+            )
+            errors.extend(storage_errors)
+            interrupted |= storage_interrupted
         if web is not None:
             requests = row["fixture_requests"] = list(web.requests)
             identical = Counter((r["method"], r["path"], tuple(sorted((k, tuple(v)) for k, v in r["fields"].items())))
@@ -359,7 +388,7 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
         if errors:
             row["cleanup_error"] = "; ".join(errors)
             row["failure_reason"] = row["failure_reason"] or row["cleanup_error"]
-            if not asyncio.current_task().cancelling():
+            if not asyncio.current_task().cancelling() and (vm is None or sys.exc_info()[0] is None):
                 raise UnsafeDesktop(row["cleanup_error"])
         if interrupted:
             row["failure_reason"] = "cancelled"
@@ -367,8 +396,11 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
         if isinstance(getattr(backend, "unsafe", None), TaskSafetyStop):
             backend.unsafe = None
     # Only a trial that does not stop the suite can be retried; a raising trial keeps its failure.
-    if not asyncio.current_task().cancelling() and await backend.foreign_interrupted():
+    if vm is None and not asyncio.current_task().cancelling() and await backend.foreign_interrupted():
         row["invalid_reason"] = "foreign window"
+    if vm is not None and (row["failure_reason"] or vm.retirement_required):
+        backend.stop_input()
+        raise UnsafeDesktop(row["failure_reason"] or "VM clone retirement required")
     row["success"] = row["failure_reason"] is None and "invalid_reason" not in row
     return row
 
@@ -422,6 +454,13 @@ async def trial_with_retry(args, task_id, trial, backend, root, home, result, ou
 async def suite(args, lane: Path, output: Path) -> dict:
     from .reset import Desktop, UnsafeDesktop
 
+    name = getattr(args, "vm_guest", None)
+    vm = None
+    if name is not None:
+        if (args.tasks != ["textedit-fill"] or args.group is not None or args.trials != 1
+                or not args.require_no_existing_windows or "ZETA_COMPUTER_HELPER" in os.environ):
+            raise ValueError("VM mode requires --tasks textedit-fill --trials 1 --require-no-existing-windows and no helper override")
+        vm = VmTextEdit(name, lane)
     task_ids = args.tasks or GROUPS[args.group or "v2"]
     helper = Path(os.environ.get("ZETA_COMPUTER_HELPER", lane / "helper/zeta-computer-helper")).expanduser()
     stamp = datetime.now(UTC).isoformat()
@@ -429,15 +468,18 @@ async def suite(args, lane: Path, output: Path) -> dict:
                   "model": args.model, "started_at": stamp, "trials": [], "status": "aborted", "failure_reason": None}
     if sys.platform != "darwin":
         raise RuntimeError("real desktop eval requires macOS")
-    if not helper.is_file():
+    if vm is None and not helper.is_file():
         raise RuntimeError(f"helper not found: {helper}; run scripts/build-computer-helper.sh first")
-    with desktop_lock(lane / "desktop.lock"), TemporaryDirectory(prefix="zeta-cu-") as directory:
+    with (desktop_lock(lane / "desktop.lock") if vm is None else nullcontext()), TemporaryDirectory(prefix="zeta-cu-") as directory:
         if output.suffix != ".json" or output.exists() or output.is_symlink():
             raise ValueError("--output must be a new .json path")
         root = Path(directory).resolve()
         try:
             with eval_home(root) as home:
-                backend = Desktop([str(helper)], require_no_windows=args.require_no_existing_windows)
+                if vm is not None:
+                    await vm.bootstrap()
+                backend = (Desktop([str(helper)], require_no_windows=args.require_no_existing_windows)
+                           if vm is None else VmDesktop(vm))
                 try:
                     result["helper_hello"] = hello = await backend.hello()
                     await backend.preflight(hello)
@@ -446,14 +488,23 @@ async def suite(args, lane: Path, output: Path) -> dict:
                         for trial in range(1, args.trials + 1):
                             await trial_with_retry(args, task_id, trial, backend, root, home, result, output, budget)
                 finally:
-                    errors, interrupted = await _bounded(
-                        {"helper shutdown": asyncio.to_thread(backend.close)}, backend.force_stop,
-                        deadline=backend.cleanup_deadline,
-                    )
-                    if interrupted:
-                        raise asyncio.CancelledError
-                    if errors:
-                        raise UnsafeDesktop("; ".join(errors))
+                    if vm is not None:
+                        primary = sys.exc_info()[1]
+                        try:
+                            await backend.shutdown()
+                        except Exception as exc:  # Keep the first VM failure.
+                            if primary is None:
+                                raise
+                            print(f"VM helper shutdown: {exc}", file=sys.stderr, flush=True)
+                    else:
+                        errors, interrupted = await _bounded(
+                            {"helper shutdown": asyncio.to_thread(backend.close)}, backend.force_stop,
+                            deadline=backend.cleanup_deadline,
+                        )
+                        if interrupted:
+                            raise asyncio.CancelledError
+                        if errors:
+                            raise UnsafeDesktop("; ".join(errors))
             result["status"] = "complete"
         except asyncio.CancelledError:
             result["failure_reason"] = "cancelled"
@@ -478,6 +529,7 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--require-no-existing-windows", action="store_true",
                      help="skip if the task app already has windows")
     run.add_argument("--trials", type=int, default=1)
+    run.add_argument("--vm-guest", metavar="NAME", help="one owned disposable TextEdit guest")
     run.add_argument("--provider", default=DEFAULT_PROVIDER)
     run.add_argument("--model", default=DEFAULT_MODEL)
     run.add_argument("--output", type=Path)

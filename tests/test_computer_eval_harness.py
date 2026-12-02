@@ -1015,3 +1015,343 @@ async def test_timed_out_trial_keeps_its_failure_even_with_only_foreign_changes(
         await asyncio.wait_for(run_trial(
             "browser-click", 1, ScriptedProvider([]), Stalled(frontmost_bundle_id=BROWSER), workspace, home, rows), 10)
     assert "invalid_reason" not in rows[0], "a trial that stops the suite is not a retried foreign-window trial"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stall", [None, "stage", "confine_claim", "act", "pull"])
+async def test_vm_textedit_trial_fixture_seam(monkeypatch, tmp_path, stall):
+    from evals.computer_macos import run
+    from evals.computer_macos.reset import Desktop as LocalDesktop
+
+    events = []
+    rows = []
+    entered = asyncio.Event()
+    guest = Path('/Users/admin/.zeta-cu-runs') / ('a' * 64) / 'fixture'
+
+    async def event(name):
+        events.append(name)
+        if name == stall:
+            entered.set()
+            await asyncio.wait_for(asyncio.Event().wait(), 10)
+
+    class Transport:
+        retirement_required = False
+
+        async def check_owner(self):
+            pass
+
+        async def stage(self, folder, task):
+            assert (folder / 'tide.txt').read_bytes() == b''
+            await event('stage')
+            return guest
+
+        async def pull(self, folder, task):
+            await event('pull')
+            (folder / 'tide.txt').write_text(task.expected['tide.txt'])
+            await event('publish')
+
+        async def cleanup_fixture(self):
+            await event('cleanup')
+
+    def seed_host(folder, task):
+        events.append('seed-host')
+        seed(folder, task)
+
+    def grade(folder, task):
+        events.append('grade')
+        return grade_files(folder, task)
+
+    async def act(*args, **kwargs):
+        await event('act')
+
+    class RemoteWindow:
+        async def preflight(self):
+            pass
+
+        async def _call(self, op, **args):
+            if op in {'confine_prepare', 'confine_launch'}:
+                assert args.get('fixture_target', args.get('target')) == str(guest / 'tide.txt'), 'a guest launch received a host fixture path'
+            await event(op)
+            return {'has_windows': False, 'launch': 'textedit', 'claimed': True, 'window_check': 'unchanged'}
+
+        async def close_window(self):
+            await event('close')
+
+        async def verify_windows(self):
+            return 'unchanged'
+
+    monkeypatch.setattr(run, 'seed', seed_host)
+    monkeypatch.setattr(run, 'grade_files', grade)
+    monkeypatch.setattr(run, 'agent_run', act)
+    transport = Transport()
+    if hasattr(run, 'VmDesktop'):
+        class RemoteDesktop(RemoteWindow, run.VmDesktop):
+            pass
+
+        desktop = RemoteDesktop(transport, ['unused-ssh'])
+    else:
+        class RemoteDesktop(RemoteWindow, LocalDesktop):
+            pass
+
+        desktop = RemoteDesktop(['unused-ssh'], require_no_windows=True)
+    workspace = tmp_path / 'trial'
+    workspace.mkdir()
+    with eval_home(tmp_path) as home:
+        trial = asyncio.create_task(run_trial('textedit-fill', 1, None, desktop, workspace, home, rows))
+        try:
+            if stall:
+                gate = asyncio.create_task(asyncio.wait_for(entered.wait(), 10))
+                try:
+                    await asyncio.wait({trial, gate}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+                    assert entered.is_set(), f'{stall} was never reached: {rows}'
+                finally:
+                    gate.cancel()
+                    await asyncio.wait_for(asyncio.gather(gate, return_exceptions=True), 10)
+                trial.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(trial, 10)
+            else:
+                await asyncio.wait_for(trial, 10)
+        finally:
+            if not trial.done():
+                trial.cancel()
+                await asyncio.wait({trial}, timeout=10)
+    if stall:
+        assert transport.retirement_required and not rows[0]['success']
+        assert 'publish' not in events and 'grade' not in events
+    else:
+        assert [r['success'] for r in rows] == [True], rows
+        assert events == ['seed-host', 'stage', 'confine_prepare', 'confine_launch', 'confine_claim',
+                          'confine_verify', 'act', 'pull', 'publish', 'grade', 'close', 'cleanup']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('flags', [[], ['--group', 'v2'], ['--tasks', 'browser-click'],
+                                  ['--tasks', 'textedit-fill', '--trials', '2'],
+                                  ['--tasks', 'textedit-fill'],
+                                  ['--tasks', 'textedit-fill', 'textedit-fill', '--require-no-existing-windows'],
+                                  ['--tasks', 'textedit-fill', '--trials', '1', '--require-no-existing-windows']])
+async def test_vm_selection_never_uses_host_helper_or_lock(monkeypatch, tmp_path, flags):
+    from evals.computer_macos import run
+
+    args = parser().parse_args(['run', *flags])
+    args.vm_guest = 'probe'
+    reached = []
+
+    def local_lock(*args):
+        reached.append('desktop lock')
+        raise RuntimeError('desktop lock reached')
+
+    helper = tmp_path / 'helper' / 'zeta-computer-helper'
+    helper.parent.mkdir()
+    helper.touch()
+    monkeypatch.setattr(run.sys, 'platform', 'darwin')
+    monkeypatch.setattr(run, 'desktop_lock', local_lock)
+    monkeypatch.delenv('ZETA_COMPUTER_HELPER', raising=False)
+    with pytest.raises((RuntimeError, ValueError)) as exc:
+        await run.suite(args, tmp_path, tmp_path / 'rows.json')
+    assert reached == [], 'invalid VM selection fell back to the real desktop lock'
+    assert 'VM' in str(exc.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fault', [None, 'extra', 'directory', 'missing', 'link', 'fifo', 'oversize', 'truncated', 'delayed'])
+async def test_vm_pull_refuses_to_mask_or_publish_incomplete_inventory(monkeypatch, tmp_path, fault):
+    import importlib.util
+    import os
+
+    task = TASKS['textedit-fill']
+    host = tmp_path / 'host'
+    guest = tmp_path / 'guest'
+    seed(host, task)
+    seed(guest, task)
+    answer = task.expected['tide.txt'].encode()
+    source = guest / 'tide.txt'
+    source.write_bytes(answer)
+    if fault == 'extra':
+        (guest / 'extra.txt').touch()
+    if fault == 'directory':
+        (guest / 'extra').mkdir()
+    if fault in {'missing', 'link', 'fifo'}:
+        source.unlink()
+    if fault == 'link':
+        source.symlink_to(host / 'tide.txt')
+    if fault == 'fifo':
+        os.mkfifo(source)
+    if fault == 'oversize':
+        source.write_bytes(b'x' * 65537)
+
+    refused = False
+    if importlib.util.find_spec('evals.computer_macos.vm_textedit') is None:
+        # The rejected single-file copy masks siblings and has no all-or-nothing publication.
+        (host / 'tide.txt').write_bytes(answer)
+    else:
+        from evals.computer_macos import vm_textedit as vm
+
+        if fault is None:
+            source.unlink()
+            guest.rmdir()
+        transport = _fake_vm(monkeypatch, tmp_path, guest)
+        if fault is None:
+            await transport.stage(host, task)
+            (tmp_path / 'runs' / ('a' * 64) / 'fixture' / 'tide.txt').write_bytes(answer)
+        if fault == 'truncated':
+            # test-contract: seam inject a truncated external byte frame
+            monkeypatch.setattr(transport, '_ssh', lambda *_: asyncio.sleep(0, result=b'{"inventory":'))
+        if fault == 'delayed':
+            # test-contract: seam inject a delayed SSH process
+            monkeypatch.setattr(transport, '_ssh_argv', lambda *_: ['/bin/sleep', '10'])
+            monkeypatch.setattr(vm, 'OP_SECONDS', 0.2)
+        try:
+            await transport.pull(host, task)
+        except (RuntimeError, TimeoutError):
+            refused = True
+    assert refused == bool(fault), 'single-file copy masked an invalid guest inventory or failed transfer'
+    assert (host / 'tide.txt').read_bytes() == (b'' if fault else answer)
+    assert list(host.iterdir()) == [host / 'tide.txt']
+
+
+def _fake_vm(monkeypatch, root, fixture, fault=None):
+    import hashlib
+    import os
+
+    from evals.computer_macos import vm_textedit as vm
+
+    transport = object.__new__(vm.VmTextEdit)
+    transport.name = 'probe'
+    transport.generation = 'a' * 64
+    transport.mac = '02:00:00:00:00:01'
+    transport.sha = hashlib.sha256(b'helper').hexdigest()
+    transport.root = root
+    transport.fixture = fixture
+    transport.retirement_required = False
+    transport.staged = True
+    owner = root / '.zeta-cu-owner'
+    owner.mkdir(mode=0o700)
+    record = owner / 'owner'
+    record.write_text(f'{transport.generation}\n{transport.mac}\n{transport.sha}\n')
+    record.chmod(0o600)
+    helper = root / 'zeta-computer-helper'
+    helper.write_bytes(b'helper')
+    if fault == 'marker':
+        record.unlink()
+    if fault == 'generation':
+        record.write_text(record.read_text().replace('a' * 64, 'b' * 64))
+    if fault == 'owner-mac':
+        record.write_text(record.read_text().replace(transport.mac, '02:00:00:00:00:09'))
+    if fault == 'helper':
+        helper.write_bytes(b'a different helper with the same version')
+
+    async def check_owner():
+        pass
+
+    def ssh_argv(op):
+        command = vm._GUEST.replace('/Users/admin', str(root)).replace(
+            'nic()', '"02:00:00:00:00:09"' if fault == 'nic' else f'"{transport.mac}"')
+        command = command.replace('".zeta-cu-runs"', '"runs"')
+        return ['/usr/bin/perl', '-e', command, op, transport.generation, transport.mac, transport.sha]
+
+    # Recreate the sole fixed path in a private temp directory; no real SSH or home writes.
+    canonical = root / 'runs' / transport.generation / 'fixture'
+    if fixture.exists():
+        canonical.parent.mkdir(parents=True)
+        os.rename(fixture, canonical)
+        fixture.symlink_to(canonical)
+    monkeypatch.setattr(transport, 'check_owner', check_owner)
+    # test-contract: seam run the literal remote program with private paths and a fake NIC
+    monkeypatch.setattr(transport, '_ssh_argv', ssh_argv)
+    return transport
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fault', ['marker', 'generation', 'owner-mac', 'nic', 'helper'])
+@pytest.mark.parametrize('action', ['stage', 'pull', 'exec', 'cleanup'])
+async def test_vm_acting_session_rechecks_identity_before_action(monkeypatch, tmp_path, fault, action):
+    import importlib.util
+
+    task = TASKS['textedit-fill']
+    host = tmp_path / 'host'
+    seed(host, task)
+    fixture = tmp_path / 'guest'
+    if action != 'stage':
+        seed(fixture, task)
+    refused = False
+    if importlib.util.find_spec('evals.computer_macos.vm_textedit') is not None:
+        transport = _fake_vm(monkeypatch, tmp_path, fixture, fault)
+        try:
+            if action == 'stage':
+                await transport.stage(host, task)
+            elif action == 'pull':
+                await transport.pull(host, task)
+            elif action == 'cleanup':
+                await transport.cleanup_fixture()
+            else:
+                await transport._ssh('exec')
+        except RuntimeError as exc:
+            refused = 'identity' in str(exc)
+    assert refused, 'pinned image-family SSH alone does not bind the acting session to a clone and helper'
+    assert not (tmp_path / 'runs' / ('a' * 64) / 'fixture').exists() if action == 'stage' else fixture.exists()
+    assert (host / 'tide.txt').read_bytes() == b''
+
+
+@pytest.mark.asyncio
+async def test_vm_cancelled_input_reaps_ssh_without_remote_stop_claim(monkeypatch, tmp_path):
+    import importlib.util
+    import os
+    import signal
+    import sys
+    from types import SimpleNamespace
+
+    if importlib.util.find_spec('evals.computer_macos.vm_textedit') is None:
+        from evals.computer_macos.reset import Desktop as LocalDesktop
+        from zeta.tools.computer.helper_client import HelperClient
+
+        sent = []
+        monkeypatch.setattr(HelperClient, 'signal', lambda _, sig: sent.append(sig))
+        LocalDesktop(['unused-ssh']).stop_input()
+        assert sent == [], 'VM stop_input must not send SIGUSR1 to local SSH'
+        return
+
+    from evals.computer_macos.vm_textedit import VmDesktop
+
+    received = asyncio.Event()
+    children = []
+    real_spawn = asyncio.create_subprocess_exec
+    code = 'import sys, time; sys.stdin.readline(); time.sleep(30)'
+
+    async def check_owner():
+        pass
+
+    async def start(*args, **kwargs):
+        child = await real_spawn(*args, **kwargs)
+        children.append(child)
+        received.set()
+        return child
+
+    sent = []
+    real_kill = os.killpg
+
+    def kill(pid, sig):
+        sent.append(sig)
+        real_kill(pid, sig)
+
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', start)
+    monkeypatch.setattr(os, 'killpg', kill)
+    transport = SimpleNamespace(retirement_required=False, check_owner=check_owner)
+    desktop = VmDesktop(transport, [sys.executable, '-c', code])
+    # Start an actual local transport child; no Tart/SSH/helper is contacted.
+    request = asyncio.create_task(desktop.type_text('synthetic'))
+    try:
+        await asyncio.wait_for(received.wait(), 10)
+        desktop.stop_input()
+        assert sent == [], 'VM stop_input must not signal the local SSH process'
+    finally:
+        request.cancel()
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(request, 10)
+        finally:
+            await asyncio.wait_for(desktop.shutdown(), 10)
+    assert children[0].returncode == -signal.SIGKILL
+    assert sent == [signal.SIGKILL]
+    assert transport.retirement_required, 'local SSH exit alone cannot certify remote stop'
