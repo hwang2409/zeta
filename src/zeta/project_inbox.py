@@ -17,7 +17,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from .core.session_files import (
     SessionError,
@@ -33,6 +33,7 @@ from .project_inbox_sent.delivery import SentDelivery
 from .project_inbox_sent.generation import InboxGeneration
 from .project_inbox_sent.scanner import ProjectInboxScanner  # noqa: F401
 from .project_registry import Project, ProjectRegistry, ProjectRegistryError
+from .relay.message import MESSAGE_FIELDS, address_project, is_timestamp
 from .session_liveness import session_is_live
 from .storage_format import (
     CLOSED_VARIANTS,
@@ -55,6 +56,7 @@ KINDS = frozenset(str(value) for value in CLOSED_VARIANTS["inbox.kind"])
 AGENT_ORIGIN = "agent"
 USER_ORIGIN = "user"
 LEGACY_LOCAL_ORIGIN = "local"
+RELAY_ORIGIN = "relay"
 _ID = re.compile(r"[0-9a-f]{32}\Z")
 _MAX_FILE_BYTES = 10 * 1024 * 1024
 _MAX_JSON_DEPTH = 64
@@ -163,7 +165,7 @@ def _validate_json_shape(value: object) -> None:
 
 
 def _validate_inbox_fields(value: dict[str, Any]) -> None:
-    _text(value.setdefault("origin", LEGACY_LOCAL_ORIGIN), "message origin")
+    origin = _text(value.setdefault("origin", LEGACY_LOCAL_ORIGIN), "message origin")
     if value.get("to_session") is not None:
         _id(value["to_session"], "target session")
     sender = value["from"]
@@ -173,11 +175,17 @@ def _validate_inbox_fields(value: dict[str, Any]) -> None:
         raise InboxError("invalid message sender")
     _text(sender.get("project"), "sender project")
     _id(sender.get("session"), "sender session")
+    if origin == RELAY_ORIGIN:
+        if _id(value.get("relay_message_id"), "relay message id") != value["id"]:
+            raise InboxError("relay message id does not match inbox id")
+        if address_project(sender["project"]) is None:
+            raise InboxError("invalid relay sender address")
+    elif "relay_message_id" in value:
+        raise InboxError("relay message id requires relay origin")
     _text(value.get("to_project"), "target project")
-    try:
-        require_closed_variant("inbox.kind", value.get("kind"))
-    except ValueError as exc:
-        raise InboxError("invalid message kind") from exc
+    kind = value.get("kind")
+    if not isinstance(kind, str) or kind not in KINDS:
+        raise InboxError("invalid message kind")
     _text(value.get("title"), "title")
     _text(value.get("created_at"), "created_at")
     if "claimer_session" in value:
@@ -523,61 +531,84 @@ class ProjectInbox:
         record.update({"origin": origin}) if delegation_enabled(self.registry) else None
         return session, target.project_id, message_id, to_session, body, record
 
+    def publish_relay_information(
+        self,
+        record: dict[str, Any],
+        *,
+        recipient_project: str,
+        recipient_session: str,
+    ) -> Literal["imported", "duplicate"]:
+        """Validate and import one relay message for the locally joined session."""
+        recipient_session = _id(recipient_session, "target session")
+        with _storage_errors(), reference_publication(
+            self.registry.root.parent,
+            self.registry._storage_lease,
+            referenced_ids=(recipient_session,),
+        ), self._directories(recipient_project, create=True) as dirs:
+            if not isinstance(record, dict) or record.keys() != MESSAGE_FIELDS:
+                raise InboxError("invalid relay message fields")
+            target = address_project(record["to"])
+            if target is None or target != recipient_project or record["to_session_id"] != recipient_session:
+                raise InboxError("relay message target does not match the joined project and session")
+            if not all(is_timestamp(record[field]) for field in ("created_at", "expires_at")):
+                raise InboxError("invalid relay message timestamp")
+            message_id = _id(record["id"])
+            local = validate_inbox_record({
+                "schema_version": SCHEMA_VERSION,
+                "id": message_id,
+                "origin": RELAY_ORIGIN,
+                "relay_message_id": message_id,
+                "from": {"project": record["from"], "session": record["from_session_id"]},
+                "to_project": recipient_project,
+                "to_session": recipient_session,
+                **{field: record[field] for field in ("kind", "title", "body", "in_reply_to", "created_at")},
+            }, f"{message_id}.json")
+            try:
+                local["title"].encode("utf-8")
+                body_bytes = local["body"].encode("utf-8")
+            except UnicodeEncodeError:
+                raise InboxError("relay message text must be valid UTF-8") from None
+            if len(local["title"]) > 200 or len(body_bytes) > BODY_SPILL_BYTES:
+                raise InboxError("relay title or body exceeds its size limit")
+            return self._publish_outgoing(dirs, message_id, local["body"], local)
+
     def _publish_outgoing(
         self,
         dirs: tuple[int, int, int, int, int, int],
         message_id: str,
         body: str,
         record: dict[str, Any],
-    ) -> None:
+    ) -> Literal["imported", "duplicate"]:
         """Publish one message; the caller already holds the target inbox authority."""
-        new_fd, _claimed_fd, _done_fd, bodies_fd = dirs[:4]
+        new_fd, claimed_fd, done_fd, bodies_fd = dirs[:4]
+        name = f"{message_id}.json"
+        for directory_fd in (new_fd, claimed_fd, done_fd):
+            try:
+                existing = self._read_record(directory_fd, name, bodies_fd)
+            except FileNotFoundError:
+                continue
+            self._check_duplicate(existing, record)
+            return "duplicate"
         body_bytes = body.encode("utf-8")
         if len(body_bytes) > BODY_SPILL_BYTES:
             body_name = f"{message_id}.txt"
             self._publish_once(bodies_fd, body_name, body_bytes)
             record["body"] = {"file": f"bodies/{body_name}"}
-        name = f"{message_id}.json"
-        existing = None
-        for directory_fd in (new_fd, _claimed_fd, _done_fd):
-            try:
-                existing = self._read_record(directory_fd, name, bodies_fd)
-            except FileNotFoundError:
-                continue
-            break
-        if existing is None:
-            self.generation.advance(dirs[5])
-            self._publish_record(new_fd, name, record)
-            return
-        immutable_fields = {
-            "schema_version",
-            "id",
-            "origin",
-            "from",
-            "to_project",
-            "to_session",
-            "kind",
-            "title",
-            "body",
-            "in_reply_to",
-        }
-        comparable = {
-            key: (
-                existing.get(key, LEGACY_LOCAL_ORIGIN)
-                if key == "origin"
-                else existing.get(key)
-                if key == "to_session"
-                else existing[key]
-            )
-            for key in immutable_fields
-        }
-        expected = {key: record.get(key, LEGACY_LOCAL_ORIGIN) if key == "origin" else record[key] for key in immutable_fields}
-        # Decoding resolves spilled bodies, so compare against the caller body.
-        expected["body"] = body
-        if comparable != expected:
-            raise InboxConflictError(
-                "message id already exists with different content"
-            )
+        self.generation.advance(dirs[5])
+        self._publish_record(new_fd, name, record)
+        return "imported"
+
+    @staticmethod
+    def _check_duplicate(existing: dict[str, Any], expected: dict[str, Any]) -> None:
+        fields = (
+            "schema_version", "id", "from", "to_project", "to_session", "kind",
+            "title", "body", "in_reply_to", "relay_message_id",
+        )
+        origin = expected.get("origin", LEGACY_LOCAL_ORIGIN)
+        if origin == RELAY_ORIGIN:
+            fields += ("created_at",)
+        if existing["origin"] != origin or any(existing.get(key) != expected.get(key) for key in fields):
+            raise InboxConflictError("message id already exists with different content")
 
     def list(
         self, project: str, *, session_id: str | None = None
@@ -727,6 +758,8 @@ class ProjectInbox:
                             "trusted_assignment": is_trusted(decorated),
                             "has_body": bool(body),
                         }
+                        if record["origin"] == RELAY_ORIGIN:
+                            row.update(origin=RELAY_ORIGIN, relay_message_id=record["relay_message_id"])
                         if message_id is not None:
                             if isinstance(body, dict):
                                 body, truncated = _spilled_body(dirs[3], message_id, cap=BODY_BYTES)
@@ -998,6 +1031,8 @@ class ProjectInbox:
                 already_done = True
             if record.get("claimer_session") != session_id:
                 raise InboxError("message is claimed by another session")
+            if record["origin"] == RELAY_ORIGIN and reply is not None:
+                raise InboxError("answer with the relay tool's send (in_reply_to); complete the inbox record without reply")
             if already_done:
                 if (
                     record.get("outcome") != outcome

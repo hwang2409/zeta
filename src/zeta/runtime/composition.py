@@ -38,6 +38,7 @@ from ..telemetry import Telemetry
 from ..tools._shared import tool_process_record
 from ..tools._shared.user_discovery import ExternalToolDiscovery, apply_external_tools
 from ..tools.registry import ToolRegistry
+from ..tools.relay import register_relay
 from .loop import AgentLoop
 from .project_registry_state import ProjectRegistryState
 from .prompt import RuntimePrompt
@@ -320,6 +321,8 @@ def compose_runtime(
             telemetry=telemetry,
             **loop_kwargs,
         )
+        if project_registry is not None and metadata.project_id and not metadata.parent_session_id:
+            register_relay(registry, loop._get_relay_bridge)
         loop.explicit_finish = config.agents_explicit_finish
 
         def prepare_project_context(projection: Any) -> ProjectContext:
