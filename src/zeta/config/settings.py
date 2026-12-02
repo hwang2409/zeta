@@ -42,6 +42,7 @@ user wrote that silently never applies would change what gets approved.
 
 from __future__ import annotations
 
+import re
 import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -88,6 +89,7 @@ _TOP_KEYS = frozenset(
         "anthropic",
         "tools",
         "disallowed_tools",
+        "env_passthrough",
         "allow_hooks",
         "allow_external_tools",
         "computer",
@@ -112,6 +114,7 @@ _PROJECT_SAFE_KEYS = frozenset(
         "mcp",
     }
 )
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _APPROVAL_KEYS = frozenset({"allow", "deny", "ask"})
 _INBOX_KEYS = frozenset({"enabled"})
 _COMPUTER_KEYS = frozenset({"enabled", "persist_screenshots", "indicator", "kill_switch", "default_app_access", "macos"})
@@ -176,6 +179,7 @@ class Settings:
     tool_allow: tuple[str, ...] | None = None
     tool_deny: tuple[str, ...] = ()
     tool_allow_layers: tuple[tuple[str, ...], ...] = ()
+    env_passthrough: tuple[str, ...] = ()
     allow_hooks: bool | None = None
     allow_external_tools: bool | None = None
     memory_auto: bool | None = None
@@ -775,6 +779,7 @@ def _validate(
         tool_deny=tool_deny or (),
         tool_allow_layers=() if tool_allow is None else (tool_allow,),
         allow_hooks=allow_hooks,
+        env_passthrough=_validated_env_passthrough(data, notices),
         allow_external_tools=allow_external_tools,
         memory_auto=memory_auto,
         memory_model=memory_model,
@@ -789,6 +794,21 @@ def _validate(
         voice_engine=voice_engine,
         voice_model=voice_model,
     )
+
+
+def _validated_env_passthrough(
+    data: Mapping[str, Any], notices: list[str]
+) -> tuple[str, ...]:
+    raw = data.get("env_passthrough", [])
+    if not isinstance(raw, list) or any(
+        not isinstance(name, str) or _ENV_NAME.fullmatch(name) is None for name in raw
+    ):
+        notices.append(
+            "settings · ignored key 'env_passthrough': "
+            "expected a list of exact environment variable names"
+        )
+        return ()
+    return tuple(raw)
 
 
 def _validated_inbox(

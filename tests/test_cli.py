@@ -60,6 +60,26 @@ def test_cli_dispatch_keeps_heavy_modules_out_of_light_commands(
     assert result.stderr == ""
 
 
+@pytest.mark.parametrize(("argv", "exit_code"), [(["--help"], 0), (["--bad-option"], 2)])
+def test_cli_usage_hides_remote_bridge(
+    argv: list[str], exit_code: int, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        main(argv)
+
+    assert exc.value.code == exit_code
+    captured = capsys.readouterr()
+    output = captured.out if exit_code == 0 else captured.err
+    assert output.startswith("usage:")
+    assert "__remote_bridge" not in output
+    assert "==SUPPRESS==" not in output
+
+
+def test_cli_dispatches_remote_bridge(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["__remote_bridge", "attach"]) == 2
+    assert capsys.readouterr().err == "zeta remote bridge: attach requires a session id\n"
+
+
 def test_cli_account_error_exit_is_unchanged(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

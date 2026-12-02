@@ -1139,6 +1139,34 @@ async def test_send_images_emits_user_message_with_attachment_summary(
 
 
 @pytest.mark.asyncio
+async def test_send_images_echo_has_readable_history_attachment(tmp_path: Path) -> None:
+    backend = FakeBackend([ScriptedTurn([TextContent("seen")])])
+    server = _server(tmp_path, backend, _launch(tmp_path))
+    reader, writer = await _connect(server)
+    try:
+        await _hello(reader, writer, ["user_message_event", "session_history_fidelity", "content_read"])
+        session_id = (await _request(reader, writer, 2, "new_session", {}))[-1]["result"]["session"]["session_id"]
+        image = {"name": "shot.png", "mime_type": "image/png", "data": base64.b64encode(PNG).decode()}
+        reply = await _request(
+            reader, writer, 3, "send_images",
+            {"session_id": session_id, "text": "look", "images": [image]},
+        )
+        assert reply[-1]["result"]["accepted"] is True
+        (attachment,) = (await _event(reader, "user_message"))["attachments"]
+        assert "handle" in attachment, "live image attachment lacks its content_read handle"
+        result = (await _request(reader, writer, 4, "content_read", {"handle": attachment["handle"]}))[-1]["result"]
+        assert base64.b64decode(result["data"]) == PNG
+        history = (await _request(reader, writer, 5, "session_history", {"session_id": session_id}))[-1]["result"]
+        (history_attachment,) = [
+            block for row in history["messages"] if row["role"] == "user"
+            for block in row["content"] if block["type"] == "attachment"
+        ]
+        assert attachment == history_attachment
+    finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
 async def test_model_switch_keeps_image_before_prompt_in_provider_request(
     tmp_path: Path,
 ) -> None:

@@ -2536,7 +2536,10 @@ async def test_registry_abort_cancels_loop_batch_and_next_tool(tmp_path: Path) -
 
 
 _CREDENTIAL_ENV_FIXTURES: dict[str, str] = {
-    name: f"{name.lower()}-should-not-leak" for name in CREDENTIAL_ENV_NAMES
+    name: f"{name.lower()}-should-not-leak"
+    for name in (
+        *CREDENTIAL_ENV_NAMES, "GH_TOKEN", "NPM_TOKEN", "OPENROUTER_API_KEY", "FOO_SECRET", "Mixed_Secret"
+    )
 }
 _UNRELATED_ENV_FIXTURES: dict[str, str] = {
     "ZETA_CANARY_UNRELATED": "survives",
@@ -2583,8 +2586,8 @@ def test_tool_subprocess_env_blocks_credentials_and_preserves_rest(
 
     env = tool_subprocess_env()
 
-    for credential in _CREDENTIAL_ENV_FIXTURES:
-        assert credential not in env
+    leaked_names = sorted(env.keys() & _CREDENTIAL_ENV_FIXTURES.keys())
+    assert not leaked_names, "credentials leaked into subprocess_env"
     for keeper, expected in _UNRELATED_ENV_FIXTURES.items():
         assert env[keeper] == expected
     assert env["PATH"] == os.environ["PATH"]
@@ -3047,13 +3050,18 @@ async def test_session_host_commands_reach_approved_cwd_bash_spawn(
         await registry.close()
 
 
-def test_gamma_environment_is_currently_inherited_by_tool_subprocesses(
-    monkeypatch: pytest.MonkeyPatch,
+def test_subprocess_env_passthrough_matches_exact_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("GAMMA_API_URL", "http://gamma.test")
-    monkeypatch.setenv("GAMMA_API_TOKEN", "gamma-token")
+    monkeypatch.setenv("ZETA_HOME", str(tmp_path))
+    monkeypatch.setenv("GH_TOKEN", "approved-fake-token")
+    monkeypatch.setenv("gh_token", "other-fake-token")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "private-fake-key")
+    (tmp_path / "settings.toml").write_text('env_passthrough = ["GH_TOKEN"]\n', encoding="utf-8")
 
     env = subprocess_env()
 
-    assert env.get("GAMMA_API_URL") == "http://gamma.test"
-    assert env.get("GAMMA_API_TOKEN") == "gamma-token"
+    names = set(env)
+    assert "gh_token" not in names, "pass-through must match the exact case"
+    assert env["GH_TOKEN"] == "approved-fake-token"
+    assert "ANTHROPIC_API_KEY" not in names

@@ -242,8 +242,8 @@ class HookManager:
 
     async def _run(self, hook: Hook, payload: Mapping[str, Any]) -> _CommandResult:
         event = {"event": hook.event, "session_id": self.session_id, **payload}
-        environment = subprocess_env(
-            {"ZETA_SESSION_ID": self.session_id, HOOK_ACTIVE_ENV: "1"}
+        environment = await asyncio.to_thread(
+            subprocess_env, {"ZETA_SESSION_ID": self.session_id, HOOK_ACTIVE_ENV: "1"}
         )
         process: asyncio.subprocess.Process | None = None
         stderr_task: asyncio.Task[str] | None = None

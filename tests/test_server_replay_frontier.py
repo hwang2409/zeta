@@ -122,14 +122,16 @@ class Serve:
         ]
 
 
-async def _serve(tmp_path: Path, transport: Transport, backend: Any) -> Serve:
+async def _serve(
+    tmp_path: Path, transport: Transport, backend: Any, *, controller_extra: tuple[str, ...] = (),
+) -> Serve:
     server = replay_server(tmp_path, transport, lambda provider, model, home: (backend, model or "offline"))
     await server.start()
     controller = await connect_replay(server, transport)
     observer = await connect_replay(server, transport)
-    await negotiate(controller, extra=CONTROLLER_FEATURES, protocol_version="1.2")
+    await negotiate(controller, extra=CONTROLLER_FEATURES + controller_extra, protocol_version="1.2")
     created = await controller.request(2, "new_session", {"provider": "codex"})
-    await negotiate(observer, observer=True, extra=("child_runs", "child_recovery"), protocol_version="1.2")
+    await negotiate(observer, observer=True, extra=("child_runs", "child_recovery", "content_read"), protocol_version="1.2")
     serve = Serve(server, transport, controller, observer, created["result"]["session"]["session_id"])
     assert server.connections is not None
     original = server.connections._replay_covers
@@ -304,7 +306,10 @@ async def _send_images(serve: Serve) -> None:
     await serve.controller.request(
         serve.request_id(), "send_images", {"session_id": serve.session_id, "text": "image-marker", "images": [image]}
     )
-    await _wait_event(serve.observer, "user_message", text="image-marker")
+    echo = await _wait_event(serve.observer, "user_message", text="image-marker")
+    (attachment,) = echo["attachments"]
+    response = await serve.observer.request(serve.request_id(), "content_read", {"handle": attachment["handle"]})
+    assert base64.b64decode(response["result"]["data"]) == PNG
     await _wait_event(serve.observer, "agent_end")
 
 
@@ -532,6 +537,9 @@ SCENARIOS = {
     ),
     "send_plain": Scenario("send_plain", lambda tmp: _text_backend("ok"), lambda s, b: _send_plain(s)),
     "send_images": Scenario("send_images", lambda tmp: _text_backend("ok"), lambda s, b: _send_images(s)),
+    "send_images_content_read": Scenario(
+        "send_images_content_read", lambda tmp: _text_backend("ok"), lambda s, b: _send_images(s)
+    ),
     "send_skill": Scenario("send_skill", lambda tmp: _text_backend("ok"), lambda s, b: _send_skill(s)),
     "assistant_failed": Scenario(
         "assistant_failed", lambda tmp: TruncatedBackend(), lambda s, b: _assistant_failed(s)
@@ -555,6 +563,7 @@ SCENARIOS = {
 
 # which scenarios produce each row-backed route; a new table entry without one fails P
 PREMISE_SCENARIOS: dict[Route, tuple[str, ...]] = {
+    (EventDescriptor.USER_MESSAGE, "committed"): ("send_images_content_read",),
     (EventDescriptor.USER_MESSAGE, "delivered"): ("delivery_idle", "delivery_after_newer_row"),
     (EventDescriptor.USER_MESSAGE, "undelivered"): ("send_plain", "send_images", "send_skill"),
     (EventDescriptor.ASSISTANT_MESSAGE, ""): ("delivery_idle", "assistant_failed"),
@@ -593,7 +602,8 @@ def _case_id(case: tuple[Route, str]) -> str:
 async def _run_scenario(tmp_path: Path, transport: Transport, name: str) -> tuple[Serve, list[dict[str, Any]]]:
     scenario = SCENARIOS[name]
     backend = scenario.backend(tmp_path)
-    serve = await _serve(tmp_path, transport, backend)
+    controller_extra = ("content_read",) if name == "send_images_content_read" else ()
+    serve = await _serve(tmp_path, transport, backend, controller_extra=controller_extra)
     try:
         await serve.join(serve.observer)
         await scenario.run(serve, backend)

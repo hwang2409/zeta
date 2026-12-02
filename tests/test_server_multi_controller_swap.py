@@ -390,8 +390,9 @@ async def test_resume_resident_does_not_reserve_shared_sessionless_record(
     original: Callable[..., Any] = ServeControl.controller_claimed
 
     async def held_claim(self: ServeControl, *args: Any, **kwargs: Any) -> Any:
-        entered.set()
-        await await_or_fail(release.wait(), what="release the claim")
+        if self.runtime.opened is not None and self.runtime.session_id == resident:
+            entered.set()
+            await await_or_fail(release.wait(), what="release the claim")
         return await original(self, *args, **kwargs)
 
     try:

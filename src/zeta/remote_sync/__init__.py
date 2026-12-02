@@ -23,6 +23,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
+from ..core.process_env import subprocess_env
 from ..core.session import SessionManager
 from ..core.session_execution import RUNTIME_LEASE_NAME
 from ..core.session_files import (
@@ -475,6 +476,7 @@ def _git_metadata(cwd: Path) -> dict[str, str | None]:
                 stdin=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 text=True,
+                env=subprocess_env(),
             ).strip()
         except (OSError, subprocess.CalledProcessError):
             return None

@@ -384,6 +384,40 @@ async def test_refresh_has_total_deadline_and_releases_locks(
     await asyncio.to_thread(acquire_all_locks)
 
 
+@pytest.mark.asyncio
+async def test_usage_cancellation_joins_oauth_before_closing_client(tmp_path: Path) -> None:
+    credential = named_account_credentials(tmp_path, "anthropic")
+    credential.save(replace(_tokens(), expires_at=1))
+    sent = asyncio.Event()
+    release = asyncio.Event()
+    ended = asyncio.Event()
+
+    async def refresh(_request: httpx.Request) -> httpx.Response:
+        sent.set()
+        try:
+            await asyncio.wait_for(release.wait(), 10)
+            return httpx.Response(500)
+        finally:
+            ended.set()
+
+    usage = AccountUsage(
+        credential.store, clock=lambda: NOW, transport=httpx.MockTransport(refresh)
+    )
+    caller = asyncio.create_task(usage.refresh_stale())
+    try:
+        await asyncio.wait_for(sent.wait(), 10)
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(caller, 10)
+        assert ended.is_set(), "OAuth request still active after usage closed its client"
+        await asyncio.wait_for(asyncio.to_thread(credential.read, lock_timeout=0), 10)
+    finally:
+        release.set()
+        caller.cancel()
+        await asyncio.wait_for(asyncio.gather(caller, return_exceptions=True), 10)
+        await asyncio.wait_for(ended.wait(), 10)
+
+
 def test_lock_failure_keeps_account_and_reports_when_to_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -168,7 +168,7 @@ async def _run_rpc_route(
             claimed = await asyncio.to_thread(
                 live_inbox.claim, recipient_project_id, message_id, session_id
             )
-            assert (claimed is not None) is (case == "delegated")
+            assert claimed["authority"] == ("trusted_assignment" if case == "delegated" else "information")
     finally:
         await close_serve(server, writer)
 

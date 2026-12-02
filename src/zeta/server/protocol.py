@@ -45,6 +45,7 @@ class ErrorDescriptor(Enum):
         None,
         "handshake is missing or the protocol version does not match",
     )
+    AUTHENTICATION_REQUIRED = (-32015, None, "TCP serve token is missing or invalid")
     NO_ACTIVE_SESSION = (
         -32003,
         None,

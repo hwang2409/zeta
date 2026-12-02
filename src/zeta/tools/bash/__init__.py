@@ -98,14 +98,12 @@ class _OutputCapture:
             self._data.extend(encoded)
 
 
-def _shell_environment(
+def _shell_env_overrides(
     execution_context: ToolExecutionContext | None, start_cwd: str
 ) -> dict[str, str]:
-    environment = tool_subprocess_env(
-        execution_context.host_environment if execution_context else None
-    )
-    environment["PWD"] = start_cwd
-    return environment
+    overrides = dict(execution_context.host_environment) if execution_context else {}
+    overrides["PWD"] = start_cwd
+    return overrides
 
 
 _LONG_SLEEP_SECONDS = 30.0
@@ -305,7 +303,7 @@ async def _bash(
             log_path=log_path,
             notify_on_exit=False,
             owner="background_macro",
-            environment=_shell_environment(execution_context, start_cwd),
+            environment=_shell_env_overrides(execution_context, start_cwd),
         )
         message = f"background task {task_id} started (pid {pid})"
         return _success_result(
@@ -365,6 +363,9 @@ async def _bash(
     record: tool_process_record.ToolProcessRecord | None = None
     try:
         try:
+            environment = await asyncio.to_thread(
+                tool_subprocess_env, _shell_env_overrides(execution_context, start_cwd)
+            )
             if (session_dir := registry.session_dir) is not None and execution_context is not None:
                 # Synchronous (about 0.1 ms), so a cancel cannot lose the returned fd and its lock.
                 record = tool_process_record.open_record(session_dir, execution_context.tool_call.id)
@@ -373,7 +374,7 @@ async def _bash(
                 "stdout": asyncio.subprocess.PIPE,
                 "stderr": asyncio.subprocess.PIPE,
                 "pass_fds": (write_fd,) if record is None else (write_fd, record.fd),
-                "env": _shell_environment(execution_context, start_cwd),
+                "env": environment,
                 "niceness": registry.command_niceness,
                 # Record the group before the command runs, so a crash at any later point leaves it findable.
                 "on_spawn": None if record is None else record.set_pgid,

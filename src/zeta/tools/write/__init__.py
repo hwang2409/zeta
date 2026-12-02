@@ -6,7 +6,6 @@ import hashlib
 import os
 from typing import NotRequired, TypedDict
 
-from ...core.approval import ApprovedPathAbsent, ApprovedPathExecution
 from ...protocol.types import StructuredToolResult
 from .._atomic_replace import (
     PublicationGuard,
@@ -113,17 +112,12 @@ async def _write(
             signal=abort_signal,
         )
 
-    approved = execution_context.approved_execution
-    if isinstance(approved, ApprovedPathExecution):
-        was_created = isinstance(approved.target_state, ApprovedPathAbsent)
-        path, encoded_content, digest = await write_target(was_created)
-    else:
-        try:
-            path, encoded_content, digest = await write_target(True)
-            was_created = True
-        except FileExistsError:
-            path, encoded_content, digest = await write_target(False)
-            was_created = False
+    try:
+        path, encoded_content, digest = await write_target(True)
+        was_created = True
+    except FileExistsError:
+        path, encoded_content, digest = await write_target(False)
+        was_created = False
 
     structured_content: WriteStructuredContent = {
         "path": path,

@@ -103,7 +103,14 @@ class StreamEventMixin:
         if event.type in render.BACKGROUND_EVENTS_RENDERED_IMMEDIATELY:
             rendered = self._presenter.render_event(event)
             if rendered is not None:
-                self._print_unit(rendered)
+                receipt_id = (
+                    event.data.get("notification_id")
+                    if event.type is StreamEventType.AGENT_NOTIFICATION
+                    else None
+                )
+                self._root_notices.publish(
+                    rendered, receipt_id=receipt_id if isinstance(receipt_id, str) else None
+                )
                 self._invalidate_background_prompt()
             return
         if event.type in {
