@@ -569,6 +569,7 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
         "memory",
         "model",
         "project",
+        "relay-authority",
         "retention",
         "status",
         "vim",
@@ -580,6 +581,7 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
     )
     assert registry.command_for("memory").serve.can_run_while_busy("")
     assert not registry.command_for("memory").serve.can_run_while_busy("undo")
+    assert not registry.command_for("relay-authority").serve.can_run_while_busy("off")
     assert not registry.command_for("plan").serve.can_run_while_busy("")
     assert not registry.command_for("plan").serve.can_run_while_busy("on")
     assert not registry.command_for("plan").serve.can_run_while_busy("write a plan")
@@ -1644,7 +1646,7 @@ async def test_session_settings_telemetry_is_negotiated_on_every_reply(
     if not negotiated:
         # no telemetry fields on the wire unless negotiated
         assert raw == [
-            '{"jsonrpc":"2.0","id":"get","result":{"model":"gpt-5.6-luna","approval_mode":"ask","plan_mode":false,"relay_authority":"information"}}\n',
+            '{"jsonrpc":"2.0","id":"get","result":{"model":"gpt-5.6-luna","approval_mode":"ask","relay_authority":"information","plan_mode":false}}\n',
             '{"jsonrpc":"2.0","id":"set","result":{"model":"gpt-5.6-luna","approval_mode":"ask"}}\n',
             '{"jsonrpc":"2.0","id":"observe","result":{"model":"gpt-5.6-luna","approval_mode":"ask","relay_authority":"information"}}\n',
         ]

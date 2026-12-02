@@ -1122,7 +1122,7 @@ def _register_builtins(
         safe(
             "relay-authority",
             _delegate("slash_relay_authority"),
-            "authorize or revoke relay requests for this session (on|off)",
+            "authorize or revoke relay requests for this session (on or off)",
             serve=ServeSlash(mutates=_has_args, runs_while_busy=_no_args),
             reason=native,
         )

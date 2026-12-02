@@ -3762,6 +3762,7 @@ The shared slash registry has this order and surface availability:
 | `name` | no | name the current session for the picker |
 | `project` | yes | show or initialize the current project |
 | `inbox` | yes | list this project's inbox |
+| `relay-authority` | yes | authorize or revoke relay requests for this session (on or off) |
 | `memory` | yes | show, retry, or undo automatic memory updates |
 | `repair-transcript` | yes | repair one corrupt transcript: `/repair-transcript <session> confirm` |
 | `theme` | no | list themes or switch the active theme |
