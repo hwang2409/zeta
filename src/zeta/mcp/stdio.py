@@ -246,17 +246,25 @@ class StdioMCPClient(MCPClient):
             raise MCPTransportError(f"Could not open MCP stderr log {log_path}: {exc}") from exc
 
     async def connect(self) -> None:
-        async with self._spawn_lock:
-            if self._close_task is not None:
-                raise MCPTransportError("MCP stdio server is closed")
-            if self._process is not None:
-                return
-            if self._invalidation is not None:
-                await asyncio.shield(self._invalidation.task)
+        # Close takes the spawn lock, so executor work runs before it is held.
+        env = await asyncio.to_thread(subprocess_env, self.config.env)
+        stderr_log = await self._open_stderr_log() if self._capture_stderr else None
+        try:
+            async with self._spawn_lock:
                 if self._close_task is not None:
                     raise MCPTransportError("MCP stdio server is closed")
-                self._invalidation = None
-            await self._spawn()
+                if self._process is not None:
+                    return
+                if self._invalidation is not None:
+                    await asyncio.shield(self._invalidation.task)
+                    if self._close_task is not None:
+                        raise MCPTransportError("MCP stdio server is closed")
+                    self._invalidation = None
+                log, stderr_log = stderr_log, None
+                await self._spawn(env, log)
+        finally:
+            if stderr_log is not None:
+                await stderr_log.close()
         try:
             result = await self._request("initialize", initialize_params())
             protocol_version = result.get("protocolVersion")
@@ -274,9 +282,11 @@ class StdioMCPClient(MCPClient):
             await self.close()
             raise
 
-    async def _spawn(self) -> None:
+    async def _spawn(
+        self, env: dict[str, str], stderr_log: RotatingStderrLog | None
+    ) -> None:
+        """Spawn with no executor work: close waits for this under the spawn lock."""
         self._reader_error = None
-        stderr_log = await self._open_stderr_log() if self._capture_stderr else None
         try:
             process, exited = await _create_process(
                 self.config.command,
@@ -284,7 +294,7 @@ class StdioMCPClient(MCPClient):
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE if stderr_log is not None else asyncio.subprocess.DEVNULL,
-                env=await asyncio.to_thread(subprocess_env, self.config.env),
+                env=env,
                 start_new_session=True,
             )
         except BaseException:
@@ -579,7 +589,6 @@ class StdioMCPClient(MCPClient):
         if retired.final_ids:
             retired.final_ids.difference_update(ids)
             if not retired.final_ids:
-                _close_stdout(retired.process)
                 _cancel_reader(retired.reader_task)
 
     def _settle_retirement(self, retired: _Invalidation) -> None:

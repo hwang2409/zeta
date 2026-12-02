@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import threading
 import weakref
@@ -16,6 +17,8 @@ from .registry import AccountError, AccountId
 if TYPE_CHECKING:
     from .store import AccountCredentials, AccountStore
 
+logger = logging.getLogger(__name__)
+
 
 def home_identity(fd: int) -> tuple[int, int]:
     info = os.fstat(fd)
@@ -23,7 +26,11 @@ def home_identity(fd: int) -> tuple[int, int]:
 
 
 class _RefreshTasks:
-    """Keep existing protected refreshes on their caller loop; drain by receipt."""
+    """Own refresh + durable publish per (store, loop, account) for one root; drain by receipt.
+
+    A task never crosses loops, waiters only observe it, and only the root's
+    final close (after freeze) joins it.
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -58,8 +65,9 @@ class _RefreshTasks:
             self._tasks[key] = task
 
         def done(finished: asyncio.Task[str]) -> None:
-            if not finished.cancelled():
-                finished.exception()
+            if not finished.cancelled() and (error := finished.exception()) is not None:
+                # The one log for this refresh; waiters only re-raise it to their callers.
+                logger.info("%s credential refresh failed: %r", account, error)
             with self._lock:
                 if self._tasks.get(key) is finished:
                     del self._tasks[key]
@@ -67,6 +75,21 @@ class _RefreshTasks:
 
         task.add_done_callback(done)
         return task
+
+    @staticmethod
+    async def observe(task: asyncio.Task[str], *, join: bool) -> str:
+        """Wait without cancelling the owned refresh; ``join`` holds a cancelled
+        waiter until the refresh ends because it runs on that waiter's client."""
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            while join and not task.done():
+                try:
+                    await asyncio.wait({task})
+                except asyncio.CancelledError:
+                    continue
+            raise
+        return task.result()
 
     def _settle(self, receipt: Future[None]) -> None:
         with self._lock:

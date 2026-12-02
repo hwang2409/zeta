@@ -27,16 +27,8 @@ _LOGGERS = (
     "zeta.server.session_controllers",
 )
 
-# a record born while close began aborts with its disposition as the durable reason,
-# which the store rejects; the reason fix lands on main first
-_REASON_FIX = pytest.mark.xfail(strict=True, reason="needs main abort-reason fix")
 _ROWS = [
-    pytest.param(
-        awaiter, settlement, loggers, False,
-        marks=_REASON_FIX if settlement == "settles" and awaiter in {
-            "publisher", "recovered_decide", "abort_gate",
-        } else (),
-    )
+    (awaiter, settlement, loggers, False)
     for awaiter in (
         "decide", "publisher", "end", "recovered_decide", "abort_gate", "write_failed", "terminate",
     )
@@ -212,14 +204,10 @@ async def _approval_session(tmp_path, call: ToolCall):
     return server, writer, server.controllers.attached().control._approvals, request_id
 
 
-# closing x settles is the table's abort_gate xfail row; publish behind it fails at the reason
 _GATE_ROWS = [
-    pytest.param(branch, outcome, marks=_REASON_FIX if branch == "closing" else ())
-    for branch, outcome in (
-        *((branch, outcome) for branch in ("live", "recovered")
-          for outcome in ("settles", "durable", "publish")),
-        ("closing", "publish"),
-    )
+    (branch, outcome)
+    for branch in ("live", "recovered", "closing")
+    for outcome in ("settles", "durable", "publish")
 ]
 
 

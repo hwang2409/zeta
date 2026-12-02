@@ -134,7 +134,8 @@ class AccountStore(_AccountRegistry):
         self.registry = self.home / "accounts.json"
         self.accounts = self.home / "accounts"
         self._expected_identity: tuple[int, int] | None = None
-        self._refreshes = refreshes if refreshes is not None else _RefreshTasks()
+        # Only a root's AccountHomes owns refresh tasks; a bare store refreshes in its caller.
+        self._refreshes = refreshes
 
     @contextmanager
     def _home(self) -> Iterator[int]:
@@ -869,10 +870,11 @@ class AccountCredentials:
         refresh: bool,
         existing: bool = False,
     ) -> str:
+        owner = self.store._refreshes
         lending = _refresh_client_borrow.get()
         refresh_borrow = lending[1] if not existing and lending and lending[0] is client else None
-        if refresh_borrow is not None and (task := self.store._refreshes.get(self.store, self.account)):
-            return await asyncio.shield(task)
+        if owner is not None and (task := owner.get(self.store, self.account)):
+            return await owner.observe(task, join=False)
         async with AsyncExitStack() as guard:
             await guard.enter_async_context(self._async_lock)
             if not existing and not await asyncio.to_thread(
@@ -897,16 +899,21 @@ class AccountCredentials:
             if not refresh and tokens.is_valid():
                 return tokens.access_token
 
-            if refresh_borrow is None:
+            if owner is None:
                 return await self._refresh_locked(home_fd, tokens, client)
 
             async def refresh_and_release() -> str:
-                async with refresh_borrow as refresh_client, guard.pop_all():
+                # Publish, then release the guards, then the client borrow.
+                async with AsyncExitStack() as borrow, guard.pop_all():
+                    refresh_client = (
+                        client if refresh_borrow is None
+                        else await borrow.enter_async_context(refresh_borrow)
+                    )
                     return await self._refresh_locked(home_fd, tokens, refresh_client)
 
             # Transfer the guards before caller cancellation can unwind this stack.
-            task = self.store._refreshes.start(self.store, self.account, refresh_and_release())
-            return await asyncio.shield(task)
+            task = owner.start(self.store, self.account, refresh_and_release())
+            return await owner.observe(task, join=refresh_borrow is None)
 
     async def refresh(
         self, refresh_token: str, client: httpx.AsyncClient
