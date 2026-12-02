@@ -362,13 +362,16 @@ def test_completion_summary_is_bounded(width: int) -> None:
 )
 def test_completion_stats_match_scrollback_and_agent_card(elapsed: float, expected_elapsed: str) -> None:
     payload = {
-        "description": "legacy worker",
+        "description": "worker",
         "status": "completed",
         "text": "done",
         "stats": {"elapsed": elapsed, "turns_used": 1},
     }
     scrollback = render_event(
-        StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=payload)
+        StreamEvent(
+            StreamEventType.AGENT_NOTIFICATION,
+            data={**payload, "background_owner": "background_macro"},
+        )
     )
     card = _render(
         StreamEvent(
@@ -389,13 +392,16 @@ def test_completion_stats_match_scrollback_and_agent_card(elapsed: float, expect
 @pytest.mark.parametrize("status", [1, None])
 def test_completion_with_malformed_status_is_unavailable_in_both_paths(status: object) -> None:
     payload = {
-        "description": "legacy worker",
+        "description": "worker",
         "status": status,
         "text": "done",
         "stats": {"elapsed": 1.0, "turns_used": 1},
     }
     scrollback = render_event(
-        StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=payload)
+        StreamEvent(
+            StreamEventType.AGENT_NOTIFICATION,
+            data={**payload, "background_owner": "background_macro"},
+        )
     )
     card = _render(
         StreamEvent(
@@ -413,13 +419,16 @@ def test_completion_with_malformed_status_is_unavailable_in_both_paths(status: o
 
 def test_completion_status_stat_conflict_fails_closed_in_both_paths() -> None:
     payload = {
-        "description": "legacy worker",
+        "description": "worker",
         "status": "completed",
         "text": "done",
         "stats": {"elapsed": 1.0, "turns_used": 1, "error": True, "canceled": False},
     }
     scrollback = render_event(
-        StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=payload)
+        StreamEvent(
+            StreamEventType.AGENT_NOTIFICATION,
+            data={**payload, "background_owner": "background_macro"},
+        )
     )
     card = _render(
         StreamEvent(
@@ -446,17 +455,13 @@ def test_completion_without_handle_uses_description(width: int) -> None:
             "description": "legacy worker",
             "status": "completed",
             "text": "done",
-            "summary": "legacy payload completed normally",
-            "verdict": "pass",
         },
     )
 
     output = _render(event, width)
 
-    assert "legacy worker" in output
-    assert "completed" in output
-    assert "verdict: pass" in output
-    assert "legacy payload completed normally" in output
+    assert "complete ← legacy worker · completed" in output
+    assert "done" in output
     assert "unavailable" not in output
 
 

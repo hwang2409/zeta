@@ -1705,16 +1705,70 @@ def test_task_safety_kill_renders_cause() -> None:
     assert cause in renderable_plain(rendered)
 
 
-def test_every_durable_notification_kind_has_non_error_rendering() -> None:
-    payloads = _notification_payloads()
+@pytest.mark.parametrize("kind", NOTIFICATION_KINDS)
+def test_every_durable_notification_kind_renders_without_payload_dump(kind: str) -> None:
+    _assert_readable_notification(_notification_payloads()[kind])
 
-    assert set(payloads) == set(NOTIFICATION_KINDS)
-    for kind in NOTIFICATION_KINDS:
-        event = StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=payloads[kind])
-        rendered = render_agent_notification(event)
-        assert rendered is not None, kind
-        assert rendered.style != theme.ERROR, kind
-        assert render_event(event) is not None, kind
+
+_COMPLETION = _notification_payloads()["agent_completion"]
+_COMPLETION_STATS = {
+    "elapsed": 609.074, "turns_used": 50, "tool_calls": 125,
+    "error": False, "canceled": False,
+}
+_QUESTION = {**_notification_payloads()["child_question"], "agent_description": "worker"}
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        pytest.param({**_COMPLETION, "stats": _COMPLETION_STATS}, "50 turns", id="normal"),
+        pytest.param({
+            **_COMPLETION, "stats": _COMPLETION_STATS, "display_only": True,
+            "report_status": "done", "summary": "checks passed", "verdict": "pass",
+            "head_sha": "a" * 40, "killed_task_ids": ["task-1"], "killed_task_count": 1,
+        }, "summary: checks passed", id="explicit-finish"),
+        pytest.param({
+            **_COMPLETION, "status": "canceled", "text": "background child canceled",
+            "stats": {**_COMPLETION_STATS, "canceled": True, "turns_used": 0},
+        }, "reason: background child canceled", id="canceled"),
+        pytest.param({
+            **_COMPLETION, "status": "turn_limit", "stats": _COMPLETION_STATS,
+            "handoff_path": "/sessions/root/agents/1/turn-limit-handoff.md",
+        }, "handoff: /sessions/root/agents/1/turn-limit-handoff.md", id="turn-limit"),
+        pytest.param({
+            **_COMPLETION, "background_owner": "background_macro", "stats": _COMPLETION_STATS,
+        }, "⏺ worker · completed", id="background-macro"),
+        pytest.param({
+            **_notification_payloads()["child_idle"],
+            "text": "child root:1 notes (no reply needed; it keeps working): PR opened",
+        }, "note ← worker :1 · running", id="child-note"),
+        pytest.param(_QUESTION, "continue?", id="question-without-options"),
+        pytest.param({**_QUESTION, "options": ["yes", "no"]}, "yes", id="question-with-options"),
+        pytest.param({
+            **_notification_payloads()["task_exited"], "output_tail": "ok",
+            "background_owner": "run_background", "background_phase": "natural_exit",
+            "log_path": "/tasks/task-1.log", "note": "all checks passed",
+        }, "all checks passed", id="background-task"),
+    ],
+)
+def test_observed_notification_shapes_render_readable_cards(
+    payload: dict[str, object], expected: str,
+) -> None:
+    assert expected in _assert_readable_notification(payload)
+
+
+def _assert_readable_notification(payload: dict[str, object]) -> str:
+    rendered = render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=payload))
+    assert rendered is not None
+    output = StringIO()
+    Console(file=output, width=120, color_system=None).print(rendered)
+    plain = output.getvalue()
+    assert plain.strip()
+    assert "notification unavailable" not in plain
+    for key in payload:
+        assert f'"{key}":' not in plain
+        assert f"'{key}':" not in plain
+    return plain
 
 
 def _tool_contract_events(name: str) -> tuple[StreamEvent, StreamEvent, StreamEvent]:
@@ -2105,6 +2159,7 @@ def test_agent_notification_renders_one_compact_receipt_line() -> None:
     event = StreamEvent(
         StreamEventType.AGENT_NOTIFICATION,
         data={
+            "background_owner": "background_macro",
             "description": "inspect repository",
             "status": "completed",
             "text": "full child result that belongs in the child transcript",
@@ -2125,6 +2180,7 @@ def _agent_notification_event() -> StreamEvent:
     return StreamEvent(
         StreamEventType.AGENT_NOTIFICATION,
         data={
+            "background_owner": "background_macro",
             "description": "inspect repository",
             "status": "completed",
             "text": "ignored",
@@ -2214,6 +2270,7 @@ def test_agent_notification_failures_show_bounded_reason(
     event = StreamEvent(
         StreamEventType.AGENT_NOTIFICATION,
         data={
+            "background_owner": "background_macro",
             "description": "inspect repository",
             "status": status,
             "text": "reason " + "x" * 200,
@@ -2237,6 +2294,7 @@ def test_agent_notification_name_stays_on_one_terminal_row() -> None:
     event = StreamEvent(
         StreamEventType.AGENT_NOTIFICATION,
         data={
+            "background_owner": "background_macro",
             "description": "inspect " + "repository " * 30,
             "status": "completed",
             "text": "ignored",
@@ -2269,6 +2327,7 @@ def test_agent_notification_strips_all_child_terminal_controls(control: str) -> 
         StreamEvent(
             StreamEventType.AGENT_NOTIFICATION,
             data={
+                "background_owner": "background_macro",
                 "description": f"inspect {control} repository",
                 "status": "error",
                 "text": f"reason {control} details",
@@ -2296,6 +2355,7 @@ def test_agent_notification_wide_name_reserves_status_and_stats() -> None:
         StreamEvent(
             StreamEventType.AGENT_NOTIFICATION,
             data={
+                "background_owner": "background_macro",
                 "description": "界" * 100,
                 "status": "completed",
                 "text": "ignored",
@@ -2326,6 +2386,7 @@ def test_agent_notification_elapsed_normalizes_after_rounding(
         StreamEvent(
             StreamEventType.AGENT_NOTIFICATION,
             data={
+                "background_owner": "background_macro",
                 "description": "inspect repository",
                 "status": "completed",
                 "text": "ignored",
@@ -2356,6 +2417,7 @@ def test_agent_notification_conflicting_state_fails_closed(
         StreamEvent(
             StreamEventType.AGENT_NOTIFICATION,
             data={
+                "background_owner": "background_macro",
                 "description": "inspect repository",
                 "status": status,
                 "text": "child reason",
@@ -2375,6 +2437,7 @@ def test_agent_notification_omits_missing_stats() -> None:
         StreamEvent(
             StreamEventType.AGENT_NOTIFICATION,
             data={
+                "background_owner": "background_macro",
                 "description": "inspect repository",
                 "status": "completed",
                 "text": "ignored",
