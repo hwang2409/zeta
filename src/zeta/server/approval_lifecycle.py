@@ -987,12 +987,12 @@ class ApprovalLifecycle:
             admitted = self._begin_cancel(key, reason)
         if admitted is None:
             return None
-        try:
-            return await asyncio.shield(admitted)
-        except Exception:  # noqa: BLE001
+        # a cancelled caller leaves the gate alone, as in _abort_outcome
+        if not await self._task_owner.join(admitted) and not admitted.cancelled():
             # the settlement that failed the gate is its one report; the core
             # falls back to the durable state
             return None
+        return admitted.result()
 
     async def _finish_external(self, record: ApprovalRecord) -> None:
         resolution = record.target.store.approval_resolution_now(
@@ -1309,7 +1309,13 @@ class ApprovalLifecycle:
     def _abort_start(self, key: ApprovalKey, token: int) -> asyncio.Task[object] | None:
         """Settle a start that cannot finish with an owned abort, which ends its record."""
         current = self._state.records.get(key)
-        if current is None or current.token != token or current.phase != "starting":
+        if (
+            current is None
+            or current.token != token
+            or current.phase != "starting"
+            # an external end already publishing ends the record itself
+            or current.publication_owner is not None
+        ):
             return None
         reason = _abort_reason(current.disposition)
         return self._install_abort(self._reserve_record(current, reason), reason)
