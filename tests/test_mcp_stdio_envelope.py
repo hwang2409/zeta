@@ -183,7 +183,7 @@ for line in sys.stdin:
             nonlocal deadline_waits, clock_offset
             deadline_waits += 1
             if deadline_waits <= 2:
-                await notification_seen.wait()
+                await asyncio.wait_for(notification_seen.wait(), 10)
                 clock_offset = 301.0
                 return
             await real_wait(deadline)
@@ -192,7 +192,7 @@ for line in sys.stdin:
     else:
 
         async def abort_calls_on_base() -> None:
-            await notification_seen.wait()
+            await asyncio.wait_for(notification_seen.wait(), 10)
             for signal in signals:
                 signal.abort()
 
@@ -204,18 +204,19 @@ for line in sys.stdin:
     expected = make_error_result("MCP tool deadline__echo exceeded the 300s deadline")
     if deadline_type is not None:
         mount._actors["deadline"]._deadline_clock = clock
+    client = mount._clients["deadline"]
     try:
-        mount._clients["deadline"].set_notification_sink(
-            lambda _method: notification_seen.set()
-        )
-        results = await asyncio.gather(
-            mount.call_tool("deadline", "echo", {"call": 1}, signals[0]),
-            mount.call_tool("deadline", "echo", {"call": 2}, signals[1]),
+        client.set_notification_sink(lambda _method: notification_seen.set())
+        results = await asyncio.wait_for(
+            asyncio.gather(
+                mount.call_tool("deadline", "echo", {"call": 1}, signals[0]),
+                mount.call_tool("deadline", "echo", {"call": 2}, signals[1]),
+            ),
+            10,
         )
         assert results == [expected, expected]
-        client = mount._clients["deadline"]
         assert client._invalidation is not None
-        await asyncio.shield(client._invalidation.task)
+        await asyncio.wait_for(asyncio.shield(client._invalidation.task), 10)
         clock_offset = 0.0
         follow_up = await mount.call_tool("deadline", "echo", {})
         assert follow_up["content"][0]["text"] == "ok"
@@ -224,7 +225,7 @@ for line in sys.stdin:
         assert kill_calls == 1
     finally:
         if abort_on_base is not None:
-            await abort_on_base
+            await asyncio.wait_for(abort_on_base, 10)
         await mount.close()
         await registry.close()
 
