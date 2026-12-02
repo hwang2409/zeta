@@ -32,7 +32,7 @@ from zeta.tools.computer.helper_client import (
 )
 from zeta.tools.computer.mac import MacBackend
 
-from .fixture import TASKS, grade_files
+from .fixture import TASKS, TEXTEDIT, Task, grade_files
 from .reset import Desktop, UnsafeDesktop
 
 NAME = re.compile(r"[a-z][a-z0-9_-]{0,47}")
@@ -46,6 +46,19 @@ REQUEST_CAP = 1024 * 1024
 RESULT_CAP = 1024 * 1024
 RETAIN_EXIT = 74
 teardown_unverified = False
+
+PUBLIC_EDIT_TASK_ID = 'vm-public-edit-proof'
+PUBLIC_EDIT_TASK = Task(TEXTEDIT, '', document='tide.txt',
+                        initial={'tide.txt': 'The tide is low.'}, expected={'tide.txt': 'The tide is high.'})
+_VM_FIXTURES = {'fill': TASKS['textedit-fill'], 'public-edit': PUBLIC_EDIT_TASK}
+
+
+def _fixture_selector(task):
+    for selector, fixture in _VM_FIXTURES.items():
+        if task is fixture:
+            return selector
+    raise UnsafeDesktop('unsupported VM TextEdit fixture')
+
 
 # macOS ships Perl without requiring guest developer tools. A directory handle plus
 # fchdir keeps each fixed relative lookup anchored, without following directory links.
@@ -423,7 +436,9 @@ def _storage_work(op, *args):
         path.replace(args[1])
         return
     if op == 'grade':
-        print(json.dumps(grade_files(path, TASKS['textedit-fill'])))
+        if len(args) != 2 or args[1] not in _VM_FIXTURES:
+            raise ValueError('unsupported VM TextEdit fixture selector')
+        print(json.dumps(grade_files(path, _VM_FIXTURES[args[1]])))
         return
     if op == 'seed':
         sys.stdout.buffer.write(_file(path, FILE_CAP)[0])
@@ -498,10 +513,11 @@ async def write_vm_result(path, payload, trial_deadline):
     await _publish(path, (json.dumps(payload, indent=2, allow_nan=False) + '\n').encode(), deadline, kind='result')
 
 
-async def grade_vm_files(folder, deadline):
+async def grade_vm_files(folder, task, deadline):
+    selector = _fixture_selector(task)
     async with asyncio.timeout_at(deadline):
         await check_live(deadline)
-        raw = await _storage('grade', folder, limit=4096)
+        raw = await _storage('grade', folder, selector, limit=4096)
         await check_live(deadline)
         return json.loads(raw)
 
@@ -579,18 +595,18 @@ class VmTextEdit:
         print(json.dumps({'event': 'vm_helper_proof', **proof}), flush=True)
 
     async def stage(self, folder, task):
-        if task is not TASKS['textedit-fill']:
-            raise UnsafeDesktop('VM stage only supports textedit-fill')
+        _fixture_selector(task)
         initial = await _storage('seed', folder / 'tide.txt', limit=FILE_CAP)
-        if initial != b'':
-            raise UnsafeDesktop('VM TextEdit seed must be blank')
+        if initial != task.initial['tide.txt'].encode('utf-8'):
+            raise UnsafeDesktop('unexpected VM TextEdit seed bytes')
         self.staged = True
         await self._ssh('stage', initial)
         return self.fixture
 
     async def pull(self, folder, task):
-        if task is not TASKS['textedit-fill'] or not self.staged:
-            raise UnsafeDesktop('VM pull requires staged textedit-fill')
+        _fixture_selector(task)
+        if not self.staged:
+            raise UnsafeDesktop('VM pull requires a staged TextEdit fixture')
         raw = await self._ssh('pull')
         try:
             frame = json.loads(raw)
