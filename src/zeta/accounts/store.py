@@ -35,6 +35,7 @@ from ..core.session_files import (
     read_session_file,
     require_off_loop_lock,
 )
+from ..core.thread_call import run_must_complete_thread_call
 from ..oauth import (
     ACCOUNT_LOCK_TURN_WAIT_SECONDS,
     OAUTH_REFRESH_TIMEOUT_SECONDS,
@@ -899,19 +900,18 @@ class AccountCredentials:
                 self.store.contains, self.account, timeout=timeout
             ):
                 async with self._async_guard(registry=True, timeout=timeout) as home_fd:
-                    tokens = self.store._recover_account(home_fd, self.account)
-                    if tokens is None:
-                        tokens = self._driver.bootstrap()
-                        if tokens is None:
-                            raise self.login_required_error()
-                        self._publish(home_fd, tokens)
+                    tokens = await run_must_complete_thread_call(
+                        lambda: self._bootstrap_locked(home_fd)
+                    )
                     if not refresh and tokens.is_valid():
                         return tokens.access_token
                 refresh = True  # Preserve the bootstrap path's refresh after reacquiring.
             home_fd = await guard.enter_async_context(
                 self._async_guard(registry=False, timeout=timeout)
             )
-            tokens = _read_account_tokens(home_fd, self.account)
+            tokens = await run_must_complete_thread_call(
+                lambda: _read_account_tokens(home_fd, self.account)
+            )
             if tokens is None:
                 raise self.login_required_error()
             if not refresh and tokens.is_valid():
@@ -942,6 +942,15 @@ class AccountCredentials:
         except (AccountError, OSError):
             return None
 
+    def _bootstrap_locked(self, home_fd: int) -> OAuthTokens:
+        tokens = self.store._recover_account(home_fd, self.account)
+        if tokens is None:
+            tokens = self._driver.bootstrap()
+            if tokens is None:
+                raise self.login_required_error()
+            self._publish(home_fd, tokens)
+        return tokens
+
     async def refresh(
         self, refresh_token: str, client: httpx.AsyncClient
     ) -> OAuthTokens:
@@ -967,7 +976,7 @@ class AccountCredentials:
                 f"{self.provider_label} OAuth token refresh stalled",
                 retryable=outcome is OAuthRefreshFailure.TRANSIENT,
             ) from exc
-        self._write(home_fd, refreshed)
+        await run_must_complete_thread_call(lambda: self._write(home_fd, refreshed))
         return refreshed.access_token
 
     def _write(self, home_fd: int, tokens: OAuthTokens) -> None:
