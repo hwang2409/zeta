@@ -78,14 +78,16 @@ async def test_relay_transport_error_does_not_expose_authorization(tmp_path):
     bridge = _bridge(tmp_path, transport=transport)
     try:
         async with _register(tmp_path, lambda: bridge) as registry:
+            before = await registry.execute(ToolCall("before", "relay", {"action": "status"}))
             result = await registry.execute(ToolCall("call", "relay", {"action": "join", "name": "runner"}))
-            status = await registry.execute(ToolCall("status", "relay", {"action": "status"}))
+            status = await registry.execute(ToolCall("after", "relay", {"action": "status"}))
     finally:
         await bridge.aclose()
     assert result["isError"] is True
     assert result["content"][0]["text"] == "cannot reach the relay; try again later"
+    assert status == before, "a failed join must not change the public status while off"
     assert status["structuredContent"] == {
-        "state": "off", "address": None, "last_error": "relay join did not succeed",
+        "state": "off", "address": None, "text": "relay is off; join an address to become reachable",
     }
     assert bearer not in repr((result, status))
     assert "Authorization" not in repr((result, status))

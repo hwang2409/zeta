@@ -28,11 +28,13 @@ _ERRORS = {
     "invalid_request": "the relay rejected the request; check the fields",
     "request_too_large": "the relay request is too large",
 }
-_STATUS_ERRORS = {
-    "off": "relay join did not succeed",
-    "live": "relay renewal failed",
+_STATUS_TEXT = {
+    "off": "relay is off; join an address to become reachable",
+    "joining": "relay is joining",
+    "live": "relay is joined and reachable",
     "reconnecting": "relay is reconnecting",
     "revoked": _REVOKED,
+    "closed": "relay is closed",
 }
 
 
@@ -66,9 +68,8 @@ async def _run(bridge: RelayBridge, action: str, fields: dict[str, Any]) -> dict
         page = await bridge.addresses(**fields)
         return {"addresses": list(page.items), "next_cursor": page.next_cursor}
     status = bridge.status()
-    if status["last_error"] is not None:
-        status["last_error"] = _STATUS_ERRORS.get(status["state"], "relay operation failed")
-    return status
+    state = status["state"]
+    return {"state": state, "address": status["address"], "text": _STATUS_TEXT[state]}
 
 
 async def _relay(

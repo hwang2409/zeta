@@ -2155,7 +2155,9 @@ Relay status changes use the existing `sub_agent_receipt` event. Their `data`
 has `kind: "harness_notice"`, `notification_id` (the transcript entry ID),
 and `text`. History shows the same notice as a harness-authored system
 message. The top-level project session's `relay` tool uses the ordinary
-`tool_start` and `tool_end` events with no relay-specific fields.
+`tool_start` and `tool_end` events with no relay-specific event fields. The
+`status` tool result contains `state`, `address` (or null), and `text`, a fixed
+message for that state. Failed calls report their errors in their own results.
 
 When project association cannot acquire the project registry lock during
 session setup, the server sends one live `project_registry_busy` notification
