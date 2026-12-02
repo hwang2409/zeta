@@ -45,6 +45,24 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - uses: ./.github/workflows/pytest
         if: matrix.os == 'macos-latest'
+      - name: Start fresh zeta on old home
+        id: fresh-old-home
+        if: ${{ matrix.os == 'macos-latest' && !cancelled() }}
+        run: python scripts/smoke_old_home.py
+      - name: Compare stored-format predecessor
+        id: storage-format
+        if: ${{ matrix.os == 'macos-latest' && !cancelled() && steps.fresh-old-home.outcome == 'success' }}
+        run: uv run --frozen python scripts/storage_format_compatibility.py --output-dir storage-format-artifacts
+      - name: Archive stored-format selection and probes
+        if: ${{ matrix.os == 'macos-latest' && !cancelled() && steps.storage-format.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: storage-format-macos-latest-${{ github.sha }}
+          path: |
+            storage-format-artifacts/storage-format-predecessor-sha
+            storage-format-artifacts/storage-format-predecessor.json
+            storage-format-artifacts/storage-format-candidate.json
+            storage-format-artifacts/uv.lock
 
   lint:
     name: ruff
@@ -108,7 +126,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
