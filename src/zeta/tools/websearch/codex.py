@@ -12,12 +12,12 @@ from typing import Any
 import httpx
 
 from ...accounts import AccountCredentials, AccountId, AccountStore
-from ...accounts.store import credential_wait_timeout_seconds
+from ...accounts.home import AccountHome
+from ...accounts.store import credential_wait_timeout_seconds, refresh_client_borrow
 from ...codex import (
     CODEX_API_URL,
     DEFAULT_CODEX_MODEL,
     CodexBackendError,
-    CodexCredentialDriver,
     CodexHTTPError,
     CodexStreamError,
 )
@@ -172,54 +172,23 @@ def _source_values(event: dict[str, Any]) -> list[dict[str, Any]]:
     return values
 
 
-async def _acquire_token(store: AccountCredentials, timeout: httpx.Timeout) -> str:
-    """Acquire and persist credentials in a task that is safe from caller cancellation."""
-
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        return await store.access_token(
-            client, lock_timeout=credential_wait_timeout_seconds()
-        )
-
-
-_credential_tasks: dict[Path, asyncio.Task[str]] = {}
-
-
-def _credential_task_done(path: Path, task: asyncio.Task[str]) -> None:
-    if _credential_tasks.get(path) is task:
-        del _credential_tasks[path]
-    if not task.cancelled():
-        task.exception()
-
-
-def _start_credential_task(
-    store: AccountCredentials, timeout: httpx.Timeout
-) -> asyncio.Task[str]:
-    path = store.path.expanduser().resolve()
-    if task := _credential_tasks.get(path):
-        return task
-    task = asyncio.create_task(_acquire_token(store, timeout))
-    _credential_tasks[path] = task
-    task.add_done_callback(lambda completed: _credential_task_done(path, completed))
-    return task
-
-
 async def search(
     query: str,
     abort_signal: AbortSignal,
     *,
     account: AccountId | None = None,
     home: Path | None = None,
+    account_runtime: AccountHome | None = None,
     web_clients: SessionWebClients | None = None,
 ) -> CodexSearchResult:
-    registry = AccountStore(account_home(home))
-    selected = account or await asyncio.to_thread(registry.resolve_account, "codex")
+    if account_runtime is None:
+        account_runtime = AccountHome(AccountStore(account_home(home)))
+    store = await asyncio.to_thread(account_runtime.credentials, "codex", account)
     owns_web_clients = web_clients is None
     if web_clients is None:
         web_clients = SessionWebClients()
     try:
-        return await _search_with_account(
-            query, abort_signal, selected, registry, web_clients
-        )
+        return await _search_with_account(query, abort_signal, store, web_clients)
     finally:
         if owns_web_clients:
             await web_clients.close()
@@ -228,21 +197,19 @@ async def search(
 async def _search_with_account(
     query: str,
     abort_signal: AbortSignal,
-    account: AccountId,
-    registry: AccountStore,
+    store: AccountCredentials,
     web_clients: SessionWebClients,
 ) -> CodexSearchResult:
-    store = AccountCredentials(
-        registry,
-        account,
-        CodexCredentialDriver(),
-    )
     timeout = httpx.Timeout(CODEX_SEARCH_TIMEOUT)
     try:
         async with asyncio.timeout(CODEX_SEARCH_DEADLINE):
-            # A deadline or caller cancellation stops this search, but shield lets a
-            # rotating OAuth refresh finish and persist its replacement token.
-            token = await asyncio.shield(_start_credential_task(store, timeout))
+            # A deadline or caller cancellation stops this search; the account home owns
+            # any OAuth refresh, on its own client borrow, until the rotated token is saved.
+            async with web_clients.codex(timeout) as client:
+                with refresh_client_borrow(client, web_clients.codex(timeout)):
+                    token = await store.access_token(
+                        client, lock_timeout=credential_wait_timeout_seconds()
+                    )
             headers = store.auth_headers(token)
             payload = {
                 "model": CODEX_SEARCH_MODEL,

@@ -526,12 +526,10 @@ async def test_codex_deadline_covers_credential_acquisition(monkeypatch, registr
     clock = _manual_timeout(monkeypatch)
     acquisition_started = asyncio.Event()
     release_acquisition = asyncio.Event()
-    acquisition_finished = asyncio.Event()
 
     async def blocked_access_token(_store, _client, **_kwargs):
         acquisition_started.set()
         await await_or_fail(release_acquisition.wait(), what="acquisition release")
-        acquisition_finished.set()
         return "test-token"
 
     monkeypatch.setattr(codex.AccountCredentials, "access_token", blocked_access_token)
@@ -547,7 +545,6 @@ async def test_codex_deadline_covers_credential_acquisition(monkeypatch, registr
         result = await asyncio.wait_for(search, timeout=10)
     finally:
         release_acquisition.set()
-        await asyncio.wait_for(acquisition_finished.wait(), timeout=10)
 
     assert result["structuredContent"]["backend"] == "duckduckgo"
     assert calls == ["zeta"]
@@ -555,162 +552,29 @@ async def test_codex_deadline_covers_credential_acquisition(monkeypatch, registr
 
 
 @pytest.mark.asyncio
-async def test_concurrent_searches_share_one_credential_acquisition(
-    monkeypatch, registry
-):
-    install_codex_transport(monkeypatch)
-    acquisition_calls = 0
-    active_acquisitions = 0
-    release_acquisition = asyncio.Event()
-    acquisitions_finished = asyncio.Event()
-
-    async def slow_access_token(_store, _client, **_kwargs):
-        nonlocal acquisition_calls, active_acquisitions
-        acquisition_calls += 1
-        active_acquisitions += 1
-        try:
-            await await_or_fail(release_acquisition.wait(), what="acquisition release")
-            return "test-token"
-        finally:
-            active_acquisitions -= 1
-            if active_acquisitions == 0:
-                acquisitions_finished.set()
-
-    monkeypatch.setattr(codex.AccountCredentials, "access_token", slow_access_token)
-    monkeypatch.setattr(codex, "CODEX_SEARCH_DEADLINE", 0.01)
-    ddg_calls = install_ddg_result(monkeypatch)
-
-    try:
-        searches = [execute(registry) for _ in range(8)]
-        results = await await_or_fail(asyncio.gather(*searches), what="concurrent searches")
-
-        assert all(
-            result["structuredContent"]["backend"] == "duckduckgo"
-            for result in results
-        )
-        assert len(ddg_calls) == 8
-        assert acquisition_calls == 1
-        assert active_acquisitions == 1
-    finally:
-        release_acquisition.set()
-        await asyncio.wait_for(acquisitions_finished.wait(), timeout=0.2)
-
-
-@pytest.mark.asyncio
-async def test_inflight_acquisition_cleared_after_completion(monkeypatch, registry):
-    install_codex_transport(
-        monkeypatch,
-        body=sse(
-            {"type": "response.output_text.delta", "delta": "answer"},
-            {"type": "response.completed"},
-        ),
-    )
-    acquisition_calls = 0
-    release_first = asyncio.Event()
-    first_finished = asyncio.Event()
-
-    async def access_token(_store, _client, **_kwargs):
-        nonlocal acquisition_calls
-        acquisition_calls += 1
-        if acquisition_calls == 1:
-            await await_or_fail(release_first.wait(), what="first token release")
-            first_finished.set()
-        return "test-token"
-
-    monkeypatch.setattr(codex.AccountCredentials, "access_token", access_token)
-    monkeypatch.setattr(codex, "CODEX_SEARCH_DEADLINE", 0.001)
-    install_ddg_result(monkeypatch)
-
-    first = await execute(registry)
-    assert first["structuredContent"]["backend"] == "duckduckgo"
-    release_first.set()
-    await asyncio.wait_for(first_finished.wait(), timeout=0.2)
-    await asyncio.sleep(0)
-
-    monkeypatch.setattr(codex, "CODEX_SEARCH_DEADLINE", 0.2)
-    second = await execute(registry)
-
-    assert second["structuredContent"]["backend"] == "codex"
-    assert acquisition_calls == 2
-
-
-@pytest.mark.asyncio
-async def test_codex_deadline_does_not_cancel_token_refresh(monkeypatch, registry):
-    install_codex_transport(monkeypatch)
-    clock = _manual_timeout(monkeypatch)
-    refresh_started = asyncio.Event()
-    allow_refresh_to_finish = asyncio.Event()
-    refresh_persisted = asyncio.Event()
-    refresh_cancelled = False
-
-    async def blocked_access_token(_store, _client, **_kwargs):
-        nonlocal refresh_cancelled
-        refresh_started.set()
-        try:
-            await await_or_fail(allow_refresh_to_finish.wait(), what="refresh release")
-            refresh_persisted.set()
-            return "test-token"
-        except asyncio.CancelledError:
-            refresh_cancelled = True
-            raise
-
-    monkeypatch.setattr(codex.AccountCredentials, "access_token", blocked_access_token)
-    install_ddg_result(monkeypatch)
-    search = asyncio.create_task(execute(registry))
-
-    try:
-        await asyncio.wait_for(refresh_started.wait(), timeout=10)
-        await clock.advance(9.999)
-        assert not search.done()
-        assert not refresh_cancelled
-        await clock.advance(0.001)
-        result = await asyncio.wait_for(search, timeout=10)
-
-        assert result["structuredContent"]["backend"] == "duckduckgo"
-        assert "timed out" in result["structuredContent"]["codex_failure"]
-        assert not refresh_cancelled
-    finally:
-        allow_refresh_to_finish.set()
-        await asyncio.wait_for(refresh_persisted.wait(), timeout=10)
-    assert not refresh_cancelled
-
-
-@pytest.mark.asyncio
 async def test_codex_user_abort_during_credential_acquisition_no_fallback(
     monkeypatch, registry
 ):
     install_codex_transport(monkeypatch)
-    refresh_started = asyncio.Event()
-    allow_refresh_to_finish = asyncio.Event()
-    refresh_persisted = asyncio.Event()
-    refresh_cancelled = False
+    acquisition_started = asyncio.Event()
 
     async def slow_access_token(_store, _client, **_kwargs):
-        nonlocal refresh_cancelled
-        refresh_started.set()
-        try:
-            await await_or_fail(allow_refresh_to_finish.wait(), what="refresh release")
-            refresh_persisted.set()
-            return "test-token"
-        except asyncio.CancelledError:
-            refresh_cancelled = True
-            raise
+        acquisition_started.set()
+        await await_or_fail(asyncio.Event().wait(), what="acquisition release")
+        return "test-token"
 
     monkeypatch.setattr(codex.AccountCredentials, "access_token", slow_access_token)
     calls = install_ddg_result(monkeypatch)
     task = asyncio.create_task(
         websearch._websearch(registry, {"query": "zeta"}, AbortSignal())
     )
-    await asyncio.wait_for(refresh_started.wait(), timeout=10)
+    await asyncio.wait_for(acquisition_started.wait(), timeout=10)
 
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await await_or_fail(task, what="credential task")
-    allow_refresh_to_finish.set()
-    await asyncio.wait_for(refresh_persisted.wait(), timeout=10)
 
     assert calls == []
-    assert not refresh_cancelled
 
 
 @pytest.mark.asyncio

@@ -43,7 +43,7 @@ from zeta.protocol.types import (
 from zeta.providers.anthropic_errors import http_error
 from zeta.providers.completion import owned_completion
 from zeta.runtime.loop import AgentLoop
-from zeta.server.control import NotificationPresentation, ServeControl
+from zeta.server.control import ServeControl
 from zeta.skills import SkillCatalog
 from zeta.storage_format import advance
 from zeta.tui.render import render_event
@@ -191,9 +191,6 @@ class HeldTree:
 
 async def _serve_frames(event: StreamEvent) -> list[tuple[str, dict[str, object]]]:
     control = object.__new__(ServeControl)
-    control.server = SimpleNamespace(
-        notification_presentations=NotificationPresentation(),
-    )
     control.runtime = SimpleNamespace(state=None)
     control._protocol_version = lambda: "1.2"
     frames: list[tuple[str, dict[str, object]]] = []

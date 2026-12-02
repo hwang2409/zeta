@@ -26,6 +26,7 @@ from ..storage_format import (
     feature_enabled,
     writer_epoch,
 )
+from .relay import add_relay_parser
 from .retention import create_tui_app
 
 if TYPE_CHECKING:
@@ -383,7 +384,9 @@ def build_parser() -> argparse.ArgumentParser:
     serve_parser = commands.add_parser(
         "serve", help="serve zeta to a local controller and observers"
     )
-    serve_parser.add_argument("--socket", dest="socket_path", help="Unix socket path")
+    serve_parser.add_argument(
+        "--socket", dest="socket_path", help="Unix socket path protected by a private owner-only directory"
+    )
     serve_parser.add_argument(
         "--port", type=int,
         help="listen on localhost TCP instead of a Unix socket; token in $ZETA_HOME/run/serve.tcp.<port>.json",
@@ -459,6 +462,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="run trusted global command hooks in restricted served sessions",
     )
     add_remote_parser(commands)
+    add_relay_parser(commands)
     storage_format_parser = commands.add_parser(
         "storage-format", help="manage the home stored-format gate"
     )
@@ -1089,7 +1093,7 @@ async def _run_tui(app: object, args: argparse.Namespace) -> tuple[bool, bool]:
         fork_args.continue_session = False
         fork_args.prompt = None
         fork_args.no_session = False
-        return create_app(fork_args)
+        return create_app(fork_args, account_homes=app._account_homes)
 
     async def build_fork(fork_id: str) -> object:
         return await asyncio.to_thread(_build_fork, fork_id)
@@ -1102,6 +1106,8 @@ def _main(argv: list[str] | None = None) -> int:
     entrypoint = sys.argv[0]
     parser = build_parser()
     args = parser.parse_args(original_argv)
+    if args.command == "relay":
+        return args.relay_handler(args)
     if args.command == "__remote_bridge":
         from ..remote.bridge import run as run_remote_bridge
 

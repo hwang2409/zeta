@@ -760,7 +760,8 @@ async def test_untrusted_cloned_project_never_creates_subprocess(tmp_path, monke
         spawned.append((args, kwargs))
         raise AssertionError("untrusted server spawned")
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", spy)
+    # test-contract: seam every stdio MCP spawn goes through _create_process.
+    monkeypatch.setattr("zeta.mcp.stdio._create_process", spy)
     (tmp_path / "registry").mkdir()
     registry = ToolRegistry(
         tmp_path / "registry",

@@ -43,6 +43,7 @@ class _OutputFrame:
     replay_stream_id: str | None = None
     replay_scope: ReplayScopeId | None = None
     replay_size: int = 0
+    receipt: tuple[str, str] | None = None
 
 
 class ReplayOutput:
@@ -419,6 +420,7 @@ class ReplayOutput:
         *,
         scope: ReplayScopeId | None = None,
         replay_row: rows.RowFacts | None = None,
+        receipt: tuple[str, str] | None = None,
     ) -> bool:
         """Admit one frame to a replay stream; False when the caller sends it plainly."""
         if "session_replay_seq" not in state.features or session_id is None:
@@ -474,6 +476,7 @@ class ReplayOutput:
             prepared,
             len(frame),
             covers,
+            receipt=receipt,
         )
         if published is None:
             self.replay.release(scope, len(frame))
@@ -491,6 +494,7 @@ class ReplayOutput:
                 replay_stream_id=published.stream_id,
                 replay_scope=published.scope,
                 replay_size=published.size,
+                receipt=receipt,
             ),
         )
         return True
@@ -541,6 +545,7 @@ class ReplayOutput:
                     replay_stream_id=stream_id,
                     replay_scope=self.replay.scope_for(connection),
                     replay_size=frame_state.size,
+                    receipt=frame_state.receipt,
                 )
             )
         if not self._fits(
