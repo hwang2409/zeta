@@ -285,6 +285,7 @@ SUPPORTED_PROTOCOL_VERSIONS = ("1.0", "1.1", PROTOCOL_VERSION)
 _LEGACY_FEATURES = (
     "mcp_action_revision_v1",
     "otel",
+    "openai_model_metadata",
     "session_cwd",
     "new_session_settings",
     "user_message_event",

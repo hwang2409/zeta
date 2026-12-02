@@ -2,7 +2,16 @@
 
 from __future__ import annotations
 
-from ...models.catalog import PROVIDER_MODELS, known_model_names
+from dataclasses import asdict
+
+from ...config.settings import load_settings
+from ...models.catalog import (
+    PROVIDER_MODELS,
+    OpenAIModelMetadata,
+    OpenAIModelName,
+    known_model_names,
+)
+from ...providers.openai_catalog import refresh_openai_catalog
 from ..runtime import ServerRuntime
 
 
@@ -14,8 +23,18 @@ def telemetry(client) -> dict | None:
     return {"enabled": status.enabled, "state": status.state, "reason": status.reason}
 
 
+def _metadata(model: str, metadata: OpenAIModelMetadata) -> dict:
+    return {
+        **asdict(metadata),
+        "profile": OpenAIModelName.parse(model).profile,
+        "context_window": metadata.window,
+        "warning": metadata.warning,
+    }
+
+
 def settings(
-    runtime: ServerRuntime, *, include_plan_mode: bool = False, telemetry: dict | None = None
+    runtime: ServerRuntime, *, include_plan_mode: bool = False, telemetry: dict | None = None,
+    include_openai_metadata: bool = False,
 ) -> dict:
     result = {"model": runtime.model, "approval_mode": runtime.policy.default.value}
     if telemetry is not None:
@@ -24,11 +43,13 @@ def settings(
         result["plan_mode"] = (
             runtime.loop.plan_mode if runtime.loop is not None else False
         )
+    if include_openai_metadata and runtime.provider == "openai" and runtime.model and runtime.loop:
+        result["model_metadata"] = _metadata(runtime.model, runtime.loop.openai_metadata or OpenAIModelMetadata())
     return result
 
 
-def catalog(runtime: ServerRuntime) -> dict:
-    return {
+def catalog(runtime: ServerRuntime, *, include_openai_metadata: bool = False) -> dict:
+    result = {
         "models": known_model_names(),
         "providers": {
             model: provider
@@ -39,3 +60,10 @@ def catalog(runtime: ServerRuntime) -> dict:
             )
         },
     }
+    if include_openai_metadata:
+        endpoints = load_settings(home=runtime.home).settings.openai_endpoints
+        metadata = refresh_openai_catalog(runtime.home, endpoints)
+        result["models"] = sorted(set(result["models"]) | metadata.keys())
+        result["providers"].update(dict.fromkeys(metadata, "openai"))
+        result["model_metadata"] = {model: _metadata(model, data) for model, data in metadata.items()}
+    return result

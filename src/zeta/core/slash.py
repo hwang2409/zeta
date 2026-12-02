@@ -13,6 +13,7 @@ from typing import Protocol
 
 from ..mcp.prompt_commands import SlashPromptError
 from ..model_input import ModelInputEnvelope
+from ..models.catalog import openai_model_metadata
 from ..protocol.types import (
     Message,
     MessageOrigin,
@@ -267,6 +268,8 @@ Keep the file concise. Record useful commands, an architecture map, and project 
 def context_window(provider: str, model: str) -> int | None:
     """Return a model's published context window, or None when unknown."""
 
+    if provider == "openai":
+        return openai_model_metadata(model).window
     return MODEL_CONTEXT_WINDOWS.get(provider, {}).get(model)
 
 
@@ -285,7 +288,7 @@ def effective_budget_for_model(provider: str, model: str, budget: int) -> int:
     """Return the one budget used by persistence, compaction, and transport."""
 
     window = context_window(provider, model)
-    if provider == "ollama" and window is not None:
+    if provider in {"ollama", "openai"} and window is not None:
         return min(budget, window)
     return budget
 
@@ -296,6 +299,8 @@ def resolve_session_budget(
     provider: str,
     model: str,
     override: int | None,
+    *,
+    openai_window: int | None = None,
 ) -> tuple[int, bool]:
     """Choose a session's effective budget and whether the choice is pinned.
 
@@ -309,7 +314,9 @@ def resolve_session_budget(
     elif stored_pin:
         budget, pinned = stored_budget, True
     else:
-        budget, pinned = budget_for_model(provider, model), False
+        budget, pinned = openai_window or budget_for_model(provider, model), False
+    if openai_window is not None:
+        return min(budget, openai_window), pinned
     return effective_budget_for_model(provider, model, budget), pinned
 
 

@@ -402,7 +402,8 @@ async def session_settings(client, request_id, params, controller):
         return await client.connections.read_settings(client, params, controller)
     validation.active(controller.runtime, params)
     return settings.settings(
-        controller.runtime, include_plan_mode=True, telemetry=settings.telemetry(client)
+        controller.runtime, include_plan_mode=True, telemetry=settings.telemetry(client),
+        include_openai_metadata="openai_model_metadata" in client.features,
     )
 
 
@@ -412,7 +413,10 @@ async def set_settings(client, request_id, params, controller):
     mode = validation.required_string(params, "approval_mode")
     model_selection.validate(model, mode)
     await model_selection.apply_rpc(runtime, model, mode)
-    return settings.settings(runtime, telemetry=settings.telemetry(client))
+    return settings.settings(
+        runtime, telemetry=settings.telemetry(client),
+        include_openai_metadata="openai_model_metadata" in client.features,
+    )
 
 
 async def set_compaction(client, request_id, params, controller):

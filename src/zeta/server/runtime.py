@@ -34,7 +34,6 @@ from ..core.session import (
 from ..core.slash import (
     UsageTracker,
     effective_budget_for_model,
-    resolve_session_budget,
 )
 from ..models.catalog import REMOVED_PROVIDER_ERROR
 from ..project_context.projection import compose_with_stable_projection
@@ -49,6 +48,7 @@ from ..protocol.types import (
 )
 from ..providers.completion import owned_completion
 from ..runtime import RuntimeComposition, compose_runtime
+from ..runtime.backend_state import prepare_session_budget
 from ..runtime.cleanup import close_session
 from ..runtime.loop import AgentLoop
 from ..runtime.project_registry_state import load_project_registry
@@ -275,14 +275,12 @@ class ServerRuntime:
         if token_budget is None:
             stored_budget = self.metadata.compaction_budget if self._state else 0
             stored_pin = self.metadata.budget_pinned if self._state else False
-            token_budget, _ = resolve_session_budget(
-                stored_budget,
-                stored_pin,
-                provider,
-                model,
-                config.token_budget,
+            token_budget, _, _ = prepare_session_budget(
+                self.home, config.openai_endpoints, provider, model,
+                stored_budget=stored_budget, stored_pin=stored_pin, override=config.token_budget,
             )
-        token_budget = effective_budget_for_model(provider, model, token_budget)
+        elif provider != "openai":
+            token_budget = effective_budget_for_model(provider, model, token_budget)
         credential_kwargs: dict[str, object] = {}
         if account is not None:
             credential_kwargs["account"] = account

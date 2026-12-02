@@ -1156,8 +1156,12 @@ class ConnectionRegistry(ReplayOutput):
 
     async def read_catalog(self, connection: Any, controller: SessionUse) -> object:
         runtime = controller.runtime
+        include_metadata = "openai_model_metadata" in connection.features
         return await self.run_read(
-            connection, lambda: settings.catalog(runtime), controller, fence=False
+            connection,
+            lambda: settings.catalog(runtime, include_openai_metadata=include_metadata),
+            controller,
+            fence=False,
         )
 
     async def read_settings(
@@ -1166,8 +1170,12 @@ class ConnectionRegistry(ReplayOutput):
         runtime = controller.runtime
         validation.active(runtime, params)
         telemetry = settings.telemetry(connection)
+        include_metadata = "openai_model_metadata" in connection.features
         return await self.run_read(
-            connection, lambda: settings.settings(runtime, telemetry=telemetry), controller, fence=False
+            connection,
+            lambda: settings.settings(runtime, telemetry=telemetry, include_openai_metadata=include_metadata),
+            controller,
+            fence=False
         )
 
     async def read_child_run_history(

@@ -151,7 +151,7 @@ def _provider_name(value: str) -> str:
         raise argparse.ArgumentTypeError(REMOVED_PROVIDER_ERROR)
     if value not in PROVIDERS:
         raise argparse.ArgumentTypeError(
-            f"invalid provider {value!r}; choose claude, codex or ollama"
+            f"invalid provider {value!r}; choose claude, codex, ollama or openai"
         )
     return value
 
@@ -164,7 +164,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--provider",
         type=_provider_name,
-        choices=("claude", "codex", "ollama"),
+        choices=sorted(PROVIDERS),
         help="completion provider",
     )
     parser.add_argument("--model", help="provider model override")
@@ -409,7 +409,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--provider",
         dest="serve_provider",
         type=_provider_name,
-        choices=("claude", "codex", "ollama"),
+        choices=sorted(PROVIDERS),
     )
     serve_parser.add_argument("--model", dest="serve_model")
     serve_parser.add_argument("--cwd", help="working directory for new sessions")

@@ -36,12 +36,12 @@ from ..core.session import (
     format_relative_age,
     persist_metadata_change,
 )
-from ..core.slash import resolve_session_budget
 from ..models.catalog import REMOVED_PROVIDER_ERROR
 from ..project_context.projection import compose_with_stable_projection
 from ..protocol.types import CompletionBackend, StreamEvent, StreamEventType
 from ..providers.factory import build_backend as build_network_backend
 from ..runtime import compose_runtime
+from ..runtime.backend_state import PreparedBackendState, prepare_session_budget
 from ..runtime.project_registry_state import load_project_registry
 from ..runtime.prompt_resume import resume_prompt
 from ..runtime.update_notice import subscribe_tui_update_notice
@@ -509,14 +509,15 @@ def _create_app_with_root(
     async def model_changed(model_name: str) -> SessionMetadata:
         nonlocal pending_override
         context = loop.account_context
+        openai_metadata = None
+        previous_model = metadata.model
+        previous_metadata = loop.openai_metadata
 
         def prepare(current: SessionMetadata) -> SessionMetadata:
-            budget, _ = resolve_session_budget(
-                current.compaction_budget,
-                current.budget_pinned,
-                provider,
-                model_name,
-                None,
+            nonlocal openai_metadata
+            budget, _, openai_metadata = prepare_session_budget(
+                home, config.openai_endpoints, provider, model_name,
+                stored_budget=current.compaction_budget, stored_pin=current.budget_pinned,
             )
             return manager._apply_session_settings(
                 current,
@@ -527,7 +528,7 @@ def _create_app_with_root(
                 model_fallback=current.model_fallback,
             )
 
-        def prepare_backend(current: SessionMetadata) -> CompletionBackend:
+        def prepare_backend(current: SessionMetadata) -> CompletionBackend | PreparedBackendState:
             selected = current.selected_accounts.get(
                 account_provider(current.provider) or ""
             )
@@ -544,6 +545,12 @@ def _create_app_with_root(
                 account=account,
                 account_runtime=context.account_runtime,
             )
+            snapshot = (
+                openai_metadata if current.model == model_name else previous_metadata
+                if current.model == previous_model else None
+            )
+            if snapshot is not None:
+                return PreparedBackendState(backend, current.compaction_budget, snapshot)
             return backend
 
         authoritative = await context.switch_model(

@@ -7,8 +7,11 @@ models a child may run on.
 
 from __future__ import annotations
 
+import re
+from dataclasses import dataclass
 
-PROVIDERS = frozenset({"claude", "codex", "ollama"})
+
+PROVIDERS = frozenset({"claude", "codex", "ollama", "openai"})
 REMOVED_PROVIDER_ERROR = (
     "the fake provider was removed; choose claude, codex or ollama"
 )
@@ -55,6 +58,67 @@ PROVIDER_MODELS: dict[str, frozenset[str]] = {
 }
 
 
+ENDPOINT_SLUG = re.compile(r"[a-z0-9_-]{1,32}")
+_REMOTE_ID = re.compile(r"[A-Za-z0-9_.:@+/-]{1,512}")
+UNKNOWN_OPENAI_WINDOW = 8_192
+UNKNOWN_OPENAI_CONTEXT = "unknown context; using 8,192 tokens"
+
+
+@dataclass(frozen=True, slots=True)
+class OpenAIModelName:
+    profile: str
+    remote_id: str
+
+    def __post_init__(self) -> None:
+        if not ENDPOINT_SLUG.fullmatch(self.profile) or not _REMOTE_ID.fullmatch(
+            self.remote_id
+        ) or any(part in {"", ".", ".."} for part in self.remote_id.split("/")):
+            raise ValueError("expected openai:<profile>/<remote-model-id>")
+
+    @classmethod
+    def parse(cls, model: str) -> OpenAIModelName:
+        prefix, _, remainder = model.partition(":")
+        profile, _, remote_id = remainder.partition("/")
+        if prefix != "openai":
+            raise ValueError("expected openai:<profile>/<remote-model-id>")
+        return cls(profile, remote_id)
+
+    def __str__(self) -> str:
+        return f"openai:{self.profile}/{self.remote_id}"
+
+
+@dataclass(frozen=True, slots=True)
+class OpenAIModelMetadata:
+    context_window: int | None = None
+    input_modalities: tuple[str, ...] = ("text",)
+    tools: bool = False
+    supported_parameters: tuple[str, ...] = ()
+    max_completion_tokens: int | None = None
+    input_price: str | None = None
+    output_price: str | None = None
+
+    @property
+    def window(self) -> int:
+        return self.context_window or UNKNOWN_OPENAI_WINDOW
+
+    @property
+    def warning(self) -> str | None:
+        return UNKNOWN_OPENAI_CONTEXT if self.context_window is None else None
+
+
+_OPENAI_METADATA: dict[str, OpenAIModelMetadata] = {}
+
+
+def publish_openai_metadata(metadata: dict[str, OpenAIModelMetadata]) -> None:
+    # The same snapshot owns metadata lookups and selectable names.
+    global _OPENAI_METADATA
+    _OPENAI_METADATA = metadata.copy()
+
+
+def openai_model_metadata(model: str) -> OpenAIModelMetadata:
+    return _OPENAI_METADATA.get(model, OpenAIModelMetadata())
+
+
 def validate_provider(provider: str) -> str:
     """Return a supported provider or raise a stable configuration error."""
 
@@ -62,7 +126,7 @@ def validate_provider(provider: str) -> str:
         raise ValueError(REMOVED_PROVIDER_ERROR)
     if provider not in PROVIDERS:
         raise ValueError(
-            f"unknown provider {provider!r}; choose claude, codex or ollama"
+            f"unknown provider {provider!r}; choose claude, codex, ollama or openai"
         )
     return provider
 
@@ -82,14 +146,11 @@ def update_live_catalog(provider: str, models: frozenset[str]) -> None:
     _LIVE_MODELS[provider] = models
 
 
-def known_model_names() -> list[str]:
+def known_model_names(*, include_openai: bool = False) -> list[str]:
     """Return every known static or successfully loaded live model, sorted."""
 
-    return sorted(
-        model
-        for models in (*PROVIDER_MODELS.values(), *_LIVE_MODELS.values())
-        for model in models
-    )
+    models = (*PROVIDER_MODELS.values(), *_LIVE_MODELS.values())
+    return sorted(set().union(*models, _OPENAI_METADATA if include_openai else ()))
 
 
 def provider_for_model(model: str) -> str:
@@ -100,6 +161,9 @@ def provider_for_model(model: str) -> str:
     neither of which a tool call can absorb.
     """
 
+    if model.startswith("openai:"):
+        OpenAIModelName.parse(model)
+        return "openai"
     for provider, models in PROVIDER_MODELS.items():
         if model in models or model in _LIVE_MODELS.get(provider, ()):
             return provider
