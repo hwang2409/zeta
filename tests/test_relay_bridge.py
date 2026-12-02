@@ -14,7 +14,13 @@ import pytest_asyncio
 from tests.support.fake_relay import ORIGIN, FakeRelay
 from tests.test_project_inbox import _projects
 from zeta.project_inbox import InboxError, ProjectInbox
-from zeta.relay.bridge import RelayBridge, RelayNotEnrolled, _lease_action
+from zeta.relay.bridge import (
+    RelayBridge,
+    RelayNotEnrolled,
+    _lease_outcome,
+    _lease_step,
+    _LeaseState,
+)
 from zeta.relay.client import RelayError, exchange_enrollment
 from zeta.relay.credential import save_credential
 
@@ -211,7 +217,7 @@ async def _renew_failure(h, past_deadline):
         await h.clock.release(1)
         await h.wire.next("stream")
         assert h.notices == ["rejoined"]
-        assert h.wire.calls["renew"] == 2
+        assert h.wire.calls["renew"] == 3  # Includes validation on the replacement.
     else:
         h.wire.time = 31
         gate.set()
@@ -437,17 +443,48 @@ async def _join_conflict(h):
     assert await h.bridge.join("other") != h.address
 
 
-@pytest.mark.parametrize("remaining,result,backoff,expected", [
-    pytest.param(70, "healthy", 1, ("renew_at", 30), id="renewed"),
-    pytest.param(10, "renew_failed", 2, ("backoff", 2), id="transient-error"),
-    pytest.param(1, "renew_failed", 5, ("backoff", 0.5), id="cap-before-deadline"),
-    pytest.param(0, "renew_failed", 1, ("rejoin_now", 0), id="expired-during-renew"),
-    pytest.param(60, "rejoin_due", 1, ("rejoin_now", 0), id="401"),
-    pytest.param(-1, "rejoin_failed", 5, ("backoff", 5), id="failed-rejoin"),
-    pytest.param(20, "healthy", 1, ("renew_at", 10), id="rejoined-new-deadline"),
+@pytest.mark.parametrize("steps", [
+    pytest.param([
+        (90, "sleep", 30, None),
+        (60, "renew", 0, "failed"),
+        (60, "sleep", 1, None),
+        (59, "renew", 0, "failed"),
+        (59, "sleep", 2, None),
+        (57, "renew", 0, "ok"),
+        (90, "sleep", 30, None),
+        (60, "renew", 0, "failed"),
+        (1, "sleep", 0.5, None),
+    ], id="retry-then-renewed"),
+    pytest.param([
+        (90, "sleep", 30, None),
+        (60, "renew", 0, "failed"),
+        (0, "rejoin", 0, "failed"),
+        (0, "sleep", 1, None),
+        (-1, "rejoin", 0, "failed"),
+        (-1, "sleep", 2, None),
+        (-3, "rejoin", 0, "failed"),
+        (-3, "sleep", 4, None),
+        (-7, "rejoin", 0, "failed"),
+        (-7, "sleep", 5, None),
+        (-12, "rejoin", 0, "ok"),
+        (90, "validate", 0, "ok"),
+        (20, "sleep", 10, None),
+    ], id="expired-then-rejoined"),
+    pytest.param([
+        (90, "sleep", 30, None),
+        (60, "renew", 0, "unauthorized"),
+        (60, "rejoin", 0, "ok"),
+        (90, "validate", 0, "unauthorized"),
+        (90, "revoke", 0, None),
+    ], id="replacement-unauthorized"),
 ])
-def test_lease_action(remaining, result, backoff, expected):
-    assert _lease_action(remaining, result, backoff) == expected
+def test_lease_transitions(steps):
+    state = _LeaseState()
+    for remaining, expected_op, expected_delay, outcome in steps:
+        op, delay, state = _lease_step(state, remaining)
+        assert (op, delay) == (expected_op, expected_delay)
+        if outcome is not None:
+            state = _lease_outcome(state, op, outcome)
 
 
 @pytest.mark.parametrize("scenario,args", [

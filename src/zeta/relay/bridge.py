@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import aclosing, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -42,21 +42,41 @@ class _StreamAttempt:
     acked: bool = False
 
 
-_LeaseResult = Literal["healthy", "due", "renew_failed", "rejoin_due", "rejoin_failed"]
-_LeaseAction = Literal["renew_at", "backoff", "renew_now", "rejoin_now"]
+_LeaseResult = Literal["healthy", "due", "renew_failed", "rejoin_due", "rejoin_failed", "revoked"]
+_LeaseIO = Literal["renew", "rejoin", "validate"]
+_LeaseOp = Literal["sleep", "revoke"] | _LeaseIO
+_LeaseOutcome = Literal["ok", "failed", "unauthorized"]
 
 
-def _lease_action(remaining: float, result: _LeaseResult, backoff: int) -> tuple[_LeaseAction, float]:
-    if result == "rejoin_failed":
-        return "backoff", backoff
-    if result == "rejoin_due" or remaining <= 0:
-        return "rejoin_now", 0
-    if result == "due":
-        return "renew_now", 0
-    # Use at most half the time left so a retry is scheduled before expiry.
-    if result == "renew_failed":
-        return "backoff", min(backoff, remaining / 2)
-    return "renew_at", min(30, remaining / 2)
+@dataclass(frozen=True)
+class _LeaseState:
+    result: _LeaseResult = "healthy"
+    backoff: int = 1
+    validate_replacement: bool = False
+
+
+def _lease_step(state: _LeaseState, remaining: float) -> tuple[_LeaseOp, float, _LeaseState]:
+    if state.result == "revoked":
+        return "revoke", 0, state
+    if state.result == "rejoin_failed":
+        return "sleep", state.backoff, replace(state, result="rejoin_due", backoff=min(5, state.backoff * 2))
+    if state.result == "rejoin_due" or remaining <= 0:
+        return "rejoin", 0, state
+    if state.result == "due":
+        return ("validate" if state.validate_replacement else "renew"), 0, state
+    # Use at most half the time left so renewals are scheduled before expiry.
+    if state.result == "renew_failed":
+        delay = min(state.backoff, remaining / 2)
+        return "sleep", delay, replace(state, result="due", backoff=min(5, state.backoff * 2))
+    return "sleep", min(30, remaining / 2), replace(state, result="due")
+
+
+def _lease_outcome(state: _LeaseState, op: _LeaseIO, outcome: _LeaseOutcome) -> _LeaseState:
+    if outcome == "ok":
+        return _LeaseState("due", validate_replacement=True) if op == "rejoin" else _LeaseState()
+    if outcome == "unauthorized":
+        return _LeaseState("rejoin_due" if op == "renew" else "revoked")
+    return replace(state, result="rejoin_failed" if op == "rejoin" else "renew_failed")
 
 
 def _inbox_message(message: Message) -> dict[str, Any]:
@@ -314,61 +334,35 @@ class RelayBridge:
         return (self._lease_expires_at - self._now()).total_seconds()
 
     async def _renew(self) -> None:
-        result: _LeaseResult = "healthy"
-        backoff = 1
-        replacement: Join | None = None
-        retry_unauthorized = False
-        join = self._active_join()
+        state, join = _LeaseState(), self._active_join()
         while not self._stop.is_set():
             if join is not self._join:
-                join, result, backoff = self._active_join(), "healthy", 1
-                retry_unauthorized = False
-            action, delay = _lease_action(self._lease_remaining(), result, backoff)
-            if delay:
+                state, join = _LeaseState(), self._active_join()
+            op, delay, state = _lease_step(state, self._lease_remaining())
+            if op == "sleep":
                 await self._sleep(delay)
-                if action == "backoff":
-                    backoff = min(5, backoff * 2)
-                result = "rejoin_due" if result == "rejoin_failed" else "due"
-                continue
-            if action == "rejoin_now":
-                result = await self._replace_lease(join)
-                if result == "healthy":
-                    join, backoff = self._active_join(), 1
-                    if retry_unauthorized:
-                        replacement, result = join, "due"
-                        retry_unauthorized = False
-                continue
-            result = await self._try_renew(join, replacement)
-            if result == "healthy":
-                replacement, backoff = None, 1
-            retry_unauthorized = result == "rejoin_due"
+            elif op == "revoke":
+                self._revoke()
+                return
+            else:
+                outcome, join = await self._lease_io(join, op)
+                state = _lease_outcome(state, op, outcome)
 
-    async def _replace_lease(self, join: Join) -> _LeaseResult:
-        if self._lease_remaining() <= 0:
-            self._state, self._renew_error = "reconnecting", _LEASE_LOST
+    async def _lease_io(self, join: Join, op: _LeaseIO) -> tuple[_LeaseOutcome, Join]:
         try:
-            await self._reauthenticate(join)
-        except _RELAY_ERRORS as exc:
-            self._renew_failed(exc)
-            return "rejoin_failed"
-        return "healthy"
-
-    async def _try_renew(self, join: Join, replacement: Join | None) -> _LeaseResult:
-        try:
-            await self._renew_lease(join)
+            if op == "rejoin":
+                if self._lease_remaining() <= 0:
+                    self._state, self._renew_error = "reconnecting", _LEASE_LOST
+                join = await self._reauthenticate(join)
+            else:
+                await self._renew_lease(join)
         except (*_RELAY_ERRORS, TimeoutError) as exc:
-            if isinstance(exc, RelayError) and exc.status == 401:
-                if replacement is join and join is self._join:
-                    self._revoke()
-                return "rejoin_due"
-            self._renew_failed(exc)
-            return "renew_failed"
-        return "healthy"
-
-    def _renew_failed(self, exc: Exception) -> None:
-        if not self._stop.is_set():
-            self._state = "reconnecting"
-            self._renew_error = str(exc) or "relay renewal timed out"
+            if self._stream_current(join):
+                self._state = "reconnecting"
+                self._renew_error = str(exc) or "relay renewal timed out"
+            outcome = "unauthorized" if isinstance(exc, RelayError) and exc.status == 401 else "failed"
+            return outcome, join
+        return "ok", join
 
     async def _renew_lease(self, join: Join) -> None:
         async with asyncio.timeout(min(5, self._lease_remaining())):
