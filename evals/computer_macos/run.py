@@ -18,6 +18,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from . import vm_textedit as vm_io
 from .fixture import (
     BROWSER,
     FINDER,
@@ -270,7 +271,9 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
                         between_turns=handoff if task.second_app else None)
         if vm is not None:
             await vm.pull(folder, task)
-        reasons = [web.grade() if web else None, grade_files(folder, task) if web is None or task.second_app else None]
+            reasons = [await vm_io.grade_vm_files(folder, vm.trial_deadline)]
+        else:
+            reasons = [web.grade() if web else None, grade_files(folder, task) if web is None or task.second_app else None]
         row["failure_reason"] = "; ".join(reason for reason in reasons if reason) or None
 
     async def close_and_verify():
@@ -343,7 +346,11 @@ async def run_trial(task_id, trial, provider, backend, workspace, home, rows):
                 backend.stop_input()
                 execution.cancel()
             # Joining work also joins a cancelled stage, helper request, or pull before cleanup.
-            await asyncio.gather(execution, return_exceptions=True)
+            done, _ = await asyncio.wait({execution}, timeout=CLEANUP_SECONDS)
+            if not done:
+                raise vm_io.unverified_teardown()
+            if not execution.cancelled():
+                execution.exception()
             for label, cleanup in (("window reset", close_and_verify), ("guest fixture reset", vm.cleanup_fixture),
                                    ("runtime close", runtime.aclose)):
                 try:
@@ -446,7 +453,8 @@ async def trial_with_retry(args, task_id, trial, backend, root, home, result, ou
             async with asyncio.timeout(remaining):
                 row = await run_trial(task_id, trial, provider, backend, Path(workspace), home, result["trials"])
         budget.cost += row["estimated_cost_usd"] or 0
-        atomic_json(output, result)
+        if not isinstance(backend, VmDesktop):
+            atomic_json(output, result)
         outcome = "pass" if row["success"] else f"invalid ({row['invalid_reason']})" if "invalid_reason" in row else row["failure_reason"]
         print(f"{task_id} {trial}/{args.trials}: {outcome}", flush=True)
         if "invalid_reason" not in row:
@@ -519,7 +527,10 @@ async def suite(args, lane: Path, output: Path) -> dict:
             result["failure_reason"] = str(exc) or type(exc).__name__
             raise
         finally:
-            atomic_json(output, result)
+            if vm is None:
+                atomic_json(output, result)
+        if vm is not None:
+            await vm_io.write_vm_result(output, result, vm.trial_deadline)
     return result
 
 
@@ -576,9 +587,13 @@ def main() -> None:
         finally:
             loop.close()
     except asyncio.CancelledError:
+        if vm_io.teardown_unverified:
+            cli.exit(vm_io.RETAIN_EXIT, "eval cancelled with unverified VM teardown\n")
         cli.exit(130, "eval cancelled\n")
     except (RuntimeError, OSError, ValueError) as exc:
-        cli.exit(2, f"eval: {exc}\n")
+        cli.exit(vm_io.RETAIN_EXIT if vm_io.teardown_unverified else 2, f"eval: {exc}\n")
+    if vm_io.teardown_unverified:
+        cli.exit(vm_io.RETAIN_EXIT, "unverified VM teardown\n")
     if not all(row["success"] or row.get("skip_reason") or row.get("invalid_reason") for row in result["trials"]):
         cli.exit(1, "one or more trials failed grading or execution\n")
 

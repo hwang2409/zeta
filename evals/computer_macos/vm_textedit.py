@@ -13,8 +13,10 @@ import re
 import secrets
 import shlex
 import shutil
+import socket
 import stat
 import sys
+import time
 from pathlib import Path
 
 from zeta.tools.computer.backend import ComputerError
@@ -25,7 +27,7 @@ from zeta.tools.computer.helper_client import (
 )
 from zeta.tools.computer.mac import MacBackend
 
-from .fixture import TASKS
+from .fixture import TASKS, grade_files
 from .reset import Desktop, UnsafeDesktop
 
 NAME = re.compile(r"[a-z][a-z0-9_-]{0,47}")
@@ -34,6 +36,11 @@ MAC = re.compile(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}")
 FILE_CAP = 64 * 1024
 HELPER_CAP = 16 * 1024 * 1024
 OP_SECONDS = 12
+REAP_SECONDS = 3
+REQUEST_CAP = 1024 * 1024
+RESULT_CAP = 1024 * 1024
+RETAIN_EXIT = 74
+teardown_unverified = False
 
 # macOS ships Perl without requiring guest developer tools. A directory handle plus
 # fchdir keeps each fixed relative lookup anchored, without following directory links.
@@ -164,12 +171,41 @@ if ($op eq "exec") {
     $request->autoflush(1);
     STDOUT->autoflush(1);
     alarm(0);
+    my $id = 0;
+    my $buffer = '';
+    my $frame = sub {
+        my ($cap) = @_;
+        while (index($buffer, "\n") < 0) {
+            die "frame cap exceeded\n" if length($buffer) >= $cap;
+            my $n = sysread(STDIN, my $block, 8192);
+            die "frame read failed\n" unless defined $n;
+            return undef if !$n && !length($buffer);
+            die "truncated frame\n" unless $n;
+            $buffer .= $block;
+        }
+        my $len = index($buffer, "\n") + 1;
+        die "frame cap exceeded\n" if $len > $cap;
+        return substr($buffer, 0, $len, '');
+    };
     my $ok = eval {
-        while (defined(my $line = <STDIN>)) {
+        while (defined(my $line = $frame->(1048576))) {
             alarm(8);
+            ++$id;
+            die "unexpected prepare ID\n" unless $id <= 999999999 && $line =~ /\APREPARE $id (\{[^\r\n]*\})\n\z/;
+            my $req = decode_json($1);
+            die "invalid helper request\n" unless ref($req) eq 'HASH' && !exists($req->{id})
+                && defined($req->{op}) && !ref($req->{op}) && $req->{op} =~ /\A[a-z][a-z_]{0,31}\z/;
+            $req->{id} = $id;
             acting_identity();
-            die "invalid helper request\n" unless length($line) <= 1048576 && $line =~ /\n\z/;
-            print {$request} $line or die "helper write failed\n";
+            open(my $random, '<:raw', '/dev/urandom') or die "token source failed\n";
+            read($random, my $bytes, 32) == 32 or die "token source failed\n";
+            close($random);
+            my $token = unpack('H*', $bytes);
+            print "READY $id $token\n" or die "ready write failed\n";
+            my $commit = $frame->(96);
+            last unless defined $commit;
+            die "unexpected commit\n" unless $commit eq "COMMIT $id $token\n";
+            print {$request} encode_json($req), "\n" or die "helper write failed\n";
             my $response = <$reply>;
             die "helper closed\n" unless defined($response) && $response =~ /\n\z/;
             print $response or die "helper reply failed\n";
@@ -248,19 +284,38 @@ def _kill_transport(proc):
         pass
 
 
+def unverified_teardown():
+    global teardown_unverified
+    teardown_unverified = True
+    return UnsafeDesktop('VM transport teardown deadline expired; retain ownership evidence')
+
+
 async def _reap(spawn, *, graceful=False):
-    proc = await spawn
-    if graceful:
-        try:
-            async with asyncio.timeout(2):
-                if await proc.stdout.read(1) == b'' and await proc.wait() == 0:
-                    return True
-        except (TimeoutError, OSError):
-            pass
-    _kill_transport(proc)
-    # Drain to EOF even when an oversized frame paused the asyncio pipe.
-    await proc.communicate()
-    return False
+    deadline = asyncio.get_running_loop().time() + REAP_SECONDS
+    proc = None
+    try:
+        async with asyncio.timeout_at(deadline):
+            proc = await asyncio.shield(spawn)
+            if graceful:
+                try:
+                    async with asyncio.timeout_at(min(deadline, asyncio.get_running_loop().time() + 1)):
+                        if await proc.stdout.read(1) == b'' and await proc.wait() == 0:
+                            return True
+                except (TimeoutError, OSError):
+                    pass
+            _kill_transport(proc)
+            await proc.communicate()
+            return False
+    except TimeoutError:
+        if proc is None:
+            spawn.cancel()
+        else:
+            _kill_transport(proc)
+            # asyncio's public wait/communicate can wait on descendants' pipe FDs.
+            for fd in (0, 1, 2):
+                if pipe := proc._transport.get_pipe_transport(fd):
+                    pipe.close()
+        raise unverified_teardown() from None
 
 
 async def _output(argv, payload, limit):
@@ -354,6 +409,17 @@ def _storage_work(op, *args):
         _host_marker(*args)
         return
     path = Path(args[0])
+    if op == 'unlink':
+        path.unlink(missing_ok=True)
+        return
+    if op == 'publish':
+        if time.monotonic() >= float(args[2]):
+            raise TimeoutError('publication deadline expired')
+        path.replace(args[1])
+        return
+    if op == 'grade':
+        print(json.dumps(grade_files(path, TASKS['textedit-fill'])))
+        return
     if op == 'seed':
         sys.stdout.buffer.write(_file(path, FILE_CAP)[0])
         return
@@ -367,9 +433,10 @@ def _storage_work(op, *args):
         raise ValueError('VM copy refused: less than 20 GiB free')
     if op == 'artifact':
         sys.stdout.buffer.write(_file(path, HELPER_CAP)[0])
-    elif op == 'candidate':
-        data = sys.stdin.buffer.read(FILE_CAP + 1)
-        if len(data) > FILE_CAP:
+    elif op in {'candidate', 'result'}:
+        cap = FILE_CAP if op == 'candidate' else RESULT_CAP
+        data = sys.stdin.buffer.read(cap + 1)
+        if len(data) > cap:
             raise ValueError('candidate too large')
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), 'wb') as out:
             out.write(data)
@@ -398,6 +465,42 @@ async def reserve_vm_output(path):
     await _storage('reserve', path)
 
 
+async def check_live(deadline):
+    await asyncio.sleep(0)
+    if asyncio.get_running_loop().time() >= deadline:
+        raise TimeoutError('VM fixture or result deadline expired')
+    if asyncio.current_task().cancelling():
+        raise asyncio.CancelledError
+
+
+async def _publish(path, data, deadline, *, kind):
+    pending = path.parent / f'.zeta-cu-{secrets.token_hex(16)}'
+    try:
+        async with asyncio.timeout_at(deadline):
+            await _storage(kind, pending, payload=data)
+            await check_live(deadline)
+            # Translate the loop deadline into the host worker's monotonic domain.
+            worker_deadline = time.monotonic() + max(0, deadline - asyncio.get_running_loop().time())
+            await _storage('publish', pending, path, worker_deadline)
+            await check_live(deadline)
+    except BaseException:
+        await _joined(_storage('unlink', pending))
+        raise
+
+
+async def write_vm_result(path, payload, trial_deadline):
+    deadline = min(trial_deadline, asyncio.get_running_loop().time() + OP_SECONDS)
+    await _publish(path, (json.dumps(payload, indent=2, allow_nan=False) + '\n').encode(), deadline, kind='result')
+
+
+async def grade_vm_files(folder, deadline):
+    async with asyncio.timeout_at(deadline):
+        await check_live(deadline)
+        raw = await _storage('grade', folder, limit=4096)
+        await check_live(deadline)
+        return json.loads(raw)
+
+
 class VmTextEdit:
     def __init__(self, name, lane):
         self.root = Path.home() / '.zeta/scratch/cu-improve/vm'
@@ -410,6 +513,15 @@ class VmTextEdit:
                 or not TOKEN.fullmatch(self.generation) or not MAC.fullmatch(self.mac)
                 or self.mac == '00:00:00:00:00:00'):
             raise UnsafeDesktop('VM mode requires a matching foreground owner allocation')
+        try:
+            self.control_fd = int(os.environ.pop('ZETA_EVAL_VM_CONTROL'))
+            self.reader_fd = int(os.environ.pop('ZETA_EVAL_VM_READER'))
+            for fd in (self.control_fd, self.reader_fd):
+                if fd < 3:
+                    raise ValueError('invalid owner FD')
+                os.set_inheritable(fd, False)
+        except (KeyError, OSError, ValueError) as exc:
+            raise UnsafeDesktop('VM mode requires foreground dispatch capabilities') from exc
         self.fixture = Path('/Users/admin/.zeta-cu-runs') / self.generation / 'fixture'
         self.artifact = lane / 'vm/helper/zeta-computer-helper'
         self.retirement_required = False
@@ -483,16 +595,7 @@ class VmTextEdit:
                 raise ValueError('unexpected inventory or length')
         except (KeyError, ValueError, TypeError, binascii.Error) as exc:
             raise UnsafeDesktop('VM saved fixture frame refused') from exc
-        pending = folder / f'.tide-{secrets.token_hex(16)}'
-        try:
-            async with asyncio.timeout_at(self.trial_deadline):
-                await _storage('candidate', pending, payload=data)
-                await asyncio.sleep(0)
-                if asyncio.get_running_loop().time() >= self.trial_deadline or asyncio.current_task().cancelling():
-                    raise UnsafeDesktop('VM publication missed the trial deadline')
-                pending.replace(folder / 'tide.txt')
-        finally:
-            pending.unlink(missing_ok=True)
+        await _publish(folder / 'tide.txt', data, self.trial_deadline, kind='candidate')
 
     async def cleanup_fixture(self):
         if self.staged:
@@ -502,6 +605,15 @@ class VmTextEdit:
 
 class _VmWire(MacBackend):
     """Use the same JSONL framing below Desktop's unchanged confinement methods."""
+
+    async def _open_transport(self):
+        self._control = socket.socket(fileno=self.vm.control_fd)
+        self._control.setblocking(False)
+        with os.fdopen(self.vm.reader_fd, 'rb', buffering=0) as reader:
+            return await asyncio.create_subprocess_exec(
+                *self._client._argv, stdin=reader, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL, limit=24 * 1024 * 1024,
+            )
 
     async def _call(self, op, *, timeout=OP_SECONDS, **args):
         if not self.responsive:
@@ -513,16 +625,22 @@ class _VmWire(MacBackend):
                         raise UnsafeDesktop('VM helper session unavailable; clone retirement required')
                     if self._spawn is None:
                         await self.vm.check_owner()
-                        self._spawn = asyncio.create_task(asyncio.create_subprocess_exec(
-                            *self._client._argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                            stderr=asyncio.subprocess.DEVNULL, limit=24 * 1024 * 1024,
-                        ))
+                        self._spawn = asyncio.create_task(self._open_transport())
                     proc = await asyncio.shield(self._spawn)
-                    await self.vm.check_owner()
                     self._request_id += 1
                     number = self._request_id
-                    proc.stdin.write(json.dumps({'id': number, 'op': op, **args}).encode() + b'\n')
-                    await proc.stdin.drain()
+                    frame = f'PREPARE {number} '.encode() + json.dumps({**args, 'op': op}).encode() + b'\n'
+                    if number > 999_999_999 or len(frame) > REQUEST_CAP:
+                        raise HelperProtocolError('VM helper request exceeded cap')
+                    loop = asyncio.get_running_loop()
+                    await loop.sock_sendall(self._control, frame)
+                    ready = await proc.stdout.readuntil(b'\n')
+                    match = re.fullmatch(rb'READY ' + str(number).encode() + rb' ([0-9a-f]{64})\n', ready)
+                    if match is None:
+                        raise HelperProtocolError('invalid VM dispatch readiness frame')
+                    # READY attests guest checks; a fresh host check follows, before any authorization is sent.
+                    await self.vm.check_owner()
+                    await loop.sock_sendall(self._control, f'COMMIT {number} '.encode() + match[1] + b'\n')
                     line = await proc.stdout.readline()
                     if not line.endswith(b'\n'):
                         raise HelperProtocolError('incomplete VM helper frame')
@@ -534,7 +652,7 @@ class _VmWire(MacBackend):
                 return reply
         except HelperError as exc:
             raise ComputerError(exc.code, exc.message, completed=op == 'ax_action' and exc.completed) from exc
-        except (asyncio.CancelledError, OSError, RuntimeError, ValueError, HelperProtocolError) as exc:
+        except (asyncio.CancelledError, OSError, RuntimeError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, HelperProtocolError) as exc:
             self.force_stop()
             await self.shutdown()
             if isinstance(exc, asyncio.CancelledError):
@@ -547,6 +665,7 @@ class VmDesktop(Desktop, _VmWire):
         self.vm = vm
         self.responsive = True
         self._wire_lock = asyncio.Lock()
+        self._control = None
         self._request_id = 0
         super().__init__(argv if argv is not None else vm.helper_argv, require_no_windows=True)
 
@@ -561,8 +680,9 @@ class VmDesktop(Desktop, _VmWire):
         spawn, self._spawn = self._spawn, None
         if spawn is None or (spawn.done() and (spawn.cancelled() or spawn.exception() is not None)):
             return
+        if self._control is not None:
+            self._control.close()
         if self.responsive and spawn.done() and not spawn.cancelled() and spawn.exception() is None:
-            spawn.result().stdin.close()
             if await _joined(_reap(spawn, graceful=True)):
                 return
             self.force_stop()

@@ -1056,9 +1056,9 @@ async def test_vm_textedit_trial_fixture_seam(monkeypatch, tmp_path, stall):
         events.append('seed-host')
         seed(folder, task)
 
-    def grade(folder, task):
+    async def grade(folder, deadline):
         events.append('grade')
-        return grade_files(folder, task)
+        return grade_files(folder, TASKS['textedit-fill'])
 
     async def act(*args, **kwargs):
         await event('act')
@@ -1080,7 +1080,8 @@ async def test_vm_textedit_trial_fixture_seam(monkeypatch, tmp_path, stall):
             return 'unchanged'
 
     monkeypatch.setattr(run, 'seed', seed_host)
-    monkeypatch.setattr(run, 'grade_files', grade)
+    # test-contract: seam observe grading at the VM storage interface
+    monkeypatch.setattr(run.vm_io, 'grade_vm_files', grade)
     monkeypatch.setattr(run, 'agent_run', act)
     transport = Transport()
     class RemoteDesktop(RemoteWindow, run.VmDesktop):
@@ -1254,7 +1255,7 @@ def _fake_vm(monkeypatch, root, fixture, fault=None):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('fault', ['marker', 'generation', 'owner-mac', 'nic', 'helper'])
-@pytest.mark.parametrize('action', ['stage', 'pull', 'exec', 'cleanup'])
+@pytest.mark.parametrize('action', ['stage', 'pull', 'cleanup'])
 async def test_vm_acting_session_rechecks_identity_before_action(monkeypatch, tmp_path, fault, action):
 
     task = TASKS['textedit-fill']
@@ -1272,13 +1273,49 @@ async def test_vm_acting_session_rechecks_identity_before_action(monkeypatch, tm
             await transport.pull(host, task)
         elif action == 'cleanup':
             await transport.cleanup_fixture()
-        else:
-            await transport._ssh('exec')
     except RuntimeError as exc:
         refused = 'identity' in str(exc)
     assert refused, 'pinned image-family SSH alone does not bind the acting session to a clone and helper'
     assert not (tmp_path / 'runs' / ('a' * 64) / 'fixture').exists() if action == 'stage' else fixture.exists()
     assert (host / 'tide.txt').read_bytes() == b''
+
+
+async def _fake_foreground(transport, *, before_commit='pass'):
+    import os
+    import socket
+    import sys
+
+    owner, eval_socket = socket.socketpair()
+    reader, writer = os.pipe()
+    code = f"""import os, socket
+from pathlib import Path
+with socket.socket(fileno={owner.fileno()}) as control, control.makefile('rb') as frames:
+    with os.fdopen({writer}, 'wb', buffering=0) as output:
+        for frame in frames:
+            if frame.startswith(b'COMMIT '):
+                {before_commit}
+            output.write(frame)
+"""
+    try:
+        process = await asyncio.wait_for(asyncio.create_subprocess_exec(
+            sys.executable, '-u', '-c', code, pass_fds=(owner.fileno(), writer),
+        ), 10)
+    except BaseException:
+        eval_socket.close()
+        os.close(reader)
+        raise
+    finally:
+        owner.close()
+        os.close(writer)
+    transport.control_fd = eval_socket.detach()
+    transport.reader_fd = reader
+    return process
+
+
+async def _stop_fake_foreground(process):
+    if process.returncode is None:
+        process.kill()
+    await asyncio.wait_for(process.wait(), 10)
 
 
 @pytest.mark.asyncio
@@ -1292,7 +1329,15 @@ async def test_vm_cancelled_input_reaps_ssh_without_remote_stop_claim(monkeypatc
     receipt = tmp_path / 'receipt'
     children = []
     real_spawn = asyncio.create_subprocess_exec
-    code = 'import pathlib, sys, time; pathlib.Path(sys.argv[1]).write_text(sys.stdin.readline()); time.sleep(30)'
+    code = """import json, pathlib, sys, time
+prepare, number, raw = sys.stdin.readline().split(' ', 2)
+assert prepare == 'PREPARE'
+token = 'a' * 64
+print(f'READY {number} {token}', flush=True)
+assert sys.stdin.readline() == f'COMMIT {number} {token}\\n'
+pathlib.Path(sys.argv[1]).write_text(raw)
+time.sleep(30)
+"""
 
     async def check_owner():
         pass
@@ -1304,6 +1349,7 @@ async def test_vm_cancelled_input_reaps_ssh_without_remote_stop_claim(monkeypatc
 
     monkeypatch.setattr(asyncio, 'create_subprocess_exec', start)
     transport = SimpleNamespace(retirement_required=False, check_owner=check_owner)
+    owner = await _fake_foreground(transport)
     desktop = VmDesktop(transport, [sys.executable, '-c', code, str(receipt)])
     # Start an actual local transport child; no Tart/SSH/helper is contacted.
     request = asyncio.create_task(desktop.type_text('synthetic'))
@@ -1314,7 +1360,7 @@ async def test_vm_cancelled_input_reaps_ssh_without_remote_stop_claim(monkeypatc
                 await asyncio.sleep(0.01)
         assert json.loads(receipt.read_text())["op"] == "type"
         desktop.stop_input()
-        assert children[0].returncode is None, 'VM stop_input must not kill local SSH'
+        assert children[-1].returncode is None, 'VM stop_input must not kill local SSH'
     finally:
         request.cancel()
         try:
@@ -1322,7 +1368,8 @@ async def test_vm_cancelled_input_reaps_ssh_without_remote_stop_claim(monkeypatc
                 await asyncio.wait_for(request, 10)
         finally:
             await asyncio.wait_for(desktop.shutdown(), 10)
-    assert children[0].returncode == -signal.SIGKILL
+            await _stop_fake_foreground(owner)
+    assert children[-1].returncode == -signal.SIGKILL
     assert transport.retirement_required, 'local SSH exit alone cannot certify remote stop'
 
 
@@ -1372,7 +1419,7 @@ async def test_vm_output_collision_never_enters_second_bootstrap(monkeypatch, tm
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('fault', [None, 'host', 'marker', 'helper', 'nic'])
+@pytest.mark.parametrize('fault', [None, 'host', 'marker', 'helper', 'nic', 'owner-sigkill'])
 async def test_vm_mutation_not_forwarded_after_live_identity_loss(monkeypatch, tmp_path, fault):
     import hashlib
 
@@ -1399,6 +1446,7 @@ while (<STDIN>) {{
     live = tmp_path / 'nic'
     live.write_text(transport.mac)
     host_valid = True
+    entered, released = (tmp_path / n for n in ('entered', 'released'))
 
     async def check_owner():
         if not host_valid:
@@ -1407,8 +1455,14 @@ while (<STDIN>) {{
     monkeypatch.setattr(transport, 'check_owner', check_owner)
     # test-contract: seam drive the fixed guest command via a fake local pinned endpoint
     argv = transport._ssh_argv('exec')
-    argv[2] = argv[2].replace(f'"{transport.mac}"', f'do {{ open(my $f, "<", "{live}") or die; <$f> }}')
+    argv[2] = argv[2].replace(f'"{transport.mac}"', f'do {{ open(my $f, "<", "{live}") or die; <$f> }};'.rstrip(';'))
+    before_commit = "pass"
+    if fault == 'owner-sigkill':
+        pause = f'if Path({str(entered)!r}).exists():\n Path({str(released)!r}).touch()\n time.sleep(30)'
+        before_commit = f'import time; exec({pause!r})'
+    foreground = await _fake_foreground(transport, before_commit=before_commit)
     desktop = VmDesktop(transport, argv)
+    dispatch = None
     try:
         assert (await desktop.hello())['version'] == '0.1.0'
         if fault == 'host':
@@ -1419,14 +1473,27 @@ while (<STDIN>) {{
             helper.write_text('identity changed')
         elif fault == 'nic':
             live.write_text('02:00:00:00:00:09')
+        if fault == 'owner-sigkill':
+            entered.touch()
+        dispatch = asyncio.create_task(desktop.type_text('synthetic input'))
+        if fault == 'owner-sigkill':
+            async with asyncio.timeout(10):
+                while not released.exists():
+                    # test-contract: latency fake guest receipt in a separate process
+                    await asyncio.sleep(0.01)
+            await _stop_fake_foreground(foreground)
         try:
-            await desktop.type_text('never delivered')
+            await asyncio.wait_for(dispatch, 10)
         except RuntimeError:
             pass
         expected = ['hello', 'type'] if fault is None else ['hello']
         assert [json.loads(line)['op'] for line in seen.read_text().splitlines()] == expected, 'unexpected helper dispatch'
         assert transport.retirement_required == bool(fault)
     finally:
+        await _stop_fake_foreground(foreground)
+        if dispatch is not None and not dispatch.done():
+            dispatch.cancel()
+            await asyncio.wait_for(asyncio.gather(dispatch, return_exceptions=True), 10)
         await asyncio.wait_for(desktop.shutdown(), 10)
 
 
@@ -1444,8 +1511,11 @@ async def test_vm_storage_deadline_reaps_candidate_before_publish(monkeypatch, t
     transport = _fake_vm(monkeypatch, tmp_path, guest)
     marker = tmp_path / 'candidate-prepared'
     # test-contract: seam block after writing the candidate but before fsync completes
+    real_worker = getattr(vm, '_storage_argv', None)
+
     def stalled_candidate(op, path):
-        assert op == 'candidate'
+        if op != 'candidate':
+            return real_worker(op, path)
         code = 'import pathlib, sys, time; pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read()); pathlib.Path(sys.argv[2]).touch(); time.sleep(30)'
         return [sys.executable, '-c', code, str(path), str(marker)]
 
@@ -1471,7 +1541,8 @@ async def test_vm_storage_deadline_reaps_candidate_before_publish(monkeypatch, t
 
 
 @pytest.mark.asyncio
-async def test_vm_valid_owned_suite_direct_type_save_without_provider(monkeypatch, tmp_path):
+@pytest.mark.parametrize('stall', [None, 'cancel', 'deadline'])
+async def test_vm_valid_owned_suite_direct_type_save_without_provider(monkeypatch, tmp_path, stall):
     import hashlib
     import sys
 
@@ -1548,7 +1619,45 @@ for line in sys.stdin:
         await asyncio.wait_for(run.suite(args, tmp_path, output), 10)
     assert not output.exists()
     monkeypatch.delenv('ZETA_COMPUTER_HELPER')
-    result = await asyncio.wait_for(run.suite(args, tmp_path, output), 20)
+    owner = await _fake_foreground(transport)
+    try:
+        if stall is not None:
+            worker = run.vm_io._storage_argv
+            receipt = tmp_path / 'publish-started'
+            graded = []
+
+            def stall_publish(op, *values):
+                if op == 'grade':
+                    graded.append(True)
+                if op == 'publish':
+                    code = 'import pathlib, sys, time; pathlib.Path(sys.argv[1]).touch(); time.sleep(30)'
+                    return [sys.executable, '-c', code, str(receipt)]
+                return worker(op, *values)
+
+            # test-contract: seam stall the final rename worker and observe grade entry
+            monkeypatch.setattr(run.vm_io, '_storage_argv', stall_publish)
+            # test-contract: seam shrink the real trial budget for a worker deadline test
+            monkeypatch.setattr(run, 'TRIAL_SECONDS', 4)
+            suite_task = asyncio.create_task(run.suite(args, tmp_path, output))
+            try:
+                async with asyncio.timeout(10):
+                    while not receipt.exists() and not suite_task.done():
+                        # test-contract: latency receipt from the owned final-publication worker
+                        await asyncio.sleep(0.01)
+                assert receipt.exists(), 'final fixture publish did not enter bounded worker'
+                if stall == 'cancel':
+                    suite_task.cancel()
+                with pytest.raises(asyncio.CancelledError if stall == 'cancel' else RuntimeError):
+                    await asyncio.wait_for(suite_task, 10)
+            finally:
+                if not suite_task.done():
+                    suite_task.cancel()
+                    await asyncio.wait_for(asyncio.gather(suite_task, return_exceptions=True), 10)
+            assert not graded and output.read_bytes() == b''
+            return
+        result = await asyncio.wait_for(run.suite(args, tmp_path, output), 20)
+    finally:
+        await _stop_fake_foreground(owner)
     assert result['status'] == 'complete' and result['trials'][0]['success']
     assert json.loads(output.read_text()) == result
     ops = events.read_text().splitlines()
@@ -1587,3 +1696,38 @@ async def test_vm_malformed_foreground_marker_refused(monkeypatch, tmp_path, fau
         with pytest.raises(RuntimeError):
             await asyncio.wait_for(transport.check_owner(), 10)
         assert marker.read_text() == malformed
+
+
+@pytest.mark.asyncio
+async def test_vm_forced_reap_does_not_wait_for_inherited_pipe(tmp_path):
+    import os
+    import signal
+    import sys
+
+    from evals.computer_macos.vm_textedit import _output
+
+    pidfile = tmp_path / 'descendant'
+    code = '''import pathlib, subprocess, sys, time
+p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+pathlib.Path(sys.argv[1]).write_text(str(p.pid))
+time.sleep(30)
+'''
+    operation = asyncio.create_task(_output([sys.executable, '-c', code, str(pidfile)], b'', 0))
+    try:
+        async with asyncio.timeout(10):
+            while not pidfile.exists() or not pidfile.stat().st_size:
+                # test-contract: latency receipt from descendant-owning subprocess
+                await asyncio.sleep(0.01)
+        operation.cancel()
+        done, _ = await asyncio.wait({operation}, timeout=6)
+        assert operation in done, 'forced SSH reap waited for a descendant holding the pipe'
+        with pytest.raises(RuntimeError, match='teardown'):
+            operation.result()
+    finally:
+        if pidfile.exists() and pidfile.stat().st_size:
+            try:
+                os.kill(int(pidfile.read_text()), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        operation.cancel()
+        await asyncio.wait_for(asyncio.gather(operation, return_exceptions=True), 10)
