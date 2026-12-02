@@ -13,12 +13,15 @@ from typing import Literal, NotRequired, TypedDict, cast
 import httpx
 
 from .accounts import AccountId
+from .accounts.home import AccountHomes
 from .codex import CodexAuthError, CodexHTTPError, CodexLoginRequiredError
 from .core.http_privacy import private_http_io
+from .core.session import account_home
 from .core.thread_call import run_owned_thread_call
 from .providers.factory import credential_store
 from .providers.transport import HTTPClientLease, retry_after_seconds
-from .runtime._async_close import merge_exception
+from .runtime._async_close import merge_exception, report_loop_cleanup_failure
+from .runtime.cleanup import CloseOnce
 
 _URL = "https://api.openai.com/v1/decisions"
 _MODEL = "gpt-6-luna"
@@ -618,11 +621,20 @@ async def decide(
         close_on_cancel=lambda abandoned: loop.call_soon_threadsafe(abandoned.start_close),
         close_is_thread_safe=True,
     )
-    with private_http_io():
+    homes = AccountHomes()
+
+    async def close() -> None:
+        try:
+            await homes.close()
+        finally:
+            await lease.aclose()
+
+    # Lifecycle refresh tasks also log failures; keep their raw detail private.
+    with private_http_io("zeta.accounts.home"):
         primary = cleanup = None
         try:
             async with lease.borrow("Decisions") as client:
-                headers = await _auth_headers(lease, home, account)
+                headers = await _auth_headers(lease, homes, home, account)
                 body = await _post(client, payload, headers)
             return await asyncio.to_thread(_parse, body, request["questions"])
         except BaseException as exc:
@@ -630,7 +642,10 @@ async def decide(
             raise
         finally:
             try:
-                await lease.aclose()
+                await CloseOnce(
+                    close(),
+                    lambda error: report_loop_cleanup_failure(error, stage="decisions_close", index=0),
+                ).wait(finish_before_cancel=True)
             except BaseException as exc:  # noqa: BLE001 - preserve control exceptions
                 cleanup = (
                     CodexHTTPError("Decisions could not close its HTTP client.")
@@ -642,10 +657,15 @@ async def decide(
 
 
 async def _auth_headers(
-    lease: HTTPClientLease, home: str | Path | None, account: AccountId | None
+    lease: HTTPClientLease, homes: AccountHomes, home: str | Path | None, account: AccountId | None
 ) -> dict[str, str]:
     try:
-        store = await asyncio.to_thread(credential_store, "codex", home=home, account=account)
+        def credentials():
+            return credential_store(
+                "codex", account=account, account_runtime=homes.open(account_home(home))
+            )
+
+        store = await asyncio.to_thread(credentials)
         assert store is not None  # The factory always supplies credentials for Codex.
         token = await lease.turn_token(store.access_token)
         headers = store.auth_headers(token)
