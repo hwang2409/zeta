@@ -17,6 +17,7 @@ import pytest
 from tests.support.branch_reads import branch_entries, branch_messages, resident_entries
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
+from tests.support.replay_transport import connect_replay, negotiate, replay_server
 from tests.support.serve_close import close_serve
 from tests.support.server_backend import StopThenFailBackend
 from tests.support.server_client import event as _event
@@ -485,6 +486,45 @@ async def test_duplicate_steer_is_queued_once_and_status_becomes_delivered(
         assert texts.count("also this") == 1
     finally:
         await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
+async def test_websocket_multi_new_session_steer_starts_next_turn(tmp_path: Path) -> None:
+    backend = SteerTurnEndBackend()
+    server = replay_server(tmp_path, "websocket", lambda p, m, h: (backend, m or "offline"))
+    client = await connect_replay(server, "websocket")
+    try:
+        hello = await negotiate(
+            client,
+            replay=False,
+            extra=("multi_controller", "delivery_id", "session_history_fidelity"),
+            protocol_version="1.2",
+        )
+        assert "multi_controller" in hello["result"]["capabilities"]["features"]
+        created = await client.request(2, "new_session", {})
+        session = {"session_id": created["result"]["session"]["session_id"]}
+        sent = await client.request(3, "send", {**session, "text": "first"})
+        assert sent["result"]["accepted"] is True
+        await client.event("turn_start")
+        await await_or_fail(backend.first_started.wait(), what="first provider request")
+        steer = await client.request(
+            4, "steer", {**session, "text": "next", "delivery_id": "late-steer"}
+        )
+        assert steer["result"] == {"accepted": True}
+
+        backend.release_first.set()
+        await client.event("agent_end")
+        while True:
+            params = (await client.read()).get("params", {})
+            if params.get("event") in {"turn_start", "delivery_status"}:
+                break
+        assert params["event"] == "turn_start", f"expected next turn, got {params!r}"
+        await client.event("agent_end")
+        assert len(backend.calls) == 2
+        assert backend.calls[1][-1].content == [TextContent("next")]
+    finally:
+        backend.release_first.set()
+        await close_serve(server, client.writer)
 
 
 @pytest.mark.asyncio
