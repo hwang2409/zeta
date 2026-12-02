@@ -396,9 +396,7 @@ class ZetaServer:
         outgoing pair while it holds work, else start its close."""
         previous = self.controllers.attached()
         outgoing = previous.control
-        if self.controllers.unpark(incoming) is None:
-            # a new pair takes over the controller slot state of the pair it replaces
-            incoming.control._controller_attached = outgoing._controller_attached
+        self.controllers.unpark(incoming)
         self.controllers.attach(incoming)
         assert self.connections is not None
         self.connections.replay_session_replaced()
