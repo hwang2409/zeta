@@ -3093,6 +3093,7 @@ SessionMetadata = {
     relay_authority: "information" or "trusted_assignment" (default "information")
   },
   optional: {
+    relay_address: string (<slug>/<project_id>/<name>),
     tool_allow_layers: array[array[string]],
     first_message_preview: string, in_use: boolean, owner_pid: integer,
     resident: boolean, in_scope: boolean or null
