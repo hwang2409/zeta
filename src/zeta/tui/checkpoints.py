@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Collection, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -713,14 +713,19 @@ class CheckpointTranscriptMixin:
             for unit in page.units
             if not hasattr(unit.value, "type")
         )
+        held_receipts = self._root_notices.pending_receipt_ids()
         self._rendering_history = True
         try:
-            for _ in self._render_history_entries(entries, rendered_notifications):
+            for _ in self._render_history_entries(
+                entries, rendered_notifications, held_receipts
+            ):
                 pass
         finally:
             self._rendering_history = False
         if live_values:
             self._transcript.adopt_units(live_values)
+        # The root pager is bound again; publish held rows in delivery order.
+        self._root_notices.replay()
         marker_write = self._persist_rendered_notifications(
             rendered_notifications, asynchronous=True
         )
@@ -730,7 +735,10 @@ class CheckpointTranscriptMixin:
             task.add_done_callback(self._history_marker_tasks.discard)
 
     def _render_history_entries(
-        self, branch: tuple[Any, ...], rendered_notifications: list[str]
+        self,
+        branch: tuple[Any, ...],
+        rendered_notifications: list[str],
+        held_receipts: Collection[str] = (),
     ) -> Iterator[None]:
         """Render one already bounded, detached history page."""
 
@@ -795,6 +803,11 @@ class CheckpointTranscriptMixin:
                         and entry.id not in acknowledged_notifications
                         and entry.id not in presented_notifications
                     ):
+                        if entry.id in held_receipts:
+                            # The live delivery will paint this receipt in arrival order.
+                            rendered_notifications.append(entry.id)
+                            yield
+                            continue
                         data = {
                             "notification_id": entry.id,
                             **project_notification_data(entry.data),

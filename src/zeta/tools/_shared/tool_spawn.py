@@ -15,6 +15,8 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import IO, Any
 
+from ...core.process_env import subprocess_env
+
 _LAUNCHER_START_TIMEOUT_SECONDS = 10.0
 _POSIX_SPAWN_SETSID_SUPPORTED: bool | None = None
 
@@ -151,6 +153,8 @@ async def create_tool_subprocess_shell(
     ``on_spawn`` gets the pid before the launcher may run the command.
     """
 
+    if env is None:
+        env = await asyncio.to_thread(subprocess_env)
     if cwd_fd is None:
         directory = os.fspath(cwd if cwd is not None else os.getcwd())
         owned_cwd_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
@@ -176,7 +180,7 @@ async def create_tool_subprocess_shell(
             waiter=waiter,
             cwd_fd=cwd_fd,
             pass_fds=tuple(pass_fds),
-            env=dict(env) if env is not None else os.environ.copy(),
+            env=dict(env),
         )
         try:
             watcher.add_child_handler(

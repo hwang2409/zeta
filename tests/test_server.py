@@ -48,7 +48,9 @@ from tests.support.server_client import (
     assert_event_order,
     event_owner,
     frames_for_call,
+    open_serve_tcp,
     read_until,
+    tcp_token,
 )
 from tests.support.server_client import (
     event as _buffered_event,
@@ -1169,7 +1171,7 @@ async def _connect(server: ZetaServer):
             asyncio.open_unix_connection(str(server.socket_path)), TIMEOUT
         )
     return await asyncio.wait_for(
-        asyncio.open_connection("127.0.0.1", server.port), TIMEOUT
+        open_serve_tcp(server), TIMEOUT
     )
 
 
@@ -2854,12 +2856,9 @@ async def test_cancel_child_with_grandchild_approval_starts_no_new_child_turn(
 
 @pytest.mark.asyncio
 async def test_cancel_child_publishes_grandchild_approval_end_when_child_store_closed(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Regression: when the cancelled grandchild's own store is already torn down
-    # (its close task won the race against the settlement), the one publisher
-    # must still publish approval_end instead of crashing on a closed store and
-    # hanging the root forever. See the 3x-seen flake on this surface.
+    # A closed-store rejection during settlement must not suppress approval_end.
     target = tmp_path / "input.txt"
     target.write_text("data")
     backend = NestedDelegatedApprovalBackend(target)
@@ -2870,7 +2869,6 @@ async def test_cancel_child_publishes_grandchild_approval_end_when_child_store_c
         backend_factory=lambda provider, model, home: (backend, model or "offline"),
     )
     reader, writer = await _ready(server)
-    child_watcher: asyncio.Task[object] | None = None
     try:
         await _request(reader, writer, 3, "send", {"text": "delegate"})
         approval = await _event(reader, "approval_request")
@@ -2879,9 +2877,17 @@ async def test_cancel_child_publishes_grandchild_approval_end_when_child_store_c
         assert server.controllers.attached().runtime.loop is not None
         owner = server.controllers.attached().runtime.loop._background_owner
         child_watcher = owner._watchers[child_id]
-        # Force the losing race deterministically: close the grandchild store
-        # before the cancel, so every settlement write hits a closed store.
-        owner._active_stores[grandchild_id][0].close()
+        grandchild_watcher = owner._watchers[grandchild_id]
+        grandchild_store = owner._active_stores[grandchild_id][0]
+        resolution_rejected = False
+
+        async def reject_resolution(*args: object, **kwargs: object) -> None:
+            nonlocal resolution_rejected
+            resolution_rejected = True
+            raise ValueError("session store is closed")
+
+        # test-contract: seam inject the closed-store write rejection without closing the lease still owned by child cleanup
+        monkeypatch.setattr(grandchild_store, "resolve_approval_async", reject_resolution)
         assert owner.cancel(child_id)
         frames = await _request(reader, writer, 4, "status")
         async with asyncio.timeout(TIMEOUT):
@@ -2892,12 +2898,17 @@ async def test_cancel_child_publishes_grandchild_approval_end_when_child_store_c
                 frames.append(await _read(reader))
         await _request(reader, writer, 5, "status")
         assert len(backend.grandchild.calls) == 1
+        outcomes = await await_or_fail(
+            asyncio.gather(
+                asyncio.shield(child_watcher), asyncio.shield(grandchild_watcher),
+                return_exceptions=True,
+            ),
+            timeout=TIMEOUT,
+            what="child and grandchild cancellation cleanup",
+        )
+        assert outcomes == [None, None], "both child watchers must finish cleanly"
+        assert resolution_rejected
     finally:
-        if child_watcher is not None and not child_watcher.done():
-            child_watcher.cancel()
-            await asyncio.wait_for(
-                asyncio.gather(child_watcher, return_exceptions=True), TIMEOUT
-            )
         await close_serve(server, writer)
 
 
@@ -5529,10 +5540,11 @@ async def test_session_swap_reserves_child_completion_during_setup(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool_name", ["write", "bash"])
-async def test_delegated_approval_stream_carries_captured_execution_facts(
+@pytest.mark.parametrize("tool_name,delegated", [("write", False), ("write", True), ("bash", True)])
+async def test_approval_stream_carries_captured_execution_facts(
     tmp_path: Path,
     tool_name: str,
+    delegated: bool,
 ) -> None:
     repository = tmp_path / "repo"
     repository.mkdir()
@@ -5567,7 +5579,7 @@ async def test_delegated_approval_stream_carries_captured_execution_facts(
         parent_call,
         child_call,
         child_prompt="run child tool",
-    )
+    ) if delegated else FakeBackend([ScriptedTurn(tool_calls=[child_call])])
     server = ZetaServer(
         provider="codex",
         home=tmp_path / "home",
@@ -5579,7 +5591,7 @@ async def test_delegated_approval_stream_carries_captured_execution_facts(
     try:
         await _request(reader, writer, 3, "send", {"text": "delegate"})
         approval = await _event(reader, "approval_request")
-        assert approval["delegated"] is True
+        assert approval.get("delegated", False) is delegated
         assert approval["approval_display"][expected_field] == expected_value
         await _request(
             reader,
@@ -6271,7 +6283,7 @@ async def test_reconnect_streams_pending_notification_turn(tmp_path: Path) -> No
         writer.close()
         await writer.wait_closed()
         await asyncio.sleep(0.05)
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        reader, writer = await open_serve_tcp(server)
         frames = await _request(
             reader,
             writer,
@@ -6453,7 +6465,7 @@ async def test_close_kill_cause_reaches_live_serve_event(
     writer.close()
     await asyncio.wait_for(writer.wait_closed(), TIMEOUT)
     reader, writer = await asyncio.wait_for(
-        asyncio.open_connection("127.0.0.1", server.port), TIMEOUT
+        open_serve_tcp(server), TIMEOUT
     )
     try:
         hello_frames = await _request(
@@ -7748,9 +7760,7 @@ async def test_idle_status_resolves_config_off_event_loop_once_per_request(
     # test-contract: seam verify the settings resolver leaves the serve event loop
     monkeypatch.setattr(server.controllers.attached().runtime, "_config", tracked_config)
     reader, writer = await _connect(server)
-    observer_reader, observer_writer = await asyncio.open_connection(
-        "127.0.0.1", server.port
-    )
+    observer_reader, observer_writer = await open_serve_tcp(server)
     try:
         startup_config_calls = len(config_threads)
         assert startup_config_calls == 0  # the launch scope is project identity only, no settings
@@ -7802,9 +7812,7 @@ async def test_status_responsive_during_slow_list_sessions(tmp_path: Path) -> No
 
     server.manager.list_sessions_read_only = blocked_catalog
     reader, writer = await _connect(server)
-    status_reader, status_writer = await asyncio.open_connection(
-        "127.0.0.1", server.port
-    )
+    status_reader, status_writer = await open_serve_tcp(server)
     try:
         await _request(reader, writer, 1, "hello", {"protocol_version": "1.2"})
         await _request(
@@ -9248,10 +9256,7 @@ async def test_slash_wire_pin_matches_origin_main_fixture(tmp_path: Path) -> Non
         "hello",
         {"protocol_version": "1.2", "features": ["serve_observers"]},
     )
-    assert observer_server.port is not None
-    observer_reader, observer_writer = await asyncio.open_connection(
-        "127.0.0.1", observer_server.port
-    )
+    observer_reader, observer_writer = await open_serve_tcp(observer_server)
     try:
         observed.append(
             await _raw_response_line(
@@ -10103,9 +10108,7 @@ async def test_slash_status_transcript_work_does_not_block_serve(
 ) -> None:
     server = ZetaServer(home=tmp_path, port=0, provider="codex")
     reader, writer, sid = await _ready_extensions(server)
-    observer_reader, observer_writer = await asyncio.open_connection(
-        "127.0.0.1", server.port
-    )
+    observer_reader, observer_writer = await open_serve_tcp(server)
     entered = threading.Event()
     release = threading.Event()
     worker_completed = threading.Event()
@@ -10178,10 +10181,13 @@ async def test_slash_status_transcript_work_does_not_block_serve(
                 with socket.create_connection(("127.0.0.1", server.port)) as probe:
                     probe.settimeout(10)
                     with probe.makefile("rwb") as stream:
+                        # test-contract: transport synchronous socket probe from another thread
                         stream.write(
                             b'{"jsonrpc":"2.0","id":"probe-hello","method":"hello",'
                             b'"params":{"protocol_version":"1.2","role":"observer",'
-                            b'"features":["serve_observers","ping"]}}\n'
+                            b'"token":'
+                            + json.dumps(tcp_token(server.home, server.port)).encode()
+                            + b',"features":["serve_observers","ping"]}}\n'
                         )
                         stream.flush()
                         probe_frames.append(json.loads(stream.readline()))
@@ -11555,7 +11561,7 @@ async def test_failed_wake_turn_keeps_durable_notification_input(
     await writer.wait_closed()
     await asyncio.sleep(0.05)
     try:
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        reader, writer = await open_serve_tcp(server)
         await _request(reader, writer, 4, "hello", {"protocol_version": "1.0"})
         await _frames_until_event(reader, "agent_end")
         for _ in range(10000):
@@ -11599,7 +11605,7 @@ async def test_foreground_abort_retries_interrupted_notification_turn(
     await writer.wait_closed()
     await asyncio.sleep(0.05)
     try:
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        reader, writer = await open_serve_tcp(server)
         await _request(
             reader,
             writer,
@@ -11661,7 +11667,7 @@ async def test_session_abort_does_not_retry_notification_turn(
     await writer.wait_closed()
     await asyncio.sleep(0.05)
     try:
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        reader, writer = await open_serve_tcp(server)
         features = ["abort_scope"] if scope is not None else []
         await _request(
             reader,
@@ -11712,7 +11718,7 @@ async def test_repeated_foreground_notification_aborts_schedule_one_retry_each(
     await writer.wait_closed()
     await asyncio.sleep(0.05)
     try:
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        reader, writer = await open_serve_tcp(server)
         await _request(
             reader,
             writer,
@@ -11776,7 +11782,7 @@ async def test_foreground_aborts_after_notification_retry_report_idle(
     await writer.wait_closed()
     await asyncio.sleep(0.05)
     try:
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        reader, writer = await open_serve_tcp(server)
         await _request(
             reader,
             writer,
@@ -11836,7 +11842,7 @@ async def test_disconnected_wake_turn_reuses_durable_notification_input(
     await writer.wait_closed()
     await asyncio.sleep(0.05)
     try:
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        reader, writer = await open_serve_tcp(server)
         await _request(reader, writer, 4, "hello", {"protocol_version": "1.0"})
         await asyncio.wait_for(backend.started.wait(), TIMEOUT)
         writer.close()
@@ -11847,7 +11853,7 @@ async def test_disconnected_wake_turn_reuses_durable_notification_input(
             await asyncio.sleep(0)
         assert len(store.agent_notifications()) == 1
 
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        reader, writer = await open_serve_tcp(server)
         await _request(reader, writer, 5, "hello", {"protocol_version": "1.0"})
         await _request(reader, writer, 6, "send", {"text": "retry"})
         await _frames_until_event(reader, "agent_end")
@@ -11891,7 +11897,7 @@ async def test_send_immediately_after_reconnect_does_not_steal_wake_turn(
     await writer.wait_closed()
     await asyncio.sleep(0.05)
     try:
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        reader, writer = await open_serve_tcp(server)
         await _request(reader, writer, 4, "hello", {"protocol_version": "1.0"})
         rejected = await _request(reader, writer, 5, "send", {"text": "user now"})
         assert rejected[-1]["error"]["code"] == -32004
@@ -11932,7 +11938,7 @@ async def test_disconnected_child_survives_client_reconnect(tmp_path: Path) -> N
     await writer.wait_closed()
     await asyncio.sleep(0.05)
     try:
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        reader, writer = await open_serve_tcp(server)
         await _request(reader, writer, 4, "hello", {"protocol_version": "1.0"})
         await _request(reader, writer, 5, "resume", {"session_id": session_id})
         assert server.controllers.attached().runtime.loop is loop
@@ -11963,7 +11969,7 @@ async def test_reconnect_runs_pending_notification_turn_once(tmp_path: Path) -> 
     await writer.wait_closed()
     await asyncio.sleep(0.05)
     try:
-        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        reader, writer = await open_serve_tcp(server)
         frames = await _request(reader, writer, 4, "hello", {"protocol_version": "1.0"})
         frames += await _frames_until_event(reader, "agent_end")
         assert any(

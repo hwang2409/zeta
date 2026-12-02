@@ -12,9 +12,9 @@ publisher's ``RowFacts``. A source is one of:
 - ``CARRIED``: the publisher holds its committed row and passes ``RowFacts.seq``.
 - ``LIVE``: the frame has no history row.
 - ``PublishFirst(key)``: the row installs after publication (assistant_message,
-  the user echo without a delivery id). The publisher passes ``RowFacts.seq`` =
-  the newest resident seq at publication; replay copies wait until ``key`` finds
-  the first matching row after it (see ``ReplayOutput.defer_replay``).
+  a user echo whose row is not committed at acceptance). The publisher passes
+  ``RowFacts.seq`` = the newest resident seq at publication; replay copies wait
+  until ``key`` finds the first matching row after it.
 
 A kind or variant with no entry raises ``UnroutedEvent``; serve fails closed.
 
@@ -131,7 +131,7 @@ Classifier = Callable[[Mapping[str, Any], RowFacts, "str | None"], str]
 def _user_message(fields: Mapping[str, Any], facts: RowFacts, owner: str | None) -> str:
     if fields.get("mode") == "steer":
         return "steer"
-    return "delivered" if facts.delivery_id is not None else "undelivered"
+    return facts.variant or ("delivered" if facts.delivery_id is not None else "undelivered")
 
 
 def _tool_end(fields: Mapping[str, Any], facts: RowFacts, owner: str | None) -> str:
@@ -214,6 +214,7 @@ _LIVE_KINDS = (
 
 ROUTES: dict[tuple[EventDescriptor, str], Source] = {
     **{(event, ""): LIVE for event in _LIVE_KINDS},
+    (EventDescriptor.USER_MESSAGE, "committed"): CARRIED,
     (EventDescriptor.USER_MESSAGE, "delivered"): lambda fields, facts: DeliveredMessage(
         str(facts.delivery_id)
     ),

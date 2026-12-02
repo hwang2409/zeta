@@ -292,14 +292,14 @@ async def test_revocation_preserves_configured_grants_across_resolver_refresh(
             "write", {"path": "output.txt", "content": "hello"}
         )
         assert (
-            policy.decide_for_child(child_call, parent_cwd=tmp_path, child_cwd=tmp_path)
+            policy.decide(child_call)
             is ApprovalDecision.ALLOW
         )
         assert policy.clear_session_allow() == {ApprovalRule("write")}
         registry.set_approval_policy(policy)
         assert policy.always_allow == configured
         assert (
-            policy.decide_for_child(child_call, parent_cwd=tmp_path, child_cwd=tmp_path)
+            policy.decide(child_call)
             is ApprovalDecision.ASK
         )
         assert not policy.session_allow
@@ -423,12 +423,6 @@ async def test_permissions_revokes_only_session_grants_without_replaying_calls(
         ):
             capability = registry.resolve_call("bash", {"command": command})
             assert policy.decide(capability) == expected
-            assert (
-                policy.decide_for_child(
-                    capability, parent_cwd=tmp_path, child_cwd=tmp_path
-                )
-                == expected
-            )
         assert policy.always_allow == {ApprovalRule("bash", "git status*")}
         assert policy.always_ask == {ApprovalRule("bash", "git push*")}
         assert policy.always_deny == {ApprovalRule("bash", "rm *")}

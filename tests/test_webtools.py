@@ -5,10 +5,12 @@ import gzip
 import threading
 import zlib
 from contextlib import contextmanager
+from io import StringIO
 from pathlib import Path
 
 import httpx
 import pytest
+from rich.console import Console
 
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail
@@ -16,12 +18,19 @@ from zeta.codex import CodexLoginRequiredError
 from zeta.core.approval import ApprovalPolicy
 from zeta.core.store import ConversationStore
 from zeta.core.tool_dispatch import dispatch_tool_calls
-from zeta.protocol.types import StreamEventType, ToolCall, flatten_tool_content
+from zeta.protocol.types import (
+    StreamEvent,
+    StreamEventType,
+    ToolCall,
+    flatten_tool_content,
+)
 from zeta.runtime.loop import AgentLoop
 from zeta.runtime.loop.agent import _validated_tool_result
+from zeta.server import event_contract
 from zeta.skills import SkillCatalog
 from zeta.tools import ToolRegistry, websearch
 from zeta.tools import fetch as fetch_tool
+from zeta.tui.render import render_event
 
 _ASYNC_CLIENT = httpx.AsyncClient
 _ASYNC_HANDLE_REQUEST = httpx.AsyncHTTPTransport.handle_async_request
@@ -1293,6 +1302,121 @@ async def test_fetch_blocks_mapped_cloud_metadata_addresses(
 
     assert result["isError"] is True
     assert "cloud metadata" in result["content"][0]["text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("host", "classification"),
+    [
+        ("169.254.169.254", "refused"),
+        ("169.254.170.2", "refused"),
+        ("169.254.170.23", "refused"),
+        ("100.100.100.200", "refused"),
+        ("[FD00:EC2::254]", "refused"),
+        ("[fd00:ec2::254%25en0]", "refused"),
+        ("[fd00:ec2::23]", "refused"),
+        ("[fd20:ce::254]", "refused"),
+        ("[::ffff:169.254.170.2]", "refused"),
+        ("[::100.100.100.200]", "refused"),
+        ("[::ffff:0:169.254.169.254]", "refused"),
+        ("[64:ff9b::a9fe:a9fe]", "refused"),
+        ("[64:ff9b:1:a9fe:a9:fe00::]", "refused"),
+        ("[2001:0:a9fe:a9fe:8000:63bf:3fff:fdfe]", "refused"),
+        ("[2001:0:c000:201:8000:63bf:5601:5601]", "refused"),
+        ("[64:ff9b::6464:64c8]", "refused"),
+        ("[2002:a9fe:a9fe::1]", "refused"),
+        ("169.254.169.253", "notice"),
+        ("192.168.1.5", "notice"),
+        ("127.0.0.1", "notice"),
+        ("[::1]", "notice"),
+        ("[fd00:ec2::255]", "notice"),
+        ("[fe80::1]", "notice"),
+        ("100.100.100.201", "public"),
+        ("[::ffff:0:169.254.169.253]", "public"),
+        ("[64:ff9b::a9fe:a9fd]", "public"),
+        ("[64:ff9b:1:a9fe:a9:fd00::]", "public"),
+        ("[2001:0:c000:201:8000:63bf:5601:5602]", "public"),
+        ("[2002:a9fe:a9fd::1]", "public"),
+        ("[2001:db8::a9fe:a9fe]", "public"),
+    ],
+)
+async def test_fetch_classifies_metadata_and_nearby_targets(
+    monkeypatch: pytest.MonkeyPatch, host: str, classification: str
+) -> None:
+    def no_dns(*args, **kwargs):
+        pytest.fail("literal targets must not use DNS")
+
+    monkeypatch.setattr(fetch_tool.socket, "getaddrinfo", no_dns)
+    addresses = await fetch_tool._target_addresses(f"http://{host}/")
+    if classification == "refused":
+        with pytest.raises(ValueError, match="refusing cloud metadata target"):
+            fetch_tool._classify_target(addresses)
+    else:
+        assert fetch_tool._classify_target(addresses) is (classification == "notice")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("target", "resolved", "redirect"),
+    [
+        ("[64:ff9b::a9fe:aa02]", (), False),
+        ("169.254.170.2", (), True),
+        ("alias.test", ("93.184.216.35", "64:ff9b::6464:64c8"), True),
+        ("alias.test", ("93.184.216.35", "64:ff9b:1:a9fe:a9:fe00::"), True),
+        ("alias.test", ("fd20:ce::254",), False),
+        ("METADATA.GOOGLE.INTERNAL.", ("93.184.216.35",), True),
+        ("metadata.goog", ("93.184.216.35",), False),
+    ],
+)
+async def test_fetch_refuses_metadata_before_transport(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+    resolved: tuple[str, ...],
+    redirect: bool,
+) -> None:
+    requests: list[str] = []
+    destination = f"http://{target}/"
+    start = "http://93.184.216.36/"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.headers["host"]
+        requests.append(host)
+        if host == "93.184.216.36":
+            return httpx.Response(302, headers={"location": "http://93.184.216.37/"}, request=request)
+        if host == "93.184.216.37":
+            return httpx.Response(302, headers={"location": destination}, request=request)
+        return httpx.Response(200, text="unreachable", request=request)
+
+    def getaddrinfo(host, port, *args, **kwargs):
+        assert host == target.lower()
+        return [(0, 0, 0, "", (address, port)) for address in resolved]
+
+    _mock_client(monkeypatch, handler)
+    monkeypatch.setattr(fetch_tool.socket, "getaddrinfo", getaddrinfo)
+    call = ToolCall("fetch-1", "fetch", {"url": start if redirect else destination})
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    try:
+        result = await registry.execute(call)
+    finally:
+        await registry.close()
+
+    refusal = "refusing cloud metadata target"
+    assert result["isError"] is True, result
+    assert refusal in result["content"][0]["text"]
+    assert requests == (["93.184.216.36", "93.184.216.37"] if redirect else [])
+    event = StreamEvent(
+        StreamEventType.TOOL_EXECUTION_END,
+        tool_call=call,
+        tool_result=_validated_tool_result(result, call.id),
+    )
+    output = StringIO()
+    Console(file=output, force_terminal=False, width=120).print(render_event(event))
+    assert refusal in output.getvalue()
+    for fidelity in (False, True):
+        wire_result = event_contract.tool_end(event, fidelity=fidelity)["tool_result"]
+        assert wire_result["is_error"] is True
+        assert refusal in wire_result["content"]
 
 
 @pytest.mark.asyncio

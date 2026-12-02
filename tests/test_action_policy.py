@@ -782,7 +782,8 @@ def test_child_action_approval_uses_resolved_capability(tmp_path: Path) -> None:
     assert request.action == capability.action
 
 
-def test_action_subject_child_cwd_binding_is_preserved(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_action_subject_child_cwd_binding_is_preserved(tmp_path: Path) -> None:
     parent = tmp_path / "parent"
     child = tmp_path / "child"
     parent.mkdir()
@@ -797,20 +798,23 @@ def test_action_subject_child_cwd_binding_is_preserved(tmp_path: Path) -> None:
         binding=ApprovalBinding.CWD,
     )
 
-    same_decision, same_binding = policy.decide_for_child_with_binding(
-        capability, parent_cwd=parent, child_cwd=parent
+    same = await policy.authorize_capability(
+        ToolCall("same", "task", {}), capability,
+        request_key=("child", "same"), rule_cwd=str(parent), target_cwd=lambda: str(parent),
     )
-    other_decision, other_binding = policy.decide_for_child_with_binding(
-        capability, parent_cwd=parent, child_cwd=child
+    other = await policy.authorize_capability(
+        ToolCall("other", "task", {}), capability,
+        request_key=("child", "other"), rule_cwd=str(parent), target_cwd=lambda: str(child),
     )
 
-    assert same_decision is ApprovalDecision.ALLOW
-    assert isinstance(same_binding, ApprovedCwdExecution)
-    assert other_decision is ApprovalDecision.ASK
-    assert other_binding is None
+    assert same.decision is ApprovalDecision.ALLOW
+    assert isinstance(same.execution, ApprovedCwdExecution)
+    assert other.decision is ApprovalDecision.ASK
+    assert isinstance(other.execution, ApprovedCwdExecution)
 
 
-def test_action_path_subject_binds_child_target(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_action_path_subject_binds_child_target(tmp_path: Path) -> None:
     parent = tmp_path / "parent"
     child = tmp_path / "child"
     allowed = child / "allowed"
@@ -827,13 +831,14 @@ def test_action_path_subject_binds_child_target(tmp_path: Path) -> None:
         binding=ApprovalBinding.PATH,
     )
 
-    decision, binding = policy.decide_for_child_with_binding(
-        capability, parent_cwd=parent, child_cwd=child
+    authorization = await policy.authorize_capability(
+        ToolCall("path", "artifact", {}), capability,
+        request_key=("child", "path"), rule_cwd=str(parent), target_cwd=lambda: str(child),
     )
 
-    assert decision is ApprovalDecision.ALLOW
-    assert binding is not None
-    assert binding.target == str(allowed / "result.txt")
+    assert authorization.decision is ApprovalDecision.ALLOW
+    assert authorization.execution is not None
+    assert authorization.execution.target == str(allowed / "result.txt")
 
 
 def test_always_allow_scope_round_trips_to_current_action() -> None:

@@ -17,6 +17,7 @@ from urllib.parse import urlencode
 
 import httpx
 
+from ..accounts.store import AccountCredentials
 from ..oauth import OAuthTokens, _display_metadata, error_body_excerpt
 from .anthropic_payload import (
     ANTHROPIC_MAX_BASE64_CHARACTERS,
@@ -570,10 +571,16 @@ class AnthropicBackend(CompletionBackend):
         self._lease.retire()
 
     async def aclose(self, *, report_failure=None):
-        self._lease.start_close()
-        return await close_transport_resources(
-            self._lease.aclose(report_failure), report_failure=report_failure
-        )
+        self._lease.retire()
+        try:
+            if isinstance(self.token_store, AccountCredentials):
+                await self.token_store.store.aclose()
+        finally:
+            self._lease.start_close()
+            outcome = await close_transport_resources(
+                self._lease.aclose(report_failure), report_failure=report_failure
+            )
+        return outcome
 
     async def _refresh_token(self) -> str:
         return await self._lease.refresh(self.token_store.refresh_token)
@@ -610,7 +617,11 @@ class AnthropicBackend(CompletionBackend):
         completed = False
         primary_exception: BaseException | None = None
         try:
-            token = token if token is not None else await self.token_store.access_token(client)
+            if token is None:
+                if probe:
+                    token = await self.token_store.access_token(client)
+                else:
+                    token = await self._lease.turn_token(self.token_store.access_token)
             payload = {
                 "model": self.model, "messages": [{"role": "user", "content": "x"}],
                 "max_tokens": 1, "stream": True,

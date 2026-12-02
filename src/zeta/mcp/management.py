@@ -27,6 +27,7 @@ from .config import (
     home_config_path,
     overlay_mcp_configs,
     parse_mcp_config,
+    parse_project_mcp_config,
     project_overlay_path,
 )
 from .envelope import MCPCallLimits
@@ -573,7 +574,9 @@ class MCPManagementService:
         )
         config = parse_mcp_config(home_path, user_document)
         if project_path is not None and project_path != home_path:
-            config = overlay_mcp_configs(config, parse_mcp_config(project_path, project_document))
+            config = overlay_mcp_configs(
+                config, parse_project_mcp_config(project_path, project_document, home=self.home)
+            )
         allowed: set[str] = set()
         sources: dict[str, Path] = {}
         project_servers = (
@@ -1048,7 +1051,12 @@ class MCPManagementService:
                 servers = self._servers(document, path)
                 if name in servers:
                     item = self._managed(name, selected, servers[name], self._parse_object(trust_path, files), project)
-                    return item, parse_mcp_config(path, document).configured_servers.get(name)
+                    config = (
+                        parse_project_mcp_config(path, document, home=self.home)
+                        if selected == "project"
+                        else parse_mcp_config(path, document)
+                    )
+                    return item, config.configured_servers.get(name)
         raise MCPManagementError("unknown MCP server", code="invalid_params")
 
     async def test(

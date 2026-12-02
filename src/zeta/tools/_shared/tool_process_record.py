@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
+from ...core.process_env import subprocess_env
 from ...core.session import env_home
 from ...core.session_files import SessionError
 
@@ -145,6 +146,7 @@ def _lsof_holders(path: Path) -> set[int]:
     try:
         listed = subprocess.run(
             [lsof, "-t", "--", str(path)], capture_output=True, text=True, timeout=10, check=False,
+            env=subprocess_env(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return set()
@@ -252,6 +254,7 @@ def _executable_name(pid: int) -> str:
     try:
         listed = subprocess.run(
             ["ps", "-o", "comm=", "-p", str(pid)], capture_output=True, text=True, timeout=10, check=False,
+            env=subprocess_env(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return "unknown command"
