@@ -231,8 +231,11 @@ async def run_handler_with_abort(
 
     The abort signal and every cancel of the caller's task are requests. The
     handler task gets one cancel for all of them, then has
-    HANDLER_CANCEL_DRAIN_SECONDS to finish before it is detached.
+    HANDLER_CANCEL_DRAIN_SECONDS to finish before it is detached, unless
+    the handler committed work that requires terminal delivery.
     """
+    # Parallel handlers can share an abort generation, but not delivery state.
+    execution_signal = AbortSignal(execution_signal.registry, execution_signal.generation)
     handler_task = asyncio.create_task(
         _invoke_then_close(handler, arguments, execution_signal, stream_publisher)
     )
@@ -255,13 +258,16 @@ async def run_handler_with_abort(
     signal_watch = asyncio.create_task(cancel_on_signal())
     try:
         while not handler_task.done():
-            if deadline is not None and clock.time() >= deadline:
-                _detach(handler_task, tool_call_id)
-                break
+            timeout = None
+            if deadline is not None and not execution_signal.terminal_delivery_required:
+                timeout = deadline - clock.time()
+                if timeout <= 0:
+                    _detach(handler_task, tool_call_id)
+                    break
             try:
                 await asyncio.wait(
                     {handler_task} if signal_watch.done() else {handler_task, signal_watch},
-                    timeout=None if deadline is None else deadline - clock.time(),
+                    timeout=timeout,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
             except asyncio.CancelledError:

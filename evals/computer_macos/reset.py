@@ -61,6 +61,12 @@ class Desktop(MacBackend):
         self.frontmost_refused = False
         super().__init__([*argv, "--confine-to-window"], preserve_on_cancel=True)
 
+    def _start_helper(self, generation: int) -> None:
+        # The native claim belongs to the original process, not the adapter.
+        if generation != 0:
+            raise TaskSafetyStop("restart the confined eval trial/session to establish a new fixture window claim")
+        super()._start_helper(generation)
+
     async def _call(self, op: str, **args: object) -> dict:
         if self.unsafe is not None:
             raise self.unsafe

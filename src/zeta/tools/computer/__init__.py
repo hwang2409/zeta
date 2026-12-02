@@ -59,6 +59,7 @@ class _Handled:
     content: list[dict[str, Any]] | None = None
     structured: dict[str, Any] | None = None
     screenshot: bool = False
+    error: bool = False
 
 
 _NO_VISIBLE_CHANGE = "no visible change; the action may have missed or the UI may still be updating"
@@ -210,7 +211,13 @@ async def _edit_text(
     bundle = state.frontmost_bundle_id
     if not bundle:
         raise _BadAction("no frontmost app; take a fresh observation with observe")
-    receipt = await backend.edit_text(element_id, bundle, edits, abort_signal=abort_signal)
+    try:
+        receipt = await backend.edit_text(element_id, bundle, edits, abort_signal=abort_signal)
+    except ComputerError as exc:
+        if exc.code != "outcome_unverified":
+            raise
+        return _Handled([text_block(f"edit_text failed: {EDIT_OUTCOME_UNVERIFIED}")],
+                        {"computer": {"outcome_unverified": True}}, error=True)
     summary = (f"edit_text: {receipt['changed_operations']} changed operations, "
                f"{receipt['final_chars']} chars, {receipt['final_lines']} lines; revision {receipt['revision']}")
     return _Handled([text_block(summary)], {"computer": dict(receipt)})
@@ -693,7 +700,7 @@ async def _computer(registry: ToolRegistry, args: dict[str, Any], abort_signal: 
         content = handled.content or []
         structured = handled.structured
         screenshot = handled.screenshot
-        error = False
+        error = handled.error
     except _BadAction as exc:
         content = [text_block(str(exc))]
     except ComputerError as exc:
@@ -703,10 +710,7 @@ async def _computer(registry: ToolRegistry, args: dict[str, Any], abort_signal: 
             state = None
         control = _control(exc)
         completed = run.completed or exc.completed
-        if action == "edit_text" and exc.code == "outcome_unverified":
-            structured = {"computer": {"outcome_unverified": True}}
-            message = EDIT_OUTCOME_UNVERIFIED
-        elif exc.show_in_receipt:
+        if exc.show_in_receipt:
             diagnostic = message = exc.message
         else:
             message = _REFUSAL_REASON.get(exc.code, exc.message)

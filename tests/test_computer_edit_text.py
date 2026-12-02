@@ -18,6 +18,7 @@ from tests.test_serve_projection import _wire
 from zeta.agent.tool_results import validated_tool_result
 from zeta.config.settings import ComputerUseConfig
 from zeta.protocol.types import StreamEvent, StreamEventType, ToolCall
+from zeta.runtime import execution
 from zeta.runtime.cleanup import close_session
 from zeta.server.handlers.history_projection import _history_entry_rows
 from zeta.tools.computer import mac as mac_module
@@ -120,7 +121,7 @@ async def test_cancel_before_edit_dispatch(tmp_path: Path, monkeypatch: pytest.M
             released.set()
             result = await await_or_fail(task, what="edit cancelled before dispatch")
             assert ops.read_text().splitlines() == ["hello", "state"]
-            assert result["isError"] and "cancel" in result["content"][0]["text"].lower()
+            assert result["isCanceled"] is True
         finally:
             task.cancel()
             await await_or_fail(asyncio.gather(task, return_exceptions=True), what="cancelled tool drained")
@@ -157,6 +158,68 @@ async def test_cancel_after_edit_dispatch_does_not_stop_helper(tmp_path: Path, m
         send.set()
         await await_or_fail(asyncio.gather(task, return_exceptions=True), what="worker drained")
         await asyncio.to_thread(backend.close)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["success", "unverified"])
+async def test_registry_abort_delivers_committed_edit_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode) -> None:
+    backend = MacBackend([sys.executable, str(FAKE)])
+    entered = asyncio.Event()
+    send = Event()
+    loop = asyncio.get_running_loop()
+    request = backend._client.request
+    ops = tmp_path / "ops"
+    monkeypatch.setenv("FAKE_COMPUTER_OPS", str(ops))
+    monkeypatch.setenv("FAKE_COMPUTER_EDIT_REPLY", mode)
+    monkeypatch.setattr(execution, "HANDLER_CANCEL_DRAIN_SECONDS", 0.01)
+
+    def queued(op, **args):
+        if op == "ax_action":
+            loop.call_soon_threadsafe(entered.set)
+            assert send.wait(10)
+        return request(op, **args)
+
+    # test-contract: seam hold the real worker before it writes to the pipe
+    monkeypatch.setattr(backend._client, "request", queued)
+    async with _computer_registry(tmp_path) as registry:
+        registry.computer_backend = backend
+        task = asyncio.create_task(registry.execute(_edit_call()))
+        try:
+            await await_or_fail(entered.wait(), what="edit committed before pipe write")
+            registry.abort()
+            done, _ = await asyncio.wait({task}, timeout=0.2)
+            assert not done, f"registry returned before committed edit settled: {task.result()}"
+            send.set()
+            result = await await_or_fail(task, what="terminal edit receipt delivered")
+            computer = result["structuredContent"]["computer"]
+            if mode == "success":
+                assert not result["isError"]
+                assert EDIT_RECEIPT.items() <= computer.items()
+            else:
+                assert result["isError"] and computer["outcome_unverified"] is True
+            assert ops.read_text().splitlines() == ["hello", "state", "ax_action"]
+        finally:
+            send.set()
+            await await_or_fail(asyncio.gather(task, return_exceptions=True), what="registry execution drained")
+            await asyncio.to_thread(backend.close)
+
+
+@pytest.mark.asyncio
+async def test_confined_edit_transport_loss_requires_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ops = tmp_path / "ops"
+    monkeypatch.setenv("FAKE_COMPUTER_OPS", str(ops))
+    monkeypatch.setenv("FAKE_COMPUTER_EDIT_REPLY", "malformed_utf8")
+    backend = Desktop([sys.executable, str(FAKE)])
+    async with _computer_registry(tmp_path) as registry:
+        registry.computer_backend = backend
+        try:
+            edit = await registry.execute(_edit_call())
+            assert edit["isError"] and edit["structuredContent"]["computer"]["outcome_unverified"] is True
+            observe = await registry.execute(ToolCall("observe", "computer", {"action": "observe"}))
+            assert observe["isError"] and "restart the confined eval trial/session" in observe["content"][0]["text"]
+            assert ops.read_text().splitlines() == ["hello", "state", "ax_action"]
+        finally:
+            await asyncio.to_thread(backend.close)
 
 
 @pytest.mark.asyncio

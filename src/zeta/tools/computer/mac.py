@@ -189,6 +189,8 @@ class MacBackend:
                 raise asyncio.CancelledError
             # Submission commits the request, not the cancellable asyncio wrapper.
             worker = self._edit_worker.submit(self._client.request, "ax_action", **args)
+            if abort_signal is not None:
+                abort_signal.require_terminal_delivery()
         finally:
             self._lifecycle.release()
         request = asyncio.wrap_future(worker)
