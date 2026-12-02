@@ -157,16 +157,18 @@ class HelperClient:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
-        if self._sel is not None:
-            self._sel.close()
-            self._sel = None
-        if proc.stdout is not None:
-            proc.stdout.close()
-        if self._stderr is not None:
-            self._stderr.close()
-            self._stderr = None
-        self._buf = b""
-        self._proc = None
+        # A stopped helper unblocks its request; let that worker exit before closing its pipes.
+        with self._lock:
+            if self._sel is not None:
+                self._sel.close()
+                self._sel = None
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if self._stderr is not None:
+                self._stderr.close()
+                self._stderr = None
+            self._buf = b""
+            self._proc = None
 
     def __enter__(self) -> Self:
         self.start()
@@ -179,13 +181,13 @@ class HelperClient:
 
     def request(self, op: str, *, timeout: float | None = None, **args: object) -> dict:
         """Send one operation under one deadline covering lock, write, and read."""
-        if self._proc is None or self._sel is None:
-            raise RuntimeError("helper not started")
         duration = self._timeout if timeout is None else timeout
         deadline = time.monotonic() + duration
         if not self._lock.acquire(timeout=max(0.0, duration)):
             raise HelperTimeout(f"helper did not respond within {duration}s")
         try:
+            if self._proc is None or self._sel is None:
+                raise RuntimeError("helper not started")
             request_id = self._next_id
             self._next_id += 1
             self._write({"id": request_id, "op": op, **args}, deadline)
@@ -202,8 +204,8 @@ class HelperClient:
     @staticmethod
     def _parse_response(line: bytes, request_id: int) -> dict:
         try:
-            response = json.loads(line)
-        except json.JSONDecodeError as exc:
+            response = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise HelperProtocolError("invalid helper response JSON") from exc
         if not isinstance(response, dict):
             raise HelperProtocolError("helper response is not an object")
