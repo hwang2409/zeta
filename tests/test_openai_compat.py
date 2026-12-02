@@ -221,6 +221,28 @@ async def test_unknown_capabilities_use_json_without_optional_fields_and_reject_
 
 
 @pytest.mark.asyncio
+async def test_compaction_summary_is_sent_as_user_history():
+    def handler(request):
+        assert json.loads(request.content)["messages"] == [
+            {"role": "system", "content": "instructions"},
+            {"role": "user", "content": "compacted history"},
+            {"role": "assistant", "content": "earlier answer"},
+            {"role": "user", "content": "continue"},
+        ]
+        return httpx.Response(200, content=sse(chunk({"content": "next answer"}, "stop")))
+
+    history = [
+        Message(MessageRole.SYSTEM, [TextContent("instructions")]),
+        Message(MessageRole.COMPACTION, [TextContent("compacted history")]),
+        Message(MessageRole.ASSISTANT, [TextContent("earlier answer")]),
+        Message(MessageRole.USER, [TextContent("continue")]),
+    ]
+    async with backend(handler) as service:
+        events = await collect(service, history)
+    assert events[-1].message.content == [TextContent("next answer")]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("arguments", ['{', '[]', '{} {}', '{"a":NaN}', '{"a":1,"a":2}'])
 async def test_invalid_tool_arguments_cannot_publish_a_parallel_batch(arguments):
     stream = sse(chunk({"tool_calls": [tool(0, "{}", id="a", name="read"), tool(1, arguments, id="b", name="read")]}, "tool_calls"))

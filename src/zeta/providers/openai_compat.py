@@ -141,6 +141,24 @@ class _ChatTurn:
             raise response_error(403) if reason == "content_filter" else upstream_error(None)
         delta = choice.get("delta" if streaming else "message")
         delta = _object(delta) if delta is not None else {}
+        text, thinking, has_calls = self._consume_delta(delta, streaming=streaming)
+        if reason:
+            self.finish_reason = reason
+        if text or thinking or has_calls or reason:
+            report_transport_activity(TransportActivity.MODEL_PROGRESS)
+        events = []
+        if not self.started:
+            self.started = True
+            events.append(StreamEvent(StreamEventType.MESSAGE_START, data={"model": self.model}))
+        if thinking:
+            self.thinking.append(thinking)
+            events.append(StreamEvent(StreamEventType.MESSAGE_UPDATE, content=ThinkingContent(thinking)))
+        if text:
+            self.text.append(text)
+            events.append(StreamEvent(StreamEventType.MESSAGE_UPDATE, delta=text))
+        return events
+
+    def _consume_delta(self, delta: dict, *, streaming: bool) -> tuple[str, str, bool]:
         text = _text(delta.get("content"))
         thinking = _text(delta.get("reasoning")) or _text(delta.get("reasoning_content"))
         _collect_opaque(delta, self.opaque)
@@ -167,21 +185,7 @@ class _ChatTurn:
             reasoning_metadata(self.scope, self.opaque, {
                 str(i): call.opaque for i, call in self.calls.items() if call.opaque
             })
-        if reason:
-            self.finish_reason = reason
-        if text or thinking or calls or reason:
-            report_transport_activity(TransportActivity.MODEL_PROGRESS)
-        events = []
-        if not self.started:
-            self.started = True
-            events.append(StreamEvent(StreamEventType.MESSAGE_START, data={"model": self.model}))
-        if thinking:
-            self.thinking.append(thinking)
-            events.append(StreamEvent(StreamEventType.MESSAGE_UPDATE, content=ThinkingContent(thinking)))
-        if text:
-            self.text.append(text)
-            events.append(StreamEvent(StreamEventType.MESSAGE_UPDATE, delta=text))
-        return events
+        return text, thinking, bool(calls)
 
     def end(self) -> list[StreamEvent]:
         calls = [(delta.finish(), delta.opaque) for _, delta in sorted(self.calls.items())]

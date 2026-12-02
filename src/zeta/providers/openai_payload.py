@@ -72,6 +72,41 @@ def _image(block: dict, metadata: OpenAIModelMetadata) -> dict:
     return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{block['data']}"}}
 
 
+def _message_row(
+    message: Message, capabilities: OpenAIModelMetadata, scope: str,
+) -> dict[str, Any] | None:
+    parts, calls = [], []
+    assistant = message.role is MessageRole.ASSISTANT
+    fields, call_fields = _replay(message, scope) if assistant else ({}, {})
+    role = message.role.value if message.role in (MessageRole.SYSTEM, MessageRole.ASSISTANT) else "user"
+    if is_harness_notification(message):
+        role = "user"
+        parts.append({"type": "text", "text": f"{HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER}\n"})
+    for block in images_before_prompt(message):
+        if isinstance(block, TextContent):
+            parts.append({"type": "text", "text": block.text})
+        elif isinstance(block, ImageContent):
+            if role != "user":
+                raise OpenAICompatError("OpenAI-compatible images require a user message", code="invalid_request")
+            parts.append(_image(block.to_dict(), capabilities))
+        elif isinstance(block, ToolUseContent) and assistant:
+            call = block.tool_call
+            extra = call_fields.get(call.id, {})
+            calls.append({
+                "id": call.id, "type": "function",
+                "function": {"name": call.name, "arguments": json.dumps(call.arguments, allow_nan=False)},
+                **{key: extra[key] for key in REASONING_FIELDS if key in extra},
+            })
+    content = parts if any(p["type"] == "image_url" for p in parts) else "".join(p["text"] for p in parts)
+    if assistant and not content and not calls and not fields:
+        return None
+    row = {"role": role, "content": content or (None if assistant else "")}
+    if calls:
+        row["tool_calls"] = calls
+    row.update({key: fields[key] for key in REASONING_FIELDS if key in fields})
+    return row
+
+
 def chat_payload(
     messages: Sequence[Message], schemas: Sequence[ToolSchema], *,
     model: str, capabilities: OpenAIModelMetadata, scope: str,
@@ -92,36 +127,9 @@ def chat_payload(
         if tool_images:
             rows.append({"role": "user", "content": tool_images})
             tool_images = []
-        parts, calls = [], []
-        assistant = message.role is MessageRole.ASSISTANT
-        fields, call_fields = _replay(message, scope) if assistant else ({}, {})
-        role = message.role.value
-        if is_harness_notification(message):
-            role = "user"
-            parts.append({"type": "text", "text": f"{HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER}\n"})
-        for block in images_before_prompt(message):
-            if isinstance(block, TextContent):
-                parts.append({"type": "text", "text": block.text})
-            elif isinstance(block, ImageContent):
-                if role != "user":
-                    raise OpenAICompatError("OpenAI-compatible images require a user message", code="invalid_request")
-                parts.append(_image(block.to_dict(), capabilities))
-            elif isinstance(block, ToolUseContent) and assistant:
-                call = block.tool_call
-                extra = call_fields.get(call.id, {})
-                calls.append({
-                    "id": call.id, "type": "function",
-                    "function": {"name": call.name, "arguments": json.dumps(call.arguments, allow_nan=False)},
-                    **{key: extra[key] for key in REASONING_FIELDS if key in extra},
-                })
-        content = parts if any(p["type"] == "image_url" for p in parts) else "".join(p["text"] for p in parts)
-        if assistant and not content and not calls and not fields:
-            continue
-        row = {"role": role, "content": content or (None if assistant else "")}
-        if calls:
-            row["tool_calls"] = calls
-        row.update({key: fields[key] for key in REASONING_FIELDS if key in fields})
-        rows.append(row)
+        row = _message_row(message, capabilities, scope)
+        if row is not None:
+            rows.append(row)
     if tool_images:
         rows.append({"role": "user", "content": tool_images})
     payload: dict[str, Any] = {"model": model, "messages": rows}
