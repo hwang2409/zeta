@@ -16,7 +16,6 @@ from ..protocol.types import (
     OwnedCompletionBackend,
     is_owned_completion_backend,
 )
-from ..providers.openai_catalog import refresh_openai_catalog
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +41,8 @@ def prepare_session_budget(
         profile = OpenAIModelName.parse(model).profile
         if profile not in endpoints:
             raise ValueError("OpenAI endpoint profile is not configured")
+        from ..providers.openai_catalog import refresh_openai_catalog
+
         models = refresh_openai_catalog(home, endpoints)
         metadata = models.get(model, OpenAIModelMetadata())
     budget, pinned = resolve_session_budget(
