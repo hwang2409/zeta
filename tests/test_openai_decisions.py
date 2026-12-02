@@ -11,7 +11,7 @@ import pytest
 
 from zeta import decisions
 from zeta.accounts import AccountCredentials, AccountId, AccountStore
-from zeta.codex import CodexCredentialDriver, CodexHTTPError
+from zeta.codex import CodexBackendError, CodexCredentialDriver, CodexHTTPError
 from zeta.oauth import OAuthTokens
 
 _INPUT = "private-decisions-input-canary"
@@ -237,9 +237,17 @@ async def test_parses_typed_answers_and_refusal(fake_server):
         },
         {"type": "refusal", "name": "declined"},
     ]
-    reply["body"] = json.dumps(_result(answers)).encode()
+    extra = {"vendor_extra": _INPUT}
+    wire_answers = [answer | extra for answer in answers]
+    wire_answers[0]["choice"] = True  # A documented field on the wrong variant is also extra.
+    for answer in wire_answers[1:3]:
+        answer["probabilities"] = [row | extra for row in answer["probabilities"]]
+    wire_usage = _USAGE | extra | {
+        key: _USAGE[key] | extra for key in ("input_tokens_details", "output_tokens_details")
+    }
+    reply["body"] = json.dumps(_result(wire_answers) | extra | {"usage": wire_usage}).encode()
     result = await decisions.decide({"input": _INPUT, "questions": questions})
-    assert result == _result(answers)
+    assert result == _result(answers), "only documented response fields should reach the caller"
     [sent] = requests
     assert sent.headers["authorization"] == f"Bearer {_TOKEN}"
     assert sent.headers["chatgpt-account-id"] == "selected-account"
@@ -305,6 +313,39 @@ async def test_transport_error_does_not_chain_request_details(fake_server, caplo
         await decisions.decide({"input": _INPUT, "questions": [_PREDICATE]})
     assert caught.value.retryable
     _assert_private(caught.value, caplog.text)
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "error_type", "message"),
+    [
+        pytest.param(
+            200, json.dumps(_result([{"type": "refusal", "name": None}])).encode(),
+            CodexHTTPError, "could not close", id="success",
+        ),
+        pytest.param(
+            401, b"", decisions.DecisionsOAuthClosedError, "closed for this Codex account",
+            id="auth-error",
+        ),
+        pytest.param(200, b"invalid JSON", CodexHTTPError, "invalid response", id="parse-error"),
+    ],
+)
+async def test_client_close_failure_precedence(
+    fake_server, monkeypatch, caplog, status, body, error_type, message
+):
+    _, reply = fake_server
+    reply.update(status=status, body=body)
+
+    async def fail_close(_transport):
+        raise OSError(f"close diagnostic: {_TOKEN} {_INPUT}")
+
+    monkeypatch.setattr(httpx.MockTransport, "aclose", fail_close)
+    error = None
+    try:
+        await decisions.decide({"input": _INPUT, "questions": [_PREDICATE]})
+    except (CodexBackendError, OSError) as exc:
+        error = exc
+    assert type(error) is error_type and message in str(error), "wrong outcome after client close failed"
+    _assert_private(error, caplog.text)
 
 
 async def test_cancelled_constructor_closes_owned_client(fake_server, monkeypatch):

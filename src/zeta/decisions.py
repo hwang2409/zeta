@@ -18,6 +18,7 @@ from .core.http_privacy import private_http_io
 from .core.thread_call import run_owned_thread_call
 from .providers.factory import credential_store
 from .providers.transport import HTTPClientLease, retry_after_seconds
+from .runtime._async_close import merge_exception
 
 _URL = "https://api.openai.com/v1/decisions"
 _MODEL = "gpt-6-luna"
@@ -526,6 +527,37 @@ def _valid_answer(answer: object, question: Question) -> bool:
     return kind in (question["type"], "refusal") and _ANSWER_VALIDATORS[kind](answer, question)
 
 
+def _documented_answer(answer: dict) -> Answer:
+    name = answer["name"]
+    match answer["type"]:
+        case "predicate":
+            return {"type": "predicate", "name": name, "probability": answer["probability"]}
+        case "choice":
+            return {
+                "type": "choice",
+                "name": name,
+                "choice": answer["choice"],
+                "confidence": answer["confidence"],
+                "probabilities": [
+                    {"value": row["value"], "probability": row["probability"]}
+                    for row in answer["probabilities"]
+                ],
+            }
+        case "score":
+            return {
+                "type": "score",
+                "name": name,
+                "score": answer["score"],
+                "confidence": answer["confidence"],
+                "probabilities": [
+                    {"value": row["value"], "label": row["label"], "probability": row["probability"]}
+                    for row in answer["probabilities"]
+                ],
+            }
+        case _:
+            return {"type": "refusal", "name": name}
+
+
 def _counts(value: object, *keys: str) -> bool:
     return type(value) is dict and all(
         type(value.get(key)) is int and 0 <= value[key] <= 2_147_483_647 for key in keys
@@ -551,7 +583,23 @@ def _parse(body: bytes, questions: list[Question]) -> DecisionsResponse:
                 for answer, question in zip(answers, questions, strict=True)
             )
         ):
-            return cast(DecisionsResponse, value)
+            input_details = usage["input_tokens_details"]
+            return {
+                "model": value["model"],
+                "answers": [_documented_answer(answer) for answer in answers],
+                "usage": {
+                    "input_tokens": usage["input_tokens"],
+                    "output_tokens": usage["output_tokens"],
+                    "total_tokens": usage["total_tokens"],
+                    "input_tokens_details": {
+                        "cached_tokens": input_details["cached_tokens"],
+                        "cache_write_tokens": input_details["cache_write_tokens"],
+                    },
+                    "output_tokens_details": {
+                        "reasoning_tokens": usage["output_tokens_details"]["reasoning_tokens"],
+                    },
+                },
+            }
     raise CodexHTTPError("Decisions returned an invalid response.")
 
 
@@ -571,13 +619,26 @@ async def decide(
         close_is_thread_safe=True,
     )
     with private_http_io():
+        primary = cleanup = None
         try:
             async with lease.borrow("Decisions") as client:
                 headers = await _auth_headers(lease, home, account)
                 body = await _post(client, payload, headers)
+            return await asyncio.to_thread(_parse, body, request["questions"])
+        except BaseException as exc:
+            primary = exc
+            raise
         finally:
-            await lease.aclose()
-    return await asyncio.to_thread(_parse, body, request["questions"])
+            try:
+                await lease.aclose()
+            except BaseException as exc:  # noqa: BLE001 - preserve control exceptions
+                cleanup = (
+                    CodexHTTPError("Decisions could not close its HTTP client.")
+                    if isinstance(exc, Exception)
+                    else exc
+                )
+            if cleanup is not None and merge_exception(primary, cleanup) is cleanup:
+                raise cleanup
 
 
 async def _auth_headers(
