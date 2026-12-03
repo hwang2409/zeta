@@ -1,3 +1,4 @@
+import json
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 
@@ -23,6 +24,7 @@ def test_load_acp_config_returns_immutable_enabled_agents(tmp_path: Path, monkey
         "external-1": ACPAgentConfig("/path with spaces/agent", ("x y", "")),
         "agy": ACPAgentConfig("custom-agent", ()),
     }
+    assert list(agents) == ["agy", "external-1"]
     with pytest.raises(TypeError):
         agents["other"] = agents["agy"]
     with pytest.raises(FrozenInstanceError):
@@ -100,6 +102,61 @@ def test_load_acp_config_rejects_extra_root_fields_without_echoing_them(tmp_path
         load_acp_config()
     assert str(error.value) == "acp.json must contain only an agents object"
     assert error.value.__suppress_context__
+
+
+_PROFILE = {"command": "agent", "args": []}
+
+
+@pytest.mark.parametrize(
+    ("profiles", "pad_to", "diagnostic"),
+    [
+        pytest.param({"valid": _PROFILE}, 65_537, "Invalid ACP config", id="file-bytes"),
+        pytest.param(
+            {f"disabled-{i}": {**_PROFILE, "enabled": False} for i in range(32)},
+            None, "Invalid ACP config", id="profile-count",
+        ),
+        pytest.param(
+            {"n" * 65: _PROFILE}, None, "invalid agent identifier in acp.json", id="name-length",
+        ),
+        pytest.param(
+            {"overlong": {**_PROFILE, "command": "é" * 4097}},
+            None, "acp.json agent command must be a non-empty executable string", id="command-length",
+        ),
+        pytest.param(
+            {"overlong": {**_PROFILE, "args": [""] * 33}},
+            None, "acp.json agent args must be an array of argument strings", id="arg-count",
+        ),
+        pytest.param(
+            {"overlong": {**_PROFILE, "args": ["é" * 4097]}},
+            None, "acp.json agent args must be an array of argument strings", id="arg-length",
+        ),
+        pytest.param(
+            {"VaLiD": {**_PROFILE, "enabled": False}},
+            None, "Invalid ACP config", id="enabled-disabled-case-alias",
+        ),
+    ],
+)
+def test_load_acp_config_rejects_overflow_or_case_alias(profiles, pad_to, diagnostic, tmp_path):
+    data = json.dumps({"agents": {"valid": _PROFILE, **profiles}}, ensure_ascii=False).encode()
+    (tmp_path / "acp.json").write_bytes(data.ljust(pad_to, b" ") if pad_to else data)
+
+    with pytest.raises(ACPConfigError) as error:
+        load_acp_config(tmp_path)
+    assert str(error.value) == diagnostic
+
+
+def test_load_acp_config_accepts_inclusive_limits(tmp_path):
+    name = "N" * 64
+    command = "é" * 4096
+    args = ["é" * 4096, *[""] * 31]
+    agents = {
+        name: {"command": command, "args": args},
+        **{f"disabled-{i}": {**_PROFILE, "enabled": False} for i in range(31)},
+    }
+    data = json.dumps({"agents": agents}, ensure_ascii=False).encode()
+    (tmp_path / "acp.json").write_bytes(data.ljust(65_536, b" "))
+
+    assert load_acp_config(tmp_path) == {name: ACPAgentConfig(command, tuple(args))}
 
 
 def test_load_acp_config_ignores_project_config_and_config_path_override(tmp_path: Path, monkeypatch):
