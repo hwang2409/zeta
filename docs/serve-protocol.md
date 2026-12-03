@@ -2222,26 +2222,12 @@ the committed message object with `role` and `content`.
 {"jsonrpc":"2.0","method":"event","params":{"event":"tool_end","session_id":"abc123","tool_call":{"id":"tool-call-1","name":"read","arguments":{"path":"README.md"}},"tool_result":{"tool_call_id":"tool-call-1","content":"ok","is_error":false},"data":{}}}
 ```
 
-`delegate_acp` uses the same `tool_start`, `tool_output`, and `tool_end` events.
-It delegates one task to a configured external ACP Agent; it does not start a
-zeta child session. Only top-level sessions can call it; zeta child profiles
-do not expose it. `tool_output.data` contains `source: "acp"`, the configured
-name in `agent`, and `stream`: `stdout` for Agent message text or `stderr` for
-labelled progress. Output is advisory; the final result arrives in `tool_end`.
-After ordinary approval of the delegation, the Agent may request its own
-permissions. Each is a separate durable `approval_request` with synthetic
-`tool_call.name: "acp_permission"` and `delegated: false`. Use the existing
-`approve` (scope `once`) or `deny` method with that request's ID and observe the
-existing `approval_end`. These requests always ask, even under an allow rule;
-they cannot grant persistent or zeta tool execution authority.
-
-Only trusted home-level `$ZETA_HOME/acp.json` selects Agent executables. An ACP
-Agent runs with the local process user's authority; it is not sandboxed and may
-act without asking. The calling session's cwd is fixed for the delegation and
-is not a tool argument. If ACP config is absent, has no enabled Agents, or is
-invalid, `delegate_acp` is not loaded and `hello.result.notices` reports why.
-Restart zeta TUI and serve processes to pick up changes to the configured Agents. No new JSON-RPC method, event, or protocol version is
-introduced; existing clients need no protocol upgrade.
+An agent profile with `harness: agy` selects the enabled `agy` entry in the trusted
+home-level `$ZETA_HOME/acp.json`. It runs as a background child and uses the same
+child list, send, cancel, and completion paths as native children. It does not
+accept a zeta model, tools, MCP servers, or explicit finish. The external process
+runs with the local user's authority; ACP does not sandbox it. In this slice,
+ACP permission requests are denied and interrupted external sessions do not resume.
 
 When a served session reaches the configured provider-turn limit, the
 terminal error event is:

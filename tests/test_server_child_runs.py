@@ -694,3 +694,61 @@ async def test_accepts_send_is_false_for_restart_suspended_run_with_blocked_reco
     finally:
         await client.close()
         await second.close()
+
+
+@pytest.mark.asyncio
+async def test_external_restart_reports_unproven_once_without_launch(tmp_path, monkeypatch):
+    from zeta.core.session import SessionManager
+    from zeta.tools._shared import tool_process_record
+
+    home = tmp_path / "home"
+
+    def seed():
+        opened = SessionManager(home).create(provider="codex", model="offline", cwd=tmp_path)
+        with opened.store as root:
+            run_id = f"{root.session_id}:1"
+            with ConversationStore(root.session_dir / "agents", session_id="1") as child:
+                child.start_agent_lifecycle(
+                    handle=run_id, started_at="2026-11-08T00:00:00+00:00", depth=1,
+                    agent_type="external-review", description="old external run",
+                )
+                path = child.session_dir
+            root.register_agent_child(
+                ToolCall("external", "agent", {"preset": "external-review"}),
+                child_session_path=str(path), child_instance_id=run_id,
+                description="old external run", background=True, agent_type="external-review",
+                accepts_follow_ups=True, turns_used=0,
+                resume={"harness": "agy", "process": None, "cwd": str(tmp_path),
+                        "depth": 1, "description": "old external run"},
+            )
+            return root.session_id, run_id
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unproven external run attempted a signal or another launch")
+
+    # test-contract: seam observe forbidden process operations during restart
+    monkeypatch.setattr(tool_process_record, "stop_external_process", forbidden)
+    # test-contract: seam recovery must not even enter the launch gate
+    monkeypatch.setattr(tool_process_record.ExternalLaunch, "__enter__", forbidden)
+    session_id, run_id = await asyncio.to_thread(seed)
+    backend = FakeBackend([])
+    server = ZetaServer(
+        home=home, cwd=tmp_path, socket_path=short_socket_path(tmp_path), provider="codex",
+        backend_factory=lambda *_: (backend, "offline"),
+    )
+    client = await _start_client(server)
+    try:
+        await client.request("hello", "hello", {"protocol_version": "1.2", "features": ["child_runs"]})
+        resumed = await client.request("resume", "resume", {"session_id": session_id})
+        assert "result" in resumed, resumed
+        reply = await client.request("list", "child_run_list", {"session_id": session_id})
+        row, = reply["result"]["runs"]
+        assert (row["run_id"], row["status"], row["accepts_send"]) == (run_id, "failed", False)
+        history = await client.request("history", "session_history", {"session_id": session_id})
+        notices = [row["notification"] for row in history["result"]["messages"]
+                   if row.get("notification", {}).get("child_instance_id") == run_id]
+        notice, = notices
+        assert "external_tree_unproven" in notice["text"]
+    finally:
+        await client.close()
+        await server.close()

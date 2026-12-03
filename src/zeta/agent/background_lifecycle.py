@@ -593,7 +593,10 @@ async def finish_background_child(
         except Exception as exc:  # noqa: BLE001 - child failures become receipts
             execution_error = exc
         canceled, explicit_finish_report = await run_owner.background_outcome()
-        if run_owner.suspending:
+        from ..tools._shared.tool_process_record import ExternalTreeUnproven
+
+        cleanup_unproven = isinstance(execution_error, ExternalTreeUnproven)
+        if run_owner.suspending and not cleanup_unproven:
             from ..tools._shared.tool_process_record import OrphanedToolProcessError
             from .resume_child import repair_interrupted_child
 
@@ -620,7 +623,10 @@ async def finish_background_child(
                 notification_text = content[0]["text"]
             else:
                 notification_text = "background child returned no text"
-        if explicit_finish_report is not None:
+        if cleanup_unproven:
+            status = "error"
+            notification_text = str(execution_error)
+        elif explicit_finish_report is not None:
             status = "error" if explicit_finish_report["status"] == "failed" else "completed"
         elif canceled or isinstance(execution_error, asyncio.CancelledError):
             status = "canceled"

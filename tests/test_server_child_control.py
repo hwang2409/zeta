@@ -50,6 +50,7 @@ async def _session(tmp_path, backend):
         cleanup.push_async_callback(client.close)
         await negotiate(client, extra=_FEATURES, protocol_version="1.2")
         result = await client.request(2, "new_session", {"provider": "codex"})
+        assert "result" in result, result
         yield server, client, result["result"]["session"]["session_id"]
 
 
@@ -266,3 +267,90 @@ async def test_child_follow_ups_recover_registry_without_owned_memory(tmp_path, 
             assert messages[0] == first[0]
         finally:
             release.put_nowait(None)
+
+
+@pytest.mark.asyncio
+async def test_external_profile_uses_normal_child_controls_and_terminal_card(tmp_path, monkeypatch):
+    import json
+    import os
+    import sys
+    from pathlib import Path
+
+    profiles = tmp_path / "agents"
+    profiles.mkdir()
+    (profiles / "agy-fixture.md").write_text(
+        "---\nname: agy-fixture\ndescription: offline external profile\nharness: agy\n"
+        "accepts_follow_ups: true\n---\nOffline fixture.\n"
+    )
+    fixture = Path(__file__).parent / "fixtures" / "acp_agent.py"
+    (tmp_path / "acp.json").write_text(json.dumps({"agents": {
+        "agy": {"command": sys.executable, "args": [str(fixture), "follow_up"]},
+    }}))
+
+    def unexpected_backend(*args, **kwargs):
+        pytest.fail("external child selected a native backend")
+
+    # test-contract: seam a resolver call would violate the external execution contract
+    monkeypatch.setattr(runner, "resolve_child_backend", unexpected_backend)
+    async with _session(tmp_path, FakeBackend([])) as (server, client, session_id):
+        loop = server.controllers.attached().runtime.loop
+        sink = loop._background_event_sink
+        output = StringIO()
+        tui = TUIApp(loop, provider="codex", model="offline", console=Console(file=output))
+
+        def publish(event):
+            sink(event)
+            tui._handle_background_event(event)
+
+        loop.set_background_event_sink(publish)
+        try:
+            joined = await client.request(3, "session_history_and_subscribe", {"session_id": session_id})
+            assert "result" in joined, joined
+            scope = {"session_id": session_id}
+            spawned = await client.request(4, "child_run_spawn", {
+                **scope, "agent_type": "agy-fixture", "task": "initial probe", "cwd": str(tmp_path),
+            })
+            assert "result" in spawned, spawned
+            run_id = spawned["result"]["data"]["run_id"]
+            await client.event("child_started", {"run_id": run_id})
+            reply = await client.request(5, "child_run_list", scope)
+            row, = reply["result"]["runs"]
+            assert row["status"] == "running", row
+            assert row["run_id"] == run_id and row["accepts_send"], row
+            journal = tmp_path / "wire.jsonl"
+
+            async def wait_for_prompts(count):
+                async with asyncio.timeout(10):
+                    while True:
+                        text = journal.read_text() if journal.exists() else ""
+                        entries = [json.loads(line) for line in text.splitlines(keepends=True)
+                                   if line.endswith("\n")]
+                        prompts = [entry["frame"] for entry in entries
+                                   if entry.get("frame", {}).get("method") == "session/prompt"]
+                        if len(prompts) == count:
+                            return entries, prompts
+                        # test-contract: latency poll the fake's flushed wire journal
+                        await asyncio.sleep(0.01)
+
+            first_entries, _ = await wait_for_prompts(1)
+            pid, = [entry["pid"] for entry in first_entries if "pid" in entry]
+            # test-contract: durability inspect the committed descriptor, not a resident object
+            saved = json.loads((loop.store.session_dir / "session_state.json").read_text())
+            identity = saved["agent_children"][run_id]["resume"]["process"]
+            assert identity["pid"] == identity["pgid"] == identity["sid"] == pid
+            assert identity["birth"]
+            sent = await client.request(6, "child_run_send", {**scope, "run_id": run_id, "text": "second probe"})
+            assert "result" in sent, sent
+            (tmp_path / "release-prompt").touch()
+            _, prompts = await wait_for_prompts(2)
+            assert "second probe" in prompts[-1]["params"]["prompt"][0]["text"]
+            canceled = await client.request(7, "child_run_cancel", {**scope, "run_id": run_id})
+            assert canceled["result"]["data"]["state"] == "cancelling", canceled
+            ended = await client.event("child_ended", {"run_id": run_id})
+            assert ended["child"]["status"] == "canceled", ended
+            assert "initial probe" in output.getvalue()
+            with pytest.raises(ProcessLookupError):
+                os.killpg(pid, 0)
+        finally:
+            loop.set_background_event_sink(sink)
+            await close_owned_app(tui)

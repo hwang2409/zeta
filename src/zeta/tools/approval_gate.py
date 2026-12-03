@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import inspect
 import time
 from collections.abc import Awaitable, Callable, Iterator
@@ -69,23 +68,6 @@ class ApprovalGate:
 
     policy: ApprovalPolicy | None
     hook: ApprovalHook | None
-
-    async def request_external_approval(
-        self, tool_call: ToolCall, signal: asyncio.Event, lifecycle: Callable[[str], None],
-    ) -> ApprovalDecision | None:
-        """Settle a fresh, non-executable approval without rules, hooks or grants."""
-        if self.policy is None:
-            raise ValueError("external approval requires a durable policy")
-        publication = _ApprovalLifecycle(lifecycle, _NO_SPAN)
-        try:
-            publication.decision = await self.policy.request_external_approval(
-                tool_call, signal, on_pending=publication.pending,
-            )
-        finally:
-            publication.finish()
-        if signal.is_set() and publication.decision is not ApprovalDecision.DENY:
-            return None
-        return publication.decision
 
     async def run(
         self,

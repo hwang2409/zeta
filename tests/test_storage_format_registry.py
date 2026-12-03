@@ -493,6 +493,7 @@ def test_strict_production_validators_are_bound_to_registry(
         "description": "work", "background": True, "follow_up": True, "explicit_finish": False,
         "account_pins": "selected", "selected_accounts": {},
     }
+    external = {"harness": "agy", "process": None, "cwd": "/tmp", "depth": 1, "description": "work"}
     recovered = {
         "kind": "child_recovered", "origin": "notification", "logical_id": "child-recovered:root:1:1",
         "child_instance_id": "root:1", "episode": 1, "child_session_path": "/tmp/agents/1",
@@ -515,6 +516,7 @@ def test_strict_production_validators_are_bound_to_registry(
         ShapeCase("child_question_state", store_entry("child_question_state"), question,
                   frozenset(question) - {"settlement_turn"}),
         ShapeCase("child_resume", validate_child_resume, resume, frozenset(resume)),
+        ShapeCase("external_child_resume", validate_child_resume, external, frozenset(external)),
         ShapeCase("child_resume_preset", lambda data: validate_child_resume({**resume, "preset": data}), preset, frozenset(preset)),
         ShapeCase("child_recovered_notification", validate_child_recovered, recovered, frozenset(recovered)),
         ShapeCase("child_suspended_notification", validate_child_recovered, suspended, frozenset(suspended) - {"code", "next_retry_at"}),

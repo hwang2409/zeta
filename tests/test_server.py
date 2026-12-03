@@ -4602,7 +4602,6 @@ async def test_account_warning_waits_for_successful_hello(tmp_path: Path) -> Non
         hello = await _request(reader, writer, 1, "hello", {"protocol_version": "1.0"})
         assert hello[-1]["result"]["notices"] == [
             "could not clean up account directory /secret",
-            "tools · delegate_acp disabled: no enabled Agents in home acp.json",
         ]
     finally:
         await close_serve(server, *writers)

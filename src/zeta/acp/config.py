@@ -11,8 +11,6 @@ from types import MappingProxyType
 
 from ..storage_format import StorageFormatError, reject_unknown_keys
 
-ACP_AGENT_ARGUMENT = "agent"
-
 _MAX_CONFIG_BYTES = 64 * 1024
 _MAX_PROFILES = 32
 _MAX_NAME_CHARS = 64
@@ -30,25 +28,6 @@ class ACPConfigError(ValueError):
 class ACPAgentConfig:
     command: str
     args: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class ACPToolConfig:
-    agents: Mapping[str, ACPAgentConfig]
-    notices: tuple[str, ...] = ()
-
-
-def acp_tool_config(home: Path | None = None) -> ACPToolConfig:
-    """Resolve enabled Agents and the bounded tool-load notice, if any."""
-    try:
-        agents = load_acp_config(home)
-    except ACPConfigError as exc:
-        return ACPToolConfig(MappingProxyType({}), (f"tools · delegate_acp disabled: {exc}",))
-    if not agents:
-        return ACPToolConfig(
-            agents, ("tools · delegate_acp disabled: no enabled Agents in home acp.json",)
-        )
-    return ACPToolConfig(agents)
 
 
 def load_acp_config(home: Path | None = None) -> Mapping[str, ACPAgentConfig]:

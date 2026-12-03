@@ -96,6 +96,10 @@ class AgentCatalog:
                     "max_turns": agent.max_turns,
                 }
             )
+            if agent.harness is not None:
+                snapshot["harness"] = agent.harness
+                snapshot.pop("tools", None)
+                snapshot.pop("model", None)
             if agent.requires_cwd:
                 snapshot["requires_cwd"] = True
             snapshots.append(snapshot)
@@ -113,6 +117,7 @@ class AgentCatalog:
             description = item.get("description")
             tools = item.get("tools")
             model = item.get("model")
+            harness = _external_harness(item)
             preamble = item.get("preamble", "")
             allow_delegation = item.get("allow_delegation", True)
             accepts_follow_ups = item.get("accepts_follow_ups", False)
@@ -162,6 +167,7 @@ class AgentCatalog:
                     explicit_finish=explicit_finish,
                     max_turns=max_turns,
                     requires_cwd=requires_cwd,
+                    harness=harness,
                 )
             )
         return cls(tuple(agents))
@@ -186,12 +192,24 @@ def _parse_tools(value: object, path: Path) -> frozenset[str] | None:
     return frozenset(_CLAUDE_TOOL_NAMES.get(name, name) for name in names)
 
 
+def _external_harness(metadata: dict) -> str | None:
+    if "harness" not in metadata:
+        return None
+    harness = metadata["harness"]
+    if harness != "agy":
+        raise ValueError("harness must be agy")
+    if {"model", "tools", "mcp_servers", "mcpServers"} & metadata.keys() or metadata.get("explicit_finish", False):
+        raise ValueError("external profiles cannot declare model, tools, MCP servers, or explicit finish")
+    return harness
+
+
 def build_agent(
     document: MarkdownDocument, source: str, notices: list[str] | None
 ) -> AgentPreset:
     metadata = document.metadata
     name = metadata["name"]
     description = metadata["description"]
+    harness = _external_harness(metadata)
     model = metadata.get("model")
     if model is not None and (type(model) is not str or not model.strip()):
         raise ValueError(f"agent {document.path} frontmatter model must be a nonempty string")
@@ -262,6 +280,7 @@ def build_agent(
         max_child_depth=max_child_depth,
         max_turns=max_turns,
         requires_cwd=requires_cwd,
+        harness=harness,
     )
 
 

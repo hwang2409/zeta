@@ -7,18 +7,21 @@ import json
 import logging
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from dataclasses import asdict
 from functools import partial
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from ..acp.config import ACPAgentConfig, ACPConfigError, load_acp_config
 from ..core.abort import AbortSignal as ToolAbortSignal
 from ..core.agent_state import _lifecycle_elapsed
 from ..core.checkpoints.mutation import AppendConversationRows, ConversationRow
 from ..core.store import MAX_AGENT_NOTIFICATION_TEXT, ConversationStore
 from ..core.store._async_writes import (
     _AllocateAgentIndexCommand,
+    _CommitExternalProcessCommand,
     _RegisterAgentChildCommand,
 )
 from ..media.image_policy import image_policy_for_provider
@@ -27,6 +30,7 @@ from ..project_registry import ProjectRegistryError
 from ..protocol.types import (
     ASSISTANT_RESPONSE_STATE,
     ASSISTANT_RESPONSE_SYNTHETIC,
+    MESSAGE_ORIGIN_METADATA,
     CompletionBackend,
     Message,
     MessageOrigin,
@@ -51,6 +55,7 @@ from ..runtime.offload import await_joined_offload
 from ..runtime.prompt import RuntimePrompt
 from ..tools import ToolRegistry, ToolStreamPublisher
 from ..tools._shared.cwd_state import require_bash_cwd
+from ..tools._shared.tool_process_record import ExternalProcessRecord
 from ..tools.agent import ChildApprovalPolicy, agent_stats
 from ..tools.ask_parent import register_ask_parent
 from ..tools.finish import register as register_finish
@@ -108,6 +113,7 @@ _compose_child_system_prompt = _child_context._compose_child_system_prompt
 logger = logging.getLogger(__name__)
 _EMPTY_METADATA: Mapping[str, object] = MappingProxyType({})
 if TYPE_CHECKING:
+    from ..acp.session import ACPSession
     from ..runtime.loop import AgentLoop
 
 
@@ -136,6 +142,7 @@ async def consume_child(
     background: bool = False,
     finish_turn_limit: Callable[[str], dict[str, object]] | None = None,
     hold_wake: HoldWake = NO_HOLD_WAKE,
+    external_session: ACPSession | None = None,
 ) -> dict[str, object]:
     """Consume one child loop, including nested lifecycle events."""
     final_message: Message | None = None
@@ -248,7 +255,9 @@ async def consume_child(
 
     stream = ChildStream(child_path, child_loop.agent_instance_id)
     try:
-        if notification_turn:
+        if external_session is not None:
+            events = _external_turn(child_loop, external_session, prompt, origin, record_tool_call)
+        elif notification_turn:
             events = child_loop.run_notification_turn()
         elif harness_notice_message is not None:
             events = child_loop.run_harness_notice_turn(harness_notice_message)
@@ -400,10 +409,43 @@ class ChildRecoveryPolicyError(ValueError):
     """A policy conflict with a safe, user-facing recovery reason."""
 
 
+async def _external_turn(
+    child: AgentLoop, session: ACPSession, prompt: str, origin: MessageOrigin,
+    record_tool_call: Callable[[], None],
+) -> AsyncIterator[StreamEvent]:
+    flow = await child._ensure_step_delivery()
+    if prompt:
+        await child.store.append_message_async(Message(
+            MessageRole.USER, [TextContent(prompt)], metadata={MESSAGE_ORIGIN_METADATA: origin.value},
+        ))
+    request = await flow.prepare_request("idle_start", ())
+    if request.overflow_message is not None:
+        raise ValueError("external child input exceeds the delivery budget")
+    suffix = [block.text for msg in request.messages for block in msg.content if isinstance(block, TextContent)]
+    text = "\n\n".join(part for part in (prompt, *suffix) if part)
+    if not text:
+        return
+    control = child.child_turn_control
+    if control is not None:
+        control.begin_completion()
+    yield StreamEvent(StreamEventType.TURN_START)
+    result, called = await session.prompt(text)
+    for _ in range(called):
+        record_tool_call()
+    reply = Message(MessageRole.ASSISTANT, [TextContent(result)])
+    await child.store.append_message_async(reply)
+    publications = await child._acknowledge_step_delivery()
+    for event in child._delivery_publication_events(publications):
+        child._publish_background_event(event)
+    if control is not None:
+        control.finish_completion()
+    yield StreamEvent(StreamEventType.TURN_END, message=reply, data={"tool_calls": 0})
+
+
 async def _build_child_loop(
     loop: AgentLoop,
     *,
-    child_backend: CompletionBackend,
+    child_backend: CompletionBackend | None,
     child_store: ConversationStore,
     child_instance_id: str,
     child_depth: int,
@@ -441,7 +483,7 @@ async def _build_child_loop(
             if recovered_explicit_finish is None
             else recovered_explicit_finish
         )
-        runtime_tool_names = {"ask_parent"} if follow_up_loop else set()
+        runtime_tool_names = {"ask_parent"} if follow_up_loop and preset.harness is None else set()
         if explicit_finish:
             runtime_tool_names.update(("finish", "agent_handoff"))
         policy_allowed_runtime_names = frozenset(
@@ -461,6 +503,9 @@ async def _build_child_loop(
                     "current tool policy cannot satisfy the saved profile's required tools"
                 ) from exc
             raise
+        if preset.harness is not None:
+            excluded_names = loop.tool_registry.registered_names
+            profile_tool_allow = frozenset()
         child_provider = getattr(child_backend, "provider", None)
         child_image_policy = (
             image_policy_for_provider(child_provider)
@@ -480,7 +525,7 @@ async def _build_child_loop(
         loop._background_owner.store_leases.callback(
             child_registry.background_tasks.release_directory
         )
-        if follow_up_loop:
+        if follow_up_loop and preset.harness is None:
             register_ask_parent(
                 child_registry,
                 channel=loop._background_owner.conversation_channel,
@@ -546,14 +591,15 @@ async def _build_child_loop(
             live_config_project_dir=(
                 child_scope.project_dir if child_scope is not None else None
             ),
-            freeze_live_config=child_scope is None,
+            freeze_live_config=child_scope is None or preset.harness is not None,
             configured_model=loop.configured_model,
             telemetry=loop.telemetry,
         )
 
         if not recovering:
             child_loop.agent_profile = preset.name
-            await child_loop.refresh_live_config(publish=False)
+            if preset.harness is None:
+                await child_loop.refresh_live_config(publish=False)
 
         inherited_prompt = cwd_override is None or same_physical_path(
             cwd_override, loop.store.cwd
@@ -708,6 +754,8 @@ async def _run_child(
         return failure(
             "agent error: max_turns must be a positive integer",
         )
+    if preset.harness is not None and model is not None:
+        return failure("agent error: harness and model are mutually exclusive", public_detail=True)
     if model is not None:
         allowed = loop.allowed_child_models()
         if allowed is not None and model not in allowed:
@@ -743,22 +791,12 @@ async def _run_child(
         except (OSError, RuntimeError, ValueError) as exc:
             return failure(f"agent error: {exc}")
     effective_model = model if model is not None else preset.model
-    if getattr(loop, "account_context", None) is None:
-        child_backend, backend_error = resolve_child_backend(loop, effective_model)
-    else:
-        child_backend, backend_error = await asyncio.to_thread(
-            resolve_child_backend, loop, effective_model
-        )
-    if backend_error is not None:
-        return failure(backend_error, code="state_unavailable")
-    if (hold_error := await refuse_held_child_backend(loop, child_backend)) is not None:
-        return failure(hold_error, code="state_unavailable", public_detail=True)
     # The long kinds default to background -- a run on someone else's model, or
     # one sized for a big task. Waiting on either blocks the orchestrator for
     # the whole thing. An explicit background argument still wins.
     background = arguments.get(
         "background",
-        effective_model is not None
+        preset.harness is not None or effective_model is not None
         or (preset.source == "packaged" and preset.name == RUN_PRESET.name),
     )
     if type(background) is not bool:
@@ -775,14 +813,40 @@ async def _run_child(
         return failure(
             nesting_error, code="operation_busy",
         )
-    try:
-        await loop._ensure_mcp_servers()
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:  # noqa: BLE001 - setup failures become receipts
-        return failure(
-            f"agent error: {error_message(exc)}", code="state_unavailable",
-        )
+    child_backend = None
+    external_config = None
+    if preset.harness is not None:
+        if not background or loop.plan_mode:
+            return failure("agent error: external profiles require background execution outside plan mode", public_detail=True)
+        if not loop.store.external_child_process_enabled:
+            return failure("agent error: external children require the current home storage format", code="state_unavailable", public_detail=True)
+        try:
+            scope = getattr(loop, "_live_config_scope", None)
+            configs = await await_joined_offload(load_acp_config, scope.home if scope else None)
+        except ACPConfigError as exc:
+            return failure(str(exc), code="state_unavailable", public_detail=True)
+        external_config = configs.get(preset.harness)
+        if external_config is None:
+            return failure("agent error: agy is not enabled in home acp.json", code="state_unavailable", public_detail=True)
+    else:
+        if getattr(loop, "account_context", None) is None:
+            child_backend, backend_error = resolve_child_backend(loop, effective_model)
+        else:
+            child_backend, backend_error = await asyncio.to_thread(
+                resolve_child_backend, loop, effective_model
+            )
+        if backend_error is not None:
+            return failure(backend_error, code="state_unavailable")
+        if (hold_error := await refuse_held_child_backend(loop, child_backend)) is not None:
+            return failure(hold_error, code="state_unavailable", public_detail=True)
+        try:
+            await loop._ensure_mcp_servers()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - setup failures become receipts
+            return failure(
+                f"agent error: {error_message(exc)}", code="state_unavailable",
+            )
     follow_up_loop = has_follow_up_loop(
         accepts_follow_ups=preset.accepts_follow_ups,
         background=background,
@@ -880,7 +944,7 @@ async def _run_child(
             await await_joined_offload(
                 account_context.child_snapshot, getattr(child_backend, "provider", None)
             )
-            if account_context is not None
+            if account_context is not None and external_config is None
             else None
         )
     except BaseException:
@@ -888,7 +952,10 @@ async def _run_child(
         raise
     selected_accounts = child_account_pins.snapshot() if child_account_pins is not None else {}
     resume = None
-    if background and loop.store.child_recovery_enabled:
+    if external_config is not None:
+        resume = {"harness": preset.harness, "process": None, "cwd": child_cwd,
+                  "description": description, "depth": child_depth}
+    elif background and loop.store.child_recovery_enabled:
         provider = getattr(child_backend, "provider", None)
         resolved_model, _ = _child_model_and_budget(loop, child_backend, provider, model)
         resume = {
@@ -1020,6 +1087,7 @@ async def _run_child(
         prompt=prompt, description=description, preset=preset, child_depth=child_depth,
         child_instance_id=child_instance_id, background=background, follow_up_loop=follow_up_loop,
         child_policy=child_policy, child_account_pins=child_account_pins, external=external,
+        external_config=external_config,
         abort_signal=abort_signal, publisher=publisher, validate_result=validate_result,
         error_message=error_message, execution_context=execution_context,
     )
@@ -1059,6 +1127,7 @@ async def _run_installed_child(
     execution_context: ToolExecutionContext | None,
     activation: asyncio.Event | None = None,
     resumed_idle: bool = False,
+    external_config: ACPAgentConfig | None = None,
 ) -> dict[str, object] | str:
     child_path = str(child_store.session_dir)
     setup_task = asyncio.current_task()
@@ -1115,7 +1184,7 @@ async def _run_installed_child(
 
         loop._create_task(notify_parent())
 
-    if run_owner.provider_recovery_enabled:
+    if external_config is None and run_owner.provider_recovery_enabled:
         run_owner.bind_provider_recovery(loop, child_loop.backend, description)
     child_loop._set_pre_dispatch_step = set_pre_dispatch_step
     child_loop._report_pre_dispatch_stall = report_pre_dispatch_stall
@@ -1284,6 +1353,17 @@ async def _run_installed_child(
             terminal_state, text or terminal_text, child_turns(), canonical=text is not None,
         )
 
+    external_session = None
+    if external_config is not None:
+        from ..acp.session import ACPSession
+
+        external_session = ACPSession(child_store.session_dir)
+
+    async def commit_external_process(record: ExternalProcessRecord) -> None:
+        await loop.store._commit_storage_command(_CommitExternalProcessCommand(
+            run_id=child_instance_id, process=asdict(record),
+        ))
+
     async def run_child() -> dict[str, object]:
         if spawn_ready is not None:
             await spawn_ready.wait()
@@ -1295,9 +1375,18 @@ async def _run_installed_child(
         # Joined before this task returns, so no save lands after the suspend or finish write.
         progress_saver = loop._create_task(save_progress_while_running()) if run_owner.recoverable else None
         try:
+            if external_session is not None:
+                assert external_config is not None and preset.harness is not None
+                await external_session.start(
+                    external_config, str(child_store.cwd), child_instance_id, preset.harness, commit_external_process,
+                )
+                run_kwargs["external_session"] = external_session
+            initial_prompt = prompt
+            if external_session is not None and preset.body:
+                initial_prompt = f"{preset.body}\n\n{prompt}"
             result = await consume(
                 child_loop,
-                prompt,
+                initial_prompt,
                 **run_kwargs,
                 child_path=child_path,
                 publish=publish,
@@ -1312,9 +1401,15 @@ async def _run_installed_child(
                 error_message=error_message,
             )
         finally:
-            if progress_saver is not None:
-                progress_saver.cancel()
-                await asyncio.gather(progress_saver, return_exceptions=True)
+            try:
+                if external_session is not None:
+                    cleanup = asyncio.create_task(external_session.close())
+                    if await _complete_despite_cancellation(cleanup):
+                        raise asyncio.CancelledError
+            finally:
+                if progress_saver is not None:
+                    progress_saver.cancel()
+                    await asyncio.gather(progress_saver, return_exceptions=True)
         await commit_foreground_terminal(result)
         return result
 

@@ -17,7 +17,6 @@ from types import MappingProxyType, TracebackType
 from typing import Any
 
 from .._unix_permissions import prepare_socket_directory
-from ..acp.config import acp_tool_config
 from ..config.settings import load_settings
 from ..core.session import SessionError
 from ..locking import socket_lock
@@ -338,7 +337,6 @@ class ZetaServer:
             else None
         )
         self._account_warnings: tuple[str, ...] = ()
-        self._tool_load_notices: tuple[str, ...] = ()
         self._read_scope: ReadScope | None = None  # set in start; None also when unresolved
         self._unix_listener: _UnixSocketListener | None = None
         self._prebound_socket = prebound_socket
@@ -539,11 +537,6 @@ class ZetaServer:
         if registry is not None:
             self.projects = ProjectRequests(home=self.home, manager=self.manager, registry=registry)
         launch = self.controllers.attached().runtime
-        if not self._borrowed:
-            launch.acp_config = await asyncio.to_thread(acp_tool_config, launch.home)
-            self._tool_load_notices = launch.acp_config.notices
-        elif launch.loop is not None:
-            self._tool_load_notices = launch.loop.tool_registry.tool_load_notices
         await launch.capture_launch_scope()
         try:
             self._read_scope = read_scope(launch)
@@ -1464,7 +1457,7 @@ class _Client:
             capabilities,
             unavailable.warning if unavailable is not None else None,
         )
-        startup_notices = self.server._account_warnings + self.server._tool_load_notices
+        startup_notices = self.server._account_warnings
         if startup_notices:
             notices = result.setdefault("notices", [])
             assert isinstance(notices, list)

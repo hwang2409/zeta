@@ -458,7 +458,6 @@ async def test_custom_agent_model_selects_the_child_backend(
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("ZETA_HOME", str(home))
-    (home / "acp.json").write_text('{"agents":{"fixture":{"command":"unused","args":[]}}}')
     _write_agent(
         home / "agents" / "modelled.md",
         "modelled",
@@ -508,10 +507,8 @@ async def test_custom_agent_model_selects_the_child_backend(
     )
     parent_tools = {schema["name"] for schema in parent_backend.calls[0][1]}
     child_tools = {schema["name"] for schema in child_backend.calls[0][1]}
-    assert "delegate_acp" in parent_tools
     assert child_tools == parent_tools - {
         "agent",
-        "delegate_acp",
         "list_attention",
         "request_attention",
         "resolve_attention",

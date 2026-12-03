@@ -108,21 +108,24 @@ def subprocess_env(overrides: Mapping[str, str] | None = None) -> dict[str, str]
     return environment
 
 
-def acp_subprocess_env(overrides: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Keep OS context but deny zeta and credential names, even in internal overrides."""
-    environment = _scrub_acp_env(os.environ.copy())
-    _apply_subprocess_defaults(environment)
-    if overrides is not None:
-        environment.update(overrides)
-    return _scrub_acp_env(environment)
+_EXTERNAL_ENV_NAMES = frozenset(["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TMP", "TEMP", "LANG", "LANGUAGE", "LC_ALL", "LC_COLLATE", "LC_CTYPE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME", "LC_ADDRESS", "LC_IDENTIFICATION", "LC_MEASUREMENT", "LC_NAME", "LC_PAPER", "LC_TELEPHONE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "TERM", "COLORTERM", "NO_COLOR", "FORCE_COLOR", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "APPDATA", "LOCALAPPDATA"])
 
 
-def _scrub_acp_env(environment: dict[str, str]) -> dict[str, str]:
-    return {
-        name: value
-        for name, value in environment.items()
-        if not name.upper().startswith("ZETA_") and not is_credential_env_name(name)
-    }
+def external_subprocess_env() -> dict[str, str]:
+    env = {}
+    for name in os.environ:
+        if name not in _EXTERNAL_ENV_NAMES:
+            continue
+        if (is_credential_env_name(name) or name.startswith((
+            "ANTHROPIC_", "OPENAI_", "CODEX_", "GOOGLE_", "AWS_", "AZURE_", "ZETA_",
+            "GIT_CONFIG_", "LD_", "DYLD_",
+        )) or name.endswith("_PROXY") or name in {"SSH_AUTH_SOCK", "GIT_ASKPASS"}):
+            continue
+        try:
+            env[name] = os.environ[name]
+        except KeyError:
+            pass  # The name was removed concurrently.
+    return env
 
 
 def _apply_subprocess_defaults(environment: dict[str, str]) -> None:

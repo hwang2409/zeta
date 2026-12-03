@@ -28,6 +28,16 @@ def validate_child_resume(value: object) -> None:
         if not valid:
             raise ValueError("invalid child resume descriptor")
 
+    if type(value) is dict and "harness" in value:
+        require(set(value) == ACCEPTED_KEY_SETS["external_child_resume"])
+        require(value["harness"] == "agy")
+        require(type(value["depth"]) is int and value["depth"] > 0)
+        require(type(value["cwd"]) is str and Path(value["cwd"]).is_absolute())
+        require(type(value["description"]) is str and bool(value["description"]))
+        # The process owner treats unprovable identity as a recoverable failure,
+        # not as permission to drop the entire child marker on load.
+        require(value["process"] is None or type(value["process"]) is dict)
+        return
     require(type(value) is dict and set(value) == ACCEPTED_KEY_SETS["child_resume"])
     assert isinstance(value, dict)
     preset = value["preset"]

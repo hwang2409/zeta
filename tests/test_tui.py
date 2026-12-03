@@ -1807,10 +1807,7 @@ def _assert_tool_contract(name: str) -> None:
     rendered = [render_event(event) for event in (start, success, error)]
     assert all(item is not None for item in rendered), name
     plain = [terminal_plain(item).lower() for item in rendered]
-    if name == "delegate_acp":
-        assert "external acp: sample" in plain[0], plain[0]
-    else:
-        assert name.lower() in plain[0], name
+    assert name.lower() in plain[0], name
     assert ("1 lines" if name == "code" else "sample") in plain[0], name
     assert "contract result" in plain[1] or name.lower() in plain[1], name
     assert "contract error" in plain[2], name
