@@ -163,7 +163,7 @@ A fresh multi-controller `hello` is admitted during reconnect grace; exact
 session reclaim still requires the matching session id (see issue #1586).
 
 Each controller can attach to at most one session, and each session has at most
-one controller. There is no automatic or forced handoff. Another connection
+one resident controller. There is no automatic or forced handoff. Another connection
 cannot take a session that a connected controller holds, attached or parked.
 A `hello` that passes controller admission and names that session, or a
 `resume` targeting it (with or without `resume_attach`), returns `-32014`
@@ -204,6 +204,47 @@ approval storage failed, or one of the session id being resumed, closes instead
 turn, and that turn keeps running. Otherwise the session closes, as a legacy
 swap replaces it in place: its background children and background tasks stop,
 and a pending approval of a child is terminated.
+
+### `shared_session_interaction`
+
+Request `shared_session_interaction` in a protocol 1.1 or newer `hello`,
+along with `multi_controller` and `session_replay_seq`. The server echoes it
+only when both prerequisites are negotiated. Observer hello replies can echo
+the feature, but omit `session_interaction_join` from `capabilities.requests`;
+an explicit observer invocation returns `-32008` (read-only).
+
+On a separate, admitted controller connection with no resident session or
+acquisition in progress, send:
+
+```json
+{"jsonrpc":"2.0","id":7,"method":"session_interaction_join","params":{"session_id":"<exact full id>"}}
+```
+
+The target must already be open on another connected resident controller.
+The join takes only `session_id`: malformed parameters, prefixes, and unknown
+IDs return `-32602`. A known resident session without a live owner (including a
+parked, closing, or reconnect-grace session) returns `-32003`. The request does
+not open disk state or reclaim ownership.
+
+The result is the usual `session_history_and_subscribe` history, status, and
+replay baseline plus `"interaction":{"session_id":"<exact full id>","role":"participant"}`.
+The join replaces the connection's prior replay selection. While joined, exactly
+`send`, `send_images`, `steer`, `clear_steering`, `abort`, `approve`, and `deny`
+route to the resident session. Each method still requires its usual features
+and parameters. Both connections share one turn and one approval lifecycle;
+concurrent aborts for the same turn share one result and emit one event.
+Ordinary history subscriptions do not grant interaction authority.
+
+Lifecycle and configuration stay on the resident controller. A participant
+cannot `new_session` or `resume`; an owner cannot swap a session out while a
+participant is joined. These requests return `-32004` with
+`data.reason: "session_interaction_active"`. Closing the participant connection
+or ending or replacing its replay selection revokes interaction authority; there
+is no leave request or token. After owner disconnect, existing participants can
+continue until the last participant leaves; a new participant cannot join
+without a connected resident owner. No new event or stored field is introduced.
+
+### Multi-controller limits
 
 The limits are fixed, not settings:
 
@@ -2368,6 +2409,14 @@ failures, then returns to `idle`.
 ```
 
 ## resource families
+
+### Shared session interaction
+
+| Method | Since | Feature | Access |
+|---|---|---|---|
+| `session_interaction_join` | `1.1` | `shared_session_interaction` | `controller_write` |
+
+See [`shared_session_interaction`](#shared_session_interaction) for the exact-id join and replay lifetime.
 
 Each resource family has its own negotiated feature and method table below.
 Controllers can write; observers can only read. A resource write from an

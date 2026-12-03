@@ -4,12 +4,14 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from .. import event_contract
-from ..handlers import lifecycle, validation
+from ..handlers import validation
 from ..handlers.history import replay_history
 from ..protocol import (
     EVENT_ACCESS,
@@ -24,6 +26,8 @@ from . import (
     DROP,
     EVICT,
     DeferredFrame,
+    PendingReplayJoin,
+    ReplayEnd,
     ReplayScopeId,
     _Subscription,
     history_features,
@@ -210,9 +214,10 @@ class ReplayOutput:
                     return runtime.opened.store
         return None
 
-    async def begin_replay_join(
-        self, connection: Any, scope: ReplayScopeId, controller: SessionUse
-    ) -> None:
+    def begin_replay_join(
+        self, connection: Any, scope: ReplayScopeId, controller: SessionUse,
+        *, interaction_generation: int | None = None,
+    ) -> PendingReplayJoin:
         """Begin a join on ``controller``, the use the request selected; the
         stream keeps its record, not the use."""
         if self.frozen:
@@ -221,33 +226,40 @@ class ReplayOutput:
             store = self.child_runs.live_store(scope.value)
         else:
             store = validation.active(controller.runtime, {"session_id": scope.value})
-        self.invalidate_replay_connection(connection, reason="rejoined")
         if connection.role == "observer" and connection.server.controllers.controller_mode == "multi":
             self.require_observer_room(controller.runtime.session_id)
-        pending = self.replay.begin_join(
+        return self.replay.begin_join(
             connection,
             scope,
             None if store is None else store.reset_generation(),
             {},
             controller.record,
+            interaction_generation,
         )
-        pending.status = await lifecycle.live_status_baseline(
-            connection, controller
-        )
+
+    @contextmanager
+    def guard_replay_join(self, pending: PendingReplayJoin) -> Iterator[None]:
+        try:
+            yield
+        except BaseException:
+            if self.replay.is_current_join(pending):
+                self.invalidate_replay_connection(pending.connection, reason="rejoined")
+            raise
 
     def finish_replay_join(
         self,
-        connection: Any,
+        pending: PendingReplayJoin,
         history: dict[str, object],
         frontier_seq: int,
         frontier_row_id: str | None,
     ) -> dict[str, object]:
-        scope = self.replay.scope_for(connection)
-        if scope is not None and not self._frontier_holds(connection, scope):
+        if not self.replay.is_current_join(pending):
+            raise ProtocolError(ErrorDescriptor.STALE_EVENT_SEQUENCE, "replay continuity was invalidated")
+        connection, scope = pending.connection, pending.scope
+        if not self._frontier_holds(connection, scope):
             self.replay.mark_pending_stale(connection)
         elif (
-            scope is not None
-            and scope.kind == "top"
+            scope.kind == "top"
             and "in_flight_replay" in self._connections[connection].features
         ):
             self._hold_in_flight(connection, scope)
@@ -328,17 +340,25 @@ class ReplayOutput:
             return
         ended = self.replay.connection_closed(connection)
         self._discard_connection_replay(connection)
-        if ended is not None and reason is not None:
-            self._send_stream_ended(connection, ended, reason)
+        if ended is not None:
+            self._finish_replay_end(ended, reason)
 
-    def invalidate_replay_scope(self, scope: ReplayScopeId, reason: str) -> None:
+    def invalidate_replay_scope(self, scope: ReplayScopeId, reason: str | None) -> None:
         # a replaced session renumbers rows, so its held records' marks are void
         ended = self.replay.invalidate_scope(
-            scope, keep_deferred=reason != "session_replaced"
+            scope, keep_deferred=reason not in (None, "session_replaced")
         )
         self._discard_replay_scope(scope)
-        for connection, subscription in ended:
-            self._send_stream_ended(connection, subscription, reason)
+        for end in ended:
+            self._finish_replay_end(end, reason)
+
+    def _finish_replay_end(self, end: ReplayEnd, reason: str | None) -> None:
+        if end.interaction_generation is not None:
+            end.connection.server.controllers.complete_interaction_generation(
+                end.connection, end.interaction_generation
+            )
+        if end.subscription is not None and reason is not None:
+            self._send_stream_ended(end.connection, end.subscription, reason)
 
     def _send_stream_ended(
         self, connection: Any, ended: _Subscription, reason: str
@@ -355,7 +375,7 @@ class ReplayOutput:
 
     def clear_replay_scopes(self) -> None:
         for scope in self.replay.scopes():
-            self.replay.invalidate_scope(scope, keep_deferred=False)
+            self.invalidate_replay_scope(scope, None)
 
     def replay_session_replaced(self) -> None:
         for scope in self.replay.scopes():

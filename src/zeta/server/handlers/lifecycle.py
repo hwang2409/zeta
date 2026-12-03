@@ -115,6 +115,7 @@ def _outgoing(
     if record is None or record is target or record.runtime.opened is None:
         yield _Outgoing()
         return
+    controllers.require_no_participants(record)
     control = record.control
     session_park = "session_park" in self.features
     retire = control.unhealthy() or record.runtime.session_id == target_id
