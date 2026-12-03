@@ -24,6 +24,8 @@ from tests.support.server_client import event as _event
 from tests.support.server_client import frames_until_event as _frames_until_event
 from tests.support.server_client import request as _request
 from tests.support.sockets import short_socket_path as _socket_path
+from zeta.agent.pending_delivery import StepDeliveryFlow
+from zeta.core.context import ContextAssembler
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
@@ -1380,7 +1382,7 @@ async def test_all_history_fidelity_rows_open_and_replay_with_origin_main_reader
             )
             store.queue_client_steering(steering, delivery_id)
             if terminal == "delivered":
-                batch = store.pending_client_steering()
+                batch = store.claim_client_steering()
                 assert batch is not None
                 await store.deliver_client_steering(batch)
             else:
@@ -1536,6 +1538,67 @@ async def test_failed_turn_drops_queued_steering_before_next_turn(tmp_path: Path
             for block in message.content
         )
     finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
+async def test_clear_steering_does_not_drop_admitted_provider_input(tmp_path: Path) -> None:
+    target = tmp_path / "input.txt"
+    target.write_text("data")
+    backend = FakeBackend([
+        ScriptedTurn(tool_calls=[ToolCall("read-1", "read", {"path": str(target)})]),
+        ScriptedTurn([TextContent("done")]),
+    ])
+    server = ZetaServer(
+        provider="codex", home=tmp_path, socket_path=_socket_path(tmp_path, "-claim"),
+        backend_factory=lambda provider, model, home: (backend, model or "offline"),
+    )
+    reader, writer = await _connect(server)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    try:
+        await _request(reader, writer, 1, "hello", {
+            "protocol_version": "1.2", "features": ["delivery_id", "served_turn_end", "abort_scope"],
+        })
+        [created] = await _request(reader, writer, 2, "new_session", {"provider": "codex"})
+        sid = created["result"]["session"]["session_id"]
+        assembler = server.controllers.attached().runtime.loop.context_assembler
+        admit = assembler.admit_request
+
+        async def gate_admission(*args, **kwargs):
+            if backend.calls:
+                entered.set()
+                await await_or_fail(release.wait(), what="admission release")
+            return await admit(*args, **kwargs)
+
+        assembler.admit_request = gate_admission
+        await _request(reader, writer, 3, "send", {"text": "read"})
+        await _event(reader, "approval_request")
+        [accepted] = await _request(reader, writer, 4, "steer", {
+            "text": "claimed steer", "delivery_id": "claimed-steer",
+        })
+        assert accepted["result"] == {"accepted": True}
+        await _request(reader, writer, 5, "deny", {"request_id": "read-1"})
+        await await_or_fail(entered.wait(), what="second request admission")
+        [cleared] = await _request(reader, writer, 6, "clear_steering")
+        assert cleared["result"] == {"cleared": 0}
+        release.set()
+
+        frames = await await_or_fail(_frames_until_event(reader, "agent_end"), what="agent end")
+        assert not [frame for frame in frames if frame.get("params", {}).get("event") == "error"]
+        assert len(backend.calls) == 2
+        assert [
+            block.text for messages, _ in backend.calls for message in messages
+            for block in message.content if isinstance(block, TextContent)
+            and block.text == "claimed steer"
+        ] == ["claimed steer"]
+        [status] = await _request(reader, writer, 7, "delivery_status", {"delivery_id": "claimed-steer"})
+        assert status["result"]["status"] == "delivered"
+        [history] = await _request(reader, writer, 8, "session_history", {"session_id": sid})
+        [end] = [row for row in history["result"]["messages"] if row.get("event") == "served_turn_end"]
+        assert end["data"]["reason"] != "error"
+    finally:
+        release.set()
         await close_serve(server, writer)
 
 
@@ -1705,6 +1768,130 @@ class _Control:
     def _steer(self, message) -> None:
         del message
         self.steer_calls += 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "reason"),
+    [("publish", None), ("clear suffix", None), ("cancel admission", "clear"),
+     ("cancel publication", None), ("failed append", "failed"),
+     ("abort", "abort"), ("disconnect", "disconnect")],
+)
+async def test_claimed_steering_lifecycle(tmp_path: Path, action, reason) -> None:
+    store = ConversationStore(tmp_path, session_id="session")
+    assembler = ContextAssembler(store, token_budget=8_192)
+    flow = StepDeliveryFlow(store, context_assembler=assembler)
+    control = _Control(steer=True)
+    control.runtime.opened.store = store
+    control.loop.steer = store.queue_client_steering
+    requests = DeliveryRequests(control)
+    features = frozenset({"delivery_id"})
+
+    async def steer(delivery_id):
+        return await _deliver(requests, "steer", {"text": delivery_id, "delivery_id": delivery_id}, features)
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    task = None
+
+    async def gate(*args):
+        entered.set()
+        await await_or_fail(release.wait(), what="claim lifecycle release")
+
+    try:
+        assert await steer("first") == {"accepted": True}
+        if action == "cancel admission":
+            assembler.admit_request = gate
+            task = asyncio.create_task(flow.prepare_request("after_tools", []))
+            await await_or_fail(entered.wait(), what="request admission")
+        else:
+            prepared = await flow.prepare_request("after_tools", [])
+            assert prepared.messages[-1].content == [TextContent("first")]
+        claim = store.client_steering_claim
+        assert claim is not None
+        assert await steer("first") == {"accepted": True, "duplicate": True}
+        assert store.client_delivery("first").status == "queued"
+        assert store.drop_client_steering("clear") == 0
+        with pytest.raises(RuntimeError, match="already claimed"):
+            store.claim_client_steering()
+
+        if action in {"clear suffix", "abort", "disconnect"}:
+            assert await steer("second") == {"accepted": True}
+        if action == "clear suffix":
+            retry = await flow.prepare_request("retry", [])
+            assert retry.messages == prepared.messages
+            assert store.client_steering_claim is claim
+            assert store.drop_client_steering("clear") == 1
+            assert store.client_delivery("second").reason == "clear"
+        if action == "cancel admission":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await await_or_fail(task, what="cancelled request admission")
+            flow.release_active()
+            next_claim = store.claim_client_steering()
+            assert next_claim is not None
+            with pytest.raises(RuntimeError, match="not active"):
+                store.release_client_steering_claim(claim)
+            with pytest.raises(RuntimeError, match="not active"):
+                await store.deliver_client_steering(claim)
+            store.release_client_steering_claim(next_claim)
+            assert store.drop_client_steering("clear") == 1
+        elif action == "cancel publication":
+            store._before_committed_install = gate
+            task = asyncio.create_task(flow.publish_active_steering())
+            await await_or_fail(entered.wait(), what="durable steering publication")
+            task.cancel()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await await_or_fail(task, what="cancelled publication")
+        elif action == "failed append":
+            def fail_append():
+                raise OSError("steering append failed")
+
+            original = store._after_committed_mutation_started
+            store._after_committed_mutation_started = fail_append
+            try:
+                with pytest.raises(OSError, match="steering append failed"):
+                    await flow.publish_active_steering()
+            finally:
+                store._after_committed_mutation_started = original
+            assert store.client_steering_claim is claim
+            await store.drop_client_steering_async("failed")
+        elif action in {"abort", "disconnect"}:
+            if action == "abort":
+                assert store.drop_client_steering("abort") == 2
+            else:
+                assert len(await store.drop_client_steering_async("disconnect")) == 2
+            assert store.client_delivery("second").reason == reason
+        else:
+            await flow.publish_active_steering()
+            await flow.publish_active_steering()  # provider retry must not republish
+
+        flow.release_active()
+        assert store.claim_client_steering() is None
+        with pytest.raises(RuntimeError, match="not active"):
+            await store.deliver_client_steering(claim)
+        delivered = reason is None
+        assert await steer("first") == (
+            {"accepted": True, "duplicate": True} if delivered
+            else {"accepted": False, "duplicate": True, "status": "dropped"}
+        )
+        status = "delivered" if delivered else "dropped"
+        outcome = store.client_delivery("first")
+        assert (outcome.status, outcome.reason) == (status, reason)
+        assert [
+            row.data["status"] for row in branch_entries(store)
+            if row.type == "client_delivery" and row.data["delivery_id"] == "first"
+        ] == ["queued", status]
+        assert [m.content for m in branch_messages(store)] == (
+            [[TextContent("first")]] if delivered else []
+        )
+    finally:
+        release.set()
+        if task is not None and not task.done():
+            task.cancel()
+            await await_or_fail(asyncio.gather(task, return_exceptions=True), what="claim lifecycle cleanup")
+        flow.release_active()
+        store.close()
 
 
 @pytest.mark.asyncio

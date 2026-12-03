@@ -139,7 +139,7 @@ async def test_warm_writer_admits_pending_prompt_notification_and_terminal_after
                 dedupe_key="warm-writer-task",
             )
         )
-        staged = await flow.prepare_request("terminal_fallback", [], None)
+        staged = await flow.prepare_request("terminal_fallback", [])
         assert staged.prompt_id == prompt.entries[0].id
         assert staged.notification_ids == (notification.entries[0].id,)
         await flow.acknowledge_active()
