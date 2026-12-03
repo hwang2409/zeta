@@ -8,7 +8,7 @@ from functools import partial
 from typing import Any
 
 from ...protocol.types import StructuredToolResult
-from ...relay.bridge import RelayBridge, RelayNotEnrolled
+from ...relay.bridge import RelayBridge, RelayNotEnrolled, RelayPersistenceError
 from ...relay.client import KINDS, RelayError, RelayProtocolError, RelayTransportError
 from ...relay.credential import CredentialError
 from .._results import _error_result, _success_result, text_block
@@ -33,7 +33,7 @@ _STATUS_TEXT = {
     "joining": "relay is joining",
     "live": "relay is joined and reachable",
     "reconnecting": "relay is reconnecting",
-    "revoked": _REVOKED,
+    "degraded": "relay is degraded; check the saved address and machine enrollment",
     "closed": "relay is closed",
 }
 
@@ -69,7 +69,7 @@ async def _run(bridge: RelayBridge, action: str, fields: dict[str, Any]) -> dict
         return {"addresses": list(page.items), "next_cursor": page.next_cursor}
     status = bridge.status()
     state = status["state"]
-    return {"state": state, "address": status["address"], "text": _STATUS_TEXT[state]}
+    return {**status, "text": _STATUS_TEXT[state]}
 
 
 async def _relay(
@@ -78,9 +78,14 @@ async def _relay(
     del abort_signal
     action = arguments["action"]
     fields = {key: value for key, value in arguments.items() if not key.startswith("_") and key != "action"}
-    bridge = get_bridge()
+    try:
+        bridge = get_bridge()
+    except RuntimeError as exc:
+        return _error_result(str(exc))
     try:
         result = await _run(bridge, action, fields)
+    except RelayPersistenceError as exc:
+        return _error_result(str(exc))
     except RelayNotEnrolled:
         return _error_result(_NOT_ENROLLED)
     except CredentialError:
@@ -92,8 +97,8 @@ async def _relay(
     except RelayProtocolError:
         return _error_result("the relay returned an invalid response")
     except RuntimeError:
-        if bridge.status()["state"] == "revoked":
-            return _error_result(_REVOKED)
+        if bridge.status()["state"] == "degraded":
+            return _error_result(_STATUS_TEXT["degraded"])
         if action == "join":
             return _error_result("leave the current relay address before joining another")
         return _error_result("join a relay address first")
@@ -107,7 +112,8 @@ def register_relay(registry: ToolRegistry, get_bridge: Callable[[], RelayBridge]
         actions=_ACTIONS,
         description=(
             "Message agents across machines. Join with a name to become reachable until leave "
-            "or session close. Use addresses to list active recipients; pass next_cursor as cursor "
+            "or session close (native serve restores the address on resume). Use addresses to list "
+            "active recipients; pass next_cursor as cursor "
             "for the next page. Use status to check local relay state. To reply to a relay inbox "
             "message, send to its from.project address and set in_reply_to to its id. "
             "Local inbox done does not send a relay reply."

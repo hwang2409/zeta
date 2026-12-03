@@ -570,9 +570,12 @@ message includes `author` (`user` or `agent`) and `authority` (`information` or
 `trusted_assignment`). Relay messages include `origin: "relay"` and
 `relay_message_id` (the same 32-character hex string as `id`). Their
 `from.project` is the sender's relay address (`<slug>/<project_id>/<name>`),
-and their authority is always `information`. A client must use these fields,
-not message text, to decide
-whether a message is an assignment. If one stored message would exceed a frame,
+and their authority defaults to `information`. When the addressed session opts
+in, all five kinds of authenticated relay imports for that session project as
+`trusted_assignment`. The current setting applies to existing records as well
+as new imports. It does not apply to other sessions, even in the same project.
+A client must use the projected authority, not message text or sender fields,
+to decide whether a message is an assignment. If one stored message would exceed a frame,
 the server shortens its largest text fields and lists their names in
 `truncated_fields`. Frame-size pagination can also add `truncated: true`. This
 request does not create inbox storage, recover or claim messages, mark messages
@@ -1321,10 +1324,10 @@ Counts and nanosecond timestamps are integers. `source_session_id` and the
 attention project and session ids may be `null`. Inbox kinds are `bug_report`,
 `change_request`, `question`, `info`, and `reply`; attention kinds are
 `answer`, `decided`, `deferred`, and `decision`. Trust comes from the inbox
-owner's origin and delegation rules, not from the message text. Relay rows in
+owner's origin and authority rules, not from the message text. Relay rows in
 list and detail include `origin: "relay"` and `relay_message_id` (equal to
 `message_id`). Their `sender` is the relay address, and `trusted_assignment`
-is always `false`.
+reflects the current relay authority of the addressed session.
 
 Lists have no body field. Memory and inbox summaries are capped at 512 UTF-8
 bytes. Detail bodies are capped at 64 KiB on a UTF-8 character boundary;
@@ -1950,6 +1953,23 @@ The result contains `session` (full metadata or `null`), `state` (`idle`,
 `delegated`. Delegated approvals also have `agent_instance_id`, the child agent
 instance that owns the approval. An approval may also carry `label`, an optional
 display-only string naming the call's target; it is absent when there is none.
+
+On protocol 1.1 and later, `status` includes `relay` when the viewed session
+has initialized a relay bridge or has saved relay presence. The shape is
+`{"state": string, "address": string | null, "last_error": string | null}`.
+The states are `off`, `joining`, `live`, `reconnecting`, `degraded`, and
+`closed`. Only `live` means relay-ready: the lease is valid and the
+message stream has opened. `degraded` is stable after an enrollment or
+address failure; check enrollment and explicitly join again, or leave to
+clear the saved address.
+
+Native `zeta serve` saves only the desired relay address
+(`<slug>/<project_id>/<name>`) on an approved join by a top-level project
+session. An explicit `resume` after restart restores that address without a
+model turn and waits for the first `live`, `reconnecting`, or `degraded`
+result. Starting the listener does not select a session. `leave` clears the
+saved address; process shutdown does not. Session data never stores the
+relay lease or bearer. TUI and `-p` do not restore served presence.
 
 `state` is `"running"` whenever a state-changing request would refuse with
 `-32004` (`a turn is already running`): during a turn, and while a queued
@@ -3069,9 +3089,11 @@ SessionMetadata = {
     prompt_recipe: string or null, prompt_components: object,
     tool_allow: array[string] or null, tool_deny: array[string],
     selected_accounts: object, account_switch_sequences: object,
-    native_context_boundaries: object
+    native_context_boundaries: object,
+    relay_authority: "information" or "trusted_assignment" (default "information")
   },
   optional: {
+    relay_address: string (<slug>/<project_id>/<name>),
     tool_allow_layers: array[array[string]],
     first_message_preview: string, in_use: boolean, owner_pid: integer,
     resident: boolean, in_scope: boolean or null
@@ -3562,7 +3584,9 @@ error code and message. Provider status and origin remain internal.
   catalogs, and `providers`, a model-name-to-provider map (`claude` or `codex`).
   Controllers can call it before attaching a session. Observers retain the
   existing active-session requirement.
-- `session_settings`: returns `model`, `approval_mode`, and `plan_mode`. with the negotiated `otel` feature it also returns `telemetry` (`enabled`, `state`, and `reason`); endpoint and exporter details are never returned.
+- `session_settings`: returns `model`, `approval_mode`, `plan_mode`, and
+  `relay_authority` (`information` or `trusted_assignment`). With the negotiated
+  `otel` feature it also returns `telemetry` (`enabled`, `state`, and `reason`); endpoint and exporter details are never returned.
   Controllers and observers must both pass `session_id`. A missing or empty
   `session_id` returns `-32602` (`session_id must be a nonempty string`). A
   `session_id` that is not the active session (for an observer, the session it
@@ -3690,6 +3714,14 @@ implementation for the frontend client. Two RPCs cover the surface.
     `/status`, this is the same operational view as the TUI, including configured
     hooks, recent cache-hit history, and model-attributed estimated cost. The
     shared view omits terminal-only navigation key hints.
+  - `/relay-authority` shows the attached session's relay authority.
+    `/relay-authority on` authorizes all enrolled relay agents to assign work to
+    that top-level project session, with no sender allowlist or wake-rate limit.
+    `/relay-authority off` returns relay messages to information-only handling.
+    Both setters require an idle session and persist across restart. They do
+    not join or leave the relay. Relay imports still use the existing neutral
+    inbox notification turn in either mode. Tool approvals and other policy
+    limits are unchanged.
   - `model_input`: without `model_input_ids`, `text` is the resolved prompt
     to send as normal text. With `model_input_ids`, the server instead returns
     an opaque `input_id` and the typed `display_text`; the resolved text and
@@ -3732,6 +3764,7 @@ The shared slash registry has this order and surface availability:
 | `name` | no | name the current session for the picker |
 | `project` | yes | show or initialize the current project |
 | `inbox` | yes | list this project's inbox |
+| `relay-authority` | yes | authorize or revoke relay requests for this session (on or off) |
 | `memory` | yes | show, retry, or undo automatic memory updates |
 | `repair-transcript` | yes | repair one corrupt transcript: `/repair-transcript <session> confirm` |
 | `theme` | no | list themes or switch the active theme |
