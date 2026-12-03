@@ -874,15 +874,13 @@ async def _run_child(
     assert setup_task is not None
     store_bound = False
 
-    # Pin the child's accounts before its marker, so the one marker write holds them.
+    # Pin the child's accounts before publishing its marker.
+    provider = getattr(child_backend, "provider", None)
+    child_target = (provider, child_backend.model) if provider == "openai" else (provider,)
     try:
         child_account_pins = (
-            await await_joined_offload(
-                account_context.child_snapshot, getattr(child_backend, "provider", None),
-                getattr(child_backend, "model", None),
-            )
-            if account_context is not None
-            else None
+            await await_joined_offload(account_context.child_snapshot, *child_target)
+            if account_context is not None else None
         )
     except BaseException:
         await release_setup_store()
@@ -890,7 +888,6 @@ async def _run_child(
     selected_accounts = child_account_pins.snapshot() if child_account_pins is not None else {}
     resume = None
     if background and loop.store.child_recovery_enabled:
-        provider = getattr(child_backend, "provider", None)
         resolved_model, _ = _child_model_and_budget(loop, child_backend, provider, model)
         resume = {
             "preset": preset_snapshot(preset), "requested_model": model,
@@ -1291,6 +1288,7 @@ async def _run_installed_child(
         hold_wake = HoldWake(
             loop._background_owner.conversation_channel if background else None,
             child_instance_id, child_path, description, child_account_pins, child_store,
+            model=getattr(child_loop.backend, "model", None),
         )
         await hold_wake.start()
         # Joined before this task returns, so no save lands after the suspend or finish write.

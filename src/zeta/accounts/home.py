@@ -153,7 +153,7 @@ class AccountHome:
         from .static import StaticCredentials
 
         return StaticCredentials(
-            self.store, self.store.resolve_account("openai", account, reference=reference)
+            self.store, self.store.resolve_account("openai", account if account is not None else reference)
         )
 
 

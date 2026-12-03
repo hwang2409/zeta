@@ -7,9 +7,9 @@ from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
-from ..account_pins import account_provider
+from ..accounts.pins import account_pin_key
 from ..accounts.session import SessionAccountContext
 from ..accounts.status import AccountStatus, account_status_text
 from ..core.agent_progress import publish_child_ended
@@ -155,6 +155,10 @@ def recover_orphaned_questions(
     )
 
 
+class _AccountPins(Protocol):
+    def snapshot(self) -> Mapping[str, object]: ...
+
+
 class HoldWake:
     """Wake the parent once per long provider hold of one background child.
 
@@ -169,12 +173,15 @@ class HoldWake:
         child_instance_id: str = "",
         child_session_path: str = "",
         description: str = "",
-        accounts: Mapping[str, object] | SessionAccountContext | None = None,
+        accounts: _AccountPins | None = None,
         child_store: ConversationStore | None = None,
+        *,
+        model: str | None = None,
     ) -> None:
         self._channel = channel
         self._child = (child_instance_id, child_session_path, description)
-        self._accounts = accounts or {}
+        self._accounts = accounts
+        self._model = model
         self._woken = False
         self._store = child_store
         self._status: AccountStatus | None = None
@@ -224,12 +231,9 @@ class HoldWake:
             return True
         self._woken = True
         # a subscription hold names its account; a rate limit uses the child's pin
-        accounts = (
-            self._accounts.selected_accounts()
-            if isinstance(self._accounts, SessionAccountContext)
-            else self._accounts
-        )
-        pinned = accounts.get(account_provider(str(hold["provider"])) or "")
+        provider = str(hold["provider"])
+        key = account_pin_key(provider, self._model) if provider != "openai" or self._model is not None else None
+        pinned = self._accounts.snapshot().get(key) if self._accounts is not None and key is not None else None
         child_instance_id, child_session_path, description = self._child
         # no live parent flow (the tree is closing) must not end the held child
         with suppress(LookupError):

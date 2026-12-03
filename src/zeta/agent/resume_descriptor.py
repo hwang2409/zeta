@@ -5,7 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from ..account_pins import pin_key_provider
 from ..storage_format import ACCEPTED_KEY_SETS
 from .presets import AgentPreset, valid_max_turns
 
@@ -25,6 +24,9 @@ def restore_preset(data: dict[str, Any]) -> AgentPreset:
 
 
 def validate_child_resume(value: object) -> None:
+    # Account sessions import the store, which uses this decoder.
+    from ..accounts.pins import pin_key_provider
+
     def require(valid: bool) -> None:
         if not valid:
             raise ValueError("invalid child resume descriptor")

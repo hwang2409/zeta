@@ -11,7 +11,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from ...account_pins import pin_key_provider
 from ...config.tool_policy import validate_tool_patterns
 from ...models.catalog import OpenAIModelName
 from ...skills import SkillCatalog
@@ -35,6 +34,9 @@ def _valid_memory_digest(value: object) -> bool:
 def _account_metadata(
     value: Mapping[str, Any], path: Path
 ) -> tuple[dict[str, str], dict[str, int], dict[str, int]]:
+    # Account sessions depend on the metadata class during initialization.
+    from ...accounts.pins import pin_key_provider
+
     selected = value.get("selected_accounts", {})
     sequences = value.get("account_switch_sequences", {})
     boundaries = value.get("native_context_boundaries", {})

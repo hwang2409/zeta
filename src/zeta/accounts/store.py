@@ -476,17 +476,17 @@ class AccountStore(_AccountRegistry):
         return self.accounts / account.provider / account.name / credential_filename(account.provider)
 
     def resolve_account(
-        self, provider: str, account: AccountId | None = None, *, reference: str | None = None
+        self, provider: str, account: AccountId | str | None = None
     ) -> AccountId:
-        """Resolve an account or the global default."""
+        """Resolve an account id, a name or label, or the global default."""
 
         provider = "anthropic" if provider == "claude" else provider
         if provider not in _PROVIDERS:
             raise ValueError("invalid account provider")
+        if isinstance(account, str):
+            account = self.resolve_reference(provider, account)
         if account is not None and account.provider != provider:
             raise ValueError("account provider does not match")
-        if account is None and reference is not None:
-            account = self.resolve_reference(provider, reference)
         resolved = account or self.default(provider) or AccountId(provider, "default")
         with self.credential_guard(
             resolved, timeout=credential_wait_timeout_seconds()

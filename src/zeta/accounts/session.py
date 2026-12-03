@@ -14,7 +14,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ..account_pins import account_pin_key, account_provider, pin_key_provider
 from ..config.settings import OpenAIEndpoint, load_settings
 from ..core.session import account_home
 from ..models.catalog import OpenAIModelName
@@ -24,6 +23,7 @@ from ..runtime.backend_state import PreparedBackendState
 from .availability import AccountDisplay
 from .exhaustion import classify_subscription_limit, recovery_alternatives
 from .home import AccountHome
+from .pins import account_pin_key, account_provider, pin_key_provider
 from .static import StaticCredentials
 from .status import AccountStatus, account_status, spawn_hold_refusal
 from .store import AccountError, AccountId, AccountStore
@@ -187,7 +187,7 @@ class SessionAccountContext:
 
     def _new_selection(self, provider: str, model: str | None) -> tuple[AccountId, bool]:
         reference = self._openai_endpoint(model).account if provider == "openai" else None
-        selected = self.store.resolve_account(provider, reference=reference)
+        selected = self.store.resolve_account(provider, reference)
         registered = self.store.contains(selected)
         if provider == "openai" and not registered:
             raise StaticCredentials(self.store, selected).login_required_error()

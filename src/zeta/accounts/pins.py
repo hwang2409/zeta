@@ -1,6 +1,6 @@
 """Keys for durable named-account selections and switch boundaries."""
 
-from .models.catalog import ENDPOINT_SLUG, OpenAIModelName
+from ..models.catalog import ENDPOINT_SLUG, OpenAIModelName
 
 
 def account_provider(provider: str) -> str | None:

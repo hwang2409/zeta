@@ -93,7 +93,12 @@ def resolve_child_backend(
             return None, f"agent error: {exc}"
     context = pinned_context if pinned_context is not None else getattr(loop, "account_context", None)
     try:
-        account_kwargs = context.backend_kwargs(provider, model) if context is not None else {}
+        account_kwargs = {}
+        if context is not None:
+            account_kwargs = (
+                context.backend_kwargs(provider, model) if provider == "openai"
+                else context.backend_kwargs(provider)
+            )
         store = credential_store(provider, **account_kwargs)
         if (error := child_credential_error(store, provider)) is not None:
             return None, error
