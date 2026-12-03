@@ -1114,12 +1114,15 @@ def _bounded_guard(
         stack = ExitStack()
         try:
             home_fd = stack.enter_context(guard())
-        except AccountError as exc:
+        except AccountLockBusyError as exc:
             stack.close()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise AccountCredentialLockTimeoutError() from exc
             time.sleep(min(0.05, remaining))
+        except BaseException:
+            stack.close()
+            raise
         else:
             break
     try:

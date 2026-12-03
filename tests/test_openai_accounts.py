@@ -144,6 +144,22 @@ def test_named_paste_secret_stays_hidden_and_provider_lock_is_shared(tmp_path, m
         pytest.fail("the import exposed the API key", pytrace=False)
 
 
+def test_paste_cannot_publish_into_replaced_home(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    displaced = tmp_path / "displaced"
+
+    def replace_home(_prompt):
+        home.rename(displaced)
+        home.mkdir(mode=0o700)
+        return secrets.token_hex(32)
+
+    monkeypatch.setattr(getpass, "getpass", replace_home)
+    with pytest.raises(AccountError, match="account home directory was replaced"):
+        login_named_account(home, "openai", "test", paste=True)
+    assert not (home / "accounts").exists()
+    assert not (displaced / "accounts").exists()
+
+
 @pytest.mark.parametrize("result", ["success", "state", "denied", "timeout", "cancel", "http", "transport", "schema", "publish_cancel"])
 def test_named_openrouter_callback_and_exchange(tmp_path, monkeypatch, result, caplog):
     profile(tmp_path)
