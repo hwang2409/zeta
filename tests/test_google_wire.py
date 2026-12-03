@@ -455,3 +455,37 @@ async def test_google_production_credentials_refuse_before_http_or_read(fake_own
         credential_store("google", home=store.home, account=_ACCOUNT)
     assert await AccountUsage(store).refresh_stale() == {}
     assert not (credentials.path.parent / "usage.json").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,code,name", [
+    (200, 5, "UNAUTHENTICATED"),  # Must not require login.
+    (200, 404, "UNAVAILABLE"),  # Must not be retryable.
+    (503, 16, "UNAUTHENTICATED"),  # Transport and envelope must agree.
+])
+async def test_google_load_rejects_contradictory_rpc_errors(fake_owner, status, code, name):
+    server, wire, _, credentials = fake_owner
+    server.login(initial=None, final=None)
+    server.reply(_LOAD, {"error": {"code": code, "status": name}}, status=status,
+                 bearer=_ACCESS, payload=_LOAD_BODY)
+    with pytest.raises(GoogleWireError) as failure:
+        await _fake_login(wire)
+    assert failure.value.kind == "protocol"
+    assert not credentials.path.exists()
+
+
+@pytest.mark.asyncio
+async def test_google_onboarding_never_falls_back_on_contradictory_rpc_error(fake_owner):
+    server, wire, _, credentials = fake_owner
+    server.login(initial={"currentTier": {"id": "fake-tier"}, "endpointUrl": _DYNAMIC}, final=None)
+    payload = {"tierId": "fake-tier", "metadata": {"ideType": "ANTIGRAVITY"}}
+    server.reply(_DYNAMIC + "/v1internal:onboardUser", {"error": {"code": 14, "status": "NOT_FOUND"}},
+                 status=404, bearer=_ACCESS, payload=payload)
+    server.reply(_CLOUD + "/v1internal:onboardUser", {"done": True, "response": {"cloudaicompanionProject": _PROJECT}},
+                 bearer=_ACCESS, payload=payload)
+    server.final_load(_SETUP)
+    with pytest.raises(GoogleWireError) as failure:
+        await _fake_login(wire)
+    assert failure.value.kind == "protocol"
+    assert len(server.expected) == 2
+    assert not credentials.path.exists()

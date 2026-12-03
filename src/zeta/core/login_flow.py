@@ -274,58 +274,67 @@ class LoginListenerError(LoginError):
     """The fixed loopback callback listener could not start."""
 
 
-async def _fixed_request(
-    connection: socket.socket, host: str, path: str, expected_state: str
-) -> _AuthorizationCode | LoginError | None:
+async def _read_fixed_frame(connection: socket.socket) -> tuple[bytes, bytes] | None:
     loop = asyncio.get_running_loop()
     data = bytearray()
     while True:
         line_end = data.find(b"\r\n")
-        if line_end < 0 and len(data) >= _REQUEST_LINE_LIMIT:
+        if line_end + 2 > _REQUEST_LINE_LIMIT or (line_end < 0 and len(data) >= _REQUEST_LINE_LIMIT):
             return None
-        if line_end >= 0:
-            if line_end + 2 > _REQUEST_LINE_LIMIT:
-                return None
-            header_end = data.find(b"\r\n\r\n", line_end)
-            if header_end >= 0:
-                if header_end + 4 - (line_end + 2) > _HEADER_LIMIT or len(data) != header_end + 4:
-                    return None
-                break
-            if len(data) - (line_end + 2) >= _HEADER_LIMIT:
-                return None
+        header_end = data.find(b"\r\n\r\n", line_end) if line_end >= 0 else -1
+        if header_end >= 0:
+            return _bounded_fixed_frame(data, line_end, header_end)
+        if line_end >= 0 and len(data) - (line_end + 2) >= _HEADER_LIMIT:
+            return None
         maximum = _REQUEST_LINE_LIMIT + _HEADER_LIMIT - len(data)
         chunk = await loop.sock_recv(connection, min(4096, maximum))
         if not chunk:
             return None
         data.extend(chunk)
 
-    if any(byte < 32 or byte > 126 for byte in data[:line_end]):
+
+def _bounded_fixed_frame(data: bytearray, line_end: int, header_end: int) -> tuple[bytes, bytes] | None:
+    header_start = line_end + 2
+    frame_end = header_end + 4
+    if frame_end - header_start > _HEADER_LIMIT or len(data) != frame_end:
         return None
-    parts = data[:line_end].decode("ascii").split(" ")
+    return bytes(data[:line_end]), bytes(data[header_start:header_end])
+
+
+def _parse_fixed_http(request_line: bytes, header_block: bytes, host: str) -> str | None:
+    if any(byte < 32 or byte > 126 for byte in request_line):
+        return None
+    parts = request_line.decode("ascii").split(" ")
     if len(parts) != 3 or parts[0] != "GET" or parts[2] not in {"HTTP/1.0", "HTTP/1.1"}:
         return None
-    target = parts[1]
-    request_path, separator, query = target.partition("?")
-    if request_path != path or not separator or len(query) > _QUERY_LIMIT or "#" in target:
+    headers = _parse_fixed_headers(header_block)
+    if headers is None:
         return None
-    headers: dict[bytes, bytes] = {}
-    for line in data[line_end + 2:header_end].split(b"\r\n"):
-        name, separator, value = line.partition(b":")
-        name = bytes(name).lower()
-        if (
-            not separator or not _HTTP_FIELD.fullmatch(name)
-            or any(byte < 32 and byte != 9 or byte == 127 for byte in value)
-            or name in headers
-        ):
-            return None
-        headers[name] = bytes(value).strip(b" \t")
     if (
         headers.get(b"host") != host.encode("ascii")
         or b"origin" in headers or b"transfer-encoding" in headers
         or headers.get(b"content-length", b"0") != b"0"
     ):
         return None
+    return parts[1]
 
+
+def _parse_fixed_headers(header_block: bytes) -> dict[bytes, bytes] | None:
+    headers: dict[bytes, bytes] = {}
+    for line in header_block.split(b"\r\n"):
+        name, separator, value = line.partition(b":")
+        name = name.lower()
+        if (
+            not separator or not _HTTP_FIELD.fullmatch(name)
+            or any(byte < 32 and byte != 9 or byte == 127 for byte in value)
+            or name in headers
+        ):
+            return None
+        headers[name] = value.strip(b" \t")
+    return headers
+
+
+def _parse_fixed_query(query: str) -> dict[str, str] | None:
     if re.search(r"%(?![0-9a-fA-F]{2})", query):
         return None
     try:
@@ -338,13 +347,33 @@ async def _fixed_request(
         for value in fields.values()
     ):
         return None
-    if not hmac.compare_digest(fields.get("state", ""), expected_state):
+    return fields
+
+
+def _validate_fixed_query(target: str, path: str, expected_state: str) -> _AuthorizationCode | LoginError | None:
+    request_path, separator, query = target.partition("?")
+    if request_path != path or not separator or len(query) > _QUERY_LIMIT or "#" in target:
+        return None
+    fields = _parse_fixed_query(query)
+    if fields is None or not hmac.compare_digest(fields.get("state", ""), expected_state):
         return None
     if set(fields) == {"state", "code"} and fields["code"].strip():
         return _AuthorizationCode(fields["code"], expected_state)
     if fields.get("error") and fields.keys() <= {"state", "error", "error_description", "error_uri"}:
         return LoginError("OAuth provider declined authorization")
     return None
+
+
+async def _fixed_request(
+    connection: socket.socket, host: str, path: str, expected_state: str
+) -> _AuthorizationCode | LoginError | None:
+    frame = await _read_fixed_frame(connection)
+    if frame is None:
+        return None
+    target = _parse_fixed_http(*frame, host)
+    if target is None:
+        return None
+    return _validate_fixed_query(target, path, expected_state)
 
 
 async def _fixed_callback(

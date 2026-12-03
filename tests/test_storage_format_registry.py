@@ -504,7 +504,7 @@ def test_strict_production_validators_are_bound_to_registry(tmp_path: Path) -> N
                 "paid_tier_id": "fake-tier",
                 "region": "fake-region",
                 "api_endpoint": "https://fake.googleapis.com",
-                "account_binding": "fake-binding",
+                "account_binding": "a" * 64,
             },
             frozenset({"version", "access_mode", "project_id", "paid_tier_id", "api_endpoint", "account_binding"}),
         ),

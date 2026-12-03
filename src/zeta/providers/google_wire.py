@@ -43,14 +43,15 @@ _MODEL_ENUM = re.compile(r"MODEL_[A-Z0-9_]{1,128}")
 _EXPERIENCE = re.compile(r"[ -~]{1,256}")
 _BEARER = re.compile(r"[!-~]+")
 _OP_NAME = re.compile(r"/v1internal/operations/(?:[A-Za-z0-9_.~-]+/)*[A-Za-z0-9_.~-]+")
+# Status name -> (canonical RPC code, HTTP equivalent). The scope error is HTTP-only.
 _RPC = {
-    "CANCELLED": 499, "UNKNOWN": 500, "INVALID_ARGUMENT": 400,
-    "DEADLINE_EXCEEDED": 504, "NOT_FOUND": 404, "ALREADY_EXISTS": 409,
-    "PERMISSION_DENIED": 403, "RESOURCE_EXHAUSTED": 429,
-    "FAILED_PRECONDITION": 400, "ABORTED": 409, "OUT_OF_RANGE": 400,
-    "UNIMPLEMENTED": 501, "INTERNAL": 500, "UNAVAILABLE": 503,
-    "DATA_LOSS": 500, "UNAUTHENTICATED": 401,
-    "ACCESS_TOKEN_SCOPE_INSUFFICIENT": 403,
+    "CANCELLED": (1, 499), "UNKNOWN": (2, 500), "INVALID_ARGUMENT": (3, 400),
+    "DEADLINE_EXCEEDED": (4, 504), "NOT_FOUND": (5, 404), "ALREADY_EXISTS": (6, 409),
+    "PERMISSION_DENIED": (7, 403), "RESOURCE_EXHAUSTED": (8, 429),
+    "FAILED_PRECONDITION": (9, 400), "ABORTED": (10, 409), "OUT_OF_RANGE": (11, 400),
+    "UNIMPLEMENTED": (12, 501), "INTERNAL": (13, 500), "UNAVAILABLE": (14, 503),
+    "DATA_LOSS": (15, 500), "UNAUTHENTICATED": (16, 401),
+    "ACCESS_TOKEN_SCOPE_INSUFFICIENT": (None, 403),
 }
 
 
@@ -157,15 +158,16 @@ def _status_kind(code: int) -> str:
     return "terminal"
 
 
-def _rpc_status(body: object) -> tuple[str, int]:
+def _rpc_status(body: object, http_status: int) -> tuple[str, int]:
     obj = _shape(body, "code status", "message")
     code, status = obj["code"], obj["status"]
     if type(code) is not int or type(status) is not str or status not in _RPC:
         raise _Invalid
-    if not (1 <= code <= 16 or 400 <= code <= 599):
+    canonical, mapped = _RPC[status]
+    if code not in (canonical, mapped) or not (200 <= http_status <= 299 or http_status == mapped):
         raise _Invalid
     _message(obj, "message")
-    return status, _RPC[status]
+    return status, mapped
 
 
 def _oauth_error(body: dict, status: int) -> str:
@@ -188,7 +190,7 @@ def _wire_result(op: str, status: int, body: dict, *, oauth: bool) -> dict:
         _shape(body, "error", "done" if op in {"onboard_post", "onboard_poll"} else "")
         if "done" in body and body["done"] is not True:
             raise _Invalid
-        wire_code, mapped = _rpc_status(body["error"])
+        wire_code, mapped = _rpc_status(body["error"], status)
         if "done" in body:
             wire_code = "onboarding_completed"
         raise GoogleWireError(op, _status_kind(mapped), status, wire_code=wire_code)
@@ -269,7 +271,15 @@ def _ineligible(obj: object) -> tuple[str, str]:
     return _identifier(entry["tierId"]), _identifier(entry["reasonCode"])
 
 
-def _selected_tier(body: dict, project: str | None) -> str:
+@dataclass(frozen=True, slots=True)
+class _Tiers:
+    paid: str | None
+    current: str | None
+    defaults: frozenset[str]
+    blocked: frozenset[str]
+
+
+def _parse_tiers(body: dict) -> _Tiers:
     allowed = _unique(map(_allowed, _entries(body["allowedTiers"], 64))) if "allowedTiers" in body else {}
     blocked = (
         _unique(map(_ineligible, _entries(body["ineligibleTiers"], 64)))
@@ -280,19 +290,26 @@ def _selected_tier(body: dict, project: str | None) -> str:
     if "projectValidationError" in body:
         _identifier(_shape(body["projectValidationError"], "reasonCode")["reasonCode"])
         raise GoogleWireError("load_code_assist", "denied")
+    defaults = frozenset(tier for tier, default in allowed.items() if default)
+    return _Tiers(paid, current, defaults, frozenset(blocked))
+
+
+def _tier_candidates(tiers: _Tiers, project: str | None) -> set[str] | frozenset[str]:
     if project is None:
-        preferred = {tier for tier in (paid, current) if tier and tier not in blocked}
-    else:
-        selected = (paid if paid != "free-tier" else None) or current
-        preferred = {selected} if selected else set()
-    defaults = {tier for tier, default in allowed.items() if default and (project or tier not in blocked)}
-    candidates = preferred or defaults
+        preferred = {tier for tier in (tiers.paid, tiers.current) if tier is not None} - tiers.blocked
+        return preferred or tiers.defaults - tiers.blocked
+    selected = (tiers.paid if tiers.paid != "free-tier" else None) or tiers.current
+    return {selected} if selected else tiers.defaults
+
+
+def _selected_tier(tiers: _Tiers, project: str | None) -> str:
+    candidates = _tier_candidates(tiers, project)
     if len(candidates) > 1:
         raise _Invalid
     if not candidates and project is not None:
         raise _Invalid
     selected = next(iter(candidates), None)
-    if selected is None or selected in blocked:
+    if selected is None or selected in tiers.blocked:
         raise GoogleWireError("load_code_assist", "denied")
     return selected
 
@@ -315,7 +332,7 @@ def _setup(body: dict) -> _Setup:
     origin = _matching(body.get("endpointUrl", _CLOUD), _GOOGLE_API_ORIGIN)
     if len(origin) > 261:
         raise _Invalid
-    return _Setup(project, _selected_tier(body, project), region, origin)
+    return _Setup(project, _selected_tier(_parse_tiers(body), project), region, origin)
 
 
 def _progress(body: dict) -> tuple[str | None, str | None]:
@@ -331,7 +348,8 @@ def _progress(body: dict) -> tuple[str | None, str | None]:
 def _onboard_fallback(error: GoogleWireError) -> bool:
     if error.kind == "protocol" or error.wire_code == "onboarding_completed":
         return False
-    return error.http_status in {404, 405, 501} or _RPC.get(error.wire_code or "") in {404, 405, 501}
+    status = _RPC[error.wire_code][1] if error.wire_code in _RPC else error.http_status
+    return status in {404, 405, 501}
 
 
 def _enum(value: object) -> str:

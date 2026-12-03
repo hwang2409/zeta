@@ -524,6 +524,7 @@ def _jwt_payload(token: str | None) -> Mapping[str, Any]:
 
 
 _GOOGLE_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+_GOOGLE_ACCOUNT_BINDING = re.compile(r"[0-9a-f]{64}")
 _GOOGLE_API_ORIGIN = re.compile(
     r"https://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*googleapis\.com"
 )
@@ -543,11 +544,13 @@ class GoogleAccountState:
 
     def __post_init__(self) -> None:
         for value in (
-            self.project_id, self.paid_tier_id, self.account_binding,
+            self.project_id, self.paid_tier_id,
             *(() if self.region is None else (self.region,)),
         ):
             if type(value) is not str or not _GOOGLE_IDENTIFIER.fullmatch(value):
                 raise ValueError("invalid Google account state")
+        if type(self.account_binding) is not str or not _GOOGLE_ACCOUNT_BINDING.fullmatch(self.account_binding):
+            raise ValueError("invalid Google account state")
         if (
             type(self.api_endpoint) is not str
             or len(self.api_endpoint) > 261  # scheme plus the DNS host limit
