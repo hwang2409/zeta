@@ -774,7 +774,8 @@ async def dispatch(
     if descriptor in {MethodDescriptor.NEW_SESSION, MethodDescriptor.RESUME}:
         controllers.require_no_interaction(client)
     use = controllers.interaction_use(client) if descriptor in INTERACTION_METHODS else None
-    with use or controllers.owned(client) as controller:
+
+    async def invoke(controller: SessionUse) -> object:
         if policy is Resolve.OWNED_FIRST:
             # legacy order: a mutation's health error precedes its version/feature error
             controller.control._reject_if_unhealthy()
@@ -786,6 +787,12 @@ async def dispatch(
             with controller.control.hold_wake_start():
                 return await handler(client, request_id, params, controller)
         return await handler(client, request_id, params, controller)
+
+    if use is not None:
+        with use as controller:
+            return await invoke(controller)
+    with client.server.controllers.owned(client) as controller:
+        return await invoke(controller)
 
 
 def _require_negotiated(client: object, descriptor: MethodDescriptor | ResourceDescriptor) -> None:

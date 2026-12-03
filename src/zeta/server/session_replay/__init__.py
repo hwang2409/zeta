@@ -29,6 +29,9 @@ def image_echo_handles(features: frozenset[str]) -> bool:
 
 
 async def join_history_and_subscribe(client: Any, params: dict[str, Any]) -> dict[str, object]:
+    connections = client.connections
+    # An ordinary rejoin ends the previous selection even if the request is rejected.
+    connections.invalidate_replay_connection(client, reason="rejoined")
     session_id = params.get("session_id")
     if (
         not isinstance(session_id, str) or not session_id
@@ -40,14 +43,12 @@ async def join_history_and_subscribe(client: Any, params: dict[str, Any]) -> dic
             ErrorDescriptor.INVALID_PARAMS,
             "session_history_and_subscribe requires session_id and a complete cursor",
         )
-    connections = client.connections
     with client.server.controllers.selected(
         client, session_id,
         unattached_error=ProtocolError(ErrorDescriptor.INTERNAL_ERROR, "server has no active session"),
     ) as selected:
         if selected.runtime.session_id != session_id:
             raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "session is not active")
-        connections.invalidate_replay_connection(client, reason="rejoined")
         pending = connections.begin_replay_join(client, ReplayScopeId.top(session_id), selected)
         return await _finish_history_join(client, selected, pending, params.get("history_validator"))
 
