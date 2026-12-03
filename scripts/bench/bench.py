@@ -35,10 +35,6 @@ from typing import Any
 HERE = Path(__file__).resolve().parents[2]
 PROFILE_DIR = Path.home() / ".zeta/scratch/perf/profiles"
 SOURCE_HOME = Path.home() / ".zeta"
-DEFAULTS = {
-    "phoebe": SOURCE_HOME / "sessions/7897c1aed2e5444caba907f462306b10",
-    "orchestrator": SOURCE_HOME / "sessions/86e3d775a40b42ceaa76ca571e27ff1b",
-}
 PROMPT = " \u203a ".encode()  # the composer prompt the TUI tests wait for
 ANSI = re.compile(
     rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]"
@@ -67,11 +63,11 @@ if _prefix:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--session", action="append", choices=[*DEFAULTS, "fresh"])
+    parser.add_argument("--session", action="append", metavar="ID_OR_PATH", help="retained session id/path, or fresh (default)")
     parser.add_argument(
         "--probe",
         action="append",
-        choices=["store", "scaling", "context", "serve", "tui"],
+        choices=["store", "scaling", "context", "serve", "tui", "eviction"],
     )
     parser.add_argument(
         "--tree", type=Path, default=HERE, help="zeta checkout whose src/ is measured"
@@ -83,7 +79,13 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="serve probe: one lifetime per session and no timed samples",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    names = args.session or ["fresh"]
+    if "eviction" in (args.probe or ()) and (
+        args.probe != ["eviction"] or len(names) != 1 or names[0] == "fresh" or args.keep
+    ):
+        parser.error("eviction needs one retained --session, no other probes, and no --keep")
+    return args
 
 
 ARGS = parse_args()
@@ -101,13 +103,31 @@ from sandbox import (
     StubOllama,
     load1,
     pin_stub_provider,
+    replay_files,
+    require_copy_space,
+    retained_session,
     summary,
     timed,
 )
 
 import zeta
+from zeta.config.settings import validate_home_settings
+from zeta.context_eviction import EVICTION_KIND
+from zeta.context_eviction._fact_floor import FACT_FLOOR_CHAR_CAP
 from zeta.core.context import ContextAssembler
 from zeta.core.session import SessionManager
+from zeta.protocol.types import (
+    Message,
+    MessageOrigin,
+    MessageRole,
+    TextContent,
+    ToolCall,
+    ToolResult,
+    ToolUseContent,
+    with_message_origin,
+)
+from zeta.runtime.backend_state import prepare_session_budget
+from zeta.runtime.project_registry_state import ProjectRegistryState
 from zeta.server import ZetaServer
 from zeta.storage_format import advance
 
@@ -145,6 +165,7 @@ def conversation_stats(session: Path) -> tuple[int, int]:
 def clone(source: Path, destination: Path) -> Path:
     destination.mkdir(parents=True, exist_ok=True)
     target = destination / source.name
+    require_copy_space(destination)
     subprocess.run([*CP_CLONE, str(source), str(target)], check=True)
     return target
 
@@ -222,6 +243,106 @@ def context_probe(home: Path, sid: str) -> dict[str, Any]:
         return {"context_assembly": summary([timed(assemble)[1] for _ in range(10)])}
     finally:
         store.close()
+
+
+async def evict_cycles(home: Path, sid: str, budget: int) -> list[dict[str, int]]:
+    # This is a top-level transcript replay, not a project or child-link repair.
+    opened = await asyncio.to_thread(
+        lambda: SessionManager(home, project_registry_state=ProjectRegistryState(None)).open(sid)
+    )
+    store = opened.store
+    try:
+        assembler = ContextAssembler(
+            store, token_budget=budget, retained_tail=opened.metadata.retained_tail,
+            system_prompt=opened.metadata.system_prompt,
+        )
+        reports = []
+        for repeat in range(3):
+            # Pressure the window with completed tool exchanges, which are
+            # eligible for deterministic eviction without a summary backend.
+            for turn in range(20):
+                call_id = f"bench-replay-{repeat}-{turn}"
+                messages = (
+                    with_message_origin(Message(MessageRole.USER, [TextContent("replay continuation")]), MessageOrigin.USER),
+                    Message(MessageRole.ASSISTANT, [ToolUseContent(ToolCall(call_id, "read", {"path": "fixture"}))]),
+                    Message(MessageRole.TOOL_RESULT, tool_result=ToolResult(call_id, "word " * (budget // 10))),
+                    Message(MessageRole.ASSISTANT, [TextContent("done")]),
+                )
+                for message in messages:
+                    await store.append_message_async(message)
+            before = store.compaction_marker_count()
+            context = await assembler.assemble_context(force=True, bypass_eviction_hysteresis=True)
+            admitted = await assembler.admit_request(context.messages, [])
+            marker = store.latest_compaction_marker()
+            if (
+                not context.compacted or store.compaction_marker_count() <= before
+                or marker is None or marker.data.get("kind") != EVICTION_KIND
+            ):
+                raise RuntimeError(f"no new production eviction at budget {budget}, cycle {repeat + 1}")
+            if admitted.token_budget != budget or admitted.estimated_tokens > budget:
+                raise RuntimeError(f"admission exceeded the selected budget {budget}")
+            floor_chars = sum(
+                len(block.text) for message in context.messages if message.metadata.get("fact_floor")
+                for block in message.content if isinstance(block, TextContent)
+            )
+            if floor_chars > FACT_FLOOR_CHAR_CAP:
+                raise RuntimeError(f"retained fact floor exceeded {FACT_FLOOR_CHAR_CAP} characters")
+            reports.append({
+                "estimated_tokens": admitted.estimated_tokens,
+                "context_messages": len(context.messages),
+                "context_tokens": context.token_count,
+                "source_seq_end": marker.data["source_seq_end"],
+                "retained_view_items": len(marker.data["view"]),
+                "fact_floor_chars": floor_chars,
+            })
+        return reports
+    finally:
+        await asyncio.to_thread(store.close)
+
+
+def eviction_replay(source: Path) -> dict[str, Any]:
+    revision = subprocess.check_output(["git", "-C", str(TREE_SRC.parent), "rev-parse", "HEAD"], text=True).strip()
+    original = replay_files(source)
+    result: dict[str, Any] = {"revision": revision, "zeta_file": zeta.__file__, "session": source.name,
+                              "source_files": original, "budgets": {}}
+    try:
+        with Sandbox("sandbox-eviction") as box:
+            settings = validate_home_settings(f'''
+[openai.endpoints.replay]
+base_url = "{box.stub_url}/v1"
+auth = "none"
+catalog = "openrouter"
+'''.encode(), box.root)
+            for label, provider, model, expected in (
+                ("baseline", "codex", "gpt-5.6-sol", 200_000),
+                ("known", "openai", "openai:replay/known", 32_768),
+                ("unknown", "openai", "openai:replay/unknown", 8_192),
+            ):
+                home = box.root / "home"
+                (home / "sessions").mkdir(parents=True)
+                box.use_home(home)
+                advance(home, expected_epoch=0)
+                copied = replay_files(source, home / "sessions" / source.name)
+                free = {name: record.pop("free_before_copy") for name, record in copied.items()}
+                if copied != original:
+                    raise OSError("retained source changed before replay")
+                budget, _, metadata = prepare_session_budget(
+                    home, settings.openai_endpoints, provider, model,
+                    override=expected if label == "baseline" else None,
+                )
+                if budget != expected or (provider == "openai" and (metadata is None or metadata.window != budget)):
+                    raise RuntimeError(f"unexpected {label} replay budget: {budget}")
+                result["budgets"][label] = {
+                    "token_budget": budget, "metadata_window": metadata.window if metadata else None,
+                    "free_before_copy": free, "cycles": asyncio.run(evict_cycles(home, source.name, budget)),
+                }
+                shutil.rmtree(home)
+        if box.root.exists():
+            raise OSError("replay sandbox was not removed")
+    finally:
+        if replay_files(source) != original:
+            raise OSError("retained source changed during replay")
+    return result | {"source_unchanged": True, "sandbox_removed": True}
 
 
 async def serve_one(
@@ -812,7 +933,10 @@ PROBES: dict[str, Callable[..., dict[str, Any]]] = {
 
 def sandbox_sessions(box: Sandbox, names: list[str]) -> tuple[Path, dict[str, Any]]:
     """Copy the named sessions (and create `fresh`) in the sandbox; return sid and cwd."""
-    home = make_home(box.root / "home", [DEFAULTS[n] for n in names if n != "fresh"])
+    sources = {name: retained_session(name) for name in names if name != "fresh"}
+    if len({path.name for path in sources.values()}) != len(sources):
+        raise ValueError("retained sessions must have distinct directory names")
+    home = make_home(box.root / "home", list(sources.values()))
     sessions: dict[str, tuple[str, Path]] = {}
     for name in names:
         if name == "fresh":
@@ -822,14 +946,17 @@ def sandbox_sessions(box: Sandbox, names: list[str]) -> tuple[Path, dict[str, An
             sessions[name] = (opened.metadata.session_id, HERE)
             opened.store.close()
         else:
-            sid = DEFAULTS[name].name
+            sid = sources[name].name
             meta = json.loads((home / "sessions" / sid / "meta.json").read_text())
-            sessions[name] = (sid, Path(meta["cwd"]))
+            sessions[sid] = (sid, Path(meta["cwd"]))
     return home, sessions
 
 
 def main() -> None:
-    names = ARGS.session or ["fresh", "phoebe", "orchestrator"]
+    names = ARGS.session or ["fresh"]
+    if ARGS.probe == ["eviction"]:
+        print(json.dumps(eviction_replay(retained_session(names[0])), indent=2))
+        return
     selected = set(ARGS.probe or PROBES)
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     with Sandbox("sandbox-bench", keep=ARGS.keep) as box:

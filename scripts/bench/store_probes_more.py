@@ -134,7 +134,7 @@ def probe_evict(args: argparse.Namespace) -> dict[str, Any]:
         events.append(
             {
                 "profile": profile(
-                    f"evict-{args.session}",
+                    f"evict-{Path(args.session).name}",
                     lambda: asyncio.run(
                         assembler.assemble_context(
                             force=True, bypass_eviction_hysteresis=True
@@ -212,7 +212,7 @@ def _context_row(args: argparse.Namespace, fraction: float) -> dict[str, Any]:
         row["system_prompt_chars"] = len(opened.metadata.system_prompt)
         if fraction == 1.0:
             row["turn_profile"] = profile(
-                f"context-turn-{args.session}", turn_after_append
+                f"context-turn-{Path(args.session).name}", turn_after_append
             )
     finally:
         store.close()
@@ -272,10 +272,10 @@ def probe_children(args: argparse.Namespace) -> dict[str, Any]:
             out[name + "_ops"] = count_ops(lambda h=handler, a=arguments: call(h, a))
             out[name + "_response_bytes"] = len(json.dumps(result))
         out["agent_status_list_profile"] = profile(
-            f"agent-status-{args.session}", lambda: call(_agent_status, {})
+            f"agent-status-{Path(args.session).name}", lambda: call(_agent_status, {})
         )
         out["agent_output_profile"] = profile(
-            f"agent-output-{args.session}", lambda: call(_agent_output, {"handle": big})
+            f"agent-output-{Path(args.session).name}", lambda: call(_agent_output, {"handle": big})
         )
         state = store.session_dir / "session_state.json"
         out["session_state_bytes"] = state.stat().st_size
@@ -469,7 +469,7 @@ def probe_serve(args: argparse.Namespace) -> dict[str, Any]:
     env = box.env(home, PYTHONPATH=f"{box.site}{os.pathsep}{WORKTREE / 'src'}")
     seen = len(box.stub.requests)
     RESULTS.mkdir(parents=True, exist_ok=True)
-    with open(RESULTS / f"serve-stderr-{args.session}.log", "w") as stderr:
+    with open(RESULTS / f"serve-stderr-{Path(args.session).name}.log", "w") as stderr:
         process = box.spawn(
             [
                 sys.executable,
@@ -554,7 +554,7 @@ def probe_serve(args: argparse.Namespace) -> dict[str, Any]:
             client.writer.close()
             store.append_message(user_message("profile append"))
             result["history_projection_profile"] = profile(
-                f"serve-history-projection-{args.session}",
+                f"serve-history-projection-{Path(args.session).name}",
                 lambda: history_projection.history_projection(
                     store, fidelity=True, served_turn_end=True
                 ),
@@ -670,11 +670,11 @@ def probe_search(args: argparse.Namespace) -> dict[str, Any]:
         )
         out["prompt_bytes"] = len(request.prompt.encode())
         out["prepare_request_profile"] = profile(
-            f"memory-prepare-request-{args.session}",
+            f"memory-prepare-request-{Path(args.session).name}",
             lambda: _prepare_request(transcript, snapshot.state, as_of=today),
         )
         out["transcript_state_cold_profile"] = profile(
-            f"memory-transcript-state-cold-{args.session}", cold_state
+            f"memory-transcript-state-cold-{Path(args.session).name}", cold_state
         )
     except Exception as exc:  # noqa: BLE001 - report the failure instead of hiding it
         out["memory_prep_error"] = repr(exc)[:400]
