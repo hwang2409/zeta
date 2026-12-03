@@ -1632,8 +1632,14 @@ async def test_stale_branch_discards_summary(context_root: Path) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("overflow", "replace_backend"),
-    [("provider", False), ("local", False), ("fixed", False), ("fixed", True)],
-    ids=["provider", "local", "fixed", "fixed-replacement-backend"],
+    [
+        ("provider", False),
+        ("local", False),
+        ("fixed", False),
+        ("fixed", True),
+        ("no-progress", False),
+    ],
+    ids=["provider", "local", "fixed", "fixed-replacement-backend", "no-progress"],
 )
 async def test_compaction_adapts_to_summary_request_overflow(
     owned_context_store: ConversationStore, overflow: str, replace_backend: bool
@@ -1671,6 +1677,7 @@ async def test_compaction_adapts_to_summary_request_overflow(
             )
 
     backend = SummaryBackend()
+    prompt_size = {"fixed": 28_000, "no-progress": 26_000}.get(overflow)
     assembler = ContextAssembler(
         store,
         token_budget=8_192,
@@ -1678,8 +1685,8 @@ async def test_compaction_adapts_to_summary_request_overflow(
         system_prompt="s" * 16_000 if overflow == "local" else "system",
         backend=backend,
         compaction_policy=(
-            CompactionPolicy(backend, summary_prompt="s" * 28_000)
-            if overflow == "fixed"
+            CompactionPolicy(backend, summary_prompt="s" * prompt_size)
+            if prompt_size is not None
             else None
         ),
     )
@@ -1687,9 +1694,12 @@ async def test_compaction_adapts_to_summary_request_overflow(
         assembler.update_backend(SummaryBackend())
 
     assert assembler.estimator_token_budget == 6_553
-    if overflow == "fixed":
-        with pytest.raises(BudgetExceeded, match="provider request"):
+    if prompt_size is not None:
+        with pytest.raises(
+            BudgetExceeded, match=r"provider request exceeds .* \(\d+ of 6553 tokens\)"
+        ) as caught:
             await assembler.assemble(force=True)
+        assert type(caught.value) is BudgetExceeded
         assert not calls
         assert store.compaction_marker_count() == 0
         return

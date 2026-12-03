@@ -102,6 +102,7 @@ from time import perf_counter
 from typing import Any
 
 from .core.context_parts.admission import (
+    AdmittedSessionRequest,
     RequestBudgetExceeded,
     SessionRequestAdmission,
 )
@@ -129,8 +130,12 @@ class SummaryCompletionError(RuntimeError):
     """The no-tools completion did not produce a usable summary."""
 
 
-class _SummarySourceOverflow(RequestBudgetExceeded):
+class _SummarySourceOverflow(Exception):
     """Admission rejected this summary request, but its fixed overhead fits."""
+
+    def __init__(self, error: RequestBudgetExceeded) -> None:
+        super().__init__(str(error))
+        self.error = error
 
 
 class SummaryInputTooLarge(SummaryCompletionError):
@@ -498,31 +503,31 @@ class CompactionPolicy:
                 fallback_source=fallback_source,
                 fallback_max_chars=fallback_max_chars,
             )
-        except (SummaryCompletionError, _SummarySourceOverflow) as exc:
-            next_max_chars = max_chars // 2
-            if isinstance(exc, _SummarySourceOverflow):
-                next_max_chars = min(next_max_chars, len(source) - 1)
-                # Splitting uses one level for the split and one for the part.
-                if next_max_chars < 1 or depth + 2 >= _SUMMARY_MAX_DEPTH:
-                    raise
-            elif (
+        except _SummarySourceOverflow as exc:
+            next_max_chars = min(max_chars // 2, len(source) - 1)
+            # Splitting uses one level for the split and one for the part.
+            if next_max_chars < 1 or depth + 2 >= _SUMMARY_MAX_DEPTH:
+                raise exc.error from None
+        except SummaryCompletionError as exc:
+            if (
                 getattr(exc, "code", None) != "context_length_exceeded"
                 or max_chars < 64
             ):
                 raise
-            return await self._summarize_source(
-                source,
-                next_max_chars,
-                backend,
-                system_prompt,
-                on_success,
-                on_usage,
-                on_retry,
-                on_fallback,
-                depth + 1,
-                fallback_source=fallback_source,
-                fallback_max_chars=fallback_max_chars,
-            )
+            next_max_chars = max_chars // 2
+        return await self._summarize_source(
+            source,
+            next_max_chars,
+            backend,
+            system_prompt,
+            on_success,
+            on_usage,
+            on_retry,
+            on_fallback,
+            depth + 1,
+            fallback_source=fallback_source,
+            fallback_max_chars=fallback_max_chars,
+        )
 
     async def _complete_source(
         self,
@@ -574,6 +579,22 @@ class CompactionPolicy:
                 if on_retry is not None:
                     on_retry()
 
+    @staticmethod
+    async def _admit_summary_request(
+        admission: SessionRequestAdmission,
+        messages: Sequence[Message],
+        prompt: Callable[[str], Message],
+    ) -> AdmittedSessionRequest:
+        try:
+            return await admission.admit(messages, [])
+        except RequestBudgetExceeded as exc:
+            # Check the same request without source, including this retry's suffix.
+            try:
+                await admission.admit([*messages[:-1], prompt("")], [])
+            except RequestBudgetExceeded:
+                raise exc from None
+            raise _SummarySourceOverflow(exc) from exc
+
     async def _complete_source_once(
         self,
         source: str,
@@ -621,16 +642,9 @@ class CompactionPolicy:
         try:
             try:
                 if isinstance(completion_backend, SessionRequestAdmission):
-                    try:
-                        request = await completion_backend.admit(summary_messages, [])
-                    except RequestBudgetExceeded as exc:
-                        # Check the same request without source, including this retry's suffix.
-                        summary_messages[-1] = prompt("")
-                        try:
-                            await completion_backend.admit(summary_messages, [])
-                        except RequestBudgetExceeded:
-                            raise exc from None
-                        raise _SummarySourceOverflow(str(exc)) from exc
+                    request = await self._admit_summary_request(
+                        completion_backend, summary_messages, prompt
+                    )
                     completion = completion_backend.complete_admitted(
                         request, control=control
                     )
@@ -689,6 +703,7 @@ class CompactionPolicy:
                         CompletionCleanupError,
                         SummaryCompletionError,
                         RequestBudgetExceeded,
+                        _SummarySourceOverflow,
                     ),
                 ):
                     raise
