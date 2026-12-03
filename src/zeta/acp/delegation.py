@@ -212,10 +212,7 @@ class _Run:
             raise ACPError("acp_protocol", "unsupported protocol version")
         capabilities = hello.agent_capabilities and hello.agent_capabilities.session_capabilities
         self.can_close_session = capabilities is not None and capabilities.close is not None
-        session = await self.connection.new_session(cwd=cwd, mcp_servers=[])
-        if not session.session_id:
-            raise ACPError("acp_protocol", "invalid session id")
-        self.transport.session_id = session.session_id
+        await self.connection.new_session(cwd=cwd, mcp_servers=[])
 
     async def session_update(self, session_id: str, update: object, **_: object) -> None:
         if self.transport.closing or self.transport.failure:

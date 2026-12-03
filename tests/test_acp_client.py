@@ -136,6 +136,14 @@ async def test_success_stream_and_exact_handshake(agent):
     assert fake.trace()[0]["scrubbed"] is True
 
 
+async def test_commands_update_before_new_session_response(agent):
+    fake = agent("early_commands")
+    result = await fake.run()
+    assert result.text == "hello world"
+    assert result.ignored_updates == 1
+    assert fake.methods() == ["initialize", "session/new", "session/prompt"]
+
+
 async def test_negotiated_close_does_not_offer_privileged_methods(agent):
     fake = agent("advertised")
     assert (await fake.run()).text == "hello world"
@@ -158,6 +166,7 @@ async def test_negotiated_close_does_not_offer_privileged_methods(agent):
     ("oversize", "acp_limit", "inbound frame", None),
     ("aggregate", "acp_limit", "aggregate stdout", None),
     ("wrong_session", "acp_protocol", "invalid update session", None),
+    ("early_commands_mismatch", "acp_protocol", "invalid session id", None),
     ("exit", "acp_protocol", "agent exited", None),
     ("stdout_eof", "acp_protocol", "agent exited", None),
     ("duplicate_response", "acp_protocol", "duplicate response", None),
@@ -180,6 +189,8 @@ async def test_wire_rejection(agent, scenario, kind, reason, rpc_error):
         assert errors == []
     if scenario in {"version", "version_type"}:
         assert fake.methods() == ["initialize"]
+    if scenario == "early_commands_mismatch":
+        assert fake.methods() == ["initialize", "session/new"]
 
 
 @pytest.mark.parametrize(("scenario", "counts"), [

@@ -169,7 +169,11 @@ def run():
         while receive() is not None:
             pass
         return
-    send(id=new["id"], result={"sessionId": SID})
+    if SCENARIO in {"early_commands", "early_commands_mismatch"}:
+        send(method="session/update", params={"sessionId": SID, "update": {
+            "sessionUpdate": "available_commands_update", "availableCommands": [],
+        }})
+    send(id=new["id"], result={"sessionId": SECRET if SCENARIO == "early_commands_mismatch" else SID})
     prompt = request("session/prompt")
     assert prompt["params"]["sessionId"] == SID
     assert prompt["params"]["prompt"] == [{"type": "text", "text": prompt["params"]["prompt"][0]["text"]}]
