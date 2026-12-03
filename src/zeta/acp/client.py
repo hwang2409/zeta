@@ -1,0 +1,249 @@
+"""Bounded stdio transport below the official ACP SDK's message dispatcher."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from contextlib import suppress
+from typing import Any, get_args
+
+from acp.schema import SessionNotification
+from pydantic import ValidationError
+
+from .config import _unique_object
+
+STARTUP_SECONDS = 30
+PROMPT_SECONDS = 30 * 60
+CLOSE_SECONDS = 2
+FRAME_BYTES = 1 << 20
+WIRE_BYTES = 16 << 20
+PROGRESS_BYTES = 256 << 10
+STDERR_CHUNK = 8192
+_MAX_ACTIVE_REQUESTS = 32
+
+_UPDATE_TYPES = {
+    get_args(model.model_fields["session_update"].annotation)[0]
+    for model in get_args(SessionNotification.model_fields["update"].annotation)
+}
+_UNOFFERED_UPDATES = {
+    "compaction_update", "compaction_summary_chunk", "cursor_update", "notice",
+    "plan_update", "plan_removed", "prompt_suggestions_update", "subagent_update",
+    "session_message", "session_message_chunk",
+}
+_UNOFFERED_NOTIFICATIONS = {"auth/status_update", "elicitation/complete", "mcp/message"}
+_ERROR_MESSAGES = {
+    -32700: "Parse error", -32600: "Invalid Request", -32601: "Method not found",
+    -32602: "Invalid params", -32603: "Internal error", -32800: "Request cancelled",
+}
+
+
+class ACPError(RuntimeError):
+    """A bounded failure. Neither field contains peer-supplied text."""
+
+    def __init__(self, kind: str, reason: str = "") -> None:
+        self.kind = kind
+        self.reason = reason
+        super().__init__(f'{kind}: {reason}' if reason else kind)
+
+
+def _invalid_constant(_: str) -> None:
+    raise ValueError("non-JSON number")
+
+
+def _valid_envelope(message: Any) -> bool:
+    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+        return False
+    if "id" in message:
+        request_id = message["id"]
+        if type(request_id) not in (int, str):
+            return False
+        if isinstance(request_id, str):
+            try:
+                request_id.encode()
+            except UnicodeError:
+                return False
+    if "method" in message:
+        return (
+            isinstance(message["method"], str) and bool(message["method"])
+            and not message.keys() - {"jsonrpc", "id", "method", "params"}
+            and ("params" not in message or isinstance(message["params"], (dict, list)))
+        )
+    if "id" not in message or ("result" in message) == ("error" in message):
+        return False
+    if message.keys() - {"jsonrpc", "id", "result", "error"}:
+        return False
+    if "error" not in message:
+        return True
+    error = message["error"]
+    return (
+        isinstance(error, dict) and type(error.get("code")) is int
+        and isinstance(error.get("message"), str) and not error.keys() - {"code", "message", "data"}
+    )
+
+
+class BoundedACPTransport:
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self.reader = reader
+        self.writer = writer
+        self.failure: ACPError | None = None
+        self.failed = asyncio.Event()
+        self.closed = False
+        self.wire_bytes = 0
+        self.unknown_session_update = 0
+        self.unknown_notification = 0
+        self.session_id: str | None = None
+        self.prompting = False
+        self.prompt_settled = asyncio.Event()
+        self.incoming: set[int | str] = set()
+        self.incoming_idle = asyncio.Event()
+        self.incoming_idle.set()
+        # Keep retired outgoing IDs for the lifetime of this one-shot connection.
+        self.outgoing: dict[int | str, str | None] = {}
+
+    def fail(self, kind: str, reason: str = "") -> None:
+        if self.failure is None:
+            self.failure = ACPError(kind, reason)
+            self.failed.set()
+
+    async def send(self, message: dict[str, Any]) -> None:
+        if self.failure or self.closed:
+            return
+        request_id = message.get("id")
+        method = message.get("method")
+        if method is not None and request_id is not None:
+            if request_id in self.outgoing:
+                self.fail("acp_protocol", "duplicate outgoing request")
+                return
+            self.outgoing[request_id] = method
+        elif "error" in message:
+            # SDK validation errors include offending input; method-not-found echoes the method.
+            code = message["error"]["code"]
+            if code not in _ERROR_MESSAGES:
+                code = -32603
+            message = {**message, "error": {"code": code, "message": _ERROR_MESSAGES[code]}}
+        try:
+            data = json.dumps(message, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode() + b"\n"
+            if len(data) > FRAME_BYTES:
+                self.fail("acp_limit", "outbound frame")
+                return
+            self.writer.write(data)
+            if method is None and request_id in self.incoming:
+                self.incoming.remove(request_id)
+                if not self.incoming:
+                    self.incoming_idle.set()
+            await self.writer.drain()
+        except (OSError, RuntimeError):
+            self.fail("acp_protocol", "stdin closed")
+        except (ValueError, RecursionError):
+            self.fail("acp_protocol", "invalid outbound message")
+        if "error" in message and message["error"]["code"] in {-32602, -32603}:
+            self.fail("acp_protocol", "invalid agent request")
+
+    async def receive(self) -> dict[str, Any] | None:
+        while not self.failure and not self.closed:
+            # Let the SDK dispatch each frame before reading the next buffered one.
+            await asyncio.sleep(0)
+            if self.failure or self.closed:
+                return None
+            try:
+                raw = await self.reader.readuntil(b"\n")
+            except asyncio.IncompleteReadError as exc:
+                raw = exc.partial
+                if not raw:
+                    self.prompt_settled.set()
+                    return None
+            except asyncio.LimitOverrunError:
+                self.fail("acp_limit", "inbound frame")
+                return None
+            except OSError:
+                self.fail("acp_protocol", "stdout closed")
+                return None
+            if len(raw) > FRAME_BYTES:
+                self.fail("acp_limit", "inbound frame")
+                return None
+            self.wire_bytes += len(raw)
+            if self.wire_bytes > WIRE_BYTES:
+                self.fail("acp_limit", "aggregate stdout")
+                return None
+            try:
+                message = json.loads(raw.decode("utf-8"), parse_constant=_invalid_constant, object_pairs_hook=_unique_object)
+            except (ValueError, RecursionError):
+                self._reject(-32700)
+                return None
+            if not _valid_envelope(message):
+                self._reject(-32600)
+                return None
+            if self._dispatchable(message):
+                return message
+        return None
+
+    def _reject(self, code: int) -> None:
+        # Fixed payload only, synchronously queued before waking the close owner.
+        with suppress(OSError, RuntimeError):
+            self.writer.write(json.dumps({
+                "jsonrpc": "2.0", "id": None, "error": {"code": code, "message": _ERROR_MESSAGES[code]},
+            }).encode() + b"\n")
+        self.fail("acp_protocol", "invalid JSON" if code == -32700 else "invalid envelope")
+
+    def _dispatchable(self, message: dict[str, Any]) -> bool:
+        method = message.get("method")
+        if "id" in message:
+            request_id = message["id"]
+            if method is None:
+                if request_id not in self.outgoing:
+                    self.fail("acp_protocol", "unexpected response")
+                elif (request_method := self.outgoing[request_id]) is None:
+                    self.fail("acp_protocol", "duplicate response")
+                else:
+                    self.outgoing[request_id] = None
+                    if request_method == "session/prompt":
+                        self.prompt_settled.set()
+                    if request_method == "initialize" and "result" in message:
+                        result = message["result"]
+                        if not isinstance(result, dict) or type(result.get("protocolVersion")) is not int:
+                            self.fail("acp_protocol", "invalid protocol version")
+                return self.failure is None
+            if request_id in self.incoming:
+                self.fail("acp_protocol", "duplicate active request")
+                return False
+            if len(self.incoming) == _MAX_ACTIVE_REQUESTS:
+                self.fail("acp_limit", "active agent requests")
+                return False
+            if method == "session/request_permission" and isinstance(message.get("params"), dict):
+                # The SDK expands top-level metadata into callback keyword arguments.
+                message["params"].pop("_meta", None)
+            self.incoming.add(request_id)
+            self.incoming_idle.clear()
+            return True
+        if method == "$/cancel_request":
+            return True
+        if method in _UNOFFERED_NOTIFICATIONS:
+            self.fail("acp_protocol", "unoffered notification")
+            return False
+        if method != "session/update":
+            self.unknown_notification += 1  # Bounded by accepted raw wire bytes.
+            return False
+        params = message.get("params")
+        if not isinstance(params, dict) or not self.prompting or params.get("sessionId") != self.session_id:
+            self.fail("acp_protocol", "invalid update session")
+            return False
+        update = params.get("update")
+        tag = update.get("sessionUpdate") if isinstance(update, dict) else None
+        if isinstance(tag, str) and tag not in _UPDATE_TYPES:
+            self.unknown_session_update += 1
+            return False
+        if isinstance(tag, str) and tag in _UNOFFERED_UPDATES:
+            self.fail("acp_protocol", "unoffered update")
+            return False
+        params.pop("_meta", None)  # Not part of the update or its session identity.
+        # SDK notification errors would log ValidationError with the raw input.
+        try:
+            SessionNotification.model_validate(params)
+        except (ValidationError, RecursionError):
+            self.fail("acp_protocol", "invalid update")
+            return False
+        return True
+
+    async def close(self) -> None:
+        self.closed = True
+        self.writer.close()
