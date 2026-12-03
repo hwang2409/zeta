@@ -21,6 +21,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from ..acp.config import ACPToolConfig
 from ..agent.receipt import MIN_AGENT_RECEIPT_BYTES
 from ..config.tool_policy import ToolPolicy, parse_tool_selector
 from ..core.abort import AbortGenerationRegistry
@@ -37,6 +38,8 @@ from ..core.approval import canceled_result as _canceled_result
 from ..core.store import ConversationStore
 from ..media.image_policy import ANTHROPIC_IMAGE_POLICY, ImagePolicy
 from ..protocol.types import (
+    StreamEvent,
+    StreamEventType,
     StructuredToolResult,
     ToolCall,
     ToolResult,
@@ -83,6 +86,7 @@ from ._results import (
     _success_result,
     text_block,
 )
+from ._shared.background_spawn import _DeferredCancellation
 from ._shared.cwd_state import (
     SessionCwdRemoved,
     open_session_cwd,
@@ -245,6 +249,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         image_policy: ImagePolicy = ANTHROPIC_IMAGE_POLICY,
         account_context: Any = None,
         mcp_limits: Any = None,
+        acp_config: ACPToolConfig | None = None,
     ) -> None:
         """Create a registry with a shared tool-output limit.
         ``max_output_chars`` bounds ordinary tool results. Terminal agent
@@ -346,7 +351,10 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         self._mcp_owned: dict[str, tuple[object, int]] = {}
         self._mcp_hidden: set[str] = set()
         self._closed = False
+        self._close_task: asyncio.Task[tuple[str, ...]] | None = None
         self.web_clients = SessionWebClients()
+        self.acp_config = acp_config
+        self.tool_load_notices: tuple[str, ...] = ()
         self._cleanup_callbacks: list[Callable[[], Awaitable[None]]] = []
         self.skill_catalog = skill_catalog
         self._live_config_refresher: Callable[[bool], Awaitable[None]] | None = None
@@ -733,7 +741,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         cwd: str | Path | None = None,
         image_policy: ImagePolicy | None = None,
     ) -> ToolRegistry:
-        if self._cwd_fd is None:
+        if self._closed or self._cwd_fd is None:
             raise RuntimeError("cannot clone a closed tool registry")
         clone = copy.copy(self)
         clone._owns_approval_policy = False
@@ -892,41 +900,80 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         surface them (for example in a child agent's completion receipt).
         """
 
-        callbacks, self._cleanup_callbacks = self._cleanup_callbacks, []
-        if self._owns_approval_policy and self.approval_policy is not None:
-            self.approval_policy.close_authorizations()
+        if self._close_task is None:
+            self._closed = True
+            self._close_task = asyncio.create_task(self._close(background_task_cause))
+        cancellation = _DeferredCancellation()
+        close_task = self._close_task
         try:
-            await self.web_clients.close()
-            for callback in callbacks:
-                await callback()
-        finally:
-            try:
-                self.background_tasks.begin_shutdown(background_task_cause)
-                killed = await self.background_tasks.close()
-            finally:
-                self.spills.close()
-                cwd_fd = self._cwd_fd
-                self._cwd_fd = None
-                if cwd_fd is not None:
-                    self._cwd_finalizer.detach()
-                    os.close(cwd_fd)
-                self._closed = True
-                # Closing is a lifecycle boundary: detach from every MCP owner so a
-                # later reconnect cannot republish stale definitions into this
-                # closed registry, and drop the actor-owned definitions it holds.
-                owners = {owner for owner, _generation in self._mcp_owned.values()}
-                for owner in owners:
-                    unregister = getattr(owner, "unregister_registry", None)
-                    if callable(unregister):
-                        unregister(self)
-                for name in self._mcp_owned:
-                    self._tools.pop(name, None)
-                self._mcp_owned.clear()
-                self._mcp_hidden.clear()
+            killed = await cancellation.finish(close_task)
+        except BaseException:
+            if self._close_task is close_task:
+                self._close_task = None
+            raise
+        if cancellation.cancelled:
+            raise asyncio.CancelledError
         return killed
 
-    def add_cleanup(self, callback: Callable[[], Awaitable[None]]) -> None:
+    async def _close(self, background_task_cause: str) -> tuple[str, ...]:
+        callbacks, self._cleanup_callbacks = self._cleanup_callbacks, []
+        try:
+            await asyncio.gather(*(callback() for callback in callbacks))
+        finally:
+            if self._owns_approval_policy and self.approval_policy is not None:
+                self.approval_policy.close_authorizations()
+            try:
+                await self.web_clients.close()
+            finally:
+                killed = await self._close_background_resources(background_task_cause)
+        return killed
+
+    async def _close_background_resources(self, cause: str) -> tuple[str, ...]:
+        try:
+            self.background_tasks.begin_shutdown(cause)
+            killed = await self.background_tasks.close()
+        finally:
+            self.spills.close()
+            cwd_fd = self._cwd_fd
+            self._cwd_fd = None
+            if cwd_fd is not None:
+                self._cwd_finalizer.detach()
+                os.close(cwd_fd)
+            # Closing is a lifecycle boundary: detach from every MCP owner so a
+            # later reconnect cannot republish stale definitions into this
+            # closed registry, and drop the actor-owned definitions it holds.
+            owners = {owner for owner, _generation in self._mcp_owned.values()}
+            for owner in owners:
+                unregister = getattr(owner, "unregister_registry", None)
+                if callable(unregister):
+                    unregister(self)
+            for name in self._mcp_owned:
+                self._tools.pop(name, None)
+            self._mcp_owned.clear()
+            self._mcp_hidden.clear()
+        return killed
+
+    def add_cleanup(self, callback: Callable[[], Awaitable[None]]) -> Callable[[], None]:
+        if self._closed:
+            raise RuntimeError("tool registry is closed")
         self._cleanup_callbacks.append(callback)
+
+        def remove() -> None:
+            if callback in self._cleanup_callbacks:
+                self._cleanup_callbacks.remove(callback)
+
+        return remove
+
+    async def request_external_approval(
+        self, call: ToolCall, abort: asyncio.Event, sink: ToolStreamSink | None,
+    ) -> ApprovalDecision | None:
+        def publish(kind: str) -> None:
+            if sink is not None:
+                event = (StreamEventType.TOOL_APPROVAL_START if kind == "approval_start"
+                         else StreamEventType.TOOL_APPROVAL_END)
+                sink(StreamEvent(event, tool_call=call))
+
+        return await self._approval_gate.request_external_approval(call, abort, publish)
 
     def set_pre_execute_hook(self, hook: ToolHook | None) -> None:
         self.pre_execute_hook = hook
@@ -1203,6 +1250,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             execution_signal = _scope_signal
             if execution_signal.is_set():
                 return await finalize(_legacy_result(_canceled_result(tool_call.id)))
+        session_cwd = str(self.cwd)
         if _retain_approval_origin:
             self._approval_origins[tool_call.id] = approval_origin
         if _lifecycle_payload_sink is not None:
@@ -1223,6 +1271,8 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             approved_execution,
             host_environment={} if _host_environment is None else _host_environment,
             nested_tool_executor=_nested_tool_executor,
+            session_cwd=session_cwd,
+            stream_sink=_stream_sink,
         )
         handler = bind_execution_context(definition.handler, execution_context)
         execution_arguments = build_execution_arguments(

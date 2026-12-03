@@ -4601,7 +4601,8 @@ async def test_account_warning_waits_for_successful_hello(tmp_path: Path) -> Non
         writers.append(writer)
         hello = await _request(reader, writer, 1, "hello", {"protocol_version": "1.0"})
         assert hello[-1]["result"]["notices"] == [
-            "could not clean up account directory /secret"
+            "could not clean up account directory /secret",
+            "tools · delegate_acp disabled: no enabled Agents in home acp.json",
         ]
     finally:
         await close_serve(server, *writers)
@@ -9088,7 +9089,14 @@ async def _raw_response_line(
     return frames[-1].raw.decode().removesuffix("\n")
 
 
+def _configure_acp_for_wire_baseline(home: Path) -> None:
+    # Keep the byte baseline focused on slash compatibility, without a startup diagnostic.
+    home.mkdir()
+    (home / "acp.json").write_text('{"agents":{"sample":{"command":"false","args":[]}}}')
+
+
 async def _hello_wire_line(home: Path, params: dict[str, Any]) -> str:
+    _configure_acp_for_wire_baseline(home)
     server = ZetaServer(home=home, port=0, provider="codex")
     reader, writer = await _connect(server)
     try:
@@ -9258,6 +9266,7 @@ async def test_slash_wire_pin_matches_origin_main_fixture(tmp_path: Path) -> Non
         ),
     ]
     observer_home = tmp_path / "hello-observer"
+    _configure_acp_for_wire_baseline(observer_home)
     observer_server = ZetaServer(
         home=observer_home,
         port=0,

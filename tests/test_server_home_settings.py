@@ -105,15 +105,26 @@ async def test_observers_read_but_never_update_home_settings(tmp_path: Path) -> 
     assert settings.read_bytes() == b'model = "gpt-5.6-luna"\n'
 
 
+@pytest.mark.parametrize(("acp_config", "reason"), [
+    (None, "no enabled Agents in home acp.json"),
+    ("{broken", "invalid JSON in home acp.json"),
+])
 @pytest.mark.asyncio
-async def test_controller_update_checks_revision_and_lists_restarts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_controller_update_checks_revision_and_lists_restarts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, acp_config: str | None, reason: str,
+) -> None:
     _otel(tmp_path, monkeypatch, _SDK_STUBS)
     settings = tmp_path / "home" / "settings.toml"
+    if acp_config is not None:
+        settings.parent.mkdir()
+        (settings.parent / "acp.json").write_text(acp_config)
     contract = await ServeContract.start(tmp_path, "websocket")
     try:
         controller, hello = await _client(contract)
         created = await controller.request("new", "new_session", {"provider": "codex"})
+        assert "result" in created, created
         session_id = created["result"]["session"]["session_id"]
+        assert hello["notices"] == [f"tools · delegate_acp disabled: {reason}"]
         got = await controller.request("get", "home_settings_get")
         invalid = [
             await controller.request("get-params", "home_settings_get", {"key": "otel.endpoint"}),

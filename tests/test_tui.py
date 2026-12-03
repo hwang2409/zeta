@@ -1777,6 +1777,7 @@ def _tool_contract_events(name: str) -> tuple[StreamEvent, StreamEvent, StreamEv
         name,
         {
             "path": "sample.txt",
+            "agent": "sample",
             "command": "printf sample",
             "script": "output(\"sample\")",
             "content": "sample",
@@ -1806,7 +1807,10 @@ def _assert_tool_contract(name: str) -> None:
     rendered = [render_event(event) for event in (start, success, error)]
     assert all(item is not None for item in rendered), name
     plain = [terminal_plain(item).lower() for item in rendered]
-    assert name.lower() in plain[0], name
+    if name == "delegate_acp":
+        assert "external acp: sample" in plain[0], plain[0]
+    else:
+        assert name.lower() in plain[0], name
     assert ("1 lines" if name == "code" else "sample") in plain[0], name
     assert "contract result" in plain[1] or name.lower() in plain[1], name
     assert "contract error" in plain[2], name
@@ -1825,13 +1829,18 @@ async def test_default_registered_tools_render_start_and_end(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
-async def test_every_session_mode_tool_renders_start_and_end(tmp_path: Path) -> None:
+async def test_every_session_mode_tool_renders_start_and_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from zeta.agent.explicit_finish import register_handoff
     from zeta.tools.ask_parent import register_ask_parent
     from zeta.tools.finish import register as register_finish
     from zeta.tools.relay import register_relay
     from zeta.tools.resolve_attention import register_fork
 
+    # Exercise config-gated tools in the same render contract as unconditional built-ins.
+    monkeypatch.setenv("ZETA_HOME", str(tmp_path))
+    (tmp_path / "acp.json").write_text('{"agents":{"sample":{"command":"false","args":[]}}}')
     stores = [
         ConversationStore(tmp_path, session_id=f"tool-contract-{index}")
         for index in range(5)

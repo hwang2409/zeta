@@ -6,9 +6,12 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from types import MappingProxyType
 
 from ..storage_format import StorageFormatError, reject_unknown_keys
+
+ACP_AGENT_ARGUMENT = "agent"
 
 _AGENT_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]*")
 
@@ -23,12 +26,31 @@ class ACPAgentConfig:
     args: tuple[str, ...]
 
 
-def load_acp_config() -> Mapping[str, ACPAgentConfig]:
+@dataclass(frozen=True, slots=True)
+class ACPToolConfig:
+    agents: Mapping[str, ACPAgentConfig]
+    notices: tuple[str, ...] = ()
+
+
+def acp_tool_config(home: Path | None = None) -> ACPToolConfig:
+    """Resolve enabled Agents and the bounded tool-load notice, if any."""
+    try:
+        agents = load_acp_config(home)
+    except ACPConfigError as exc:
+        return ACPToolConfig(MappingProxyType({}), (f"tools · delegate_acp disabled: {exc}",))
+    if not agents:
+        return ACPToolConfig(
+            agents, ("tools · delegate_acp disabled: no enabled Agents in home acp.json",)
+        )
+    return ACPToolConfig(agents)
+
+
+def load_acp_config(home: Path | None = None) -> Mapping[str, ACPAgentConfig]:
     """Return immutable enabled agents, empty if absent; raise on any invalid entry."""
     from ..core.session import env_home
 
     try:
-        text = (env_home() / "acp.json").read_text(encoding="utf-8")
+        text = ((env_home() if home is None else home) / "acp.json").read_text(encoding="utf-8")
     except FileNotFoundError:
         return MappingProxyType({})
     except (OSError, UnicodeError):

@@ -26,6 +26,7 @@ from tests.support.sockets import short_socket_path as _socket_path
 from tests.test_agent import CancelledBeforeAnswerBackend, _collect
 from tests.test_server import (
     TIMEOUT,
+    _configure_acp_for_wire_baseline,
     _connect,
     _read_raw,
     _request,
@@ -742,7 +743,9 @@ async def test_serve_control_detach_preserves_controller_raw_bytes(
     actual_controller = await _controller_event_stream(
         tmp_path, monkeypatch, observer=False
     )
-    actual_direct = await _capture_direct_raw_stream(tmp_path / "direct", monkeypatch)
+    direct_home = tmp_path / "direct"
+    _configure_acp_for_wire_baseline(direct_home)
+    actual_direct = await _capture_direct_raw_stream(direct_home, monkeypatch)
     assert_raw_frames_preserved(
         actual_controller, b"".join(expected_frames[:split])
     )
