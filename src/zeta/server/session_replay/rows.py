@@ -292,6 +292,10 @@ def route(
         raise UnroutedEvent(f"{event}/{variant_name or '-'}") from None
 
 
+def always_live(event: EventDescriptor) -> bool:
+    return event not in _VARIANTS and ROUTES.get((event, "")) is LIVE
+
+
 def covers(
     event: EventDescriptor,
     source: Source,
