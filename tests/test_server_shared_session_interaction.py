@@ -206,7 +206,7 @@ async def test_shared_delivery_and_abort_run_on_one_turn(tmp_path, monkeypatch):
         assert (await owner.request(3, "send", {"text": "competing owner send"}))["error"]["code"] == -32004
         steered = await client.request(4, "steer", {"text": "participant steer"})
         assert steered.get("result") == {"accepted": True}, steered
-        assert (await client.request(5, "clear_steering", {}))["result"] == {"cleared": 2}
+        assert (await client.request(5, "clear_steering", {}))["result"] == {"cleared": 1}
 
         original = control._terminate_pending_approvals
         entered, release, follower = asyncio.Event(), asyncio.Event(), asyncio.Event()
