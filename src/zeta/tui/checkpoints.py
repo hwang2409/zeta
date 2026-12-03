@@ -26,6 +26,7 @@ from ..core.checkpoints.workspace import (
 )
 from ..core.context_parts.code_audit import code_projection, nested_call_data
 from ..core.gc_policy import freeze_long_lived_heap
+from ..core.store._row_history import wake_turn_start_data
 from ..protocol.types import (
     ASSISTANT_RESPONSE_ABORTED,
     ASSISTANT_RESPONSE_STATE,
@@ -45,7 +46,6 @@ from ..protocol.types import (
     assistant_text,
     is_passive_harness_message,
     is_visible_harness_notice,
-    wake_turn_cause,
 )
 from . import theme
 from .cards.base import strip_terminal_controls
@@ -791,7 +791,13 @@ class CheckpointTranscriptMixin:
                     yield
                     continue
                 if entry.type != "message":
-                    if (
+                    if (data := wake_turn_start_data(entry)) is not None:
+                        rendered = self._presenter.render_event(
+                            StreamEvent(StreamEventType.TURN_START, data=data)
+                        )
+                        if rendered is not None:
+                            self._print_unit(rendered, blank_before=True)
+                    elif (
                         entry.type == "warning"
                         and entry.data.get("kind") == "transcript_recovery"
                     ):
@@ -824,14 +830,6 @@ class CheckpointTranscriptMixin:
                 message = entry.message
                 if message is None:
                     raise RuntimeError("TUI message projection is missing its message")
-                if (cause := wake_turn_cause(message)) is not None:
-                    rendered = self._presenter.render_event(StreamEvent(
-                        StreamEventType.TURN_START, data={"turn": 1, "cause": cause},
-                    ))
-                    if rendered is not None:
-                        self._print_unit(rendered, blank_before=True)
-                    yield
-                    continue
                 if is_passive_harness_message(message):
                     notice_text = _visible_harness_notice_text(message)
                     if notice_text is not None and entry.id not in held_receipts:

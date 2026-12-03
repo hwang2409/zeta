@@ -1528,7 +1528,10 @@ async def test_malformed_inbox_fuzz_corpus_is_isolated(tmp_path: Path) -> None:
     scanner = ProjectInboxScanner(
         registry, project.project_id, sessions_root=server.home / "sessions"
     )
-    assert set(await asyncio.to_thread(scanner.scan) or ()) == valid_ids
+    scanned = await asyncio.to_thread(scanner.scan)
+    assert {row["message_id"]: row["sender"] for row in scanned or ()} == {
+        row["id"]: row["from"] for row in listed["new"]
+    }
     for index in range(256):
         assert await asyncio.to_thread(inbox.claim, project.project_id, f"{index + 1024:032x}", "e" * 32) is None
 

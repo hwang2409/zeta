@@ -72,7 +72,6 @@ from ...protocol.types import (
     ToolResult,
     ToolSchema,
     ToolUseContent,
-    harness_notice,
     user_message_for_turn,
 )
 from ...providers.completion import (
@@ -908,10 +907,7 @@ class AgentLoop(
             self._set_pre_dispatch_step("preparing context")
             if new_request:
                 if turn_number == 1 and cause:
-                    wake_start = await self._append_turn_message(harness_notice(
-                        "turn started", "background wake",
-                        event="turn_start", metadata={"cause": cause},
-                    ))
+                    wake_start = await self.store.append_wake_start_async(cause)
                 yield StreamEvent(
                     StreamEventType.TURN_START,
                     data={

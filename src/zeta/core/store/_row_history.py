@@ -26,7 +26,7 @@ from ...protocol.types import (
     is_visible_harness_notice,
 )
 from ...storage_format import reject_unknown_keys
-from ._async_writes import _AppendTurnEndCommand
+from ._async_writes import _AppendTurnEndCommand, _AppendWakeStartCommand
 from ._client_delivery import CLIENT_DELIVERY_METADATA
 
 if TYPE_CHECKING:
@@ -39,6 +39,9 @@ if TYPE_CHECKING:
 RECENT_ROW_WINDOW = 1024
 
 
+WAKE_START = "wake_start"
+
+
 def starts_next_group(entry_type: str, data: Mapping[str, object]) -> bool:
     if entry_type == "message":
         message = data.get("message")
@@ -47,7 +50,7 @@ def starts_next_group(entry_type: str, data: Mapping[str, object]) -> bool:
             and not is_visible_harness_notice(message)
         )
     return entry_type == "notification" or (
-        entry_type == "warning" and data.get("kind") == "transcript_recovery"
+        entry_type == "warning" and data.get("kind") in ("transcript_recovery", WAKE_START)
     )
 
 
@@ -206,7 +209,21 @@ def validate_turn_end_data(data: Mapping[str, object]) -> None:
         raise ValueError("invalid turn end")
 
 
+def wake_turn_start_data(entry: ConversationEntry) -> dict[str, Any] | None:
+    if entry.type == "warning" and entry.data.get("kind") == WAKE_START:
+        return {"turn": 1, "cause": entry.data["cause"], "turn_id": entry.id}
+    return None
+
+
 class TurnHistoryMixin:
+    async def append_wake_start_async(
+        self: ConversationStore, cause: list[dict[str, Any]],
+    ) -> ConversationEntry:
+        # A warning row is transcript-only; it does not add a model message.
+        return await self._commit_storage_command(_AppendWakeStartCommand(
+            data={"kind": WAKE_START, "message": "turn started by a wake", "cause": cause},
+        ))
+
     def last_turn_end(self: ConversationStore) -> ConversationEntry | None:
         entry = self._delivery_fold.last_turn_end
         return self._snapshot_entry(entry) if entry is not None else None

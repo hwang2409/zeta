@@ -1,6 +1,6 @@
 {"jsonrpc":"2.0","id":3,"result":{"accepted":true,"session_id":"00000000000000000000000000000001"}}
 {"jsonrpc":"2.0","method":"event","params":{"event":"agent_start","session_id":"00000000000000000000000000000001","data":{}}}
-{"jsonrpc":"2.0","method":"event","params":{"event":"turn_start","session_id":"00000000000000000000000000000001","data":{"turn":1}}}
+{"jsonrpc":"2.0","method":"event","params":{"event":"turn_start","session_id":"00000000000000000000000000000001","data":{"turn":1,"cause":null}}}
 {"jsonrpc":"2.0","method":"event","params":{"event":"message_start","session_id":"00000000000000000000000000000001","data":{}}}
 {"jsonrpc":"2.0","method":"event","params":{"event":"assistant_message","session_id":"00000000000000000000000000000001","message":{"role":"assistant","content":[{"type":"tool_use","tool_call":{"id":"call-1","name":"bash","arguments":{"command":"printf hi"}}}]}}}
 {"jsonrpc":"2.0","method":"event","params":{"event":"approval_request","session_id":"00000000000000000000000000000001","request_id":"call-1","tool_call":{"id":"call-1","name":"bash","arguments":{"command":"printf hi"}},"delegated":false}}
@@ -14,6 +14,6 @@
 {"jsonrpc":"2.0","id":3,"error":{"code":-32601,"message":"method not found: missing_method"}}
 {"jsonrpc":"2.0","id":5,"result":{"accepted":true,"session_id":"000000000000000000000000000003e8"}}
 {"jsonrpc":"2.0","method":"event","params":{"event":"agent_start","session_id":"000000000000000000000000000003e8","data":{}}}
-{"jsonrpc":"2.0","method":"event","params":{"event":"turn_start","session_id":"000000000000000000000000000003e8","data":{"turn":1}}}
+{"jsonrpc":"2.0","method":"event","params":{"event":"turn_start","session_id":"000000000000000000000000000003e8","data":{"turn":1,"cause":null}}}
 {"jsonrpc":"2.0","method":"event","params":{"event":"turn_aborted","session_id":"000000000000000000000000000003e8"}}
 {"jsonrpc":"2.0","id":6,"result":{"aborted":true}}

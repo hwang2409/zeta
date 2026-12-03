@@ -177,6 +177,14 @@ class _DropClientSteeringCommand(_StoreMutationCommand):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class _AppendWakeStartCommand(_StoreMutationCommand):
+    data: dict[str, Any]
+
+    def apply(self, store: Any) -> Any:
+        return store._append_row("warning", self.data)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class _AppendTurnEndCommand(_StoreMutationCommand):
     data: dict[str, Any]
 

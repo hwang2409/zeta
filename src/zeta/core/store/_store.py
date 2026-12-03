@@ -94,7 +94,7 @@ from ._pending_prompts import (
     PendingPromptsClosedError,  # noqa: F401 - re-exported by store facade
     PendingPromptStoreMixin,
 )
-from ._row_history import RecentRowsMixin, TurnHistoryMixin
+from ._row_history import WAKE_START, RecentRowsMixin, TurnHistoryMixin
 from ._rows import (
     MessageFacts,
     ResidentRows,
@@ -1211,7 +1211,10 @@ class ConversationStore(
         """Return the head sequence excluding trailing turn-start receipts."""
         rows = self._resident_rows
         ref = rows.rows[-1] if rows.rows else None
-        while ref is not None and isinstance(ref.facts, MessageFacts) and ref.facts.is_wake_start:
+        while (
+            ref is not None and ref.type == "warning"
+            and self.entry(ref).data.get("kind") == WAKE_START
+        ):
             ref = rows.row_by_id(ref.parent_id) if ref.parent_id else None
         return ref.seq if ref is not None else 0
 

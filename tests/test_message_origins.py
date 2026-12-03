@@ -621,15 +621,15 @@ async def _audit_production_row(path: str, tmp_path: Path) -> dict[str, object]:
             session_id = None
 
             @staticmethod
-            def scan() -> tuple[str, ...]:
-                return ("message",)
+            def scan() -> tuple[dict[str, object], ...]:
+                return ({"message_id": "message", "sender": {"project": "sender", "session": "1"}},)
 
             @staticmethod
             def scan_sent() -> tuple[dict[str, object], ...]:
                 return ()
 
             @staticmethod
-            def poll() -> tuple[tuple[str, ...], tuple[dict[str, object], ...]]:
+            def poll() -> tuple[tuple[dict[str, object], ...], tuple[dict[str, object], ...]]:
                 return Scanner.scan(), Scanner.scan_sent()
 
         loop._inbox_scanner = Scanner()

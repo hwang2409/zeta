@@ -59,7 +59,6 @@ from ..protocol.types import (
     StreamEvent,
     TextContent,
     ToolUseContent,
-    wake_turn_cause,
 )
 
 SummaryCompletionError = _SummaryCompletionError
@@ -1332,7 +1331,7 @@ class ContextAssembler(ContextMarkerMixin):
             ):
                 continue
             message = Message.from_dict(raw_message)
-            if wake_turn_cause(message) or self._is_pending_delivery_message(message):
+            if self._is_pending_delivery_message(message):
                 continue
             if message.metadata.get(FAILED_TURN_MARKER):
                 failed_tool_call_ids.update(
