@@ -3557,8 +3557,10 @@ error code and message. Provider status and origin remain internal.
   `session_replay_seq`) they can arrive later than on a connection without
   `session_replay_seq`: with the first event after the row is written (for the
   echo, before `agent_start`, which can follow MCP server startup), or at the end
-  of the turn. When the row is never written (for example an aborted reply whose
-  partial row failed to persist, or a reply replaced by a retry), the stream
+  of the turn. Later live publications on that stream wait behind the held
+  event, so replay preserves publication order. When the row is never written
+  (for example an aborted reply whose partial row failed to persist, or a
+  reply replaced by a retry), the stream
   still gets the event once, but a client that joins later sees it in neither
   history nor live: such an event is provisional across a stream end.
   A stream ends only on session replacement, replay pressure, a second join on

@@ -6,7 +6,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from ..protocol import ErrorDescriptor, ProtocolError
-from .rows import Covers, OldRow
+from .rows import Covers, OldRow, RecentRowKey
 
 REPLAY_MAX_RECORDS = 256
 REPLAY_MAX_BYTES = 4 * 1024 * 1024
@@ -117,7 +117,7 @@ class HeldFrame:
     receipt: tuple[str, str] | None = None
 
 
-@dataclass(slots=True)
+@dataclass(eq=False, slots=True)
 class DeferredFrame:
     """A publish-first replay copy waiting for its history row to install."""
 
@@ -125,11 +125,23 @@ class DeferredFrame:
     session_id: str
     fields: dict[str, object]
     required_feature: str | None
-    facts: Any
-    key: Any
+    key: RecentRowKey | None
     size: int
     # False once a pressure eviction took the scope's charges; the record stays held
     charged: bool = True
+
+
+@dataclass(eq=False, slots=True)
+class DeferredOutput:
+    """A replay copy for an existing selection behind a publish-first frame."""
+
+    connection: Any
+    event: Any
+    session_id: str
+    fields: dict[str, object]
+    covers: Covers
+    size: int
+    receipt: tuple[str, str] | None
 
 
 @dataclass(slots=True)
@@ -202,8 +214,8 @@ class SessionReplay:
         self._pending: dict[Any, PendingReplayJoin] = {}
         self._next_sequences: dict[Any, int] = {}
         self._scopes: dict[ReplayScopeId, _Scope] = {}
-        # at most one record per publish-first event kind, so two per scope
-        self._deferred: dict[ReplayScopeId, dict[Any, DeferredFrame]] = {}
+        # Unresolved row matches are bounded by event kind; followers are charged.
+        self._deferred: dict[ReplayScopeId, dict[DeferredFrame | DeferredOutput, None]] = {}
         self._next_ordinal = 0
         self._records = 0
         self._bytes = 0
@@ -247,12 +259,12 @@ class SessionReplay:
         self, scope: ReplayScopeId, *, keep_deferred: bool
     ) -> list[ReplayEnd]:
         """End pending and active selections, optionally keeping publish-first rows."""
-        # the scope's charges leave with it; a kept record outlives its streams uncharged
-        if keep_deferred:
-            for record in self._deferred.get(scope, {}).values():
+        # Only unresolved row matches outlive eviction, for a potential rejoin.
+        for record in self.deferred(scope):
+            if keep_deferred and isinstance(record, DeferredFrame) and record.key is not None:
                 record.charged = False
-        else:
-            self._deferred.pop(scope, None)
+            else:
+                self.take_deferred(scope, record)
         current = self._scopes.pop(scope, None)
         if current is not None:
             self._records -= current.records
@@ -303,27 +315,26 @@ class SessionReplay:
         self._bytes += size
         return None
 
-    def defer(self, scope: ReplayScopeId, frame: DeferredFrame) -> None:
-        """Keep a charged record; the caller closed any record of the same event."""
-        records = self._deferred.setdefault(scope, {})
-        assert frame.event not in records
-        records[frame.event] = frame
+    def defer(self, scope: ReplayScopeId, frame: DeferredFrame | DeferredOutput) -> None:
+        self._deferred.setdefault(scope, {})[frame] = None
+        if isinstance(frame, DeferredOutput) and frame.receipt is not None:
+            self._receipts.add(frame.receipt)
 
-    def deferred(self, scope: ReplayScopeId) -> tuple[DeferredFrame, ...]:
-        records = self._deferred.get(scope)
-        return () if records is None else tuple(records.values())
+    def deferred(self, scope: ReplayScopeId) -> tuple[DeferredFrame | DeferredOutput, ...]:
+        return tuple(self._deferred.get(scope, ()))
 
-    def take_deferred(self, scope: ReplayScopeId, frame: DeferredFrame) -> bool:
-        """Remove one record and its charge; False if a scope drop took it first."""
-        records = self._deferred.get(scope)
-        if records is None or records.get(frame.event) is not frame:
-            return False
-        del records[frame.event]
+    def first_deferred(self, scope: ReplayScopeId) -> DeferredFrame | DeferredOutput | None:
+        return next(iter(self._deferred.get(scope, ())), None)
+
+    def take_deferred(self, scope: ReplayScopeId, frame: DeferredFrame | DeferredOutput) -> None:
+        records = self._deferred[scope]
+        del records[frame]
         if not records:
             del self._deferred[scope]
-        if frame.charged:
+        if isinstance(frame, DeferredOutput):
+            self._discard_receipt(frame)
+        if isinstance(frame, DeferredOutput) or frame.charged:
             self.release(scope, frame.size)
-        return True
 
     def begin_join(
         self,
@@ -507,7 +518,7 @@ class SessionReplay:
         if owner.records <= 0:
             self._scopes.pop(scope, None)
 
-    def _discard_receipt(self, held: HeldFrame) -> None:
+    def _discard_receipt(self, held: HeldFrame | DeferredOutput) -> None:
         if held.receipt is not None:
             self._receipts.discard(held.receipt)
 
@@ -523,4 +534,7 @@ class SessionReplay:
         selection = pending or ended
         if selection is None:
             return None
+        for frame in self.deferred(selection.scope):
+            if isinstance(frame, DeferredOutput) and frame.connection is connection:
+                self.take_deferred(selection.scope, frame)
         return ReplayEnd(connection, selection.interaction_generation, ended)

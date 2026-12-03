@@ -201,6 +201,40 @@ async def test_terminal_replay_exit_revokes_authority_and_releases_last_presence
 
 
 @pytest.mark.asyncio
+async def test_immediate_steer_after_send_ack_matches_owner_order(tmp_path, monkeypatch):
+    backend = FakeBackend([ScriptedTurn([TextContent("ok")])])
+    release = asyncio.Event()
+    async with shared(tmp_path, backend=backend) as (server, owner, _, participant, _, sid, _):
+        assert "result" in await participant.request(2, JOIN, {"session_id": sid})
+        loop = server.controllers.resident(sid).runtime.loop
+        append = loop._append_turn_message
+
+        async def hold_user_row(message, *args, **kwargs):
+            if message.role is MessageRole.USER:
+                await await_or_fail(release.wait(), what="release shared send row")
+            return await append(message, *args, **kwargs)
+
+        # test-contract: seam delay the durable user row, not the send acknowledgement.
+        monkeypatch.setattr(loop, "_append_turn_message", hold_user_row)
+        try:
+            assert (await participant.request(3, "send", {"text": "first"}))["result"]["accepted"]
+            assert (await participant.request(4, "steer", {"text": "second"}))["result"]["accepted"]
+            assert (await participant.request(5, "clear_steering", {}))["result"]["cleared"] == 1
+        finally:
+            release.set()
+
+        async def echoes(client):
+            return [
+                {k: v for k, v in (await client.event("user_message")).items() if k not in {"seq", "stream_id"}}
+                for _ in range(2)
+            ]
+
+        owner_echoes = await echoes(owner)
+        assert [p["mode"] for p in owner_echoes] == ["send", "steer"]
+        assert await echoes(participant) == owner_echoes, "participant must see the owner's user-message order"
+
+
+@pytest.mark.asyncio
 async def test_shared_delivery_and_abort_run_on_one_turn(tmp_path, monkeypatch):
     backend = GatedBackend([([HOLD], []), ([HOLD], [])])
     async with shared(tmp_path, backend=backend) as (server, owner, owner_peer, client, _, sid, _):
