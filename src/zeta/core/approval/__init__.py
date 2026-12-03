@@ -8,7 +8,7 @@ import os
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Literal, Protocol
 
@@ -898,18 +898,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         if key in self._delegated:
             return
         self._delegated_resolutions.pop(key, None)
-        self._delegated[key] = (
-            ApprovalRequest(
-                request.request_id,
-                request.tool_call,
-                label=request.label,
-                child_instance_id=child_id,
-                effective_cwd=request.effective_cwd,
-                resolved_path=request.resolved_path,
-                action=request.action,
-            ),
-            store,
-        )
+        self._delegated[key] = (replace(request, child_instance_id=child_id), store)
 
     def cleanup_delegated(self, child_instance_id: str) -> Awaitable[object] | None:
         """Resolve and remove all delegated requests owned by one child."""
@@ -1281,6 +1270,21 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 entry[1].cancel()
             self._authorizing.pop(key, None)
 
+    async def _request_delegated_decision(
+        self, store: ConversationStore, request: ApprovalRequest, abort_signal: _AbortSignal,
+        abort_or_winner: Callable[[], Awaitable[ApprovalDecision | None]],
+        on_pending: Callable[[], None],
+    ) -> ApprovalDecision | None:
+        """Ask for one vendor-owned operation, without applying Zeta execution rules."""
+        async with self._approval_slots:
+            if abort_signal.is_set():
+                return None
+            return await self._settle_ask(
+                store, request, abort_signal, key=request.key, new_request=True,
+                persist_request=True, on_pending=on_pending, abort_or_winner=abort_or_winner,
+                current_decision=_resolved_decision,
+            )
+
     async def _settle_ask(
         self, store: ConversationStore, request: ApprovalRequest, abort_signal: _AbortSignal,
         *, key: ApprovalKey, new_request: bool, persist_request: bool,
@@ -1324,7 +1328,6 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             if persist_request and not store.closed:
                 store.resolve_approval(request_id, "abort", reason="turn_canceled")
             raise
-
 
     @staticmethod
     def _binding_required(key: ApprovalKey, capability: ApprovalCapability) -> bool:

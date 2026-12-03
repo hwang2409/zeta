@@ -16,7 +16,7 @@ from ..core.store._async_writes import (
     _SelectChildAccountsCommand,
 )
 from ..protocol.types import ToolCall
-from ..runtime.approval_recovery import _end_payload
+from ..runtime.approval_recovery import _end_payload, repair_delegated_child
 from ..runtime.offload import await_joined_offload
 from ..tools._shared import tool_process_record
 from ..tools._shared.tool_process_record import OrphanedToolProcessError
@@ -253,6 +253,10 @@ async def _settle_external_child(parent: AgentLoop, marker: dict[str, Any], stor
         await flow.initialize()
         tree.conversation_channel.register_delivery_flow(run_id, flow)
         await owner.persist_suspension("owner_lost")
+        await owner._withdraw_external_questions()
+        await await_joined_offload(
+            repair_delegated_child, owner.history_store, store, run_id, store.observed_storage_epoch,
+        )
         await finish_background_child(
             child_task=asyncio.create_task(settle()), child_store=store, parent_store=parent.store,
             tool_call=call, child_instance_id=run_id, child_path=str(store.session_dir),

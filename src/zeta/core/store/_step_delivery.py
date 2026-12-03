@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from ...protocol.types import Message, MessageOrigin, MessageRole, TextContent
 from ..checkpoints import ConversationEntry
+from ..child_questions import answer_question_id
 from ._pending_prompts import PENDING_PROMPT_ID_METADATA
 from ._validation import (
     AGENT_COMPLETION_NOTIFICATION_KIND,
@@ -489,9 +490,17 @@ def _stage_delivery_request(
     notification_selector: NotificationSelector,
     notification_context: Message | None = None,
     ignore_prompts: bool = False,
+    prefer_question_answer: bool = False,
 ) -> StagedDelivery:
     with store.pending_prompt_queue._lock():
         pending_prompts = [] if ignore_prompts else store.pending_prompt_queue._pending_unlocked()
+        if prefer_question_answer and pending_prompts:
+            questions = store._delivery_fold.child_questions
+            for index, entry in enumerate(pending_prompts):
+                question = questions.get(answer_question_id(entry.data["text"]))
+                if question is not None and question.data["state"] == "answered":
+                    pending_prompts.insert(0, pending_prompts.pop(index))
+                    break
         pending_notifications = [
             entry
             for entry in store._delivery_fold.active_notifications.values()
@@ -726,6 +735,7 @@ class StepDeliveryStoreMixin:
         notification_selector: NotificationSelector,
         notification_context: Message | None = None,
         ignore_prompts: bool = False,
+        prefer_question_answer: bool = False,
     ) -> StagedDelivery:
         return _stage_delivery_request(
             self,
@@ -734,6 +744,7 @@ class StepDeliveryStoreMixin:
             notification_selector,
             notification_context,
             ignore_prompts,
+            prefer_question_answer,
         )
 
     def _acknowledge_staged_delivery(

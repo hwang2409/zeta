@@ -162,10 +162,11 @@ class BoundedACPTransport:
             try:
                 raw = await self.reader.readuntil(b"\n")
             except asyncio.IncompleteReadError as exc:
-                raw = exc.partial
-                if not raw:
+                if exc.partial:
+                    self.fail("acp_protocol", "incomplete frame")
+                else:
                     self.disconnected()
-                    return None
+                return None
             except asyncio.LimitOverrunError:
                 self.fail("acp_limit", "inbound frame")
                 return None
@@ -218,6 +219,8 @@ class BoundedACPTransport:
         self.outgoing[request_id] = None
         if request_method == "session/prompt":
             self.prompt_settled.set()
+            if "session/request_permission" in self.incoming.values():
+                self.fail("acp_protocol", "prompt ended with pending permission")
         if "result" in message:
             result = message["result"]
             if request_method == "initialize":

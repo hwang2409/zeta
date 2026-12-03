@@ -280,6 +280,7 @@ class StepDeliveryFlow:
         tool_schemas: Sequence[Mapping[str, Any]] = (),
         *,
         notification_context: Message | None = None,
+        prefer_question_answer: bool = False,
     ) -> PreparedRequest:
         """Stage one fixed suffix within the calibrated whole-request budget."""
 
@@ -296,7 +297,7 @@ class StepDeliveryFlow:
         if cause == "retry" and self._active is not None:
             staged = self._active
         else:
-            staged = await self._stage_new_request(cause, assembler, notification_context)
+            staged = await self._stage_new_request(cause, assembler, notification_context, prefer_question_answer)
         if assembler is None:
             return self._compose(staged, assembled, steering)
         tool_tokens = await asyncio.to_thread(
@@ -308,6 +309,7 @@ class StepDeliveryFlow:
             steering,
             max(0, assembler.estimator_token_budget - tool_tokens),
             notification_context,
+            prefer_question_answer,
         )
         if prepared.overflow_message is None:
             from ..core.context import BudgetExceeded
@@ -331,6 +333,7 @@ class StepDeliveryFlow:
         cause: RequestCause,
         assembler: ContextAssembler | None,
         notification_context: Message | None,
+        prefer_question_answer: bool,
     ) -> StagedDelivery:
         if cause not in {"after_tools", "terminal_fallback", "idle_start", "retry"}:
             raise ValueError("unknown request cause")
@@ -339,11 +342,13 @@ class StepDeliveryFlow:
             staged = await self.store.stage_delivery_request(
                 None, None, _select_notification_delivery, notification_context,
                 ignore_prompts=self.question_settlement,
+                prefer_question_answer=prefer_question_answer,
             )
         else:
             staged = await self.store.stage_delivery_request(
                 0, assembler.estimate_messages, _select_notification_delivery, None,
                 ignore_prompts=self.question_settlement,
+                prefer_question_answer=prefer_question_answer,
             )
         self._active = staged
         if staged.more_prompts:
@@ -359,6 +364,7 @@ class StepDeliveryFlow:
         steering: ClientSteeringClaim | None,
         budget: int,
         notification_context: Message | None,
+        prefer_question_answer: bool,
     ) -> PreparedRequest:
         assembler = self._context_assembler
         assert assembler is not None
@@ -382,6 +388,7 @@ class StepDeliveryFlow:
                 budget,
                 context_tokens + prompt_tokens + steering_tokens,
                 notification_context,
+                prefer_question_answer,
             )
         context = await self._reserved_context(prompt_tokens + steering_tokens)
         context = self._without_staged(context, staged)
@@ -394,6 +401,7 @@ class StepDeliveryFlow:
                 budget,
                 context_tokens + prompt_tokens + steering_tokens,
                 notification_context,
+                prefer_question_answer,
             )
         return self._defer_fixed_suffix(
             staged,
@@ -519,6 +527,7 @@ class StepDeliveryFlow:
         budget: int,
         without_tokens: int,
         notification_context: Message | None,
+        prefer_question_answer: bool,
     ) -> PreparedRequest:
         assembler = self._context_assembler
         assert assembler is not None
@@ -541,6 +550,7 @@ class StepDeliveryFlow:
                 _select_notification_delivery,
                 notification_context,
                 ignore_prompts=self.question_settlement,
+                prefer_question_answer=prefer_question_answer,
             )
         request = self._compose(
             selected,

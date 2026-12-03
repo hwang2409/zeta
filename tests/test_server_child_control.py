@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import sys
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
 from io import StringIO
+from pathlib import Path
 
 import pytest
 from rich.console import Console
@@ -13,9 +16,11 @@ from tests.support.owned import await_or_fail, close_owned_app
 from tests.support.replay_transport import connect_replay, negotiate, replay_server
 from zeta.agent import runner
 from zeta.agent.child_run_owner import ChildRunTransitionOwner
-from zeta.protocol.types import StreamEventType, TextContent, ToolCall
+from zeta.protocol.types import StreamEvent, StreamEventType, TextContent, ToolCall
 from zeta.providers.completion import owned_completion
 from zeta.tui.app import TUIApp
+from zeta.tui.fork_session import OwnedApproval, _approval_card
+from zeta.tui.render import render_event
 
 pytest_plugins = ("tests.support.socket_fixtures",)
 _FEATURES = ("child_run_control_v1", "child_run_events", "child_run_history", "child_runs")
@@ -354,3 +359,210 @@ async def test_external_profile_uses_normal_child_controls_and_terminal_card(tmp
         finally:
             loop.set_background_event_sink(sink)
             await close_owned_app(tui)
+
+
+@asynccontextmanager
+async def _external_session(tmp_path, scenario, task="offline probe"):
+    profiles = tmp_path / "agents"
+    profiles.mkdir()
+    (profiles / "external-fixture.md").write_text(
+        "---\nname: external-fixture\ndescription: offline fixture\nharness: agy\n---\nOffline fixture.\n"
+    )
+    fixture = Path(__file__).parent / "fixtures" / "acp_agent.py"
+    (tmp_path / "acp.json").write_text(json.dumps({"agents": {
+        "agy": {"command": sys.executable, "args": [str(fixture), scenario]},
+    }}))
+    async with _session(tmp_path, FakeBackend([ScriptedTurn([TextContent("noted")]) for _ in range(5)])) as (
+        server, client, session_id,
+    ):
+        scope = {"session_id": session_id}
+        joined = await client.request(3, "session_history_and_subscribe", scope)
+        assert "result" in joined, joined
+        loop = server.controllers.attached().runtime.loop
+        output = StringIO()
+        sink = loop._background_event_sink
+        wake = loop._background_owner._wake_callback
+        tui = TUIApp(loop, provider="codex", model="offline", console=Console(file=output, width=160))
+        loop._background_owner.set_wake_callback(wake)
+
+        def publish(event):
+            sink(event)
+            tui._handle_background_event(event)
+
+        loop.set_background_event_sink(publish)
+        try:
+            result = await client.request(4, "child_run_spawn", {
+                **scope, "agent_type": "external-fixture", "task": task, "cwd": str(tmp_path),
+            })
+            assert "result" in result, result
+            yield server, client, scope, result["result"]["data"]["run_id"], output
+        finally:
+            loop.set_background_event_sink(sink)
+            await close_owned_app(tui)
+
+
+def _journal(tmp_path):
+    path = tmp_path / "wire.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines(keepends=True) if line.endswith("\n")] if path.exists() else []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("scenario", "action", "selection"), [
+    ("reordered", "approve", "odd-allow"),
+    ("reordered", "deny", "odd-deny"),
+    ("cancel", None, None),
+    ("absent", "deny", None),
+    ("ambiguous", "approve", None),
+    ("duplicate", "approve", None),
+    ("always", "approve", None),
+    ("unknown", None, None),
+])
+async def test_external_permission_uses_durable_approval(tmp_path, scenario, action, selection):
+    async with _external_session(tmp_path, f"controls-{scenario}") as (server, client, _scope, run_id, _output):
+        await client.event("child_started", {"run_id": run_id})
+        if scenario != "unknown":
+            approval = await client.event("approval_request")
+            assert approval["agent_instance_id"] == run_id
+            wire_id = approval["request_id"]
+            args = approval["tool_call"]["arguments"]
+            assert args["tool_call"]["rawInput"] == {"command": "fake-op"}
+            assert args["tool_call"]["locations"] == [{"path": "sample.txt"}]
+            assert args["tool_call"]["kind"] == "execute"
+            if scenario == "reordered":
+                control = server.controllers.attached().control
+                request = control._approvals.state.records[control._approvals.core_key(wire_id)].request
+                assert not request.capability_resolved
+                output = StringIO()
+                Console(file=output, width=160).print(_approval_card(
+                    OwnedApproval(None, request), True, request.label,
+                ))
+                assert "Inspect workspace" in output.getvalue()
+                assert "always approve" not in output.getvalue()
+                assert all(option["name"] in output.getvalue() for option in args["options"])
+                assert [option["optionId"] for option in args["options"]] == [
+                    "sticky-a", "odd-deny", "odd-allow", "sticky-r",
+                ]
+            if action:
+                result = await client.request(5, action, {"request_id": wire_id})
+                assert "result" in result, result
+            else:
+                (tmp_path / "release-control").touch()
+            ended = await client.event("approval_end", {"request_id": wire_id})
+            assert ended["data"]["decision"] == {"approve": "allow", "deny": "deny", None: "abort"}[action]
+            loop = server.controllers.attached().runtime.loop
+            assert not await loop.tool_registry.approval_policy.pending_requests()
+        ended = await client.event("child_ended", {"run_id": run_id})
+        reply, = [entry["frame"] for entry in _journal(tmp_path) if entry.get("frame", {}).get("id") == 19]
+        if scenario == "unknown":
+            assert ended["child"]["status"] == "failed"
+            assert reply["error"]["code"] == -32602
+        else:
+            assert reply["result"]["outcome"] == (
+                {"outcome": "selected", "optionId": selection} if selection else {"outcome": "cancelled"}
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("case", "chunks", "stop", "question"), [
+    ("streaming", ["QUES", "TION: Which input?\n"], "end_turn", "Which input?"),
+    ("exact", ["QUESTION: Which input?"], "end_turn", "Which input?"),
+    ("prefix", ["prose\nQUESTION: no"], "end_turn", None),
+    ("suffix", ["QUESTION: no\nprose"], "end_turn", None),
+    ("mixed", ["QUESTION: first\nQUESTION: second"], "end_turn", None),
+    ("inline", ["QUESTION: first QUESTION: second"], "end_turn", None),
+    ("indent", [" QUESTION: no"], "end_turn", None),
+    ("extra-space", ["QUESTION:  no"], "end_turn", None),
+    ("empty", ["QUESTION: "], "end_turn", None),
+    ("incomplete", ["QUESTION:"], "end_turn", None),
+    ("prefix-case", ["Question: no"], "end_turn", None),
+    ("control", ["QUES\x00TION: no"], "end_turn", None),
+    ("separator", ["QUESTION: no\u2028prose"], "end_turn", None),
+    ("truncated", ["QUESTION: " + "x" * 10_100], "end_turn", None),
+    ("non-final", ["QUESTION: no"], "max_tokens", None),
+    ("tool-after", ["QUESTION: no"], "end_turn", None),
+])
+async def test_external_question_boundary(tmp_path, case, chunks, stop, question):
+    async with _external_session(tmp_path, f"question-{case}", json.dumps([chunks, stop])) as (
+        _server, client, scope, run_id, output,
+    ):
+        if case == "streaming":
+            async with asyncio.timeout(10):
+                while not any(row.get("ready") for row in _journal(tmp_path)):
+                    # test-contract: latency poll the fake's flushed wire journal
+                    await asyncio.sleep(0.01)
+            history = await client.request(5, "session_history", scope)
+            assert not _questions(history, run_id)
+            assert "child question" not in output.getvalue().lower()
+            (tmp_path / "release-question").touch()
+        if question:
+            event = await client.event("child_question")
+            assert event["data"]["child_instance_id"] == run_id
+            assert event["data"]["question"] == question
+            Console(file=output, width=160).print(render_event(StreamEvent(
+                StreamEventType.AGENT_NOTIFICATION, data=event["data"],
+            )))
+            assert question in output.getvalue()
+            assert event["data"]["question_id"] in output.getvalue()
+            queued = await client.request(8, "child_run_send", {
+                **scope, "run_id": run_id, "text": "ordinary follow-up",
+            })
+            assert "result" in queued, queued
+            reply = await client.request(6, "child_run_send", {
+                **scope, "run_id": run_id, "text": f"Re {event['data']['question_id']}: pick blue",
+            })
+            assert "result" in reply, reply
+        ended = await client.event("child_ended", {"run_id": run_id})
+        assert ended["child"]["status"] == "completed", ended
+        history = await client.request(7, "session_history", scope)
+        questions = _questions(history, run_id)
+        prompts = [row["frame"]["params"] for row in _journal(tmp_path)
+                   if row.get("frame", {}).get("method") == "session/prompt"]
+        if question:
+            durable, = questions
+            assert durable["question_id"] == event["data"]["question_id"]
+
+            assert len(prompts) == 3
+            assert "ordinary follow-up" in prompts[2]["prompt"][0]["text"]
+            assert prompts[0]["sessionId"] == prompts[1]["sessionId"]
+            assert "pick blue" in prompts[1]["prompt"][0]["text"]
+        else:
+            assert not questions
+            assert len(prompts) == 1
+
+
+def _questions(history, run_id):
+    return [notice for row in history["result"]["messages"]
+            if (notice := row.get("notification", {})).get("kind") == "child_question"
+            and notice["child_instance_id"] == run_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["cancel", "close"])
+@pytest.mark.parametrize("pending", ["permission", "question"])
+async def test_external_pending_controls_settle(tmp_path, stop, pending):
+    scenario = "controls-reordered" if pending == "permission" else "question-exact"
+    task = "offline probe" if pending == "permission" else json.dumps([["QUESTION: Pick?"], "end_turn"])
+    async with _external_session(tmp_path, scenario, task) as (server, client, scope, run_id, _):
+        parent = server.controllers.attached().runtime.loop.store
+        child_dir = parent.session_dir / "agents" / run_id.rsplit(":", 1)[-1]
+        if pending == "permission":
+            event = await client.event("approval_request", {"agent_instance_id": run_id})
+        else:
+            event = await client.event("child_question", {"data.child_instance_id": run_id})
+        if stop == "cancel":
+            reply = await client.request(9, "child_run_cancel", {**scope, "run_id": run_id})
+            assert "result" in reply, reply
+            ended = await client.event("child_ended", {"run_id": run_id})
+            assert ended["child"]["status"] == "canceled"
+        else:
+            await server.close()
+        rows = [json.loads(line) for line in (child_dir / "conversation.jsonl").read_text().splitlines()]
+        if pending == "permission":
+            request_id = event["tool_call"]["id"]
+            end, = [row["data"] for row in rows if row["type"] == "approval_resolution"
+                    and row["data"]["request_id"] == request_id]
+            assert end["decision"] == "abort"
+        else:
+            states = [row["data"]["state"] for row in rows if row["type"] == "child_question_state"
+                      and row["data"]["question_id"] == event["data"]["question_id"]]
+            assert states == ["pending", "pending", "withdrawn"]

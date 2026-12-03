@@ -12,6 +12,7 @@ from tests.support.sockets import short_socket_path
 from zeta.core.agent_progress import live_agent_lifecycle, publish_live_agent_lifecycle
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
+    ASSISTANT_RESPONSE_SYNTHETIC,
     Message,
     MessageRole,
     TextContent,
@@ -713,6 +714,16 @@ async def test_external_restart_reports_unproven_once_without_launch(tmp_path, m
                     agent_type="external-review", description="old external run",
                 )
                 path = child.session_dir
+                permission = ToolCall("pending-permission", "external_operation", {"title": "Offline probe"})
+                child.append_message_with_approval_requests(
+                    Message(MessageRole.ASSISTANT, [ToolUseContent(permission)],
+                            metadata={"response_state": ASSISTANT_RESPONSE_SYNTHETIC}),
+                    [(permission.id, permission, {"action": None}, {})],
+                )
+                child.append_many([("child_question_state", {
+                    "question_id": "pending-question", "question": "Pick?", "options": [],
+                    "state": "pending", "held_at_turn_limit": False, "ancestor_target_ids": [],
+                })])
             root.register_agent_child(
                 ToolCall("external", "agent", {"preset": "external-review"}),
                 child_session_path=str(path), child_instance_id=run_id,
@@ -749,6 +760,16 @@ async def test_external_restart_reports_unproven_once_without_launch(tmp_path, m
                    if row.get("notification", {}).get("child_instance_id") == run_id]
         notice, = notices
         assert "external_tree_unproven" in notice["text"]
+        child_log = home / "sessions" / session_id / "agents" / "1" / "conversation.jsonl"
+        import json
+
+        rows = [json.loads(line) for line in child_log.read_text().splitlines()]
+        resolution, = [row["data"] for row in rows if row["type"] == "approval_resolution"]
+        assert resolution["request_id"] == "pending-permission"
+        assert resolution["decision"] == "abort"
+        assert [row["data"]["state"] for row in rows if row["type"] == "child_question_state"] == [
+            "pending", "withdrawn",
+        ]
     finally:
         await client.close()
         await server.close()
