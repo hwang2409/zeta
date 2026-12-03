@@ -119,6 +119,7 @@ async def test_negotiated_close_does_not_offer_privileged_methods(agent):
     ("aggregate", "acp_limit", "aggregate stdout", None),
     ("wrong_session", "acp_protocol", "invalid update session", None),
     ("exit", "acp_protocol", "agent exited", None),
+    ("stdout_eof", "acp_protocol", "agent exited", None),
     ("duplicate_response", "acp_protocol", "duplicate response", None),
     ("unoffered", "acp_protocol", "unoffered notification", None),
     ("unoffered_update", "acp_protocol", "unoffered update", None),

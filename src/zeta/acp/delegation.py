@@ -114,7 +114,6 @@ class _Run:
         self.transport: BoundedACPTransport | None = None
         self.connection = None
         self.can_close_session = False
-        self.closing = False
 
     async def run(self, config: ACPAgentConfig, cwd: str, text: str) -> ACPResult:
         stop_reason = None
@@ -172,8 +171,7 @@ class _Run:
 
     async def _watch_exit(self, streams: _ProcessStreams) -> None:
         await streams.exited.wait()
-        if not self.closing:
-            self.transport.fail("acp_protocol", "agent exited")
+        self.transport.disconnected()
 
     async def _drain_stderr(self, reader: asyncio.StreamReader) -> None:
         with suppress(OSError):
@@ -185,13 +183,13 @@ class _Run:
         failure = asyncio.create_task(self.transport.failed.wait(), name="acp.wire-failure")
         try:
             await asyncio.wait((work, failure), return_when=asyncio.FIRST_COMPLETED)
-            if self.transport.failure:
-                raise self.transport.failure
-            return work.result()
         finally:
             work.cancel()
             failure.cancel()
             await asyncio.gather(work, failure, return_exceptions=True)
+        if self.transport.failure:
+            raise self.transport.failure
+        return work.result()
 
     async def _start(self, cwd: str) -> None:
         hello = await self.connection.initialize(
@@ -207,7 +205,7 @@ class _Run:
         self.transport.session_id = session.session_id
 
     async def session_update(self, session_id: str, update: object, **_: object) -> None:
-        if self.closing or self.transport.failure:
+        if self.transport.closing or self.transport.failure:
             return
         if isinstance(update, (AgentMessageChunk, AgentThoughtChunk)) and isinstance(update.content, TextContentBlock):
             text = _safe_text(update.content.text)
@@ -252,7 +250,7 @@ class _Run:
     ) -> RequestPermissionResponse:
         denied = RequestPermissionResponse(outcome=DeniedOutcome(outcome="cancelled"))
         ids = {option.option_id for option in options}
-        if (self.closing or not self.transport.prompting or self.transport.prompt_settled.is_set()
+        if (self.transport.closing or not self.transport.prompting or self.transport.prompt_settled.is_set()
                 or session_id != self.transport.session_id or not ids or len(ids) != len(options) or "" in ids):
             self.transport.fail("acp_protocol", "invalid permission request")
             return denied
@@ -267,7 +265,7 @@ class _Run:
         self.permissions.add(decision)
         try:
             selected = await decision
-            if not self.closing and not self.transport.failure and any(
+            if not self.transport.closing and not self.transport.failure and any(
                 option.option_id == selected and option.kind in {"allow_once", "reject_once"} for option in options
             ):
                 return RequestPermissionResponse(outcome=AllowedOutcome(outcome="selected", option_id=selected))
@@ -291,7 +289,8 @@ class _Run:
         return self.close_task
 
     async def _close(self, cancel_turn: bool) -> None:
-        self.closing = True
+        if self.transport is not None:
+            self.transport.closing = True
         if self.spawn_task is None:
             return
         try:

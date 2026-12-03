@@ -122,6 +122,10 @@ def run():
                 send(method="unknown/large", params={"padding": SECRET * 40_000})
         case "exit":
             os._exit(17)
+        case "stdout_eof":
+            os.close(sys.stdout.fileno())
+            signal.pause()  # EOF must reach the client before the process exits.
+            return
         case "permission_schema":
             permission([{"name": SECRET}])
         case "duplicate_request" | "permission" | "permission_cancel":

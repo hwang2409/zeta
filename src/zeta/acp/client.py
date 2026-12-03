@@ -87,6 +87,7 @@ class BoundedACPTransport:
         self.writer = writer
         self.failure: ACPError | None = None
         self.failed = asyncio.Event()
+        self.closing = False
         self.closed = False
         self.wire_bytes = 0
         self.unknown_session_update = 0
@@ -104,6 +105,12 @@ class BoundedACPTransport:
         if self.failure is None:
             self.failure = ACPError(kind, reason)
             self.failed.set()
+
+    def disconnected(self) -> None:
+        # Pipe loss can reach the SDK before the process-exit callback.
+        if not self.closing and not self.closed:
+            self.fail("acp_protocol", "agent exited")
+        self.prompt_settled.set()
 
     async def send(self, message: dict[str, Any]) -> None:
         if self.failure or self.closed:
@@ -133,7 +140,9 @@ class BoundedACPTransport:
                     self.incoming_idle.set()
             await self.writer.drain()
         except (OSError, RuntimeError):
-            self.fail("acp_protocol", "stdin closed")
+            self.disconnected()
+            if self.closing and not self.closed:
+                raise ConnectionError("agent exited") from None
         except (ValueError, RecursionError):
             self.fail("acp_protocol", "invalid outbound message")
         if "error" in message and message["error"]["code"] in {-32602, -32603}:
@@ -150,13 +159,13 @@ class BoundedACPTransport:
             except asyncio.IncompleteReadError as exc:
                 raw = exc.partial
                 if not raw:
-                    self.prompt_settled.set()
+                    self.disconnected()
                     return None
             except asyncio.LimitOverrunError:
                 self.fail("acp_limit", "inbound frame")
                 return None
             except OSError:
-                self.fail("acp_protocol", "stdout closed")
+                self.disconnected()
                 return None
             if len(raw) > FRAME_BYTES:
                 self.fail("acp_limit", "inbound frame")
