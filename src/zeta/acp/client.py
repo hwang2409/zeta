@@ -196,34 +196,45 @@ class BoundedACPTransport:
 
     def _dispatchable(self, message: dict[str, Any]) -> bool:
         method = message.get("method")
+        if method is None:
+            return self._accept_response(message)
         if "id" in message:
-            request_id = message["id"]
-            if method is None:
-                if request_id not in self.outgoing:
-                    self.fail("acp_protocol", "unexpected response")
-                elif (request_method := self.outgoing[request_id]) is None:
-                    self.fail("acp_protocol", "duplicate response")
-                else:
-                    self.outgoing[request_id] = None
-                    if request_method == "session/prompt":
-                        self.prompt_settled.set()
-                    if request_method == "initialize" and "result" in message:
-                        result = message["result"]
-                        if not isinstance(result, dict) or type(result.get("protocolVersion")) is not int:
-                            self.fail("acp_protocol", "invalid protocol version")
-                return self.failure is None
-            if request_id in self.incoming:
-                self.fail("acp_protocol", "duplicate active request")
-                return False
-            if len(self.incoming) == _MAX_ACTIVE_REQUESTS:
-                self.fail("acp_limit", "active agent requests")
-                return False
-            if method == "session/request_permission" and isinstance(message.get("params"), dict):
-                # The SDK expands top-level metadata into callback keyword arguments.
-                message["params"].pop("_meta", None)
-            self.incoming.add(request_id)
-            self.incoming_idle.clear()
-            return True
+            return self._accept_request(method, message)
+        return self._accept_notification(method, message)
+
+    def _accept_response(self, message: dict[str, Any]) -> bool:
+        request_id = message["id"]
+        if request_id not in self.outgoing:
+            self.fail("acp_protocol", "unexpected response")
+            return False
+        if (request_method := self.outgoing[request_id]) is None:
+            self.fail("acp_protocol", "duplicate response")
+            return False
+        self.outgoing[request_id] = None
+        if request_method == "session/prompt":
+            self.prompt_settled.set()
+        if request_method == "initialize" and "result" in message:
+            result = message["result"]
+            if not isinstance(result, dict) or type(result.get("protocolVersion")) is not int:
+                self.fail("acp_protocol", "invalid protocol version")
+        return self.failure is None
+
+    def _accept_request(self, method: str, message: dict[str, Any]) -> bool:
+        request_id = message["id"]
+        if request_id in self.incoming:
+            self.fail("acp_protocol", "duplicate active request")
+            return False
+        if len(self.incoming) == _MAX_ACTIVE_REQUESTS:
+            self.fail("acp_limit", "active agent requests")
+            return False
+        if method == "session/request_permission" and isinstance(message.get("params"), dict):
+            # The SDK expands top-level metadata into callback keyword arguments.
+            message["params"].pop("_meta", None)
+        self.incoming.add(request_id)
+        self.incoming_idle.clear()
+        return True
+
+    def _accept_notification(self, method: str, message: dict[str, Any]) -> bool:
         if method == "$/cancel_request":
             return True
         if method in _UNOFFERED_NOTIFICATIONS:
