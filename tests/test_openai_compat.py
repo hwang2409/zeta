@@ -415,3 +415,65 @@ auth = "none"
     finally:
         await server.close()
     assert len(requests) == 1 and requests[0]["model"] == "vendor/model"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "code", "message"), [
+    (401, "auth_error", ("account openai:work is unavailable; sign in again or run "
+     "'zeta login openai --account work --paste --replace'")),
+    (402, "insufficient_credits", "OpenAI-compatible endpoint has insufficient credits"),
+])
+async def test_serve_openai_http_error_is_safe(tmp_path, monkeypatch, status, code, message):
+    from zeta.accounts.login import import_openai_key
+
+    key, body = "fixture-auth-secret", "sensitive provider body"
+    monkeypatch.setenv("ZETA_ACCOUNT_HOME", str(tmp_path))
+    monkeypatch.delenv("ZETA_TEST_SCRIPTED_PROVIDER", raising=False)
+    (tmp_path / "settings.toml").write_text(f'''
+[openai.endpoints.fixture]
+base_url = "{BASE}"
+auth = "key"
+account = "work"
+''')
+    await asyncio.to_thread(import_openai_key, tmp_path, "work", key)
+    requests = []
+
+    def handler(request):
+        if request.method == "GET":
+            assert request.url.path == "/v1/models" and "authorization" not in request.headers
+            return httpx.Response(200, json={"data": [{"id": "vendor/model"}]})
+        assert request.url.path == "/v1/chat/completions"
+        assert request.headers["authorization"] == f"Bearer {key}"
+        requests.append(request)
+        return httpx.Response(status, json={"error": {"message": f"{body}: {key}"}})
+
+    transport = httpx.MockTransport(handler)
+    real_sync, real_async = httpx.Client, httpx.AsyncClient
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real_sync(**{**kw, "transport": transport}))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real_async(**{**kw, "transport": transport}))
+    server = ZetaServer(home=tmp_path, cwd=tmp_path, port=0, provider="openai")
+    await server.start()
+    try:
+        client = ServeClient(*await asyncio.open_connection("127.0.0.1", server.port))
+        try:
+            await client.request("hello", "hello", {
+                "protocol_version": "1.2", "features": ["account_list_idle_v1"],
+                "token": tcp_token(tmp_path, server.port),
+            })
+            created = await client.request("new", "new_session", {"model": MODEL, "provider": "openai"})
+            assert "result" in created, created
+            sent = await client.request("send", "send", {"text": "hello"})
+            assert "result" in sent, sent
+            error = await await_or_fail(client.event("error"), what="OpenAI error event")
+            assert error["error"] == {"code": code, "message": message}
+            await await_or_fail(client.event("agent_end"), what="OpenAI turn end")
+            catalog = (await client.request("list", "account_list"))["result"]
+            account, = catalog["data"]["accounts"]
+            assert (account["account"], account["available"]) == ("openai:work", status != 401)
+            replies = json.dumps((created, sent, error, catalog))
+            assert key not in replies and body not in replies
+        finally:
+            await client.close()
+    finally:
+        await server.close()
+    assert len(requests) == 1

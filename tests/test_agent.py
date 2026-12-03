@@ -10015,6 +10015,86 @@ async def test_agent_model_override_policy(
 
 
 @pytest.mark.asyncio
+async def test_canonical_openai_child_model_uses_bounded_enum_and_selected_account(tmp_path, monkeypatch):
+    import httpx
+
+    from zeta.accounts import AccountId, AccountStore, SessionAccountContext
+    from zeta.accounts.static import StaticCredentials
+    from zeta.agent import child_context
+    from zeta.core.session import SessionManager
+    from zeta.models import catalog
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("ZETA_ACCOUNT_HOME", str(home))
+    (home / "settings.toml").write_text('''[openai.endpoints.openrouter]
+base_url = "http://127.0.0.1:1/v1"
+auth = "key"
+account = "fallback"
+''')
+    model = "openai:openrouter/vendor/model"
+    catalog_only = "openai:openrouter/vendor/catalog-only"
+    # test-contract: seam isolate the process-global catalog snapshot for this route
+    monkeypatch.setattr(catalog, "_OPENAI_METADATA", {catalog_only: catalog.OpenAIModelMetadata()})
+    account = AccountId("openai", "selected")
+    store = AccountStore(home)
+    def seed():
+        StaticCredentials(store, AccountId("openai", "fallback")).save("fake-fallback-key")
+        StaticCredentials(store, account).save("fake-selected-key")
+
+    await asyncio.wait_for(asyncio.to_thread(seed), 10)
+    requests = []
+
+    def complete(request):
+        requests.append((str(request.url), request.headers["authorization"], json.loads(request.content)["model"]))
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": "child done"}}]})
+
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original_client(
+        **{**kwargs, "transport": httpx.MockTransport(complete)},
+    ))
+    original_factory = child_context.build_backend
+    routes = []
+
+    def build(provider, model, **kwargs):
+        routes.append((provider, model, kwargs.get("account")))
+        return original_factory(provider, model, **kwargs)
+
+    monkeypatch.setattr(child_context, "build_backend", build)
+    parent_model = "claude-sonnet-4-6"
+    def open_parent():
+        manager = SessionManager(home)
+        opened = manager.create(provider="claude", model=parent_model, cwd=tmp_path)
+        try:
+            manager.record_account_selection(opened.metadata, account, boundary=0, pin_key="openai:openrouter")
+            return opened, SessionAccountContext.load(home, manager, opened.metadata, validate=False)
+        except BaseException:
+            opened.store.close()
+            raise
+
+    opened, context = await asyncio.wait_for(asyncio.to_thread(open_parent), 10)
+    with opened.store:
+        call = _agent_call()
+        call.arguments.update(model=model, background=False)
+        parent = FakeBackend([ScriptedTurn(tool_calls=[call])])
+        parent.model = parent_model
+        preset = replace(GENERAL_PRESET, model=model, source="user")
+        loop = AgentLoop(parent, opened.store, max_turns=1, skill_catalog=SkillCatalog.empty(),
+                         agent_catalog=AgentCatalog((preset,)), freeze_live_config=True)
+        loop.account_context = context
+        try:
+            await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
+            schema = next(tool for tool in parent.calls[0][1] if tool["name"] == "agent")
+            assert schema["parameters"]["properties"]["model"]["enum"] == [parent_model, model]
+            result = next(message.tool_result for message in branch_messages(opened.store) if message.tool_result)
+            assert result.content.startswith("child done"), result.content
+            assert routes == [("openai", model, account)]
+            assert requests == [("http://127.0.0.1:1/v1/chat/completions", "Bearer fake-selected-key", "vendor/model")]
+        finally:
+            await loop.close()
+
+
+@pytest.mark.asyncio
 async def test_child_usage_is_counted_separately_from_parent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

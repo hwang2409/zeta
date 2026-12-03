@@ -69,7 +69,10 @@ ROUTER_MODELS = {"data": [{
     "supported_parameters": ["tools", "reasoning"],
     "pricing": {"prompt": "0.0000000100", "completion": "0"},
     "top_provider": {"max_completion_tokens": 4096},
-}, {"id": "vendor/unknown"}]}
+}, {"id": "vendor/unknown"}, {
+    "id": "vendor/free", "context_length": 16384,
+    "pricing": {"prompt": "0.0", "completion": "0"},
+}]}
 
 
 @pytest.fixture(autouse=True)
@@ -255,22 +258,39 @@ async def test_catalog_warning_and_window_reach_tui_and_serve(tmp_path, monkeypa
                 catalog = (await client.request("catalog", "model_catalog"))["result"]
                 if not negotiated:
                     assert set(catalog) == {"models", "providers"} and MODEL not in catalog["models"]
-                    continue
-                assert catalog["providers"][MODEL] == "openai"
-                assert catalog["model_metadata"][MODEL]["context_window"] == 32768
-                assert "router.example" not in json.dumps(catalog)
+                    assert all(not name.startswith("openai:") for name in catalog["providers"])
+                else:
+                    assert catalog["providers"][MODEL] == "openai"
+                    expected_metadata = {
+                        "profile": "router", "context_window": 32768, "warning": None,
+                        "input_modalities": ["text", "image"], "tools": True,
+                        "supported_parameters": ["tools", "reasoning"],
+                        "max_completion_tokens": 4096, "input_price": "0.0000000100", "output_price": "0",
+                    }
+                    assert catalog["model_metadata"][MODEL] == expected_metadata
+                    free = catalog["model_metadata"]["openai:router/vendor/free"]
+                    assert (free["input_price"], free["output_price"]) == ("0.0", "0")
+                    assert "router.example" not in json.dumps(catalog)
                 unknown = "openai:router/vendor/unknown"
                 created = await client.request("new", "new_session", {"provider": "openai", "model": unknown})
                 session_id = created["result"]["session"]["session_id"]
                 settings = (await client.request("settings", "session_settings", {"session_id": session_id}))["result"]
-                assert settings["model_metadata"]["warning"] == "unknown context; using 8,192 tokens"
-                assert settings["model_metadata"]["context_window"] == 8192
-                assert MODEL in catalog["models"]
+                assert settings["model"] == unknown
+                if negotiated:
+                    assert settings["model_metadata"] == catalog["model_metadata"][unknown]
+                    assert settings["model_metadata"]["warning"] == "unknown context; using 8,192 tokens"
+                    assert settings["model_metadata"]["context_window"] == 8192
+                    assert MODEL in catalog["models"]
+                else:
+                    assert set(settings) == {"model", "approval_mode", "plan_mode", "relay_authority"}
                 switched = await client.request("switch", "set_settings", {
                     "session_id": session_id, "model": MODEL, "approval_mode": "ask",
                 })
                 assert switched.get("result", {}).get("model") == MODEL, switched
-                assert switched["result"]["model_metadata"]["context_window"] == 32768
+                if negotiated:
+                    assert switched["result"]["model_metadata"] == expected_metadata
+                else:
+                    assert switched["result"] == {"model": MODEL, "approval_mode": "ask"}
             finally:
                 await client.close()
     finally:

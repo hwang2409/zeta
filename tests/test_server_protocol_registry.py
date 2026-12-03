@@ -116,7 +116,7 @@ _EXPECTED_OWNERSHIP = {
         mcp_management_v1:mcp_server_test mcp_management_v1:mcp_auth_start
         mcp_management_v1:mcp_auth_cancel mcp_management_v1:mcp_auth_logout
         project_writes_v1:project_memory_update project_writes_v1:project_inbox_send
-        project_init_v1:project_init
+        project_init_v1:project_init openai_account_import_v1:account_import_key
     """,
     Resolve.OBSERVER_VIEW: """
         status content_read model_catalog session_settings delivery_status session_grants
@@ -255,6 +255,9 @@ _OWNER_FAILURE_CASES = {
     "mcp_auth_cancel": ("zeta.server.handlers.resources._mcp_auth.MCPAuth.cancel", {"name": "test"}),
     "mcp_auth_logout": (f"{_MCP_OWNER}.logout", {"name": "test"}),
     "account_list": ("zeta.accounts.AccountStore.catalog_snapshot", {}),
+    "account_import_key": ("zeta.accounts.login.import_openai_key", {
+        "provider": "openai", "account": "test", "key": "fixture-key",
+    }),
     "login_start": ("zeta.server.login.Logins.login_start", {"provider": "claude"}),
     "project_memory_update": ("zeta.project_registry.ProjectRegistry.show_project", {
         "project_id": "test-project", "revision": _REVISION,
