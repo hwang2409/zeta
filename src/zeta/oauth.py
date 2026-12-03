@@ -536,7 +536,6 @@ class GoogleAccountState:
 
     project_id: str
     paid_tier_id: str
-    auth_mode: str
     api_endpoint: str
     account_binding: str
     region: str | None = None
@@ -545,7 +544,7 @@ class GoogleAccountState:
 
     def __post_init__(self) -> None:
         for value in (
-            self.project_id, self.paid_tier_id, self.auth_mode, self.account_binding,
+            self.project_id, self.paid_tier_id, self.account_binding,
             *(() if self.region is None else (self.region,)),
         ):
             if type(value) is not str or not _GOOGLE_IDENTIFIER.fullmatch(value):
@@ -569,7 +568,7 @@ class GoogleAccountState:
                 raise ValueError
             return cls(
                 project_id=value["project_id"], paid_tier_id=value["paid_tier_id"],
-                auth_mode=value["auth_mode"], api_endpoint=value["api_endpoint"],
+                api_endpoint=value["api_endpoint"],
                 account_binding=value["account_binding"], region=value.get("region"),
             )
         except (KeyError, TypeError, ValueError):
@@ -579,7 +578,7 @@ class GoogleAccountState:
         value = {
             "version": self.version, "access_mode": self.access_mode,
             "project_id": self.project_id, "paid_tier_id": self.paid_tier_id,
-            "auth_mode": self.auth_mode, "api_endpoint": self.api_endpoint,
+            "api_endpoint": self.api_endpoint,
             "account_binding": self.account_binding,
         }
         if self.region is not None:

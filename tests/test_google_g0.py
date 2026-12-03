@@ -27,7 +27,7 @@ from zeta.storage_format import StorageFormatError, advance, verify
 
 _ACCOUNT = AccountId("google", "fake")
 _STATE = GoogleAccountState(
-    "fake-project", "fake-tier", "fake-mode", "https://fake.googleapis.com", "123456", "fake-region"
+    "fake-project", "fake-tier", "https://fake.googleapis.com", "123456", "fake-region"
 )
 _TOKENS = OAuthTokens("fake-access", "fake-refresh", 0, "fake@example.invalid", provider_state=_STATE)
 _HOST = "127.0.0.1"
@@ -84,6 +84,7 @@ def test_google_state_migrates_exact_predecessor(tmp_path: Path) -> None:
 @pytest.mark.parametrize("patch", [
     {"token": "must-not-appear"}, {"version": True}, {"version": 2}, {"region": None},
     {"project_id": "x" * 129}, {"access_mode": "other"}, {"account_binding": ""},
+    {"auth_mode": "personal"}, {"auth_mode": "enterprise"}, {"auth_mode": "paygo"},
     {"api_endpoint": "http://fake.googleapis.com"}, {"api_endpoint": "https://googleapis.com"},
     {"api_endpoint": "https://fake.googleapis.com.evil.invalid"},
     {"api_endpoint": "https://fake.googleapis.com@evil.invalid"},

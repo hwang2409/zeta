@@ -134,7 +134,7 @@ GATED_HOME_PATHS: Final[tuple[tuple[str, str], ...]] = (
 ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "oauth.google": frozenset({
         "version", "access_mode", "project_id", "paid_tier_id", "region",
-        "auth_mode", "api_endpoint", "account_binding",
+        "api_endpoint", "account_binding",
     }),
     "child_question_state": frozenset({
         "question_id", "state", "question", "options", "held_at_turn_limit",
