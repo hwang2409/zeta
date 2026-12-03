@@ -211,10 +211,13 @@ Request `shared_session_interaction` in a protocol 1.1 or newer `hello`,
 along with `multi_controller` and `session_replay_seq`. The server echoes it
 only when both prerequisites are negotiated. Observer hello replies can echo
 the feature, but omit `session_interaction_join` from `capabilities.requests`;
-an explicit observer invocation returns `-32008` (read-only).
+an explicit observer invocation returns `-32008` (read-only). Observers cannot
+use any of the interaction methods. A controller that has not negotiated the
+feature gets `-32601` for the join request.
 
-On a separate, admitted controller connection with no resident session or
-acquisition in progress, send:
+Use the existing controller credential and the exact full session ID. No
+per-client authorization or scoped token is added. On a separate admitted
+controller with no resident session or acquisition in progress, send:
 
 ```json
 {"jsonrpc":"2.0","id":7,"method":"session_interaction_join","params":{"session_id":"<exact full id>"}}
@@ -224,15 +227,18 @@ The target must already be open on another connected resident controller.
 The join takes only `session_id`: malformed parameters, prefixes, and unknown
 IDs return `-32602`. A known resident session without a live owner (including a
 parked, closing, or reconnect-grace session) returns `-32003`. The request does
-not open disk state or reclaim ownership.
+not open disk state or reclaim ownership. A caller that already owns or is
+acquiring a session gets `-32004`.
 
 The result is the usual `session_history_and_subscribe` history, status, and
 replay baseline plus `"interaction":{"session_id":"<exact full id>","role":"participant"}`.
 The join replaces the connection's prior replay selection. While joined, exactly
 `send`, `send_images`, `steer`, `clear_steering`, `abort`, `approve`, and `deny`
 route to the resident session. Each method still requires its usual features
-and parameters. Both connections share one turn and one approval lifecycle;
-concurrent aborts for the same turn share one result and emit one event.
+and parameters. Both connections share one turn and one approval lifecycle.
+Competing deliveries keep the usual busy response. One approval decision wins;
+a competing decision gets `-32006`. Concurrent aborts for the same turn share
+one result and emit one event.
 Ordinary history subscriptions do not grant interaction authority.
 
 Lifecycle and configuration stay on the resident controller. A participant
@@ -240,13 +246,18 @@ cannot `new_session` or `resume`. An owner cannot park, close, or replace the
 shared session while a participant or an acquisition is present. These
 operations return `-32004` with `data.reason: "session_interaction_active"`.
 Closing the participant connection or ending or replacing its replay selection
-revokes interaction authority; there is no leave request or token. A pending
-join keeps the session resident until it succeeds or ends.
+revokes interaction authority; there is no leave request or token. This also
+applies to replay eviction, output failure, join failure or cancellation, and
+shutdown. A pending join keeps the session resident until it succeeds or ends;
+a late completion from an old join cannot revoke a newer join.
 
 If the resident owner disconnects first, existing participants keep using the
-same runtime, turn, approvals, and relay. New participants cannot join until
-there is a connected resident owner. When the last participant leaves and no
-owner or acquisition remains, the server releases the session once using the
+same runtime, turn, approvals, and relay. Join and leave do not change relay
+presence, bindings, or metadata. Relay imports and notification wakes stay on
+that runtime; relay request authority stays scoped to that exact session. New
+participants cannot join until there is a connected resident owner. When the
+last participant leaves and no owner or acquisition remains, the server releases
+the session once using the
 last committed owner's `approval_reconnect` and `turn_reconnect` features, not
 the last participant's features. Server shutdown releases without reconnect
 grace.
@@ -257,15 +268,19 @@ session by its exact full ID, using `hello` with `session_id` or `resume` with
 participant leaves during setup. Success installs the new owner and its release
 policy together. Failure or cancellation leaves the old policy in place and
 releases the session if nobody remains. A former participant on a new connection
-is not tracked separately. No event, result shape, or stored field changes.
+is not tracked separately. Only the join result adds the `interaction` marker.
+No semantic events or interaction method results change: routing is serve-only
+and needs no TUI change. Presence and leases are in memory; the stored format
+is unchanged.
 
 ### Multi-controller limits
 
 The limits are fixed, not settings:
 
-- Sixteen multi controllers may hold sessions. A multi controller that has not
-  attached to a session does not count toward this limit. The seventeenth
-  session-holding controller `hello` gets `-32001` and closes.
+- Sixteen multi-controller connections can be admitted at once. Each counts
+  from `hello` until connection release, including sessionless controllers,
+  owners, and controllers with pending or active interaction joins. The
+  seventeenth controller `hello` gets `-32001` and closes.
 - Twenty resident records bound total loaded records for the serve: 16 session
   holders, one sessionless record, and three records of room for parked, grace,
   or closing records across all connections; a fifth tab that parks 3 chats hits
@@ -273,6 +288,8 @@ The limits are fixed, not settings:
 - Eight pending or active observer subscriptions per session, including child
   streams for that session: the ninth join gets `-32001` and the connection
   stays open. An observer with no subscription does not count toward a session.
+  Ordinary controller replay and interaction replay do not count toward this
+  limit. Both still use the existing bounded replay and output queues.
 - Three parked or closing sessions per connection: only a swap that parks the
   outgoing session counts; one that parks a fourth gets `-32004` with
   `data.reason: "parked_limit"`. A swap that closes the outgoing session, or
@@ -302,9 +319,10 @@ Legacy observer reads and the observer write restrictions are unchanged.
 `status.parked_sessions` and `parked_session_changed` are scoped to the owning
 connection. Closing records count against capacity until cleanup settles.
 
-When a multi controller disconnects, each session that connection holds,
-including every parked session, keeps its own reconnect grace. While in grace, a resident
-session can be reclaimed in place only by `hello` with its exact `session_id`
+When a multi controller disconnects with no other controller presence on its
+session, that session can keep its own reconnect grace. Parked sessions likewise
+keep their own grace. While in grace, a resident session can be reclaimed in
+place only by `hello` with its exact `session_id`
 or by `resume` with `resume_attach` negotiated and that exact id. Any
 controller that presents the exact id this way reclaims it, not only the one
 that disconnected: the server has no client identity, and the trust model is

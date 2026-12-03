@@ -19,6 +19,7 @@ from tests.support.replay_transport import (
 )
 from tests.test_server_in_flight_replay import HOLD, GatedBackend
 from tests.test_server_replay_table import _backend_factory
+from tests.test_server_session_park import _until
 from zeta.protocol.types import TextContent
 from zeta.server import connections as connection_module
 from zeta.server.handlers import lifecycle
@@ -54,18 +55,61 @@ async def test_ordinary_server_negotiates_multi_controller(
 
 
 @pytest.mark.parametrize("transport", ("unix", "websocket"))
+@pytest.mark.parametrize("mix", ("sessionless", "owners", "participants"))
 @pytest.mark.asyncio
-async def test_five_sessionless_multi_controllers_do_not_use_session_cap(
-    tmp_path: Path, transport: Transport
+async def test_controller_capacity_counts_connections_until_release(
+    tmp_path: Path, transport: Transport, mix: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     server = replay_server(tmp_path, transport, _backend_factory)
     await server.start()
-    clients = [await connect_replay(server, transport) for _ in range(5)]
+    clients = []
+    features = ("multi_controller", "shared_session_interaction")
+    capacity = {"code": -32001, "message": "another client is already connected"}
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def connect():
+        client, peer = await connect_peer(server, transport)
+        clients.append(client)
+        return client, peer
+
     try:
-        for client in clients:
-            hello = await negotiate(client, replay=False, extra=("multi_controller",))
-            assert "result" in hello, hello
+        sid = None
+        for index in range(16):
+            client, peer = await connect()
+            assert "result" in await negotiate(client, extra=features)
+            if (mix == "owners" and index < 2) or (mix == "participants" and index == 0):
+                created = await client.request(2, "new_session", {})
+                sid = created["result"]["session"]["session_id"]
+            elif mix == "participants" and index < 15:
+                joined = await client.request(2, "session_interaction_join", {"session_id": sid})
+                assert joined["result"]["interaction"]["session_id"] == sid
+        if mix == "participants":
+            original = server.connections.read_replay_history
+
+            async def hold_history(connection, *args):
+                if connection is peer:
+                    entered.set()
+                    await await_or_fail(release.wait(), what="hold controller in pending replay")
+                return await original(connection, *args)
+
+            # test-contract: seam count the last controller while its wire join is pending.
+            monkeypatch.setattr(server.connections, "read_replay_history", hold_history)
+            await client.send(2, "session_interaction_join", {"session_id": sid})
+            await await_or_fail(entered.wait(), what="16th controller pending replay")
+        extra, _ = await connect()
+        assert (await negotiate(extra, extra=features)).get("error") == capacity, "17th controller admitted"
+        if mix == "participants":
+            release.set()
+            assert "result" in await client.response(2)
+            assert "result" in await client.request(3, "session_history_and_subscribe", {"session_id": sid})
+            extra, _ = await connect()
+            assert (await negotiate(extra, extra=features)).get("error") == capacity
+        await client.close()
+        await _until(lambda: not server.controllers.is_controller(peer), "controller slot released")
+        replacement, _ = await connect()
+        assert "result" in await negotiate(replacement, extra=features)
     finally:
+        release.set()
         await _close_server(server, clients)
 
 
@@ -1184,10 +1228,18 @@ async def test_multi_observer_limit_counts_pending_join_in_its_session(
         assert "result" in await other.request(2, method, b)
         release.set()
         assert "result" in await pending.response(2)
+        assert "result" in await clients[1].request(4, method, a), "ordinary controller replay was charged to observers"
+        participant, _ = await connect_peer(server, transport)
+        clients.append(participant)
+        assert "result" in await negotiate(participant, extra=("multi_controller", "shared_session_interaction"))
+        assert "result" in await participant.request(2, "session_interaction_join", a)
         denied = await refused.request(3, method, a)
         assert denied.get("error") == {"code": -32001, "message": "observer limit reached"}, denied
         assert "result" in await pending.request(3, method, b)
         assert "result" in await refused.request(4, method, a)
+        assert (await pending.request(4, method, a)).get("error") == {
+            "code": -32001, "message": "observer limit reached",
+        }
     finally:
         release.set()
         await await_or_fail(_close_server(server, clients), what="close observer server")
