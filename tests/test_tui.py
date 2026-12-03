@@ -18351,3 +18351,124 @@ async def test_child_activation_discards_stale_slow_target_and_returns_to_root(
         assert navigation.transcript_control._history_pager.source is app._history_source
         assert "root owner row" in rendered
         assert "first row" not in rendered and "second row" not in rendered
+
+
+def _openai_visible(session, width=120, height=40):
+    screen = _render_full_screen(session, width, height)
+    return "\n".join(
+        "".join(screen.data_buffer[y][x].char for x in range(width)) for y in range(height)
+    )
+
+
+@pytest.mark.asyncio
+async def test_openai_tui_login_mask_cancel_and_oauth_receipts(tmp_path, monkeypatch, caplog):
+    from secrets import token_hex
+    from urllib.parse import parse_qs, urlsplit
+
+    from zeta.accounts.static import StaticCredentials
+    from zeta.core.login_flow import LoginError
+    from zeta.providers.openrouter_login import BASE_URL
+
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "settings.toml").write_text(
+        f'[openai.endpoints.openrouter]\nbase_url="{BASE_URL}"\nauth="key"\ncatalog="openrouter"\n'
+        '[openai.endpoints.local]\nbase_url="http://127.0.0.1:1/v1"\nauth="none"\n'
+    )
+    manager = await asyncio.to_thread(SessionManager, home)
+    opened = await asyncio.to_thread(manager.create, provider="openai", model="openai:local/vendor/model", cwd=tmp_path)
+    context = await asyncio.to_thread(SessionAccountContext.load, home, manager, opened.metadata)
+    loop = AgentLoop(FakeBackend([]), opened.store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True)
+    loop.account_context = context
+    app = TUIApp(loop, provider="openai", model=opened.metadata.model, zeta_home=home, model_catalog_loader=lambda _: frozenset())
+    key = token_hex(24)
+    callback_ready = asyncio.Event()
+    callback_url = ""
+    fail_oauth = False
+
+    async def intercept_browser(url):
+        nonlocal callback_url
+        callback_url = parse_qs(urlsplit(url).query)["callback_url"][0]
+        callback_ready.set()
+
+    async def exchange(*args):
+        if fail_oauth:
+            raise LoginError(key)
+        return key
+
+    # test-contract: seam intercept browser launch without running a real browser
+    monkeypatch.setattr(app, "_open_login_browser", intercept_browser)
+    monkeypatch.setattr(provider_login_module.openrouter_login, "exchange_key", exchange)
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        async with owned_app(app) as owner:
+            session = app._make_session()
+            owner.task(asyncio.create_task(app.run(session)))
+            await wait_until(lambda: app._input_loop_active)
+            pipe.send_text("/model\r")
+            await wait_until(lambda: "no openai models in the catalog" in _openai_visible(session))
+
+            pipe.send_text("/accounts login openai cancelled --paste\r\x1b[200~" + key + "\x1b[201~")
+            await wait_until(lambda: "*****" in _openai_visible(session))
+            if key in _openai_visible(session) or session.default_buffer.text:
+                pytest.fail("the key reached the screen or composer", pytrace=False)
+            pipe.send_text("\x03")
+            await wait_until(lambda: "login cancelled; no key saved" in _openai_visible(session))
+            assert not await asyncio.to_thread(context.store.list)
+
+            pipe.send_text("/accounts login openai pasted --paste\r\x1b[200~" + key + "\x1b[201~\r")
+            await wait_until(lambda: "logged in as openai:pasted" in _openai_visible(session))
+            saved = StaticCredentials(context.store, AccountId("openai", "pasted"))
+            if await await_or_fail(asyncio.to_thread(saved.read), what="read checked key") != key:
+                pytest.fail("the key was not published", pytrace=False)
+            assert not app._key_prompt.field.text
+
+            for label in ("browser", "rejected"):
+                fail_oauth = label == "rejected"
+                callback_ready.clear()
+                pipe.send_text(f"/accounts login openai {label}\r")
+                await await_or_fail(callback_ready.wait(), what="local OAuth callback URL")
+                assert "OpenRouter login · pending" in _openai_visible(session)
+                callback = urlsplit(callback_url)
+                async with asyncio.timeout(5):
+                    reader, writer = await asyncio.open_connection("127.0.0.1", callback.port)
+                    try:
+                        writer.write(f"GET {callback.path}?{callback.query}&code=offline-callback HTTP/1.1\r\n\r\n".encode())
+                        assert (await reader.read()).startswith(b"HTTP/1.1 200\r\n")
+                    finally:
+                        writer.close()
+                        await writer.wait_closed()
+                receipt = "login failed:" if fail_oauth else "logged in as openai:browser"
+                await wait_until(lambda receipt=receipt: receipt in _openai_visible(session))
+            assert set(await asyncio.to_thread(context.store.list)) == {
+                AccountId("openai", "pasted"), AccountId("openai", "browser"),
+            }
+            disk = await asyncio.to_thread(lambda: b"".join(
+                path.read_bytes() for path in opened.store.session_dir.rglob("*") if path.is_file()
+            ))
+            if key in _openai_visible(session) + caplog.text or key.encode() in disk:
+                pytest.fail("the key reached output or session storage", pytrace=False)
+
+
+@pytest.mark.asyncio
+async def test_openai_provider_errors_reach_full_screen_as_safe_receipts(tmp_path):
+    from zeta.providers.openai_errors import upstream_error
+
+    app = TUIApp(
+        AgentLoop(FakeBackend([]), ConversationStore(tmp_path), skill_catalog=SkillCatalog.empty()),
+        provider="openai", model="openai:local/custom",
+    )
+    async with owned_app(app):
+        session = app._make_session()
+        app._active_session = session
+        app._install_full_screen_layout(session)
+        for status in (401, 402):
+            error = upstream_error({"code": status, "message": "provider body must stay private"})
+            event = StreamEvent(StreamEventType.ERROR, error=ErrorInfo(error.code, error.message, status, True))
+            await app._print_special_event(
+                event, render_event(event), suppress_errors=False, user_text="offline",
+                retry_message=Message(MessageRole.USER, [TextContent("offline")]),
+            )
+        visible = _openai_visible(session)
+        assert "login required · auth_error" in visible
+        assert "insufficient_credits" in visible
+        assert "provider body must stay private" not in visible

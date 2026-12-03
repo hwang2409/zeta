@@ -17,4 +17,5 @@ def render_full_screen(session, width: int, height: int = 24) -> Screen:
             False,
             None,
         )
+        screen.draw_all_floats()
     return screen

@@ -10,6 +10,7 @@ import asyncio
 import functools
 import inspect
 import time
+import webbrowser
 from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib.parse import urlsplit
@@ -26,9 +27,11 @@ from ...accounts import (
     account_provider,
 )
 from ...accounts.login import (
+    import_openai_key,
     login_failure_message,
     login_named_account,
     no_accounts_message,
+    oauth_named_account,
 )
 from ...accounts.store import rename_account_command
 from ...config.settings import load_settings
@@ -242,7 +245,7 @@ class SlashHandlerMixin:
         task = self._picker_loading
         # An attach that started finishes: cancelling it would leave the
         # client half attached. The picker closes when it ends.
-        if task is None or self._remote_attaching:
+        if task is None or self._remote_attaching or self._picker_loading_name == "key import":
             return
         task.cancel()
         # The card goes now, also for a load cancelled before it started.
@@ -258,7 +261,9 @@ class SlashHandlerMixin:
         """The open picker's card, drawn above the composer on every paint."""
 
         if self._picker_loading is not None:
-            return Text(f"{self._picker_loading_name} · loading…", style=_theme.CHROME)
+            label = self._picker_loading_name
+            message = " · pending · finish in browser or esc cancel" if label == "OpenRouter login" else " · loading…"
+            return Text(label + message, style=_theme.CHROME)
         picker = self._accounts_picker or self._model_picker or self._remote_picker
         return None if picker is None else picker.render()
 
@@ -294,7 +299,11 @@ class SlashHandlerMixin:
 
     def _picker_cancel(self) -> None:
         if self._picker_loading is not None:
-            self._stop_picker_load()
+            login_pending = self._picker_loading_name == "OpenRouter login"
+            if self._picker_loading_name != "key import":
+                self._stop_picker_load()
+                if login_pending:
+                    self._print_system("login cancelled")
             return
         if self.accounts_picker_active:
             self.accounts_picker_cancel()
@@ -326,21 +335,68 @@ class SlashHandlerMixin:
         return ""
 
     async def _login_account(self, requested: list[str]) -> str:
-        unavailable = self._accounts_switching_unavailable()
-        if unavailable is not None:
-            return f"account unchanged: {unavailable}"
         context = getattr(self.loop, "account_context", None)
         if context is None:
             return "accounts unavailable for this session"
-        if len(requested) != 3 or requested[1] not in {"anthropic", "codex"}:
-            return "usage: /accounts login <anthropic|codex> <label>"
+        unavailable = self._accounts_switching_unavailable()
+        if unavailable is not None:
+            return f"account unchanged: {unavailable}"
+        usage = "usage: /accounts login <provider> <label> [<profile>] [--paste] [--replace]"
+        if len(requested) < 3:
+            return usage
+        _, provider, label, *options = requested
+        paste = "--paste" in options
+        replace = "--replace" in options
+        profiles = [item for item in options if item not in {"--paste", "--replace"}]
+        if (len(options) != len(set(options)) or len(profiles) > 1
+                or any(item.startswith("-") for item in profiles)):
+            return usage
+        profile = profiles[0] if profiles else None
         try:
-            await asyncio.to_thread(
-                login_named_account, context.home, requested[1], requested[2]
-            )
+            account = AccountId(provider, label)
+            if paste and provider == "openai":
+                result = self._key_prompt.result
+                if result is None:
+                    return "run /accounts login openai <label> --paste in the main full-screen TUI"
+                key = await result
+                if key is None:
+                    return "login cancelled; no key saved"
+                await asyncio.to_thread(
+                    import_openai_key, context.home, label, key,
+                    profile=profile, replace_existing=replace,
+                )
+            elif provider == "openai":
+                await oauth_named_account(
+                    context.home, provider, label, profile=profile, replace_existing=replace,
+                    on_authorization_url=self._open_login_browser,
+                )
+            elif options:
+                return "usage: /accounts login <provider> <label>"
+            else:
+                await asyncio.to_thread(login_named_account, context.home, provider, label)
         except Exception as exc:
             return login_failure_message(exc)
-        return f"logged in as {requested[1]}:{requested[2].lower()}"
+        receipt = f"logged in as {account}"
+        try:
+            snapshot = await context.list_snapshot()
+        except (AccountError, OSError, ValueError):
+            return receipt + "; run /accounts to refresh the list"
+        if snapshot.displays:
+            self._show_accounts_picker(snapshot)
+        return receipt
+
+    @staticmethod
+    async def _open_login_browser(url: str) -> None:
+        if not await asyncio.to_thread(webbrowser.open, url):
+            raise AccountError("could not open a browser; use CLI login or --paste")
+
+    async def _run_account_login(self, command: str, *, paste: bool) -> str:
+        try:
+            return await self._slash_commands.dispatch_async(self, command)
+        finally:
+            if paste and self._active_session is not None:
+                self._key_prompt.finish(self._active_session.layout)
+                self._key_prompt.result = None
 
     @property
     def account_switch_pending(self) -> bool:
@@ -701,6 +757,19 @@ class SlashHandlerMixin:
             return result.message
         return "usage: /retention [arm|disarm]"
 
+    def _open_model_command(self) -> None:
+        self._start_model_catalog_load()
+        choices = self.model_choices()
+        if choices:
+            self._open_model_picker(choices, query="")
+            return
+
+        async def wait_for_catalog() -> str:
+            await self._model_catalog_load_finished.wait()
+            return self._open_model_picker(self.model_choices(), query="")
+
+        self._open_loading_picker("models", wait_for_catalog)
+
     async def slash_model(self, args: str) -> str:
         """Pick a model from a card, or switch straight to a named one."""
 
@@ -713,11 +782,16 @@ class SlashHandlerMixin:
                     f"model: {self.model} (cannot change model while a turn or "
                     "approval is active)"
                 )
+            if not self.model_choices():
+                await self._model_catalog_load_finished.wait()
             return self._open_model_picker(self.model_choices(), query="")
         if busy:
             return "model unchanged: cannot change model while a turn or approval is active"
         choices = self.model_choices()
         if requested not in choices:
+            # Slash-containing OpenAI arguments are model IDs, not picker filters.
+            if self.provider == "openai" and "/" in requested:
+                return await self._switch_model(requested)
             matches = match_models(requested, choices)
             if len(matches) == 1:
                 requested = matches[0]
@@ -729,6 +803,8 @@ class SlashHandlerMixin:
         """Draw the picker card; its keys take over while the composer is empty."""
 
         self._dismiss_model_picker()
+        if not choices:
+            return f"no {self.provider} models in the catalog; use /model <name> if you know the model id"
         picker = ModelPicker(self.provider, choices, self.model, query)
         self._model_picker = picker
         self._invalidate_prompt()

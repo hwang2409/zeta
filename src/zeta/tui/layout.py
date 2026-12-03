@@ -595,6 +595,7 @@ def full_screen_content(
     decisions_answer_window: AnyContainer | None = None,
     overlay_field_windows: Sequence[AnyContainer] = (),
     picker_card: PickerCardControl | None = None,
+    modal: AnyContainer | None = None,
 ) -> FloatContainer:
     """Transcript over composer chrome, with the command menu floating above it."""
 
@@ -738,4 +739,6 @@ def full_screen_content(
         if overlay_field_windows:
             finder_window = HSplit([to_container(finder_window), *overlay_field_windows])
         floats.append(finder_float(finder_window, finder_active))
+    if modal is not None:
+        floats.append(Float(content=modal, z_index=10))
     return FloatContainer(content, floats=floats)

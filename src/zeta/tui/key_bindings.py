@@ -600,11 +600,12 @@ def build_key_bindings(
             insert_newline(event)
             return
         if on_submit is not None:
+            buffer = event.current_buffer
             if append_history:
-                event.current_buffer.append_to_history()
-            accepted = on_submit(event.current_buffer.text)
+                buffer.append_to_history()
+            accepted = on_submit(buffer.text)
             if accepted is not False:
-                event.current_buffer.reset()
+                buffer.reset()
         else:
             event.current_buffer.validate_and_handle()
 

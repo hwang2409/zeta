@@ -10,6 +10,7 @@ from prompt_toolkit.document import Document
 
 from ..core.commands.path_completion import complete_paths
 from ..core.slash import SlashCommandRegistry
+from ..models.catalog import model_display_name
 from ..skills.invocation import dollar_completion_prefix
 from .models import match_models
 
@@ -66,7 +67,7 @@ class SlashCompleter(Completer):
             yield Completion(
                 name,
                 start_position=-len(argument),
-                display=name,
+                display=model_display_name(name),
                 display_meta="current" if name == current else "",
             )
 

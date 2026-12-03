@@ -17,6 +17,8 @@ from prompt_toolkit import PromptSession
 from prompt_toolkit.application import get_app, run_in_terminal
 from prompt_toolkit.document import Document
 from prompt_toolkit.enums import EditingMode
+from prompt_toolkit.filters import Condition
+from prompt_toolkit.key_binding import ConditionalKeyBindings
 from prompt_toolkit.styles import DynamicStyle, Style
 from rich.cells import cell_len
 from rich.console import Console, RenderableType
@@ -91,6 +93,7 @@ from .slash_handlers.accounts_picker import AccountsPicker
 from .slash_handlers.command_runtime import CommandRuntimeMixin
 from .slash_handlers.decisions_panel import DecisionsMixin
 from .slash_handlers.fork_view import ForkViewMixin
+from .slash_handlers.key_prompt import KeyPrompt
 from .slash_handlers.mcp_manager import MCPManagerMixin
 from .slash_handlers.model_picker import ModelPicker
 from .slash_handlers.remote import RemoteViewMixin
@@ -329,6 +332,7 @@ class TUIApp(
         self._accounts_picker: AccountsPicker | None = None
         self._picker_loading: asyncio.Future[Any] | None = None
         self._picker_loading_name = ""
+        self._key_prompt = KeyPrompt()
         self._account_switch_task: asyncio.Task[None] | None = None
         self._account_switch_pending = False
         self._account_switch_finished = asyncio.Event()
@@ -646,7 +650,7 @@ class TUIApp(
             message=[("class:prompt", " › ")],
             placeholder=lambda: [("class:placeholder", app._composer_placeholder())],
             history=None,
-            key_bindings=bindings,
+            key_bindings=ConditionalKeyBindings(bindings, Condition(lambda: not app._key_prompt.active)),
             completer=ComposerCompleter(
                 self._slash_commands,
                 self.loop.store.cwd,
@@ -1116,15 +1120,15 @@ class TUIApp(
         """
 
         command = value.strip()
+        parts = command.split()
+        account_login = parts[:2] == ["/accounts", "login"]
+        paste = parts[:3] == ["/accounts", "login", "openai"] and "--paste" in parts[3:]
         open_panel = {
             "/tasks": self.open_tasks_panel,
             "/status": self._open_status_panel,
             "/mcp": self.open_mcp_manager,
             "/decisions": self.open_decisions_panel,
-            "/model": lambda: (
-                self._start_model_catalog_load(),
-                self._open_model_picker(self.model_choices(), query=""),
-            ),
+            "/model": self._open_model_command,
             "/accounts": lambda: self._open_loading_picker(
                 "accounts", lambda: self._slash_commands.dispatch_async(self, command)
             ),
@@ -1132,14 +1136,22 @@ class TUIApp(
                 "remote", lambda: self._slash_commands.dispatch_async(self, command)
             ),
         }.get(command)
+        if account_login:
+            def open_panel():
+                if paste:
+                    self._key_prompt.open(self._active_session.layout)
+                status = "key import" if paste else "OpenRouter login" if parts[2:3] == ["openai"] else "account login"
+                self._open_loading_picker(status, lambda: self._run_account_login(command, paste=paste))
+
         if (
             open_panel is None
             or not self._full_screen_active()
+            or (account_login and self._picker_loading is not None)
             # A remote view is read only; /remote still picks another session.
             or (self._remote_view is not None and command != "/remote")
             # A picker behind a running slash command waits its turn; a panel
             # only shows information and opens at once.
-            or (self.slash_lock.holder is not None and command in _PICKER_COMMANDS)
+            or (self.slash_lock.holder is not None and (command in _PICKER_COMMANDS or account_login))
             # /model answers that it cannot change the model now.
             or (command == "/model" and (self.active or self.pending_approvals))
         ):

@@ -260,7 +260,7 @@ async def run_login(
     *,
     timeout_seconds: float = 300,
     output: TextIO | None = None,
-    on_authorization_url: Callable[[str], None] | None = None,
+    on_authorization_url: Callable[[str], Awaitable[None] | None] | None = None,
     publication_timeout_seconds: float | None = None,
     on_publication_commit: Callable[[], bool] | None = None,
     publication_owner: Callable[[Callable[[], Awaitable[object]]], Awaitable[object]] | None = None,
@@ -325,7 +325,9 @@ async def run_login(
     try:
         authorization_url = provider.build_authorization_url(state, challenge, redirect_uri)
         if on_authorization_url is not None:
-            on_authorization_url(authorization_url)
+            opening = on_authorization_url(authorization_url)
+            if opening is not None:
+                await opening
         else:
             print(
                 f"open this URL to log in with {provider.name}:\n{authorization_url}",
