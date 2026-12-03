@@ -3925,7 +3925,6 @@ negotiate a feature sees the behavior from before the feature existed.
 | `delivery_id` | `send` and `steer` accept durable idempotency IDs; with `send_images_delivery_id`, `send_images` does too; adds `delivery_status` |
 | `projects-memory-v2` | requires `projects`; `project_show` and `project_memory_log` return the entry-memory views |
 | `account_list_idle_v1` | enables controller-only idle `account_list` and named `login_start`, including OpenRouter OAuth; adds public failed-account identity to live subscription auth errors for controllers and observers |
-| `openai_account_import_v1` | enables controller-only `account_import_key` to import or replace a static key without exposing it in any result or notification |
 | `serve_observers` | `hello` accepts `role: "observer"` for a read-only connection (see "read-only observers"); observers use the same `list_sessions` catalog projection as controllers |
 | `session_grants` | adds `session_grants`, controller-only `revoke_session_grants`, and live `session_grants_changed` events for inspecting and removing session approval grants |
 | `approval_history` | advertises that `session_history` includes durable `approval_request` and `approval_end` rows; no rows then means the session had no approvals, and a failed decision or history write marks approval persistence unhealthy. it changes no output |
