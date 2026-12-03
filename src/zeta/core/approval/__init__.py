@@ -94,7 +94,6 @@ class SessionGrantNotFound(ValueError):
         self.grant = grant
 
 
-ACP_PERMISSION_TOOL = "acp_permission"
 ApprovalKey = str | tuple[str, str]
 _BINDING_UNAVAILABLE = "approval binding unavailable; submit a new tool request"
 
@@ -216,8 +215,6 @@ class ApprovalRequest:
     def always_allow_rule(self) -> ApprovalRule:
         """Return the tool/action session grant offered for this request."""
 
-        if self.tool_call.name == ACP_PERMISSION_TOOL:
-            raise ValueError("external ACP approvals are once-only")
         if not self.capability_resolved:
             raise ValueError(
                 f"cannot resolve persisted tool call: {self.tool_call.name}"
@@ -1264,35 +1261,6 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 if slot:
                     self._approval_slots.release()
 
-    async def request_external_approval(
-        self, tool_call: ToolCall, abort_signal: _AbortSignal, *, on_pending: Callable[[], None],
-    ) -> ApprovalDecision | None:
-        """Force ASK for a fresh, durable request that cannot grant execution authority."""
-        store = self._require_store()
-        request_id = tool_call.id
-        state = store.approval_state_now(request_id)
-        if state is None:
-            state = await store.approval_state(request_id)
-        if (state is not None or store.approval_state_now(request_id) is not None
-                or tool_call.name != ACP_PERMISSION_TOOL):
-            raise ValueError("external approval requires a fresh synthetic tool call")
-        with self._claim_approval(request_id, tool_call):
-            slot = self._serve_control is not None
-            if slot and not await self._acquire_external_slot(abort_signal):
-                return None
-            try:
-                if abort_signal.is_set():
-                    return None
-                return await self._settle_ask(
-                    store, ApprovalRequest(request_id, tool_call), abort_signal,
-                    key=request_id, new_request=True, persist_request=True, on_pending=on_pending,
-                    abort_or_winner=lambda: self._resolve_abort_or_winner(request_id),
-                    current_decision=_resolved_decision,
-                )
-            finally:
-                if slot:
-                    self._approval_slots.release()
-
     @contextmanager
     def _claim_approval(self, key: ApprovalKey, tool_call: ToolCall) -> Iterator[None]:
         active = self._authorizing.get(key)
@@ -1357,25 +1325,6 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 store.resolve_approval(request_id, "abort", reason="turn_canceled")
             raise
 
-    async def _acquire_external_slot(self, signal: _AbortSignal) -> bool:
-        if signal.is_set():
-            return False
-        if not self._approval_slots.locked():
-            return await self._approval_slots.acquire()
-        slot = asyncio.create_task(self._approval_slots.acquire())
-        abort = asyncio.create_task(signal.wait())
-        try:
-            try:
-                await asyncio.wait((slot, abort), return_when=asyncio.FIRST_COMPLETED)
-            finally:
-                slot.cancel()
-                abort.cancel()
-                await asyncio.gather(slot, abort, return_exceptions=True)
-        except asyncio.CancelledError:
-            if slot.done() and not slot.cancelled() and slot.result():
-                self._approval_slots.release()
-            raise
-        return not slot.cancelled() and slot.result()
 
     @staticmethod
     def _binding_required(key: ApprovalKey, capability: ApprovalCapability) -> bool:

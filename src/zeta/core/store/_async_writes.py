@@ -381,6 +381,15 @@ class _RegisterAgentChildCommand(_StoreMutationCommand):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class _CommitExternalProcessCommand(_StoreMutationCommand):
+    run_id: str
+    process: dict[str, Any]
+
+    def apply(self, store: Any) -> None:
+        store.commit_external_process(self.run_id, self.process)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class _SelectChildAccountsCommand(_StoreMutationCommand):
     run_id: str
     pins: dict[str, str]

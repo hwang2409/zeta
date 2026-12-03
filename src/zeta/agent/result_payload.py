@@ -3,11 +3,26 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
+from ..core.agent_state import _lifecycle_elapsed
 from ..protocol.types import ToolResult
 from ..tools.agent import MAX_AGENT_RESULT_BYTES, agent_result
 from .receipt import TerminalState, agent_stats, terminal_state
 from .tool_results import validated_tool_result
+
+if TYPE_CHECKING:
+    from ..core.store import ConversationStore
+
+
+def _foreground_terminal_stats(
+    child_store: ConversationStore, state: str, turns_used: int,
+) -> dict[str, object]:
+    lifecycle = child_store.agent_lifecycle() or {}
+    stats = agent_stats(lifecycle, status=state, turns_used=turns_used)
+    stats["turns_used"] = turns_used
+    stats["elapsed"] = _lifecycle_elapsed(lifecycle)
+    return stats
 
 
 class ChildResultPayloadMixin:

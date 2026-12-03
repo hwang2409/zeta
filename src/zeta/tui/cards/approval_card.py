@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import json
-
 from rich.console import Group
 from rich.panel import Panel
 from rich.text import Text
 
-from ...core.approval import ACP_PERMISSION_TOOL
 from ...tools._shared.shell import MacroDisplay
 from .. import theme
 from .base import arguments as _arguments
@@ -40,12 +37,9 @@ def render_approval_card(
     )
     if key is not None:
         header.append(f"  [{key}]", style=theme.DIM)
-    if tool_name == ACP_PERMISSION_TOOL:
-        details, controls = _once_only_presentation(arguments, key=key, shortcut=shortcut)
-    else:
-        details, controls = _capability_presentation(
-            arguments, key=key, shortcut=shortcut, trusted_display=trusted_display,
-        )
+    details, controls = _capability_presentation(
+        arguments, key=key, shortcut=shortcut, trusted_display=trusted_display,
+    )
     for name, value in zip(
         ("cwd", "resolved_path"),
         execution_display or (None, None),
@@ -62,17 +56,6 @@ def render_approval_card(
         padding=(0, 1),
         expand=True,
     )
-
-
-def _once_only_presentation(
-    arguments: dict[str, object], *, key: str | None, shortcut: bool,
-) -> tuple[list[Text], list[Text]]:
-    details = [
-        Text(f"{name}: {json.dumps(value, ensure_ascii=False)}", overflow="fold")
-        for name, value in arguments.items()
-    ]
-    affordance = "y approve once · n deny" if shortcut else f"/approve {key} · /deny {key}"
-    return details, [Text(affordance, style=theme.AFFORDANCE)]
 
 
 def _capability_presentation(

@@ -575,6 +575,22 @@ class AgentStateMixin:
     def provider_recovery_enabled(self) -> bool:
         return feature_enabled(self._storage_lease.observed_epoch, StorageFeature.PROVIDER_RECOVERY)
 
+    @property
+    def external_child_process_enabled(self) -> bool:
+        return feature_enabled(self._storage_lease.observed_epoch, StorageFeature.EXTERNAL_CHILD_PROCESS)
+
+    def commit_external_process(self, run_id: str, process: dict[str, Any]) -> None:
+        with self._append_lock():
+            self._load_session_state()
+            marker = self._child_markers.get(run_id)
+            if marker is None:
+                raise ValueError("external child is no longer registered")
+            saved = marker["resume"]
+            if saved.get("harness") != process["harness"] or saved["process"] is not None or process["run_id"] != run_id:
+                raise ValueError("external process does not match the child descriptor")
+            self._child_markers.put(run_id, {**marker, "resume": {**saved, "process": process}})
+            self._write_session_state(self.bash_cwd, self._todo_items)
+
     def select_child_accounts(self, marker_key: str, pins: dict[str, str]) -> None:
         with self._append_lock():
             self._load_session_state()

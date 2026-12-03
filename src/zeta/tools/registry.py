@@ -21,7 +21,6 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from ..acp.config import ACPToolConfig
 from ..agent.receipt import MIN_AGENT_RECEIPT_BYTES
 from ..config.tool_policy import ToolPolicy, parse_tool_selector
 from ..core.abort import AbortGenerationRegistry
@@ -38,8 +37,6 @@ from ..core.approval import canceled_result as _canceled_result
 from ..core.store import ConversationStore
 from ..media.image_policy import ANTHROPIC_IMAGE_POLICY, ImagePolicy
 from ..protocol.types import (
-    StreamEvent,
-    StreamEventType,
     StructuredToolResult,
     ToolCall,
     ToolResult,
@@ -249,7 +246,6 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         image_policy: ImagePolicy = ANTHROPIC_IMAGE_POLICY,
         account_context: Any = None,
         mcp_limits: Any = None,
-        acp_config: ACPToolConfig | None = None,
     ) -> None:
         """Create a registry with a shared tool-output limit.
         ``max_output_chars`` bounds ordinary tool results. Terminal agent
@@ -353,8 +349,6 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         self._closed = False
         self._close_task: asyncio.Task[tuple[str, ...]] | None = None
         self.web_clients = SessionWebClients()
-        self.acp_config = acp_config
-        self.tool_load_notices: tuple[str, ...] = ()
         self._cleanup_callbacks: list[Callable[[], Awaitable[None]]] = []
         self.skill_catalog = skill_catalog
         self._live_config_refresher: Callable[[bool], Awaitable[None]] | None = None
@@ -963,17 +957,6 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
                 self._cleanup_callbacks.remove(callback)
 
         return remove
-
-    async def request_external_approval(
-        self, call: ToolCall, abort: asyncio.Event, sink: ToolStreamSink | None,
-    ) -> ApprovalDecision | None:
-        def publish(kind: str) -> None:
-            if sink is not None:
-                event = (StreamEventType.TOOL_APPROVAL_START if kind == "approval_start"
-                         else StreamEventType.TOOL_APPROVAL_END)
-                sink(StreamEvent(event, tool_call=call))
-
-        return await self._approval_gate.request_external_approval(call, abort, publish)
 
     def set_pre_execute_hook(self, hook: ToolHook | None) -> None:
         self.pre_execute_hook = hook

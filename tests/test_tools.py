@@ -29,7 +29,6 @@ from tests.support.processes import read_pid_file, wait_pid_exited
 from zeta.agent.receipt import build_agent_receipt, receipt_message_size
 from zeta.core.process_env import (
     CREDENTIAL_ENV_NAMES,
-    acp_subprocess_env,
     subprocess_env,
 )
 from zeta.core.store import ConversationStore
@@ -3054,45 +3053,22 @@ async def test_session_host_commands_reach_approved_cwd_bash_spawn(
         await registry.close()
 
 
-def test_acp_subprocess_env_keeps_os_context_but_denies_credentials_and_zeta_vars(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    (tmp_path / "settings.toml").write_text('env_passthrough = ["GH_TOKEN"]\n', encoding="utf-8")
-    keep = {
-        "PATH": "/usr/bin:/bin",
-        "HOME": str(tmp_path / "user"),
-        "LANG": "en_US.UTF-8",
-        "TMPDIR": str(tmp_path / "temp"),
-        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
-        "XDG_RUNTIME_DIR": "/run/user/1000",
-        "SSH_AUTH_SOCK": "/tmp/keyring.sock",
-        "__CF_USER_TEXT_ENCODING": "0x1F5:0x0:0x0",
-    }
-    denied = {
-        "ZETA_HOME": str(tmp_path),
-        "ZETA_ACCOUNT_HOME": "/account",
-        "ZETA_SESSION_ID": "session",
-        "ZeTa_Private": "private",
-        "GH_TOKEN": "fake-passthrough",
-        "x-api-key": "fake-exact-match",
-        "SOME_SERVICE_SECRET": "fake-suffix-match",
-    }
-    for name, value in (keep | denied | {"TMUX": "host", "TMUX_PANE": "%1"}).items():
-        monkeypatch.setenv(name, value)
-    for name in ("TMUX_TMPDIR", "GIT_TERMINAL_PROMPT", "DEBIAN_FRONTEND", "PAGER", "GIT_PAGER"):
-        monkeypatch.delenv(name, raising=False)
+def test_external_environment_does_not_read_denied_names(monkeypatch):
+    from zeta.core import process_env
 
-    overrides = {"zEtA_OTHER": "override", "NEW_TOKEN": "fake-override", "PAGER": "less"}
-    env = acp_subprocess_env(overrides)
+    denied = {"LC_SECRET", "LC_API_TOKEN", "LC_SIGNING_KEY", "SSH_AUTH_SOCK", "ZETA_HOME"}
 
-    assert not (denied.keys() | {"zEtA_OTHER", "NEW_TOKEN", "ZETA_TOOL_SUBPROCESS"}) & env.keys()
-    assert {name: env[name] for name in keep} == keep
-    assert env["GIT_TERMINAL_PROMPT"] == "0"
-    assert env["DEBIAN_FRONTEND"] == "noninteractive"
-    assert env["GIT_PAGER"] == "cat"
-    assert env["PAGER"] == "less"
-    assert {"TMUX", "TMUX_PANE"}.isdisjoint(env)
-    assert env["TMUX_TMPDIR"] == str(tmp_path / "run" / "tmux")
+    class Sentinel(dict):
+        def __getitem__(self, name):
+            assert name not in denied, f"read denied value: {name}"
+            return super().__getitem__(name)
+
+    keep = {"PATH": "/usr/bin:/bin", "LC_CTYPE": "C", "HOME": "/users/fake"}
+    environ = Sentinel(keep | dict.fromkeys(denied | {"LC_NONSTANDARD", "UNRELATED"}, "sentinel"))
+    monkeypatch.setattr(process_env, "os", type("Env", (), {"environ": environ}))
+    # test-contract: seam simulate an accidentally widened allowlist
+    monkeypatch.setattr(process_env, "_EXTERNAL_ENV_NAMES", process_env._EXTERNAL_ENV_NAMES | denied)
+    assert process_env.external_subprocess_env() == keep
 
 
 def test_subprocess_env_passthrough_matches_exact_names(

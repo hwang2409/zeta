@@ -503,7 +503,7 @@ async def test_broken_registry_serve_hello_without_repair(
         hello = await _serve_hello(home)
         notices = hello.get("notices", [])
         expected = [_REGISTRY_WARNING] if _case == "dangling-symlink" else []
-        assert notices == [*expected, "tools · delegate_acp disabled: no enabled Agents in home acp.json"]
+        assert notices == expected
         assert "projects" in hello["capabilities"].get("features", ())
         assert _registry_snapshot(projects) == before
     finally:

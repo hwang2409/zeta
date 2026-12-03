@@ -16,17 +16,21 @@ import fcntl
 import hashlib
 import json
 import os
+import select
 import shutil
 import signal
 import subprocess
+import sys
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Self
 
 from ...core.process_env import subprocess_env
 from ...core.session import env_home
 from ...core.session_files import SessionError
+from . import _external_launcher
 
 if TYPE_CHECKING:
     from ...core.store import ConversationStore
@@ -317,3 +321,171 @@ def sweep(session_dir: Path) -> None:
         directory.rmdir()
     except OSError:
         pass
+
+
+class ExternalTreeUnproven(RuntimeError):
+    def __init__(self) -> None:
+        super().__init__("external_tree_unproven: cannot prove process tree ownership or exit; manual cleanup required")
+
+
+@dataclass(frozen=True, slots=True)
+class ExternalProcessRecord:
+    run_id: str
+    harness: str
+    pid: int
+    pgid: int
+    sid: int
+    birth: tuple[int, ...]
+
+    @classmethod
+    def parse(cls, data: object) -> ExternalProcessRecord:
+        if not isinstance(data, dict) or data.keys() != cls.__dataclass_fields__.keys():
+            raise ExternalTreeUnproven()
+        ids = [data[key] for key in ("pid", "pgid", "sid")]
+        birth = data["birth"]
+        if (any(type(pid) is not int or pid <= 1 for pid in ids) or len(set(ids)) != 1
+                or not isinstance(birth, (list, tuple)) or len(birth) not in {1, 2}
+                or any(type(i) is not int or i < 0 for i in birth)
+                or any(type(data[key]) is not str or not 0 < len(data[key]) <= 256
+                       for key in ("run_id", "harness"))):
+            raise ExternalTreeUnproven()
+        return cls(**{**data, "birth": tuple(birth)})
+
+    def matches(self, item: _external_launcher.Identity | None) -> bool:
+        return item is not None and (item.pid, item.pgid, item.sid, item.birth) == (
+            self.pid, self.pgid, self.sid, self.birth,
+        )
+
+
+def _external_record_path(session_dir: Path) -> Path:
+    return session_dir / "external-process.lock"
+
+
+def _read_external_record(fd: int) -> ExternalProcessRecord:
+    try:
+        return ExternalProcessRecord.parse(json.loads(os.pread(fd, 4096, 0)))
+    except (OSError, ValueError) as exc:
+        raise ExternalTreeUnproven() from exc
+
+
+class ExternalLaunch:
+    """The release pipe stays exclusively in the parent until the descriptor commits."""
+
+    def __init__(self, session_dir: Path, run_id: str, harness: str) -> None:
+        self.path = _external_record_path(session_dir)
+        self.run_id = run_id
+        self.harness = harness
+        self._fds = ExitStack()
+
+    def __enter__(self) -> Self:
+        if not _external_launcher.supported():
+            raise ExternalTreeUnproven()
+        try:
+            self.record = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            self._fds.callback(os.close, self.record)
+            fcntl.flock(self.record, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.ready, self.launch_ready = self._pipe()
+            self.release, self.parent_release = self._pipe()
+        except OSError as exc:
+            self._fds.close()
+            raise ExternalTreeUnproven() from exc
+        return self
+
+    def _pipe(self) -> tuple[int, int]:
+        read, write = os.pipe()
+        self._fds.callback(os.close, read)
+        self._fds.callback(os.close, write)
+        return read, write
+
+    def __exit__(self, *_: object) -> None:
+        self._fds.close()
+
+    def command(self, argv: tuple[str, ...]) -> tuple[str, ...]:
+        return (sys.executable, "-I", "-S", _external_launcher.__file__,
+                *map(str, self.pass_fds), self.run_id, self.harness, *argv)
+
+    @property
+    def pass_fds(self) -> tuple[int, int, int]:
+        return self.record, self.launch_ready, self.release
+
+    def verify(self, pid: int, timeout: float) -> ExternalProcessRecord:
+        try:
+            if not select.select([self.ready], [], [], timeout)[0] or os.read(self.ready, 1) != b"1":
+                raise ExternalTreeUnproven()
+            record = _read_external_record(self.record)
+            if ((record.pid, record.run_id, record.harness) != (pid, self.run_id, self.harness)
+                    or not record.matches(_external_launcher.identity(pid))):
+                raise ExternalTreeUnproven()
+            fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            return record
+        except (OSError, ValueError, IndexError) as exc:
+            raise ExternalTreeUnproven() from exc
+
+    def allow_exec(self) -> None:
+        os.write(self.parent_release, b"1")
+
+
+def _group_members(record: ExternalProcessRecord, known: set[tuple[int, tuple[int, ...]]]):
+    processes = _external_launcher.census(record.pgid)
+    members = set()
+    for item in processes.values():
+        if item.zombie:
+            continue
+        key = (item.pid, item.birth)
+        if (item.pgid, item.sid) == (record.pgid, record.sid):
+            members.add(key)
+            continue
+        ancestor = item
+        seen = {item.pid}
+        while ancestor is not None:
+            if ((ancestor.pid, ancestor.birth) in known
+                    or ancestor.sid == record.sid or ancestor.pgid == record.pgid):
+                raise ExternalTreeUnproven()
+            if ancestor.parent in seen:
+                break
+            seen.add(ancestor.parent)
+            ancestor = processes.get(ancestor.parent)
+    return members
+
+
+def stop_external_process(
+    session_dir: Path, record: ExternalProcessRecord, *, exited: bool = False,
+) -> None:
+    """Both signals require matching leader identity; KILL also needs census continuity."""
+    path = _external_record_path(session_dir)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            if _read_external_record(fd) != record:
+                raise ExternalTreeUnproven()
+            leader = _external_launcher.identity(record.pid)
+            leader_key = (record.pid, record.birth)
+            if exited and leader is None and not _group_members(record, {leader_key}):
+                path.unlink()
+                return
+            if not record.matches(leader):
+                raise ExternalTreeUnproven()
+            before = _group_members(record, {leader_key})
+            if leader_key not in before or not record.matches(_external_launcher.identity(record.pid)):
+                raise ExternalTreeUnproven()
+            os.killpg(record.pgid, signal.SIGTERM)
+            time.sleep(0.1)
+            after = _group_members(record, before)
+            if after:
+                if not after & before or not record.matches(_external_launcher.identity(record.pid)):
+                    raise ExternalTreeUnproven()
+                os.killpg(record.pgid, signal.SIGKILL)
+            deadline = time.monotonic() + _STOP_TIMEOUT_SECONDS
+            while members := _group_members(record, before):
+                if not members & before or time.monotonic() >= deadline:
+                    raise ExternalTreeUnproven()
+                time.sleep(0.05)
+            path.unlink()
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, IndexError) as exc:
+        raise ExternalTreeUnproven() from exc

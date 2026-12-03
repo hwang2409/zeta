@@ -20,7 +20,7 @@ from ..runtime.approval_recovery import _end_payload
 from ..runtime.offload import await_joined_offload
 from ..tools._shared import tool_process_record
 from ..tools._shared.tool_process_record import OrphanedToolProcessError
-from .background_lifecycle import _recoverable_marker
+from .background_lifecycle import _recoverable_marker, finish_background_child
 from .child_context import resolve_child_backend
 from .recovery_lease import acquire_recovery_subtree
 from .resume_descriptor import restore_preset
@@ -66,7 +66,9 @@ async def resume_agent_children(loop: AgentLoop) -> None:
                 acquire_recovery_subtree, loop.store, path, leases, stores, retained=retained,
             )
             if acquired and path in stores:
-                await _resume_child(loop, marker, stores[path], stores, retained)
+                current = loop.store.agent_children().get(marker["child_instance_id"])
+                if current is not None and current["child_session_path"] == str(path) and "resume" in current:
+                    await _resume_child(loop, current, stores[path], stores, retained)
         finally:
             await await_joined_offload(leases.close)
 
@@ -80,6 +82,9 @@ async def _resume_child(
     if tree.owns_running(run_id) or not await await_joined_offload(_recoverable_marker, marker, store, parent.store):
         return
     saved = marker["resume"]
+    if "harness" in saved:
+        await _settle_external_child(parent, marker, store)
+        return
     preset = restore_preset(saved["preset"])
     tool_call = ToolCall.from_dict(marker["tool_call"])
     pins = saved["selected_accounts"]
@@ -199,3 +204,64 @@ async def _resume_child(
         elif not activation.is_set():
             await owner.suspend()
             await tree.wait_for_descendant_watchers(run_id)
+
+
+async def _settle_external_child(parent: AgentLoop, marker: dict[str, Any], store: ConversationStore) -> None:
+    """Prove/stop an old tree under the recovery lease; this slice never resumes ACP."""
+    saved = marker["resume"]
+    run_id = marker["child_instance_id"]
+    description = saved["description"]
+    call = ToolCall.from_dict(marker["tool_call"])
+    tree = parent._background_owner
+
+    async def initialize() -> None:
+        if store.agent_lifecycle() is None:
+            await store._to_thread_store(lambda: store.start_agent_lifecycle(
+                handle=run_id, started_at=_now(), depth=saved["depth"], agent_type=marker["agent_type"],
+                description=description, cwd=saved["cwd"],
+            ))
+
+    async def settle() -> dict[str, object]:
+        try:
+            record = tool_process_record.ExternalProcessRecord.parse(saved["process"])
+            if (record.run_id, record.harness) != (run_id, saved["harness"]):
+                raise tool_process_record.ExternalTreeUnproven()
+            await await_joined_offload(tool_process_record.stop_external_process, store.session_dir, record)
+        except tool_process_record.ExternalTreeUnproven as exc:
+            text = str(exc)
+        else:
+            text = "external session interrupted; automatic resume is not available"
+        return build_result(text, True, "error")
+
+    def build_result(text: str, error: bool, status: str) -> dict[str, object]:
+        return {"content": [{"type": "text", "text": text}], "isError": error}
+
+    async def close_child(_: str) -> tuple[str, ...]:
+        return ()
+
+    task = asyncio.current_task()
+    assert task is not None
+    owner = tree.begin_run(
+        run_id, store, call.id, task, initialize, parent_store=parent.store,
+        parent_instance_id=parent.agent_instance_id, description=description,
+        explicit_finish=False, background=True,
+    )
+    from .pending_delivery import StepDeliveryFlow
+
+    flow = StepDeliveryFlow(store, causal_episodes=tree.causal_episodes)
+    try:
+        await flow.initialize()
+        tree.conversation_channel.register_delivery_flow(run_id, flow)
+        await owner.persist_suspension("owner_lost")
+        await finish_background_child(
+            child_task=asyncio.create_task(settle()), child_store=store, parent_store=parent.store,
+            tool_call=call, child_instance_id=run_id, child_path=str(store.session_dir),
+            description=description, child_turns=lambda: marker["turns_used"], build_result=build_result,
+            validate_result=validated_tool_result, publish_event=parent._publish_background_event,
+            cleanup=lambda: None, close_child=close_child, error_message=str,
+            background_owner=tree, marker_key=run_id, agent_instance_id=parent.agent_instance_id,
+            run_owner=owner,
+        )
+    finally:
+        await tree.conversation_channel.unregister_delivery_flow(run_id)
+        tree.unregister(run_id)

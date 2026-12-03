@@ -35,6 +35,7 @@ class AgentPreset:
     max_child_depth: int | None = None
     max_turns: int | None = None
     requires_cwd: bool = False
+    harness: str | None = None
 
     @property
     def description(self) -> str:
@@ -57,7 +58,7 @@ def resolve_child_profile_tools(
 ) -> tuple[set[str], frozenset[str] | None]:
     """Resolve hard exclusions and one child's profile tool layer."""
     excluded_names = {
-        "delegate_acp", "inbox", "list_attention", "relay", "request_attention", "resolve_attention",
+        "inbox", "list_attention", "relay", "request_attention", "resolve_attention",
     }
     if not preset.allow_delegation:
         excluded_names.add("agent")
