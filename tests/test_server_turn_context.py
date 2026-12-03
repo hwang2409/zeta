@@ -351,7 +351,8 @@ async def test_failed_persistence_releases_context_for_exactly_one_retry(
     failed = False
 
     def fail_context_append(
-        self, notification_budget, token_counter, selector, notification_context=None, ignore_prompts=False
+        self, notification_budget, token_counter, selector, notification_context=None, ignore_prompts=False,
+        prefer_question_answer=False,
     ):
         nonlocal failed
         if (
@@ -368,6 +369,7 @@ async def test_failed_persistence_releases_context_for_exactly_one_retry(
             selector,
             notification_context,
             ignore_prompts,
+            prefer_question_answer,
         )
 
     fail_context_append.__name__ = "_stage_delivery_request"

@@ -101,6 +101,32 @@ async def test_exec_waits_for_commit_and_sends_no_mcp(agent, monkeypatch):
     assert operations == [("open", False), ("close", False)], "record open and close must not run on the event loop"
 
 
+async def test_exit_between_poll_and_tree_proof_preserves_wire_error(agent, monkeypatch):
+    fake = agent("exit")
+
+    async def commit(_record):
+        pass
+
+    with pytest.raises(ACPError) as failure:
+        try:
+            await fake.start(commit)
+            try:
+                await fake.session.prompt("world")
+            finally:
+                process = fake.session.process
+                assert process is not None
+                assert await asyncio.to_thread(process.wait, 5) == 17
+                poll = process.poll
+                stale = iter([True])
+                # test-contract: seam force one stale live observation before the real census
+                monkeypatch.setattr(process, "poll", lambda: None if next(stale, False) else poll())
+        finally:
+            await fake.session.close()
+
+    assert (failure.value.kind, failure.value.reason) == ("acp_protocol", "agent exited")
+    assert not (fake.cwd / "external-process.lock").exists()
+
+
 async def test_permission_is_denied_without_zeta_approval(agent):
     fake = agent("permission")
     assert await fake.run() == ("hello world", 1)
@@ -152,7 +178,9 @@ async def test_wire_rejection(agent, scenario, kind, reason, rpc_error):
 
 
 
-@pytest.mark.parametrize("failure", ["absent", "reused", "wrong_group", "unqueryable", "lost_after_term"])
+@pytest.mark.parametrize("failure", [
+    "absent", "reused", "wrong_group", "unqueryable", "lost_after_term", "exited_with_members",
+])
 async def test_stop_requires_leader_proof_at_each_signal(agent, monkeypatch, failure):
     fake = agent("normal")
     pid = 1234
@@ -172,19 +200,21 @@ async def test_stop_requires_leader_proof_at_each_signal(agent, monkeypatch, fai
             return leader._replace(birth=(99,))
         if failure == "wrong_group":
             return leader._replace(pgid=42)
-        if failure == "absent" or signals:
+        if failure in {"absent", "exited_with_members"} or signals:
             return None
         return leader
 
     def census(_pgid):
-        assert failure == "lost_after_term", "census must not precede leader proof"
-        return {grandchild.pid: grandchild} | ({} if signals else {leader.pid: leader})
+        assert failure in {"lost_after_term", "exited_with_members"}, "census requires leader or exit proof"
+        return {grandchild.pid: grandchild} | ({} if identity(pid) is None else {leader.pid: leader})
 
     # test-contract: seam force PID reuse and query failures without signaling a real process
     monkeypatch.setattr(platform, "identity", identity)
     monkeypatch.setattr(platform, "census", census)
     monkeypatch.setattr(processes.os, "killpg", lambda group, sig: signals.append((group, sig.name)))
     with pytest.raises(processes.ExternalTreeUnproven, match="external_tree_unproven"):
-        await asyncio.to_thread(processes.stop_external_process, fake.cwd, record)
+        await asyncio.to_thread(
+            processes.stop_external_process, fake.cwd, record, exited=failure == "exited_with_members",
+        )
     assert signals == ([(pid, "SIGTERM")] if failure == "lost_after_term" else [])
     assert path.exists()

@@ -20,6 +20,7 @@ from ..protocol.types import (
     StreamEvent,
     StreamEventType,
     TextContent,
+    ToolCall,
 )
 from ..runtime.offload import await_joined_offload
 from .config import ACPAgentConfig, ACPConfigError, load_acp_config
@@ -28,7 +29,8 @@ if TYPE_CHECKING:
     from ..core.store import ConversationStore
     from ..runtime.loop import AgentLoop
     from ..tools._shared.tool_process_record import ExternalProcessRecord
-    from .session import ACPSession, _RequestApproval
+    from ..tools.agent.approval import ChildApprovalPolicy
+    from .session import ACPSession
 
 type _ExternalTurn = Callable[
     [AgentLoop, str, MessageOrigin, Callable[[], None]], AsyncIterator[StreamEvent]
@@ -70,7 +72,8 @@ class _ExternalChild:
     @asynccontextmanager
     async def open_turns(
         self, parent_store: ConversationStore, child_store: ConversationStore,
-        owner: ChildRunTransitionOwner, request_approval: _RequestApproval | None,
+        owner: ChildRunTransitionOwner, approval_policy: ChildApprovalPolicy | None,
+        publish: Callable[[str, ToolCall], None],
     ) -> AsyncIterator[_ExternalTurn]:
         from .session import ACPSession
 
@@ -79,6 +82,10 @@ class _ExternalChild:
                 run_id=owner.run_id, process=asdict(record),
             ))
 
+        request_approval = (
+            partial(approval_policy._request_external_approval, publish=publish)
+            if approval_policy is not None else None
+        )
         session = ACPSession(child_store.session_dir, request_approval)
 
         async def close() -> None:

@@ -464,7 +464,9 @@ def stop_external_process(
                 raise ExternalTreeUnproven()
             leader = _external_launcher.identity(record.pid)
             leader_key = (record.pid, record.birth)
-            if exited and leader is None and not _group_members(record, {leader_key}):
+            if exited:
+                if leader is not None or _group_members(record, {leader_key}):
+                    raise ExternalTreeUnproven()
                 path.unlink()
                 return
             if not record.matches(leader):

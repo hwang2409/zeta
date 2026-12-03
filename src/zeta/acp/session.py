@@ -34,6 +34,7 @@ from ..tools._shared.background_spawn import _DeferredCancellation
 from ..tools._shared.tool_process_record import (
     ExternalLaunch,
     ExternalProcessRecord,
+    ExternalTreeUnproven,
     stop_external_process,
 )
 from . import client
@@ -253,6 +254,24 @@ class ACPSession:
 
     terminal_output = release_terminal = wait_for_terminal_exit = kill_terminal = create_terminal
 
+    def _stop_process(self, process: subprocess.Popen, record: ExternalProcessRecord) -> None:
+        if process.poll() is not None:
+            stop_external_process(self.directory, record, exited=True)
+            return
+        try:
+            stop_external_process(self.directory, record)
+        except ExternalTreeUnproven:
+            # Pipe EOF can precede waitpid seeing the exit. Retry only after
+            # reaping the child, and only through the no-signal exit proof.
+            try:
+                process.wait(timeout=0.25)
+            except subprocess.TimeoutExpired:
+                pass
+            else:
+                stop_external_process(self.directory, record, exited=True)
+                return
+            raise
+
     async def close(self) -> None:
         process = self.process
         if process is None:
@@ -264,10 +283,7 @@ class ACPSession:
         stopped = False
         try:
             if self.record is not None:
-                await await_joined_offload(
-                    stop_external_process, self.directory, self.record,
-                    exited=process.poll() is not None,
-                )
+                await await_joined_offload(self._stop_process, process, self.record)
             stopped = True
         finally:
             try:
