@@ -10,16 +10,19 @@ import hashlib
 import io
 import json
 import os
+import re
 import resource
 import secrets
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from urllib.parse import unquote_plus
+
+from .storage_format import reject_unknown_keys, require_closed_variant
 
 DEFAULT_STREAM_STALL_SECONDS = 90.0
 
@@ -520,15 +523,84 @@ def _jwt_payload(token: str | None) -> Mapping[str, Any]:
         return {}
 
 
+_GOOGLE_STATE_SHAPE = "oauth.google"
+_GOOGLE_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+_GOOGLE_API_ORIGIN = re.compile(
+    r"https://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+googleapis\.com"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class GoogleAccountState:
+    """Closed credential metadata. Never projected to an account display."""
+
+    project_id: str
+    paid_tier_id: str
+    auth_mode: str
+    api_endpoint: str
+    account_binding: str
+    region: str | None = None
+    version: ClassVar[int] = 1
+    access_mode: ClassVar[str] = "antigravity"
+
+    def __post_init__(self) -> None:
+        for value in (
+            self.project_id, self.paid_tier_id, self.auth_mode, self.account_binding,
+            *(() if self.region is None else (self.region,)),
+        ):
+            if type(value) is not str or not _GOOGLE_IDENTIFIER.fullmatch(value):
+                raise ValueError("invalid Google account state")
+        if (
+            type(self.api_endpoint) is not str
+            or len(self.api_endpoint) > 261  # scheme plus the DNS host limit
+            or not _GOOGLE_API_ORIGIN.fullmatch(self.api_endpoint)
+        ):
+            raise ValueError("invalid Google account state")
+
+    @classmethod
+    def from_mapping(cls, value: object) -> GoogleAccountState:
+        if not isinstance(value, Mapping) or type(value.get("version")) is not int:
+            raise ValueError("invalid Google account state")
+        try:
+            reject_unknown_keys(value, _GOOGLE_STATE_SHAPE)
+            require_closed_variant(f"{_GOOGLE_STATE_SHAPE}.version", value["version"])
+            require_closed_variant(f"{_GOOGLE_STATE_SHAPE}.access_mode", value["access_mode"])
+            if "region" in value and type(value["region"]) is not str:
+                raise ValueError
+            return cls(
+                project_id=value["project_id"], paid_tier_id=value["paid_tier_id"],
+                auth_mode=value["auth_mode"], api_endpoint=value["api_endpoint"],
+                account_binding=value["account_binding"], region=value.get("region"),
+            )
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("invalid Google account state") from None
+
+    def to_dict(self) -> dict[str, Any]:
+        value = {
+            "version": self.version, "access_mode": self.access_mode,
+            "project_id": self.project_id, "paid_tier_id": self.paid_tier_id,
+            "auth_mode": self.auth_mode, "api_endpoint": self.api_endpoint,
+            "account_binding": self.account_binding,
+        }
+        if self.region is not None:
+            value["region"] = self.region
+        return value
+
+
 @dataclass(frozen=True, slots=True)
 class OAuthTokens:
-    access_token: str
-    refresh_token: str
+    access_token: str = field(repr=False)
+    refresh_token: str = field(repr=False)
     expires_at: float
     email: str | None = None
     workspace: str | None = None
+    provider_state: GoogleAccountState | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
+        if self.provider_state is not None:
+            if type(self.provider_state) is not GoogleAccountState:
+                raise ValueError("invalid OAuth provider state")
+            return
         profile = _jwt_payload(self.access_token).get(
             "https://api.openai.com/profile"
         )
@@ -554,7 +626,13 @@ class OAuthTokens:
         if expires_at > 100_000_000_000:
             expires_at /= 1000
         email, workspace = _display_metadata(value)
-        return cls(access_token, refresh_token, float(expires_at), email, workspace)
+        state = None
+        if "provider_state" in value:
+            try:
+                state = GoogleAccountState.from_mapping(value["provider_state"])
+            except ValueError:
+                raise error_type("OAuth provider state is invalid") from None
+        return cls(access_token, refresh_token, float(expires_at), email, workspace, state)
 
     def to_dict(self) -> dict[str, Any]:
         value: dict[str, Any] = {
@@ -567,6 +645,8 @@ class OAuthTokens:
             value["email"] = self.email
         if self.workspace:
             value["workspace"] = self.workspace
+        if self.provider_state is not None:
+            value["provider_state"] = self.provider_state.to_dict()
         return value
 
     def is_valid(self, *, skew: float = 60) -> bool:

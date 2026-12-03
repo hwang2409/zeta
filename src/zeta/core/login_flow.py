@@ -5,14 +5,18 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import errno
+import hmac
+import ipaddress
 import queue
+import re
+import socket
 import sys
 import threading
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Generic, Protocol, TextIO, TypeVar
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlsplit
 
 import httpx
 
@@ -172,6 +176,7 @@ class LoginProvider(Generic[TokenT]):
     exchange_authorization_code: ExchangeAuthorizationCode[TokenT]
     credential_store: CredentialSink[TokenT]
     token_handle: TokenHandle[TokenT]
+    fixed_callback_host: str | None = None
 
 
 class LoginError(RuntimeError):
@@ -257,6 +262,165 @@ def _query_value(query: dict[str, list[str]], name: str) -> str:
     return values[0]
 
 
+_REQUEST_LINE_LIMIT = 4096
+_HEADER_LIMIT = 16 * 1024
+_QUERY_LIMIT = 8192
+_HEADER_DEADLINE = 5
+_CALLBACK_ATTEMPTS = 8
+_HTTP_FIELD = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+
+
+class LoginListenerError(LoginError):
+    """The fixed loopback callback listener could not start."""
+
+
+async def _fixed_request(
+    connection: socket.socket, host: str, path: str, expected_state: str
+) -> _AuthorizationCode | LoginError | None:
+    loop = asyncio.get_running_loop()
+    data = bytearray()
+    while True:
+        line_end = data.find(b"\r\n")
+        if line_end < 0 and len(data) >= _REQUEST_LINE_LIMIT:
+            return None
+        if line_end >= 0:
+            if line_end + 2 > _REQUEST_LINE_LIMIT:
+                return None
+            header_end = data.find(b"\r\n\r\n", line_end)
+            if header_end >= 0:
+                if header_end + 4 - (line_end + 2) > _HEADER_LIMIT or len(data) != header_end + 4:
+                    return None
+                break
+            if len(data) - (line_end + 2) >= _HEADER_LIMIT:
+                return None
+        maximum = _REQUEST_LINE_LIMIT + _HEADER_LIMIT - len(data)
+        chunk = await loop.sock_recv(connection, min(4096, maximum))
+        if not chunk:
+            return None
+        data.extend(chunk)
+
+    if any(byte < 32 or byte > 126 for byte in data[:line_end]):
+        return None
+    parts = data[:line_end].decode("ascii").split(" ")
+    if len(parts) != 3 or parts[0] != "GET" or parts[2] not in {"HTTP/1.0", "HTTP/1.1"}:
+        return None
+    target = parts[1]
+    request_path, separator, query = target.partition("?")
+    if request_path != path or not separator or len(query) > _QUERY_LIMIT or "#" in target:
+        return None
+    headers: dict[bytes, bytes] = {}
+    for line in data[line_end + 2:header_end].split(b"\r\n"):
+        name, separator, value = line.partition(b":")
+        name = bytes(name).lower()
+        if (
+            not separator or not _HTTP_FIELD.fullmatch(name)
+            or any(byte < 32 and byte != 9 or byte == 127 for byte in value)
+            or name in headers
+        ):
+            return None
+        headers[name] = bytes(value).strip(b" \t")
+    if (
+        headers.get(b"host") != host.encode("ascii")
+        or b"origin" in headers or b"transfer-encoding" in headers
+        or headers.get(b"content-length", b"0") != b"0"
+    ):
+        return None
+
+    if re.search(r"%(?![0-9a-fA-F]{2})", query):
+        return None
+    try:
+        pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=True, errors="strict")
+    except ValueError:
+        return None
+    fields = dict(pairs)
+    if len(fields) != len(pairs) or any(
+        not value.isascii() or any(ord(char) < 32 or ord(char) == 127 for char in value)
+        for value in fields.values()
+    ):
+        return None
+    if not hmac.compare_digest(fields.get("state", ""), expected_state):
+        return None
+    if set(fields) == {"state", "code"} and fields["code"].strip():
+        return _AuthorizationCode(fields["code"], expected_state)
+    if fields.get("error") and fields.keys() <= {"state", "error", "error_description", "error_uri"}:
+        return LoginError("OAuth provider declined authorization")
+    return None
+
+
+async def _fixed_callback(
+    listener: socket.socket, host: str, path: str, state: str
+) -> _AuthorizationCode:
+    loop = asyncio.get_running_loop()
+    for _ in range(_CALLBACK_ATTEMPTS):
+        try:
+            connection, peer = await loop.sock_accept(listener)
+        except OSError:
+            raise LoginListenerError("the fixed login callback listener could not accept a connection") from None
+        with connection:
+            connection.setblocking(False)
+            result = None
+            try:
+                async with asyncio.timeout(_HEADER_DEADLINE):
+                    if ipaddress.ip_address(peer[0]).is_loopback:
+                        result = await _fixed_request(connection, host, path, state)
+                    if result is not None:
+                        listener.close()
+                    status = b"200 OK" if isinstance(result, _AuthorizationCode) else b"400 Bad Request"
+                    await loop.sock_sendall(
+                        connection, b"HTTP/1.1 " + status + b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+            except (OSError, TimeoutError):
+                pass
+        if isinstance(result, LoginError):
+            raise result
+        if result is not None:
+            return result
+    raise LoginError("too many invalid OAuth callbacks")
+
+
+def _fixed_listener(provider: LoginProvider[TokenT]) -> socket.socket:
+    try:
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", provider.callback_port))
+            listener.listen(1)
+            listener.setblocking(False)
+        except BaseException:
+            listener.close()
+            raise
+    except OSError as exc:
+        if exc.errno == errno.EADDRINUSE:
+            raise LoginPortInUseError(provider.name, provider.callback_port) from None
+        raise LoginListenerError("the fixed login callback listener could not start") from None
+    return listener
+
+
+async def _fixed_login(
+    provider: LoginProvider[TokenT],
+    pkce: tuple[str, str, str],
+    announce: Callable[[str], None],
+    timeout_seconds: float,
+) -> TokenT:
+    verifier, challenge, state = pkce
+    host = provider.fixed_callback_host
+    assert host is not None
+    redirect = f"http://{host}:{provider.callback_port}{provider.callback_path}"
+    try:
+        with _fixed_listener(provider) as listener:
+            async with asyncio.timeout(min(timeout_seconds, 300)):
+                announce(provider.build_authorization_url(state, challenge, redirect))
+                result = await _fixed_callback(
+                    listener, f"{host}:{provider.callback_port}", provider.callback_path, state
+                )
+                async with httpx.AsyncClient(trust_env=False) as client:
+                    return await provider.exchange_authorization_code(
+                        client, result.code, result.state, verifier, redirect
+                    )
+    except TimeoutError:
+        raise LoginError("login timed out") from None
+
+
 async def run_login(
     provider: LoginProvider[TokenT],
     build_pkce: Callable[[], tuple[str, str, str]],
@@ -270,7 +434,35 @@ async def run_login(
 ) -> str | None:
     """Run one provider login and return its optional account handle."""
 
-    verifier, challenge, state = build_pkce()
+    def announce(url: str) -> None:
+        if on_authorization_url is not None:
+            on_authorization_url(url)
+        else:
+            print(
+                f"open this URL to log in with {provider.name}:\n{url}",
+                file=output or sys.stdout,
+                flush=True,
+            )
+
+    async def publish_tokens(tokens: TokenT, timeout: float | None) -> None:
+        async def publish() -> object:
+            return await _publish_credentials(provider, tokens, timeout, on_publication_commit)
+
+        if publication_owner is None:
+            await publish()
+        else:
+            await publication_owner(publish)
+
+    pkce = build_pkce()
+    if provider.fixed_callback_host is not None:
+        tokens = await _fixed_login(provider, pkce, announce, timeout_seconds)
+        timeout = publication_timeout_seconds
+        if timeout is None:
+            timeout = _PUBLICATION_DECISION_TIMEOUT_SECONDS
+        await publish_tokens(tokens, timeout)
+        return provider.token_handle(tokens)
+
+    verifier, challenge, state = pkce
     callback_ready = asyncio.Event()
     receiver = _CallbackReceiver(state, provider.callback_path, callback_ready.set)
     published = False
@@ -327,14 +519,7 @@ async def run_login(
     redirect_uri = f"http://localhost:{callback_port}{provider.callback_path}"
     try:
         authorization_url = provider.build_authorization_url(state, challenge, redirect_uri)
-        if on_authorization_url is not None:
-            on_authorization_url(authorization_url)
-        else:
-            print(
-                f"open this URL to log in with {provider.name}:\n{authorization_url}",
-                file=output or sys.stdout,
-                flush=True,
-            )
+        announce(authorization_url)
         try:
             await asyncio.wait_for(callback_ready.wait(), timeout_seconds)
         except asyncio.TimeoutError:
@@ -353,15 +538,7 @@ async def run_login(
                 verifier,
                 redirect_uri,
             )
-        async def publish() -> object:
-            return await _publish_credentials(
-                provider, tokens, publication_timeout_seconds, on_publication_commit,
-            )
-
-        if publication_owner is None:
-            await publish()
-        else:
-            await publication_owner(publish)
+        await publish_tokens(tokens, publication_timeout_seconds)
         published = True
         return provider.token_handle(tokens)
     finally:
@@ -375,6 +552,7 @@ async def run_login(
 
 __all__ = [
     "LoginError",
+    "LoginListenerError",
     "LoginPortInUseError",
     "LoginProvider",
     "LoginPublicationError",
