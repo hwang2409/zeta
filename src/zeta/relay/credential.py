@@ -13,8 +13,9 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .address import SLUG
+
 ID = re.compile(r"[0-9a-f]{32}")
-SLUG = re.compile(r"(?=.{1,32}$)[a-z0-9]+(?:-[a-z0-9]+)*")
 BEARER = re.compile(r"[!-~]+")
 _FILENAME = "relay.json"
 _NOFOLLOW = os.O_CLOEXEC | os.O_NOFOLLOW

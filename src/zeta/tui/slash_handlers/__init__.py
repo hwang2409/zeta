@@ -1136,6 +1136,16 @@ class SlashHandlerMixin:
             return f"project inbox unavailable: {exc}"
         return state
 
+    async def slash_relay_authority(self, args: str) -> str:
+        if self._viewed_session_path() != self.loop.store.session_dir:
+            return (
+                "relay authority requires a top-level project session"
+                if args.strip() else "relay authority: information"
+            )
+        if args.strip() and (self.active or self.pending_approvals):
+            return "relay authority unchanged: wait for the session to become idle"
+        return await self.loop.slash_relay_authority(args)
+
     def slash_theme(self, args: str) -> str:
         """Show, list, or switch the active TUI theme."""
 

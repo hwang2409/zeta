@@ -414,7 +414,7 @@ async def set_settings(client, request_id, params, controller):
     model_selection.validate(model, mode)
     await model_selection.apply_rpc(runtime, model, mode)
     return settings.settings(
-        runtime, telemetry=settings.telemetry(client),
+        runtime, include_relay_authority=False, telemetry=settings.telemetry(client),
         include_openai_metadata="openai_model_metadata" in client.features,
     )
 

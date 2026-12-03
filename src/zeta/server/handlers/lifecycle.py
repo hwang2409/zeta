@@ -902,6 +902,8 @@ async def status(
         "store": runtime.opened.store if runtime.opened is not None else None,
     }
     status.update(suffix)
+    if self.protocol_version != "1.0" and loop is not None and (relay := loop.relay_status()) is not None:
+        status["relay"] = relay
     if "session_park" in self.features:
         status["parked_sessions"] = self.server.parking.rows(self)
     if "telemetry_read_v1" in self.features:

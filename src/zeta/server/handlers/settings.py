@@ -33,10 +33,13 @@ def _metadata(model: str, metadata: OpenAIModelMetadata) -> dict:
 
 
 def settings(
-    runtime: ServerRuntime, *, include_plan_mode: bool = False, telemetry: dict | None = None,
+    runtime: ServerRuntime, *, include_plan_mode: bool = False,
+    include_relay_authority: bool = True, telemetry: dict | None = None,
     include_openai_metadata: bool = False,
 ) -> dict:
     result = {"model": runtime.model, "approval_mode": runtime.policy.default.value}
+    if include_relay_authority and runtime.opened is not None:
+        result["relay_authority"] = runtime.opened.metadata.relay_authority
     if telemetry is not None:
         result["telemetry"] = telemetry
     if include_plan_mode:
