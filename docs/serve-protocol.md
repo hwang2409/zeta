@@ -2150,7 +2150,8 @@ the committed message object with `role` and `content`.
 
 `delegate_acp` uses the same `tool_start`, `tool_output`, and `tool_end` events.
 It delegates one task to a configured external ACP Agent; it does not start a
-zeta child session. `tool_output.data` contains `source: "acp"`, the configured
+zeta child session. Only top-level sessions can call it; zeta child profiles
+do not expose it. `tool_output.data` contains `source: "acp"`, the configured
 name in `agent`, and `stream`: `stdout` for Agent message text or `stderr` for
 labelled progress. Output is advisory; the final result arrives in `tool_end`.
 After ordinary approval of the delegation, the Agent may request its own
