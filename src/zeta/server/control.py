@@ -332,11 +332,11 @@ class ServeControl:
             )
 
     @contextmanager
-    def reserve_session_swap(self) -> Iterator[None]:
-        if self.state_change_busy() or (
+    def reserve_session_swap(self, *, check_busy: bool = True) -> Iterator[None]:
+        if check_busy and (self.state_change_busy() or (
             self._turn_handoff_task is not None
             and not self._turn_handoff_task.done()
-        ):
+        )):
             raise ProtocolError(
                 ErrorDescriptor.OPERATION_BUSY, "a turn is already running"
             )
@@ -551,10 +551,13 @@ class ServeControl:
         async def disconnect() -> None:
             if clear_task is not None:
                 await asyncio.shield(clear_task)
-            await self._terminate_pending_approvals(suppress_write_errors=True)
-            await self._disconnect_turn()
+            await self._disconnect_controller_work()
 
         return disconnect()
+
+    async def _disconnect_controller_work(self) -> None:
+        await self._terminate_pending_approvals(suppress_write_errors=True)
+        await self._disconnect_turn()
 
     def _grace_protected(
         self, wake: asyncio.Task[None] | None = None
@@ -630,7 +633,13 @@ class ServeControl:
             await asyncio.gather(task, return_exceptions=True)
             self._grace_task = None
         self._end_grace_deadline()
-        await self.controller_released()
+        release = self._controller_release_task
+        if (not self._controller_attached and release is not None and release.done()
+                and not release.cancelled() and release.exception() is None):
+            # Grace or a later background wake can still have work to terminate.
+            await self._disconnect_controller_work()
+        else:
+            await self.controller_released()
         await self._finish_turn_handoff()
 
     async def _finish_turn_handoff(self) -> None:

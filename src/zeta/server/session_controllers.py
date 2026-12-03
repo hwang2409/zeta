@@ -39,14 +39,28 @@ class HelloAdmission:
 
 
 @dataclass(frozen=True, slots=True)
+class ResidentReleasePolicy:
+    reconnect: bool = False
+    keep_turn: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _Presence:
+    record: SessionController
+    connection: object
+    generation: int
+    kind: Literal["owner", "acquisition", "interaction"]
+
+
+@dataclass(frozen=True, slots=True)
 class SessionAcquisition:
     connection: Any
     session_id: str
-    generation: int
     previous: SessionController | None
     target: SessionController
     created: bool
     previous_index: SessionController | None
+    presence: _Presence
 
 
 @dataclass(slots=True, eq=False)
@@ -78,7 +92,9 @@ class SessionController:
     parked_by: object | None = None
     parked_scoped: bool = False
     parked_last_sent: dict[str, object] | None = None
-    deferred_owner_release: tuple[bool, bool] | None = None
+    presence: dict[int, _Presence] = field(default_factory=dict)
+    resident_release_policy: ResidentReleasePolicy = field(default_factory=ResidentReleasePolicy)
+    final_release: asyncio.Future[None] | None = None
 
     @property
     def runtime(self) -> ServerRuntime:
@@ -191,12 +207,12 @@ class SessionControllers:
         # Unbound multi requests share an unopened record, never the legacy default.
         self._sessionless = self._attached
         self._parked: dict[str, SessionController] = {}
-        # These maps are the sole semantic ownership state.  A reservation is
+        # Lifecycle routing indexes. A reservation is
         # installed before any target runtime operation can await.
         self._by_connection: dict[Any, SessionController] = {}
         self._by_session: dict[str, SessionAcquisition | SessionController] = {}
         self._session_generations = itertools.count(1)
-        self._interactions: dict[object, tuple[int, SessionController]] = {}
+        self._interactions: dict[object, _Presence] = {}
         # hello admission is semantic state.  The generation makes rollback
         # safe when a failed connection races a later hello.
         self._controller_mode: Literal["empty", "legacy", "multi"] = "empty"
@@ -322,18 +338,24 @@ class SessionControllers:
             self._multi_graces.get(record),
         )
 
-    def begin_controller_release(
-        self, connection: object, *, reconnect: bool, keep_turn: bool
-    ) -> asyncio.Task[None]:
-        """Start all per-record releases before the physical slot is freed."""
+    def begin_controller_release(self, connection: object) -> asyncio.Task[None]:
+        """Consume committed ownership before freeing the physical slot."""
+        charged = self.records_charged_to(connection)
+        self._by_connection.pop(connection, None)
         releases: list[asyncio.Future[None]] = []
-        for record in self.records_charged_to(connection):
+        for record in charged:
             if record.closing:
                 continue
-            if not self._frozen and self._has_participants(record):
-                record.deferred_owner_release = (reconnect, keep_turn)
-                continue
-            releases.append(self._release_multi_record(record, reconnect, keep_turn))
+            owner = self._resident_owner(record)
+            if owner is not None and owner.connection is connection:
+                release = self._finish_presence(owner)
+            elif not record.presence and record.final_release is None:
+                # Unopened hello/setup pairs have no committed resident owner.
+                release = self._release_multi_record(record, ResidentReleasePolicy())
+            else:
+                release = None
+            if release is not None:
+                releases.append(release)
 
         async def settle() -> None:
             await asyncio.gather(*releases, return_exceptions=True)
@@ -343,17 +365,17 @@ class SessionControllers:
         return asyncio.create_task(settle())
 
     def _release_multi_record(
-        self, record: SessionController, reconnect: bool, keep_turn: bool
+        self, record: SessionController, policy: ResidentReleasePolicy
     ) -> asyncio.Future[None]:
         try:
             release = record.control.begin_controller_release(
-                reconnect=reconnect and not self._frozen, keep_turn=keep_turn,
+                reconnect=policy.reconnect, keep_turn=policy.keep_turn,
                 preserve_grace=True,
             )
         except BaseException as exc:  # noqa: BLE001 - settle the other records too
             release = asyncio.get_running_loop().create_future()
             release.set_exception(exc)
-        if not self._frozen and record.runtime.opened is not None:
+        if not self._frozen and not record.closing and record.runtime.opened is not None:
             self._watch_multi_grace(record, release)
         return release
 
@@ -392,7 +414,7 @@ class SessionControllers:
     def _expire_multi_grace(
         self, record: SessionController, grace: _MultiGrace, work: asyncio.Future[None]
     ) -> None:
-        if (work.cancelled() or self._frozen or record.closing
+        if (work.cancelled() or self._frozen or record.closing or record.presence
                 or self._multi_graces.get(record) is not grace):
             return
         self.retire(record)
@@ -468,7 +490,6 @@ class SessionControllers:
         self._require_open()
         if session_id is not None:
             acquisition = self.reserve_existing(connection, session_id)
-            self._hello_records[connection] = acquisition.target
             return self._use(acquisition.target, acquisition, setup=True)
         record = self._request_record(connection)
         if self._controller_mode == "multi" and connection not in self._by_connection:
@@ -497,10 +518,9 @@ class SessionControllers:
         if (
             record is None or index is not record or record.closing or record.runtime.opened is None
             or record.runtime.session_id != session_id or record in self._multi_graces
-            or record.parked_scoped or record.deferred_owner_release is not None
+            or record.parked_scoped or record.parked_by is not None
             or record.control._session_swap_active
-            or not any(owner is record and client in self._controller_members
-                       for client, owner in self._by_connection.items())
+            or self._resident_owner(record) is None
         ):
             raise ProtocolError(ErrorDescriptor.SESSION_MISMATCH, "session is not live with a resident owner")
         connections = connection.connections
@@ -514,36 +534,70 @@ class SessionControllers:
         except BaseException:
             use.release()
             raise
-        self._interactions[connection] = (generation, record)
+        claim = _Presence(record, connection, generation, "interaction")
+        record.presence[generation] = claim
+        self._interactions[connection] = claim
         return use, pending
+
+    def interaction_connections(self) -> tuple[object, ...]:
+        return tuple(self._interactions)
 
     def interaction_use(self, connection: object) -> SessionUse | None:
         claim = self._interactions.get(connection)
         if claim is None:
             return None
         self._require_open()
-        _, record = claim
+        record = claim.record
         if record.closing:
             raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "session is not active")
         return self._use(record)
 
     def complete_interaction_generation(self, connection: object, generation: int) -> None:
         claim = self._interactions.get(connection)
-        if claim is not None and claim[0] == generation:
-            self._finish_presence(connection, claim[1])
+        if claim is not None and claim.generation == generation:
+            release = self._finish_presence(claim)
+            if release is not None:
+                release.add_done_callback(lambda done: _report_close(done, claim.record.runtime.session_id))
 
-    def _finish_presence(self, connection: object, record: SessionController) -> None:
-        del self._interactions[connection]
-        policy = record.deferred_owner_release
-        if policy is None or self._has_participants(record):
-            return
-        record.deferred_owner_release = None
-        if not record.closing and not self._frozen:
-            release = self._release_multi_record(record, *policy)
-            release.add_done_callback(lambda done: _report_close(done, record.runtime.session_id))
+    def _finish_presence(
+        self, claim: _Presence, *, replacement: _Presence | None = None,
+        committed_policy: ResidentReleasePolicy | None = None,
+    ) -> asyncio.Future[None] | None:
+        record = claim.record
+        if record.presence.get(claim.generation) is not claim:
+            return None
+        del record.presence[claim.generation]
+        if claim.kind == "interaction":
+            del self._interactions[claim.connection]
+        if replacement is not None:
+            record.presence[replacement.generation] = replacement
+        if committed_policy is not None:
+            record.resident_release_policy = committed_policy
+            record.final_release = None
+        if record.presence:
+            return None
+        # An ordinary grace reclaim can return a physically reattached control
+        # to the same zero-presence epoch. If setup never attached, reuse grace.
+        if record.final_release is not None and not record.control._controller_attached:
+            grace = self._multi_graces.get(record)
+            if grace is not None:
+                work = grace.idle_deadline or record.control.reconnect_grace_task or grace.release
+                if work.done():
+                    self._expire_multi_grace(record, grace, work)
+            return None
+        record.final_release = asyncio.get_running_loop().create_future()
+        policy = ResidentReleasePolicy() if self._frozen or record.closing else record.resident_release_policy
+        release = self._release_multi_record(record, policy)
+        record.final_release = release
+        return release
 
-    def _has_participants(self, record: SessionController) -> bool:
-        return any(target is record for _, target in self._interactions.values())
+    @staticmethod
+    def _resident_owner(record: SessionController) -> _Presence | None:
+        return next((claim for claim in record.presence.values() if claim.kind == "owner"), None)
+
+    @staticmethod
+    def _lifecycle_fenced(record: SessionController) -> bool:
+        return any(claim.kind != "owner" for claim in record.presence.values())
 
     @staticmethod
     def _interaction_busy() -> ProtocolError:
@@ -554,8 +608,8 @@ class SessionControllers:
         if connection in self._interactions:
             raise self._interaction_busy()
 
-    def require_no_participants(self, record: SessionController) -> None:
-        if self._has_participants(record):
+    def require_lifecycle_idle(self, record: SessionController) -> None:
+        if self._lifecycle_fenced(record):
             raise self._interaction_busy()
 
     def observer_view(self, connection: Any) -> SessionUse:
@@ -641,8 +695,10 @@ class SessionControllers:
     def acquisition_target(
         self, connection: object, session_id: str, *, reconnect: bool,
     ) -> SessionController | None:
-        """Find a resident target, refusing another controller's charge before setup."""
+        """Find a resident target, refusing an existing reservation before lifecycle fences."""
         self._require_open()
+        if isinstance(self._by_session.get(session_id), SessionAcquisition):
+            raise self._controlled(session_id)
         record = self.resident(session_id)
         if record is not None:
             self._require_acquirable(connection, record, session_id, reconnect=reconnect)
@@ -652,8 +708,8 @@ class SessionControllers:
         self, connection: object, record: SessionController, session_id: str, *, reconnect: bool,
     ) -> None:
         owner = self.owner_of(record)
-        if record.deferred_owner_release is not None:
-            raise self._controlled(session_id)
+        if self._lifecycle_fenced(record) and (not reconnect or owner is connection):
+            raise self._interaction_busy()
         if isinstance(owner, _MultiGrace):
             if not reconnect:
                 raise self._controlled(session_id)
@@ -675,17 +731,25 @@ class SessionControllers:
         """Reserve a session synchronously, before any target setup can await."""
         resident = self.acquisition_target(connection, session_id, reconnect=candidate is None)
         existing = self._by_session.get(session_id)
-        if isinstance(existing, SessionAcquisition):
-            raise self._controlled(session_id)
+        assert not isinstance(existing, SessionAcquisition)
         target = candidate if candidate is not None else resident
         if target is None or target.closing:
             raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "session is not active")
         previous = self._by_connection.get(connection)
+        generation = next(self._session_generations)
+        claim = _Presence(target, connection, generation, "acquisition")
         acquisition = SessionAcquisition(
-            connection, session_id, next(self._session_generations), previous,
-            target, target is not resident and target is not previous, existing,
+            connection, session_id, previous, target,
+            candidate is not None and target is not previous, existing, claim,
         )
+        target.setup_by = None
         self._by_session[session_id] = acquisition
+        owner = self._resident_owner(target)
+        if target.parked_scoped and owner is not None:
+            # A failed takeover of one's own parked pair closes that pair.
+            self._finish_presence(owner, replacement=claim)
+        else:
+            target.presence[generation] = claim
         return acquisition
 
     def use_acquisition(self, acquisition: SessionAcquisition) -> SessionUse:
@@ -695,32 +759,48 @@ class SessionControllers:
             raise RuntimeError("session acquisition is no longer current")
         return self._use(acquisition.target, setup=True)
 
-    def commit_session(self, acquisition: SessionAcquisition) -> SessionUse:
+    def commit_session(
+        self, acquisition: SessionAcquisition, policy: ResidentReleasePolicy,
+    ) -> SessionUse:
         self._require_open()
         if self._by_session.get(acquisition.session_id) is not acquisition or acquisition.target.closing:
             raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "session is not active")
-        self._by_session[acquisition.session_id] = acquisition.target
-        self._by_connection[acquisition.connection] = acquisition.target
+        target = acquisition.target
+        self._by_session[acquisition.session_id] = target
+        self._by_connection[acquisition.connection] = target
+        owner = self._resident_owner(target)
+        if owner is None:
+            owner = _Presence(target, acquisition.connection, next(self._session_generations), "owner")
+        assert owner.connection is acquisition.connection
+        self._finish_presence(acquisition.presence, replacement=owner, committed_policy=policy)
         if acquisition.target is self._attached:
             # Once multi owns this record, its release may retire it.
             self._attached = self._sessionless
-        acquisition.target.setup_by = None
         self._clear_grace(acquisition.target)
         self._hello_records.pop(acquisition.connection, None)
         if acquisition.target.runtime.opened is not None:
             self.unpark(acquisition.target)
         return self._use(acquisition.target)
 
-    def abort_session(self, acquisition: SessionAcquisition) -> asyncio.Task[None] | None:
+    def abort_session(self, acquisition: SessionAcquisition) -> asyncio.Future[None] | None:
         if self._by_session.get(acquisition.session_id) is not acquisition:
             return None
         if acquisition.previous_index is None:
             del self._by_session[acquisition.session_id]
         else:
             self._by_session[acquisition.session_id] = acquisition.previous_index
-        if acquisition.created and self._records.get(acquisition.target.control) is acquisition.target:
-            return self.retire(acquisition.target)
-        return None
+        target = acquisition.target
+        retire = acquisition.created or (
+            target.parked_scoped and target.parked_by is acquisition.connection
+            and target.final_release is None
+        )
+        if retire and not self._frozen:
+            target.closing = True
+        release = self._finish_presence(acquisition.presence)
+        if retire and not self._frozen:
+            close = self.retire(target)
+            return close if acquisition.created else release
+        return release
 
     def has_open_session(self) -> bool:
         return self._retention_eligible
@@ -772,6 +852,7 @@ class SessionControllers:
         """Hold parked room for ``record``, which this swap parks; ``target``,
         the session the swap attaches, leaves the parked list."""
         self._require_open()
+        self.require_lifecycle_idle(record)
         assert record.parked_by is None
         self._require_parked_room([
             held.closing_session_id if held.closing_session_id is not None else held.runtime.session_id
@@ -793,6 +874,7 @@ class SessionControllers:
 
     def park(self, record: SessionController, connection: object | None = None) -> SessionController:
         self._require_open()
+        self.require_lifecycle_idle(record)
         assert not record.closing
         record.parked_by = connection
         record.parked_scoped = self._controller_mode == "multi"
@@ -813,8 +895,9 @@ class SessionControllers:
     def parked_controls(self) -> tuple[ServeControl, ...]:
         return tuple(record.control for record in self._parked.values())
 
-    def parked_in_grace(self, control: ServeControl) -> bool:
-        return self._records.get(control) in self._multi_graces
+    def parked_can_retire(self, control: ServeControl) -> bool:
+        record = self._records[control]
+        return record not in self._multi_graces and not self._lifecycle_fenced(record)
 
     def parked_record(self, session_id: str) -> SessionController | None:
         return self._parked.get(session_id)
@@ -862,8 +945,12 @@ class SessionControllers:
         if record.close_task is not None:
             return record.close_task
         assert self._records.get(record.control) is record, "retire of a foreign record"
+        if not self._frozen:
+            self.require_lifecycle_idle(record)
         runtime = record.runtime
         record.closing = True
+        if (owner := self._resident_owner(record)) is not None:
+            self._finish_presence(owner)
         self._snapshot_retention_eligibility()
         record.closing_session_id = runtime.session_id if runtime.opened is not None else None
         self._parked = {key: item for key, item in self._parked.items() if item is not record}
@@ -890,8 +977,10 @@ class SessionControllers:
                 await self._record_drain.wait()
             await self._drained(record)
             grace = self._multi_graces.get(record)
-            if grace is not None:
-                await asyncio.wait((grace.release,))
+            release = record.final_release
+            if release is not None:
+                await attempt(asyncio.shield(release))
+            assert not record.presence, "retiring record still has semantic presence"
             await attempt(control.close())
             # Unbounded: an approval publisher finishes a durable history write; abandoning it leaves an admitted task after close.
             await attempt(record.retire_publishers())
@@ -916,7 +1005,7 @@ class SessionControllers:
             record.parked_by = None
             record.setup_by = None
             for session_id, owner in tuple(self._by_session.items()):
-                if owner is record or isinstance(owner, SessionAcquisition) and owner.target is record:
+                if owner is record:
                     del self._by_session[session_id]
             for connection, owner in tuple(self._by_connection.items()):
                 if owner is record:

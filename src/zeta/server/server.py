@@ -69,6 +69,7 @@ from .protocol import (
 from .runtime import BackendFactory, ServerRuntime
 from .session_controllers import (
     HelloAdmission,
+    ResidentReleasePolicy,
     SessionController,
     SessionControllers,
     SessionUse,
@@ -645,6 +646,10 @@ class ZetaServer:
         await drain(handlers)
         await drain(releases)
         await attempt(self.account_operations.drain())
+        if registry is not None:
+            for client in self.controllers.interaction_connections():
+                await attempt(registry.flush(client))
+                registry.invalidate_replay_connection(client)
 
         # The record owner waits for setup and transferred read completions.
         await attempt(self.controllers.close(records, approval_settlement_timeout))
@@ -1111,6 +1116,13 @@ class _Client:
             self._read_buffer.extend(chunk[newline + 1 :])
             return prefix + b"\n"
 
+    @property
+    def resident_release_policy(self) -> ResidentReleasePolicy:
+        return ResidentReleasePolicy(
+            reconnect="approval_reconnect" in self.features,
+            keep_turn="turn_reconnect" in self.features,
+        )
+
     def _begin_controller_release(self) -> asyncio.Future[object] | None:
         if self._controller_release is not None:
             return self._controller_release
@@ -1119,13 +1131,11 @@ class _Client:
             and self._hello_admission is not None
             and self.connections.is_controller(self)
         ):
-            reconnect = "approval_reconnect" in self.features and not self.connections.frozen
-            keep_turn = "turn_reconnect" in self.features
             if self.server.controllers.controller_mode == "multi":
-                self._controller_release = self.server.controllers.begin_controller_release(
-                    self, reconnect=reconnect, keep_turn=keep_turn
-                )
+                self._controller_release = self.server.controllers.begin_controller_release(self)
             else:
+                reconnect = "approval_reconnect" in self.features and not self.connections.frozen
+                keep_turn = "turn_reconnect" in self.features
                 self._controller_release = asyncio.gather(*(
                     control.begin_controller_release(
                         reconnect=reconnect, keep_turn=keep_turn
@@ -1238,7 +1248,8 @@ class _Client:
                     acquisition = controller.acquisition
                     if multi:
                         self._claim_hello_role(hello)
-                    await self._setup_controller_hello(params, deadline, controller)
+                    with controller.control.hold_wake_start():
+                        await self._setup_controller_hello(params, deadline, controller)
             elif "mcp_bindings" in params:
                 raise ProtocolError(
                     ErrorDescriptor.INVALID_PARAMS,
@@ -1247,14 +1258,16 @@ class _Client:
             if admission is not None:
                 self.server.controllers.commit_hello(admission)
             if acquisition is not None:
-                self.server.controllers.commit_session(acquisition).release()
+                self.server.controllers.commit_session(acquisition, self.resident_release_policy).release()
             self.handshaken = True
         except BaseException:
-            if acquisition is not None:
-                closed = self.server.controllers.abort_session(acquisition)
-                if closed is not None:
-                    await asyncio.shield(closed)
-            await self._rollback_hello(admission)
+            try:
+                if acquisition is not None:
+                    released = self.server.controllers.abort_session(acquisition)
+                    if released is not None:
+                        await asyncio.shield(released)
+            finally:
+                await self._rollback_hello(admission)
             raise
         return True, result
 
