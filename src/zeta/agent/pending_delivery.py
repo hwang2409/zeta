@@ -798,6 +798,24 @@ class StepDeliveryFlow:
             "notification" in self._edges and not self._low_capacity_notifications
         )
 
+    def wake_turn_cause(self) -> list[dict[str, Any]]:
+        """Snapshot the coalesced wake at admission, before turn setup can yield."""
+        cause: list[dict[str, Any]] = []
+        if self.has_prompt_edge and self.store.delivery_fold.active_prompts:
+            cause.append({
+                "kind": "pending_prompt",
+                "prompt_id": next(iter(self.store.delivery_fold.active_prompts)),
+            })
+        if "notification" in self._edges and not self._low_capacity_notifications:
+            for entry in self.store.agent_notifications():
+                kind = entry.data.get("kind", "agent_completion")
+                item = {"kind": kind, "notification_id": entry.id}
+                if kind == "project_inbox":
+                    messages = entry.data.get("message_senders")
+                    item["messages"] = messages
+                cause.append(item)
+        return cause
+
     @property
     def active_notification_ids(self) -> frozenset[str]:
         return frozenset(self._active.notification_ids) if self._active else frozenset()
