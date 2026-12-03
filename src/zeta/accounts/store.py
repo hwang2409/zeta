@@ -1038,7 +1038,7 @@ class AccountCredentials:
                 stack, home_fd = await run_owned_thread_call(
                     acquire, lambda result: result[0].close(), close_is_thread_safe=True,
                 )
-            except AccountError as exc:
+            except AccountLockBusyError as exc:
                 remaining = deadline - loop.time()
                 if remaining <= 0:
                     raise AccountCredentialLockTimeoutError(self.account) from exc

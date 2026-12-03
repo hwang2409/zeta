@@ -4220,7 +4220,7 @@ async def test_cleanup_failure_keeps_primary_outcome_and_is_diagnostic(
     )
     diagnostics_path = tmp_path / "diagnostics.jsonl"
     if scope == "client":
-        monkeypatch.setattr(codex_module.httpx, "AsyncClient", lambda timeout=None: client)
+        monkeypatch.setattr(codex_module.httpx, "AsyncClient", lambda timeout=None, *, trust_env=True: client)
         backend = CodexBackend(
             token_store=store_for(tmp_path / "codex.json"),
             diagnostics_path=diagnostics_path,
@@ -4279,7 +4279,7 @@ async def test_cleanup_control_exception_matrix(
     client_cleanup = cleanup_error if scope == "client" else None
     client = _CleanupClient(events, stream_cleanup, client_cleanup)
     if scope == "client":
-        monkeypatch.setattr(codex_module.httpx, "AsyncClient", lambda timeout=None: client)
+        monkeypatch.setattr(codex_module.httpx, "AsyncClient", lambda timeout=None, *, trust_env=True: client)
         backend = CodexBackend(token_store=store_for(tmp_path / "codex.json"))
     else:
         backend = CodexBackend(
