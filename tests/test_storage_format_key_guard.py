@@ -60,6 +60,8 @@ _KEY_SET_CHECK_ALLOWLIST: tuple[tuple[str, str, str], ...] = (
     ("zeta.server.resource_protocol", "require_params", "rpc params"),
 
     ("zeta.server.session_replay.__init__", "join_history_and_subscribe", "rpc params"),
+    ("zeta.subscription_proxy.anthropic", "_object", "rpc params"),
+    ("zeta.subscription_proxy.anthropic", "project", "model output"),
     ("zeta.telemetry.receiver.reader", "_only", "rpc params"),
     ("zeta.tools.code._guest", "frame", "in-memory value"),
     ("zeta.tools._validation", "_validate_schema", "tool arguments"),

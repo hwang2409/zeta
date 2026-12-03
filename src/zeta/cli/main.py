@@ -311,6 +311,9 @@ def build_parser() -> argparse.ArgumentParser:
     bridge_parser.set_defaults(_hidden=True)
     bridge_parser.add_argument("bridge_action", choices=("list", "attach"))
     bridge_parser.add_argument("descriptor", nargs="?")
+    proxy = commands.add_parser("subscription-proxy", help="run the local Claude Messages proxy")
+    proxy.add_argument("--port", type=int, default=0, metavar="PORT")
+
     login_parser = commands.add_parser("login", help="log in to an OAuth provider")
     login_parser.add_argument(
         "provider",
@@ -1123,6 +1126,10 @@ def _main(argv: list[str] | None = None) -> int:
             session_id=args.descriptor,
             list_mode=args.bridge_action == "list",
         )
+    if args.command == "subscription-proxy":
+        from ..subscription_proxy.runtime import run_foreground
+
+        return asyncio.run(run_foreground(args.port))
     if args.command == "login":
         return _handle_login(args)
     if args.command == "accounts":

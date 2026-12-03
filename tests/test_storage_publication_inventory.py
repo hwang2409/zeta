@@ -96,6 +96,7 @@ _RAW_DELETION = {
     ("accounts/store.py", "_unlink_legacy_file", "unlink"),
     ("remote/descriptor.py", "remove", "unlink"),
     ("remote/descriptor.py", "_unlink_if_owned", "unlink"),
+    ("subscription_proxy/runtime.py", "_remove_descriptor", "unlink"),
     # Removes only the unpublished temporary secret.
     ("relay/credential.py", "_publish", "unlink"),
     ("core/checkpoints/workspace.py", "_current_tree_sha", "unlink"),

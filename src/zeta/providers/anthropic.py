@@ -17,6 +17,7 @@ from urllib.parse import urlencode
 
 import httpx
 
+from ..accounts.store import AccountCredentials
 from ..oauth import OAuthTokens, _display_metadata, error_body_excerpt
 from .anthropic_payload import (
     ANTHROPIC_MAX_BASE64_CHARACTERS,
@@ -493,6 +494,7 @@ class AnthropicBackend(CompletionBackend):
         stall_seconds: float = TRANSPORT_IDLE_SECONDS,
         stall_retries: int = MAX_STALL_RETRIES,
         oauth_compat_setting: bool = False,
+        registered_account_only: bool = False,
     ) -> None:
         default_max_tokens, default_thinking_budget = model_output_limits(model)
         if max_tokens is None:
@@ -511,10 +513,13 @@ class AnthropicBackend(CompletionBackend):
 
             token_store = credential_store("claude")
             assert token_store is not None
+        if registered_account_only and not isinstance(token_store, AccountCredentials):
+            raise ValueError("registered account credentials required")
+        self._registered_account_only = registered_account_only
         self.token_store = token_store
         self.client = client
-        self._lease = HTTPClientLease(client)
-        self.diagnostics_path = (
+        self._lease = HTTPClientLease(client, trust_env=not registered_account_only)
+        self.diagnostics_path = None if registered_account_only else (
             Path(diagnostics_path)
             if diagnostics_path is not None
             else _default_diagnostics_path(self.token_store)
@@ -576,7 +581,13 @@ class AnthropicBackend(CompletionBackend):
         )
 
     async def _refresh_token(self) -> str:
-        return await self._lease.refresh(self.token_store.refresh_token)
+        store = self.token_store
+        refresh = (
+            store.refresh_existing_token
+            if self._registered_account_only and isinstance(store, AccountCredentials)
+            else store.refresh_token
+        )
+        return await self._lease.refresh(refresh)
 
     async def _complete_once(
         self,
@@ -611,10 +622,13 @@ class AnthropicBackend(CompletionBackend):
         primary_exception: BaseException | None = None
         try:
             if token is None:
-                if probe:
-                    token = await self.token_store.access_token(client)
-                else:
-                    token = await self._lease.turn_token(self.token_store.access_token)
+                store = self.token_store
+                access = (
+                    store.access_existing_token
+                    if self._registered_account_only and isinstance(store, AccountCredentials)
+                    else store.access_token
+                )
+                token = await access(client) if probe else await self._lease.turn_token(access)
             payload = {
                 "model": self.model, "messages": [{"role": "user", "content": "x"}],
                 "max_tokens": 1, "stream": True,
@@ -624,8 +638,9 @@ class AnthropicBackend(CompletionBackend):
                 model=self.model,
                 max_tokens=self.max_tokens,
                 thinking_budget=self.thinking_budget,
+                session_shaping=not self._registered_account_only,
             )
-            oauth_compat = _oauth_compat_enabled(
+            oauth_compat = not self._registered_account_only and _oauth_compat_enabled(
                 self.token_store, setting_enabled=self.oauth_compat_setting
             )
             if oauth_compat:
@@ -706,6 +721,8 @@ class AnthropicBackend(CompletionBackend):
                 raise primary_exception
 
     def _record_retry_exhausted(self, error: RuntimeError, retries: int) -> None:
+        if self.diagnostics_path is None:
+            return
         StreamDiagnostics.record_retry_exhausted(
             self.diagnostics_path,
             error,
@@ -727,6 +744,7 @@ async def _decode_response(
     stopped_blocks: set[int] = set()
     usage: dict[str, Any] = {}
     stop_reason: str | None = None
+    has_stop_sequence = False
     finished = False
     progress = StreamProgressDiagnostics()
     message_state = "not-started"
@@ -767,18 +785,16 @@ async def _decode_response(
                 closed_blocks=closed_block_count,
                 stop_reason=stop_reason,
             )
-        return StreamEvent(
-            translated.type,
-            message=translated.message,
-            data={
-                **translated.data,
-                "usage": normalize_usage(usage),
-                "stop_reason": stop_reason,
-            },
-        )
+        return with_message_facts(translated)
+
+    def with_message_facts(event: StreamEvent) -> StreamEvent:
+        data = {**event.data, "usage": normalize_usage(usage), "stop_reason": stop_reason}
+        if has_stop_sequence:
+            data["has_stop_sequence"] = True
+        return StreamEvent(event.type, message=event.message, data=data)
 
     def process_record(record: tuple[str, dict[str, Any]]) -> StreamEvent | None:
-        nonlocal message_state, stop_reason
+        nonlocal message_state, stop_reason, has_stop_sequence
         event, payload = record
         event_type = payload.get("type", event)
         truncation_counts = None
@@ -817,6 +833,7 @@ async def _decode_response(
             if not isinstance(delta, Mapping):
                 raise AnthropicStreamError("Anthropic message delta is invalid")
             stop_reason = delta.get("stop_reason")
+            has_stop_sequence |= delta.get("stop_sequence") is not None
         if (
             translated is not None
             and translated.type is StreamEventType.MESSAGE_END
@@ -869,15 +886,7 @@ async def _decode_response(
             if translated is None:
                 continue
             if translated.type is StreamEventType.MESSAGE_END:
-                translated = StreamEvent(
-                    translated.type,
-                    message=translated.message,
-                    data={
-                        **translated.data,
-                        "usage": normalize_usage(usage),
-                        "stop_reason": stop_reason,
-                    },
-                )
+                translated = with_message_facts(translated)
                 finished = True
             yield translated
             if provider_error is not None:
@@ -899,15 +908,7 @@ async def _decode_response(
         translated, provider_error = process_provider_error(record)
         if translated is not None:
             if translated.type is StreamEventType.MESSAGE_END:
-                translated = StreamEvent(
-                    translated.type,
-                    message=translated.message,
-                    data={
-                        **translated.data,
-                        "usage": normalize_usage(usage),
-                        "stop_reason": stop_reason,
-                    },
-                )
+                translated = with_message_facts(translated)
                 yield translated
                 if provider_error is not None:
                     raise provider_error
@@ -1260,6 +1261,7 @@ def build_messages_payload(
     model: str,
     max_tokens: int,
     thinking_budget: int = DEFAULT_THINKING_BUDGET,
+    session_shaping: bool = True,
 ) -> dict[str, Any]:
     try:
         return _build_messages_payload(
@@ -1268,6 +1270,7 @@ def build_messages_payload(
             model=model,
             max_tokens=max_tokens,
             thinking_budget=thinking_budget,
+            session_shaping=session_shaping,
         )
     except ValueError as exc:
         raise AnthropicHTTPError(str(exc)) from exc
@@ -1280,6 +1283,7 @@ def build_request_payload(
     model: str,
     max_tokens: int,
     thinking_budget: int = DEFAULT_THINKING_BUDGET,
+    session_shaping: bool = True,
 ) -> dict[str, Any]:
     payload = build_messages_payload(
         messages,
@@ -1287,7 +1291,10 @@ def build_request_payload(
         model=model,
         max_tokens=max_tokens,
         thinking_budget=thinking_budget,
+        session_shaping=session_shaping,
     )
+    if not session_shaping:
+        return payload
     # ponytail: four cache slots are reserved for tools, system, and two turn boundaries.
     identity = {
         "type": "text",

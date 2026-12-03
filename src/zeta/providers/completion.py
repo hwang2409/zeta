@@ -1035,6 +1035,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             limit = plan.subscription_limit
             data: dict[str, Any] = {
                 "kind": "provider_rate_limit_hold",
+                "status_code": getattr(error, "status_code", None),
                 "limit": "rate" if limit is None else "subscription",
                 "delay": plan.delay,
                 "retry_after": plan.retry_after,
