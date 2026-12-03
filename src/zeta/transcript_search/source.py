@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -57,43 +56,48 @@ class _ReadResult:
 
 
 def _bounded_text(value: str, max_chars: int) -> str:
-    clean = re.sub(r"\s+", " ", value).strip()
+    clean = " ".join(value.split())
     return clean if len(clean) <= max_chars else clean[: max_chars - 1] + "…"
+
+
+def _is_mapping(value: Any) -> bool:
+    return type(value) is dict or isinstance(value, Mapping)
 
 
 def _project_entry(entry: ConversationEntry) -> dict[str, Any]:
     """Retain only sanitized evidence and branch fields needed for later rendering."""
 
     data: dict[str, Any] = {}
+    entry_data = entry.data
     for key in ("created_at", "timestamp"):
-        value = entry.data.get(key)
-        if isinstance(value, str):
+        value = entry_data.get(key)
+        if type(value) is str or isinstance(value, str):
             data[key] = redact_secrets(value)
     if entry.type == "message":
-        message = entry.data.get("message")
-        if isinstance(message, Mapping):
+        message = entry_data.get("message")
+        if _is_mapping(message):
             projected = _project_message(message)
             if projected is not None:
                 data["message"] = projected
-    elif entry.type == "notification" and entry.data.get("kind") == "agent_completion":
+    elif entry.type == "notification" and entry_data.get("kind") == "agent_completion":
         data.update(
             {
                 "kind": "agent_completion",
                 "description": redact_secrets(
-                    str(entry.data.get("description") or "child agent")
+                    str(entry_data.get("description") or "child agent")
                 ),
-                "status": redact_secrets(str(entry.data.get("status") or "unknown")),
-                "text": redact_secrets(str(entry.data.get("text") or "")),
+                "status": redact_secrets(str(entry_data.get("status") or "unknown")),
+                "text": redact_secrets(str(entry_data.get("text") or "")),
             }
         )
-    return ConversationEntry(
-        seq=entry.seq,
-        id=entry.id,
-        parent_id=entry.parent_id,
-        lane=entry.lane,
-        type=entry.type,
-        data=data,
-    ).to_dict()
+    return {
+        "seq": entry.seq,
+        "id": entry.id,
+        "parent_id": entry.parent_id,
+        "lane": entry.lane,
+        "type": entry.type,
+        "data": data,
+    }
 
 
 def _project_message(message: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -101,23 +105,28 @@ def _project_message(message: Mapping[str, Any]) -> dict[str, Any] | None:
     if not isinstance(role, str):
         return None
     metadata = message.get("metadata")
-    projected_metadata = {
-        key: value
-        for key in (MESSAGE_ORIGIN_METADATA, "response_state", "turn_failed")
-        if isinstance(metadata, Mapping)
-        and isinstance((value := metadata.get(key)), (str, bool))
-    }
+    if _is_mapping(metadata):
+        projected_metadata = {
+            key: value
+            for key in (MESSAGE_ORIGIN_METADATA, "response_state", "turn_failed")
+            if isinstance((value := metadata.get(key)), (str, bool))
+        }
+    else:
+        projected_metadata = {}
     content: list[dict[str, Any]] = []
     blocks = message.get("content")
-    if isinstance(blocks, list):
+    if type(blocks) is list or isinstance(blocks, list):
         for block in blocks:
-            if not isinstance(block, Mapping):
+            if not _is_mapping(block):
                 continue
-            if block.get("type") == "text" and isinstance(block.get("text"), str):
-                content.append({"type": "text", "text": redact_secrets(block["text"])})
-            elif block.get("type") == "tool_use":
+            block_type = block.get("type")
+            if block_type == "text":
+                text_val = block.get("text")
+                if isinstance(text_val, str):
+                    content.append({"type": "text", "text": redact_secrets(text_val)})
+            elif block_type == "tool_use":
                 call = block.get("tool_call")
-                if isinstance(call, Mapping):
+                if _is_mapping(call):
                     content.append(
                         {"type": "tool_use", "tool_call": _project_tool_call(call)}
                     )
@@ -127,7 +136,7 @@ def _project_message(message: Mapping[str, Any]) -> dict[str, Any] | None:
         "metadata": projected_metadata,
     }
     result = message.get("tool_result")
-    if isinstance(result, Mapping):
+    if _is_mapping(result):
         raw = result.get("content")
         text = raw if isinstance(raw, str) else ""
         lines = [line.strip() for line in text.splitlines() if line.strip()]
@@ -147,7 +156,7 @@ def _project_message(message: Mapping[str, Any]) -> dict[str, Any] | None:
 def _project_tool_call(call: Mapping[str, Any]) -> dict[str, Any]:
     arguments = call.get("arguments")
     projected_arguments: dict[str, str] = {}
-    if isinstance(arguments, Mapping):
+    if _is_mapping(arguments):
         for key in _SAFE_ARGUMENTS:
             value = arguments.get(key)
             if isinstance(value, str):
@@ -178,19 +187,47 @@ def _read_transcript(
             and cursor.prefix_digest is not None
             and _source_identity(info) == _cursor_identity(cursor)
         )
-        verified = (
-            cursor is not None
-            and cursor.incremental_ready
-            and append_receipts is not None
-            and _receipts_extend_cursor(fd, info, cursor, append_receipts)
-        )
-        prefix_verified = (
-            cursor is not None
-            and cursor.incremental_ready
-            and _prefix_extends_cursor(fd, info, cursor)
-        )
-        full = cursor is None or not (unchanged or verified or prefix_verified)
-        prefix_digest = _prefix_digest(fd, info.st_size)
+        if unchanged:
+            full = False
+            prefix_digest = cursor.prefix_digest  # type: ignore[union-attr]
+            if cursor.byte_offset >= info.st_size:  # type: ignore[union-attr]
+                return _ReadResult(
+                    (),
+                    cursor.byte_offset,  # type: ignore[union-attr]
+                    cursor.last_seq,  # type: ignore[union-attr]
+                    info.st_dev,
+                    info.st_ino,
+                    info.st_mtime_ns,
+                    info.st_ctime_ns,
+                    info.st_size,
+                    cursor.last_entry_id,  # type: ignore[union-attr]
+                    False,
+                    0,
+                    prefix_digest,
+                )
+        else:
+            verified = (
+                cursor is not None
+                and cursor.incremental_ready
+                and append_receipts is not None
+                and _receipts_extend_cursor(fd, info, cursor, append_receipts)
+            )
+            prefix_verified = (
+                not verified
+                and cursor is not None
+                and cursor.incremental_ready
+                and _prefix_extends_cursor(fd, info, cursor)
+            )
+            full = cursor is None or not (verified or prefix_verified)
+            if (
+                prefix_verified
+                and cursor is not None
+                and cursor.prefix_digest is not None
+                and cursor.source_size >= PREFIX_DIGEST_BYTES
+            ):
+                prefix_digest = cursor.prefix_digest
+            else:
+                prefix_digest = _prefix_digest(fd, info.st_size)
         offset = 0 if full else cursor.byte_offset
         os.lseek(fd, offset, os.SEEK_SET)
         rows: list[dict[str, Any]] = []
@@ -219,26 +256,22 @@ def _read_transcript(
                 prefix_digest="",
             )
 
+        st_size = info.st_size
         with os.fdopen(fd, "rb", closefd=False) as handle:
-            while True:
-                start = handle.tell()
-                remaining = info.st_size - start
-                if remaining <= 0:
-                    offset = start
-                    break
+            while offset < st_size:
+                remaining = st_size - offset
                 line = handle.readline(min(MAX_ROW_BYTES + 1, remaining))
                 if not line:
-                    offset = start
                     break
                 physical_row += 1
-                bytes_read += len(line)
+                line_len = len(line)
+                bytes_read += line_len
                 row = physical_row if full else None
-                if len(line) > MAX_ROW_BYTES:
+                if line_len > MAX_ROW_BYTES:
                     raise corrupt("invalid_payload")
                 if not line.endswith(b"\n"):
-                    offset = start
                     break
-                offset = handle.tell()
+                offset += line_len
                 try:
                     value = json.loads(line)
                 except ValueError as exc:

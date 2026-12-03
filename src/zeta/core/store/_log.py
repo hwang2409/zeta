@@ -74,6 +74,9 @@ MAX_PENDING_APPEND_RECEIPTS = 256
 type InstalledEntriesDelta = tuple[ConversationEntry, ...] | Literal["reset"]
 
 _LOGGER = logging.getLogger(__name__)
+_SORTED_JSON_ENCODE = json.JSONEncoder(
+    ensure_ascii=True, separators=(",", ":"), sort_keys=True
+).encode
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,7 +285,16 @@ class _FullLoadValidator:
         ):
             self._client_delivery_entries.append(entry)
         self.by_id[entry.id] = self.state._resident_rows.rows[-1]
-        self.rows_by_id[entry.id] = replace(row, value=None)
+        self.rows_by_id[entry.id] = _PhysicalRow(
+            row.row_number,
+            row.byte_offset,
+            row.length,
+            row.prefix_digest,
+            None,
+            row.terminated,
+            row.final,
+            row.torn,
+        )
         self.state._entry_ids.add(entry.id)
         self.state._record_entry_prefix(entry)
         if len(self.state._resident_rows.rows) == self.baseline[0]:
@@ -468,7 +480,7 @@ class ConversationLogMixin:
 
     @staticmethod
     def _encoded_entry_line(entry: ConversationEntry) -> bytes:
-        return encode_json(entry.to_dict()) + b"\n"
+        return _SORTED_JSON_ENCODE(entry.to_dict()).encode("utf-8") + b"\n"
 
     @staticmethod
     def _next_entry_prefix_digest(previous: bytes, encoded_line: bytes) -> bytes:

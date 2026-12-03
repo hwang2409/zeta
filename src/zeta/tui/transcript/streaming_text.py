@@ -23,7 +23,7 @@ class StreamingText:
         self._plain_chunks: list[str] = []
         self._text = Text("", style=style)
         self._tab_cell_position = 0
-        self._wraps: dict[int, tuple[int, list[Text], str]] = {}
+        self._wraps: dict[int, tuple[int, list[Text], str, list[Text] | None]] = {}
 
     @property
     def plain(self) -> str:
@@ -32,17 +32,28 @@ class StreamingText:
     def append(self, value: str) -> None:
         raw_value = value
         self._plain_chunks.append(raw_value)
-        expanded: list[str] = []
-        for character in value:
-            if character == "\r":
-                continue
-            if character == "\n":
-                self._tab_cell_position = 0
-            elif character == "\t":
-                character = " " * (8 - self._tab_cell_position % 8)
-            self._tab_cell_position += cell_len(character)
-            expanded.append(character)
-        value = "".join(expanded)
+        if "\r" not in value and "\t" not in value:
+            if "\n" in value:
+                tail = value.rsplit("\n", 1)[1]
+                self._tab_cell_position = (
+                    len(tail) if tail.isascii() and tail.isprintable() else cell_len(tail)
+                )
+            elif value.isascii() and value.isprintable():
+                self._tab_cell_position += len(value)
+            else:
+                self._tab_cell_position += cell_len(value)
+        else:
+            expanded: list[str] = []
+            for character in value:
+                if character == "\r":
+                    continue
+                if character == "\n":
+                    self._tab_cell_position = 0
+                elif character == "\t":
+                    character = " " * (8 - self._tab_cell_position % 8)
+                self._tab_cell_position += cell_len(character)
+                expanded.append(character)
+            value = "".join(expanded)
         self._chunks.append(value)
         self._text.append(raw_value)
         self.revision += 1
@@ -70,20 +81,55 @@ class StreamingText:
     ) -> tuple[int, list[Text]]:
         """Return the wrapped tail and its line offset in the complete value."""
 
-        consumed, stable, pending = self._wraps.get(width, (0, [], ""))
-        pending += "".join(self._chunks[consumed:])
-        while "\n" in pending:
-            line, pending = pending.split("\n", 1)
-            stable.extend(self._wrapped(console, line, width, self.style))
-        wrapped = self._wrapped(console, pending, width, self.style)
-        offsets = divide_line(pending, width)
-        retained = height + 2
-        if len(wrapped) > retained and len(offsets) >= retained:
-            cut = offsets[-retained]
-            stable.extend(wrapped[:-retained])
-            pending = pending[cut:]
+        entry = self._wraps.get(width)
+        if entry is not None:
+            consumed, stable, pending, cached_wrapped = entry
+        else:
+            consumed, stable, pending, cached_wrapped = 0, [], "", None
+
+        if consumed < len(self._chunks) or cached_wrapped is None:
+            if consumed < len(self._chunks):
+                pending += "".join(self._chunks[consumed:])
+                if "\n" in pending:
+                    parts = pending.split("\n")
+                    for line in parts[:-1]:
+                        stable.extend(self._wrapped(console, line, width, self.style))
+                    pending = parts[-1]
             wrapped = self._wrapped(console, pending, width, self.style)
-        self._wraps[width] = (len(self._chunks), stable, pending)
+            retained = 2
+            if len(wrapped) > retained:
+                offsets = divide_line(pending, width)
+                if len(offsets) >= retained:
+                    cut_index = len(offsets) - retained
+                    cut_applied = False
+                    while cut_index >= 0:
+                        cut = offsets[cut_index]
+                        if (
+                            cut > 0
+                            and pending[cut - 1] == " "
+                            and not pending[cut : cut + 1].isspace()
+                        ):
+                            keep = len(offsets) - cut_index
+                            stable.extend(wrapped[:-keep])
+                            pending = pending[cut:]
+                            wrapped = wrapped[-keep:]
+                            cut_applied = True
+                            break
+                        cut_index -= 1
+                    fallback_retained = height + 2
+                    if (
+                        not cut_applied
+                        and len(wrapped) > fallback_retained
+                        and len(offsets) >= fallback_retained
+                    ):
+                        cut = offsets[-fallback_retained]
+                        stable.extend(wrapped[:-fallback_retained])
+                        pending = pending[cut:]
+                        wrapped = wrapped[-fallback_retained:]
+            self._wraps[width] = (len(self._chunks), stable, pending, wrapped)
+        else:
+            wrapped = cached_wrapped
+
         combined = [*stable[-height:], *wrapped]
         visible = combined[-height:] or [Text("", style=self.style)]
         return max(0, len(stable) + len(wrapped) - len(visible)), visible

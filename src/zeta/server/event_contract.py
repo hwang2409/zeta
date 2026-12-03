@@ -89,7 +89,7 @@ def project_tool_value(value: object) -> tuple[object, bool]:
     """Bound string leaves in tool wire data."""
     if isinstance(value, str):
         projected = bounded(value, TOOL_OUTPUT_MAX_BYTES)
-        return projected, projected != value
+        return projected, projected is not value
     if isinstance(value, dict):
         result: dict[object, object] = {}
         truncated = False

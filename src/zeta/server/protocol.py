@@ -827,19 +827,14 @@ class FrameCodec:
     """Parse requests and serialize every bounded wire frame."""
 
     def parse_request(self, line: bytes) -> dict[str, Any]:
-        request_id = _request_id_hint(line[:MAX_FRAME_BYTES])
         if len(line) > MAX_FRAME_BYTES:
             raise ProtocolError(
                 ErrorDescriptor.INVALID_REQUEST,
                 f"request frame exceeds {MAX_FRAME_BYTES} bytes",
-                request_id=request_id,
+                request_id=_request_id_hint(line[:MAX_FRAME_BYTES]),
             )
         try:
-            value = json.loads(
-                line,
-                parse_int=_parse_integer,
-                parse_constant=_reject_constant,
-            )
+            value = _JSON_DECODER.decode(line.decode("utf-8"))
         except (
             UnicodeDecodeError,
             json.JSONDecodeError,
@@ -849,13 +844,13 @@ class FrameCodec:
             raise ProtocolError(
                 ErrorDescriptor.PARSE_ERROR,
                 "invalid JSON frame",
-                request_id=request_id,
+                request_id=_request_id_hint(line),
             ) from exc
         if not isinstance(value, dict) or value.get("jsonrpc") != "2.0":
             raise ProtocolError(
                 ErrorDescriptor.INVALID_REQUEST,
                 "request must be a JSON-RPC 2.0 object",
-                request_id=request_id,
+                request_id=_request_id_hint(line),
             )
 
         raw_request_id = value.get("id")
@@ -1013,17 +1008,7 @@ class FrameCodec:
 
     @staticmethod
     def _json_bytes(value: object) -> _Frame:
-        return _Frame(
-            (
-                json.dumps(
-                    value,
-                    separators=(",", ":"),
-                    ensure_ascii=False,
-                    allow_nan=False,
-                )
-                + "\n"
-            ).encode("utf-8")
-        )
+        return _Frame((_JSON_ENCODER.encode(value) + "\n").encode("utf-8"))
 
     def _minimal_error(
         self, request_id: str | int | None, descriptor: ErrorDescriptor, message: str
@@ -1077,6 +1062,17 @@ def _reject_constant(value: str) -> None:
     raise ValueError(f"invalid JSON constant: {value}")
 
 
+_JSON_ENCODER = json.JSONEncoder(
+    separators=(",", ":"),
+    ensure_ascii=False,
+    allow_nan=False,
+)
+_JSON_DECODER = json.JSONDecoder(
+    parse_int=_parse_integer,
+    parse_constant=_reject_constant,
+)
+
+
 def _safe_request_id(value: object) -> str | int | None:
     try:
         if type(value) is str:
@@ -1095,10 +1091,7 @@ def _request_id_hint(line: bytes) -> str | int | None:
         text = line.decode("utf-8")
     except UnicodeDecodeError as exc:
         text = line[: exc.start].decode("utf-8")
-    decoder = json.JSONDecoder(
-        parse_int=_parse_integer,
-        parse_constant=_reject_constant,
-    )
+    decoder = _JSON_DECODER
     position = 0
     while position < len(text) and text[position].isspace():
         position += 1
@@ -1138,6 +1131,8 @@ def _request_id_hint(line: bytes) -> str | int | None:
 
 
 def bounded(value: str, limit: int = TOOL_OUTPUT_MAX_BYTES) -> str:
+    if len(value) * 4 <= limit or (len(value) <= limit and value.isascii()):
+        return value
     raw = value.encode("utf-8")
     if len(raw) <= limit:
         return value

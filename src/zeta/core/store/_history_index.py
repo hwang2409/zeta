@@ -21,6 +21,12 @@ from ..transcript_recovery import recovery_status
 from . import _row_history
 
 _HISTORY_PAGE_ATTEMPTS = 16
+_SORTED_JSON_ENCODE = json.JSONEncoder(
+    ensure_ascii=True, separators=(",", ":"), sort_keys=True
+).encode
+_ORDERED_JSON_ENCODE = json.JSONEncoder(
+    ensure_ascii=True, separators=(",", ":")
+).encode
 
 if TYPE_CHECKING:
     from ._store import ConversationStore
@@ -163,13 +169,13 @@ class HistoryIndex:
 
     @staticmethod
     def _value(value: object) -> str:
-        return json.dumps(value, separators=(",", ":"), sort_keys=True)
+        return _SORTED_JSON_ENCODE(value)
 
     @staticmethod
     def _value_ordered(value: object) -> str:
         # Approval-resolution data is read back and reserialized for a
         # byte-identical transcript row, so its key order must be preserved.
-        return json.dumps(value, separators=(",", ":"))
+        return _ORDERED_JSON_ENCODE(value)
 
     @staticmethod
     def _row(entry: object) -> tuple[int, str, str | None, str, str, str]:
@@ -290,25 +296,27 @@ class HistoryIndex:
                 indexed_entries = connection.execute(
                     "SELECT seq,id,parent_id,lane,type,data FROM entries ORDER BY seq"
                 )
+                encode = _SORTED_JSON_ENCODE
+                sha256 = hashlib.sha256
                 for seq, entry_id, parent_id, lane, entry_type, data in indexed_entries:
                     encoded_line = b"".join(
                         (
                             b'{"data":',
                             data.encode(),
                             b',"id":',
-                            encode_json(entry_id),
+                            encode(entry_id).encode(),
                             b',"lane":',
-                            encode_json(lane),
+                            b'"main"' if lane == "main" else encode(lane).encode(),
                             b',"parent_id":',
-                            encode_json(parent_id),
+                            b"null" if parent_id is None else encode(parent_id).encode(),
                             b',"seq":',
-                            encode_json(seq),
+                            str(seq).encode(),
                             b',"type":',
-                            encode_json(entry_type),
+                            b'"message"' if entry_type == "message" else encode(entry_type).encode(),
                             b"}\n",
                         )
                     )
-                    digest = hashlib.sha256(digest + encoded_line).digest()
+                    digest = sha256(digest + encoded_line).digest()
                 if digest != expected_digest:
                     return None
                 rows = connection.execute(

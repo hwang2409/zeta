@@ -101,6 +101,14 @@ def _wire_text(blocks: Sequence[ContentBlock], *, output: bool) -> list[dict[str
     return result
 
 
+def _copy_json_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {k: _copy_json_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_copy_json_value(item) for item in value]
+    return value
+
+
 def _normalize_assistant_item(item: Mapping[str, Any]) -> dict[str, Any]:
     normalized = dict(item)
     if item.get("role") != "assistant" or not isinstance(item.get("content"), list):
@@ -237,7 +245,7 @@ def build_responses_payload(
         tool: dict[str, Any] = {
             "type": "function",
             "name": name,
-            "parameters": json.loads(json.dumps(parameters, sort_keys=True)),
+            "parameters": _copy_json_value(parameters),
             "strict": False,
         }
         description = schema.get("description")

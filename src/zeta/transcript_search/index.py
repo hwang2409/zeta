@@ -38,8 +38,11 @@ from zeta.transcript_search.render import (
     TranscriptUnit,
     _completed_assistant,
     _message,
+    _render_ordered_rows,
     render_transcript_units,
 )
+
+_DEFAULT_RENDER_TRANSCRIPT_UNITS = render_transcript_units
 
 SCHEMA_VERSION = 5
 SANITIZER_VERSION = 2
@@ -137,6 +140,7 @@ class _PreparedAppend:
     full: bool
     units: tuple[TranscriptUnit, ...]
     next_cursor: _StoredCursor
+    unchanged: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -259,16 +263,71 @@ class TranscriptIndex:
                 replacement.path = temporary_path
                 replacement._initialize(temporary_path)
                 with closing(replacement._connect()) as connection:
+                    connection.execute("PRAGMA synchronous=OFF")
+                    connection.execute("PRAGMA temp_store=MEMORY")
+                    connection.execute("BEGIN IMMEDIATE")
                     connection.execute(
                         "UPDATE metadata SET value = ? WHERE key = 'generation'",
                         (str(generation),),
                     )
+                    empty_snapshot = _CursorSnapshot(expected=None, read_from=None)
+                    for source in sources:
+                        try:
+                            if not replacement._source_is_bound(source):
+                                continue
+                            prepared: _PreparedAppend | None = None
+                            for _ in range(_MAX_APPEND_PREPARE_ATTEMPTS):
+                                candidate = replacement._prepare_append(
+                                    source, empty_snapshot, force_full=True
+                                )
+                                if replacement._source_matches_prepared(candidate):
+                                    prepared = candidate
+                                    break
+                            if prepared is None:
+                                raise TranscriptIndexError(
+                                    "transcript changed during index refresh; retry required"
+                                )
+                            replacement._replace_units(
+                                connection, source.session_id, prepared.units
+                            )
+                            cursor = prepared.next_cursor
+                            connection.execute(
+                                """INSERT INTO session_cursors(
+                                    session_id, byte_offset, last_seq, source_device,
+                                    source_inode, source_mtime_ns, source_ctime_ns,
+                                    source_size, incremental_ready, last_entry_id, active_tail_json,
+                                    prefix_digest
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                ON CONFLICT(session_id) DO UPDATE SET
+                                    byte_offset=excluded.byte_offset,
+                                    last_seq=excluded.last_seq,
+                                    source_device=excluded.source_device,
+                                    source_inode=excluded.source_inode,
+                                    source_mtime_ns=excluded.source_mtime_ns,
+                                    source_ctime_ns=excluded.source_ctime_ns,
+                                    source_size=excluded.source_size,
+                                    incremental_ready=excluded.incremental_ready,
+                                    last_entry_id=excluded.last_entry_id,
+                                    active_tail_json=excluded.active_tail_json,
+                                    prefix_digest=excluded.prefix_digest""",
+                                (
+                                    source.session_id,
+                                    cursor.byte_offset,
+                                    cursor.last_seq,
+                                    cursor.source_device,
+                                    cursor.source_inode,
+                                    cursor.source_mtime_ns,
+                                    cursor.source_ctime_ns,
+                                    cursor.source_size,
+                                    cursor.incremental_ready,
+                                    cursor.last_entry_id,
+                                    cursor.active_tail_json,
+                                    cursor.prefix_digest,
+                                ),
+                            )
+                        except TranscriptLoadError as corrupt:
+                            skipped.append(_skip_message(source.session_id, corrupt))
                     connection.commit()
-                for source in sources:
-                    try:
-                        replacement._append_locked(source, force_full=True)
-                    except TranscriptLoadError as corrupt:
-                        skipped.append(_skip_message(source.session_id, corrupt))
                 self._publish(temporary_path)
                 return replace(self._status(), skipped=tuple(skipped))
         except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
@@ -407,13 +466,25 @@ class TranscriptIndex:
         )
 
     def _status(self) -> IndexStatus:
-        version, sanitizer, generation, detail = self._version_state()
-        ready = version == SCHEMA_VERSION and sanitizer == SANITIZER_VERSION
+        version = -1
+        sanitizer = -1
+        generation = 0
+        detail: str | None = None
+        ready = False
         unit_count = 0
         cursors: dict[str, int] = {}
-        if ready:
-            try:
-                with closing(self._connect()) as connection:
+        try:
+            with closing(
+                sqlite3.connect(f"file:{self.path}?mode=ro", uri=True)
+            ) as connection:
+                metadata = dict(connection.execute("SELECT key, value FROM metadata"))
+                version = int(metadata.get("schema_version", -1))
+                sanitizer = int(metadata.get("sanitizer_version", -1))
+                generation = int(metadata.get("generation", 0))
+                if version != SCHEMA_VERSION or sanitizer != SANITIZER_VERSION:
+                    detail = "index versions changed and require rebuild"
+                else:
+                    ready = True
                     unit_count = int(
                         connection.execute("SELECT count(*) FROM units").fetchone()[0]
                     )
@@ -423,9 +494,9 @@ class TranscriptIndex:
                             "SELECT session_id, last_seq FROM session_cursors ORDER BY session_id"
                         )
                     }
-            except sqlite3.Error as exc:
-                ready = False
-                detail = f"index is unreadable and requires rebuild: {exc}"
+        except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+            ready = False
+            detail = f"index is unreadable and requires rebuild: {exc}"
         return IndexStatus(
             project_id=self.project_id,
             schema_version=version,
@@ -502,11 +573,46 @@ class TranscriptIndex:
             read = _read_transcript(
                 source.conversation_path, None, session_id=source.session_id
             )
+        if (
+            render_transcript_units is _DEFAULT_RENDER_TRANSCRIPT_UNITS
+            and not read.full
+            and not read.rows
+            and snapshot.expected is not None
+            and cursor is not None
+            and read.byte_offset == snapshot.expected.byte_offset
+            and read.last_seq == snapshot.expected.last_seq
+            and read.source_device == snapshot.expected.source_device
+            and read.source_inode == snapshot.expected.source_inode
+            and read.source_mtime_ns == snapshot.expected.source_mtime_ns
+            and read.source_ctime_ns == snapshot.expected.source_ctime_ns
+            and read.source_size == snapshot.expected.source_size
+            and read.last_entry_id == snapshot.expected.last_entry_id
+            and read.prefix_digest == snapshot.expected.prefix_digest
+        ):
+            return _PreparedAppend(
+                source=source,
+                expected_cursor=snapshot.expected,
+                full=False,
+                units=(),
+                next_cursor=snapshot.expected,
+                unchanged=True,
+            )
         prior_tail = () if read.full or cursor is None else cursor.active_tail
         render_rows = prior_tail + read.rows
-        units = render_transcript_units(self.project_id, source.session_id, render_rows)
-        active_tail = _active_tail(render_rows)
-        tail_json = json.dumps(active_tail, separators=(",", ":"), sort_keys=True)
+        if render_transcript_units is _DEFAULT_RENDER_TRANSCRIPT_UNITS:
+            ordered = _ordered_active_rows(render_rows)
+            units = _render_ordered_rows(self.project_id, source.session_id, ordered)
+            active_tail = _active_tail_ordered(ordered)
+        else:
+            units = render_transcript_units(
+                self.project_id, source.session_id, render_rows
+            )
+            active_tail = _active_tail(render_rows)
+        tail_json = (
+            "[]"
+            if not active_tail
+            else json.dumps(active_tail, separators=(",", ":"), sort_keys=True)
+        )
         incremental_ready = len(tail_json.encode("utf-8")) <= MAX_ACTIVE_TAIL_BYTES
         if not incremental_ready:
             tail_json = "[]"
@@ -559,6 +665,9 @@ class TranscriptIndex:
                 if not self._source_matches_prepared(prepared):
                     connection.rollback()
                     return None
+                if prepared.unchanged:
+                    connection.rollback()
+                    return self._status()
                 if prepared.full:
                     self._replace_units(
                         connection, prepared.source.session_id, prepared.units
@@ -690,8 +799,13 @@ class TranscriptIndex:
         ).fetchone()
         if row is None:
             return None
-        active_tail_json = json.dumps(
-            json.loads(row[9]), separators=(",", ":"), sort_keys=True
+        raw_tail = row[9]
+        active_tail_json = (
+            "[]"
+            if raw_tail == "[]"
+            else json.dumps(
+                json.loads(raw_tail), separators=(",", ":"), sort_keys=True
+            )
         )
         return _StoredCursor(
             *(int(row[index]) for index in range(7)),
@@ -872,10 +986,10 @@ class TranscriptIndex:
         return version, sanitizer, generation, None
 
     def _require_ready(self) -> None:
-        status = self._status()
-        if not status.ready:
+        version, sanitizer, _, detail = self._version_state()
+        if version != SCHEMA_VERSION or sanitizer != SANITIZER_VERSION:
             raise TranscriptIndexUnavailable(
-                status.detail or "transcript index requires rebuild"
+                detail or "transcript index requires rebuild"
             )
 
     def _generation_best_effort(self) -> int:
@@ -1012,15 +1126,19 @@ def delete_indexed_session(
         logger.warning("could not remove transcript index session: %s", exc)
 
 
-def _active_tail(rows: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any], ...]:
-    """Return only the active, incomplete turn needed by the next append."""
+def _ordered_active_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    entries = sorted(
+        (
+            ConversationEntry.from_dict(row)
+            for row in rows
+            if type(row.get("seq")) is int and row.get("type") != "header"
+        ),
+        key=lambda entry: entry.seq,
+    )
+    return [entry.to_dict() for entry in active_branch(entries)]
 
-    entries = [
-        ConversationEntry.from_dict(row)
-        for row in rows
-        if type(row.get("seq")) is int and row.get("type") != "header"
-    ]
-    active = [entry.to_dict() for entry in active_branch(entries)]
+
+def _active_tail_ordered(active: Sequence[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
     turn_start: int | None = None
     completed = False
     for index, row in enumerate(active):
@@ -1037,6 +1155,12 @@ def _active_tail(rows: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any], ...
     if turn_start is None or completed:
         return ()
     return tuple(active[turn_start:])
+
+
+def _active_tail(rows: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any], ...]:
+    """Return only the active, incomplete turn needed by the next append."""
+
+    return _active_tail_ordered(_ordered_active_rows(rows))
 
 
 def _remove_sqlite_sidecars(path: Path) -> None:

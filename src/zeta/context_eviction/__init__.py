@@ -68,6 +68,12 @@ _LOAD_BEARING = re.compile(
     r"(^\s*#{1,6}\s)|\b(must|never|required|normative|deprecated|todo|incident|contract|guarantee|authoritative|first-seen|root cause)\b|do not",
     re.IGNORECASE,
 )
+_LOAD_BEARING_MULTILINE = re.compile(
+    _LOAD_BEARING.pattern,
+    re.IGNORECASE | re.MULTILINE,
+)
+_ERROR_LINE = re.compile(r"error|fatal|failed", re.IGNORECASE)
+_BG_TASK_STARTED = re.compile(r"\bstarted background task ([^\s()]+)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +156,19 @@ def _evict_deterministic(
     any transformation.
     """
 
+    token_cache: dict[int, tuple[Message, int]] = {}
+    base_token_counter = token_counter
+
+    def cached_token_counter(message: Message) -> int:
+        key = id(message)
+        cached = token_cache.get(key)
+        if cached is not None and cached[0] is message:
+            return cached[1]
+        count = base_token_counter(message)
+        token_cache[key] = (message, count)
+        return count
+
+    token_counter = cached_token_counter
     messages = [message for _, message in records]
     before = fixed_tokens + sum(token_counter(message) for message in messages)
     changed: set[int] = set()
@@ -1017,7 +1036,7 @@ def _background_receipt_payload(
     }
     task_id = _one_line(structured.get("task_id"))
     if not task_id:
-        match = re.search(r"\bstarted background task ([^\s()]+)", result.content)
+        match = _BG_TASK_STARTED.search(result.content)
         task_id = _one_line(match.group(1)) if match is not None else ""
     if task_id:
         payload["task_id"] = task_id
@@ -1080,7 +1099,7 @@ def _notification_receipt(message: Message, seq: int) -> Message:
 def _read_digest(call: ToolCall, content: str, read_count: int) -> str:
     path = _read_path(call) or "unknown path"
     lines = content.splitlines()
-    selected = _selected_lines(lines)
+    selected = _selected_lines(lines, content=content)
     count = f"; read {read_count} times" if read_count > 1 else ""
     excerpt = " | ".join(selected) or "(empty file)"
     return f"read {path}; {len(lines)} lines{count}; {excerpt}"
@@ -1088,12 +1107,17 @@ def _read_digest(call: ToolCall, content: str, read_count: int) -> str:
 
 def _bash_digest(call: ToolCall, result: ToolResult) -> str:
     command = str(call.arguments.get("command", call.arguments.get("cmd", "")))
-    lines = result.content.splitlines()
-    errors = [
-        line for line in lines if re.search(r"error|fatal|failed", line, re.IGNORECASE)
-    ]
+    content = result.content
+    lines = content.splitlines()
+    errors: list[str] = []
+    if _ERROR_LINE.search(content):
+        for line in lines:
+            if _ERROR_LINE.search(line):
+                errors.append(line)
+                if len(errors) >= 3:
+                    break
     excerpt = (
-        " | ".join(_unique([*errors[:3], *_selected_lines(lines), *lines[-4:]]))
+        " | ".join(_unique([*errors, *_selected_lines(lines, content=content), *lines[-4:]]))
         or "(no output)"
     )
     status = "error" if result.is_error or result.is_canceled else "success"
@@ -1107,12 +1131,15 @@ def _search_digest(call: ToolCall, content: str) -> str:
         if key in {"query", "path", "glob", "pattern", "url"}
     )
     lines = content.splitlines()
-    excerpt = " | ".join(_selected_lines(lines)) or "(no matches)"
+    excerpt = " | ".join(_selected_lines(lines, content=content)) or "(no matches)"
     return f"{subject or 'result'}; {len(lines)} lines; {excerpt}"
 
 
-def _selected_lines(lines: Sequence[str]) -> list[str]:
-    important = [line.strip() for line in lines if _LOAD_BEARING.search(line)]
+def _selected_lines(lines: Sequence[str], *, content: str | None = None) -> list[str]:
+    if content is not None and not _LOAD_BEARING_MULTILINE.search(content):
+        important: list[str] = []
+    else:
+        important = [line.strip() for line in lines if _LOAD_BEARING.search(line)]
     edges = [line.strip() for line in [*lines[:2], *lines[-2:]] if line.strip()]
     return _unique([*important, *edges])
 

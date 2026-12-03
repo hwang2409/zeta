@@ -337,6 +337,8 @@ def format_thought(duration: float | None = None) -> Text:
 def _strip_thought_emphasis(value: str) -> str:
     """Remove paired emphasis markers while preserving backticked spans."""
 
+    if "**" not in value and "__" not in value:
+        return value
     marker_positions: dict[str, list[tuple[int, int]]] = {"**": [], "__": []}
     index = 0
     while index < len(value):
@@ -403,25 +405,28 @@ def render_thought_live(value: str, *, provider: str | None = None) -> Text:
 def _incomplete_control_start(value: str) -> int | None:
     """Find a trailing terminal control that needs more streamed input."""
 
+    if "\x1b" not in value:
+        return None
     index = 0
-    while index < len(value):
-        if value[index] != "\x1b":
-            index += 1
-            continue
-        start = index
-        index += 1
-        if index == len(value):
+    length = len(value)
+    while index < length:
+        esc = value.find("\x1b", index)
+        if esc == -1:
+            return None
+        start = esc
+        index = esc + 1
+        if index == length:
             return start
         kind = value[index]
         index += 1
         if kind == "[":
-            while index < len(value) and not "\x40" <= value[index] <= "\x7e":
+            while index < length and not "\x40" <= value[index] <= "\x7e":
                 index += 1
-            if index == len(value):
+            if index == length:
                 return start
             index += 1
         elif kind in "]P^_":
-            while index < len(value):
+            while index < length:
                 if value[index] == "\x07":
                     index += 1
                     break
@@ -437,6 +442,8 @@ def _incomplete_control_start(value: str) -> int | None:
 def _incomplete_emphasis_start(value: str) -> int | None:
     """Find markup whose eventual pair would change Codex thought rendering."""
 
+    if "*" not in value and "_" not in value and "`" not in value:
+        return None
     positions: dict[str, list[int]] = {"**": [], "__": []}
     candidates: list[int] = []
     index = 0

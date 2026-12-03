@@ -52,6 +52,8 @@ def _token_tree(tokens: Iterable[Any]) -> list[_MarkdownNode]:
 
 
 def _inline_style(active: set[str], *, link: bool = False) -> str:
+    if not active and not link:
+        return theme.BODY
     styles: list[str] = [] if "strike" in active else [theme.BODY]
     if link:
         styles.append("underline")
@@ -151,9 +153,12 @@ class _Prefixed:
     style: str
 
     def __rich_console__(self, console: Console, options: Any) -> Iterable[Text]:
-        inner_options = options.update_width(
-            max(1, options.max_width - cell_len(self.prefix))
+        prefix_width = (
+            len(self.prefix)
+            if self.prefix.isascii() and self.prefix.isprintable()
+            else cell_len(self.prefix)
         )
+        inner_options = options.update_width(max(1, options.max_width - prefix_width))
         for line in console.render_lines(self.renderable, inner_options):
             text = Text()
             for segment in line:
@@ -176,11 +181,15 @@ def _wrapped_list_item(
     prefix: str,
     width: int,
 ) -> Text:
-    lines = content.wrap(console, max(1, width - cell_len(prefix)), overflow="fold")
+    prefix_width = (
+        len(prefix) if prefix.isascii() and prefix.isprintable() else cell_len(prefix)
+    )
+    lines = content.wrap(console, max(1, width - prefix_width), overflow="fold")
     result = Text()
+    continuation = "\n" + " " * prefix_width
     for index, line in enumerate(lines):
         if index:
-            result.append("\n" + " " * cell_len(prefix))
+            result.append(continuation)
         else:
             result.append(prefix)
         result.append_text(line)

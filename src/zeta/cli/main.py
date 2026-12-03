@@ -16,7 +16,8 @@ from typing import TYPE_CHECKING
 
 from ..config.tool_policy import parse_tool_patterns
 from ..core.commands.completion import completion_script
-from ..core.session import SessionError, account_home, env_home
+from ..core.home_paths import account_home, env_home
+from ..core.session_files import SessionError
 from ..models.catalog import PROVIDERS, REMOVED_PROVIDER_ERROR
 from ..remote.update import add_remote_parser, run_remote_update
 from ..storage_format import (

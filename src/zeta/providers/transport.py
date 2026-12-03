@@ -167,24 +167,24 @@ class SSEEventAccumulator[ErrorT: RuntimeError]:
     def feed(self, line: str) -> tuple[str, dict[str, Any]] | None:
         if not line:
             return self.finish()
-        if line.startswith(":"):
+        first = line[0]
+        if first == ":":
             return None
-        field, _, value = line.partition(":")
-        value = value.removeprefix(" ")
-        if field == "event":
-            self.event = value
-        elif field == "data":
-            self.data.append(value)
+        if line.startswith("data:"):
+            self.data.append(line[5:].removeprefix(" "))
+        elif line.startswith("event:"):
+            self.event = line[6:].removeprefix(" ")
         return None
 
     def finish(self) -> tuple[str, dict[str, Any]] | None:
-        if not self.data:
+        data = self.data
+        if not data:
             self.event = "message"
             return None
         event = self.event
-        value = "\n".join(self.data)
+        value = data[0] if len(data) == 1 else "\n".join(data)
         self.event = "message"
-        self.data = []
+        data.clear()
         if value == "[DONE]":
             return event, {"type": "done"}
         try:
@@ -320,10 +320,13 @@ class StreamProgressDiagnostics:
         self.last_at = time.monotonic()
         self.max_gap_s = 0.0
 
-    def observe(self, record: tuple[str, dict[str, Any]]) -> None:
+    def observe(
+        self, record: tuple[str, dict[str, Any]], *, now: float | None = None
+    ) -> None:
         event, payload = record
         if payload.get("type", event) not in self._NON_PROGRESS_EVENTS:
-            now = time.monotonic()
+            if now is None:
+                now = time.monotonic()
             self.max_gap_s = max(self.max_gap_s, now - self.last_at)
             self.last_at = now
 

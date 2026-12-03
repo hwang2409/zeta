@@ -13,6 +13,7 @@ from typing import Any, Literal
 
 from ..agent.child_stream import subscribe_child_stream
 from ..core.agent_progress import register_child_run_sink
+from ..core.child_runs import child_run_for_features
 from ..core.session_files import descend_directory
 from ..core.store import ConversationStore, ObserverSnapshotChanged, TranscriptLoadError
 from ..core.store._child_runs import (
@@ -141,6 +142,21 @@ OPTIONAL_FIELD_FEATURES = {
         {"delivery_id", "user_message_delivery_id"}
     ),
 }
+_EVENTS_WITH_OPTIONAL_FIELDS = frozenset(ev for ev, _ in OPTIONAL_FIELD_FEATURES)
+_CHILD_LIFECYCLE_EVENTS = frozenset(
+    {
+        EventDescriptor.CHILD_STARTED,
+        EventDescriptor.CHILD_PROGRESS,
+        EventDescriptor.CHILD_ENDED,
+    }
+)
+_SHAPED_EVENTS = _CHILD_LIFECYCLE_EVENTS | frozenset(
+    {
+        EventDescriptor.USER_MESSAGE,
+        EventDescriptor.TOOL_START,
+        EventDescriptor.APPROVAL_END,
+    }
+)
 
 
 async def _overflow_deadline_wait() -> None:
@@ -435,13 +451,14 @@ class ConnectionRegistry(ReplayOutput):
         required_feature: str | None,
         fields: dict[str, object],
     ) -> bool:
-        if event not in EVENT_FEATURES:
+        route = EVENT_FEATURES.get(event)
+        if route is None:
             # fail closed: an event the table does not name is never admitted.
             return True
-        required = EVENT_FEATURES[event].features
+        required = route.features
         if required_feature is not None:
-            required |= frozenset({required_feature})
-        if not required <= history_features(state.features):
+            required = required | frozenset((required_feature,))
+        if required and not required <= history_features(state.features):
             return True
         return (
             event is EventDescriptor.APPROVAL_END
@@ -455,24 +472,31 @@ class ConnectionRegistry(ReplayOutput):
         state: _Connection, event: EventDescriptor, fields: dict[str, object], *,
         feature_fields: event_contract.FeatureFields | None = None,
     ) -> dict[str, object]:
+        if (
+            not feature_fields
+            and event not in _EVENTS_WITH_OPTIONAL_FIELDS
+            and event not in _SHAPED_EVENTS
+        ):
+            return fields
         shaped = dict(fields)
-        for feature, overrides in (feature_fields or {}).items():
-            if feature in state.features:
-                shaped.update(overrides)
-        for (field_event, name), required in OPTIONAL_FIELD_FEATURES.items():
-            if field_event is event and name in shaped and not required <= history_features(
-                state.features
-            ):
-                shaped.pop(name)
+        if feature_fields:
+            for feature, overrides in feature_fields.items():
+                if feature in state.features:
+                    shaped.update(overrides)
+        if event in _EVENTS_WITH_OPTIONAL_FIELDS:
+            hist_features = history_features(state.features)
+            for (field_event, name), required in OPTIONAL_FIELD_FEATURES.items():
+                if field_event is event and name in shaped and not required <= hist_features:
+                    shaped.pop(name)
+        if event not in _SHAPED_EVENTS:
+            return shaped
         return ConnectionRegistry._shape_event_fields(event, shaped, state.features)
 
     @staticmethod
     def _shape_event_fields(
         event: EventDescriptor, fields: dict[str, object], features: frozenset[str],
     ) -> dict[str, object]:
-        from ..core.child_runs import child_run_for_features
-
-        if event in {EventDescriptor.CHILD_STARTED, EventDescriptor.CHILD_PROGRESS, EventDescriptor.CHILD_ENDED}:
+        if event in _CHILD_LIFECYCLE_EVENTS:
             child = fields.get("child")
             if isinstance(child, dict):
                 row = child_run_for_features(child, child_recovery="child_recovery" in features)

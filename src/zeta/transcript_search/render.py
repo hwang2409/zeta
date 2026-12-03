@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-import re
-from collections.abc import Iterable, Mapping
-from dataclasses import asdict, dataclass, replace
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
 from zeta.core.checkpoints import ConversationEntry, active_branch
@@ -55,6 +54,10 @@ class _Turn:
     completed: bool = False
 
 
+def _is_mapping(value: Any) -> bool:
+    return type(value) is dict or isinstance(value, Mapping)
+
+
 def render_transcript_units(
     project_id: str,
     session_id: str,
@@ -71,6 +74,14 @@ def render_transcript_units(
         key=lambda entry: entry.seq,
     )
     ordered = [entry.to_dict() for entry in active_branch(entries)]
+    return _render_ordered_rows(project_id, session_id, ordered)
+
+
+def _render_ordered_rows(
+    project_id: str,
+    session_id: str,
+    ordered: Sequence[Mapping[str, Any]],
+) -> tuple[TranscriptUnit, ...]:
     units: list[TranscriptUnit] = []
     turn: _Turn | None = None
     call_names: dict[str, str] = {}
@@ -116,7 +127,7 @@ def render_transcript_units(
             turn.completed = _completed_assistant(message)
         elif role == "tool_result":
             result = message.get("tool_result")
-            if isinstance(result, Mapping):
+            if _is_mapping(result):
                 turn.tools.append(_tool_result_digest(result, call_names))
     if turn is not None and turn.completed:
         units.extend(_turn_units(project_id, session_id, turn))
@@ -129,8 +140,8 @@ def _message(row: Mapping[str, Any]) -> Mapping[str, Any] | None:
     if row.get("type") != "message":
         return None
     data = row.get("data")
-    message = data.get("message") if isinstance(data, Mapping) else None
-    return message if isinstance(message, Mapping) else None
+    message = data.get("message") if _is_mapping(data) else None
+    return message if _is_mapping(message) else None
 
 
 def _message_text(message: Mapping[str, Any]) -> str:
@@ -140,7 +151,7 @@ def _message_text(message: Mapping[str, Any]) -> str:
     values = [
         block["text"]
         for block in content
-        if isinstance(block, Mapping)
+        if _is_mapping(block)
         and block.get("type") == "text"
         and isinstance(block.get("text"), str)
     ]
@@ -150,14 +161,14 @@ def _message_text(message: Mapping[str, Any]) -> str:
 def _is_human(message: Mapping[str, Any], row: Mapping[str, Any]) -> bool:
     metadata = message.get("metadata")
     origin = (
-        metadata.get(MESSAGE_ORIGIN_METADATA) if isinstance(metadata, Mapping) else None
+        metadata.get(MESSAGE_ORIGIN_METADATA) if _is_mapping(metadata) else None
     )
     return origin == MessageOrigin.USER.value
 
 
 def _completed_assistant(message: Mapping[str, Any]) -> bool:
     metadata = message.get("metadata")
-    metadata = metadata if isinstance(metadata, Mapping) else {}
+    metadata = metadata if _is_mapping(metadata) else {}
     state = metadata.get("response_state")
     if state is not None:
         return state == "completed"
@@ -169,10 +180,10 @@ def _tool_calls(message: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     content = message.get("content")
     if isinstance(content, list):
         for block in content:
-            if not isinstance(block, Mapping) or block.get("type") != "tool_use":
+            if not _is_mapping(block) or block.get("type") != "tool_use":
                 continue
             call = block.get("tool_call")
-            if isinstance(call, Mapping):
+            if _is_mapping(call):
                 calls.append(call)
     return calls
 
@@ -181,7 +192,7 @@ def _tool_call_digest(call: Mapping[str, Any]) -> str:
     name = str(call.get("name") or "unknown")
     arguments = call.get("arguments")
     fields: list[str] = []
-    if isinstance(arguments, Mapping):
+    if _is_mapping(arguments):
         keys = sorted(str(key) for key in arguments)
         fields.append("arguments=" + ",".join(keys[:24]))
         for key in _SAFE_ARGUMENTS:
@@ -219,7 +230,7 @@ def _child_report(row: Mapping[str, Any]) -> tuple[str, str, str] | None:
     if row.get("type") != "notification":
         return None
     data = row.get("data")
-    if not isinstance(data, Mapping) or data.get("kind") != "agent_completion":
+    if not _is_mapping(data) or data.get("kind") != "agent_completion":
         return None
     text = data.get("text")
     if not isinstance(text, str) or not text:
@@ -273,29 +284,25 @@ def _make_units(
     seq_end = int(rows[-1]["seq"])
     turn_id = _stable_id(session_id, kind, seq_start, seq_end)
     chunks = _split_utf8(text, MAX_UNIT_BYTES)
-    timestamps = [_timestamp(row) for row in rows]
-    timestamps = [value for value in timestamps if value is not None]
-    base = TranscriptUnit(
-        schema_version=_UNIT_SCHEMA_VERSION,
-        unit_id="",
-        turn_id=turn_id,
-        project_id=project_id,
-        session_id=session_id,
-        seq_start=seq_start,
-        seq_end=seq_end,
-        started_at=timestamps[0] if timestamps else None,
-        ended_at=timestamps[-1] if timestamps else None,
-        origin=origin,
-        kind=kind,
-        chunk_index=0,
-        chunk_count=len(chunks),
-        text="",
-    )
+    timestamps = [t for row in rows if (t := _timestamp(row)) is not None]
+    started_at = timestamps[0] if timestamps else None
+    ended_at = timestamps[-1] if timestamps else None
+    chunk_count = len(chunks)
     return [
-        replace(
-            base,
+        TranscriptUnit(
+            schema_version=_UNIT_SCHEMA_VERSION,
             unit_id=_stable_id(turn_id, str(index)),
+            turn_id=turn_id,
+            project_id=project_id,
+            session_id=session_id,
+            seq_start=seq_start,
+            seq_end=seq_end,
+            started_at=started_at,
+            ended_at=ended_at,
+            origin=origin,
+            kind=kind,
             chunk_index=index,
+            chunk_count=chunk_count,
             text=chunk,
         )
         for index, chunk in enumerate(chunks)
@@ -304,7 +311,7 @@ def _make_units(
 
 def _timestamp(row: Mapping[str, Any]) -> str | None:
     data = row.get("data")
-    if not isinstance(data, Mapping):
+    if not _is_mapping(data):
         return None
     value = data.get("created_at") or data.get("timestamp")
     return value if isinstance(value, str) else None
@@ -316,7 +323,7 @@ def _stable_id(*parts: str | int) -> str:
 
 
 def _bounded_text(value: str, max_chars: int) -> str:
-    clean = re.sub(r"\s+", " ", value).strip()
+    clean = " ".join(value.split())
     return clean if len(clean) <= max_chars else clean[: max_chars - 1] + "…"
 
 
@@ -330,8 +337,10 @@ def _bounded_utf8(value: str, max_bytes: int) -> str:
 def _split_utf8(value: str, max_bytes: int) -> list[str]:
     remaining = value.strip()
     chunks: list[str] = []
-    while len(remaining.encode("utf-8")) > max_bytes:
+    while True:
         encoded = remaining.encode("utf-8")
+        if len(encoded) <= max_bytes:
+            break
         prefix = encoded[:max_bytes].decode("utf-8", errors="ignore")
         split = max(prefix.rfind("\n\n"), prefix.rfind("\n"), prefix.rfind(" "))
         if split < max_bytes // 2:

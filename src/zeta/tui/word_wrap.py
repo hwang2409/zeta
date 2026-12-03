@@ -17,7 +17,7 @@ from prompt_toolkit.layout.screen import _CHAR_CACHE, Screen, WritePosition
 from prompt_toolkit.mouse_events import MouseEvent
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _WrapCell:
     source_char: str | None
     source_col: int | None
@@ -26,7 +26,7 @@ class _WrapCell:
     is_escape: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _WrapPlan:
     rows: tuple[tuple[_WrapCell, ...], ...]
     overflow: bool = False
@@ -66,11 +66,14 @@ def _build_wrap_cells(
             document_line = line[:-1]
 
     cells: list[_WrapCell] = []
+    append_cell = cells.append
+    char_cache = _CHAR_CACHE
+    wrap_cell = _WrapCell
     source_col = 0
     for style, text, *_ in document_line:
         if "[ZeroWidthEscape]" in style:
-            cells.append(
-                _WrapCell(
+            append_cell(
+                wrap_cell(
                     source_char=None,
                     source_col=None,
                     display_cell=text,
@@ -80,9 +83,9 @@ def _build_wrap_cells(
             )
             continue
         for source_char in text:
-            display_cell = _CHAR_CACHE[source_char, style]
-            cells.append(
-                _WrapCell(
+            display_cell = char_cache[source_char, style]
+            append_cell(
+                wrap_cell(
                     source_char=source_char,
                     source_col=source_col,
                     display_cell=display_cell,
@@ -131,13 +134,14 @@ def _build_wrap_plan(
         )
 
     cells, cursor_cell = _build_wrap_cells(line, cursor_col, is_input)
-    cells = [
-        cell
-        for cell in cells
-        if cell.source_col is None or cell.source_col >= source_start
-    ]
-    if cursor_cell is not None and cursor_cell.source_col < source_start:
-        cursor_cell = None
+    if source_start > 0:
+        cells = [
+            cell
+            for cell in cells
+            if cell.source_col is None or cell.source_col >= source_start
+        ]
+        if cursor_cell is not None and cursor_cell.source_col < source_start:
+            cursor_cell = None
     if width <= 0:
         return make_plan([cells], overflow=True)
 
@@ -155,25 +159,28 @@ def _build_wrap_plan(
     last_break_end: int | None = None
     wrap_count = 0
     index = 0
-    while index < len(cells):
+    n_cells = len(cells)
+    while index < n_cells:
         cell = cells[index]
-        if wrap_lines and cell.width and row_x + cell.width > width:
+        cell_width = cell.width
+        if wrap_lines and cell_width and row_x + cell_width > width:
             break_at = last_break_end if last_break_end is not None else index
             if break_at > row_start:
                 rows.append(cells[row_start:break_at])
                 row_start = break_at
                 wrap_count += 1
-                row_x = _prefix_width(get_line_prefix, lineno, wrap_count) + sum(
-                    cell.width for cell in cells[break_at:index]
-                )
+                row_x = _prefix_width(get_line_prefix, lineno, wrap_count)
+                for carry_idx in range(break_at, index):
+                    row_x += cells[carry_idx].width
                 if row_x >= width:
                     return make_plan(rows, overflow=True)
                 last_break_end = None
                 continue
 
-        if cell.source_char is not None and cell.source_char in " \t":
+        source_char = cell.source_char
+        if source_char == " " or source_char == "\t":
             last_break_end = index + 1
-        row_x += cell.width
+        row_x += cell_width
         index += 1
 
     rows.append(cells[row_start:])
@@ -181,16 +188,10 @@ def _build_wrap_plan(
         rows.append([])
 
     if cursor_cell is not None:
-        last_row = rows[-1]
-        last_row_x = (
-            first_prefix_width
-            if len(rows) == 1
-            else _prefix_width(get_line_prefix, lineno, len(rows) - 1)
-        ) + sum(cell.width for cell in last_row)
-        if wrap_lines and last_row_x + cursor_cell.width > width:
+        if wrap_lines and row_x + cursor_cell.width > width:
             rows.append([cursor_cell])
         else:
-            last_row.append(cursor_cell)
+            rows[-1].append(cursor_cell)
 
     return make_plan(rows)
 
@@ -205,6 +206,74 @@ def _word_wrap_height(
     cursor_col: int | None = None,
 ) -> int:
     """Return visual rows from the shared word-wrap plan."""
+
+    if slice_stop is None and width > 0:
+        first_prefix_width = _prefix_width(get_line_prefix, lineno, 0)
+        if first_prefix_width >= width:
+            return 10**8
+        has_cursor_cell = False
+        document_line = line
+        if line:
+            style, text, *_ = line[-1]
+            has_cursor_cell = (
+                style == ""
+                and text == " "
+                and (len(line) > 1 or cursor_col in (None, 0))
+            )
+            if has_cursor_cell:
+                document_line = line[:-1]
+        # Fast path for single-line ASCII input without escapes.
+        total_ascii_len = 0
+        all_simple_ascii = True
+        for style, text, *_ in document_line:
+            if "[ZeroWidthEscape]" in style:
+                continue
+            if not (text.isascii() and text.isprintable()):
+                all_simple_ascii = False
+                break
+            total_ascii_len += len(text)
+        if all_simple_ascii:
+            if first_prefix_width + total_ascii_len + (1 if has_cursor_cell else 0) <= width:
+                return 1
+            # Compute word-wrap row count directly on the ASCII string without
+            # allocating _WrapCell objects or _WrapPlan tuples.
+            combined = (
+                document_line[0][1]
+                if len(document_line) == 1 and "[ZeroWidthEscape]" not in document_line[0][0]
+                else "".join(
+                    text
+                    for style, text, *_ in document_line
+                    if "[ZeroWidthEscape]" not in style
+                )
+            )
+            row_count = 1
+            row_start = 0
+            row_x = first_prefix_width
+            last_break_end: int | None = None
+            wrap_count = 0
+            index = 0
+            n = len(combined)
+            while index < n:
+                if row_x + 1 > width:
+                    break_at = last_break_end if last_break_end is not None else index
+                    if break_at > row_start:
+                        row_count += 1
+                        row_start = break_at
+                        wrap_count += 1
+                        row_x = _prefix_width(get_line_prefix, lineno, wrap_count) + (
+                            index - break_at
+                        )
+                        if row_x >= width:
+                            return 10**8
+                        last_break_end = None
+                        continue
+                if combined[index] == " ":
+                    last_break_end = index + 1
+                row_x += 1
+                index += 1
+            if has_cursor_cell and row_x + 1 > width:
+                row_count += 1
+            return row_count
 
     plan = _build_wrap_plan(
         line,

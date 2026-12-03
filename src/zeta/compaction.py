@@ -60,9 +60,14 @@ def fallback_summary(source: str, *, max_chars: int) -> str:
             [FALLBACK_SUMMARY_PREFIX, f"source_sha256={digest}"], max_chars
         )
     rows = rows if isinstance(rows, list) else []
+    total_chars = len(FALLBACK_SUMMARY_PREFIX)
     for row in rows:
+        if total_chars > max_chars:
+            break
+        prev_len = len(lines)
         if not isinstance(row, Mapping):
             lines.append(f"summary: {str(row)[:400]}")
+            total_chars += 1 + len(lines[-1])
             continue
         role = str(row.get("role", "unknown"))[:100]
         content = row.get("content")
@@ -90,6 +95,8 @@ def fallback_summary(source: str, *, max_chars: int) -> str:
                 digest = hashlib.sha256(args.encode()).hexdigest()[:16]
                 name = str(call.get("name", "unknown"))[:400]
                 lines.append(f"tool: {name} args_sha256={digest}")
+        for line in lines[prev_len:]:
+            total_chars += 1 + len(line)
     return _bounded_summary(lines, max_chars)
 
 

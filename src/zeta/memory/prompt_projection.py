@@ -76,33 +76,41 @@ def _render(
     kinds: tuple[MemoryKind, ...],
     admitted: tuple[MemoryEntry, ...],
     omitted: dict[str, int],
+    *,
+    rendered_lines: dict[str, str] | None = None,
 ) -> str:
+    by_kind: dict[str, list[MemoryEntry]] = {}
+    for entry in admitted:
+        by_kind.setdefault(entry.kind, []).append(entry)
     sections: list[str] = []
     for kind in kinds:
-        entries = [entry for entry in admitted if entry.kind == kind.key]
+        entries = by_kind.get(kind.key)
         if not entries:
             continue
-        trusted = [
-            entry
-            for entry in entries
-            if not entry.automatic or entry.accepted_at is not None
-        ]
-        trusted_ids = {entry.id for entry in trusted}
-        automatic = [entry for entry in entries if entry.id not in trusted_ids]
-        if trusted:
-            sections.append(
-                f"## {escape(kind.name, quote=True)}\n"
-                + "\n".join(_entry_line(entry) for entry in trusted)
+        trusted: list[str] = []
+        automatic: list[str] = []
+        for entry in entries:
+            line = (
+                rendered_lines[entry.id]
+                if rendered_lines is not None
+                else _entry_line(entry)
             )
+            if not entry.automatic or entry.accepted_at is not None:
+                trusted.append(line)
+            else:
+                automatic.append(line)
+        kind_name = escape(kind.name, quote=True)
+        if trusted:
+            sections.append(f"## {kind_name}\n" + "\n".join(trusted))
         if automatic:
             sections.append(
                 _AUTOMATIC_MEMORY_START
                 + "\n"
                 + _AUTOMATIC_MEMORY_FRAME
                 + "\n\n## "
-                + escape(kind.name, quote=True)
+                + kind_name
                 + "\n"
-                + "\n".join(_entry_line(entry) for entry in automatic)
+                + "\n".join(automatic)
                 + "\n"
                 + _AUTOMATIC_MEMORY_END
             )
@@ -153,13 +161,29 @@ def render_entry_memory(
         eligible.extend(entries[: kind.prompt_max_entries])
         omitted_for_limit[kind.key] = max(0, len(entries) - kind.prompt_max_entries)
 
+    rendered_lines = {entry.id: _entry_line(entry) for entry in eligible}
+
     def candidate(count: int) -> tuple[str, dict[str, int]]:
         omitted = dict(omitted_for_limit)
         for entry in eligible[count:]:
             omitted[entry.kind] = omitted.get(entry.kind, 0) + 1
-        return _render(state, kinds, tuple(eligible[:count]), omitted), omitted
+        return (
+            _render(
+                state,
+                kinds,
+                tuple(eligible[:count]),
+                omitted,
+                rendered_lines=rendered_lines,
+            ),
+            omitted,
+        )
 
-    low, high = 0, len(eligible)
+    total = len(eligible)
+    full_block, full_omitted = candidate(total)
+    if len(full_block.encode("utf-8")) <= byte_cap:
+        return MemoryPromptProjection(full_block, sum(full_omitted.values()))
+
+    low, high = 0, max(0, total - 1)
     while low < high:
         middle = (low + high + 1) // 2
         block, _ = candidate(middle)
@@ -172,7 +196,7 @@ def render_entry_memory(
         # The project ID and omission report can exceed a caller-supplied tiny
         # test cap. Keep the valid complete envelope; the production cap always
         # has ample room for this fixed overhead.
-        block = _render(state, kinds, (), {})
+        block = _render(state, kinds, (), {}, rendered_lines=rendered_lines)
         omitted = {}
     return MemoryPromptProjection(block, sum(omitted.values()))
 
