@@ -1,4 +1,4 @@
-"""One task, one ACP session, one process group; no runtime or approval wiring."""
+"""One task, one ACP session, one process group; no model-facing tool wiring."""
 
 from __future__ import annotations
 
@@ -21,7 +21,6 @@ from acp.schema import (
     DeniedOutcome,
     Implementation,
     PermissionOption,
-    RequestPermissionRequest,
     RequestPermissionResponse,
     TextContentBlock,
     ToolCallProgress,
@@ -29,15 +28,18 @@ from acp.schema import (
     ToolCallUpdate,
 )
 
+from ..core.approval import ACP_PERMISSION_TOOL, ApprovalDecision
 from ..core.process_env import acp_subprocess_env
+from ..protocol.types import ToolCall
 from ..tools._shared.background_spawn import _DeferredCancellation, _terminate_process
 from ..tools._shared.process import BACKGROUND_TERM_GRACE_SECONDS
 from . import client
+from ._permission import approval_facts
 from .client import ACPError, BoundedACPTransport
 from .config import ACPAgentConfig
 
 _Publish = Callable[[str, Literal["stdout", "stderr"]], None]
-_Permission = Callable[[RequestPermissionRequest], Awaitable[str | None]]
+_Approval = Callable[[ToolCall, asyncio.Event], Awaitable[ApprovalDecision | None]]
 _TRUNCATED = "\n[ACP progress truncated]\n"
 
 
@@ -64,18 +66,23 @@ class ACPDelegation:
         session_cwd: str | Path,
         max_output_chars: int = 10_000,
         publish: _Publish | None = None,
-        request_permission: _Permission | None = None,
+        request_approval: _Approval | None = None,
+        agent_name: str = "",
+        outer_call_id: str = "",
     ) -> ACPResult:
         """Run one text turn. Cancellation propagates only after reaping the Agent.
 
         The caller supplies the trusted absolute cwd and its result character budget.
-        Publish is synchronous. The optional internal permission hook returns an offered
-        once-only option ID (or None) and must cooperate with task cancellation.
+        Publish is synchronous. Bind the durable approval owner to request_approval;
+        agent_name and outer_call_id identify this invocation in its approvals.
         """
         cwd = os.fspath(session_cwd)
         if not os.path.isabs(cwd) or not 1 <= len(task) <= 100_000 or max_output_chars < 1:
             raise ACPError("acp_config", "invalid delegation input")
-        return await _Run(publish, request_permission, max_output_chars).run(self.config, cwd, task)
+        if request_approval is not None and (not agent_name or not outer_call_id):
+            raise ACPError("acp_config", "approval identity required")
+        run = _Run(publish, request_approval, agent_name, outer_call_id, max_output_chars)
+        return await run.run(self.config, cwd, task)
 
 
 class _ProcessStreams(asyncio.subprocess.SubprocessStreamProtocol):
@@ -96,9 +103,15 @@ class _ProcessStreams(asyncio.subprocess.SubprocessStreamProtocol):
 
 
 class _Run:
-    def __init__(self, publish: _Publish | None, permission: _Permission | None, result_limit: int) -> None:
+    def __init__(
+        self, publish: _Publish | None, approval: _Approval | None,
+        agent_name: str, outer_call_id: str, result_limit: int,
+    ) -> None:
         self.publish = publish
-        self.permission = permission
+        self.approval = approval
+        self.agent_name = agent_name
+        self.outer_call_id = outer_call_id
+        self.permission_ids: set[str] = set()
         self.result_left = result_limit
         self.progress_left = client.PROGRESS_BYTES - len(_TRUNCATED)
         self.progress_truncated = False
@@ -110,7 +123,7 @@ class _Run:
         self.stderr_task: asyncio.Task | None = None
         self.exit_task: asyncio.Task | None = None
         self.close_task: asyncio.Task | None = None
-        self.permissions: set[asyncio.Task[str | None]] = set()
+        self.permissions: dict[asyncio.Task[ApprovalDecision | None], asyncio.Event] = {}
         self.transport: BoundedACPTransport | None = None
         self.connection = None
         self.can_close_session = False
@@ -249,33 +262,59 @@ class _Run:
         self, session_id: str, tool_call: ToolCallUpdate, options: list[PermissionOption], **_: object,
     ) -> RequestPermissionResponse:
         denied = RequestPermissionResponse(outcome=DeniedOutcome(outcome="cancelled"))
-        ids = {option.option_id for option in options}
-        if (self.transport.closing or not self.transport.prompting or self.transport.prompt_settled.is_set()
-                or session_id != self.transport.session_id or not ids or len(ids) != len(options) or "" in ids):
-            self.transport.fail("acp_protocol", "invalid permission request")
-            return denied
-        if self.permission is None:
-            return denied
-        request = RequestPermissionRequest(session_id=session_id, tool_call=tool_call, options=options)
-
-        async def decide() -> str | None:
-            return await self.permission(request)
-
-        decision = asyncio.create_task(decide(), name="acp.permission")
-        self.permissions.add(decision)
         try:
-            selected = await decision
-            if not self.transport.closing and not self.transport.failure and any(
-                option.option_id == selected and option.kind in {"allow_once", "reject_once"} for option in options
-            ):
-                return RequestPermissionResponse(outcome=AllowedOutcome(outcome="selected", option_id=selected))
-        except asyncio.CancelledError:
+            self._validate_permission(session_id, tool_call, options)
+            facts = approval_facts(self.agent_name, tool_call)
+            if self.approval is None:
+                return denied
+            index = len(self.permission_ids)
+            call = ToolCall(f"{self.outer_call_id}:acp-permission:{index}", ACP_PERMISSION_TOOL, facts)
+            answer = await self._approve(call)
+        except ACPError as exc:
+            self.transport.fail(exc.kind, exc.reason)
             return denied
-        except Exception:  # noqa: BLE001 - never expose callback errors to SDK diagnostics
-            self.transport.fail("acp_protocol", "permission callback failed")
-        finally:
-            self.permissions.discard(decision)
+        except Exception:  # noqa: BLE001 - never expose approval diagnostics to the Agent
+            self.transport.fail("acp_protocol", "permission approval failed")
+            return denied
+        kind = {ApprovalDecision.ALLOW: "allow_once", ApprovalDecision.DENY: "reject_once"}.get(answer)
+        selected = next((option.option_id for option in options if option.kind == kind), None)
+        if selected is not None:
+            return RequestPermissionResponse(outcome=AllowedOutcome(outcome="selected", option_id=selected))
         return denied
+
+    def _validate_permission(
+        self, session_id: str, tool_call: ToolCallUpdate, options: list[PermissionOption],
+    ) -> None:
+        ids = {option.option_id for option in options}
+        call_id = tool_call.tool_call_id
+        if (self.transport.closing or self.transport.failure or not self.transport.prompting
+                or self.transport.prompt_settled.is_set() or session_id != self.transport.session_id
+                or not call_id.strip() or call_id in self.permission_ids
+                or not ids or len(ids) != len(options) or any(not value.strip() for value in ids)):
+            raise ACPError("acp_protocol", "invalid permission request")
+        # Option IDs are echoed verbatim, never used as display or authorization facts.
+        try:
+            for option_id in ids:
+                option_id.encode()
+        except UnicodeError:
+            raise ACPError("acp_protocol", "invalid permission option") from None
+        self.permission_ids.add(call_id)
+
+    async def _approve(self, call: ToolCall) -> ApprovalDecision | None:
+        assert self.approval is not None
+        abort = asyncio.Event()
+        decision = asyncio.create_task(self.approval(call, abort), name="acp.permission")
+        self.permissions[decision] = abort
+        try:
+            try:
+                answer = await asyncio.shield(decision)
+            except asyncio.CancelledError:
+                abort.set()
+                answer = await _DeferredCancellation().finish(decision)
+            stopping = abort.is_set() or self.transport.closing or self.transport.failure
+            return None if stopping and answer is not ApprovalDecision.DENY else answer
+        finally:
+            self.permissions.pop(decision)
 
     async def create_terminal(self, **_: object) -> None:
         # SDK treats omitted terminal callbacks as optional successful no-ops.
@@ -300,25 +339,12 @@ class _Run:
         transport = self.transport
         connection, self.connection = self.connection, None
         try:
-            for decision in self.permissions:
-                decision.cancel()
-            if connection is not None and not transport.failure and process.returncode is None:
-                session_id = transport.session_id
-                try:
-                    async with asyncio.timeout(client.CLOSE_SECONDS):
-                        with suppress(TimeoutError):
-                            async with asyncio.timeout(client.CLOSE_SECONDS / 2):
-                                await transport.incoming_idle.wait()
-                        if cancel_turn and session_id is not None:
-                            with suppress(TimeoutError):
-                                async with asyncio.timeout(client.CLOSE_SECONDS / 2):
-                                    await connection.cancel(session_id=session_id)
-                                    await transport.prompt_settled.wait()
-                        if self.can_close_session and session_id is not None and not transport.failure:
-                            await connection.close_session(session_id=session_id)
-                except Exception:  # noqa: BLE001 - never expose Agent close diagnostics
-                    if not cancel_turn and not transport.failure:
-                        transport.fail("acp_protocol", "session close failed")
+            for abort in self.permissions.values():
+                abort.set()
+            # Durable settlement must outlive the SDK handlers and transport.
+            await asyncio.gather(*self.permissions, return_exceptions=True)
+            if connection is not None and process.returncode is None:
+                await self._close_protocol(connection, transport, cancel_turn)
         finally:
             try:
                 if connection is not None:
@@ -339,6 +365,29 @@ class _Run:
                             await streams.stdin.wait_closed()
                     tasks = [task for task in (self.stderr_task, self.exit_task) if task is not None]
                     await asyncio.gather(*tasks)
+
+
+    async def _close_protocol(
+        self, connection: acp.ClientSideConnection, transport: BoundedACPTransport, cancel_turn: bool,
+    ) -> None:
+        session_id = transport.session_id
+        try:
+            async with asyncio.timeout(client.CLOSE_SECONDS):
+                with suppress(TimeoutError):
+                    async with asyncio.timeout(client.CLOSE_SECONDS / 2):
+                        await transport.incoming_idle.wait()
+                if transport.failure or session_id is None:
+                    return
+                if cancel_turn:
+                    with suppress(TimeoutError):
+                        async with asyncio.timeout(client.CLOSE_SECONDS / 2):
+                            await connection.cancel(session_id=session_id)
+                            await transport.prompt_settled.wait()
+                if self.can_close_session and not transport.failure:
+                    await connection.close_session(session_id=session_id)
+        except Exception:  # noqa: BLE001 - never expose Agent close diagnostics
+            if not cancel_turn and not transport.failure:
+                transport.fail("acp_protocol", "session close failed")
 
 
 def _safe_text(text: str) -> str:

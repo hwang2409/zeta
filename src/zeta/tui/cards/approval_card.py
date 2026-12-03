@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
+
 from rich.console import Group, RenderableType
 from rich.panel import Panel
 from rich.text import Text
 
+from ...core.approval import ACP_PERMISSION_TOOL
 from ...tools._shared.shell import MacroDisplay
 from .. import theme
 from .base import arguments as _arguments
@@ -45,7 +48,11 @@ def render_approval_card(
         raw_command = _command(arguments)
         command = str(raw_command) if raw_command is not None else None
         argv = ()
-    if command is not None:
+    once_only = tool_name == ACP_PERMISSION_TOOL
+    if once_only:
+        for name, value in arguments.items():
+            body_parts.append(Text(f"{name}: {json.dumps(value, ensure_ascii=False)}", overflow="fold"))
+    elif command is not None:
         body_parts.append(Text(f"command={command}", style=theme.DIM, overflow="fold"))
         if argv:
             body_parts.append(Text("argv:", style=theme.DIM))
@@ -68,7 +75,9 @@ def render_approval_card(
             body_parts.append(
                 Text(f"{name}={value}", style=theme.DIM, overflow="fold")
             )
-    if shortcut:
+    if once_only:
+        affordance = "y approve once · n deny" if shortcut else f"/approve {key} · /deny {key}"
+    elif shortcut:
         affordance = "y approve · n deny · /always grants tool/action for this session"
     else:
         affordance = (
@@ -77,9 +86,10 @@ def render_approval_card(
             else "/approve · /always · /deny"
         )
     body_parts.append(Text(affordance, style=theme.AFFORDANCE))
-    body_parts.append(
-        Text("/always covers any arguments · /permissions shows rules", style=theme.DIM)
-    )
+    if not once_only:
+        body_parts.append(
+            Text("/always covers any arguments · /permissions shows rules", style=theme.DIM)
+        )
     return Panel(
         Group(*body_parts),
         border_style=theme.WARNING,

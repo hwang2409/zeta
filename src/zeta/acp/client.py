@@ -95,7 +95,7 @@ class BoundedACPTransport:
         self.session_id: str | None = None
         self.prompting = False
         self.prompt_settled = asyncio.Event()
-        self.incoming: set[int | str] = set()
+        self.incoming: dict[int | str, str] = {}
         self.incoming_idle = asyncio.Event()
         self.incoming_idle.set()
         # Keep retired outgoing IDs for the lifetime of this one-shot connection.
@@ -113,10 +113,13 @@ class BoundedACPTransport:
         self.prompt_settled.set()
 
     async def send(self, message: dict[str, Any]) -> None:
-        if self.failure or self.closed:
-            return
         request_id = message.get("id")
         method = message.get("method")
+        permission_reply = method is None and self.incoming.get(request_id) == "session/request_permission"
+        if self.closed or (self.failure and not permission_reply):
+            return
+        if permission_reply and message.get("error", {}).get("code") == -32800:
+            message = {"jsonrpc": "2.0", "id": request_id, "result": {"outcome": {"outcome": "cancelled"}}}
         if method is not None and request_id is not None:
             if request_id in self.outgoing:
                 self.fail("acp_protocol", "duplicate outgoing request")
@@ -135,7 +138,7 @@ class BoundedACPTransport:
                 return
             self.writer.write(data)
             if method is None and request_id in self.incoming:
-                self.incoming.remove(request_id)
+                del self.incoming[request_id]
                 if not self.incoming:
                     self.incoming_idle.set()
             await self.writer.drain()
@@ -230,7 +233,7 @@ class BoundedACPTransport:
         if method == "session/request_permission" and isinstance(message.get("params"), dict):
             # The SDK expands top-level metadata into callback keyword arguments.
             message["params"].pop("_meta", None)
-        self.incoming.add(request_id)
+        self.incoming[request_id] = method
         self.incoming_idle.clear()
         return True
 

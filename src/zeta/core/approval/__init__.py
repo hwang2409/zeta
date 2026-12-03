@@ -93,6 +93,7 @@ class SessionGrantNotFound(ValueError):
         self.grant = grant
 
 
+ACP_PERMISSION_TOOL = "acp_permission"
 ApprovalKey = str | tuple[str, str]
 _BINDING_UNAVAILABLE = "approval binding unavailable; submit a new tool request"
 
@@ -214,6 +215,8 @@ class ApprovalRequest:
     def always_allow_rule(self) -> ApprovalRule:
         """Return the tool/action session grant offered for this request."""
 
+        if self.tool_call.name == ACP_PERMISSION_TOOL:
+            raise ValueError("external ACP approvals are once-only")
         if not self.capability_resolved:
             raise ValueError(
                 f"cannot resolve persisted tool call: {self.tool_call.name}"
@@ -987,6 +990,12 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         execution_token: str | None = None,
         capability: ApprovalCapability,
     ) -> ApprovalDecision | None:
+        return self._abort_or_winner(request_id, execution_token=execution_token, capability=capability)
+
+    def _abort_or_winner(
+        self, request_id: str, *, capability: ApprovalCapability | None,
+        execution_token: str | None = None,
+    ) -> ApprovalDecision | None:
         if self._request_serve_abort(request_id) is not None:
             self.discard_authorization(request_id)
             return None
@@ -1010,7 +1019,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             decision = _resolved_decision(state[1] if state is not None else None)
         if decision is ApprovalDecision.ALLOW:
             return (self.finish_approval(request_id, capability, execution_token)
-                    if execution_token is not None else decision)
+                    if execution_token is not None and capability is not None else decision)
         self.discard_authorization(request_id)
         return decision
 
@@ -1173,10 +1182,11 @@ class ApprovalPolicy(ApprovalAbortPolicy):
     async def authorize(
         self, tool_call: ToolCall, abort_signal: _AbortSignal, *,
         persist_request: bool = True, execution_token: str | None = None,
-        capability: ApprovalCapability, on_pending: Callable[[], None] | None = None,
+        capability: ApprovalCapability | None, on_pending: Callable[[], None] | None = None,
         on_resolved: Callable[[], None] | None = None,
     ) -> ApprovalDecision | None:
-        cwd = capability.path_cwd
+        """Authorize a capability, or force ASK for a fresh synthetic external request."""
+        cwd = capability.path_cwd if capability is not None else None
         return await self.authorize_request(
             self._require_store(), tool_call, capability, abort_signal,
             key=tool_call.id, rule_cwd=cwd, target_cwd=lambda: cwd,
@@ -1186,7 +1196,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         )
 
     async def authorize_request(
-        self, store: ConversationStore, tool_call: ToolCall, capability: ApprovalCapability,
+        self, store: ConversationStore, tool_call: ToolCall, capability: ApprovalCapability | None,
         abort_signal: _AbortSignal, *, key: ApprovalKey, rule_cwd: str | None,
         target_cwd: Callable[[], str | None], persist_request: bool,
         execution_token: str | None, on_pending: Callable[[], None] | None,
@@ -1204,6 +1214,11 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         if state is None and persist_request:
             state = await store.approval_state(request_id)
             state = store.approval_state_now(request_id) or state
+        if capability is None and (
+            state is not None or tool_call.name != ACP_PERMISSION_TOOL or not persist_request
+            or execution_token is not None or key != tool_call.id
+        ):
+            raise ValueError("external approval requires a fresh synthetic tool call")
         # Already-settled unbound calls use the store's execution owner, not the
         # pending authorization owner. Live and recovery can both reach here.
         if state is not None and state[1] is not None and not self._binding_required(key, capability):
@@ -1236,7 +1251,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             return store.closed, None
 
         try:
-            if state is None:
+            if state is None and capability is not None:
                 authorization = await self.authorize_capability(
                     tool_call, capability, request_key=key, rule_cwd=rule_cwd, target_cwd=target_cwd,
                 )
@@ -1258,11 +1273,19 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                         on_resolved()
                     decision = current_decision(state[1])
                     return (self.finish_approval(key, capability, execution_token)
-                            if decision is ApprovalDecision.ALLOW else decision)
+                            if decision is ApprovalDecision.ALLOW and capability is not None else decision)
             if self._serve_control is not None:
-                await self._approval_slots.acquire()
-                slot = True
-            request = self._bound_request(key, tool_call, action=capability.action, label=label)
+                if capability is None:
+                    slot = await self._acquire_external_slot(abort_signal)
+                    if not slot:
+                        return None
+                else:
+                    await self._approval_slots.acquire()
+                    slot = True
+            if capability is None and abort_signal.is_set():
+                return None
+            action = capability.action if capability is not None else None
+            request = self._bound_request(key, tool_call, action=action, label=label)
             # From here on, even a publish that raises after writing must
             # leave no usable approval behind.
             published = True
@@ -1285,7 +1308,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 abort_signal, current=current, abort_or_winner=abort_or_winner,
             )
             return (self.finish_approval(key, capability, execution_token)
-                    if decision is ApprovalDecision.ALLOW else decision)
+                    if decision is ApprovalDecision.ALLOW and capability is not None else decision)
         except Exception:
             if published and persist_request and not store.closed:
                 store.resolve_approval(request_id, "abort", reason="turn_canceled")
@@ -1297,6 +1320,26 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             if entry is not None:
                 entry[1].cancel()
             self._authorizing.pop(key, None)
+
+    async def _acquire_external_slot(self, signal: _AbortSignal) -> bool:
+        if signal.is_set():
+            return False
+        if not self._approval_slots.locked():
+            return await self._approval_slots.acquire()
+        slot = asyncio.create_task(self._approval_slots.acquire())
+        abort = asyncio.create_task(signal.wait())
+        try:
+            try:
+                await asyncio.wait((slot, abort), return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                slot.cancel()
+                abort.cancel()
+                await asyncio.gather(slot, abort, return_exceptions=True)
+        except asyncio.CancelledError:
+            if slot.done() and not slot.cancelled() and slot.result():
+                self._approval_slots.release()
+            raise
+        return not slot.cancelled() and slot.result()
 
     @staticmethod
     def _binding_required(key: ApprovalKey, capability: ApprovalCapability) -> bool:
@@ -1334,10 +1377,12 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         self,
         request_id: str,
         *,
-        capability: ApprovalCapability,
+        capability: ApprovalCapability | None,
     ) -> ApprovalDecision | None:
         settlement = self._request_serve_abort(request_id)
         if settlement is None:
+            if capability is None:
+                return self._abort_or_winner(request_id, capability=None)
             return await self.abort_or_winner(request_id, capability=capability)
         # the serve gate is cancel-safe: a cancelled turn leaves the abort running
         resolution = await settlement
