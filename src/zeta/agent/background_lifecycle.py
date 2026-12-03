@@ -8,12 +8,15 @@ from collections.abc import Awaitable, Callable
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..core.agent_progress import live_agent_lifecycle, publish_child_ended
+from ..core.checkpoints.mutation import AppendConversationRows, ConversationRow
 from ..core.child_runs import marker_supports_recovery
 from ..core.store import ConversationEntry, ConversationStore
 from ..protocol.types import (
+    ASSISTANT_RESPONSE_STATE,
+    ASSISTANT_RESPONSE_SYNTHETIC,
     Message,
     MessageRole,
     StreamEvent,
@@ -21,6 +24,7 @@ from ..protocol.types import (
     TextContent,
     ToolCall,
     ToolResult,
+    ToolUseContent,
 )
 from . import conversation_channel
 from .background_owner import BackgroundAgentOwner
@@ -45,6 +49,37 @@ from .turn_limit import (
     project_payload,
     write_background_turn_limit,
 )
+
+if TYPE_CHECKING:
+    from ..runtime.loop import AgentLoop
+
+
+async def _publish_background_start(
+    loop: AgentLoop, call: ToolCall, result: ToolResult, child_id: str,
+    child_path: str, depth: int, *, spawned: bool,
+) -> None:
+    receipt = Message(MessageRole.TOOL_RESULT, [TextContent(result.content)], tool_result=result)
+    if not spawned:
+        # Parallel agent calls rely on synchronous publication in dispatch order.
+        loop.store.append_message(receipt)
+        return
+    # Keep the discoverable receipt paired without leaving a pending tool.
+    anchor = Message(
+        MessageRole.ASSISTANT, [ToolUseContent(call)],
+        metadata={ASSISTANT_RESPONSE_STATE: ASSISTANT_RESPONSE_SYNTHETIC},
+    )
+    try:
+        await loop.store._commit_address_async(AppendConversationRows((
+            ConversationRow("message", {"message": anchor.to_dict()}),
+            ConversationRow("message", {"message": receipt.to_dict()}),
+        )))
+    except (Exception, asyncio.CancelledError):
+        loop._background_owner.cancel(child_id)
+        raise
+    loop._publish_background_event(StreamEvent(
+        StreamEventType.TOOL_EXECUTION_START, tool_call=call,
+        data={"child_session_path": child_path, "depth": depth},
+    ))
 
 
 def _nested_canceled_result(marker: dict[str, object]) -> ToolResult:

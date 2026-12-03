@@ -7,31 +7,24 @@ import json
 import logging
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager, nullcontext
-from dataclasses import asdict
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from ..acp.config import ACPAgentConfig, ACPConfigError, load_acp_config
+from ..acp._child import _ExternalChild
 from ..core.abort import AbortSignal as ToolAbortSignal
-from ..core.agent_state import _lifecycle_elapsed
-from ..core.checkpoints.mutation import AppendConversationRows, ConversationRow
 from ..core.store import MAX_AGENT_NOTIFICATION_TEXT, ConversationStore
 from ..core.store._async_writes import (
     _AllocateAgentIndexCommand,
-    _CommitExternalProcessCommand,
     _RegisterAgentChildCommand,
 )
 from ..media.image_policy import image_policy_for_provider
 from ..path_identity import same_physical_path
 from ..project_registry import ProjectRegistryError
 from ..protocol.types import (
-    ASSISTANT_RESPONSE_STATE,
-    ASSISTANT_RESPONSE_SYNTHETIC,
-    MESSAGE_ORIGIN_METADATA,
     CompletionBackend,
     Message,
     MessageOrigin,
@@ -41,7 +34,6 @@ from ..protocol.types import (
     TextContent,
     ToolCall,
     ToolResult,
-    ToolUseContent,
     assistant_text,
     harness_notice,
     is_owned_completion_backend,
@@ -56,7 +48,6 @@ from ..runtime.offload import await_joined_offload
 from ..runtime.prompt import RuntimePrompt
 from ..tools import ToolRegistry, ToolStreamPublisher
 from ..tools._shared.cwd_state import require_bash_cwd
-from ..tools._shared.tool_process_record import ExternalProcessRecord
 from ..tools.agent import ChildApprovalPolicy, agent_stats
 from ..tools.ask_parent import register_ask_parent
 from ..tools.finish import register as register_finish
@@ -65,6 +56,7 @@ from . import budget
 from . import child_context as _child_context
 from .background_lifecycle import (
     _complete_despite_cancellation,
+    _publish_background_start,
     finish_background_child,
 )
 from .child_context import (
@@ -96,6 +88,7 @@ from .receipt import (
     child_cleanup_details,
     recoverable_error_result,
 )
+from .result_payload import _foreground_terminal_stats
 from .resume_descriptor import preset_snapshot
 from .tool_results import validated_tool_result
 from .turn_limit import (
@@ -114,7 +107,7 @@ _compose_child_system_prompt = _child_context._compose_child_system_prompt
 logger = logging.getLogger(__name__)
 _EMPTY_METADATA: Mapping[str, object] = MappingProxyType({})
 if TYPE_CHECKING:
-    from ..acp.session import ACPSession
+    from ..acp._child import _ExternalTurn
     from ..runtime.loop import AgentLoop
 
 
@@ -143,7 +136,7 @@ async def consume_child(
     background: bool = False,
     finish_turn_limit: Callable[[str], dict[str, object]] | None = None,
     hold_wake: HoldWake = NO_HOLD_WAKE,
-    external_session: ACPSession | None = None,
+    _external_turn: _ExternalTurn | None = None,
 ) -> dict[str, object]:
     """Consume one child loop, including nested lifecycle events."""
     final_message: Message | None = None
@@ -256,8 +249,8 @@ async def consume_child(
 
     stream = ChildStream(child_path, child_loop.agent_instance_id)
     try:
-        if external_session is not None:
-            events = _external_turn(child_loop, external_session, prompt, origin, record_tool_call)
+        if _external_turn is not None:
+            events = _external_turn(child_loop, prompt, origin, record_tool_call)
         elif notification_turn:
             events = child_loop.run_notification_turn()
         elif harness_notice_message is not None:
@@ -408,39 +401,6 @@ async def consume_child(
 
 class ChildRecoveryPolicyError(ValueError):
     """A policy conflict with a safe, user-facing recovery reason."""
-
-
-async def _external_turn(
-    child: AgentLoop, session: ACPSession, prompt: str, origin: MessageOrigin,
-    record_tool_call: Callable[[], None],
-) -> AsyncIterator[StreamEvent]:
-    flow = await child._ensure_step_delivery()
-    if prompt:
-        await child.store.append_message_async(Message(
-            MessageRole.USER, [TextContent(prompt)], metadata={MESSAGE_ORIGIN_METADATA: origin.value},
-        ))
-    request = await flow.prepare_request("idle_start", ())
-    if request.overflow_message is not None:
-        raise ValueError("external child input exceeds the delivery budget")
-    suffix = [block.text for msg in request.messages for block in msg.content if isinstance(block, TextContent)]
-    text = "\n\n".join(part for part in (prompt, *suffix) if part)
-    if not text:
-        return
-    control = child.child_turn_control
-    if control is not None:
-        control.begin_completion()
-    yield StreamEvent(StreamEventType.TURN_START)
-    result, called = await session.prompt(text)
-    for _ in range(called):
-        record_tool_call()
-    reply = Message(MessageRole.ASSISTANT, [TextContent(result)])
-    await child.store.append_message_async(reply)
-    publications = await child._acknowledge_step_delivery()
-    for event in child._delivery_publication_events(publications):
-        child._publish_background_event(event)
-    if control is not None:
-        control.finish_completion()
-    yield StreamEvent(StreamEventType.TURN_END, message=reply, data={"tool_calls": 0})
 
 
 async def _build_child_loop(
@@ -683,56 +643,6 @@ async def spawn_child(
     return result
 
 
-async def _select_external_profile(
-    loop: AgentLoop, harness: str, *, background: bool,
-) -> ACPAgentConfig:
-    if not background or loop.plan_mode:
-        raise ChildControlError(
-            "invalid_params", detail="agent error: external profiles require background execution outside plan mode",
-        )
-    if not loop.store.external_child_process_enabled:
-        raise ChildControlError(
-            "state_unavailable", detail="agent error: external children require the current home storage format",
-        )
-    scope = getattr(loop, "_live_config_scope", None)
-    try:
-        configs = await await_joined_offload(load_acp_config, scope.home if scope else None)
-    except ACPConfigError as exc:
-        raise ChildControlError("state_unavailable", detail=str(exc)) from exc
-    config = configs.get(harness)
-    if config is None:
-        raise ChildControlError(
-            "state_unavailable", detail=f"agent error: {harness} is not enabled in home acp.json",
-        )
-    return config
-
-
-def _external_resume_descriptor(harness: str, cwd: str, description: str, depth: int) -> dict[str, Any]:
-    return {"harness": harness, "process": None, "cwd": cwd, "description": description, "depth": depth}
-
-
-@asynccontextmanager
-async def _external_child_session(
-    parent_store: ConversationStore, child_store: ConversationStore, run_id: str,
-    harness: str, config: ACPAgentConfig,
-) -> AsyncIterator[ACPSession]:
-    from ..acp.session import ACPSession
-
-    async def commit_process(record: ExternalProcessRecord) -> None:
-        await parent_store._commit_storage_command(_CommitExternalProcessCommand(
-            run_id=run_id, process=asdict(record),
-        ))
-
-    session = ACPSession(child_store.session_dir)
-    try:
-        await session.start(config, str(child_store.cwd), run_id, harness, commit_process)
-        yield session
-    finally:
-        cleanup = asyncio.create_task(session.close())
-        if await _complete_despite_cancellation(cleanup):
-            raise asyncio.CancelledError
-
-
 async def _run_child(
     loop: AgentLoop,
     tool_call: ToolCall | None,
@@ -865,10 +775,10 @@ async def _run_child(
             nesting_error, code="operation_busy",
         )
     child_backend = None
-    external_config = None
+    external_child = None
     if preset.harness is not None:
         try:
-            external_config = await _select_external_profile(loop, preset.harness, background=background)
+            external_child = await _ExternalChild.select(loop, preset.harness, background=background)
         except ChildControlError as exc:
             assert exc.detail is not None
             return failure(exc.detail, code=exc.code, public_detail=True)
@@ -988,7 +898,7 @@ async def _run_child(
             await await_joined_offload(
                 account_context.child_snapshot, getattr(child_backend, "provider", None)
             )
-            if account_context is not None and external_config is None
+            if account_context is not None and external_child is None
             else None
         )
     except BaseException:
@@ -996,8 +906,8 @@ async def _run_child(
         raise
     selected_accounts = child_account_pins.snapshot() if child_account_pins is not None else {}
     resume = None
-    if preset.harness is not None:
-        resume = _external_resume_descriptor(preset.harness, child_cwd, description, child_depth)
+    if external_child is not None:
+        resume = external_child.resume_descriptor(child_cwd, description, child_depth)
     elif background and loop.store.child_recovery_enabled:
         provider = getattr(child_backend, "provider", None)
         resolved_model, _ = _child_model_and_budget(loop, child_backend, provider, model)
@@ -1130,20 +1040,10 @@ async def _run_child(
         prompt=prompt, description=description, preset=preset, child_depth=child_depth,
         child_instance_id=child_instance_id, background=background, follow_up_loop=follow_up_loop,
         child_policy=child_policy, child_account_pins=child_account_pins, external=external,
-        external_config=external_config,
+        external_child=external_child,
         abort_signal=abort_signal, publisher=publisher, validate_result=validate_result,
         error_message=error_message, execution_context=execution_context,
     )
-
-
-def _foreground_terminal_stats(
-    child_store: ConversationStore, state: str, turns_used: int,
-) -> dict[str, object]:
-    lifecycle = child_store.agent_lifecycle() or {}
-    stats = agent_stats(lifecycle, status=state, turns_used=turns_used)
-    stats["turns_used"] = turns_used
-    stats["elapsed"] = _lifecycle_elapsed(lifecycle)
-    return stats
 
 
 async def _run_installed_child(
@@ -1170,7 +1070,7 @@ async def _run_installed_child(
     execution_context: ToolExecutionContext | None,
     activation: asyncio.Event | None = None,
     resumed_idle: bool = False,
-    external_config: ACPAgentConfig | None = None,
+    external_child: _ExternalChild | None = None,
 ) -> dict[str, object] | str:
     child_path = str(child_store.session_dir)
     setup_task = asyncio.current_task()
@@ -1227,7 +1127,7 @@ async def _run_installed_child(
 
         loop._create_task(notify_parent())
 
-    if external_config is None and run_owner.provider_recovery_enabled:
+    if external_child is None and run_owner.provider_recovery_enabled:
         run_owner.bind_provider_recovery(loop, child_loop.backend, description)
     child_loop._set_pre_dispatch_step = set_pre_dispatch_step
     child_loop._report_pre_dispatch_stall = report_pre_dispatch_stall
@@ -1396,15 +1296,11 @@ async def _run_installed_child(
             terminal_state, text or terminal_text, child_turns(), canonical=text is not None,
         )
 
-    session_context = nullcontext()
-    initial_prompt = prompt
-    if external_config is not None:
-        assert preset.harness is not None
-        session_context = _external_child_session(
-            loop.store, child_store, child_instance_id, preset.harness, external_config,
-        )
-        if preset.body:
-            initial_prompt = f"{preset.body}\n\n{prompt}"
+    turn_context = (
+        external_child.open_turns(loop.store, child_store, child_instance_id)
+        if external_child is not None else nullcontext()
+    )
+    initial_prompt = f"{preset.body}\n\n{prompt}" if external_child is not None and preset.body else prompt
 
     async def run_child() -> dict[str, object]:
         if spawn_ready is not None:
@@ -1417,11 +1313,11 @@ async def _run_installed_child(
         # Joined before this task returns, so no save lands after the suspend or finish write.
         progress_saver = loop._create_task(save_progress_while_running()) if run_owner.recoverable else None
         try:
-            async with session_context as external_session:
+            async with turn_context as external_turn:
                 result = await consume(
                     child_loop,
                     initial_prompt,
-                    external_session=external_session,
+                    _external_turn=external_turn,
                     **run_kwargs,
                     child_path=child_path,
                     publish=publish,
@@ -1559,36 +1455,14 @@ async def _run_installed_child(
             status="running",
         )
         running_tool_result = validate_result(running_result, tool_call.id)
-        # Keep this publication synchronous: parallel agent calls rely on task
-        # dispatch order when exposing their immediate running receipts.
-        receipt = Message(
-            MessageRole.TOOL_RESULT,
-            [TextContent(running_tool_result.content)],
-            tool_result=running_tool_result,
+        await _publish_background_start(
+            loop, tool_call, running_tool_result, child_instance_id, child_path, child_depth,
+            spawned=external,
         )
         if external:
-            # Keep the discoverable receipt paired without leaving a pending tool.
-            anchor = Message(
-                MessageRole.ASSISTANT,
-                [ToolUseContent(tool_call)],
-                metadata={ASSISTANT_RESPONSE_STATE: ASSISTANT_RESPONSE_SYNTHETIC},
-            )
-            try:
-                await loop.store._commit_address_async(AppendConversationRows((
-                    ConversationRow("message", {"message": anchor.to_dict()}),
-                    ConversationRow("message", {"message": receipt.to_dict()}),
-                )))
-            except (Exception, asyncio.CancelledError):
-                loop._background_owner.cancel(child_instance_id)
-                raise
-            loop._publish_background_event(StreamEvent(
-                StreamEventType.TOOL_EXECUTION_START, tool_call=tool_call,
-                data={"child_session_path": child_path, "depth": child_depth},
-            ))
             assert spawn_ready is not None
             spawn_ready.set()
             return child_instance_id
-        loop.store.append_message(receipt)
         return running_result
 
     loop._background_owner.attach_run_watcher(child_instance_id, child_task)
