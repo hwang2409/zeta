@@ -12,6 +12,7 @@ from rich.console import Console
 from rich.text import Text
 
 import zeta.agent.finish_gate as finish_gate_module
+import zeta.agent.result_payload as result_payload_module
 import zeta.agent.runner as agent_runner_module
 from tests.support.branch_reads import branch_entries, branch_messages
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
@@ -113,7 +114,9 @@ async def _unset_child_snapshot(
     # test-contract: seam release the nested child after the finish-gate notice turn
     monkeypatch.setattr(finish_gate_module, "_wait_for_finish", wait_for_finish)
     # test-contract: seam fix foreground elapsed time so rounding cannot hide the duration
-    monkeypatch.setattr(agent_runner_module, "_lifecycle_elapsed", lambda _lifecycle: 0.1)
+    monkeypatch.setattr(
+        result_payload_module, "_lifecycle_elapsed", lambda _lifecycle: 0.1
+    )
     catalog = AgentCatalog(
         (
             AgentPreset(
