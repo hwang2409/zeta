@@ -36,7 +36,7 @@ JOIN = "session_interaction_join"
 
 
 @asynccontextmanager
-async def shared(home, *, transport="unix", backend=None):
+async def shared(home, *, transport="unix", backend=None, owner_extra=("approval_reconnect",)):
     server = replay_server(home, transport, lambda *args: (backend or FakeBackend([]), "offline"))
     clients = []
 
@@ -48,7 +48,7 @@ async def shared(home, *, transport="unix", backend=None):
 
     try:
         await server.start()
-        owner, owner_peer, _ = await connect(extra=(*FEATURES, "approval_reconnect"))
+        owner, owner_peer, _ = await connect(extra=(*FEATURES, *owner_extra))
         created = await owner.request(2, "new_session", {})
         sid = created["result"]["session"]["session_id"]
         participant, peer, _ = await connect(extra=FEATURES)
@@ -301,8 +301,11 @@ async def test_shared_approval_has_one_winner_and_transfers_the_request_hold(tmp
 @pytest.mark.parametrize("replacement", [False, True])
 @pytest.mark.parametrize("canceled", [False, True])
 async def test_join_failure_only_completes_its_own_generation(tmp_path, monkeypatch, replacement, canceled):
-    async with shared(tmp_path) as (server, _, _, client, peer, sid, _):
+    async with shared(tmp_path) as (server, _, owner_peer, client, peer, sid, _):
         controllers = server.controllers
+        record = controllers.session_of(owner_peer)
+        disconnected = Mock(wraps=record.control.begin_controller_release)
+        monkeypatch.setattr(record.control, "begin_controller_release", disconnected)
         connections = server.connections
         entered, release = asyncio.Event(), asyncio.Event()
         original = connections.read_replay_history
@@ -311,7 +314,7 @@ async def test_join_failure_only_completes_its_own_generation(tmp_path, monkeypa
         async def read(*args):
             nonlocal old_generation
             if old_generation is None:
-                old_generation = controllers._interactions[peer][0]
+                old_generation = controllers._interactions[peer].generation
                 entered.set()
                 await await_or_fail(release.wait(), what="let old history fail after replacement")
                 raise RuntimeError("controlled history failure")
@@ -325,6 +328,10 @@ async def test_join_failure_only_completes_its_own_generation(tmp_path, monkeypa
                 newer = (await client.request(3, JOIN, {"session_id": sid}))["result"]
                 controllers.complete_interaction_generation(peer, old_generation)
                 stream = newer["replay"]["stream_id"]
+            else:
+                await owner_peer.close()
+                # test-contract: seam a pending replay still keeps the control attached.
+                disconnected.assert_not_called()
             if canceled:
                 old.cancel()
             release.set()
@@ -337,6 +344,8 @@ async def test_join_failure_only_completes_its_own_generation(tmp_path, monkeypa
             else:
                 assert connections.replay.scope_for(peer) is None
                 assert controllers.interaction_use(peer) is None
+                # test-contract: seam one failed pending generation starts the retained release.
+                disconnected.assert_called_once_with(reconnect=True, keep_turn=False, preserve_grace=True)
         finally:
             release.set()
             old.cancel()
@@ -380,3 +389,177 @@ async def test_participant_join_preserves_durable_turn_cause(tmp_path, monkeypat
         assert not any(
             frame.get("params", {}).get("event") == "turn_start" for frame in catching_up.wire_received
         ), "a wake in the history frontier must not also be sent as a live-only turn start"
+
+
+@pytest.mark.asyncio
+async def test_owner_release_policy_waits_for_second_holder(tmp_path, monkeypatch):
+    async with shared(tmp_path, owner_extra=("approval_reconnect", "turn_reconnect")) as (
+        server, _, owner_peer, participant, peer, sid, _,
+    ):
+        controllers = server.controllers
+        record = controllers.session_of(owner_peer)
+        release = Mock(wraps=record.control.begin_controller_release)
+        monkeypatch.setattr(record.control, "begin_controller_release", release)
+        assert "result" in await participant.request(2, JOIN, {"session_id": sid})
+        await owner_peer.close()
+        # test-contract: seam observe that no semantic release started.
+        release.assert_not_called()
+        await peer.close()
+        # test-contract: seam observe the flags at the actual semantic release.
+        release.assert_called_once_with(reconnect=True, keep_turn=True, preserve_grace=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step", ["claim", "attach"])
+@pytest.mark.parametrize("outcome", ["cancel", "failure", "commit"])
+async def test_exact_reclaim_settles_after_last_participant(tmp_path, monkeypatch, step, outcome):
+    from zeta.server.handlers import lifecycle
+
+    async with shared(tmp_path, owner_extra=("approval_reconnect", "turn_reconnect")) as (
+        server, _, owner_peer, participant, peer, sid, connect,
+    ):
+        record = server.controllers.session_of(owner_peer)
+        control = record.control
+        release = Mock(wraps=control.begin_controller_release)
+        monkeypatch.setattr(control, "begin_controller_release", release)
+        assert "result" in await participant.request(2, JOIN, {"session_id": sid})
+        await owner_peer.close()
+        # test-contract: seam observe that no semantic release started.
+        release.assert_not_called()
+        returning, returning_peer, _ = await connect(extra=(*FEATURES, "resume_attach"))
+        entered, proceed, settled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        seam, name = ((control, "controller_claimed") if step == "claim"
+                      else (lifecycle, "_attach_live_turn"))
+        original = getattr(seam, name)
+        unregister = server.connections.unregister
+
+        async def hold(*args, **kwargs):
+            entered.set()
+            await await_or_fail(proceed.wait(), what="continue exact reclaim setup")
+            if outcome == "failure":
+                raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "injected reclaim failure")
+            return await original(*args, **kwargs)
+
+        def observe_close(connection):
+            unregister(connection)
+            if connection is returning_peer:
+                settled.set()
+
+        # test-contract: seam pause actual reconnect setup with a live reservation.
+        monkeypatch.setattr(seam, name, hold)
+        monkeypatch.setattr(server.connections, "unregister", observe_close)
+        try:
+            await returning.send(2, "resume", {"session_id": sid})
+            await await_or_fail(entered.wait(), what="exact reclaim reaches setup")
+            for change in (server.controllers.park, server.controllers.retire):
+                # test-contract: seam lifecycle transitions must refuse the provisional holder.
+                with pytest.raises(ProtocolError, match="session interaction is active"):
+                    change(record)
+            await peer.close()
+            # test-contract: seam observe that no semantic release started.
+            release.assert_not_called()
+            if outcome == "cancel":
+                returning_peer._run_task.cancel()
+                await await_or_fail(settled.wait(), what="canceled reclaim rolls back")
+            else:
+                proceed.set()
+                response = await returning.response(2)
+                if outcome == "commit":
+                    assert response["result"]["session"]["session_id"] == sid
+                    assert server.controllers.session_of(returning_peer) is record
+                    # test-contract: seam observe that no semantic release started.
+                    release.assert_not_called()
+                    await returning_peer.close()
+                else:
+                    assert response["error"]["message"] == "injected reclaim failure"
+            retains = outcome != "commit"
+            # test-contract: seam observe the flags at the actual semantic release.
+            release.assert_called_once_with(reconnect=retains, keep_turn=retains, preserve_grace=True)
+            assert server.controllers.session_of(returning_peer) is None
+            # test-contract: seam verify the control no longer holds the attachment.
+            assert not control._controller_attached
+        finally:
+            proceed.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["owner", "participant"])
+@pytest.mark.parametrize("work", ["turn", "approval"])
+async def test_last_presence_uses_owner_policy_during_work(tmp_path, monkeypatch, first, work):
+    tool = ToolUseContent(ToolCall("write-1", "write", {"path": str(tmp_path / "out"), "content": "x"}))
+    turn = [HOLD] if work == "turn" else [tool]
+    backend = GatedBackend([(turn, turn)])
+    approval = work == "approval"
+    async with shared(tmp_path, backend=backend, owner_extra=("approval_reconnect",)) as (
+        server, owner, owner_peer, _, _, sid, connect,
+    ):
+        record = server.controllers.session_of(owner_peer)
+        control = record.control
+        release = Mock(wraps=control.begin_controller_release)
+        monkeypatch.setattr(control, "begin_controller_release", release)
+        participant, peer, _ = await connect(extra=(*FEATURES, "approval_reconnect", "turn_reconnect"))
+        assert "result" in await participant.request(2, JOIN, {"session_id": sid})
+        assert "result" in await owner.request(3, "send", {"text": "work"})
+        if approval:
+            await participant.event("approval_request")
+        else:
+            await await_or_fail(backend.held[0].wait(), what="hold the live turn")
+        loop = record.runtime.loop
+        # test-contract: seam observe the relay bridge lifetime without a relay service.
+        relay_close = Mock(wraps=loop._close_relay)
+        # test-contract: seam spy on relay cleanup through owner and participant loss.
+        monkeypatch.setattr(loop, "_close_relay", relay_close)
+        try:
+            leavers = (owner_peer, peer) if first == "owner" else (peer, owner_peer)
+            await leavers[0].close()
+            # test-contract: seam observe that no semantic release started.
+            release.assert_not_called()
+            # test-contract: seam observe that relay never closed on intermediate loss.
+            relay_close.assert_not_called()
+            assert server.controllers.resident(sid) is record and record.runtime.loop is loop
+            # test-contract: seam verify presence keeps the existing attachment.
+            assert control._controller_attached
+            await leavers[1].close()
+            # test-contract: seam observe the flags at the actual semantic release.
+            release.assert_called_once_with(reconnect=True, keep_turn=False, preserve_grace=True)
+            if approval:
+                # test-contract: seam verify the pending approval survived the start of grace.
+                assert control._approvals.has_pending_approvals()
+            await leavers[1].close()
+            # test-contract: seam verify duplicate close did not repeat release.
+            assert release.call_count == 1
+        finally:
+            backend.open_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_connected", [True, False])
+async def test_shutdown_consumes_participant_before_final_release(tmp_path, monkeypatch, owner_connected):
+    async with shared(tmp_path) as (server, _, owner_peer, client, peer, sid, _):
+        record = server.controllers.session_of(owner_peer)
+        release = Mock(wraps=record.control.begin_controller_release)
+        monkeypatch.setattr(record.control, "begin_controller_release", release)
+        assert "result" in await client.request(2, JOIN, {"session_id": sid})
+        if not owner_connected:
+            await owner_peer.close()
+        await await_or_fail(server.close(), what="shutdown releases the shared record")
+        # test-contract: seam observe the flags at the actual semantic release.
+        release.assert_called_once_with(reconnect=False, keep_turn=False, preserve_grace=True)
+        assert server.controllers.interaction_use(peer) is None
+
+
+@pytest.mark.asyncio
+async def test_ownerless_exact_resume_keeps_the_resident_pair(tmp_path):
+    async with shared(tmp_path) as (server, _, owner_peer, _, _, sid, connect):
+        record = server.controllers.session_of(owner_peer)
+        client, _, _ = await connect(extra=(*FEATURES, "resume_attach"))
+        assert "result" in await client.request(2, JOIN, {"session_id": sid})
+        await owner_peer.close()
+        returning, peer, _ = await connect(extra=(*FEATURES, "resume_attach"))
+        # An existing participant cannot turn its lease into ownership
+        # even after the owner has gone.
+        blocked = await client.request(3, "resume", {"session_id": sid})
+        assert blocked["error"]["data"]["reason"] == "session_interaction_active"
+        reply = await returning.request(2, "resume", {"session_id": sid})
+        assert "result" in reply, f"exact resume must reclaim the ownerless resident: {reply}"
+        assert server.controllers.session_of(peer) is record

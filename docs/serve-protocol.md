@@ -236,13 +236,28 @@ concurrent aborts for the same turn share one result and emit one event.
 Ordinary history subscriptions do not grant interaction authority.
 
 Lifecycle and configuration stay on the resident controller. A participant
-cannot `new_session` or `resume`; an owner cannot swap a session out while a
-participant is joined. These requests return `-32004` with
-`data.reason: "session_interaction_active"`. Closing the participant connection
-or ending or replacing its replay selection revokes interaction authority; there
-is no leave request or token. After owner disconnect, existing participants can
-continue until the last participant leaves; a new participant cannot join
-without a connected resident owner. No new event or stored field is introduced.
+cannot `new_session` or `resume`. An owner cannot park, close, or replace the
+shared session while a participant or an acquisition is present. These
+operations return `-32004` with `data.reason: "session_interaction_active"`.
+Closing the participant connection or ending or replacing its replay selection
+revokes interaction authority; there is no leave request or token. A pending
+join keeps the session resident until it succeeds or ends.
+
+If the resident owner disconnects first, existing participants keep using the
+same runtime, turn, approvals, and relay. New participants cannot join until
+there is a connected resident owner. When the last participant leaves and no
+owner or acquisition remains, the server releases the session once using the
+last committed owner's `approval_reconnect` and `turn_reconnect` features, not
+the last participant's features. Server shutdown releases without reconnect
+grace.
+
+A trusted controller without an interaction lease can reclaim the ownerless
+session by its exact full ID, using `hello` with `session_id` or `resume` with
+`resume_attach`. Reclaim setup keeps the session resident even if the last
+participant leaves during setup. Success installs the new owner and its release
+policy together. Failure or cancellation leaves the old policy in place and
+releases the session if nobody remains. A former participant on a new connection
+is not tracked separately. No event, result shape, or stored field changes.
 
 ### Multi-controller limits
 
