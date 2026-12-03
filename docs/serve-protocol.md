@@ -2226,8 +2226,9 @@ An agent profile with `harness: agy` selects the enabled `agy` entry in the trus
 home-level `$ZETA_HOME/acp.json`. It runs as a background child and uses the same
 child list, send, cancel, and completion paths as native children. It does not
 accept a zeta model, tools, MCP servers, or explicit finish. The external process
-runs with the local user's authority; ACP does not sandbox it. In this slice,
-ACP permission requests are denied and interrupted external sessions do not resume.
+runs with the local user's authority; ACP does not sandbox it. Interrupted
+external sessions do not resume. ACP permission requests use the durable
+delegated approval flow described below.
 
 When a served session reaches the configured provider-turn limit, the
 terminal error event is:
@@ -2263,11 +2264,12 @@ is an opaque server-issued key, even when the parent and child use the same raw
 tool call ID.
 
 An ACP child permission is a delegated approval whose `tool_call.name` is
-`external_operation`. Its arguments include the vendor's `tool_call` and offered
-`options`. `approve` and `deny` can select only a uniquely offered `allow_once`
-or `reject_once` option, respectively. If there is no unambiguous matching
-option, Zeta returns cancellation to the agent; it never selects a persistent
-vendor option or remembers the decision as a Zeta rule.
+`external_operation`. Its arguments expose the vendor's `tool_call` and all
+offered `options`. `approve` and `deny` return only the unambiguous offered
+`allow_once` and `reject_once` option IDs, respectively. Canceled requests and
+missing or ambiguous matches (including always-only offers) return `cancelled`;
+unknown option kinds fail validation. Zeta never infers vendor-always scope
+or remembers these decisions as Zeta rules.
 
 `server_restarted` is emitted only to a client that negotiated the
 `approval_restart_reason` feature. On start, before the server admits any
