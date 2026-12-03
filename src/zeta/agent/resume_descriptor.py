@@ -24,6 +24,9 @@ def restore_preset(data: dict[str, Any]) -> AgentPreset:
 
 
 def validate_child_resume(value: object) -> None:
+    # Account sessions import the store, which uses this decoder.
+    from ..accounts.pins import pin_key_provider
+
     def require(valid: bool) -> None:
         if not valid:
             raise ValueError("invalid child resume descriptor")
@@ -52,4 +55,8 @@ def validate_child_resume(value: object) -> None:
     pins = value["selected_accounts"]
     require(phase in ("pending", "selected") and type(pins) is dict)
     require(phase != "pending" or not pins)
-    require(all(type(key) is str and bool(key) and type(pin) is str and pin.startswith(key + ":") and len(pin) > len(key) + 1 for key, pin in pins.items()))
+    require(all(
+        type(key) is str and (provider := pin_key_provider(key)) is not None
+        and type(pin) is str and pin.startswith(provider + ":") and len(pin) > len(provider) + 1
+        for key, pin in pins.items()
+    ))

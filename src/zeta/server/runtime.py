@@ -281,16 +281,6 @@ class ServerRuntime:
             )
         elif provider != "openai":
             token_budget = effective_budget_for_model(provider, model, token_budget)
-        credential_kwargs: dict[str, object] = {}
-        if account is not None:
-            credential_kwargs["account"] = account
-            if self._state is not None:
-                credential_kwargs["account_runtime"] = self._state.loop.account_context.account_runtime
-        elif self._state is not None:
-            credential_kwargs = self._state.loop.account_context.backend_kwargs(
-                provider
-            )
-            credential_kwargs.pop("home", None)
         backend, _ = self._build_backend(
             provider,
             model,
@@ -299,7 +289,8 @@ class ServerRuntime:
             stall_retries=config.stream_stall_retries,
             require_credentials=True,
             token_budget=token_budget,
-            **credential_kwargs,
+            account=account,
+            account_runtime=self._state.loop.account_context.account_runtime if self._state else None,
         )
         return backend
 

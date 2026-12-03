@@ -242,6 +242,8 @@ class AccountUsage:
             follow_redirects=False,
         ) as client:
             for account in await asyncio.to_thread(self.store.list):
+                if account.provider == "openai":
+                    continue
                 now = _utc(self._clock())
                 state = read_usage(self.store, account, now=now)
                 if state.freshness == "now":

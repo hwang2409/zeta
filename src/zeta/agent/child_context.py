@@ -92,14 +92,21 @@ def resolve_child_backend(
         except ValueError as exc:
             return None, f"agent error: {exc}"
     context = pinned_context if pinned_context is not None else getattr(loop, "account_context", None)
-    account_kwargs = context.backend_kwargs(provider) if context is not None else {}
-    store = credential_store(provider, **account_kwargs)
-    if (error := child_credential_error(store, provider)) is not None:
-        return None, error
     try:
+        account_kwargs = {}
+        if context is not None:
+            account_kwargs = (
+                context.backend_kwargs(provider, model) if provider == "openai"
+                else context.backend_kwargs(provider)
+            )
+        store = credential_store(provider, **account_kwargs)
+        if (error := child_credential_error(store, provider)) is not None:
+            return None, error
         child_budget = effective_budget_for_model(
             provider, model, loop.context_assembler.token_budget
         )
+        if provider == "openai":
+            account_kwargs["require_credentials"] = True
         backend, _ = build_backend(
             provider, model, token_budget=child_budget, **account_kwargs
         )

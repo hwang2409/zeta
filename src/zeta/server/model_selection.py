@@ -5,12 +5,7 @@ Keep a durable fallback until the selected model completes its first response.
 This uses the existing protocol 1.1 settings RPC and ordinary error events.
 """
 
-from ..accounts import (
-    AccountCredentialLockTimeoutError,
-    AccountId,
-    account_provider,
-    api_key_mode,
-)
+from ..accounts import AccountCredentialLockTimeoutError
 from ..core.approval import ApprovalDecision
 from ..core.session import SessionMetadata, persist_metadata_change
 from ..models.catalog import known_model_names, provider_for_model
@@ -77,17 +72,6 @@ async def apply(
             == selected_fallback[:2]
         ):
             selected_fallback = None
-        account_provider_name = account_provider(provider)
-        if (
-            account_provider_name is not None
-            and not api_key_mode(provider)
-            and account_provider_name not in metadata.selected_accounts
-        ):
-            account = context.store.resolve_account(provider)
-            if context.store.contains(account):
-                metadata = runtime.manager._apply_account_selection(
-                    metadata, account, boundary=0, switched=False
-                )
         return runtime.manager._apply_session_settings(
             metadata,
             model=selected_model,
@@ -98,17 +82,11 @@ async def apply(
         )
 
     def build_backend(metadata: SessionMetadata):
-        account = None
-        selected = metadata.selected_accounts.get(
-            account_provider(metadata.provider) or ""
-        )
-        if selected is not None:
-            account = AccountId(*selected.split(":", 1))
         backend = runtime.backend_for_model(
             metadata.provider,
             metadata.model,
             token_budget=metadata.compaction_budget,
-            account=account,
+            account=context.selected_account(metadata),
         )
         snapshot = (
             openai_metadata if metadata.model == prepared_model else previous_metadata

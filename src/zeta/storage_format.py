@@ -26,12 +26,13 @@ from typing import Any, Final, Self
 from ._unix_permissions import make_private_directory
 from .locking import format_lock, open_created, shape_lock
 
-WRITER_EPOCH: Final = 13
+WRITER_EPOCH: Final = 14
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
 
 class StorageFeature(StrEnum):
+    OPENAI_ACCOUNTS = "openai_accounts"
     HISTORY_FIDELITY = "history_fidelity"
     TRANSCRIPT_REPAIR = "transcript_repair"
     PROJECT_WRITES = "project_writes"
@@ -49,6 +50,7 @@ class StorageFeature(StrEnum):
 
 
 FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
+    StorageFeature.OPENAI_ACCOUNTS: 14,
     StorageFeature.HISTORY_FIDELITY: 2,
     StorageFeature.TRANSCRIPT_REPAIR: 4,
     StorageFeature.PROJECT_WRITES: 4,
@@ -121,7 +123,7 @@ GATED_HOME_PATHS: Final[tuple[tuple[str, str], ...]] = (
         "zeta.project_registry projects and legacy lanes, zeta.memory, and zeta.project_inbox",
     ),
     ("accounts.json", "zeta.accounts.store"),
-    ("accounts", "zeta.accounts.store OAuth credentials"),
+    ("accounts", "zeta.accounts.store credentials"),
     ("anthropic-oauth.json", "zeta.accounts.store legacy OAuth credentials"),
     ("codex-oauth.json", "zeta.accounts.store legacy OAuth credentials"),
     ("mcp-tokens", "zeta.mcp.oauth_store"),
@@ -297,7 +299,7 @@ CLOSED_VARIANTS: Final[dict[str, frozenset[object]]] = {
     "child_resume.account_pins": frozenset({"pending", "selected"}),
     "approval.resolution_reason": APPROVAL_RESOLUTION_REASONS,
     "attention.kind": frozenset({"decision", "answer", "decided", "deferred"}),
-    "account.provider": frozenset({"anthropic", "codex"}),
+    "account.provider": frozenset({"anthropic", "codex", "openai"}),
     "account_registry.version": frozenset({1}),
     "retention.phase": frozenset({
         "discover", "lease", "walk", "references", "ready", "quarantined", "removing"

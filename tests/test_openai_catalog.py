@@ -11,6 +11,8 @@ from tests.support.owned import owned_app
 from tests.support.serve_contract import ServeClient
 from tests.support.server_client import tcp_token
 from tests.support.tui_render import render_full_screen
+from zeta.accounts import AccountId, AccountStore
+from zeta.accounts.static import StaticCredentials
 from zeta.cli.main import build_parser
 from zeta.config.settings import (
     SettingsError,
@@ -234,6 +236,8 @@ async def test_catalog_warning_and_window_reach_tui_and_serve(tmp_path, monkeypa
     home = tmp_path / "home"
     home.mkdir()
     (home / "settings.toml").write_text(ROUTER)
+    credentials = StaticCredentials(AccountStore(home), AccountId("openai", "work"))
+    await asyncio.to_thread(credentials.save, "fixture-key")
     transport = httpx.MockTransport(lambda request: httpx.Response(200, json=ROUTER_MODELS))
     real_client = httpx.Client
     monkeypatch.setattr(httpx, "Client", lambda **kwargs: real_client(**{**kwargs, "transport": transport}))

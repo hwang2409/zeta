@@ -1,10 +1,10 @@
 """Named subscription accounts and crash-safe legacy migration."""
 
+from .pins import account_provider
 from .registry import AccountRegistryBrokenError, AccountRegistryMissingError
 from .session import (
     AccountListSnapshot,
     SessionAccountContext,
-    account_provider,
     api_key_mode,
 )
 from .store import (

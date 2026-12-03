@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..accounts import SessionAccountContext, account_provider
+from ..accounts import SessionAccountContext
 from ..accounts.home import AccountHomes
 from ..agent.recovery_lease import bootstrap_agent_children
 from ..config.settings import ResolvedConfig
@@ -171,8 +171,8 @@ def compose_runtime(
             home, manager, metadata, account_runtime=homes.open(account_home(home))
         )
         if require_selected_account:
-            account_context.require_active_available(provider)
-        backend_kwargs.update(account_context.backend_kwargs(provider))
+            account_context.require_active_available(provider, selected_model)
+        backend_kwargs.update(account_context.backend_kwargs(provider, selected_model))
         backend, selected_model = backend_builder(
             provider, session_model, **backend_kwargs
         )
@@ -242,8 +242,7 @@ def compose_runtime(
         memory_account = None
         if memory_enabled:
             memory_provider = provider_for_model(config.memory_model)
-            if account_provider(memory_provider) is not None:
-                memory_account = account_context.resolve(memory_provider)
+            memory_account = account_context.backend_kwargs(memory_provider, config.memory_model).get("account")
         loop_kwargs: dict[str, Any] = {
             "approval_policy": policy,
             "configured_model": config.configured_model,

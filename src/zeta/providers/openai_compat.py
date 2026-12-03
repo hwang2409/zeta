@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from collections.abc import AsyncIterator, Sequence
@@ -10,6 +11,9 @@ from typing import Any
 
 import httpx
 
+from ..accounts.registry import AccountError
+from ..accounts.static import StaticCredentials
+from ..core.http_privacy import private_http_io
 from ..models.catalog import OpenAIModelMetadata, OpenAIModelName
 from ..protocol.types import (
     CompletionBackend,
@@ -217,7 +221,7 @@ class OpenAICompatBackend(CompletionBackend):
 
     def __init__(
         self, *, model: str, base_url: str, capabilities: OpenAIModelMetadata,
-        client: httpx.AsyncClient | None = None,
+        client: httpx.AsyncClient | None = None, credential: StaticCredentials | None = None,
         stall_seconds: float = TRANSPORT_IDLE_SECONDS, stall_retries: int = MAX_STALL_RETRIES,
     ) -> None:
         name = OpenAIModelName.parse(model)
@@ -225,6 +229,7 @@ class OpenAICompatBackend(CompletionBackend):
             raise ValueError("OpenAI-compatible stall seconds must be positive and retries nonnegative")
         self.model, self.remote_model = model, name.remote_id
         self.capabilities = capabilities
+        self._credential = credential
         self.model_context_window = capabilities.window
         self.url = f"{base_url.rstrip('/')}/chat/completions"
         # Exact remote id is the only proven model family identity in a generic catalog.
@@ -262,12 +267,22 @@ class OpenAICompatBackend(CompletionBackend):
     ) -> AsyncIterator[StreamEvent]:
         payload = chat_payload(messages, tool_schemas, model=self.remote_model, capabilities=self.capabilities, scope=self._scope)
         turn = _ChatTurn(self.model, self._scope)
+        key = None
+        if self._credential is not None:
+            try:
+                key = await self._credential.access_token()
+            except (AccountError, OSError):
+                raise OpenAICompatError(str(self._credential.login_required_error()), code="auth_error") from None
         async with self._lease.borrow("openai completion") as client:
-            context = client.stream("POST", self.url, json=payload, timeout=self._timeout, follow_redirects=False)
+            context = client.stream(
+                "POST", self.url, json=payload, timeout=self._timeout, follow_redirects=False,
+                headers={"Authorization": f"Bearer {key}"} if key is not None else None,
+            )
             entered = False
             primary = None
             try:
-                response = await context.__aenter__()
+                with private_http_io():
+                    response = await context.__aenter__()
                 entered = True
                 if not response.is_success:
                     # Status and Retry-After suffice. Never read the untrusted error body.
@@ -284,6 +299,17 @@ class OpenAICompatBackend(CompletionBackend):
                         raise OpenAICompatError("OpenAI-compatible endpoint returned invalid JSON") from None
                     for event in turn.feed(item, streaming=False):
                         yield event
+            except OpenAICompatError as exc:
+                primary = exc
+                if exc.status_code == 401 and self._credential is not None and key is not None:
+                    try:
+                        await asyncio.to_thread(self._credential.reject, key)
+                    except (AccountError, OSError, ValueError):
+                        # Preserve the terminal auth error even when its local status cannot be saved.
+                        pass
+                    primary = OpenAICompatError(
+                        str(self._credential.login_required_error()), code="auth_error", status_code=401,
+                    )
             except httpx.TimeoutException:
                 primary = OpenAICompatError("OpenAI-compatible request timed out", code="timeout", retryable=True)
             except httpx.HTTPError:
