@@ -78,8 +78,8 @@ class ApprovalGate:
             raise ValueError("external approval requires a durable policy")
         publication = _ApprovalLifecycle(lifecycle, _NO_SPAN)
         try:
-            publication.decision = await self.policy.authorize(
-                tool_call, signal, capability=None, on_pending=publication.pending,
+            publication.decision = await self.policy.request_external_approval(
+                tool_call, signal, on_pending=publication.pending,
             )
         finally:
             publication.finish()
