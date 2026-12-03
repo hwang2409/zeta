@@ -44,7 +44,7 @@ from ...agent.runner import run_agent_tool
 from ...agent.tool_results import validated_tool_result as _validated_tool_result
 from ...agent.turn_limit import ChildTurnControl
 from ...core.abort import AbortSignal as ToolAbortSignal
-from ...core.approval import ApprovalPolicy
+from ...core.approval import ACP_PERMISSION_TOOL, ApprovalPolicy
 from ...core.context import BudgetExceeded, ContextAssembler
 from ...core.context_parts.code_audit import nested_approval_anchors
 from ...core.hooks import HookManager
@@ -503,6 +503,8 @@ class AgentLoop(
         """Reserve the abort generation before resuming an approved tool."""
         if self._existing_tool_result(tool_call.id) is not None:
             return False
+        if tool_call.name == ACP_PERMISSION_TOOL:
+            return False
         if ":code:" in tool_call.id and tool_call.id in self._nested_approval_ids():
             return False
         if not self.store.prepare_pending_approval_execution(tool_call.id):
@@ -676,7 +678,9 @@ class AgentLoop(
         existing = self._existing_tool_result(tool_call.id)
         if existing is not None:
             return existing
-        if ":code:" in request_id and request_id in self._nested_approval_ids():
+        if tool_call.name == ACP_PERMISSION_TOOL or (
+            ":code:" in request_id and request_id in self._nested_approval_ids()
+        ):
             return None
         if not self.plan_mode_allows(tool_call):
             result = ToolResult(
@@ -710,6 +714,7 @@ class AgentLoop(
                 abort_signal=abort_signal,
                 _scope_signal=abort_signal,
                 _host_environment=host_environment,
+                _stream_sink=event_sink,
                 _lifecycle_sink=lifecycle,
                 _lifecycle_payload_sink=lifecycle,
                 _retain_approval_origin=True,

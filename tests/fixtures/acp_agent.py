@@ -57,6 +57,10 @@ def permission(options, *, sid=SID, call=None, call_id="one"):
 
 def approval_scenario(prompt):
     mode = SCENARIO.removeprefix("approval_")
+    if mode == "surface":
+        mode = "cancel" if prompt["params"]["prompt"][0]["text"] == "hold" else "plain"
+        update(tag="agent_thought_chunk", text="checking fixture")
+        update(text="fixture progress")
     options = [{"name": SECRET, "optionId": kind, "kind": kind} for kind in (
         "allow_always", "reject_always", "allow_once", "reject_once",
     ) if kind != mode.removeprefix("no_")]

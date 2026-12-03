@@ -111,7 +111,7 @@ def apply_external_tools(
     """
 
     builtin_names = registry.registered_names
-    notices: list[str] = []
+    notices = list(registry.tool_load_notices)
     warnings: list[str] = []
     user_dir = _resolve_tools_dir(home)
     project_tools_dir = _resolve_tools_dir(project_dir)

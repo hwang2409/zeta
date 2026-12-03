@@ -139,6 +139,8 @@ def safe_text(value: str, *, style: str, wrap: bool = False) -> Text:
 
 
 def tool_header(call: ToolCall) -> RenderableType:
+    if call.name == "delegate_acp":
+        return safe_text(f"external acp: {call.arguments.get('agent', '?')}", style=theme.COMMAND)
     value = command(call.arguments)
     if value is not None:
         return Columns(

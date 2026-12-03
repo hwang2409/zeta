@@ -16,30 +16,51 @@ import pytest
 import pytest_asyncio
 from rich.console import Console
 
-from tests.support.fake_backend import FakeBackend
+from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import owned_app
 from tests.support.serve_close import close_serve
 from tests.support.sockets import short_socket_path
-from tests.test_server import _event, _ready, _request
+from tests.test_server import _event, _frames_until_event, _ready, _request
 from zeta.acp import ACPDelegation, ACPError
 from zeta.acp import client as limits
 from zeta.acp.config import ACPAgentConfig
 from zeta.core.approval import ApprovalDecision, ApprovalPolicy
+from zeta.core.session import env_home
 from zeta.core.store import ConversationStore
-from zeta.protocol.types import StreamEvent, StreamEventType
+from zeta.protocol.types import TextContent, ToolCall
 from zeta.runtime.loop import AgentLoop
 from zeta.server import ZetaServer
 from zeta.skills import SkillCatalog
+from zeta.tools._shared.user_discovery import apply_external_tools
 from zeta.tools.approval_gate import ApprovalGate
+from zeta.tools.registry import ToolRegistry
 from zeta.tui.app import TUIApp
 
 FAKE = Path(__file__).parent / "fixtures" / "acp_agent.py"
 MARKER = "untrusted-wire-marker"
 pytestmark = pytest.mark.asyncio
-_APPROVAL_EVENTS = {
-    "approval_start": StreamEventType.TOOL_APPROVAL_START,
-    "approval_end": StreamEventType.TOOL_APPROVAL_END,
-}
+def _configure(command, args, **extra):
+    home = env_home()
+    home.mkdir(exist_ok=True)
+    (home / "acp.json").write_text(json.dumps({"agents": {
+        "fixture": {"command": command, "args": args},
+        "disabled": {"command": command, "args": args, "enabled": False},
+        **extra,
+    }}))
+
+
+def _configure_fake(scenario):
+    _configure(sys.executable, [str(FAKE), scenario])
+
+
+def _delegation_call():
+    return ToolCall("outer", "delegate_acp", {"agent": "fixture", "task": "work"})
+
+
+def _surface_backend():
+    return FakeBackend([
+        ScriptedTurn(tool_calls=[_delegation_call()]), ScriptedTurn([TextContent("done")]),
+    ])
 
 
 @dataclass
@@ -98,7 +119,7 @@ async def agent(tmp_path, monkeypatch, caplog):
 
 
 async def test_success_stream_and_exact_handshake(agent):
-    fake = agent("success")
+    fake = agent("normal")
     chunks = []
     result = await fake.run(task="task ; $(not-a-command)", publish=lambda text, stream: chunks.append((stream, text)))
     assert result.text == "hello task ; $(not-a-command)"
@@ -214,7 +235,7 @@ async def test_caller_cancellation_reaps(agent, scenario, method):
     fake = agent(scenario)
     task = asyncio.create_task(fake.run())
     try:
-        await fake.wait_for(lambda: method in fake.methods() if method else bool(fake.trace()))
+        await fake.wait_for(lambda fake=fake: method in fake.methods() if method else bool(fake.trace()))
         task.cancel()
         if scenario == "close":
             await asyncio.sleep(0)
@@ -286,7 +307,7 @@ async def test_close_settles_permission_before_agent_cancel(agent):
 
 
 async def test_concurrent_delegations_share_no_process_or_protocol_state(agent):
-    fake = agent("success")
+    fake = agent("normal")
     # Use the same delegation instance for both calls, but let the fixture select each ledger by cwd.
     other = agent("success", name="other")
     other.delegation = fake.delegation
@@ -441,85 +462,70 @@ async def test_acp_durable_permission(agent, mode, answer, failure, durable, tmp
 
 
 async def test_acp_approval_visible_and_answerable_in_serve(agent, tmp_path):
-    fake = agent("approval_plain")
-    backend = FakeBackend([])
+    fake = agent("approval_surface")
+    _configure_fake("approval_surface")
+    backend = _surface_backend()
     server = ZetaServer(
-        home=tmp_path, socket_path=short_socket_path(tmp_path), provider="codex",
-        backend_factory=lambda provider, model, home: (backend, model or "offline"),
+        home=env_home(), cwd=fake.cwd, socket_path=short_socket_path(tmp_path), provider="codex",
+        cli_yolo=False, backend_factory=lambda provider, model, home: (backend, model or "offline"),
     )
     reader, writer = await _ready(server)
-    task = None
     try:
-        # test-contract: seam slice 3 joins the existing stream consumer without registering a tool.
-        control = server.controllers.attached().control
-        policy = control.runtime.policy
-        assert policy is not None
-        events = asyncio.Queue()
-        gate = ApprovalGate(policy, None)
-
-        async def approve(call, abort):
-            def publish(event):
-                events.put_nowait(StreamEvent(_APPROVAL_EVENTS[event], tool_call=call))
-
-            return await gate.request_external_approval(call, abort, publish)
-
-        task = asyncio.create_task(fake.run(
-            request_approval=approve, agent_name="configured-agent", outer_call_id="served",
-        ))
-        await control._event(await asyncio.wait_for(events.get(), 10))
+        await _request(reader, writer, 3, "send", {"text": "delegate"})
+        outer = await _event(reader, "approval_request")
+        assert outer["tool_call"]["arguments"] == _delegation_call().arguments
+        assert not fake.trace(), "the fixture must start only after outer approval"
+        await _request(reader, writer, 4, "approve", {"request_id": outer["request_id"]})
+        start = await _event(reader, "tool_start")
+        assert start["tool_call"]["name"] == "delegate_acp"
+        thought = await _event(reader, "tool_output")
+        assert thought["output"] == "[thought] checking fixture\n"
+        assert thought["data"] == {"source": "acp", "agent": "fixture", "stream": "stderr"}
+        output = await _event(reader, "tool_output")
+        assert output["output"] == "fixture progress"
+        assert output["data"] == {"source": "acp", "agent": "fixture", "stream": "stdout"}
         pending = await _event(reader, "approval_request")
-        assert pending["tool_call"]["name"] == "acp_permission"
+        assert pending["tool_call"]["name"] == "acp_permission" and not pending["delegated"]
         assert pending["tool_call"]["arguments"]["locations"][0]["path"].endswith("input.txt")
         assert MARKER not in json.dumps(pending)
         key = {"request_id": pending["request_id"]}
-        frames = await _request(reader, writer, 3, "approve", {**key, "scope": "always_tool"})
+        frames = await _request(reader, writer, 5, "approve", {**key, "scope": "always_tool"})
         assert frames[-1]["error"]["code"] == -32602
-        frames = await _request(reader, writer, 4, "approve", key)
+        frames = await _request(reader, writer, 6, "approve", key)
         assert frames[-1]["result"]["decision"] == "approve"
-        await control._event(await asyncio.wait_for(events.get(), 10))
-        assert (await asyncio.wait_for(task, 15)).stop_reason == "end_turn"
-        assert not await policy.pending_requests()
-        assert not policy.session_allow
+        frames += await _frames_until_event(reader, "tool_end")
+        events = [frame["params"] for frame in frames if frame.get("method") == "event"]
+        resolved, = [event for event in events if event.get("request_id") == pending["request_id"]]
+        assert resolved["event"] == "approval_end" and resolved["data"]["decision"] == "allow"
+        assert events[-1]["tool_result"]["content"] == "fixture progress"
+        assert events[-1]["tool_call"]["id"] == start["tool_call"]["id"]
     finally:
-        if task is not None:
-            task.cancel()
-            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 15)
         await close_serve(server, writer)
 
 
 async def test_acp_approval_renders_complete_pending_tui_card(agent, tmp_path):
-    fake = agent("approval_plain")
-    store = ConversationStore(tmp_path / "store")
-    policy = ApprovalPolicy(store=store)
+    fake = agent("approval_surface")
+    _configure_fake("approval_surface")
+    store = ConversationStore(tmp_path / "store", cwd=fake.cwd)
+    policy = ApprovalPolicy(store=store, default="allow", always_allow=["acp_permission"])
     output = StringIO()
     app = TUIApp(
-        AgentLoop(FakeBackend([]), store, approval_policy=policy, skill_catalog=SkillCatalog.empty()),
-        provider="codex", model="offline", zeta_home=tmp_path,
+        AgentLoop(_surface_backend(), store, approval_policy=policy, skill_catalog=SkillCatalog.empty()),
+        provider="codex", model="offline", zeta_home=env_home(),
         approval_policy=policy, console=Console(file=output, force_terminal=False, width=80),
     )
     async with owned_app(app) as owner:
-        pending = asyncio.Event()
-        gate = ApprovalGate(policy, None)
-
-        async def approve(call, abort):
-            def publish(event):
-                # test-contract: seam feed the production TUI stream consumer without a packaged tool.
-                app._handle_tool_event(StreamEvent(_APPROVAL_EVENTS[event], tool_call=call))
-                if event == "approval_start":
-                    pending.set()
-
-            return await gate.request_external_approval(call, abort, publish)
-
-        task = asyncio.create_task(fake.run(
-            request_approval=approve, agent_name="configured-agent", outer_call_id="tui",
-        ))
+        # test-contract: seam drive the composer turn and its real transcript presenter
+        app._presenter._full_screen_active = lambda: True
+        task = asyncio.create_task(app._consume_turn("delegate"))
         owner.task(task)
-        await asyncio.wait_for(pending.wait(), 10)
+        await fake.wait_for(lambda: "allow acp_permission?" in output.getvalue())
         request, = app.pending_approvals
         card = output.getvalue()
-        assert "allow acp_permission?" in card
-        assert "configured-agent" in card and "input.txt" in card
-        assert "/always" not in card and MARKER not in card
+        transcript = app._transcript.render(80)
+        assert "external acp: fixture" in transcript and "fixture progress" in transcript
+        assert "fixture" in card and "input.txt" in card
+        assert "subagent" not in card and "/always" not in card and MARKER not in card
         await app.resolve_local_approval(ApprovalDecision.DENY, str(request.key))
         await asyncio.wait_for(task, 15)
         assert not app.pending_approvals
@@ -553,3 +559,128 @@ async def test_new_process_asks_again_after_durable_allow(agent, tmp_path):
         assert not await policy.pending_requests()
     finally:
         store.close()
+
+
+async def test_packaged_acp_schema_and_outside_input(agent):
+    fake = agent("normal")
+    _configure_fake("normal")
+    registry = ToolRegistry(fake.cwd, skill_catalog=SkillCatalog.empty())
+    try:
+        schema = next(s["parameters"] for s in registry.schemas if s["name"] == "delegate_acp")
+        assert schema == {
+            "type": "object", "additionalProperties": False, "required": ["agent", "task"],
+            "properties": {
+                "agent": {"type": "string", "enum": ["fixture"]},
+                "task": {"type": "string", "minLength": 1, "maxLength": 100000},
+            },
+        }
+        call = _delegation_call()
+        for overrides in ({"agent": "disabled"}, {"agent": "unknown"}, {"agent": 1},
+                          {"cwd": str(fake.cwd)}, {"task": ""}, {"task": "x" * 100_001}):
+            result = await registry.execute(ToolCall(call.id, call.name, {**call.arguments, **overrides}))
+            assert result["structuredContent"]["error"]["kind"] == "invalid_arguments"
+        assert not fake.trace()
+        # Config edits cannot alter a running registry's selected executable.
+        _configure("/does/not/exist", [])
+        result = await registry.execute(call)
+        assert result["content"][0]["text"] == "hello work"
+        assert result["structuredContent"] == {
+            "agent": "fixture", "protocol_version": 1, "stop_reason": "end_turn", "progress_truncated": False,
+        }
+        assert fake.trace()[0]["cwd"] == str(fake.cwd)
+        assert fake.frames()[1]["params"]["cwd"] == str(fake.cwd)
+    finally:
+        await registry.close()
+
+
+@pytest.mark.parametrize("mode", ["missing", "disabled", "malformed"])
+async def test_invalid_or_empty_home_disables_packaged_acp(tmp_path, monkeypatch, mode):
+    home = tmp_path / "home"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    if mode == "malformed":
+        _configure(sys.executable, [], broken={"command": MARKER, "args": [], "other": True})
+    if mode == "disabled":
+        home.mkdir()
+        (home / "acp.json").write_text('{"agents":{"fixture":{"command":"ignored","args":[],"enabled":false}}}')
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    try:
+        discovery = apply_external_tools(registry, home=home, project_dir=None)
+        assert not {"delegate_acp", "acp_permission"}.intersection(s["name"] for s in registry.schemas)
+        assert "agent" in registry.registered_names
+        notice, = discovery.notices
+        assert "delegate_acp disabled" in notice and MARKER not in notice
+    finally:
+        await registry.close()
+
+
+@pytest.mark.parametrize(("scenario", "method"), [
+    ("before_initialize", None), ("prompt", "session/prompt"),
+    ("approval_cancel", "permission"), ("close", "session/close"),
+])
+async def test_packaged_acp_close_joins_only_the_calling_clone(agent, tmp_path, scenario, method):
+    first = agent(scenario)
+    other_scenario = "prompt" if scenario == "close" else scenario
+    second = agent(other_scenario, name="other")
+    _configure(sys.executable, [str(FAKE), scenario], other={
+        "command": sys.executable, "args": [str(FAKE), other_scenario],
+    })
+    parent = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    stores = [ConversationStore(tmp_path / f"store-{i}", cwd=f.cwd) for i, f in enumerate((first, second))]
+    clones = [parent.clone_for_session(store, cwd=store.cwd) for store in stores]
+    policies = [ApprovalPolicy(store=store, default="allow") for store in stores]
+    for clone, policy in zip(clones, policies, strict=True):
+        clone.set_approval_policy(policy)
+    call = _delegation_call()
+    other_call = ToolCall(call.id, call.name, {**call.arguments, "agent": "other"})
+    tasks = [asyncio.create_task(clone.execute(c)) for clone, c in zip(clones, (call, other_call), strict=True)]
+    try:
+        if method == "permission":
+            await first.wait_for(lambda: all(p.pending_requests_for_display_now() for p in policies))
+        else:
+            for fake in (first, second):
+                ready = "session/prompt" if fake is second and scenario == "close" else method
+                await fake.wait_for(lambda fake=fake, ready=ready: ready in fake.methods() if ready else bool(fake.trace()))
+        await asyncio.wait_for(asyncio.gather(clones[0].close(), clones[0].close()), 15)
+        first_pid = first.trace()[0]["pid"]
+        with pytest.raises(ProcessLookupError):
+            os.killpg(first_pid, 0)
+        os.killpg(second.trace()[0]["pid"], 0)
+        assert not tasks[1].done()
+        assert not policies[0].pending_requests_for_display_now()
+        if method == "permission":
+            assert (await stores[0].approval_resolution("outer:acp-permission:1"))["decision"] == "abort"
+        result = await asyncio.wait_for(tasks[0], 15)
+        assert result["structuredContent"]["error"]["kind"] == "acp_canceled"
+    finally:
+        await asyncio.wait_for(asyncio.gather(*(c.close() for c in clones)), 15)
+        await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 15)
+        await parent.close()
+        for store in stores:
+            store.close()
+
+
+async def test_packaged_acp_result_spills_and_auth_error_is_bounded(agent, tmp_path):
+    fake = agent("progress")
+    _configure_fake("progress")
+    store = ConversationStore(tmp_path / "spill-store", cwd=fake.cwd)
+    registry = ToolRegistry(fake.cwd, session_store=store, max_output_chars=200, skill_catalog=SkillCatalog.empty())
+    try:
+        result = await registry.execute(_delegation_call(), _stream_sink=lambda _: None)
+        block, = result["content"]
+        assert block["truncated"] and len(block["text"]) <= 200
+        assert Path(block["spill_path"]).read_text() == "é" * (180 << 10) + "secondhello work"
+        assert result["structuredContent"]["progress_truncated"] is True
+    finally:
+        await registry.close()
+        store.close()
+    fake = agent("auth", name="auth")
+    _configure_fake("auth")
+    registry = ToolRegistry(fake.cwd, skill_catalog=SkillCatalog.empty())
+    try:
+        result = await registry.execute(_delegation_call())
+        error = result["structuredContent"]["error"]
+        assert error["kind"] == "acp_auth_required" and "outside zeta" in error["message"]
+        assert MARKER not in json.dumps(result)
+        assert "authenticate" not in fake.methods()
+    finally:
+        await registry.close()
