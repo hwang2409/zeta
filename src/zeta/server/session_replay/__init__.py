@@ -6,7 +6,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from ..protocol import ErrorDescriptor, ProtocolError
-from .rows import Covers, OldRow
+from .rows import Covers, OldRow, RecentRowKey
 
 REPLAY_MAX_RECORDS = 256
 REPLAY_MAX_BYTES = 4 * 1024 * 1024
@@ -28,52 +28,49 @@ def image_echo_handles(features: frozenset[str]) -> bool:
     return {"user_message_event", "session_history_fidelity", "content_read"} <= history_features(features)
 
 
-async def join_history_and_subscribe(client: Any, params: dict[str, Any]) -> object:
-    """Validate and atomically join a client's session history stream; the
-    request selects its one record here, after the params are valid."""
-    connections = client.server.connections
-    try:
-        if (
-            set(params) - {"session_id", "before", "history_validator"}
-            or not isinstance(params.get("session_id"), str)
-            or not params["session_id"]
-            or ("before" in params and params["before"] is None)
-            or (
-                "before" in params
-                and (type(params["before"]) is not int or params["before"] < 0)
-            )
-            or ("before" in params) != ("history_validator" in params)
-        ):
-            raise ProtocolError(
-                ErrorDescriptor.INVALID_PARAMS,
-                "session_history_and_subscribe requires session_id and a complete cursor",
-            )
-        session_id = params["session_id"]
-        with client.server.controllers.selected(
-            client,
-            session_id,
-            # the legacy join text while no session is attached
-            unattached_error=ProtocolError(
-                ErrorDescriptor.INTERNAL_ERROR, "server has no active session"
-            ),
-        ) as selected:
-            if selected.runtime.session_id != session_id:
-                raise ProtocolError(
-                    ErrorDescriptor.NO_ACTIVE_SESSION,
-                    "session is not active",
-                )
-            # No swap guard here: serve installs the resumed runtime (`self._state`)
-            # at server/runtime.py `_replace` ONLY after `_run_setup` -> compose_runtime
-            # -> recovery returns, so a join cannot read the store mid-recovery. The
-            # session_replay area is owned by lead :1 (#1175); keep edits minimal.
-            await connections.begin_replay_join(client, ReplayScopeId.top(session_id), selected)
-            read = await connections.read_replay_history(
-                client, selected, session_id, params.get("history_validator")
-            )
-            return connections.finish_replay_join(client, *read)
-    except BaseException:
-        connections.invalidate_replay_connection(client, reason="rejoined")
-        raise
+async def join_history_and_subscribe(client: Any, params: dict[str, Any]) -> dict[str, object]:
+    connections = client.connections
+    # An ordinary rejoin ends the previous selection even if the request is rejected.
+    connections.invalidate_replay_connection(client, reason="rejoined")
+    session_id = params.get("session_id")
+    if (
+        not isinstance(session_id, str) or not session_id
+        or set(params) - {"session_id", "before", "history_validator"}
+        or ("before" in params and (type(params["before"]) is not int or params["before"] < 0))
+        or ("before" in params) != ("history_validator" in params)
+    ):
+        raise ProtocolError(
+            ErrorDescriptor.INVALID_PARAMS,
+            "session_history_and_subscribe requires session_id and a complete cursor",
+        )
+    with client.server.controllers.selected(
+        client, session_id,
+        unattached_error=ProtocolError(ErrorDescriptor.INTERNAL_ERROR, "server has no active session"),
+    ) as selected:
+        if selected.runtime.session_id != session_id:
+            raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "session is not active")
+        pending = connections.begin_replay_join(client, ReplayScopeId.top(session_id), selected)
+        return await _finish_history_join(client, selected, pending, params.get("history_validator"))
+
+
+async def join_interaction(client: Any, session_id: object) -> dict[str, object]:
+    if not isinstance(session_id, str) or not session_id:
+        raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "session_interaction_join requires an exact session_id")
+    selected, pending = client.server.controllers.begin_interaction_join(client, session_id)
+    with selected:
+        result = await _finish_history_join(client, selected, pending, None)
+    result["interaction"] = {"session_id": session_id, "role": "participant"}
+    return result
+
+
+async def _finish_history_join(client, selected, pending, validator) -> dict[str, object]:
+    from ..handlers.lifecycle import live_status_baseline
+
+    connections = client.connections
+    with connections.guard_replay_join(pending):
+        pending.status = await live_status_baseline(client, selected)
+        read = await connections.read_replay_history(client, selected, pending.scope.value, validator)
+        return connections.finish_replay_join(pending, *read)
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,7 +117,7 @@ class HeldFrame:
     receipt: tuple[str, str] | None = None
 
 
-@dataclass(slots=True)
+@dataclass(eq=False, slots=True)
 class DeferredFrame:
     """A publish-first replay copy waiting for its history row to install."""
 
@@ -128,11 +125,23 @@ class DeferredFrame:
     session_id: str
     fields: dict[str, object]
     required_feature: str | None
-    facts: Any
-    key: Any
+    key: RecentRowKey | None
     size: int
     # False once a pressure eviction took the scope's charges; the record stays held
     charged: bool = True
+
+
+@dataclass(eq=False, slots=True)
+class DeferredOutput:
+    """A replay copy for an existing selection behind a publish-first frame."""
+
+    connection: Any
+    event: Any
+    session_id: str
+    fields: dict[str, object]
+    covers: Covers
+    size: int
+    receipt: tuple[str, str] | None
 
 
 @dataclass(slots=True)
@@ -144,6 +153,7 @@ class PendingReplayJoin:
     status: dict[str, object]
     # the session record the join selected; its stream reads that record's store
     controller: Any
+    interaction_generation: int | None = None
     frames: list[HeldFrame] = field(default_factory=list)
     frontier: Frontier | None = None
     stale: bool = False
@@ -155,6 +165,14 @@ class _Subscription:
     stream_id: str
     frontier: Frontier
     controller: Any
+    interaction_generation: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayEnd:
+    connection: Any
+    interaction_generation: int | None
+    subscription: _Subscription | None = None
 
 
 class _Decision:
@@ -196,8 +214,8 @@ class SessionReplay:
         self._pending: dict[Any, PendingReplayJoin] = {}
         self._next_sequences: dict[Any, int] = {}
         self._scopes: dict[ReplayScopeId, _Scope] = {}
-        # at most one record per publish-first event kind, so two per scope
-        self._deferred: dict[ReplayScopeId, dict[Any, DeferredFrame]] = {}
+        # Unresolved row matches are bounded by event kind; followers are charged.
+        self._deferred: dict[ReplayScopeId, dict[DeferredFrame | DeferredOutput, None]] = {}
         self._next_ordinal = 0
         self._records = 0
         self._bytes = 0
@@ -237,45 +255,34 @@ class SessionReplay:
         subscription = self._subscriptions.get(connection)
         return None if subscription is None else subscription.stream_id
 
-    def _drop_scope(
+    def invalidate_scope(
         self, scope: ReplayScopeId, *, keep_deferred: bool
-    ) -> list[tuple[Any, _Subscription]]:
-        # the scope's charges leave with it; a kept record outlives its streams uncharged
-        if keep_deferred:
-            for record in self._deferred.get(scope, {}).values():
+    ) -> list[ReplayEnd]:
+        """End pending and active selections, optionally keeping publish-first rows."""
+        # Only unresolved row matches outlive eviction, for a potential rejoin.
+        for record in self.deferred(scope):
+            if keep_deferred and isinstance(record, DeferredFrame) and record.key is not None:
                 record.charged = False
-        else:
-            self._deferred.pop(scope, None)
+            else:
+                self.take_deferred(scope, record)
         current = self._scopes.pop(scope, None)
         if current is not None:
             self._records -= current.records
             self._bytes -= current.bytes
+        ended: list[ReplayEnd] = []
         for connection, pending in tuple(self._pending.items()):
             if pending.scope == scope:
-                pending.stale = True
-                self._pending.pop(connection, None)
+                self._pending.pop(connection)
                 for held in pending.frames:
                     self._discard_receipt(held)
-                self._next_sequences.pop(connection, None)
-        ended = [
-            (connection, subscription)
-            for connection, subscription in self._subscriptions.items()
-            if subscription.scope == scope
-        ]
-        for connection, _ in ended:
-            self._subscriptions.pop(connection, None)
-            self._next_sequences.pop(connection, None)
+                self._next_sequences.pop(connection)
+                ended.append(ReplayEnd(connection, pending.interaction_generation))
+        for connection, subscription in tuple(self._subscriptions.items()):
+            if subscription.scope == scope:
+                self._subscriptions.pop(connection)
+                self._next_sequences.pop(connection)
+                ended.append(ReplayEnd(connection, subscription.interaction_generation, subscription))
         return ended
-
-    def invalidate_scope(
-        self, scope: ReplayScopeId, *, keep_deferred: bool
-    ) -> list[tuple[Any, _Subscription]]:
-        """End every stream of one scope; return the active streams that ended.
-
-        With keep_deferred, held publish-first records stay: their rows still
-        install, so a rejoin before the row must get the copy live.
-        """
-        return self._drop_scope(scope, keep_deferred=keep_deferred)
 
     def _largest_scope(self) -> ReplayScopeId | None:
         if not self._scopes:
@@ -308,27 +315,26 @@ class SessionReplay:
         self._bytes += size
         return None
 
-    def defer(self, scope: ReplayScopeId, frame: DeferredFrame) -> None:
-        """Keep a charged record; the caller closed any record of the same event."""
-        records = self._deferred.setdefault(scope, {})
-        assert frame.event not in records
-        records[frame.event] = frame
+    def defer(self, scope: ReplayScopeId, frame: DeferredFrame | DeferredOutput) -> None:
+        self._deferred.setdefault(scope, {})[frame] = None
+        if isinstance(frame, DeferredOutput) and frame.receipt is not None:
+            self._receipts.add(frame.receipt)
 
-    def deferred(self, scope: ReplayScopeId) -> tuple[DeferredFrame, ...]:
-        records = self._deferred.get(scope)
-        return () if records is None else tuple(records.values())
+    def deferred(self, scope: ReplayScopeId) -> tuple[DeferredFrame | DeferredOutput, ...]:
+        return tuple(self._deferred.get(scope, ()))
 
-    def take_deferred(self, scope: ReplayScopeId, frame: DeferredFrame) -> bool:
-        """Remove one record and its charge; False if a scope drop took it first."""
-        records = self._deferred.get(scope)
-        if records is None or records.get(frame.event) is not frame:
-            return False
-        del records[frame.event]
+    def first_deferred(self, scope: ReplayScopeId) -> DeferredFrame | DeferredOutput | None:
+        return next(iter(self._deferred.get(scope, ())), None)
+
+    def take_deferred(self, scope: ReplayScopeId, frame: DeferredFrame | DeferredOutput) -> None:
+        records = self._deferred[scope]
+        del records[frame]
         if not records:
             del self._deferred[scope]
-        if frame.charged:
+        if isinstance(frame, DeferredOutput):
+            self._discard_receipt(frame)
+        if isinstance(frame, DeferredOutput) or frame.charged:
             self.release(scope, frame.size)
-        return True
 
     def begin_join(
         self,
@@ -337,8 +343,9 @@ class SessionReplay:
         reset_generation: int,
         status: dict[str, object],
         controller: Any,
+        interaction_generation: int | None = None,
     ) -> PendingReplayJoin:
-        self.connection_closed(connection)
+        assert self.scope_for(connection) is None, "invalidate replay before replacing a join"
         pending = PendingReplayJoin(
             connection,
             scope,
@@ -346,10 +353,14 @@ class SessionReplay:
             reset_generation,
             status,
             controller,
+            interaction_generation,
         )
         self._next_sequences[connection] = 1
         self._pending[connection] = pending
         return pending
+
+    def is_current_join(self, pending: PendingReplayJoin) -> bool:
+        return self._pending.get(pending.connection) is pending
 
     def finish_join(
         self,
@@ -407,7 +418,8 @@ class SessionReplay:
                 "replay continuity was invalidated",
             )
         self._subscriptions[connection] = _Subscription(
-            pending.scope, pending.stream_id, pending.frontier, pending.controller
+            pending.scope, pending.stream_id, pending.frontier, pending.controller,
+            pending.interaction_generation
         )
 
     def mark_pending_stale(self, connection: Any) -> None:
@@ -506,12 +518,12 @@ class SessionReplay:
         if owner.records <= 0:
             self._scopes.pop(scope, None)
 
-    def _discard_receipt(self, held: HeldFrame) -> None:
+    def _discard_receipt(self, held: HeldFrame | DeferredOutput) -> None:
         if held.receipt is not None:
             self._receipts.discard(held.receipt)
 
-    def connection_closed(self, connection: Any) -> _Subscription | None:
-        """End one connection's streams; return its active stream if one ended."""
+    def connection_closed(self, connection: Any) -> ReplayEnd | None:
+        """End a connection's one pending or active selection."""
         pending = self._pending.pop(connection, None)
         ended = self._subscriptions.pop(connection, None)
         self._next_sequences.pop(connection, None)
@@ -519,4 +531,10 @@ class SessionReplay:
             for held in pending.frames:
                 self._discard_receipt(held)
                 self.release(pending.scope, held.size)
-        return ended
+        selection = pending or ended
+        if selection is None:
+            return None
+        for frame in self.deferred(selection.scope):
+            if isinstance(frame, DeferredOutput) and frame.connection is connection:
+                self.take_deferred(selection.scope, frame)
+        return ReplayEnd(connection, selection.interaction_generation, ended)

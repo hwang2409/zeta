@@ -256,7 +256,7 @@ class DispatchProgress:
             prepared.prompt_id,
             prepared.notification_ids,
         )
-        if retry or prepared.steering is not None or mark != self._mark:
+        if retry or prepared.has_steering or mark != self._mark:
             self._mark = mark
             self._repeats = 0
             return "dispatch"

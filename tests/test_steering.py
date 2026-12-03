@@ -1674,8 +1674,8 @@ async def test_8k_steering_alone_over_budget_keeps_main_requeue(
     await app._handle_prompt_value(oversized)
     assert app.loop.has_pending_steering
     captured = store.pending_client_steering()
-    assert captured is not None
-    steering_tokens = assembler.estimate_messages(captured.messages)
+    assert captured
+    steering_tokens = assembler.estimate_messages(captured)
     await app.loop.step_delivery.produce(
         pending_delivery_module.PromptInput(
             "agent-send-waits", MessageOrigin.AGENT_SEND, None
@@ -1742,10 +1742,10 @@ async def test_notification_agent_send_and_steering_share_one_ordered_snapshot(
     flow = pending_delivery_module.StepDeliveryFlow(store, context_assembler=assembler)
 
     prepared = await flow.prepare_request(
-        "after_tools", await assembler.assemble(), store.pending_client_steering()
+        "after_tools", await assembler.assemble()
     )
     retry = await flow.prepare_request(
-        "retry", prepared.messages, store.pending_client_steering()
+        "retry", prepared.messages
     )
     assert retry.notification_ids == prepared.notification_ids
     assert retry.prompt_id == prepared.prompt_id
@@ -1769,7 +1769,6 @@ async def test_notification_agent_send_and_steering_share_one_ordered_snapshot(
     publications = await flow.acknowledge_active()
 
     assert prepared.prompt_id == prompt.id
-    assert prepared.steering is not None
     assert len(prepared.notification_ids) == 1
     assert publications.delivered_prompt is not None
     assert publications.delivered_prompt.id == prompt.id

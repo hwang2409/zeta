@@ -70,6 +70,7 @@ from .protocol import (
 from .runtime import BackendFactory, ServerRuntime
 from .session_controllers import (
     HelloAdmission,
+    ResidentReleasePolicy,
     SessionController,
     SessionControllers,
     SessionUse,
@@ -652,6 +653,10 @@ class ZetaServer:
         await drain(handlers)
         await drain(releases)
         await attempt(self.account_operations.drain())
+        if registry is not None:
+            for client in self.controllers.interaction_connections():
+                await attempt(registry.flush(client))
+                registry.invalidate_replay_connection(client)
 
         # The record owner waits for setup and transferred read completions.
         await attempt(self.controllers.close(records, approval_settlement_timeout))
@@ -972,12 +977,11 @@ class _Client:
             frame, unexpected = request_error_frame(self.codec, request_id, exc)
             await self._reply_error(settlement, frame, internal=exc if unexpected else None)
         else:
-            if request["method"] in {"session_history_and_subscribe", "child_run_events"}:
-                baseline_builder = (
-                    lambda result: self.connections._shape_history_for_features(self, self.connections.child_runs.with_baseline(result))
-                    if request["method"] in {"session_history_and_subscribe", "child_run_events"}
-                    else None
-                )
+            if request["method"] in {"session_history_and_subscribe", "session_interaction_join", "child_run_events"}:
+                def baseline_builder(result):
+                    return self.connections._shape_history_for_features(
+                        self, self.connections.child_runs.with_baseline(result)
+                    )
                 written = await self.connections.admit_join_response(
                     self, request_id, result, baseline_builder
                 )
@@ -1119,6 +1123,13 @@ class _Client:
             self._read_buffer.extend(chunk[newline + 1 :])
             return prefix + b"\n"
 
+    @property
+    def resident_release_policy(self) -> ResidentReleasePolicy:
+        return ResidentReleasePolicy(
+            reconnect="approval_reconnect" in self.features,
+            keep_turn="turn_reconnect" in self.features,
+        )
+
     def _begin_controller_release(self) -> asyncio.Future[object] | None:
         if self._controller_release is not None:
             return self._controller_release
@@ -1127,13 +1138,11 @@ class _Client:
             and self._hello_admission is not None
             and self.connections.is_controller(self)
         ):
-            reconnect = "approval_reconnect" in self.features and not self.connections.frozen
-            keep_turn = "turn_reconnect" in self.features
             if self.server.controllers.controller_mode == "multi":
-                self._controller_release = self.server.controllers.begin_controller_release(
-                    self, reconnect=reconnect, keep_turn=keep_turn
-                )
+                self._controller_release = self.server.controllers.begin_controller_release(self)
             else:
+                reconnect = "approval_reconnect" in self.features and not self.connections.frozen
+                keep_turn = "turn_reconnect" in self.features
                 self._controller_release = asyncio.gather(*(
                     control.begin_controller_release(
                         reconnect=reconnect, keep_turn=keep_turn
@@ -1246,7 +1255,8 @@ class _Client:
                     acquisition = controller.acquisition
                     if multi:
                         self._claim_hello_role(hello)
-                    await self._setup_controller_hello(params, deadline, controller)
+                    with controller.control.hold_wake_start():
+                        await self._setup_controller_hello(params, deadline, controller)
             elif "mcp_bindings" in params:
                 raise ProtocolError(
                     ErrorDescriptor.INVALID_PARAMS,
@@ -1255,14 +1265,16 @@ class _Client:
             if admission is not None:
                 self.server.controllers.commit_hello(admission)
             if acquisition is not None:
-                self.server.controllers.commit_session(acquisition).release()
+                self.server.controllers.commit_session(acquisition, self.resident_release_policy).release()
             self.handshaken = True
         except BaseException:
-            if acquisition is not None:
-                closed = self.server.controllers.abort_session(acquisition)
-                if closed is not None:
-                    await asyncio.shield(closed)
-            await self._rollback_hello(admission)
+            try:
+                if acquisition is not None:
+                    released = self.server.controllers.abort_session(acquisition)
+                    if released is not None:
+                        await asyncio.shield(released)
+            finally:
+                await self._rollback_hello(admission)
             raise
         return True, result
 
@@ -1406,6 +1418,10 @@ class _Client:
             accepted.remove("projects-memory-v2")
         if "turn_reconnect" in accepted and "approval_reconnect" not in accepted:
             accepted.remove("turn_reconnect")
+        if "shared_session_interaction" in accepted and (
+            not {"multi_controller", "session_replay_seq"} <= set(accepted)
+        ):
+            accepted.remove("shared_session_interaction")
         if "in_flight_replay" in accepted and "session_replay_seq" not in accepted:
             accepted.remove("in_flight_replay")
         if "session_park" in accepted and (
