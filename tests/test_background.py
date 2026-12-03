@@ -1881,18 +1881,18 @@ def test_child_idle_notification_renders_readable_report() -> None:
     assert "\x07" not in plain
 
 
-def test_child_idle_notification_without_description_shows_error_line() -> None:
+def test_identity_incomplete_child_idle_shows_only_bounded_diagnostic() -> None:
     from zeta.protocol.types import StreamEventType
     from zeta.tui import theme
-    from zeta.tui.render import render_agent_notification
+    from zeta.tui.render import render_event
 
-    rendered = render_agent_notification(
+    rendered = render_event(
         StreamEvent(
             StreamEventType.AGENT_NOTIFICATION,
             data={
                 "kind": "child_idle",
                 "status": "child_idle",
-                "text": "the child's report",
+                "text": "private child output " * 100,
             },
         )
     )
