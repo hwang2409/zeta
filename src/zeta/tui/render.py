@@ -29,6 +29,7 @@ from .cards.agent import AgentCard
 from .cards.agent_message import (
     AgentIdentityIndex,
     _notification_stats,
+    _unavailable_notification,
     render_agent_message,
     render_agent_notification_message,
     render_agent_tool_message,
@@ -590,31 +591,16 @@ def render_agent_notification(
         if type(note) is str and note:
             message += f" · {note}"
         return Text(message, style=style, overflow="ellipsis", no_wrap=True)
-    readable_completion = (
-        kind == "agent_completion"
-        and event.data.get("background_owner") != "background_macro"
-        and (
-            isinstance(event.data.get("child_instance_id"), str)
-            or isinstance(event.data.get("summary"), str)
-            or isinstance(event.data.get("verdict"), str)
-        )
-    )
-    if (
-        kind in {"child_question", "child_idle", "child_hold", "child_question_withdrawn", "child_recovered", "child_suspended"}
-        or readable_completion
-    ):
-        rendered = render_agent_notification_message(event, identity_index)
-        if rendered is not None:
-            return rendered
-        return Text("background agent notification unavailable", style=theme.ERROR)
+    if kind != "agent_completion" or event.data.get("background_owner") != "background_macro":
+        return render_agent_notification_message(event, identity_index) or _unavailable_notification()
+
     description = event.data.get("description")
-    status = event.data.get("status")
-    if type(description) is not str or type(status) is not str or not description:
-        return Text("background agent notification unavailable", style=theme.ERROR)
+    if type(description) is not str or not description:
+        return _unavailable_notification()
     try:
         state, state_conflict = _notification_state(event.data)
     except (TypeError, ValueError):
-        return Text("background agent notification unavailable", style=theme.ERROR)
+        return _unavailable_notification()
 
     stats_parts = _notification_stats(event.data)
     status_parts = [state, *stats_parts]

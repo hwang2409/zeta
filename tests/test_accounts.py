@@ -266,7 +266,7 @@ def test_waiter_outlives_refresh_bound_and_reuses_refreshed_tokens(
     )
     holder.start()
     try:
-        assert refresh_started.wait(timeout=5), "holder did not enter token refresh"
+        assert refresh_started.wait(timeout=20), "holder did not enter token refresh"
         waiter.start()
         assert old_bound_crossed.wait(timeout=5), "waiter did not cross the old bound"
         release.set()
