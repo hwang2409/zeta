@@ -196,6 +196,7 @@ def test_named_openrouter_callback_and_exchange(tmp_path, monkeypatch, result, c
                 reader, writer = await asyncio.open_connection("127.0.0.1", callback.port)
                 try:
                     writer.write(f"GET {target} HTTP/1.1\r\n\r\n".encode())
+                    # test-contract: transport browser loopback HTTP callback, not serve JSON-RPC.
                     status = await await_or_fail(reader.readline(), what="callback status")
                     expected_status = b"400" if result in {"state", "denied"} else b"200"
                     assert status.split()[1] == expected_status
@@ -244,6 +245,7 @@ def test_startup_recovers_a_durable_but_unregistered_key(tmp_path, monkeypatch):
         def interrupted_registration(*args):
             raise OSError(errno.ENOSPC, "registry was not committed")
 
+        # test-contract: durability fail the registry commit after the key and marker are durable.
         patch.setattr(store, "_write_registry", interrupted_registration)
         with pytest.raises(OSError, match="not committed"):
             credentials.save(key)
