@@ -124,6 +124,7 @@ _EXPECTED_OWNERSHIP = {
         library_read_v1:agent_profile_catalog library_read_v1:agent_profile_read
         mcp_management_v1:mcp_server_list session_history_read_v1:session_history_read
     """,
+    Resolve.INTERACTION_JOIN: "shared_session_interaction:session_interaction_join",
     Resolve.SELECTED: """
         session_tree session_history session_history_and_subscribe
         child_run_history child_run_events path_complete child_run_list
@@ -147,6 +148,20 @@ _EXPECTED_OWNERSHIP = {
         mcp_management_v1:mcp_auth_status
     """,
 }
+
+
+def test_only_the_interaction_join_can_select_an_exact_controller_write_target() -> None:
+    from dataclasses import replace
+
+    from zeta.server.handlers.registry import _valid_resolve_policy
+
+    joins = [item for item in served_methods() if item.wire == "session_interaction_join"]
+    [join] = joins
+    assert _valid_resolve_policy(join, Resolve.INTERACTION_JOIN)
+    assert not _valid_resolve_policy(join, Resolve.OWNED)
+    unrelated = replace(join, wire="other_controller_write")
+    assert not _valid_resolve_policy(unrelated, Resolve.INTERACTION_JOIN)
+    assert _valid_resolve_policy(unrelated, Resolve.OWNED)
 
 
 def test_request_ownership_is_exhaustive() -> None:
@@ -209,6 +224,7 @@ _REVISION = "0" * 64
 _MCP_OWNER = "zeta.mcp.management.MCPManagementService"
 # Valid inputs and the owner entry point each registered method must reach.
 _OWNER_FAILURE_CASES = {
+    "session_interaction_join": ("zeta.server.session_replay.join_interaction", {"session_id": "session"}),
     "home_settings_get": ("zeta.config.home_settings.get", {}),
     "home_settings_update": ("zeta.config.home_settings.update", {
         "expected_revision": f"sha256:{_REVISION}", "changes": {"telemetry": {"enabled": True}},

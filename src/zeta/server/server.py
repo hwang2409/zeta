@@ -965,12 +965,11 @@ class _Client:
             frame, unexpected = request_error_frame(self.codec, request_id, exc)
             await self._reply_error(settlement, frame, internal=exc if unexpected else None)
         else:
-            if request["method"] in {"session_history_and_subscribe", "child_run_events"}:
-                baseline_builder = (
-                    lambda result: self.connections._shape_history_for_features(self, self.connections.child_runs.with_baseline(result))
-                    if request["method"] in {"session_history_and_subscribe", "child_run_events"}
-                    else None
-                )
+            if request["method"] in {"session_history_and_subscribe", "session_interaction_join", "child_run_events"}:
+                def baseline_builder(result):
+                    return self.connections._shape_history_for_features(
+                        self, self.connections.child_runs.with_baseline(result)
+                    )
                 written = await self.connections.admit_join_response(
                     self, request_id, result, baseline_builder
                 )
@@ -1399,6 +1398,10 @@ class _Client:
             accepted.remove("projects-memory-v2")
         if "turn_reconnect" in accepted and "approval_reconnect" not in accepted:
             accepted.remove("turn_reconnect")
+        if "shared_session_interaction" in accepted and (
+            not {"multi_controller", "session_replay_seq"} <= set(accepted)
+        ):
+            accepted.remove("shared_session_interaction")
         if "in_flight_replay" in accepted and "session_replay_seq" not in accepted:
             accepted.remove("in_flight_replay")
         if "session_park" in accepted and (

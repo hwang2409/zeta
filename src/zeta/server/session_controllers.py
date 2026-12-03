@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self
 from ..runtime.foreground_events import SessionEventSource
 from .approval_settlement.owner import queue_traceback
 from .protocol import ErrorDescriptor, ProtocolError
+from .session_replay import PendingReplayJoin, ReplayScopeId
 
 if TYPE_CHECKING:
     from ..session_retention.activation import RetentionActivationOwner
@@ -77,6 +78,7 @@ class SessionController:
     parked_by: object | None = None
     parked_scoped: bool = False
     parked_last_sent: dict[str, object] | None = None
+    deferred_owner_release: tuple[bool, bool] | None = None
 
     @property
     def runtime(self) -> ServerRuntime:
@@ -194,6 +196,7 @@ class SessionControllers:
         self._by_connection: dict[Any, SessionController] = {}
         self._by_session: dict[str, SessionAcquisition | SessionController] = {}
         self._session_generations = itertools.count(1)
+        self._interactions: dict[object, tuple[int, SessionController]] = {}
         # hello admission is semantic state.  The generation makes rollback
         # safe when a failed connection races a later hello.
         self._controller_mode: Literal["empty", "legacy", "multi"] = "empty"
@@ -327,17 +330,10 @@ class SessionControllers:
         for record in self.records_charged_to(connection):
             if record.closing:
                 continue
-            try:
-                release = record.control.begin_controller_release(
-                    reconnect=reconnect and not self._frozen, keep_turn=keep_turn,
-                    preserve_grace=True,
-                )
-            except BaseException as exc:  # noqa: BLE001 - settle the other records too
-                release = asyncio.get_running_loop().create_future()
-                release.set_exception(exc)
-            releases.append(release)
-            if not self._frozen and record.runtime.opened is not None:
-                self._watch_multi_grace(record, release)
+            if not self._frozen and self._has_participants(record):
+                record.deferred_owner_release = (reconnect, keep_turn)
+                continue
+            releases.append(self._release_multi_record(record, reconnect, keep_turn))
 
         async def settle() -> None:
             await asyncio.gather(*releases, return_exceptions=True)
@@ -345,6 +341,21 @@ class SessionControllers:
                 release.result()
 
         return asyncio.create_task(settle())
+
+    def _release_multi_record(
+        self, record: SessionController, reconnect: bool, keep_turn: bool
+    ) -> asyncio.Future[None]:
+        try:
+            release = record.control.begin_controller_release(
+                reconnect=reconnect and not self._frozen, keep_turn=keep_turn,
+                preserve_grace=True,
+            )
+        except BaseException as exc:  # noqa: BLE001 - settle the other records too
+            release = asyncio.get_running_loop().create_future()
+            release.set_exception(exc)
+        if not self._frozen and record.runtime.opened is not None:
+            self._watch_multi_grace(record, release)
+        return release
 
     def _watch_multi_grace(self, record: SessionController, release: asyncio.Future[None]) -> None:
         self._clear_grace(record)
@@ -466,6 +477,87 @@ class SessionControllers:
             raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "session is not active")
         return self._use(record)
 
+    def begin_interaction_join(
+        self, connection: Any, session_id: str
+    ) -> tuple[SessionUse, PendingReplayJoin]:
+        """Select the exact resident record and install its pending replay without yielding."""
+        self._require_open()
+        if (
+            self._controller_mode != "multi" or connection not in self._controller_members
+            or connection in self._by_connection
+            or any(record.setup_by is connection for record in self._records.values())
+            or any(isinstance(item, SessionAcquisition) and item.connection is connection
+                   for item in self._by_session.values())
+        ):
+            raise ProtocolError(ErrorDescriptor.OPERATION_BUSY, "interaction join requires a sessionless controller")
+        index = self._by_session.get(session_id)
+        record = index if isinstance(index, SessionController) else self.resident(session_id)
+        if record is None and not any(item.closing_session_id == session_id for item in self._records.values()):
+            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "unknown exact resident session id")
+        if (
+            record is None or index is not record or record.closing or record.runtime.opened is None
+            or record.runtime.session_id != session_id or record in self._multi_graces
+            or record.parked_scoped or record.deferred_owner_release is not None
+            or record.control._session_swap_active
+            or not any(owner is record and client in self._controller_members
+                       for client, owner in self._by_connection.items())
+        ):
+            raise ProtocolError(ErrorDescriptor.SESSION_MISMATCH, "session is not live with a resident owner")
+        connections = connection.connections
+        connections.invalidate_replay_connection(connection, reason="rejoined")
+        generation = next(self._session_generations)
+        use = self._use(record)
+        try:
+            pending = connections.begin_replay_join(
+                connection, ReplayScopeId.top(session_id), use, interaction_generation=generation,
+            )
+        except BaseException:
+            use.release()
+            raise
+        self._interactions[connection] = (generation, record)
+        return use, pending
+
+    def interaction_use(self, connection: object) -> SessionUse | None:
+        claim = self._interactions.get(connection)
+        if claim is None:
+            return None
+        self._require_open()
+        _, record = claim
+        if record.closing:
+            raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "session is not active")
+        return self._use(record)
+
+    def complete_interaction_generation(self, connection: object, generation: int) -> None:
+        claim = self._interactions.get(connection)
+        if claim is not None and claim[0] == generation:
+            self._finish_presence(connection, claim[1])
+
+    def _finish_presence(self, connection: object, record: SessionController) -> None:
+        del self._interactions[connection]
+        policy = record.deferred_owner_release
+        if policy is None or self._has_participants(record):
+            return
+        record.deferred_owner_release = None
+        if not record.closing and not self._frozen:
+            release = self._release_multi_record(record, *policy)
+            release.add_done_callback(lambda done: _report_close(done, record.runtime.session_id))
+
+    def _has_participants(self, record: SessionController) -> bool:
+        return any(target is record for _, target in self._interactions.values())
+
+    @staticmethod
+    def _interaction_busy() -> ProtocolError:
+        return ProtocolError(ErrorDescriptor.OPERATION_BUSY, "session interaction is active",
+                             {"reason": "session_interaction_active"})
+
+    def require_no_interaction(self, connection: object) -> None:
+        if connection in self._interactions:
+            raise self._interaction_busy()
+
+    def require_no_participants(self, record: SessionController) -> None:
+        if self._has_participants(record):
+            raise self._interaction_busy()
+
     def observer_view(self, connection: Any) -> SessionUse:
         """A tracked use of the exact record selected by this observer's replay join."""
         self._require_open()
@@ -560,6 +652,8 @@ class SessionControllers:
         self, connection: object, record: SessionController, session_id: str, *, reconnect: bool,
     ) -> None:
         owner = self.owner_of(record)
+        if record.deferred_owner_release is not None:
+            raise self._controlled(session_id)
         if isinstance(owner, _MultiGrace):
             if not reconnect:
                 raise self._controlled(session_id)

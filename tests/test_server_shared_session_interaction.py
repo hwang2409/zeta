@@ -1,0 +1,382 @@
+"""Physical serve routes share one exact resident session."""
+
+import asyncio
+import base64
+from contextlib import asynccontextmanager
+from unittest.mock import Mock
+
+import pytest
+
+from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.owned import await_or_fail
+from tests.support.replay_transport import connect_peer, negotiate, replay_server
+from tests.test_server_approval_reservation import (
+    _start_event,
+    _StoreGate,
+    _wait_thread_gate,
+)
+from tests.test_server_delivery_session_guard import PNG
+from tests.test_server_in_flight_replay import HOLD, GatedBackend
+from zeta.protocol.types import (
+    Message,
+    MessageRole,
+    TextContent,
+    ToolCall,
+    ToolUseContent,
+)
+from zeta.server.protocol import ErrorDescriptor, EventDescriptor, ProtocolError
+from zeta.server.session_replay import ReplayScopeId
+from zeta.server.session_replay.rows import OldRow
+
+pytest_plugins = ("tests.support.socket_fixtures",)
+
+FEATURE = "shared_session_interaction"
+FEATURES = ("multi_controller", FEATURE, "abort_scope", "served_turn_end", "content_read")
+JOIN = "session_interaction_join"
+
+
+@asynccontextmanager
+async def shared(home, *, transport="unix", backend=None):
+    server = replay_server(home, transport, lambda *args: (backend or FakeBackend([]), "offline"))
+    clients = []
+
+    async def connect(**kwargs):
+        client, peer = await connect_peer(server, transport)
+        clients.append(client)
+        reply = await negotiate(client, **kwargs)
+        return client, peer, reply["result"]
+
+    try:
+        await server.start()
+        owner, owner_peer, _ = await connect(extra=(*FEATURES, "approval_reconnect"))
+        created = await owner.request(2, "new_session", {})
+        sid = created["result"]["session"]["session_id"]
+        participant, peer, _ = await connect(extra=FEATURES)
+        yield server, owner, owner_peer, participant, peer, sid, connect
+    finally:
+        for client in reversed(clients):
+            await client.close()
+        await server.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["unix", "websocket"])
+async def test_exact_join_and_read_only_negotiation(tmp_path, transport):
+    async with shared(tmp_path, transport=transport) as (server, owner, _, client, peer, sid, connect):
+        for options in (
+            {"extra": (FEATURE,)},
+            {"extra": FEATURES, "replay": False},
+        ):
+            candidate, _, hello = await connect(observer=True, **options)
+            assert FEATURE not in hello["capabilities"].get("features", [])
+            assert JOIN not in hello["capabilities"]["requests"]
+            await candidate.close()
+        observer, _, hello = await connect(observer=True, extra=FEATURES)
+        assert FEATURE in hello["capabilities"]["features"]
+        assert JOIN not in hello["capabilities"]["requests"]
+        assert (await observer.request(2, JOIN, {"session_id": sid}))["error"]["code"] == -32008
+        unnegotiated, _, _ = await connect(extra=("multi_controller",))
+        refused_join = await unnegotiated.request(2, JOIN, {"session_id": sid})
+        assert refused_join["error"]["code"] == ErrorDescriptor.METHOD_NOT_FOUND.code
+        assert (await owner.request(3, JOIN, {"session_id": sid}))["error"]["code"] == -32004
+        for params in ({"session_id": sid[:8]}, {"session_id": "unknown"}, {"session_id": None},
+                       {"session_id": sid, "before": 0}, {}):
+            assert (await client.request(3, JOIN, params))["error"]["code"] == -32602
+        ordinary = (await client.request(4, "session_history_and_subscribe", {"session_id": sid}))["result"]
+        assert "interaction" not in ordinary
+        assert server.controllers.interaction_use(peer) is None
+        joined = (await client.request(5, JOIN, {"session_id": sid}))["result"]
+        assert joined["interaction"] == {"session_id": sid, "role": "participant"}
+        assert joined["replay"]["stream_id"] != ordinary["replay"]["stream_id"]
+        owner_swap = await owner.request(4, "new_session", {})
+        assert owner_swap["error"]["data"]["reason"] == "session_interaction_active"
+        for method, params in [("new_session", {}), ("resume", {"session_id": sid})]:
+            error = (await client.request(6, method, params))["error"]
+            assert (error["code"], error["data"]["reason"]) == (-32004, "session_interaction_active")
+        settings = {"session_id": sid, "model": "offline", "approval_mode": "deny"}
+        refused = await client.request(7, "set_settings", settings)
+        assert refused["error"]["code"] == -32003, "a participant cannot configure its resident session"
+        branch = await client.request(10, "switch_branch", {"session_id": sid, "head_id": "bogus"})
+        assert branch.get("error", {}).get("code") == -32003, branch
+        replacement = (await client.request(8, "session_history_and_subscribe", {"session_id": sid}))["result"]
+        assert "interaction" not in replacement
+        assert server.controllers.interaction_use(peer) is None
+        assert (await client.request(9, "send", {"text": "no authority"}))["error"]["code"] == -32003
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_kind", ["eviction", "scope", "join_overflow", "write", "drain", "clear", "release", "live_admission", "pending_scope"])
+async def test_terminal_replay_exit_revokes_authority_and_releases_last_presence(tmp_path, monkeypatch, exit_kind):
+    async with shared(tmp_path) as (server, _, owner_peer, client, peer, sid, _connect):
+        connections = server.connections
+        controllers = server.controllers
+        scope = ReplayScopeId.top(sid)
+        record = controllers.session_of(owner_peer)
+        release = Mock(wraps=record.control.begin_controller_release)
+        monkeypatch.setattr(record.control, "begin_controller_release", release)
+        pending = exit_kind in {"join_overflow", "pending_scope"}
+        if pending:
+            use, selection = controllers.begin_interaction_join(peer, sid)
+            use.release()
+        else:
+            assert (await client.request(2, JOIN, {"session_id": sid}))["result"]["interaction"]["role"] == "participant"
+        await owner_peer.close()
+        if not pending:
+            newcomer, _, _ = await _connect(extra=FEATURES)
+            assert (await newcomer.request(2, JOIN, {"session_id": sid}))["error"]["code"] == -32003
+        # test-contract: seam owner loss does not release a record that still has a participant.
+        release.assert_not_called()
+        with controllers.interaction_use(peer) as use:
+            assert use.record is record
+        state = connections._connections[peer]
+        if exit_kind == "eviction":
+            connections._publish_replay(state, EventDescriptor.AGENT_END, sid, {}, OldRow(1), scope=scope)
+        elif exit_kind in {"scope", "pending_scope"}:
+            connections.invalidate_replay_scope(scope, "evicted")
+        elif exit_kind == "join_overflow":
+            connections.finish_replay_join(selection, {"session_id": sid}, 0, None)
+            # test-contract: seam force bounded join response overflow.
+            monkeypatch.setattr(connections, "_fits", lambda *args: False)
+            assert not await connections.admit_join_response(peer, 2, {})
+        elif exit_kind == "drain":
+            await connections.drain_record_events(record)
+        elif exit_kind == "clear":
+            connections.clear_replay_scopes()
+        elif exit_kind == "release":
+            connections.release(peer)
+        elif exit_kind == "live_admission":
+            # test-contract: seam inject live output admission failure.
+            monkeypatch.setattr(connections, "_admit", lambda *args: False)
+            connections._publish_replay(state, EventDescriptor.AGENT_END, sid, {}, None, scope=scope)
+        else:
+            failed = asyncio.Event()
+            original = peer._write_physical
+
+            async def fail(payload):
+                if b'"seq":1' in payload:
+                    failed.set()
+                    return False
+                return await original(payload)
+
+            # test-contract: seam inject a physical write failure after joining.
+            monkeypatch.setattr(peer, "_write_physical", fail)
+            connections._publish_replay(state, EventDescriptor.AGENT_END, sid, {}, None, scope=scope)
+            await await_or_fail(failed.wait(), what="participant replay frame fails its physical write")
+        assert connections.replay.scope_for(peer) is None
+        stale_use = controllers.interaction_use(peer)
+        if stale_use is not None:
+            stale_use.release()
+        assert stale_use is None, "a terminal replay exit left interaction authority active"
+        # test-contract: seam prove the final participant applies the disconnected owner policy once.
+        release.assert_called_once_with(reconnect=True, keep_turn=False, preserve_grace=True)
+
+
+@pytest.mark.asyncio
+async def test_shared_delivery_and_abort_run_on_one_turn(tmp_path, monkeypatch):
+    backend = GatedBackend([([HOLD], []), ([HOLD], [])])
+    async with shared(tmp_path, backend=backend) as (server, owner, owner_peer, client, _, sid, _):
+        connection = (await client.request(2, JOIN, {"session_id": sid}))["result"]
+        stream = connection["replay"]["stream_id"]
+        record = server.controllers.session_of(owner_peer)
+        control = record.control
+        echo_held, echo_released, steer_entered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        publish_echo, steer = control.user_message, control.deliveries.steer
+
+        async def hold_send_echo(text, *args, **kwargs):
+            if text == "participant":
+                echo_held.set()
+                await await_or_fail(echo_released.wait(), what="admit the shared send echo")
+            return await publish_echo(text, *args, **kwargs)
+
+        async def observe_steer(*args, **kwargs):
+            steer_entered.set()
+            return await steer(*args, **kwargs)
+
+        monkeypatch.setattr(control, "user_message", hold_send_echo)
+        monkeypatch.setattr(control.deliveries, "steer", observe_steer)
+        try:
+            await client.send(3, "send", {"text": "participant", "session_id": sid})
+            await await_or_fail(echo_held.wait(), what="send holds the shared turn guard")
+            await owner.send(2, "steer", {"text": "owner steer while send is pending"})
+            await await_or_fail(steer_entered.wait(), what="owner steer reaches the same turn guard")
+            echo_released.set()
+            assert (await client.response(3))["result"] == {"accepted": True, "session_id": sid}
+            assert (await owner.response(2))["result"] == {"accepted": True}
+        finally:
+            echo_released.set()
+        await await_or_fail(backend.held[0].wait(), what="shared user turn enters backend")
+        assert (await owner.request(3, "send", {"text": "competing owner send"}))["error"]["code"] == -32004
+        steered = await client.request(4, "steer", {"text": "participant steer"})
+        assert steered.get("result") == {"accepted": True}, steered
+        assert (await client.request(5, "clear_steering", {}))["result"] == {"cleared": 1}
+
+        original = control._terminate_pending_approvals
+        entered, release, follower = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        terminations = []
+
+        async def terminate(**kwargs):
+            terminations.append(kwargs)
+            entered.set()
+            await await_or_fail(release.wait(), what="let the resident abort settle")
+            await original(**kwargs)
+
+        original_abort = control.abort
+
+        async def observe_abort(scope, **kwargs):
+            if scope == "session":
+                follower.set()
+            return await original_abort(scope, **kwargs)
+
+        # test-contract: seam hold abort settlement until the other physical caller enters.
+        monkeypatch.setattr(control, "_terminate_pending_approvals", terminate)
+        monkeypatch.setattr(control, "abort", observe_abort)
+        try:
+            await owner.send(5, "abort", {"scope": "foreground"})
+            await await_or_fail(entered.wait(), what="owner reserves shared abort")
+            await client.send(6, "abort", {"scope": "session"})
+            await await_or_fail(follower.wait(), what="participant reaches same abort claim")
+            release.set()
+            for rpc, request_id in [(owner, 5), (client, 6)]:
+                assert (await rpc.response(request_id))["result"] == {"aborted": True}
+            await client.event("turn_aborted", {"stream_id": stream})
+            assert len(terminations) == 1
+            assert len([frame for frame in client.wire_received if frame.get("params", {}).get("event") == "turn_aborted"]) == 1
+            image = {"name": "shot.png", "mime_type": "image/png", "data": base64.b64encode(PNG).decode()}
+            reply = await client.request(7, "send_images", {"session_id": sid, "text": "image", "images": [image]})
+            assert reply.get("result") == {"accepted": True, "session_id": sid}, reply
+            await await_or_fail(backend.held[1].wait(), what="image starts a different turn generation")
+            assert (await client.request(8, "abort", {}))["result"] == {"aborted": True}
+            assert len(terminations) == 2
+        finally:
+            release.set()
+            for gate in backend.gates:
+                gate.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("winner", ["approve", "deny", "abort"])
+async def test_shared_approval_has_one_winner_and_transfers_the_request_hold(tmp_path, monkeypatch, winner):
+    backend = GatedBackend([([HOLD], [])])
+    async with shared(tmp_path, backend=backend) as (server, owner, owner_peer, client, peer, sid, _):
+        joined = (await client.request(2, JOIN, {"session_id": sid}))["result"]
+        stream = joined["replay"]["stream_id"]
+        assert (await owner.request(3, "send", {"text": "hold the turn"}))["result"]["accepted"]
+        await await_or_fail(backend.held[0].wait(), what="live turn for the pending approval")
+        record = server.controllers.session_of(owner_peer)
+        store = record.runtime.opened.store
+        call = ToolCall("shared-approval", "read", {"path": "/tmp/input"})
+        store.append_message_with_approval_requests(
+            Message(MessageRole.ASSISTANT, [ToolUseContent(call)]), [(call.id, call)],
+        )
+        await await_or_fail(record.control._event(_start_event(call)), what="publish the resident approval")
+        await client.event("approval_request", {"stream_id": stream})
+        gate = _StoreGate(store, "resolve_approval")
+        gate.install(monkeypatch)
+        params = {"request_id": call.id}
+        try:
+            await client.send(4, winner, {} if winner == "abort" else params)
+            await _wait_thread_gate(gate)
+            assert len(record.uses) == 1, "the participant operation must hold the resident record"
+            loser = "deny" if winner == "approve" else "approve"
+            if winner != "abort":
+                error = (await owner.request(4, loser, params))["error"]
+                assert error["code"] == -32006, "settlement must reserve the approval before awaiting storage"
+            server.connections.invalidate_replay_connection(peer)
+            assert server.controllers.interaction_use(peer) is None
+            assert len(record.uses) == 1, "revocation must not discard the in-flight request hold"
+            gate.release.set()
+            if winner == "abort":
+                backend.gates[0].set()
+            result = (await client.response(4))["result"]
+            assert result == {"aborted": True} if winner == "abort" else result["decision"] == winner
+            await owner.event("approval_end")
+            if winner == "abort":
+                assert (await owner.request(4, loser, params))["error"]["code"] == -32006
+        finally:
+            gate.release.set()
+            backend.gates[0].set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", [False, True])
+@pytest.mark.parametrize("canceled", [False, True])
+async def test_join_failure_only_completes_its_own_generation(tmp_path, monkeypatch, replacement, canceled):
+    async with shared(tmp_path) as (server, _, _, client, peer, sid, _):
+        controllers = server.controllers
+        connections = server.connections
+        entered, release = asyncio.Event(), asyncio.Event()
+        original = connections.read_replay_history
+        old_generation = None
+
+        async def read(*args):
+            nonlocal old_generation
+            if old_generation is None:
+                old_generation = controllers._interactions[peer][0]
+                entered.set()
+                await await_or_fail(release.wait(), what="let old history fail after replacement")
+                raise RuntimeError("controlled history failure")
+            return await original(*args)
+
+        monkeypatch.setattr(connections, "read_replay_history", read)
+        old = asyncio.create_task(peer._dispatch(2, JOIN, {"session_id": sid}))
+        try:
+            await await_or_fail(entered.wait(), what="join A installs pending replay before history I/O")
+            if replacement:
+                newer = (await client.request(3, JOIN, {"session_id": sid}))["result"]
+                controllers.complete_interaction_generation(peer, old_generation)
+                stream = newer["replay"]["stream_id"]
+            if canceled:
+                old.cancel()
+            release.set()
+            with pytest.raises(asyncio.CancelledError if canceled else ProtocolError):
+                await await_or_fail(asyncio.shield(old), what="join A settles")
+            if replacement:
+                assert connections.replay.stream_id(peer) == stream
+                with controllers.interaction_use(peer) as use:
+                    assert use.runtime.session_id == sid
+            else:
+                assert connections.replay.scope_for(peer) is None
+                assert controllers.interaction_use(peer) is None
+        finally:
+            release.set()
+            old.cancel()
+            await await_or_fail(asyncio.gather(old, return_exceptions=True), what="join task cleanup")
+
+
+@pytest.mark.asyncio
+async def test_participant_join_preserves_durable_turn_cause(tmp_path, monkeypatch):
+    backend = FakeBackend([ScriptedTurn([TextContent("acknowledged")])])
+    async with shared(tmp_path, backend=backend) as (server, _, owner_peer, client, _, sid, connect):
+        joined = (await client.request(2, JOIN, {"session_id": sid}))["result"]
+        stream = joined["replay"]["stream_id"]
+        catching_up, peer, _ = await connect(extra=FEATURES)
+        history_entered, read_history = asyncio.Event(), asyncio.Event()
+        original_read = server.connections.read_replay_history
+
+        async def delayed_history(connection, *args):
+            if connection is peer:
+                history_entered.set()
+                await await_or_fail(read_history.wait(), what="read snapshot after the durable wake")
+            return await original_read(connection, *args)
+
+        monkeypatch.setattr(server.connections, "read_replay_history", delayed_history)
+        try:
+            await catching_up.send(2, JOIN, {"session_id": sid})
+            await await_or_fail(history_entered.wait(), what="install pending replay before wake")
+            runtime = server.controllers.session_of(owner_peer).runtime
+            runtime.opened.store.append_agent_notification(
+                "child", child_session_path="/tmp/child", description="child", status="completed", text="child done",
+            )
+            runtime._background_wake_sink(sid)
+            start = await client.event("turn_start", {"stream_id": stream})
+            await client.event("agent_end", {"stream_id": stream})
+        finally:
+            read_history.set()
+        assert start["data"]["cause"], "the durable wake has a real cause, not a foreground null"
+        replayed = (await catching_up.response(2))["result"]
+        [row] = [row for row in replayed["messages"] if row.get("event") == "turn_start"]
+        assert row["data"] == start["data"]
+        await catching_up.request(3, "ping", {})
+        assert not any(
+            frame.get("params", {}).get("event") == "turn_start" for frame in catching_up.wire_received
+        ), "a wake in the history frontier must not also be sent as a live-only turn start"
