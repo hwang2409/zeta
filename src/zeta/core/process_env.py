@@ -102,6 +102,30 @@ def subprocess_env(overrides: Mapping[str, str] | None = None) -> dict[str, str]
     # Child processes launched by tools are distinguishable from direct user
     # commands. This blocks accidental model authorization through the shell.
     environment["ZETA_TOOL_SUBPROCESS"] = "1"
+    _apply_subprocess_defaults(environment)
+    if overrides is not None:
+        environment.update(overrides)
+    return environment
+
+
+def acp_subprocess_env(overrides: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Keep OS context but deny zeta and credential names, even in internal overrides."""
+    environment = _scrub_acp_env(os.environ.copy())
+    _apply_subprocess_defaults(environment)
+    if overrides is not None:
+        environment.update(overrides)
+    return _scrub_acp_env(environment)
+
+
+def _scrub_acp_env(environment: dict[str, str]) -> dict[str, str]:
+    return {
+        name: value
+        for name, value in environment.items()
+        if not name.upper().startswith("ZETA_") and not is_credential_env_name(name)
+    }
+
+
+def _apply_subprocess_defaults(environment: dict[str, str]) -> None:
     environment.setdefault("GIT_TERMINAL_PROMPT", "0")
     environment.setdefault("DEBIAN_FRONTEND", "noninteractive")
     environment.setdefault("PAGER", "cat")
@@ -115,9 +139,6 @@ def subprocess_env(overrides: Mapping[str, str] | None = None) -> dict[str, str]
     environment.pop("TMUX_PANE", None)
     if "TMUX_TMPDIR" not in environment:
         environment["TMUX_TMPDIR"] = _tmux_tmpdir()
-    if overrides is not None:
-        environment.update(overrides)
-    return environment
 
 
 def _tmux_tmpdir() -> str:

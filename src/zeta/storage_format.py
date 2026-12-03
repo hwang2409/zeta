@@ -26,7 +26,7 @@ from typing import Any, Final, Self
 from ._unix_permissions import make_private_directory
 from .locking import format_lock, open_created, shape_lock
 
-WRITER_EPOCH: Final = 13
+WRITER_EPOCH: Final = 14
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -130,6 +130,8 @@ GATED_HOME_PATHS: Final[tuple[tuple[str, str], ...]] = (
 # Persisted mappings that reject unknown keys.  Names are wire-shape names, not
 # Python type names, so a conditional variant can be compared independently.
 ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
+    "acp_config": frozenset({"agents"}),
+    "acp_agent_config": frozenset({"command", "args", "enabled"}),
     "child_question_state": frozenset({
         "question_id", "state", "question", "options", "held_at_turn_limit",
         "ancestor_target_ids", "settlement_turn",
