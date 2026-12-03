@@ -17,7 +17,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 
 from .core.session_files import (
     SessionError,
@@ -266,6 +266,16 @@ def _remove_terminal_body(bodies_fd: int, message_id: str) -> None:
     if not stat.S_ISREG(body_info.st_mode) or body_info.st_nlink != 1:
         raise InboxError("unsafe done history body")
     os.unlink(body_name, dir_fd=bodies_fd)
+
+
+class InboxSender(TypedDict):
+    project: str
+    session: str
+
+
+class InboxMessageSender(TypedDict):
+    message_id: str
+    sender: InboxSender
 
 
 class ProjectInbox:
@@ -813,7 +823,14 @@ class ProjectInbox:
     def new_ids(
         self, project: str, *, session_id: str | None = None
     ) -> tuple[str, ...]:
-        """Return validated new-message IDs without loading spilled bodies."""
+        return tuple(message["message_id"] for message in self.new_message_senders(
+            project, session_id=session_id
+        ))
+
+    def new_message_senders(
+        self, project: str, *, session_id: str | None = None
+    ) -> tuple[InboxMessageSender, ...]:
+        """Snapshot new-message identities without loading spilled bodies."""
         target = self._resolve_project(project)
         self._ensure_directories(target.project_id)
         invalid: list[dict[str, str]] = []
@@ -831,7 +848,12 @@ class ProjectInbox:
                 for record in records
                 if record.get("to_session") in {None, session_id}
             ]
-        return tuple(record["id"] for record in records)
+        return tuple(
+            {"message_id": record["id"], "sender": {
+                "project": record["from"]["project"], "session": record["from"]["session"],
+            }}
+            for record in records
+        )
 
     def claim_wake(self, project: str, message_ids: tuple[str, ...]) -> bool:
         """Atomically claim one short-lived model wake for an inbox change."""

@@ -14977,11 +14977,22 @@ async def test_notification_turn_empty_reply_is_silent(tmp_path: Path) -> None:
         console=Console(file=output, force_terminal=False),
     )
 
-    await app._consume_turn("", notification=True)
+    try:
+        await app._consume_turn("", notification=True)
 
-    rendered = Text.from_ansi(output.getvalue()).plain
-    assert "model returned an empty response" not in rendered
-    assert "no response" not in rendered
+        rendered = Text.from_ansi(output.getvalue()).plain
+        assert "turn started by agent completion" in rendered
+        assert "model returned an empty response" not in rendered
+        assert "no response" not in rendered
+
+        output.truncate(0)
+        output.seek(0)
+        await app._rebuild_transcript_async()
+        replayed = Text.from_ansi(output.getvalue()).plain
+        assert replayed.count("turn started by agent completion") == 1
+    finally:
+        await app.loop.close()
+        store.close()
 
 
 @pytest.mark.asyncio

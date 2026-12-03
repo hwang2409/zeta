@@ -759,7 +759,17 @@ def render_event(
     }:
         return None
     if event.type is StreamEventType.TURN_START:
-        return None
+        cause = event.data.get("cause")
+        if event.data.get("turn") != 1 or not cause:
+            return None
+        labels = []
+        for wake in cause:
+            if wake["kind"] == "project_inbox" and wake.get("messages"):
+                senders = dict.fromkeys(item["sender"]["project"] for item in wake["messages"])
+                labels.append("project inbox: " + ", ".join(senders))
+            else:
+                labels.append(wake["kind"].replace("_", " "))
+        return _safe_text("turn started by " + "; ".join(labels), style=theme.NOTICE)
     if event.type is StreamEventType.MESSAGE_UPDATE:
         if isinstance(event.content, ThinkingContent):
             return render_thought(event.content.text, _duration(event.data))

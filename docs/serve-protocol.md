@@ -2079,19 +2079,43 @@ SHA when the source is in a git checkout, or a source hash when it is not.
 Clients must not parse either value.
 
 ```json
-{"jsonrpc":"2.0","method":"event","params":{"event":"turn_start","session_id":"abc123","data":{"turn":1,"turn_id":"5ec6b9bb4c8c44d29bfa315da83a4190"}}}
+{"jsonrpc":"2.0","method":"event","params":{"event":"turn_start","session_id":"abc123","data":{"turn":1,"cause":null,"turn_id":"5ec6b9bb4c8c44d29bfa315da83a4190"}}}
 ```
 
 `turn_start`, `turn_end`, `agent_start`, `agent_end`, `message_start`, and
 `turn_aborted` carry `data` when the loop supplies it. When the connection
 negotiates `served_turn_end`, each `turn_start` also carries `data.turn_id`, a
 lowercase UUID hex string that identifies the whole served turn. Connections
-without that feature receive the previous `turn_start` shape. `data.turn`
+without that feature do not receive `data.turn_id` on live events. `data.turn`
 continues to number provider segments inside the served turn, so several
 `turn_start` events can have the same `turn_id`. `turn_end` data includes `turn`
 and `tool_calls`. For a no-tool completion with no visible reply, it may also include
 `completion`: `"refusal"`, `"content_filter"`, or `"empty"`. These values describe the
 provider segment and are not durable `served_turn_end` outcomes.
+
+Every live `turn_start` includes `data.cause`. It is `null` for turns not
+started by a wake (for example, `send`), or a list of the durable inputs
+that were ready when the wake turn was admitted. Notifications that arrive
+while another turn is running do not change that turn's cause. All provider
+segments of the same turn carry the same cause.
+
+```json
+[{"kind":"project_inbox","notification_id":"80384d6d16a74ed0a43422b09b15fbee","messages":[{"message_id":"7af9ae4ea98345e9aa2e05ea41197847","sender":{"project":"remote/p_project/sender","session":"498a4f746b7440e29f3fd97f36e19644"}}]}]
+```
+
+A project inbox cause includes every message in its durable notification.
+`sender` is the stored inbox identity, not text from the message: for relay
+messages `project` is the authenticated relay address and `session` is the
+relay sender's session id. A pending inbox notice written before sender
+capture has `messages: null`; history never guesses a sender. Other
+notification causes carry their stored `kind` and `notification_id`; a queued
+prompt wake uses `kind: "pending_prompt"` and `prompt_id`.
+
+History returns one system row with `event: "turn_start"` per wake-started
+turn, with `data.turn: 1`, the durable `data.turn_id`, and the identical
+`data.cause`, even after a restart. It does not reconstruct a turn-start row
+for ordinary turns, later provider segments, or turns recorded before this
+field was introduced.
 
 `assistant_delta` carries `delta` (a bounded string) and `kind` (`assistant`,
 `thinking`, or another content type). `assistant_message` carries `message`,
