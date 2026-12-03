@@ -66,7 +66,7 @@ async def complete_delivery(
 if TYPE_CHECKING:
     from ..core.context import ContextAssembler
     from ..core.context_parts.admission import AdmittedSessionRequest
-    from ..core.store._client_delivery import ClientSteeringBatch
+    from ..core.store._client_delivery import ClientSteeringClaim
     from .background_owner import BackgroundAgentOwner
 
 AGENT_SEND_COMMIT_TIMEOUT_SECONDS = 1.0
@@ -90,9 +90,9 @@ RequestCause = Literal["after_tools", "terminal_fallback", "idle_start", "retry"
 @dataclass(frozen=True, slots=True)
 class PreparedRequest:
     messages: tuple[Message, ...]
-    steering: ClientSteeringBatch | None
     notification_ids: tuple[str, ...] = ()
     prompt_id: str | None = None
+    has_steering: bool = False
     overflow_message: str | None = None
     deferred_low_capacity: bool = False
     low_capacity_notice: str | None = None
@@ -163,7 +163,7 @@ class StepDeliveryFlow:
         self._suppressed_ids: set[str] = set()
         self._edges: set[DeliverySource] = set()
         self._active: StagedDelivery | None = None
-        self._active_steering: ClientSteeringBatch | None = None
+        self._active_steering: ClientSteeringClaim | None = None
         self._prompt_priority: str | None = None
         self._low_capacity_notifications = False
         self._low_capacity_notice_emitted = False
@@ -277,7 +277,6 @@ class StepDeliveryFlow:
         self,
         cause: RequestCause,
         assembled: Sequence[Message],
-        steering: ClientSteeringBatch | None,
         tool_schemas: Sequence[Mapping[str, Any]] = (),
         *,
         notification_context: Message | None = None,
@@ -285,18 +284,19 @@ class StepDeliveryFlow:
         """Stage one fixed suffix within the calibrated whole-request budget."""
 
         self._require_owner_loop()
+        if (
+            cause != "retry"
+            and self._active_steering is None
+            and self._prompt_priority is None
+        ):
+            self._active_steering = self.store.claim_client_steering()
+        steering = self._active_steering
         await self.initialize()
         assembler = self._context_assembler
         if cause == "retry" and self._active is not None:
             staged = self._active
-            steering = self._active_steering
         else:
-            staged = await self._stage_new_request(
-                cause, assembler, steering, notification_context
-            )
-            if self._prompt_priority is not None:
-                steering = None
-            self._active_steering = steering
+            staged = await self._stage_new_request(cause, assembler, notification_context)
         if assembler is None:
             return self._compose(staged, assembled, steering)
         tool_tokens = await asyncio.to_thread(
@@ -330,7 +330,6 @@ class StepDeliveryFlow:
         self,
         cause: RequestCause,
         assembler: ContextAssembler | None,
-        steering: ClientSteeringBatch | None,
         notification_context: Message | None,
     ) -> StagedDelivery:
         if cause not in {"after_tools", "terminal_fallback", "idle_start", "retry"}:
@@ -347,7 +346,6 @@ class StepDeliveryFlow:
                 ignore_prompts=self.question_settlement,
             )
         self._active = staged
-        self._active_steering = steering
         if staged.more_prompts:
             self._edges.add("prompt")
         if staged.more_notifications:
@@ -358,7 +356,7 @@ class StepDeliveryFlow:
         self,
         staged: StagedDelivery,
         assembled: Sequence[Message],
-        steering: ClientSteeringBatch | None,
+        steering: ClientSteeringClaim | None,
         budget: int,
         notification_context: Message | None,
     ) -> PreparedRequest:
@@ -425,7 +423,7 @@ class StepDeliveryFlow:
         self,
         staged: StagedDelivery,
         context: Sequence[Message],
-        steering: ClientSteeringBatch | None,
+        steering: ClientSteeringClaim | None,
         context_tokens: int,
         prompt_tokens: int,
         steering_tokens: int,
@@ -449,7 +447,6 @@ class StepDeliveryFlow:
             )
             return steering_only
         self._active = self._request_active(staged, notification=False, prompt=False)
-        self._active_steering = None
         if steering is None:
             overflow = (
                 "the pending message was not sent: it does not fit in this model's "
@@ -466,12 +463,12 @@ class StepDeliveryFlow:
                 "shorten it and resend "
                 "it, or switch to a larger model."
             )
-        return PreparedRequest((), None, overflow_message=overflow)
+        return PreparedRequest((), overflow_message=overflow)
 
     def _request_overflow(
         self,
         staged: StagedDelivery,
-        steering: ClientSteeringBatch | None,
+        steering: ClientSteeringClaim | None,
         request_tokens: int,
         budget: int,
     ) -> PreparedRequest:
@@ -479,7 +476,6 @@ class StepDeliveryFlow:
             self._prompt_priority = staged.prompt_id
             self._edges.add("prompt")
         self._active = self._request_active(staged, notification=False, prompt=False)
-        self._active_steering = None
         subject = "your message" if steering is not None else "the pending message"
         action = (
             "shorten it and resend it, or switch to a larger model"
@@ -488,7 +484,6 @@ class StepDeliveryFlow:
         )
         return PreparedRequest(
             (),
-            None,
             overflow_message=(
                 f"{subject} was not sent: it is larger than this model's context "
                 f"window ({request_tokens} of {budget} tokens). {action}."
@@ -520,7 +515,7 @@ class StepDeliveryFlow:
         self,
         staged: StagedDelivery,
         context: Sequence[Message],
-        steering: ClientSteeringBatch | None,
+        steering: ClientSteeringClaim | None,
         budget: int,
         without_tokens: int,
         notification_context: Message | None,
@@ -590,7 +585,7 @@ class StepDeliveryFlow:
         self,
         staged: StagedDelivery,
         assembled: Sequence[Message],
-        steering: ClientSteeringBatch | None,
+        steering: ClientSteeringClaim | None,
         *,
         include_notification: bool = True,
         include_prompt: bool = True,
@@ -604,9 +599,9 @@ class StepDeliveryFlow:
             context.extend(steering.messages)
         return PreparedRequest(
             tuple(context),
-            steering,
             staged.notification_ids if include_notification else (),
             staged.prompt_id if include_prompt else None,
+            has_steering=steering is not None,
         )
 
     @staticmethod
@@ -658,7 +653,7 @@ class StepDeliveryFlow:
         if active.prompt_id is not None and active.prompt_id == self._prompt_priority:
             self._prompt_priority = None
         self._active = None
-        self._active_steering = None
+        self._release_steering()
         return publications
 
     def pending_ids(self) -> tuple[str, ...]:
@@ -679,10 +674,28 @@ class StepDeliveryFlow:
         if not self.pending_ids():
             self._edges.clear()
 
+    async def publish_active_steering(self) -> None:
+        """Publish once at provider start, even when the request is retried."""
+
+        claim = self._active_steering
+        if claim is not None:
+            try:
+                await self.store.deliver_client_steering(claim)
+            finally:
+                if self.store.client_steering_claim is not claim:
+                    self._active_steering = None
+
+    def _release_steering(self) -> None:
+        claim = self._active_steering
+        if claim is not None and self.store.client_steering_claim is claim:
+            self.store.release_client_steering_claim(claim)
+        self._active_steering = None
+
     def release_active(self) -> None:
         """Re-arm a staged request that ended before provider acknowledgement."""
 
         self._require_owner_loop()
+        self._release_steering()
         staged = self._active
         if staged is None:
             return
@@ -693,7 +706,6 @@ class StepDeliveryFlow:
         if self._prompt_priority is not None:
             self._edges.add("prompt")
         self._active = None
-        self._active_steering = None
 
     async def settle_terminal(self) -> TerminalSettlement:
         """Settle a terminal run: deliver a prompt, or close admission and fold.

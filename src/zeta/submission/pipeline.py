@@ -932,7 +932,7 @@ class SubmissionPipeline(ApprovalPipelineMixin):
         if entry.message is None:
             self._notification_retry.provider_finished(message.task)
         pending = self._host.loop.store.pending_client_steering()
-        if self._provider_entry.message is not None and pending is not None:
+        if self._provider_entry.message is not None and pending:
             entries = sorted(self._entries.values(), key=lambda item: item.submission.id)
             late_entries = [
                 entry
@@ -940,7 +940,7 @@ class SubmissionPipeline(ApprovalPipelineMixin):
                 if entry.state is SubmissionState.DISPATCHED
                 and entry.submission.steer
                 and entry is not self._provider_entry
-            ][-len(pending.messages) :]
+            ][-len(pending) :]
             self._host.loop.clear_pending_steering("turn_end")
             for entry in late_entries:
                 entry.submission = replace(entry.submission, steer=False)
