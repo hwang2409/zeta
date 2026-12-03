@@ -96,6 +96,8 @@ async def test_exact_join_and_read_only_negotiation(tmp_path, transport):
         settings = {"session_id": sid, "model": "offline", "approval_mode": "deny"}
         refused = await client.request(7, "set_settings", settings)
         assert refused["error"]["code"] == -32003, "a participant cannot configure its resident session"
+        branch = await client.request(10, "switch_branch", {"session_id": sid, "head_id": "bogus"})
+        assert branch.get("error", {}).get("code") == -32003, branch
         replacement = (await client.request(8, "session_history_and_subscribe", {"session_id": sid}))["result"]
         assert "interaction" not in replacement
         assert server.controllers.interaction_use(peer) is None
