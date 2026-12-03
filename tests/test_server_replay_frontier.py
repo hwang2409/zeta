@@ -188,6 +188,11 @@ def _history_rows_for(
 ) -> list[dict[str, Any]]:
     """The history rows that present the same effect as one live frame."""
     data = fields.get("data") or {}
+    if event is EventDescriptor.TURN_START:
+        return [
+            row for row in history
+            if row.get("event") == event.value and row["data"]["cause"] == data["cause"]
+        ]
     if isinstance(data, dict) and "notification_id" in data:
         return [row for row in history if row.get("id") == data["notification_id"]]
     if event in {EventDescriptor.APPROVAL_REQUEST, EventDescriptor.APPROVAL_END}:
@@ -488,6 +493,12 @@ def _notification(event: EventDescriptor) -> Callable[[Serve, Any], Awaitable[No
     return run
 
 
+async def _notification_wake(serve: Serve, _backend: Any) -> None:
+    NOTIFICATIONS[EventDescriptor.TASK_EXIT_NOTIFICATION](serve.store)
+    serve.server.controllers.attached().runtime.loop.notify_background_persisted()
+    await _wait_event(serve.observer, "agent_end")
+
+
 async def _dropped_steer(serve: Serve, backend: BlockingBackend) -> None:
     await serve.controller.request(serve.request_id(), "send", {"text": "go"})
     await await_or_fail(backend.started.wait(), what="turn running")
@@ -549,6 +560,7 @@ SCENARIOS = {
     "background_child_idle": Scenario(
         "background_child_idle", _background_backend, lambda s, b: _background(s, b, wait_for_parent_idle=True)
     ),
+    "notification_wake": Scenario("notification_wake", lambda tmp: _text_backend("ok"), _notification_wake),
     "dropped_steer": Scenario("dropped_steer", lambda tmp: BlockingBackend(), _dropped_steer),
     "synthetic_abort": Scenario("synthetic_abort", lambda tmp: FakeBackend([]), lambda s, b: _synthetic_abort(s)),
     **{
@@ -563,6 +575,7 @@ SCENARIOS = {
 
 # which scenarios produce each row-backed route; a new table entry without one fails P
 PREMISE_SCENARIOS: dict[Route, tuple[str, ...]] = {
+    (EventDescriptor.TURN_START, "durable"): ("notification_wake",),
     (EventDescriptor.USER_MESSAGE, "committed"): ("send_images_content_read",),
     (EventDescriptor.USER_MESSAGE, "delivered"): ("delivery_idle", "delivery_after_newer_row"),
     (EventDescriptor.USER_MESSAGE, "undelivered"): ("send_plain", "send_images", "send_skill"),

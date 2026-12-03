@@ -98,7 +98,7 @@ class ReplayOutput:
         if session_id is None:
             return None
         self.release_deferred_replay(session_id)
-        if rows.ROUTES.get((event, "")) is rows.LIVE:
+        if rows.always_live(event):
             return None
         scope = ReplayScopeId.top(session_id)
         store = self._replay_store(scope)

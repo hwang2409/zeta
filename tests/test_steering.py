@@ -794,6 +794,10 @@ async def test_failed_notification_turn_after_persistence_retries_from_history(
         await captured.get()
     entries = resident_entries(app.loop.store)
     assert [entry.type for entry in entries].count("notification_ack") == 0
+    assert sum(
+        entry.type == "warning" and entry.data.get("kind") == "wake_start"
+        for entry in resident_entries(app.loop.store)
+    ) == 1
     assert (
         sum(message.role is MessageRole.SYSTEM for message in branch_messages(app.loop.store))
         == 1
@@ -811,6 +815,10 @@ async def test_failed_notification_turn_after_persistence_retries_from_history(
     assert len(backend.calls) == 2
     assert timers[1][0] == 2.0
     assert app.console.file.getvalue().count("provider stopped") == 1
+    assert sum(
+        entry.type == "warning" and entry.data.get("kind") == "wake_start"
+        for entry in resident_entries(app.loop.store)
+    ) == 2
     assert (
         sum(message.role is MessageRole.SYSTEM for message in branch_messages(app.loop.store))
         == 1
@@ -824,6 +832,10 @@ async def test_failed_notification_turn_after_persistence_retries_from_history(
         await provider_task
     # test-contract: seam provider call count proves the successful retry dispatched once
     assert len(backend.calls) == 3
+    assert sum(
+        entry.type == "warning" and entry.data.get("kind") == "wake_start"
+        for entry in resident_entries(app.loop.store)
+    ) == 3
     assert (
         sum(message.role is MessageRole.SYSTEM for message in branch_messages(app.loop.store))
         == 1

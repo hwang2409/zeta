@@ -94,7 +94,7 @@ from ._pending_prompts import (
     PendingPromptsClosedError,  # noqa: F401 - re-exported by store facade
     PendingPromptStoreMixin,
 )
-from ._row_history import RecentRowsMixin, TurnHistoryMixin
+from ._row_history import WAKE_START, RecentRowsMixin, TurnHistoryMixin
 from ._rows import (
     MessageFacts,
     ResidentRows,
@@ -1206,6 +1206,17 @@ class ConversationStore(
     def active_branch_head_sequence(self) -> int:
         """Return the active leaf sequence without materializing the branch."""
         return self._resident_rows.rows[-1].seq if self._resident_rows.rows else 0
+
+    def dispatch_progress_sequence(self) -> int:
+        """Return the head sequence excluding trailing turn-start receipts."""
+        rows = self._resident_rows
+        ref = rows.rows[-1] if rows.rows else None
+        while (
+            ref is not None and ref.type == "warning"
+            and ref.facts == (WAKE_START,)
+        ):
+            ref = rows.row_by_id(ref.parent_id) if ref.parent_id else None
+        return ref.seq if ref is not None else 0
 
     def branch_refs(self):
         return self._resident_rows.branch_refs()
