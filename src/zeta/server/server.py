@@ -280,6 +280,11 @@ class ZetaServer:
             max_turns=max_turns,
             backend_factory=backend_factory,
         )
+        self._approval_hello = {
+            "enforce_approvals": runtime.enforce_approvals,
+            "default_approval_mode": runtime.default_approval_mode.value,
+            "persistent_approval_grants_allowed": not runtime.enforce_approvals,
+        }
         self._mcp_auth = MCPAuth()
         self._max_role = max_role
         self._foreground_event_publisher = foreground_event_publisher
@@ -1457,6 +1462,7 @@ class _Client:
             capabilities,
             unavailable.warning if unavailable is not None else None,
         )
+        result.update(self.server._approval_hello)
         if self.server._account_warnings:
             notices = result.setdefault("notices", [])
             assert isinstance(notices, list)

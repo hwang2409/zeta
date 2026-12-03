@@ -320,12 +320,14 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         always_deny: Iterable[str | ApprovalRule] = (),
         always_ask: Iterable[str | ApprovalRule] = (),
         default: ApprovalDecision | str = ApprovalDecision.ASK,
+        persistent_grants_allowed: bool = True,
         store: ConversationStore | None = None,
     ) -> None:
         self._rule_resolver: Callable[[str | ApprovalRule], ApprovalRule] | None = None
         self._rule_sources: dict[str, tuple[str | ApprovalRule, ...]] = {}
         self._notices: list[str] = []
         self._session_allow: frozenset[ApprovalRule] = frozenset()
+        self.persistent_grants_allowed = persistent_grants_allowed
         self.always_allow = always_allow
         self.always_deny = always_deny
         self.always_ask = always_ask
@@ -430,6 +432,8 @@ class ApprovalPolicy(ApprovalAbortPolicy):
     def remember_allow(self, request: ApprovalRequest) -> ApprovalRule:
         """Remember and return a tool/action grant for this running session."""
 
+        if not self.persistent_grants_allowed:
+            raise ValueError("persistent approval grants are disabled")
         rule = request.always_allow_rule()
         if self._rule_resolver is not None:
             rule = self._rule_resolver(rule)

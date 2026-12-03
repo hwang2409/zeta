@@ -49,6 +49,7 @@ def capture_slash_status(
             tokens_in_current_context=context_assembler.token_count,
             compaction_marker_count=0,
             pending_approvals=pending_approvals,
+            enforce_approvals=loop.tool_registry.enforce_approvals,
             checkpoint_count=0,
             cache_read_input_tokens=context_assembler.cache_read_input_tokens_this_session,
             cache_creation_input_tokens=(
