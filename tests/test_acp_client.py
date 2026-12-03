@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -53,7 +54,23 @@ def agent(tmp_path):
     return lambda scenario: Agent(tmp_path.resolve(), scenario)
 
 
-async def test_exec_waits_for_commit_and_sends_no_mcp(agent):
+async def test_exec_waits_for_commit_and_sends_no_mcp(agent, monkeypatch):
+    owner_thread = threading.get_ident()
+    operations = []
+    enter, exit_ = processes.ExternalLaunch.__enter__, processes.ExternalLaunch.__exit__
+
+    def open_record(launch):
+        operations.append(("open", threading.get_ident() == owner_thread))
+        return enter(launch)
+
+    def close_record(launch, *exc):
+        operations.append(("close", threading.get_ident() == owner_thread))
+        return exit_(launch, *exc)
+
+    # test-contract: seam observe the thread at the actual record open and close
+    monkeypatch.setattr(processes.ExternalLaunch, "__enter__", open_record)
+    # test-contract: seam observe record cleanup without changing its behavior
+    monkeypatch.setattr(processes.ExternalLaunch, "__exit__", close_record)
     fake = agent("normal")
     committing, release = asyncio.Event(), asyncio.Event()
 
@@ -81,6 +98,7 @@ async def test_exec_waits_for_commit_and_sends_no_mcp(agent):
         await fake.session.close()
     with pytest.raises(ProcessLookupError):
         os.killpg(pid, 0)
+    assert operations == [("open", False), ("close", False)], "record open and close must not run on the event loop"
 
 
 async def test_permission_is_denied_without_zeta_approval(agent):

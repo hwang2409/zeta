@@ -94,7 +94,6 @@ class SessionGrantNotFound(ValueError):
         self.grant = grant
 
 
-ACP_PERMISSION_TOOL = "acp_permission"
 ApprovalKey = str | tuple[str, str]
 _BINDING_UNAVAILABLE = "approval binding unavailable; submit a new tool request"
 
@@ -216,8 +215,6 @@ class ApprovalRequest:
     def always_allow_rule(self) -> ApprovalRule:
         """Return the tool/action session grant offered for this request."""
 
-        if self.tool_call.name == ACP_PERMISSION_TOOL:
-            raise ValueError("external ACP approvals are once-only")
         if not self.capability_resolved:
             raise ValueError(
                 f"cannot resolve persisted tool call: {self.tool_call.name}"

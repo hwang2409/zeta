@@ -75,21 +75,27 @@ class ACPSession:
     ) -> None:
         env = external_subprocess_env()
         pipe = subprocess.PIPE
-        with ExternalLaunch(self.directory, run_id, harness) as launch:
+        launch = ExternalLaunch(self.directory, run_id, harness)
+        cancellation = _DeferredCancellation()
+        # Join acquisition without losing the resource when the caller cancels.
+        await cancellation.finish(await_joined_offload(launch.__enter__))
+        try:
+            if cancellation.cancelled:
+                raise asyncio.CancelledError
             # asyncio subprocess transports may kill their Popen on close/GC.
             # Only the process record owner may signal this process.
-            spawn = asyncio.create_task(asyncio.to_thread(
+            self.process = await cancellation.finish(await_joined_offload(
                 subprocess.Popen, launch.command((config.command, *config.args)), cwd=cwd,
                 env=env, stdin=pipe, stdout=pipe, stderr=pipe, pass_fds=launch.pass_fds,
             ))
-            cancellation = _DeferredCancellation()
-            self.process = await cancellation.finish(spawn)
             if cancellation.cancelled:
                 raise asyncio.CancelledError
             record = await await_joined_offload(launch.verify, self.process.pid, client.STARTUP_SECONDS / 2)
             await commit(record)
             launch.allow_exec()
             self.record = record
+        finally:
+            await await_joined_offload(launch.__exit__, None, None, None)
 
     async def prompt(self, text: str) -> tuple[str, int]:
         assert self.connection is not None

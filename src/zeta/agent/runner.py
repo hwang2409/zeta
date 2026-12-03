@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path
@@ -682,6 +683,56 @@ async def spawn_child(
     return result
 
 
+async def _select_external_profile(
+    loop: AgentLoop, harness: str, *, background: bool,
+) -> ACPAgentConfig:
+    if not background or loop.plan_mode:
+        raise ChildControlError(
+            "invalid_params", detail="agent error: external profiles require background execution outside plan mode",
+        )
+    if not loop.store.external_child_process_enabled:
+        raise ChildControlError(
+            "state_unavailable", detail="agent error: external children require the current home storage format",
+        )
+    scope = getattr(loop, "_live_config_scope", None)
+    try:
+        configs = await await_joined_offload(load_acp_config, scope.home if scope else None)
+    except ACPConfigError as exc:
+        raise ChildControlError("state_unavailable", detail=str(exc)) from exc
+    config = configs.get(harness)
+    if config is None:
+        raise ChildControlError(
+            "state_unavailable", detail=f"agent error: {harness} is not enabled in home acp.json",
+        )
+    return config
+
+
+def _external_resume_descriptor(harness: str, cwd: str, description: str, depth: int) -> dict[str, Any]:
+    return {"harness": harness, "process": None, "cwd": cwd, "description": description, "depth": depth}
+
+
+@asynccontextmanager
+async def _external_child_session(
+    parent_store: ConversationStore, child_store: ConversationStore, run_id: str,
+    harness: str, config: ACPAgentConfig,
+) -> AsyncIterator[ACPSession]:
+    from ..acp.session import ACPSession
+
+    async def commit_process(record: ExternalProcessRecord) -> None:
+        await parent_store._commit_storage_command(_CommitExternalProcessCommand(
+            run_id=run_id, process=asdict(record),
+        ))
+
+    session = ACPSession(child_store.session_dir)
+    try:
+        await session.start(config, str(child_store.cwd), run_id, harness, commit_process)
+        yield session
+    finally:
+        cleanup = asyncio.create_task(session.close())
+        if await _complete_despite_cancellation(cleanup):
+            raise asyncio.CancelledError
+
+
 async def _run_child(
     loop: AgentLoop,
     tool_call: ToolCall | None,
@@ -816,18 +867,11 @@ async def _run_child(
     child_backend = None
     external_config = None
     if preset.harness is not None:
-        if not background or loop.plan_mode:
-            return failure("agent error: external profiles require background execution outside plan mode", public_detail=True)
-        if not loop.store.external_child_process_enabled:
-            return failure("agent error: external children require the current home storage format", code="state_unavailable", public_detail=True)
         try:
-            scope = getattr(loop, "_live_config_scope", None)
-            configs = await await_joined_offload(load_acp_config, scope.home if scope else None)
-        except ACPConfigError as exc:
-            return failure(str(exc), code="state_unavailable", public_detail=True)
-        external_config = configs.get(preset.harness)
-        if external_config is None:
-            return failure("agent error: agy is not enabled in home acp.json", code="state_unavailable", public_detail=True)
+            external_config = await _select_external_profile(loop, preset.harness, background=background)
+        except ChildControlError as exc:
+            assert exc.detail is not None
+            return failure(exc.detail, code=exc.code, public_detail=True)
     else:
         if getattr(loop, "account_context", None) is None:
             child_backend, backend_error = resolve_child_backend(loop, effective_model)
@@ -952,9 +996,8 @@ async def _run_child(
         raise
     selected_accounts = child_account_pins.snapshot() if child_account_pins is not None else {}
     resume = None
-    if external_config is not None:
-        resume = {"harness": preset.harness, "process": None, "cwd": child_cwd,
-                  "description": description, "depth": child_depth}
+    if preset.harness is not None:
+        resume = _external_resume_descriptor(preset.harness, child_cwd, description, child_depth)
     elif background and loop.store.child_recovery_enabled:
         provider = getattr(child_backend, "provider", None)
         resolved_model, _ = _child_model_and_budget(loop, child_backend, provider, model)
@@ -1353,16 +1396,15 @@ async def _run_installed_child(
             terminal_state, text or terminal_text, child_turns(), canonical=text is not None,
         )
 
-    external_session = None
+    session_context = nullcontext()
+    initial_prompt = prompt
     if external_config is not None:
-        from ..acp.session import ACPSession
-
-        external_session = ACPSession(child_store.session_dir)
-
-    async def commit_external_process(record: ExternalProcessRecord) -> None:
-        await loop.store._commit_storage_command(_CommitExternalProcessCommand(
-            run_id=child_instance_id, process=asdict(record),
-        ))
+        assert preset.harness is not None
+        session_context = _external_child_session(
+            loop.store, child_store, child_instance_id, preset.harness, external_config,
+        )
+        if preset.body:
+            initial_prompt = f"{preset.body}\n\n{prompt}"
 
     async def run_child() -> dict[str, object]:
         if spawn_ready is not None:
@@ -1375,41 +1417,28 @@ async def _run_installed_child(
         # Joined before this task returns, so no save lands after the suspend or finish write.
         progress_saver = loop._create_task(save_progress_while_running()) if run_owner.recoverable else None
         try:
-            if external_session is not None:
-                assert external_config is not None and preset.harness is not None
-                await external_session.start(
-                    external_config, str(child_store.cwd), child_instance_id, preset.harness, commit_external_process,
+            async with session_context as external_session:
+                result = await consume(
+                    child_loop,
+                    initial_prompt,
+                    external_session=external_session,
+                    **run_kwargs,
+                    child_path=child_path,
+                    publish=publish,
+                    hold_wake=hold_wake,
+                    child_turns=child_turns,
+                    update_turns=update_turns,
+                    record_tool_call=record_tool_call,
+                    update_step=update_step,
+                    finish_lifecycle=finish_lifecycle,
+                    publish_lifecycle=publish_lifecycle,
+                    child_result=child_result,
+                    error_message=error_message,
                 )
-                run_kwargs["external_session"] = external_session
-            initial_prompt = prompt
-            if external_session is not None and preset.body:
-                initial_prompt = f"{preset.body}\n\n{prompt}"
-            result = await consume(
-                child_loop,
-                initial_prompt,
-                **run_kwargs,
-                child_path=child_path,
-                publish=publish,
-                hold_wake=hold_wake,
-                child_turns=child_turns,
-                update_turns=update_turns,
-                record_tool_call=record_tool_call,
-                update_step=update_step,
-                finish_lifecycle=finish_lifecycle,
-                publish_lifecycle=publish_lifecycle,
-                child_result=child_result,
-                error_message=error_message,
-            )
         finally:
-            try:
-                if external_session is not None:
-                    cleanup = asyncio.create_task(external_session.close())
-                    if await _complete_despite_cancellation(cleanup):
-                        raise asyncio.CancelledError
-            finally:
-                if progress_saver is not None:
-                    progress_saver.cancel()
-                    await asyncio.gather(progress_saver, return_exceptions=True)
+            if progress_saver is not None:
+                progress_saver.cancel()
+                await asyncio.gather(progress_saver, return_exceptions=True)
         await commit_foreground_terminal(result)
         return result
 
