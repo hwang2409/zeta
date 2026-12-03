@@ -72,6 +72,7 @@ from ...protocol.types import (
     ToolResult,
     ToolSchema,
     ToolUseContent,
+    harness_notice,
     user_message_for_turn,
 )
 from ...providers.completion import (
@@ -786,6 +787,7 @@ class AgentLoop(
         task_deadline: float | None = None,
     ) -> AsyncIterator[StreamEvent]:
         step_delivery = await self._ensure_step_delivery()
+        cause = step_delivery.wake_turn_cause() if notification_turn else None
         self._advance_project_context_recovery()
         reload_child_profile = CHILD_PROFILE_BODY in self._skill_prompt_base().prompt_components
         if not reload_child_profile:
@@ -857,6 +859,7 @@ class AgentLoop(
             return
         yield StreamEvent(StreamEventType.AGENT_START)
         turn_number = 0
+        wake_start = None
         redispatch: Literal["context", "account", "provider"] | None = None
         overflow_context_tokens: int | None = None
         self._turn_provider_retry_records = []
@@ -904,8 +907,19 @@ class AgentLoop(
             watchdog = PreDispatchWatchdog(self._pre_dispatch_clock, self._report_pre_dispatch_stall)
             self._set_pre_dispatch_step("preparing context")
             if new_request:
+                if turn_number == 1 and cause:
+                    wake_start = await self._append_turn_message(harness_notice(
+                        "turn started", "background wake",
+                        event="turn_start", metadata={"cause": cause},
+                    ))
                 yield StreamEvent(
-                    StreamEventType.TURN_START, data={"turn": turn_number}
+                    StreamEventType.TURN_START,
+                    data={
+                        "turn": turn_number,
+                        "cause": cause or None,
+                        **({"turn_id": wake_start.id} if wake_start is not None else {}),
+                    },
+                    row_seq=wake_start.seq if turn_number == 1 and wake_start is not None else None,
                 )
             turn_abort_signal = abort_signal or self.tool_registry.abort_signal
             partial_blocks: list[ContentBlock] = []

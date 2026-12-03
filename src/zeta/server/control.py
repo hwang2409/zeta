@@ -950,7 +950,9 @@ class ServeControl:
             session_id: str | None = None,
             background: bool = False,
         ) -> None:
-            nonlocal started
+            nonlocal started, turn_id
+            if event.type is StreamEventType.TURN_START and event.row_seq is not None:
+                turn_id = event.data["turn_id"]
             if event.type in {StreamEventType.TURN_END, StreamEventType.ERROR}:
                 terminal_events.append(event)
             else:
@@ -1172,8 +1174,13 @@ class ServeControl:
             return
         if kind is StreamEventType.TURN_START:
             data = dict(event.data)
+            data.pop("turn_id", None)
+            data.setdefault("cause", None)
             overrides = {"served_turn_end": {"data": {**data, "turn_id": turn_id}}} if turn_id is not None else None
-            await self._notify(wire_event, session_id, data=data, feature_fields=overrides)
+            await self._notify(
+                wire_event, session_id, data=data, feature_fields=overrides,
+                replay_row=RowFacts(seq=event.row_seq),
+            )
             return
         if kind is StreamEventType.TOOL_EXECUTION_UPDATE:
             fields = event_contract.tool_output(event)

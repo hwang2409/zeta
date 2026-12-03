@@ -167,6 +167,7 @@ _NOTIFICATION_EVENTS = (
     EventDescriptor.CHILD_QUESTION_WITHDRAWN,
 )
 _VARIANTS: dict[EventDescriptor, Classifier] = {
+    EventDescriptor.TURN_START: lambda fields, facts, owner: "durable" if facts.seq is not None else "",
     EventDescriptor.USER_MESSAGE: _user_message,
     EventDescriptor.TOOL_END: _tool_end,
     EventDescriptor.APPROVAL_REQUEST: _approval_request,
@@ -214,6 +215,7 @@ _LIVE_KINDS = (
 
 ROUTES: dict[tuple[EventDescriptor, str], Source] = {
     **{(event, ""): LIVE for event in _LIVE_KINDS},
+    (EventDescriptor.TURN_START, "durable"): CARRIED,
     (EventDescriptor.USER_MESSAGE, "committed"): CARRIED,
     (EventDescriptor.USER_MESSAGE, "delivered"): lambda fields, facts: DeliveredMessage(
         str(facts.delivery_id)

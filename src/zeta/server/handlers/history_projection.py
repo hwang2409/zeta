@@ -18,6 +18,7 @@ from ...protocol.types import (
     Message,
     is_passive_harness_message,
     is_visible_harness_notice,
+    wake_turn_cause,
 )
 from .. import event_contract
 from ..protocol import MAX_FRAME_BYTES, MAX_REQUEST_ID_BYTES, FrameCodec, bounded
@@ -647,6 +648,8 @@ def _history_entry_rows(
         "content": content,
         "tool_result": result,
     }
+    if (cause := wake_turn_cause(message)) is not None:
+        row.update(event="turn_start", data={"turn": 1, "turn_id": entry.id, "cause": cause})
     failed_turn = _failed_turn_history(message)
     if failed_turn is not None:
         row["failed_turn"] = failed_turn

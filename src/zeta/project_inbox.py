@@ -813,7 +813,14 @@ class ProjectInbox:
     def new_ids(
         self, project: str, *, session_id: str | None = None
     ) -> tuple[str, ...]:
-        """Return validated new-message IDs without loading spilled bodies."""
+        return tuple(message["message_id"] for message in self.new_message_senders(
+            project, session_id=session_id
+        ))
+
+    def new_message_senders(
+        self, project: str, *, session_id: str | None = None
+    ) -> tuple[dict[str, Any], ...]:
+        """Snapshot new-message identities without loading spilled bodies."""
         target = self._resolve_project(project)
         self._ensure_directories(target.project_id)
         invalid: list[dict[str, str]] = []
@@ -831,7 +838,12 @@ class ProjectInbox:
                 for record in records
                 if record.get("to_session") in {None, session_id}
             ]
-        return tuple(record["id"] for record in records)
+        return tuple(
+            {"message_id": record["id"], "sender": {
+                "project": record["from"]["project"], "session": record["from"]["session"],
+            }}
+            for record in records
+        )
 
     def claim_wake(self, project: str, message_ids: tuple[str, ...]) -> bool:
         """Atomically claim one short-lived model wake for an inbox change."""

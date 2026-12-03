@@ -22,7 +22,7 @@ _MAX_SENT_STATUS_LINES = 10
 
 @dataclass(frozen=True, slots=True)
 class _PollResult:
-    message_ids: tuple[str, ...]
+    messages: tuple[dict[str, Any], ...]
     sent: tuple[dict[str, Any], ...]
 
 
@@ -185,22 +185,24 @@ class ProjectInboxNotificationMixin:
         self, scanner: ProjectInboxScanner, poll: _PollResult
     ) -> None:
         await ProjectInboxNotificationMixin._record_sent_statuses(self, poll.sent)
-        if not poll.message_ids:
+        if not poll.messages:
             return
+        message_ids = tuple(message["message_id"] for message in poll.messages)
         flow = await self._ensure_step_delivery()
         await flow.produce(
             NotificationInput(
                 "inbox",
                 {
                     "project_id": self.tool_registry.project_id,
-                    "message_ids": list(poll.message_ids),
+                    "message_ids": list(message_ids),
+                    "message_senders": list(poll.messages),
                     "description": "project inbox",
                     "status": "new",
                     "text": NEUTRAL_INBOX_TEXT,
                 },
                 dedupe_key=self.tool_registry.project_id,
                 after_commit=lambda: scanner.inbox.claim_wake(
-                    self.tool_registry.project_id, poll.message_ids
+                    self.tool_registry.project_id, message_ids
                 ),
             )
         )

@@ -764,6 +764,17 @@ def is_passive_harness_message(message: Message | Mapping[str, Any]) -> bool:
     )
 
 
+def wake_turn_cause(message: Message | Mapping[str, Any]) -> list[dict[str, Any]] | None:
+    """Read the attribution from a persisted turn-start notice."""
+    if not is_visible_harness_notice(message):
+        return None
+    metadata = message.metadata if isinstance(message, Message) else message["metadata"]
+    if metadata.get("zeta_event") != "turn_start":
+        return None
+    cause = metadata.get("cause")
+    return cause if isinstance(cause, list) and cause else None
+
+
 def require_new_message_origin(message: Message) -> Message:
     """Return a new message after validating its durable user origin."""
 
