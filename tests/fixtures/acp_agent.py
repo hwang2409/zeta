@@ -18,8 +18,12 @@ def record(**data):
         stream.write(json.dumps(data) + "\n")
 
 
+def encode(**data):
+    return json.dumps({"jsonrpc": "2.0", **data}, ensure_ascii=False).encode() + b"\n"
+
+
 def send(**data):
-    raw(json.dumps({"jsonrpc": "2.0", **data}, ensure_ascii=False).encode() + b"\n")
+    raw(encode(**data))
 
 
 def raw(data):
@@ -95,8 +99,14 @@ def approval_scenario(prompt):
     if mode == "empty_call":
         call["toolCallId"] = ""
     if mode == "late":
-        send(id=prompt["id"], result={"stopReason": "end_turn"})
-    permission(options, sid=SECRET if mode == "wrong_session" else SID, call=call)
+        # Deliver both ordered frames before the client can react to prompt completion.
+        raw(encode(id=prompt["id"], result={"stopReason": "end_turn"}) + encode(
+            id=19, method="session/request_permission", params={
+                "sessionId": SID, "options": options, "toolCall": call,
+            },
+        ))
+    else:
+        permission(options, sid=SECRET if mode == "wrong_session" else SID, call=call)
     if mode == "duplicate":
         signal.sigwait({signal.SIGUSR1})
         permission(options, call=call)
