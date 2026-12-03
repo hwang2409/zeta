@@ -29,8 +29,11 @@ import sys
 import termios
 import time
 from collections.abc import Callable
+from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 HERE = Path(__file__).resolve().parents[2]
 PROFILE_DIR = Path.home() / ".zeta/scratch/perf/profiles"
@@ -126,6 +129,7 @@ from zeta.protocol.types import (
     ToolUseContent,
     with_message_origin,
 )
+from zeta.providers.ollama import OllamaBackend
 from zeta.runtime.backend_state import prepare_session_budget
 from zeta.runtime.project_registry_state import ProjectRegistryState
 from zeta.server import ZetaServer
@@ -245,21 +249,28 @@ def context_probe(home: Path, sid: str) -> dict[str, Any]:
         store.close()
 
 
-async def evict_cycles(home: Path, sid: str, budget: int) -> list[dict[str, int]]:
+async def evict_cycles(home: Path, sid: str, budget: int, stub_url: str) -> list[dict[str, Any]]:
     # This is a top-level transcript replay, not a project or child-link repair.
     opened = await asyncio.to_thread(
         lambda: SessionManager(home, project_registry_state=ProjectRegistryState(None)).open(sid)
     )
     store = opened.store
-    try:
+    async with AsyncExitStack() as resources:
+        resources.push_async_callback(asyncio.to_thread, store.close)
+        # Ignore proxy settings: compaction may only send copied context to this stub.
+        client = await resources.enter_async_context(httpx.AsyncClient(trust_env=False))
+        backend = OllamaBackend(
+            model=STUB_MODEL, base_url=stub_url, client=client, token_budget=budget,
+            model_context_window=budget,
+        )
         assembler = ContextAssembler(
             store, token_budget=budget, retained_tail=opened.metadata.retained_tail,
-            system_prompt=opened.metadata.system_prompt,
+            system_prompt=opened.metadata.system_prompt, backend=backend,
         )
         reports = []
         for repeat in range(3):
             # Pressure the window with completed tool exchanges, which are
-            # eligible for deterministic eviction without a summary backend.
+            # eligible for deterministic eviction.
             for turn in range(20):
                 call_id = f"bench-replay-{repeat}-{turn}"
                 messages = (
@@ -274,9 +285,10 @@ async def evict_cycles(home: Path, sid: str, budget: int) -> list[dict[str, int]
             context = await assembler.assemble_context(force=True, bypass_eviction_hysteresis=True)
             admitted = await assembler.admit_request(context.messages, [])
             marker = store.latest_compaction_marker()
+            kind = marker.data.get("kind", "summary") if marker is not None else None
             if (
                 not context.compacted or store.compaction_marker_count() <= before
-                or marker is None or marker.data.get("kind") != EVICTION_KIND
+                or marker is None or kind not in {EVICTION_KIND, "summary"}
             ):
                 raise RuntimeError(f"no new production eviction at budget {budget}, cycle {repeat + 1}")
             if admitted.token_budget != budget or admitted.estimated_tokens > budget:
@@ -292,12 +304,11 @@ async def evict_cycles(home: Path, sid: str, budget: int) -> list[dict[str, int]
                 "context_messages": len(context.messages),
                 "context_tokens": context.token_count,
                 "source_seq_end": marker.data["source_seq_end"],
-                "retained_view_items": len(marker.data["view"]),
+                "compaction_kind": kind,
+                "retained_view_items": len(marker.data["view"]) if kind == EVICTION_KIND else 0,
                 "fact_floor_chars": floor_chars,
             })
         return reports
-    finally:
-        await asyncio.to_thread(store.close)
 
 
 def eviction_replay(source: Path) -> dict[str, Any]:
@@ -334,7 +345,8 @@ catalog = "openrouter"
                     raise RuntimeError(f"unexpected {label} replay budget: {budget}")
                 result["budgets"][label] = {
                     "token_budget": budget, "metadata_window": metadata.window if metadata else None,
-                    "free_before_copy": free, "cycles": asyncio.run(evict_cycles(home, source.name, budget)),
+                    "free_before_copy": free,
+                    "cycles": asyncio.run(evict_cycles(home, source.name, budget, box.stub_url)),
                 }
                 shutil.rmtree(home)
         if box.root.exists():
