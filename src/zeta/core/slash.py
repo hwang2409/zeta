@@ -554,6 +554,8 @@ class SlashStatus:
     automatic_memory_failure: str | None = None
     transcript_index_failure: str | None = None
     project_context_health: str | None = None
+    relay_status: str | None = None
+    relay_authority: str = "information"
     explicit_finish: bool = False
     connection_setup_counts: tuple[Mapping[str, object], ...] = ()
     max_agent_depth: int = 3
@@ -685,6 +687,8 @@ class SlashSession(Protocol):
 
     def slash_inbox(self, args: str) -> str: ...
 
+    async def slash_relay_authority(self, args: str) -> str: ...
+
     def slash_theme(self, args: str) -> str: ...
 
     async def slash_exec_macro(self, command: CustomCommand, args: str) -> str: ...
@@ -803,6 +807,9 @@ def _format_status(status: SlashStatus) -> str:
             f"project_context_health: {status.project_context_health or 'healthy'}",
         ]
     )
+    if status.relay_status is not None:
+        lines.append(f"relay: {status.relay_status}")
+    lines.append(f"relay authority: {status.relay_authority}")
     if status.todo_counts is not None:
         pending, in_progress, completed, canceled = status.todo_counts
         lines.append(
@@ -1115,6 +1122,15 @@ def _register_builtins(
             _delegate("slash_inbox"),
             "list this project's inbox",
             serve=ServeSlash(mutates=never, runs_while_busy=_no_args),
+            reason=native,
+        )
+    )
+    registry.register(
+        safe(
+            "relay-authority",
+            _delegate("slash_relay_authority"),
+            "authorize or revoke relay requests for this session (on or off)",
+            serve=ServeSlash(mutates=_has_args, runs_while_busy=_no_args),
             reason=native,
         )
     )

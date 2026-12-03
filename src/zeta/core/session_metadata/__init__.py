@@ -13,6 +13,7 @@ from typing import Any
 
 from ...config.tool_policy import validate_tool_patterns
 from ...models.catalog import OpenAIModelName
+from ...relay.address import valid_address
 from ...skills import SkillCatalog
 from ...skills.agent_catalog import AgentCatalog
 from ..session_execution import SessionExecutionLease
@@ -91,6 +92,8 @@ class SessionMetadata:
     project_id: str | None = None
     project_role: str | None = None
     parent_session_id: str | None = None
+    relay_address: str | None = None
+    relay_authority: str = "information"
     # Structured location of the owned project-memory block within
     # ``system_prompt`` during conservative resume.  Absent on
     # legacy sessions, which are refreshed by never touching their prompt.
@@ -276,6 +279,20 @@ class SessionMetadata:
             for item in (project_id, project_role, parent_session_id)
         ) or (project_role is not None and project_role not in _PROJECT_ROLES):
             raise SessionError(f"session project linkage is invalid: {path}")
+        relay_address = value.get("relay_address")
+        if relay_address is not None and (
+            not isinstance(relay_address, str) or not valid_address(relay_address)
+            or not project_id or parent_session_id is not None
+            or relay_address.split("/")[1] != project_id
+        ):
+            raise SessionError(f"session relay address is invalid: {path}")
+        relay_authority = value.get("relay_authority", "information")
+        if (
+            type(relay_authority) is not str
+            or relay_authority not in {"information", "trusted_assignment"}
+            or (relay_authority == "trusted_assignment" and (not project_id or parent_session_id is not None))
+        ):
+            raise SessionError(f"session relay assignment setting is invalid: {path}")
         raw_offset = (
             value.get("project_memory_offset") if has_context_snapshot else None
         )
@@ -383,6 +400,8 @@ class SessionMetadata:
             project_id=project_id,
             project_role=project_role,
             parent_session_id=parent_session_id,
+            relay_address=relay_address,
+            relay_authority=relay_authority,
             project_memory_offset=memory_offset,
             project_memory_length=memory_length,
             project_memory_digest=memory_digest,
@@ -420,6 +439,8 @@ class SessionMetadata:
             "project_id": self.project_id,
             "project_role": self.project_role,
             "parent_session_id": self.parent_session_id,
+            **({"relay_address": self.relay_address} if self.relay_address is not None else {}),
+            "relay_authority": self.relay_authority,
             "project_memory_offset": self.project_memory_offset,
             "project_memory_length": self.project_memory_length,
             "project_memory_digest": self.project_memory_digest,

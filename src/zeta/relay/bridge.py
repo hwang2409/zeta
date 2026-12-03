@@ -27,9 +27,15 @@ from .credential import CredentialError, load_credential
 _RELAY_ERRORS = (RelayError, RelayProtocolError, RelayTransportError)
 _RECONNECT_ERRORS = (*_RELAY_ERRORS, InboxError)
 _REVOKED = "relay authorization failed after rejoin; check machine enrollment"
+_ENROLLMENT = "relay enrollment is unavailable or does not match the saved address"
+_RETRYING = "cannot restore relay presence yet; retrying"
 _LEASE_LOST = "relay lease expired before it could be renewed"
 
 RelayNotice = Literal["revoked", "import_degraded", "rejoined"]
+
+
+class RelayPersistenceError(RuntimeError):
+    """The desired address could not be saved or cleared."""
 
 
 class RelayNotEnrolled(CredentialError):
@@ -116,6 +122,7 @@ class RelayBridge:
     def __init__(
         self, home: Path, inbox: ProjectInbox, *, project_id: str, session_id: str,
         notify: Callable[[], None], notice: Callable[[RelayNotice], None],
+        save_address: Callable[[str | None], Awaitable[None]] | None = None,
         start_task: Callable[[Coroutine[Any, Any, None]], asyncio.Task[None]] = asyncio.create_task,
         transport: httpx.AsyncBaseTransport | None = None,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
@@ -127,6 +134,7 @@ class RelayBridge:
         self._session_id = session_id
         self._notify = notify
         self._notice = notice
+        self._save_address = save_address
         self._start_task = start_task
         self._transport = transport
         self._now = now
@@ -135,6 +143,8 @@ class RelayBridge:
         self._auth = asyncio.Lock()
         self._stop = asyncio.Event()
         self._started = asyncio.Event()
+        self._stream_checked = asyncio.Event()
+        self._address: str | None = None
         self._owner: asyncio.Task[None] | None = None
         self._requests: set[asyncio.Task[Any]] = set()
         self._join: Join | None = None
@@ -143,7 +153,7 @@ class RelayBridge:
         self._renew_error: str | None = None
         self._client: RelayClient
         self._name = ""
-        self._state: Literal["off", "joining", "live", "reconnecting", "revoked", "closed"] = "off"
+        self._state: Literal["off", "joining", "live", "reconnecting", "degraded", "closed"] = "off"
         self._last_error: str | None = None
         self._backoff = 1
         self._degraded_cursor: int | None = None
@@ -154,47 +164,112 @@ class RelayBridge:
             state, error = "reconnecting", _LEASE_LOST
         return {
             "state": state,
-            "address": self._join.address if self._join is not None else None,
+            "address": self._address,
             "last_error": error or self._renew_error,
         }
 
-    async def join(self, name: str) -> str:
+    async def restore(self, address: str) -> None:
         async with self._lifecycle:
-            if self._state in {"closed", "revoked"}:
-                raise RuntimeError(self._last_error or "relay bridge is closed")
-            if self._join is not None:
-                if name != self._name:
-                    raise RuntimeError("leave the current relay address before joining another")
-                return self._join.address
-            self._stop.clear()
-            self._started.clear()
-            self._state, self._last_error = "joining", None
-            self._degraded_cursor = None
-            self._renew_error = None
+            if self._state == "closed" or self._address is not None:
+                return
+            self._address = address
+            self._prepare_join(address.rsplit("/", 1)[1])
+            self._owner = self._start_task(self._restore_owner(address))
+            self._owner.add_done_callback(lambda _: self._stream_checked.set())
             try:
-                self._join = await self._initial_join(name)
-            except (*_RELAY_ERRORS, CredentialError) as exc:
-                self._state, self._last_error = "off", str(exc)
-                raise
-            except asyncio.CancelledError:
-                self._state = "off"
-                raise
-            self._name = name
-            self._backoff = 1
-            self._lease_expires_at = self._join.lease_expires_at
-            address = self._join.address
-            self._owner = self._start_task(self._supervise())
-            try:
-                await self._started.wait()
+                await self._stream_checked.wait()
+                if self._owner.done():
+                    self._owner.result()
             except asyncio.CancelledError:
                 await self._stop_owner()
                 raise
+
+    async def _restore_owner(self, address: str) -> None:
+        while not self._stop.is_set():
+            try:
+                join = await self._initial_join(self._name, address)
+            except CredentialError:
+                self._state, self._last_error = "degraded", _ENROLLMENT
+                self._stream_checked.set()
+                return
+            except _RELAY_ERRORS as exc:
+                if isinstance(exc, RelayError) and exc.status in (401, 403):
+                    self._revoke()
+                    return
+                if isinstance(exc, RelayError) and 400 <= exc.status < 500 and exc.status != 429:
+                    self._state, self._last_error = "degraded", "relay rejected the saved address"
+                    self._stream_checked.set()
+                    return
+                await self._reconnect(exc)
+                continue
+            if self._stop.is_set():
+                self._install_join(join)
+                await self._shutdown(())
+                return
+            self._install_join(join)
+            await self._supervise()
+            return
+
+    async def join(self, name: str) -> str:
+        async with self._lifecycle:
+            if self._state == "closed":
+                raise RuntimeError("relay bridge is closed")
+            if self._address is not None and name != self._name:
+                raise RuntimeError("leave the current relay address before joining another")
+            if self._owner is not None and self._state != "degraded":
+                if self._join is None:
+                    raise RelayTransportError(_RETRYING)
+                return self._join.address
+            await self._stop_owner()
+            self._prepare_join(name)
+            try:
+                self._install_join(await self._initial_join(name, self._address))
+            except (*_RELAY_ERRORS, CredentialError):
+                if self._address is not None:
+                    self._state, self._last_error = "degraded", _ENROLLMENT
+                else:
+                    self._state, self._last_error = "off", None
+                raise
+            except asyncio.CancelledError:
+                self._state = "degraded" if self._address else "off"
+                raise
+            assert self._join is not None
+            address = self._join.address
+            try:
+                if self._address is None:
+                    await self._set_address(address)
+                self._owner = self._start_task(self._supervise())
+                await self._started.wait()
+            except BaseException:
+                if self._owner is None:
+                    await self._shutdown(())
+                else:
+                    await self._stop_owner()
+                if self._address is not None:
+                    self._state, self._last_error = "degraded", "relay join was interrupted"
+                raise
             return address
 
-    async def _initial_join(self, name: str) -> Join:
+    def _prepare_join(self, name: str) -> None:
+        self._stop.clear()
+        self._started.clear()
+        self._stream_checked.clear()
+        self._state, self._last_error = "joining", None
+        self._degraded_cursor = None
+        self._renew_error = None
+        self._backoff = 1
+        self._name = name
+
+    def _install_join(self, join: Join) -> None:
+        self._join = join
+        self._lease_expires_at = join.lease_expires_at
+
+    async def _initial_join(self, name: str, expected: str | None) -> Join:
         credential = await asyncio.to_thread(load_credential, self._home)
         if credential is None:
             raise RelayNotEnrolled("this machine is not enrolled; henry runs `zeta relay enroll ...`")
+        if expected is not None and expected != f"{credential.slug}/{self._project_id}/{name}":
+            raise CredentialError(_ENROLLMENT)
         self._client = RelayClient(credential, transport=self._transport)
         try:
             return await self._client.join(self._project_id, self._session_id, name)
@@ -203,9 +278,30 @@ class RelayBridge:
                 await self._client.aclose()
             raise
 
+    async def _set_address(self, address: str | None) -> None:
+        async def save() -> None:
+            if self._save_address is not None:
+                await self._save_address(address)
+            self._address = address
+
+        task = asyncio.create_task(save())
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await _drain(task)
+            raise
+
     async def leave(self) -> None:
         async with self._lifecycle:
-            await self._stop_owner()
+            if self._state == "closed":
+                return
+            try:
+                if self._address is not None:
+                    await self._set_address(None)
+            finally:
+                if self._address is None:
+                    await self._stop_owner()
+                    self._state, self._last_error = "off", None
 
     async def aclose(self) -> None:
         async with self._lifecycle:
@@ -218,6 +314,8 @@ class RelayBridge:
     async def _stop_owner(self) -> None:
         self._stop.set()
         if self._owner is not None:
+            if self._join is None and not self._owner.done():
+                self._owner.cancel()
             try:
                 await _drain(self._owner)
                 if not self._owner.cancelled():
@@ -293,10 +391,11 @@ class RelayBridge:
             return self._join
 
     def _revoke(self) -> None:
-        if self._state == "revoked":
+        if self._state == "degraded":
             return
-        self._state, self._last_error = "revoked", _REVOKED
+        self._state, self._last_error = "degraded", _REVOKED
         self._stop.set()
+        self._stream_checked.set()
         self._notice("revoked")
 
     async def _supervise(self) -> None:
@@ -322,7 +421,7 @@ class RelayBridge:
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         try:
-            if self._join is not None and self._state != "revoked":
+            if self._join is not None and self._state != "degraded":
                 with suppress(TimeoutError, *_RELAY_ERRORS):
                     async with asyncio.timeout(2):
                         await self._client.leave(self._join)
@@ -331,7 +430,7 @@ class RelayBridge:
                 await self._client.aclose()
             self._join = self._opened_join = None
             self._renew_error = None
-            if self._state != "revoked":
+            if self._state != "degraded":
                 self._state, self._last_error = "off", None
 
     def _lease_remaining(self) -> float:
@@ -363,7 +462,7 @@ class RelayBridge:
         except (*_RELAY_ERRORS, TimeoutError) as exc:
             if self._stream_current(join):
                 self._state = "reconnecting"
-                self._renew_error = str(exc) or "relay renewal timed out"
+                self._renew_error = "relay lease could not be renewed"
             outcome = "unauthorized" if isinstance(exc, RelayError) and exc.status == 401 else "failed"
             return outcome, join
         return "ok", join
@@ -384,6 +483,7 @@ class RelayBridge:
             return
         if self._degraded_cursor is None and self._lease_remaining() > 0:
             self._state, self._last_error = "live", None
+            self._stream_checked.set()
 
     async def _stream(self) -> None:
         replacement: Join | None = None
@@ -408,7 +508,11 @@ class RelayBridge:
 
     async def _reconnect(self, error: Exception) -> None:
         if not self._stop.is_set():
-            self._state, self._last_error = "reconnecting", str(error)
+            self._state, self._last_error = "reconnecting", (
+                "cannot import a message into the inbox"
+                if isinstance(error, InboxError) else _RETRYING
+            )
+            self._stream_checked.set()
             await self._sleep(self._backoff)
             self._backoff = min(30, self._backoff * 2)
 

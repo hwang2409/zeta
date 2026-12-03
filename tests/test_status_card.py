@@ -22,6 +22,7 @@ from zeta.attention_records import AttentionStore
 from zeta.core.commands.slash_registry import SlashCommand
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
+from zeta.project_registry import ProjectRegistry
 from zeta.protocol.types import Message, MessageRole, TextContent
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
@@ -596,3 +597,46 @@ async def test_status_card_renders_otel_state(
         assert [expected in row for row in otel_rows] == [True], otel_rows
     finally:
         await app.close()
+
+
+@pytest.mark.asyncio
+async def test_relay_authority_command_reaches_viewed_tui_status_card(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    registry = await asyncio.to_thread(ProjectRegistry, home / "projects")
+    manager = SessionManager(home)
+    try:
+        project = await asyncio.to_thread(registry.create_project, "test", "relay authority", tmp_path)
+        opened = await asyncio.to_thread(
+            manager.create, provider="codex", model="offline", cwd=tmp_path, project_id=project.project_id,
+        )
+        loop = AgentLoop(FakeBackend([]), opened.store, skill_catalog=SkillCatalog.empty(), project_registry=registry)
+        loop.tool_registry.project_registry = registry
+        loop.configure_relay(manager, opened.metadata, durable=False)
+        app = TUIApp(loop, provider="codex", model="offline", console=Console(file=StringIO(), force_terminal=True))
+        session = app._make_session()
+        app._active_session = session
+        app._install_full_screen_layout(session)
+        try:
+            app._submit_input("/relay-authority on")
+            await await_submission_pipeline(app)
+            assert "relay authority: trusted_assignment" in "\n".join(app._transcript.lines(100))
+            for viewed in (opened.store.session_dir, opened.store.session_dir / "children" / ("a" * 32)):
+                # test-contract: seam select a child while retaining the live parent loop.
+                monkeypatch.setattr(app, "_viewed_session_path", lambda path=viewed: path)
+                app._submit_input("/status")
+                await await_or_fail(app._overlay_load, what="relay authority status card")
+                # test-contract: seam render the content of the live status control.
+                card = app._status_card.create_content(width=120, height=app._status_card.line_count + 2)
+                rendered = "\n".join(
+                    "".join(text for _, text in card.get_line(i)) for i in range(card.line_count)
+                )
+                authority = "trusted_assignment" if viewed == opened.store.session_dir else "information"
+                assert f"relay authority: {authority}" in rendered
+                app.close_status_card()
+            app._submit_input("/relay-authority off")
+            await await_submission_pipeline(app)
+            assert opened.metadata.relay_authority == "trusted_assignment"
+        finally:
+            await app.close()
+    finally:
+        registry._storage_lease.close()
