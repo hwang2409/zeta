@@ -85,7 +85,7 @@ def test_google_state_migrates_exact_predecessor(tmp_path: Path) -> None:
     {"token": "must-not-appear"}, {"version": True}, {"version": 2}, {"region": None},
     {"project_id": "x" * 129}, {"access_mode": "other"}, {"account_binding": ""},
     {"auth_mode": "personal"}, {"auth_mode": "enterprise"}, {"auth_mode": "paygo"},
-    {"api_endpoint": "http://fake.googleapis.com"}, {"api_endpoint": "https://googleapis.com"},
+    {"api_endpoint": "http://fake.googleapis.com"}, {"api_endpoint": "https://example.invalid"},
     {"api_endpoint": "https://fake.googleapis.com.evil.invalid"},
     {"api_endpoint": "https://fake.googleapis.com@evil.invalid"},
     {"api_endpoint": "https://fake.googleapis.com:443"},
@@ -185,11 +185,11 @@ async def test_google_refresh_publish_failure_keeps_existing_generation(
     assert await await_or_fail(asyncio.to_thread(credentials.read), what="read fake credentials") == _TOKENS
 
 
-def test_google_replacement_changes_state_without_inheriting_another_identity(tmp_path: Path) -> None:
+def test_google_replacement_changes_state_without_inheriting_old_display_metadata(tmp_path: Path) -> None:
     credentials = _credentials(tmp_path)
     credentials.save(_TOKENS)
     new_tokens = replace(
-        _TOKENS, email=None, provider_state=replace(_STATE, account_binding="654321", region=None),
+        _TOKENS, email=None, provider_state=replace(_STATE, region=None),
     )
     credentials.save(new_tokens)
     assert credentials.read() == new_tokens

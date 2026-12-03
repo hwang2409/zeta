@@ -526,7 +526,7 @@ def _jwt_payload(token: str | None) -> Mapping[str, Any]:
 _GOOGLE_STATE_SHAPE = "oauth.google"
 _GOOGLE_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 _GOOGLE_API_ORIGIN = re.compile(
-    r"https://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+googleapis\.com"
+    r"https://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*googleapis\.com"
 )
 
 

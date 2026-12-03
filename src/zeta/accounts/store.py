@@ -13,7 +13,7 @@ import os
 import stat
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import (
     AbstractAsyncContextManager,
     AbstractContextManager,
@@ -26,7 +26,7 @@ from contextvars import ContextVar
 from dataclasses import replace
 from enum import Enum
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import httpx
 
@@ -54,6 +54,10 @@ from ..storage_format import (
     StorageFeature,
     open_writer,
 )
+
+if TYPE_CHECKING:
+    from ..providers.google import GoogleCredentialDriver
+
 from . import availability
 from .files import (
     exists as _exists,
@@ -140,6 +144,7 @@ class AccountStore(_AccountRegistry):
         self._expected_identity: tuple[int, int] | None = None
         # Only a root's AccountHomes owns refresh tasks; a bare store refreshes in its caller.
         self._refreshes = refreshes
+        self._google_driver: GoogleCredentialDriver | None = None
 
     @contextmanager
     def _home(self) -> Iterator[int]:
@@ -441,8 +446,13 @@ class AccountStore(_AccountRegistry):
                     allowed={"oauth.json", "usage.json", "publish-pending.json"},
                 )
                 remove_account_lock_directory(home_fd, account, remove=True)
+        self._credentials_changed(account)
         suffix = f"; cleared {account.provider} default" if cleared_default else ""
         return f"logged out {account}{suffix}"
+
+    def _credentials_changed(self, account: AccountId) -> None:
+        if account.provider == "google" and self._google_driver is not None:
+            self._google_driver.credentials_changed(account)
 
     def resolve_qualified_reference(self, value: str) -> AccountId:
         try:
@@ -469,6 +479,13 @@ class AccountStore(_AccountRegistry):
         owner = _registry_reference_index(value).get((account.provider, label))
         if owner is not None and owner != account:
             raise AccountError(f"account {account.provider}:{label} already exists")
+
+    def read_credentials(
+        self, account: AccountId, *, lock_timeout: float | None = None
+    ) -> OAuthTokens | None:
+        timeout = credential_wait_timeout_seconds() if lock_timeout is None else lock_timeout
+        with self.lifecycle_guard(account, timeout=timeout) as home_fd:
+            return _read_account_tokens(home_fd, account)
 
     def credential_path(self, account: AccountId) -> Path:
         return self.accounts / account.provider / account.name / "oauth.json"
@@ -821,13 +838,16 @@ class AccountCredentials:
         self._async_lock = asyncio.Lock()
 
     def read(self, *, lock_timeout: float | None = None) -> OAuthTokens | None:
-        with self.store.lifecycle_guard(
-            self.account,
-            timeout=credential_wait_timeout_seconds()
-            if lock_timeout is None
-            else lock_timeout,
+        return self.store.read_credentials(self.account, lock_timeout=lock_timeout)
+
+    @asynccontextmanager
+    async def credential_snapshot(self) -> AsyncIterator[OAuthTokens | None]:
+        async with self._async_guard(
+            registry=False, timeout=credential_wait_timeout_seconds()
         ) as home_fd:
-            return _read_account_tokens(home_fd, self.account)
+            yield await run_must_complete_thread_call(
+                lambda: _read_account_tokens(home_fd, self.account)
+            )
 
     def save(
         self,
@@ -839,7 +859,16 @@ class AccountCredentials:
         with self.store.credential_guard(self.account, timeout=lock_timeout) as home_fd:
             if cancel_event is not None and cancel_event.is_set():
                 return
-            self._publish(home_fd, tokens)
+            try:
+                self._publish(home_fd, tokens)
+            except RuntimeError as exc:
+                if self._google_login_required(exc):
+                    self._note_google_login_required()
+                raise
+            self.store._credentials_changed(self.account)
+            if self.account.provider == "google":
+                self._clear_google_auth_error()
+                return
         from .usage import clear_auth_error
 
         # after the credential locks: a usage refresh takes usage.lock, then them
@@ -847,6 +876,30 @@ class AccountCredentials:
             clear_auth_error(self.store, self.account)
         except OSError:
             pass  # the login is saved; the next usage refresh rewrites the label
+
+    def _google_login_required(self, exc: RuntimeError) -> bool:
+        return self.account.provider == "google" and getattr(exc, "kind", None) == "login_required"
+
+    def _clear_google_auth_error(self) -> None:
+        from .usage import _clear_auth_error_locked
+
+        try:
+            _clear_auth_error_locked(self.store, self.account)
+        except OSError:
+            pass  # The new credential is already durable.
+
+    def _note_google_login_required(self) -> None:
+        from .usage import _note_google_login_required
+
+        try:
+            _note_google_login_required(self.store, self.account)
+        except OSError:
+            pass  # Keep the original typed refusal if status storage is unavailable.
+
+    async def note_google_login_required(self, expected: OAuthTokens) -> None:
+        async with self.credential_snapshot() as current:
+            if current == expected:
+                await run_must_complete_thread_call(self._note_google_login_required)
 
     def bootstrap(self) -> OAuthTokens | None:
         with self.store.credential_guard(
@@ -997,17 +1050,28 @@ class AccountCredentials:
                 timeout=OAUTH_REFRESH_TIMEOUT_SECONDS,
             )
         except TimeoutError as exc:
+            if self.account.provider == "google":
+                from ..providers.google_wire import GoogleWireError
+
+                raise GoogleWireError("token_refresh", "transient") from None
             outcome = classify_oauth_refresh_failure(exception=exc)
             raise self.http_error_type(
                 f"{self.provider_label} OAuth token refresh stalled",
                 retryable=outcome is OAuthRefreshFailure.TRANSIENT,
             ) from exc
+        except RuntimeError as exc:
+            if self._google_login_required(exc):
+                await run_must_complete_thread_call(self._note_google_login_required)
+            raise
         if tokens.provider_state is not None:
             refreshed = replace(
                 refreshed, email=tokens.email, workspace=tokens.workspace,
                 provider_state=tokens.provider_state,
             )
         await run_must_complete_thread_call(lambda: self._write(home_fd, refreshed))
+        self.store._credentials_changed(self.account)
+        if tokens.provider_state is not None:
+            await run_must_complete_thread_call(self._clear_google_auth_error)
         return refreshed.access_token
 
     def _write(self, home_fd: int, tokens: OAuthTokens) -> None:
@@ -1233,7 +1297,15 @@ def _account_tokens(account: AccountId, tokens: OAuthTokens) -> OAuthTokens:
 def _effective_tokens(directory_fd: int, account: AccountId, tokens: OAuthTokens) -> OAuthTokens:
     # A complete provider state comes from the credential owner. Do not borrow
     # identity metadata from a previous account when publishing a new login.
-    if tokens.provider_state is None:
+    if tokens.provider_state is not None:
+        current = _read_optional_bytes(directory_fd, "oauth.json")
+        if current is not None:
+            previous_state = _account_tokens(account, _tokens_from_bytes(current)).provider_state
+            if previous_state is None or previous_state.account_binding != tokens.provider_state.account_binding:
+                from ..providers.google_wire import GoogleWireError
+
+                raise GoogleWireError("identity", "login_required")
+    else:
         current = _read_optional_bytes(directory_fd, "oauth.json")
         if current is not None and (
             tokens.email is None or tokens.workspace is None or account.provider == "google"
