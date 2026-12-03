@@ -101,7 +101,11 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any
 
-from .core.context_parts.admission import RequestBudgetExceeded
+from .core.context_parts.admission import (
+    AdmittedSessionRequest,
+    RequestBudgetExceeded,
+    SessionRequestAdmission,
+)
 from .protocol.types import (
     CompletionBackend,
     ContentBlock,
@@ -117,11 +121,21 @@ from .protocol.types import (
 
 SUMMARY_SOURCE_TOKEN_LIMIT = 64_000
 SUMMARY_RETRIES = 2
+_SUMMARY_MAX_DEPTH = 8
+_SummaryBackend = CompletionBackend | SessionRequestAdmission
 _logger = logging.getLogger(__name__)
 
 
 class SummaryCompletionError(RuntimeError):
     """The no-tools completion did not produce a usable summary."""
+
+
+class _SummarySourceOverflow(Exception):
+    """Admission rejected this summary request, but its fixed overhead fits."""
+
+    def __init__(self, error: RequestBudgetExceeded) -> None:
+        super().__init__(str(error))
+        self.error = error
 
 
 class SummaryInputTooLarge(SummaryCompletionError):
@@ -188,7 +202,7 @@ class CompactionPolicy:
 
     def __init__(
         self,
-        backend: CompletionBackend | None = None,
+        backend: _SummaryBackend | None = None,
         *,
         summary_prompt: str = (
             "Summarize the conversation range below. Preserve decisions, facts, "
@@ -202,7 +216,7 @@ class CompactionPolicy:
         self,
         messages: Sequence[Message],
         *,
-        backend: CompletionBackend | None = None,
+        backend: _SummaryBackend | None = None,
         system_prompt: Message | None = None,
         max_source_tokens: int = SUMMARY_SOURCE_TOKEN_LIMIT,
         max_fallback_chars: int | None = None,
@@ -405,7 +419,7 @@ class CompactionPolicy:
         self,
         source: str,
         max_chars: int,
-        backend: CompletionBackend | None,
+        backend: _SummaryBackend | None,
         system_prompt: Message | None,
         on_success: Callable[[], Awaitable[None] | None] | None,
         on_usage: Callable[[Mapping[str, Any]], None] | None,
@@ -415,7 +429,7 @@ class CompactionPolicy:
         fallback_source: str | None = None,
         fallback_max_chars: int | None = None,
     ) -> str:
-        if depth >= 8:
+        if depth >= _SUMMARY_MAX_DEPTH:
             raise SummaryCompletionError(
                 "summary source exceeds provider context limit"
             )
@@ -489,32 +503,38 @@ class CompactionPolicy:
                 fallback_source=fallback_source,
                 fallback_max_chars=fallback_max_chars,
             )
+        except _SummarySourceOverflow as exc:
+            next_max_chars = min(max_chars // 2, len(source) - 1)
+            # Splitting uses one level for the split and one for the part.
+            if next_max_chars < 1 or depth + 2 >= _SUMMARY_MAX_DEPTH:
+                raise exc.error from None
         except SummaryCompletionError as exc:
             if (
                 getattr(exc, "code", None) != "context_length_exceeded"
                 or max_chars < 64
             ):
                 raise
-            return await self._summarize_source(
-                source,
-                max_chars // 2,
-                backend,
-                system_prompt,
-                on_success,
-                on_usage,
-                on_retry,
-                on_fallback,
-                depth + 1,
-                fallback_source=fallback_source,
-                fallback_max_chars=fallback_max_chars,
-            )
+            next_max_chars = max_chars // 2
+        return await self._summarize_source(
+            source,
+            next_max_chars,
+            backend,
+            system_prompt,
+            on_success,
+            on_usage,
+            on_retry,
+            on_fallback,
+            depth + 1,
+            fallback_source=fallback_source,
+            fallback_max_chars=fallback_max_chars,
+        )
 
     async def _complete_source(
         self,
         source: str,
         *,
         max_chars: int,
-        backend: CompletionBackend | None,
+        backend: _SummaryBackend | None,
         system_prompt: Message | None,
         on_success: Callable[[], Awaitable[None] | None] | None,
         on_usage: Callable[[Mapping[str, Any]], None] | None,
@@ -559,11 +579,27 @@ class CompactionPolicy:
                 if on_retry is not None:
                     on_retry()
 
+    @staticmethod
+    async def _admit_summary_request(
+        admission: SessionRequestAdmission,
+        messages: Sequence[Message],
+        prompt: Callable[[str], Message],
+    ) -> AdmittedSessionRequest:
+        try:
+            return await admission.admit(messages, [])
+        except RequestBudgetExceeded as exc:
+            # Check the same request without source, including this retry's suffix.
+            try:
+                await admission.admit([*messages[:-1], prompt("")], [])
+            except RequestBudgetExceeded:
+                raise exc from None
+            raise _SummarySourceOverflow(exc) from exc
+
     async def _complete_source_once(
         self,
         source: str,
         *,
-        backend: CompletionBackend | None,
+        backend: _SummaryBackend | None,
         system_prompt: Message | None,
         on_success: Callable[[], Awaitable[None] | None] | None,
         on_usage: Callable[[Mapping[str, Any]], None] | None,
@@ -583,14 +619,20 @@ class CompactionPolicy:
         instruction = self.summary_prompt
         if retry:
             instruction += " Return a non-empty summary."
-        prompt = Message(
-            MessageRole.USER,
-            [TextContent(f"{instruction}\n\n{source}")],
-        )
         summary_messages: list[Message] = []
         if system_prompt is not None:
             summary_messages.append(_strip_thinking(system_prompt))
-        summary_messages.append(prompt)
+
+        def prompt(source: str) -> Message:
+            return Message(MessageRole.USER, [TextContent(f"{instruction}\n\n{source}")])
+
+        summary_messages.append(prompt(source))
+        control = CompletionControl(
+            abort=None,
+            reset=ResetPolicy.NO_RESET,
+            budget=CompletionRetryBudget(),
+            task_deadline=None,
+        )
 
         partial: list[ContentBlock] = []
         completed: Message | None = None
@@ -599,16 +641,17 @@ class CompactionPolicy:
         completion = None
         try:
             try:
-                completion = completion_backend.complete(
-                    summary_messages,
-                    [],
-                    control=CompletionControl(
-                        abort=None,
-                        reset=ResetPolicy.NO_RESET,
-                        budget=CompletionRetryBudget(),
-                        task_deadline=None,
-                    ),
-                )
+                if isinstance(completion_backend, SessionRequestAdmission):
+                    request = await self._admit_summary_request(
+                        completion_backend, summary_messages, prompt
+                    )
+                    completion = completion_backend.complete_admitted(
+                        request, control=control
+                    )
+                else:
+                    completion = completion_backend.complete(
+                        summary_messages, [], control=control
+                    )
                 async for event in completion:
                     if event.type is StreamEventType.ASSISTANT_RESET:
                         partial.clear()
@@ -660,6 +703,7 @@ class CompactionPolicy:
                         CompletionCleanupError,
                         SummaryCompletionError,
                         RequestBudgetExceeded,
+                        _SummarySourceOverflow,
                     ),
                 ):
                     raise

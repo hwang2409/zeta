@@ -116,20 +116,18 @@ class SessionRequestAdmission:
 
         self._backend = backend
 
-    async def complete(
+    async def complete_admitted(
         self,
-        messages: Sequence[Message],
-        tool_schemas: Sequence[Mapping[str, Any]],
+        request: AdmittedSessionRequest,
         *,
         control: Any,
     ) -> AsyncIterator[StreamEvent]:
-        """Admit and dispatch one compaction request through this object."""
+        """Observe and dispatch an admitted compaction request."""
 
         # the agent loop's one-owner inference span, shared so a summary call is
         # a child of the compaction span that is current here
         from ...runtime.loop._completion import InferenceObservation
 
-        request = await self.admit(messages, tool_schemas)
         with InferenceObservation() as inference:
             inference.start(self._inference_span(self._backend))
             completion = self.dispatch(self._backend, request, control=control)

@@ -1630,36 +1630,96 @@ async def test_stale_branch_discards_summary(context_root: Path) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("replace_backend", [False, True])
-async def test_compaction_request_over_budget_is_not_dispatched(
-    context_root: Path, replace_backend: bool
+@pytest.mark.parametrize(
+    ("overflow", "replace_backend"),
+    [
+        ("provider", False),
+        ("local", False),
+        ("fixed", False),
+        ("fixed", True),
+        ("no-progress", False),
+    ],
+    ids=["provider", "local", "fixed", "fixed-replacement-backend", "no-progress"],
+)
+async def test_compaction_adapts_to_summary_request_overflow(
+    owned_context_store: ConversationStore, overflow: str, replace_backend: bool
 ) -> None:
-    store = ConversationStore(context_root)
+    store = owned_context_store
     store.append_message(
-        with_message_origin(text(MessageRole.USER, "old " * 100), MessageOrigin.USER)
+        Message(
+            MessageRole.ASSISTANT,
+            [TextContent("calibration")],
+            metadata={"context_calibration_ratio": 1.25},
+        )
     )
-    store.append_message(
-        with_message_origin(text(MessageRole.USER, "current"), MessageOrigin.USER)
-    )
-    backend = FakeBackend([ScriptedTurn([TextContent("summary")])])
+    for content in ("old " * 3_000, "current"):
+        store.append_message(
+            with_message_origin(text(MessageRole.USER, content), MessageOrigin.USER)
+        )
+    calls = []
+    source_sizes: list[int] = []
+
+    class SummaryBackend:
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            calls.append((messages, tool_schemas))
+            source = messages[-1].content[0].text.split("\n\n", 1)[1]
+            source_sizes.append(len(source))
+            if overflow == "provider" and len(source) > 9_000:
+                yield StreamEvent(
+                    StreamEventType.ERROR,
+                    error=ErrorInfo("context_length_exceeded", "stream error"),
+                )
+                return
+            yield StreamEvent(
+                StreamEventType.MESSAGE_END,
+                message=text(MessageRole.ASSISTANT, "summary"),
+            )
+
+    backend = SummaryBackend()
+    prompt_size = {"fixed": 28_000, "no-progress": 26_000}.get(overflow)
     assembler = ContextAssembler(
         store,
-        token_budget=200,
+        token_budget=8_192,
         retained_tail=1,
-        token_counter=count,
+        system_prompt="s" * 16_000 if overflow == "local" else "system",
         backend=backend,
-        compaction_policy=CompactionPolicy(backend, summary_prompt="s" * 300),
+        compaction_policy=(
+            CompactionPolicy(backend, summary_prompt="s" * prompt_size)
+            if prompt_size is not None
+            else None
+        ),
     )
-
-    dispatched_backend = backend
     if replace_backend:
-        dispatched_backend = FakeBackend([])
-        assembler.update_backend(dispatched_backend)
+        assembler.update_backend(SummaryBackend())
 
-    with pytest.raises(BudgetExceeded, match="provider request"):
+    assert assembler.estimator_token_budget == 6_553
+    if prompt_size is not None:
+        with pytest.raises(
+            BudgetExceeded, match=r"provider request exceeds .* \(\d+ of 6553 tokens\)"
+        ) as caught:
+            await assembler.assemble(force=True)
+        assert type(caught.value) is BudgetExceeded
+        assert not calls
+        assert store.compaction_marker_count() == 0
+        return
+
+    try:
         await assembler.assemble(force=True)
+    except BudgetExceeded as exc:
+        pytest.fail(f"compaction should shrink the source and persist a summary: {exc}")
 
-    assert dispatched_backend.calls == []
+    assert store.compaction_marker_count() == 1
+    assert len(calls) > 2
+    assert all(
+        assembler.estimate_request(messages, tools) <= assembler.estimator_token_budget
+        for messages, tools in calls
+    )
+    if overflow == "provider":
+        assert source_sizes[0] > 9_000
+        assert all(size <= 9_000 for size in source_sizes[1:])
+    else:
+        assert all(size <= 9_000 for size in source_sizes)
 
 
 @pytest.mark.asyncio
@@ -2119,41 +2179,6 @@ async def test_chunked_compaction_reports_non_content_telemetry() -> None:
     assert telemetry[-1]["source_size"] > 0
     assert telemetry[-1]["map_seconds"] >= 0
     assert telemetry[-1]["total_seconds"] >= telemetry[-1]["map_seconds"]
-
-
-@pytest.mark.asyncio
-async def test_compaction_reduces_chunk_size_after_provider_context_error() -> None:
-    class LimitedBackend(CompletionBackend):
-        def __init__(self) -> None:
-            self.sources: list[str] = []
-
-        @owned_completion
-        async def complete(self, messages, tool_schemas):
-            assert tool_schemas == []
-            source = messages[-1].content[0].text.split("\n\n", 1)[1]
-            self.sources.append(source)
-            if len(source) > 220:
-                yield StreamEvent(
-                    StreamEventType.ERROR,
-                    error=ErrorInfo("context_length_exceeded", "stream error"),
-                )
-                return
-            yield StreamEvent(
-                StreamEventType.MESSAGE_END,
-                message=text(MessageRole.ASSISTANT, "summary"),
-            )
-
-    backend = LimitedBackend()
-    policy = CompactionPolicy(backend)
-
-    result = await policy.summarize_chunked(
-        [text(MessageRole.USER, "x" * 280)], max_source_tokens=100
-    )
-
-    assert result == "summary"
-    assert len(backend.sources) > 2
-    assert len(backend.sources[0]) > 220
-    assert all(len(source) <= 220 for source in backend.sources[1:])
 
 
 @pytest.mark.asyncio
