@@ -16,7 +16,7 @@ separate passes so the numbers do not disturb each other:
 Run one probe at a time under the shared lock, for example:
 
     lockf -k ~/.zeta/scratch/perf/bench.lock \
-        uv run python scripts/bench/store_probes.py open --session phoebe
+        uv run python scripts/bench/store_probes.py open --session SESSION_ID
 """
 
 from __future__ import annotations
@@ -47,6 +47,8 @@ from sandbox import (
     Sandbox,
     load1,
     pin_stub_provider,
+    require_copy_space,
+    retained_session,
     summary,
     timed,
 )
@@ -63,10 +65,6 @@ from zeta.protocol.types import (
 )
 from zeta.storage_format import advance
 
-SOURCES = {
-    "phoebe": Path.home() / ".zeta/sessions/7897c1aed2e5444caba907f462306b10",
-    "orchestrator": Path.home() / ".zeta/sessions/86e3d775a40b42ceaa76ca571e27ff1b",
-}
 PERF = Path.home() / ".zeta/scratch/perf"
 PROFILE_DIR = PERF / "profiles"
 RESULTS = PERF / "store"
@@ -342,7 +340,7 @@ BOX: Sandbox | None = None  # the per-run sandbox, set by main()
 
 def _home_path(name: str, fraction: float) -> Path:
     assert BOX is not None, "probes run inside main()'s sandbox"
-    return BOX.root / f"{name}-{round(fraction * 100)}"
+    return BOX.root / f"{Path(name).name}-{round(fraction * 100)}"
 
 
 def reset_home(name: str, fraction: float = 1.0) -> None:
@@ -371,7 +369,7 @@ def make_home(name: str, fraction: float = 1.0) -> tuple[Path, str]:
         opened.store.close()
         sid = opened.metadata.session_id
     else:
-        sid = _clone_session(SOURCES[name], home, fraction)
+        sid = _clone_session(retained_session(name), home, fraction)
     BOX.check_stubbed(home)
     ready.write_text(sid)
     return home, sid
@@ -379,11 +377,13 @@ def make_home(name: str, fraction: float = 1.0) -> tuple[Path, str]:
 
 def _clone_session(source: Path, home: Path, fraction: float) -> str:
     target = home / "sessions" / source.name
+    require_copy_space(target.parent)
     subprocess.run([*CP_CLONE, str(source), str(target)], check=True)
     # Metadata comes from the copy, never the live source.
     project_id = pin_stub_provider(target).get("project_id")
     if project_id:
         project = Path.home() / ".zeta/projects" / project_id
+        require_copy_space(home / "projects")
         subprocess.run(
             [*CP_CLONE, str(project), str(home / "projects" / project_id)],
             check=True,
@@ -468,11 +468,11 @@ def _open_row(args: argparse.Namespace, fraction: float) -> dict[str, Any]:
         row["snapshot_rows"] = len(entries)
         row["snapshot_ops"] = count_ops(snapshot)
         if fraction == 1.0:
-            row["snapshot_profile"] = profile(f"snapshot-{args.session}", snapshot)
+            row["snapshot_profile"] = profile(f"snapshot-{Path(args.session).name}", snapshot)
     finally:
         store.close()
     if fraction == 1.0:
-        row["open_profile"] = profile(f"open-{args.session}", open_close)
+        row["open_profile"] = profile(f"open-{Path(args.session).name}", open_close)
     return row
 
 
@@ -546,7 +546,7 @@ def _append_row(args: argparse.Namespace, fraction: float) -> dict[str, Any]:
         row.update(asyncio.run(run_async()))
         if fraction == 1.0:
             row["append_sync_profile"] = profile(
-                f"append-sync-{args.session}",
+                f"append-sync-{Path(args.session).name}",
                 lambda: [
                     store.append_message(user_message(f"profile {i}"))
                     for i in range(20)
@@ -570,7 +570,7 @@ NEEDS_REAL_SESSION = {"children", "search"}
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("probe", choices=list(PROBES))
-    parser.add_argument("--session", choices=[*SOURCES, "fresh"], default="phoebe")
+    parser.add_argument("--session", metavar="ID_OR_PATH", default="fresh")
     parser.add_argument("--fractions", default="0.1,0.5,1.0")
     parser.add_argument("-n", type=int, default=10)
     parser.add_argument("--events", type=int, default=8)
@@ -601,7 +601,7 @@ def main() -> None:
         result.update(PROBES[args.probe](args))
     result["finished_load"] = load()
     RESULTS.mkdir(parents=True, exist_ok=True)
-    path = RESULTS / f"{args.probe}-{args.session}.json"
+    path = RESULTS / f"{args.probe}-{Path(args.session).name}.json"
     path.write_text(json.dumps(result, indent=2, default=str))
     print(json.dumps(result, indent=2, default=str))
 

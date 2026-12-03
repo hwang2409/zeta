@@ -10,12 +10,15 @@ so `bench.py` can load it before it re-executes on the measured tree.
 from __future__ import annotations
 
 import contextlib
+import errno
+import hashlib
 import http.server
 import json
 import math
 import os
 import shutil
 import signal
+import stat
 import statistics
 import subprocess
 import sys
@@ -75,6 +78,70 @@ def is_credential_name(name: str) -> bool:
         or upper.endswith(CREDENTIAL_SUFFIXES)
         or upper == "ZETA_ALLOW_API_KEY"
     )
+
+
+def retained_session(value: str) -> Path:
+    path = Path(value).expanduser()
+    if not path.is_absolute() and "/" not in value:
+        path = Path.home() / ".zeta" / "sessions" / path
+    if path.is_symlink() or not path.is_dir():
+        raise ValueError(f"not a retained session directory: {path}")
+    return path.resolve()
+
+
+def require_copy_space(destination: Path) -> int:
+    free = shutil.disk_usage(destination).free
+    if free < 20 * 2**30:
+        raise OSError(f"refusing replay copy: {free} bytes free; need at least 20 GiB")
+    return free
+
+
+@contextlib.contextmanager
+def _session_file(directory: int, name: str):
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise OSError(f"refusing symlink session file: {name}") from exc
+        raise
+    with os.fdopen(fd, "rb") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError(f"not a regular unshared session file: {name}")
+        yield file, info
+
+
+def replay_files(source: Path, destination: Path | None = None) -> dict[str, Any]:
+    """Fingerprint or privately copy only the files production needs to open a session."""
+    if destination is not None:
+        destination.mkdir(mode=0o700)
+    files = {}
+    directory = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
+    try:
+        for name in ("meta.json", "conversation.jsonl", "session_state.json"):
+            try:
+                with _session_file(directory, name) as (file, info):
+                    record = {
+                        "device": info.st_dev, "inode": info.st_ino, "bytes": info.st_size,
+                        "mtime_ns": info.st_mtime_ns, "sha256": hashlib.file_digest(file, "sha256").hexdigest(),
+                    }
+                    if destination is not None:
+                        # Production rejects shared inodes even when opening read-only.
+                        file.seek(0)
+                        record["free_before_copy"] = require_copy_space(destination)
+                        target = destination / name
+                        with target.open("xb") as copy:
+                            shutil.copyfileobj(file, copy)
+                        with target.open("rb") as copy:
+                            if hashlib.file_digest(copy, "sha256").hexdigest() != record["sha256"]:
+                                raise OSError(f"source changed during copy: {name}")
+                    files[name] = record
+            except FileNotFoundError:
+                if name != "session_state.json":
+                    raise
+    finally:
+        os.close(directory)
+    return files
 
 
 def load1() -> float:
@@ -139,6 +206,16 @@ class StubOllama:
                     frame.update(done_reason="stop", prompt_eval_count=1, eval_count=1)
                 self.wfile.write(json.dumps(frame).encode() + b"\n")
                 self.wfile.flush()
+
+            def do_GET(self) -> None:
+                if urlsplit(self.path).path != "/v1/models":
+                    self.send_error(404)
+                    return
+                reply = b'{"data":[{"id":"known","context_length":32768}]}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
 
             def do_POST(self) -> None:
                 arrived = time.perf_counter_ns()

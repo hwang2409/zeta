@@ -85,12 +85,15 @@ class ServeClient:
                 return raw
             self._events.append(reply)
 
-    async def event(self, name: str) -> dict[str, Any]:
+    async def event(self, name: str, *, collect: bool = False) -> dict[str, Any]:
+        events = []
         while True:
             frame = self._events.popleft() if self._events else await self._receive()
             params = frame.get("params", {})
+            if collect:
+                events.append(params)
             if params.get("event") == name:
-                return params
+                return {"events": events} if collect else params
 
     async def close(self) -> None:
         if self._websocket is not None:
@@ -141,12 +144,21 @@ class ServeContract:
         self._clients: list[ServeClient] = []
 
     @classmethod
-    async def start(cls, root: Path, transport: Transport) -> ServeContract:
+    async def start(
+        cls, root: Path, transport: Transport, *, provider: str = "codex",
+        model: str | None = None, settings: str | None = None,
+    ) -> ServeContract:
         socket_path = short_socket_path(root)
         home = root / "home"
         environment = os.environ.copy()
         environment["ZETA_HOME"] = str(home)
-        environment["ZETA_TEST_SCRIPTED_PROVIDER"] = "1"
+        if provider == "codex":
+            environment["ZETA_TEST_SCRIPTED_PROVIDER"] = "1"
+        else:
+            environment.pop("ZETA_TEST_SCRIPTED_PROVIDER", None)
+        if settings is not None:
+            home.mkdir(mode=0o700, parents=True, exist_ok=True)
+            (home / "settings.toml").write_text(settings)
         entrypoint = Path(sys.executable).with_name("zeta")
         assert entrypoint.is_file(), (
             f"zeta entrypoint not found beside {sys.executable}"
@@ -159,7 +171,8 @@ class ServeContract:
             "--ws",
             "0",
             "--provider",
-            "codex",
+            provider,
+            *(["--model", model] if model is not None else []),
             "--cwd",
             str(root),
             "--no-auto-memory",

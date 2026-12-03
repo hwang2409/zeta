@@ -229,11 +229,7 @@ anthropic._keychain_claude_tokens = _fake_keychain
 # One bench.py serve progress line: "serve <sid> lifetime <n>: <step> +<s>s".
 PROGRESS = re.compile(r"serve \S+ lifetime (\d+): (.+) \+[\d.]+s$")
 
-# bench.py's default sources, resolved under the throwaway HOME.
-SOURCES = {
-    "phoebe": "7897c1aed2e5444caba907f462306b10",
-    "orchestrator": "86e3d775a40b42ceaa76ca571e27ff1b",
-}
+SOURCES = ("1" * 32, "2" * 32)
 
 
 def _source_sessions(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -243,7 +239,7 @@ def _source_sessions(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from zeta.core.session import SessionManager
 
     real_uuid4 = uuid.uuid4
-    for sid in SOURCES.values():
+    for sid in SOURCES:
         ids = iter([uuid.UUID(sid)])
         monkeypatch.setattr(
             session.uuid, "uuid4", lambda ids=ids: next(ids, None) or real_uuid4()
@@ -324,7 +320,7 @@ def test_bench_serve_probe_reaches_only_the_local_stub(
                 str(ROOT / "scripts/bench/bench.py"),
                 "--tree",
                 str(ROOT),
-                *("--session", "phoebe", "--session", "orchestrator"),
+                *(arg for sid in SOURCES for arg in ("--session", sid)),
                 *("--probe", "serve", "--serve-traffic-only"),
             ],
             env=env,
@@ -422,3 +418,87 @@ def test_sandbox_setup_failure_removes_root_and_closes_stub(
 
     assert list(perf.iterdir()) == []
     assert [stub.closed for stub in stubs] == ([] if failing == "stub" else [True])
+
+
+@pytest.mark.parametrize("failure", [None, "low-disk", "symlink", "hardlink"])
+def test_eviction_replay_owns_only_private_top_level_files(tmp_path, failure):
+    from zeta.core.session import SessionManager
+
+    home = tmp_path / "source"
+    opened = SessionManager(home).create(provider="ollama", model="fixture", cwd=tmp_path, auto_project=False)
+    sid = opened.metadata.session_id
+    opened.store.close()
+    source = home / "sessions" / sid
+    log = source / "conversation.jsonl"
+    if not log.exists():
+        log.touch()
+    child = source / "agents" / "child"
+    child.mkdir(parents=True)
+    (child / "conversation.jsonl").symlink_to("missing-never-follow")
+    if failure in {"symlink", "hardlink"}:
+        target = tmp_path / "target"
+        log.rename(target)
+        if failure == "symlink":
+            log.symlink_to(target)
+        else:
+            os.link(target, log)
+    files = {p.name: (p.lstat(), p.read_bytes()) for p in source.iterdir() if p.is_file()}
+
+    fake_home = tmp_path / "replay"
+    fake_home.mkdir()
+    env = os.environ.copy()
+    env.update(HOME=str(fake_home), ZETA_BENCH_TREE=str(ROOT / "src"))
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "sitecustomize.py").write_text('''
+import os, shutil
+from pathlib import Path
+original = shutil.disk_usage
+def disk_usage(path):
+    if Path(path).name == os.environ["REPLAY_SESSION"]:
+        with open(os.environ["REPLAY_CHECKS"], "a") as handle:
+            handle.write("check\\n")
+        return type(original(path))(40 * 2**30, 0, int(os.environ["REPLAY_FREE"]))
+    return original(path)
+shutil.disk_usage = disk_usage
+''')
+    record = tmp_path / "disk-checks"
+    env.update(
+        PYTHONPATH=os.pathsep.join([str(site), str(ROOT / "src"), env.get("PYTHONPATH", "")]),
+        REPLAY_SESSION=sid, REPLAY_CHECKS=str(record),
+        REPLAY_FREE=str(20 * 2**30 - (failure == "low-disk")),
+    )
+    run = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/bench/bench.py"), "--session", str(source), "--probe", "eviction"],
+        env=env, capture_output=True, text=True, timeout=120, check=False,
+    )
+    assert not list((fake_home / ".zeta" / "scratch" / "perf").glob("sandbox-eviction-*"))
+    for name, (info, data) in files.items():
+        path = source / name
+        after = path.lstat()
+        assert (after.st_ino, after.st_size, after.st_mtime_ns, after.st_nlink) == (
+            info.st_ino, info.st_size, info.st_mtime_ns, info.st_nlink,
+        )
+        assert path.read_bytes() == data
+    if failure:
+        assert run.returncode != 0
+        error = {
+            "low-disk": "need at least 20 GiB",
+            "symlink": "refusing symlink session file",
+            "hardlink": "not a regular unshared session file",
+        }[failure]
+        assert error in run.stderr
+        return
+    assert run.returncode == 0, run.stderr
+    result = json.loads(run.stdout)
+    assert result["source_unchanged"] and result["sandbox_removed"]
+    assert result["session"] == sid and Path(result["zeta_file"]).is_relative_to(ROOT / "src")
+    assert set(result["source_files"]) <= {"meta.json", "conversation.jsonl", "session_state.json"}
+    assert len(record.read_text().splitlines()) == 3 * len(result["source_files"])
+    for label, expected in (("baseline", 200_000), ("known", 32_768), ("unknown", 8_192)):
+        budget = result["budgets"][label]
+        assert budget["token_budget"] == expected
+        assert budget["metadata_window"] == (None if label == "baseline" else expected)
+        first, second, third = budget["cycles"]
+        assert first["source_seq_end"] < second["source_seq_end"] < third["source_seq_end"]
+        assert all(row["estimated_tokens"] <= expected for row in budget["cycles"])
