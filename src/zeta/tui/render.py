@@ -14,6 +14,7 @@ from rich.syntax import Syntax
 from rich.text import Text
 
 from ..memory.safety import redact_secrets
+from ..models.catalog import model_display_name
 from ..protocol.types import (
     ErrorInfo,
     RedactedThinkingContent,
@@ -846,11 +847,13 @@ def format_status(
     state_segment = f"{state_text}  {context_text}"
     if context_warning:
         state_segment = f"{context_warning}  {state_segment}"
-    model_segment: str | None = None
+    label = model_display_name(model)
+    model_segment: str | None = label if label != model else None
     approval_segment = approval_mode
     cwd_segment: str | None = None
     if approval_mode is not None or cwd is not None:
-        model_segment = f"{provider}/{model}"
+        if model_segment is None:
+            model_segment = f"{provider}/{model}"
         if cwd is not None:
             path = Path(cwd).expanduser()
             try:
@@ -893,6 +896,12 @@ def format_status(
             segments.append(transcript_position)
         return "  ".join(segments)
 
+    if width is not None and label != model and model_segment:
+        # Give the model a bounded share of the line without displacing the context warning.
+        fitted = Text(model_segment)
+        room = width - cell_len(state_segment) - cell_len(vim_state or "") - 6
+        fitted.truncate(max(1, room), overflow="ellipsis")
+        model_segment = fitted.plain
     left = build_left()
     if transcript_search is not None:
         current, total = transcript_match or (0, 0)

@@ -19,13 +19,16 @@ if TYPE_CHECKING:
     from .store import AccountStore
 
 
+MAX_API_KEY_LENGTH = 4096
+
+
 class _Cancellation(Protocol):
     def is_set(self) -> bool: ...
 
 
 def valid_api_key(value: object) -> bool:
     return (
-        type(value) is str and 0 < len(value) <= 4096
+        type(value) is str and 0 < len(value) <= MAX_API_KEY_LENGTH
         and all("!" <= character <= "~" for character in value)
     )
 

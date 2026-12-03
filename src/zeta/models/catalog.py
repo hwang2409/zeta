@@ -87,6 +87,18 @@ class OpenAIModelName:
         return f"openai:{self.profile}/{self.remote_id}"
 
 
+def model_display_name(model: str) -> str:
+    """Compact label for a canonical OpenAI name; never use it for routing."""
+    if model.startswith("openai:"):
+        try:
+            name = OpenAIModelName.parse(model)
+        except ValueError:
+            pass
+        else:
+            return f"{name.profile}/{name.remote_id}"
+    return model
+
+
 @dataclass(frozen=True, slots=True)
 class OpenAIModelMetadata:
     context_window: int | None = None

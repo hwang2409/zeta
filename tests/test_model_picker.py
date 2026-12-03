@@ -425,3 +425,63 @@ def test_session_completes_models_and_paths(tmp_path: Path) -> None:
     assert models[0].display_meta_text == "current"
     assert [item.text for item in complete("read @fi")] == ["file.txt"]
     assert [item.text for item in complete("/review @fi")] == ["file.txt"]
+
+
+@pytest.mark.asyncio
+async def test_openai_picker_renders_metadata_and_selects_canonical_model(tmp_path, monkeypatch):
+    from threading import Event
+
+    from tests.support.tui_render import render_full_screen
+    from zeta.models import catalog
+
+    current = "openai:local/custom"
+    paid = "openai:router/vendor/paid"
+    free = "openai:router/vendor/free"
+    long_id = "openai:router/" + "long-id-" * 60
+    release = Event()
+    started = Event()
+    metadata = {
+        current: catalog.OpenAIModelMetadata(),
+        paid: catalog.OpenAIModelMetadata(131072, tools=True, input_price="0.000002", output_price="0.000006"),
+        free: catalog.OpenAIModelMetadata(32768, input_price="0", output_price="0.0"),
+        long_id: catalog.OpenAIModelMetadata(65536),
+    }
+    # test-contract: seam seed and restore the published catalog snapshot
+    monkeypatch.setattr(catalog, "_OPENAI_METADATA", metadata)
+
+    def load(_provider):
+        started.set()
+        assert release.wait(5), "catalog loader blocked the loop"
+        return frozenset(metadata)
+
+    # test-contract: seam construct the runtime with a fake nonblocking catalog owner
+    app, _ = _app(tmp_path, provider="openai", model=current, loader=load, full_screen=True)
+    async with owned_app(app):
+        session = app._active_session
+        app._install_full_screen_layout(session)
+        try:
+            app._open_model_command()
+            await wait_until(started.is_set)
+            assert app._model_picker is None
+        finally:
+            release.set()
+        await wait_until(lambda: app._model_picker is not None)
+        for width, height in ((80, 24), (120, 40)):
+            screen = render_full_screen(session, width, height)
+            lines = ["".join(screen.data_buffer[y][x].char for x in range(width)) for y in range(height)]
+            assert "local/custom" in lines[-1]
+            assert "unknown context; using 8,192 tokens" in lines[-1]
+            visible = "\n".join(lines)
+            assert "openai:" not in visible
+            assert all(text in visible for text in ("current", "32K · free", "0.000002/0.000006", "long-id-", "enter select"))
+            assert len([line for line in lines if "long-id-" in line]) == 1
+        assert "openai:<profile>/" in await app.slash_model("router/vendor/paid")
+        assert app.model == current
+        completions = list(SlashCompleter(
+            app._slash_commands, model_choices=app.model_choices,
+        ).get_completions(Document("/model paid"), CompleteEvent()))
+        assert [(item.text, item.display_text) for item in completions] == [(paid, "router/vendor/paid")]
+        app.model_picker_move(-1)
+        assert app._model_picker.selected == paid
+        app.model_picker_select()
+        await wait_until(lambda: app.model == paid)

@@ -258,12 +258,18 @@ def test_tui_run_releases_ui_ownership_before_restoring_terminal(
 ) -> None:
     import weakref
 
+    from prompt_toolkit.layout import Layout, Window
+
     from zeta.tui.key_bindings import FullScreenPromptSession
+    from zeta.tui.slash_handlers.key_prompt import KeyPrompt
 
     async def driver() -> None:
         app = object.__new__(TUIApp)
         app._paste_runtime = PasteRuntime(weakref.proxy(app))
         app._startup_submissions = []
+        app._key_prompt = KeyPrompt()
+        app._picker_loading = None
+        app._picker_loading_name = ""
         at_restore: list[tuple[object, int]] = []
 
         class Watchdog:
@@ -296,6 +302,7 @@ def test_tui_run_releases_ui_ownership_before_restoring_terminal(
             return True
 
         session = object.__new__(FullScreenPromptSession)
+        session.layout = Layout(Window())
         session.app = SimpleNamespace(run_async=nothing, is_running=False)
         session.restore_terminal = lambda: at_restore.append(
             (app._active_session, app._ui_generation)

@@ -96,6 +96,7 @@ class PromptRuntimeMixin:
                 decisions_answer_window=app._decisions_answer_field.window,
                 overlay_field_windows=(app._finder_field.window,),
                 picker_card=PickerCardControl(lambda: app._picker_card()),
+                modal=app._key_prompt.container,
             )
         ]
         self._agent_navigation.bind_layout(
@@ -206,6 +207,13 @@ class PromptRuntimeMixin:
                     if not prompt_task.done():
                         prompt_task.cancel()
                     await asyncio.gather(prompt_task, return_exceptions=True)
+                if isinstance(session, FullScreenPromptSession):
+                    self._key_prompt.finish(session.layout)
+                    picker_load = self._picker_loading
+                    if self._picker_loading_name != "key import":
+                        self._stop_picker_load()
+                    if picker_load is not None:
+                        await asyncio.gather(picker_load, return_exceptions=True)
                 # Suspending for a discussion fork keeps the runtime's work
                 # alive: do not cancel the turn or drop the session reference.
                 if self._suspending_for_fork:
