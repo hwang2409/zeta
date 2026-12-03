@@ -257,7 +257,7 @@ async def _conflict(h):
     assert [r["id"] for r in await h.records()] == [first["id"]]
     status = h.bridge.status()
     assert status["state"] == "reconnecting"
-    assert "different content" in status["last_error"]
+    assert status["last_error"] == "cannot import a message into the inbox"
     assert h.notices == ["import_degraded"]
 
 
@@ -342,7 +342,7 @@ async def _rejoin_then_revoke(h, route):
     assert h.wire.calls["leave"] == 0
     assert h.notices == ["rejoined", "revoked"]
     status = h.bridge.status()
-    assert status["state"] == "revoked" and "authorization" in status["last_error"]
+    assert status["state"] == "degraded" and "authorization" in status["last_error"]
     with pytest.raises(RuntimeError, match="authorization"):
         await h.send()
 
@@ -521,3 +521,55 @@ async def test_bridge(harness, scenario, args):
     if scenario not in (_not_enrolled, _held_handshake):
         await harness.join()
     await scenario(harness, *args)
+
+
+@pytest.mark.asyncio
+async def test_restore_retries_with_one_owner(harness):
+    h = harness
+
+    async def unavailable(_):
+        return httpx.Response(503, json={"error": "busy"})
+
+    h.wire.faults["join"].append(unavailable)
+    await asyncio.wait_for(h.bridge.restore(h.address), 10)
+    assert h.bridge.status()["state"] == "reconnecting"
+    assert h.wire.calls["join"] == 1
+    await asyncio.wait_for(h.bridge.restore(h.address), 10)
+    await h.clock.release(1)
+    await h.wire.next("stream")
+    assert h.bridge.status()["state"] == "live"
+    assert h.wire.calls["join"] == 2
+    assert len(h.tasks) == 1
+    assert len(h.wire.fake._active_streams(h.address)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["join", "leave"])
+async def test_cancelled_relay_action_drains_intent_save(harness, action):
+    h = harness
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    saved = h.address if action == "leave" else None
+    if action == "leave":
+        await h.join()
+
+    async def save(address):
+        nonlocal saved
+        entered.set()
+        await asyncio.wait_for(release.wait(), 10)
+        saved = address
+
+    h.bridge._save_address = save
+    task = asyncio.create_task(h.bridge.leave() if action == "leave" else h.bridge.join("receiver"))
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        assert len(h.wire.fake._active_streams(h.address)) == (action == "leave")
+        task.cancel()
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+    assert saved == (None if action == "leave" else h.address)
+    assert h.bridge.status()["address"] == saved
+    assert not h.wire.fake._active_streams(h.address)
+    assert h.wire.calls["leave"] == 1
