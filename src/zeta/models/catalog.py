@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 PROVIDERS = frozenset({"claude", "codex", "ollama", "openai"})
 REMOVED_PROVIDER_ERROR = (
-    "the fake provider was removed; choose claude, codex or ollama"
+    "the fake provider was removed; choose claude, codex, ollama or openai"
 )
 
 

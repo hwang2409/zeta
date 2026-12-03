@@ -116,7 +116,7 @@ def test_removed_fake_provider_has_clear_cli_error(
         build_parser().parse_args(["--provider", "fake"])
 
     assert (
-        "the fake provider was removed; choose claude, codex or ollama"
+        "the fake provider was removed; choose claude, codex, ollama or openai"
         in capsys.readouterr().err
     )
 

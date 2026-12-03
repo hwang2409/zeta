@@ -93,6 +93,7 @@ from zeta.core.store import (
 )
 from zeta.core.store._validation import NOTIFICATION_KINDS
 from zeta.mcp.oauth_store import MCPCredentialStore, MCPOAuthToken, token_store_path
+from zeta.models.catalog import REMOVED_PROVIDER_ERROR
 from zeta.oauth import OAuthTokens
 from zeta.project_errors import ProjectRegistryBusyError
 from zeta.project_inbox import ProjectInbox
@@ -963,7 +964,7 @@ async def test_serve_retention_stays_dormant_until_requested_session(
 def test_removed_fake_provider_has_clear_serve_error(tmp_path: Path) -> None:
     with pytest.raises(
         SettingsError,
-        match="the fake provider was removed; choose claude, codex or ollama",
+        match=REMOVED_PROVIDER_ERROR,
     ):
         ZetaServer(home=tmp_path, cwd=tmp_path, provider="fake", port=0)
 
@@ -987,7 +988,7 @@ async def test_removed_fake_provider_has_clear_new_session_error(
         )[-1]
         assert response["error"] == {
             "code": -32602,
-            "message": "the fake provider was removed; choose claude, codex or ollama",
+            "message": REMOVED_PROVIDER_ERROR,
         }
     finally:
         await close_serve(server, writer)
@@ -7542,7 +7543,7 @@ async def test_removed_provider_resume_is_rejected_without_session_mutation(
             )[-1]
             assert response["error"] == {
                 "code": -32602,
-                "message": "the fake provider was removed; choose claude, codex or ollama",
+                "message": REMOVED_PROVIDER_ERROR,
             }
             assert server.controllers.attached().runtime.state is state
             assert builds == before_builds
@@ -7598,9 +7599,7 @@ async def test_session_listing_includes_real_and_removed_provider_sessions(
                 {"session_id": sessions["fake"]},
             )
         )[-1]
-        assert rejected["error"]["message"] == (
-            "the fake provider was removed; choose claude, codex or ollama"
-        )
+        assert rejected["error"]["message"] == REMOVED_PROVIDER_ERROR
         for request_id, provider in enumerate(("claude", "codex"), start=4):
             resumed = (
                 await _request(
@@ -7674,9 +7673,7 @@ def test_plain_serve_resolves_provider_from_settings(
             rejected = (
                 await _request(reader, writer, 5, "resume", {"session_id": legacy})
             )[-1]
-            assert rejected["error"]["message"] == (
-                "the fake provider was removed; choose claude, codex or ollama"
-            )
+            assert rejected["error"]["message"] == REMOVED_PROVIDER_ERROR
             assert server.controllers.attached().runtime.session_id == sid
         finally:
             await close_serve(server, writer)
