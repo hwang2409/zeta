@@ -4597,7 +4597,7 @@ class CancelledBeforeAnswerBackend(CompletionBackend):
         self.calls += 1
         self.started.set()
         if self.calls <= self.cancelled_calls:
-            await await_or_fail(asyncio.Event().wait(), what="caller cancels the call")
+            await asyncio.wait_for(asyncio.Event().wait(), timeout=10)
         yield StreamEvent(StreamEventType.MESSAGE_START)
         yield StreamEvent(
             StreamEventType.MESSAGE_END,

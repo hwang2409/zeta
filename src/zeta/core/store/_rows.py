@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ...agent.receipt import encode_json
-from ...protocol.types import Message, is_passive_harness_message
+from ...protocol.types import Message, is_passive_harness_message, wake_turn_cause
 from ..checkpoints import (
     ConversationEntry,
     ConversationIntegrityError,
@@ -46,6 +46,7 @@ class MessageFacts:
     message_preview: str | None
     projection_digest: str
     identity_digest: str
+    is_wake_start: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,6 +211,7 @@ def _message_facts(entry: ConversationEntry) -> MessageFacts:
         " ".join(text.split())[:80] if text else None,
         projection_digest,
         _message_identity_digest(message),
+        wake_turn_cause(message) is not None,
     )
 
 
@@ -273,6 +275,7 @@ def decode_row_facts(raw: str | bytes) -> object:
             message_preview=value.get("message_preview"),
             projection_digest=projection_digest,
             identity_digest=identity_digest,
+            is_wake_start=bool(value.get("is_wake_start")),
         )
     raise ConversationIntegrityError(f"unsupported warm row facts: {kind}")
 
