@@ -523,7 +523,6 @@ def _jwt_payload(token: str | None) -> Mapping[str, Any]:
         return {}
 
 
-_GOOGLE_STATE_SHAPE = "oauth.google"
 _GOOGLE_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 _GOOGLE_API_ORIGIN = re.compile(
     r"https://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*googleapis\.com"
@@ -561,9 +560,9 @@ class GoogleAccountState:
         if not isinstance(value, Mapping) or type(value.get("version")) is not int:
             raise ValueError("invalid Google account state")
         try:
-            reject_unknown_keys(value, _GOOGLE_STATE_SHAPE)
-            require_closed_variant(f"{_GOOGLE_STATE_SHAPE}.version", value["version"])
-            require_closed_variant(f"{_GOOGLE_STATE_SHAPE}.access_mode", value["access_mode"])
+            reject_unknown_keys(value, "oauth.google")
+            require_closed_variant("oauth.google.version", value["version"])
+            require_closed_variant("oauth.google.access_mode", value["access_mode"])
             if "region" in value and type(value["region"]) is not str:
                 raise ValueError
             return cls(
