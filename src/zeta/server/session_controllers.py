@@ -268,7 +268,7 @@ class SessionControllers:
                 )
         elif self._controller_mode != requested or (
             requested == "legacy"
-            or len(self._by_connection) >= MAX_MULTI_CONTROLLERS
+            or len(self._controller_members) >= MAX_MULTI_CONTROLLERS
         ):
             raise ProtocolError(
                 ErrorDescriptor.CONNECTION_CAPACITY,

@@ -5,13 +5,18 @@ import asyncio
 import json
 from datetime import UTC, datetime
 from functools import partial
+from unittest.mock import Mock
 
 import pytest
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.fake_relay import ORIGIN, FakeRelay
+from tests.support.owned import await_or_fail
 from tests.test_relay_inbox import _message
 from tests.test_relay_resume import _render_status, _serve
+from tests.test_server_gamma import _host_binding
+from tests.test_server_session_park import _until
+from tests.test_server_shared_session_interaction import FEATURES, JOIN, shared
 from zeta.project_inbox import KINDS, InboxError, ProjectInbox
 from zeta.project_registry import ProjectRegistry
 from zeta.protocol.types import TextContent, ToolCall
@@ -232,3 +237,130 @@ async def test_authenticated_relay_wakes_real_served_turns_with_current_authorit
         # Leaving clears presence only, not the separate request-authority setting.
         await loop.tool_registry.execute(ToolCall("leave", "relay", {"action": "leave"}), _skip_approval=True)
         assert (await rpc("session_settings", {"session_id": session}))["relay_authority"] == "trusted_assignment"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leaving", ["owner", "participant"])
+async def test_shared_relay_wakes_keep_the_runtime_and_exact_session_authority(tmp_path, monkeypatch, leaving):
+    home, cwd = tmp_path / "home", tmp_path / "project"
+    cwd.mkdir()
+
+    def create_project():
+        registry = ProjectRegistry(home / "projects")
+        try:
+            return registry.create_project("test", "shared relay", cwd).project_id
+        finally:
+            registry._storage_lease.close()
+
+    project = await asyncio.to_thread(create_project)
+    relay = FakeRelay(lambda: (datetime.now(UTC) - datetime(2026, 1, 1, tzinfo=UTC)).total_seconds())
+    receiver = await exchange_enrollment(ORIGIN, "receiver", relay.issue_token(), transport=relay.transport)
+    sender = await exchange_enrollment(ORIGIN, "sender", relay.issue_token(), transport=relay.transport)
+    await asyncio.to_thread(save_credential, home, receiver)
+    monkeypatch.setattr("zeta.runtime.loop.relay.RelayBridge", partial(RelayBridge, transport=relay.transport))
+    backend = FakeBackend([ScriptedTurn([TextContent("checked the inbox")]) for _ in range(2)])
+    features = ("session_cwd", "session_host_commands")
+    session_params = {"cwd": str(cwd), "host_commands": _host_binding("test-only")}
+    async with shared(home, backend=backend, owner_extra=features, session_params=session_params) as (
+        server, owner, owner_peer, participant, peer, sid, connect,
+    ):
+        params = {"session_id": sid}
+        controllers = server.controllers
+        record = controllers.session_of(owner_peer)
+        runtime, control = record.runtime, record.control
+        loop, metadata = runtime.loop, runtime.opened.metadata
+        binding = control._active_host_commands
+        assert binding is not None
+        joined = await loop.tool_registry.execute(
+            ToolCall("join", "relay", {"action": "join", "name": "runner"}), _skip_approval=True,
+        )
+        address = joined["structuredContent"]["address"]
+        bridge = loop._relay_bridge
+        leave = Mock(wraps=bridge.leave)
+        # test-contract: seam detect relay leave before it can race the queued import.
+        monkeypatch.setattr(bridge, "leave", leave)
+        assert (await owner.request(3, "slash_run", params | {"text": "/relay-authority on"}))["result"] == {
+            "kind": "output", "text": "relay authority: trusted_assignment",
+        }
+        other, _, _ = await connect(extra=(*FEATURES, "session_cwd"))
+        sibling = (await other.request(2, "new_session", {"cwd": str(cwd)}))["result"]["session"]["session_id"]
+        assert (await other.request(3, "session_settings", {"session_id": sibling}))["result"][
+            "relay_authority"
+        ] == "information"
+
+        def unchanged():
+            assert controllers.resident(sid) is record
+            assert record.runtime is runtime and record.control is control
+            assert runtime.loop is loop and runtime.opened.metadata is metadata
+            assert control._active_host_commands is binding
+            assert loop._relay_bridge is bridge
+            assert metadata.relay_address == address and metadata.relay_authority == "trusted_assignment"
+
+        method = "session_history_and_subscribe"
+        owner_stream = (await owner.request(4, method, params))["result"]["replay"]["stream_id"]
+        # test-contract: seam compare connection fields to catch copying the session grant onto the transport.
+        connection_fields = set(vars(peer))
+        first_id, second_id = "1" * 32, "2" * 32
+        entered, release = asyncio.Event(), asyncio.Event()
+        read_history = server.connections.read_replay_history
+
+        async def hold_history(connection, *args):
+            if connection is peer:
+                entered.set()
+                await await_or_fail(release.wait(), what="release shared relay history snapshot")
+            return await read_history(connection, *args)
+
+        # test-contract: seam an authenticated relay import races the pending history/live frontier.
+        monkeypatch.setattr(server.connections, "read_replay_history", hold_history)
+        async with RelayClient(sender, transport=relay.transport) as remote:
+            source = await remote.join(project, "d" * 32, "sender")
+            await participant.send(2, JOIN, params)
+            try:
+                await await_or_fail(entered.wait(), what="pending participant replay")
+                await remote.send(source, first_id, address, "question", "first", "check the inbox")
+                first = await owner.event("turn_start", {"stream_id": owner_stream})
+                await owner.event("agent_end", {"stream_id": owner_stream})
+            finally:
+                release.set()
+            joined = (await participant.response(2))["result"]
+            assert joined["interaction"]["session_id"] == sid
+            [row] = [row for row in joined["messages"] if row.get("event") == "turn_start"]
+            assert row["data"] == first["data"]
+            assert set(vars(peer)) == connection_fields, "join copied session state onto the physical connection"
+            assert (await participant.request(3, "session_settings", params))["error"]["code"] == -32003
+            unchanged()
+
+            inbox = ProjectInbox(server.manager.project_registry, sessions_root=home / "sessions")
+            claimed = await asyncio.to_thread(inbox.claim, project, first_id, sid)
+            assert claimed["authority"] == "trusted_assignment"
+            await asyncio.to_thread(inbox.done, project, first_id, sid, "read")
+            relay.pause_streams()
+            try:
+                await remote.send(source, second_id, address, "question", "second", "check again")
+                gone, gone_peer, survivor, stream = (
+                    (owner, owner_peer, participant, joined["replay"]["stream_id"]) if leaving == "owner"
+                    else (participant, peer, owner, owner_stream)
+                )
+                await gone.close()
+                await _until(lambda: not controllers.is_controller(gone_peer), "departing controller released")
+                assert not leave.called, "departing transport called relay leave on a resident runtime"
+                unchanged()
+            finally:
+                relay.resume_streams()
+            second = await survivor.event("turn_start", {"stream_id": stream})
+            # The frontier can leave the first wake's live-only terminal in the buffer.
+            while (await survivor.event("agent_end", {"stream_id": stream}))["seq"] < second["seq"]:
+                pass
+            unchanged()
+
+        for frame, message_id in ((first, first_id), (second, second_id)):
+            [cause] = frame["data"]["cause"]
+            assert cause["kind"] == "project_inbox"
+            assert [message["message_id"] for message in cause["messages"]] == [message_id]
+        replayed = (await other.request(4, method, params))["result"]
+        history = [row["data"] for row in replayed["messages"] if row.get("event") == "turn_start"]
+        assert history == [first["data"], second["data"]]
+        settings = await other.request(5, "session_settings", {"session_id": sibling})
+        assert settings["result"]["relay_authority"] == "information"
+        assert (await other.request(6, "session_settings", params))["error"]["code"] == -32003
+        assert len(backend.calls) == 2

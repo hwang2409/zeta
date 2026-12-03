@@ -36,7 +36,7 @@ JOIN = "session_interaction_join"
 
 
 @asynccontextmanager
-async def shared(home, *, transport="unix", backend=None, owner_extra=("approval_reconnect",)):
+async def shared(home, *, transport="unix", backend=None, owner_extra=("approval_reconnect",), session_params=None):
     server = replay_server(home, transport, lambda *args: (backend or FakeBackend([]), "offline"))
     clients = []
 
@@ -49,7 +49,7 @@ async def shared(home, *, transport="unix", backend=None, owner_extra=("approval
     try:
         await server.start()
         owner, owner_peer, _ = await connect(extra=(*FEATURES, *owner_extra))
-        created = await owner.request(2, "new_session", {})
+        created = await owner.request(2, "new_session", session_params or {})
         sid = created["result"]["session"]["session_id"]
         participant, peer, _ = await connect(extra=FEATURES)
         yield server, owner, owner_peer, participant, peer, sid, connect
@@ -63,36 +63,57 @@ async def shared(home, *, transport="unix", backend=None, owner_extra=("approval
 @pytest.mark.parametrize("transport", ["unix", "websocket"])
 async def test_exact_join_and_read_only_negotiation(tmp_path, transport):
     async with shared(tmp_path, transport=transport) as (server, owner, _, client, peer, sid, connect):
-        for options in (
-            {"extra": (FEATURE,)},
-            {"extra": FEATURES, "replay": False},
+        minimum = ("session_replay_seq", FEATURE, "multi_controller")
+        for replay, requested, expected in (
+            (True, (FEATURE,), {"session_replay_seq", "serve_observers"}),
+            (False, (FEATURE, "multi_controller"), {"multi_controller", "serve_observers"}),
+            (True, (FEATURE, "multi_controller"), {*minimum, "serve_observers"}),
         ):
-            candidate, _, hello = await connect(observer=True, **options)
-            assert FEATURE not in hello["capabilities"].get("features", [])
+            observer, _, hello = await connect(observer=True, replay=replay, extra=requested)
+            assert hello["protocol_version"] == "1.1"
+            assert set(hello["capabilities"]["features"]) == expected
             assert JOIN not in hello["capabilities"]["requests"]
-            await candidate.close()
-        observer, _, hello = await connect(observer=True, extra=FEATURES)
-        assert FEATURE in hello["capabilities"]["features"]
-        assert JOIN not in hello["capabilities"]["requests"]
-        assert (await observer.request(2, JOIN, {"session_id": sid}))["error"]["code"] == -32008
+            error = (await observer.request(2, JOIN, {"session_id": sid}))["error"]
+            assert error == {
+                "code": -32008, "message": "method is unavailable to read-only observers",
+                "data": {"method": JOIN, "code": "observer_read_only", "reason": "observer_read_only"},
+            }
+            await observer.close()
         unnegotiated, _, _ = await connect(extra=("multi_controller",))
-        refused_join = await unnegotiated.request(2, JOIN, {"session_id": sid})
-        assert refused_join["error"]["code"] == ErrorDescriptor.METHOD_NOT_FOUND.code
-        assert (await owner.request(3, JOIN, {"session_id": sid}))["error"]["code"] == -32004
-        for params in ({"session_id": sid[:8]}, {"session_id": "unknown"}, {"session_id": None},
-                       {"session_id": sid, "before": 0}, {}):
-            assert (await client.request(3, JOIN, params))["error"]["code"] == -32602
+        assert (await unnegotiated.request(2, JOIN, {"session_id": sid}))["error"] == {
+            "code": -32601, "message": f"{JOIN} requires the negotiated {FEATURE} feature",
+        }
+        probe, _, hello = await connect(extra=(FEATURE, "multi_controller"), protocol_version="1.2")
+        assert hello["protocol_version"] == "1.2"
+        assert hello["capabilities"]["features"] == list(minimum)
+        assert JOIN in hello["capabilities"]["requests"]
+        await probe.close()
+        assert (await owner.request(3, JOIN, {"session_id": sid}))["error"] == {
+            "code": -32004, "message": "interaction join requires a sessionless controller",
+        }
+        for params, response in (
+            ({"session_id": sid[:8]}, {"message": "unknown exact resident session id"}),
+            ({"session_id": "unknown"}, {"message": "unknown exact resident session id"}),
+            ({"session_id": None}, {"message": f"{JOIN} requires an exact session_id"}),
+            ({"session_id": sid, "before": 0}, {"message": "invalid params", "data": {"code": "invalid_params"}}),
+            ({}, {"message": "invalid params", "data": {"code": "invalid_params"}}),
+        ):
+            assert (await client.request(3, JOIN, params))["error"] == {"code": -32602, **response}
         ordinary = (await client.request(4, "session_history_and_subscribe", {"session_id": sid}))["result"]
         assert "interaction" not in ordinary
         assert server.controllers.interaction_use(peer) is None
         joined = (await client.request(5, JOIN, {"session_id": sid}))["result"]
-        assert joined["interaction"] == {"session_id": sid, "role": "participant"}
+        assert joined.pop("interaction") == {"session_id": sid, "role": "participant"}
+        assert set(joined["replay"]) == {"stream_id", "history_seq"}
+        assert joined["replay"]["history_seq"] == 0
         assert joined["replay"]["stream_id"] != ordinary["replay"]["stream_id"]
-        owner_swap = await owner.request(4, "new_session", {})
-        assert owner_swap["error"]["data"]["reason"] == "session_interaction_active"
+        assert joined.keys() == ordinary.keys()
+        assert joined["messages"] == ordinary["messages"]
+        busy = {"code": -32004, "message": "session interaction is active",
+                "data": {"reason": "session_interaction_active"}}
+        assert (await owner.request(4, "new_session", {}))["error"] == busy
         for method, params in [("new_session", {}), ("resume", {"session_id": sid})]:
-            error = (await client.request(6, method, params))["error"]
-            assert (error["code"], error["data"]["reason"]) == (-32004, "session_interaction_active")
+            assert (await client.request(6, method, params))["error"] == busy
         settings = {"session_id": sid, "model": "offline", "approval_mode": "deny"}
         refused = await client.request(7, "set_settings", settings)
         assert refused["error"]["code"] == -32003, "a participant cannot configure its resident session"
@@ -105,7 +126,7 @@ async def test_exact_join_and_read_only_negotiation(tmp_path, transport):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("exit_kind", ["eviction", "scope", "join_overflow", "write", "drain", "clear", "release", "live_admission", "pending_scope"])
+@pytest.mark.parametrize("exit_kind", ["eviction", "scope", "join_overflow", "write", "drain", "clear", "release", "live_admission", "pending_scope", "pending_close"])
 async def test_terminal_replay_exit_revokes_authority_and_releases_last_presence(tmp_path, monkeypatch, exit_kind):
     async with shared(tmp_path) as (server, _, owner_peer, client, peer, sid, _connect):
         connections = server.connections
@@ -114,7 +135,7 @@ async def test_terminal_replay_exit_revokes_authority_and_releases_last_presence
         record = controllers.session_of(owner_peer)
         release = Mock(wraps=record.control.begin_controller_release)
         monkeypatch.setattr(record.control, "begin_controller_release", release)
-        pending = exit_kind in {"join_overflow", "pending_scope"}
+        pending = exit_kind in {"join_overflow", "pending_scope", "pending_close"}
         if pending:
             use, selection = controllers.begin_interaction_join(peer, sid)
             use.release()
@@ -123,7 +144,9 @@ async def test_terminal_replay_exit_revokes_authority_and_releases_last_presence
         await owner_peer.close()
         if not pending:
             newcomer, _, _ = await _connect(extra=FEATURES)
-            assert (await newcomer.request(2, JOIN, {"session_id": sid}))["error"]["code"] == -32003
+            assert (await newcomer.request(2, JOIN, {"session_id": sid}))["error"] == {
+                "code": -32003, "message": "session is not live with a resident owner",
+            }
         # test-contract: seam owner loss does not release a record that still has a participant.
         release.assert_not_called()
         with controllers.interaction_use(peer) as use:
@@ -143,7 +166,11 @@ async def test_terminal_replay_exit_revokes_authority_and_releases_last_presence
         elif exit_kind == "clear":
             connections.clear_replay_scopes()
         elif exit_kind == "release":
-            connections.release(peer)
+            await peer.close()
+        elif exit_kind == "pending_close":
+            await peer.close()
+            assert not connections.replay.is_pending(peer), "connection close left a pending interaction join"
+            assert not controllers.is_controller(peer)
         elif exit_kind == "live_admission":
             # test-contract: seam inject live output admission failure.
             monkeypatch.setattr(connections, "_admit", lambda *args: False)
@@ -563,3 +590,43 @@ async def test_ownerless_exact_resume_keeps_the_resident_pair(tmp_path):
         reply = await returning.request(2, "resume", {"session_id": sid})
         assert "result" in reply, f"exact resume must reclaim the ownerless resident: {reply}"
         assert server.controllers.session_of(peer) is record
+
+
+@pytest.mark.asyncio
+async def test_slow_participant_does_not_interrupt_owner_or_healthy_participant(tmp_path, monkeypatch):
+    backend = FakeBackend([ScriptedTurn([TextContent("done")]) for _ in range(2)])
+    async with shared(tmp_path, backend=backend) as (server, owner, _, slow, peer, sid, connect):
+        params = {"session_id": sid}
+        healthy, _, _ = await connect(extra=FEATURES)
+        stream = (await healthy.request(2, JOIN, params))["result"]["replay"]["stream_id"]
+        assert "result" in await slow.request(2, JOIN, params)
+        connections = server.connections
+        # test-contract: seam identify the stalled writer without restricting the healthy routes.
+
+        output = connections._connections[peer].output
+        original_write, fits = peer._write_physical, connections._fits
+        blocked, release = asyncio.Event(), asyncio.Event()
+
+        async def write(frame):
+            blocked.set()
+            await await_or_fail(release.wait(), what="unblock slow participant wire")
+            return await original_write(frame)
+
+        # test-contract: seam hold one physical writer and reduce only its retained-frame budget.
+        monkeypatch.setattr(peer, "_write_physical", write)
+        def fits_slow(out, size, frames=1):
+            return (out is not output or out.retained_frames + frames <= 2) and fits(out, size, frames)
+
+        # test-contract: seam retain real admission with a smaller budget for this peer.
+        monkeypatch.setattr(connections, "_fits", fits_slow)
+        try:
+            assert (await owner.request(3, "send", {"text": "owner sends"}))["result"]["accepted"]
+            await await_or_fail(blocked.wait(), what="slow subscriber's writer stalls")
+            await healthy.event("turn_end", {"stream_id": stream})
+            assert server.controllers.interaction_use(peer) is None
+            assert (await healthy.request(3, "send", {"text": "healthy subscriber still sends"}))["result"]["accepted"]
+            await healthy.event("turn_end", {"stream_id": stream})
+            await owner.event("turn_end")
+            assert len(backend.calls) == 2
+        finally:
+            release.set()
