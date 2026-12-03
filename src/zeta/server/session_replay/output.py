@@ -4,12 +4,14 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from .. import event_contract
-from ..handlers import lifecycle, validation
+from ..handlers import validation
 from ..handlers.history import replay_history
 from ..protocol import (
     EVENT_ACCESS,
@@ -24,6 +26,9 @@ from . import (
     DROP,
     EVICT,
     DeferredFrame,
+    DeferredOutput,
+    PendingReplayJoin,
+    ReplayEnd,
     ReplayScopeId,
     _Subscription,
     history_features,
@@ -62,6 +67,7 @@ class ReplayOutput:
         scope: ReplayScopeId | None = None,
         legacy_observers: bool = False,
         feature_fields: event_contract.FeatureFields | None = None,
+        released: bool = False,
     ) -> None:
         replay_allowed = EVENT_ACCESS.get(event, Access.READ) is Access.READ
         if not replay_allowed and not legacy_observers:
@@ -74,6 +80,7 @@ class ReplayOutput:
             shaped = self._fields_for_connection(state, event, fields, feature_fields=feature_fields)
             if self.replay.scope_for(connection) is not None and self._publish_replay(
                 state, event, session_id, shaped, covers, scope=scope, replay_row=replay_row,
+                released=released,
             ):
                 continue
             if legacy_observers and state.role == "observer" and state.output is not None:
@@ -115,7 +122,7 @@ class ReplayOutput:
         if isinstance(source, rows.PublishFirst) and facts.seq is not None:
             return self._defer_replay(
                 scope, DeferredFrame(
-                    event, session_id, dict(fields), required_feature, facts,
+                    event, session_id, dict(fields), required_feature,
                     source.key(facts), FrameCodec().serialized_size(fields),
                 )
             )
@@ -124,29 +131,30 @@ class ReplayOutput:
         return rows.covers(event, source, store, fields, facts)
 
     def _defer_replay(self, scope: ReplayScopeId, frame: DeferredFrame) -> DeferredFrame:
-        """Hold one charged record per publish-first event; non-replay output is not held."""
         for old in self.replay.deferred(scope):
-            # supersede: the release check just ran and found no row for it
-            if old.event is frame.event and self.replay.take_deferred(scope, old):
-                self._admit_deferred(old, None)
-        while (victim := self.replay.reserve(scope, frame.size)) is not None:
-            self.invalidate_replay_scope(victim, "evicted")
-            if victim == scope:
-                # its row still installs: hold it uncharged, like the scope's kept records
-                frame.charged = False
-                break
+            if isinstance(old, DeferredFrame) and old.event is frame.event:
+                # Its row will not install, but its live copy still has its original place.
+                old.key = None
+        self.release_deferred_replay(scope.value)
+        frame.charged = self._reserve_deferred(scope, frame.size)
         self.replay.defer(scope, frame)
         return frame
+
+    def _reserve_deferred(self, scope: ReplayScopeId, size: int) -> bool:
+        while (victim := self.replay.reserve(scope, size)) is not None:
+            self.invalidate_replay_scope(victim, "evicted")
+            if victim == scope:
+                return False
+        return True
 
     def close_deferred_replay_when_done(
         self, session_id: str, task: asyncio.Task[Any]
     ) -> None:
-        """Close the records held when a turn task starts once that task ends.
-
-        A task canceled before its first step runs no pump end, so its echo would
-        wait for a later row and could match another send's row.
-        """
-        held = self.replay.deferred(ReplayScopeId.top(session_id))
+        """A task canceled before its first step runs no pump end."""
+        held = frozenset(
+            frame for frame in self.replay.deferred(ReplayScopeId.top(session_id))
+            if isinstance(frame, DeferredFrame)
+        )
         if held:
             task.add_done_callback(
                 lambda _: self.release_deferred_replay(session_id, close=True, only=held)
@@ -157,46 +165,49 @@ class ReplayOutput:
         session_id: str,
         *,
         close: bool = False,
-        only: tuple[DeferredFrame, ...] | None = None,
+        only: frozenset[DeferredFrame] | None = None,
     ) -> None:
-        """Admit deferred copies whose rows installed, before any later frame.
-
-        With close (a turn's end), a record with no row is admitted live-only:
-        its row will never install, so it is provisional across a stream end.
-        With only, consider just those records.
-        """
+        """Drain the ready prefix in publication order, not row-install order."""
         scope = ReplayScopeId.top(session_id)
-        records = self.replay.deferred(scope)
-        if only is not None:
-            records = tuple(r for r in records if any(r is h for h in only))
-        if not records:
+        record = self.replay.first_deferred(scope)
+        if record is None:
             return
         store = self._replay_store(scope)
-        ready: list[tuple[int | None, DeferredFrame]] = []
-        for record in records:
-            seq = None if store is None else store.recent_row_seq(record.key)
-            if seq is None and store is not None and record.key.seq + 1 < store.recent_row_floor():
-                # more rows than the lookup window since the mark: fail closed
-                for held in records:
-                    self.replay.take_deferred(scope, held)
-                self.invalidate_replay_scope(scope, "evicted")
-                return
-            if seq is not None or close:
-                ready.append((seq, record))
-        # rows go out in install order; live-only copies after them
-        for seq, record in sorted(ready, key=lambda item: (item[0] is None, item[0] or 0)):
-            if self.replay.take_deferred(scope, record):
-                self._admit_deferred(record, seq)
+        while record is not None:
+            if isinstance(record, DeferredFrame):
+                seq = None
+                if record.key is not None:
+                    seq = None if store is None else store.recent_row_seq(record.key)
+                    if seq is None and store is not None and record.key.seq + 1 < store.recent_row_floor():
+                        # The lookup window passed this mark: do not guess at coverage.
+                        for held in self.replay.deferred(scope):
+                            self.replay.take_deferred(scope, held)
+                        self.invalidate_replay_scope(scope, "evicted")
+                        return
+                    if seq is None and not (close and (only is None or record in only)):
+                        return
+                self.replay.take_deferred(scope, record)
+                self._admit_deferred(record, scope, seq)
+            else:
+                self.replay.take_deferred(scope, record)
+                state = self._connections.get(record.connection)
+                if state is not None:
+                    self._publish_replay(
+                        state, record.event, record.session_id, record.fields, record.covers,
+                        scope=scope, receipt=record.receipt, released=True,
+                    )
+            record = self.replay.first_deferred(scope)
 
-    def _admit_deferred(self, record: DeferredFrame, covers: rows.Covers) -> None:
-        """Send one deferred copy to every replay stream of its scope."""
+    def _admit_deferred(self, record: DeferredFrame, scope: ReplayScopeId, covers: rows.Covers) -> None:
+        """Send a publish-first copy even to streams that joined while its row was held."""
         fields = record.fields
         if record.event is EventDescriptor.USER_MESSAGE and fields.get("attachments") and isinstance(covers, int):
-            store = self._replay_store(ReplayScopeId.top(record.session_id))
+            store = self._replay_store(scope)
             if store is not None:
                 fields = {**fields, "_attachment_row_id": store.row_id_at(covers)}
         self._publish_replay_subscribers(
             record.event, record.session_id, record.required_feature, fields, covers,
+            scope=scope, released=True,
         )
 
     def _replay_store(self, scope: ReplayScopeId) -> Any:
@@ -210,9 +221,10 @@ class ReplayOutput:
                     return runtime.opened.store
         return None
 
-    async def begin_replay_join(
-        self, connection: Any, scope: ReplayScopeId, controller: SessionUse
-    ) -> None:
+    def begin_replay_join(
+        self, connection: Any, scope: ReplayScopeId, controller: SessionUse,
+        *, interaction_generation: int | None = None,
+    ) -> PendingReplayJoin:
         """Begin a join on ``controller``, the use the request selected; the
         stream keeps its record, not the use."""
         if self.frozen:
@@ -221,33 +233,40 @@ class ReplayOutput:
             store = self.child_runs.live_store(scope.value)
         else:
             store = validation.active(controller.runtime, {"session_id": scope.value})
-        self.invalidate_replay_connection(connection, reason="rejoined")
         if connection.role == "observer" and connection.server.controllers.controller_mode == "multi":
             self.require_observer_room(controller.runtime.session_id)
-        pending = self.replay.begin_join(
+        return self.replay.begin_join(
             connection,
             scope,
             None if store is None else store.reset_generation(),
             {},
             controller.record,
+            interaction_generation,
         )
-        pending.status = await lifecycle.live_status_baseline(
-            connection, controller
-        )
+
+    @contextmanager
+    def guard_replay_join(self, pending: PendingReplayJoin) -> Iterator[None]:
+        try:
+            yield
+        except BaseException:
+            if self.replay.is_current_join(pending):
+                self.invalidate_replay_connection(pending.connection, reason="rejoined")
+            raise
 
     def finish_replay_join(
         self,
-        connection: Any,
+        pending: PendingReplayJoin,
         history: dict[str, object],
         frontier_seq: int,
         frontier_row_id: str | None,
     ) -> dict[str, object]:
-        scope = self.replay.scope_for(connection)
-        if scope is not None and not self._frontier_holds(connection, scope):
+        if not self.replay.is_current_join(pending):
+            raise ProtocolError(ErrorDescriptor.STALE_EVENT_SEQUENCE, "replay continuity was invalidated")
+        connection, scope = pending.connection, pending.scope
+        if not self._frontier_holds(connection, scope):
             self.replay.mark_pending_stale(connection)
         elif (
-            scope is not None
-            and scope.kind == "top"
+            scope.kind == "top"
             and "in_flight_replay" in self._connections[connection].features
         ):
             self._hold_in_flight(connection, scope)
@@ -328,17 +347,25 @@ class ReplayOutput:
             return
         ended = self.replay.connection_closed(connection)
         self._discard_connection_replay(connection)
-        if ended is not None and reason is not None:
-            self._send_stream_ended(connection, ended, reason)
+        if ended is not None:
+            self._finish_replay_end(ended, reason)
 
-    def invalidate_replay_scope(self, scope: ReplayScopeId, reason: str) -> None:
+    def invalidate_replay_scope(self, scope: ReplayScopeId, reason: str | None) -> None:
         # a replaced session renumbers rows, so its held records' marks are void
         ended = self.replay.invalidate_scope(
-            scope, keep_deferred=reason != "session_replaced"
+            scope, keep_deferred=reason not in (None, "session_replaced")
         )
         self._discard_replay_scope(scope)
-        for connection, subscription in ended:
-            self._send_stream_ended(connection, subscription, reason)
+        for end in ended:
+            self._finish_replay_end(end, reason)
+
+    def _finish_replay_end(self, end: ReplayEnd, reason: str | None) -> None:
+        if end.interaction_generation is not None:
+            end.connection.server.controllers.complete_interaction_generation(
+                end.connection, end.interaction_generation
+            )
+        if end.subscription is not None and reason is not None:
+            self._send_stream_ended(end.connection, end.subscription, reason)
 
     def _send_stream_ended(
         self, connection: Any, ended: _Subscription, reason: str
@@ -355,7 +382,7 @@ class ReplayOutput:
 
     def clear_replay_scopes(self) -> None:
         for scope in self.replay.scopes():
-            self.replay.invalidate_scope(scope, keep_deferred=False)
+            self.invalidate_replay_scope(scope, None)
 
     def replay_session_replaced(self) -> None:
         for scope in self.replay.scopes():
@@ -421,6 +448,7 @@ class ReplayOutput:
         scope: ReplayScopeId | None = None,
         replay_row: rows.RowFacts | None = None,
         receipt: tuple[str, str] | None = None,
+        released: bool = False,
     ) -> bool:
         """Admit one frame to a replay stream; False when the caller sends it plainly."""
         if "session_replay_seq" not in state.features or session_id is None:
@@ -463,6 +491,12 @@ class ReplayOutput:
         frame = connection.codec.notification(event, session_id, **position, **fields)
         if frame is None:
             return False
+        if not released and self.replay.first_deferred(scope) is not None:
+            if self._reserve_deferred(scope, len(frame)):
+                self.replay.defer(scope, DeferredOutput(
+                    connection, event, session_id, fields, covers, len(frame), receipt,
+                ))
+            return True
         while (victim := self.replay.reserve(scope, len(frame))) is not None:
             self.invalidate_replay_scope(victim, "evicted")
             prepared = self.replay.prepare(connection, scope, covers)

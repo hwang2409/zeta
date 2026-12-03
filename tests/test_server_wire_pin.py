@@ -124,3 +124,28 @@ async def test_real_unix_wire_pin_allows_only_w4_deltas(tmp_path: Path) -> None:
                 assert actual == _w4_delta(pin["response"], pin["method"])
         finally:
             await contract.close()
+
+
+@pytest.mark.asyncio
+async def test_interaction_requires_controller_credential_on_websocket(tmp_path: Path) -> None:
+    contract = await ServeContract.start(tmp_path, "websocket")
+    try:
+        features = ["multi_controller", "session_replay_seq", "shared_session_interaction"]
+        observer = await contract.connect("observer")
+        assert await observer.request_raw("hello", "hello", {
+            "protocol_version": "1.1", "features": features, "role": "controller",
+        }) == (
+            '{"jsonrpc":"2.0","id":"hello","error":{"code":-32602,'
+            '"message":"credential permits observer role only"}}'
+        )
+        legacy = await contract.connect()
+        result = await legacy.request("hello", "hello", {"protocol_version": "1.0", "features": features})
+        assert result["result"]["protocol_version"] == "1.0"
+        assert "features" not in result["result"]["capabilities"]
+        assert "session_interaction_join" not in result["result"]["capabilities"]["requests"]
+        assert await legacy.request_raw("join", "session_interaction_join", {"session_id": "unknown"}) == (
+            '{"jsonrpc":"2.0","id":"join","error":{"code":-32601,'
+            '"message":"session_interaction_join requires protocol 1.1"}}'
+        )
+    finally:
+        await contract.close()

@@ -1125,7 +1125,7 @@ async def test_background_task_owner_state_table(
                 for notice in resumed_notices
             )
             flow = pending_delivery_module.StepDeliveryFlow(resumed_store)
-            await flow.prepare_request("terminal_fallback", [], None)
+            await flow.prepare_request("terminal_fallback", [])
             await flow.acknowledge_active()
             for receipt in receipts:
                 resumed_store.append_compaction_marker(
@@ -1262,7 +1262,7 @@ async def test_background_task_owner_state_table(
             assert len(store.agent_notifications(pending_only=False)) == 1
             if row == "duplicate-input":
                 return
-            await flow.prepare_request("terminal_fallback", [], None)
+            await flow.prepare_request("terminal_fallback", [])
             await flow.acknowledge_active()
             receipt = store.agent_notifications(pending_only=False)[0]
             store.append_compaction_marker(
@@ -1752,7 +1752,7 @@ async def test_tui_presented_notification_remains_available_to_notification_wake
 
     flow = pending_delivery_module.StepDeliveryFlow(store)
     flow.initialize_resident_edges()
-    prepared = await flow.prepare_request("idle_start", [], None)
+    prepared = await flow.prepare_request("idle_start", [])
     message = prepared.messages[-1]
 
     assert message.metadata["notifications"] == [
@@ -1782,7 +1782,7 @@ async def test_legacy_notification_without_kind_is_agent_completion_in_wake_payl
 
     flow = pending_delivery_module.StepDeliveryFlow(store)
     flow.initialize_resident_edges()
-    prepared = await flow.prepare_request("idle_start", [], None)
+    prepared = await flow.prepare_request("idle_start", [])
     message = prepared.messages[-1]
 
     assert message.metadata["notifications"][0]["kind"] == "agent_completion"

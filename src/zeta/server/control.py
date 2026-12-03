@@ -90,6 +90,8 @@ class ServeControl:
         # this control's unfinished reply; a join reads the attached control's
         self.in_flight = InFlightReply()
         self.foreground_event_publisher = foreground_event_publisher
+        self._turn_generation = 0
+        self._abort_claim: tuple[int, asyncio.Task[dict[str, object]]] | None = None
         self._turn_task: asyncio.Task[None] | None = None
         # The scheduled notification turn; a send may preempt it before it starts.
         self._notification_task: asyncio.Task[None] | None = None
@@ -160,6 +162,8 @@ class ServeControl:
             loop.cancel_scheduled_notification_turn()
             if notification_task is not None and not notification_task.done():
                 notification_task.cancel()
+        self._turn_generation += 1
+        self._abort_claim = None
         self._turn_task = asyncio.create_task(
             self._run_turn(
                 text,
@@ -328,11 +332,11 @@ class ServeControl:
             )
 
     @contextmanager
-    def reserve_session_swap(self) -> Iterator[None]:
-        if self.state_change_busy() or (
+    def reserve_session_swap(self, *, check_busy: bool = True) -> Iterator[None]:
+        if check_busy and (self.state_change_busy() or (
             self._turn_handoff_task is not None
             and not self._turn_handoff_task.done()
-        ):
+        )):
             raise ProtocolError(
                 ErrorDescriptor.OPERATION_BUSY, "a turn is already running"
             )
@@ -547,10 +551,13 @@ class ServeControl:
         async def disconnect() -> None:
             if clear_task is not None:
                 await asyncio.shield(clear_task)
-            await self._terminate_pending_approvals(suppress_write_errors=True)
-            await self._disconnect_turn()
+            await self._disconnect_controller_work()
 
         return disconnect()
+
+    async def _disconnect_controller_work(self) -> None:
+        await self._terminate_pending_approvals(suppress_write_errors=True)
+        await self._disconnect_turn()
 
     def _grace_protected(
         self, wake: asyncio.Task[None] | None = None
@@ -626,7 +633,13 @@ class ServeControl:
             await asyncio.gather(task, return_exceptions=True)
             self._grace_task = None
         self._end_grace_deadline()
-        await self.controller_released()
+        release = self._controller_release_task
+        if (not self._controller_attached and release is not None and release.done()
+                and not release.cancelled() and release.exception() is None):
+            # Grace or a later background wake can still have work to terminate.
+            await self._disconnect_controller_work()
+        else:
+            await self.controller_released()
         await self._finish_turn_handoff()
 
     async def _finish_turn_handoff(self) -> None:
@@ -730,6 +743,8 @@ class ServeControl:
             host_commands = self._active_host_commands
             if self.runtime.state is not None:
                 self.runtime.state.tool_started()
+            self._turn_generation += 1
+            self._abort_claim = None
             self._turn_task = asyncio.create_task(
                 self._resume_tool(core_key, host_commands, turn_id=uuid.uuid4().hex)
             )
@@ -779,7 +794,23 @@ class ServeControl:
         )
 
     async def abort(
-        self, scope: abort_scope.AbortScope = "session"
+        self, scope: abort_scope.AbortScope = "session", *, use: SessionUse | None = None
+    ) -> dict[str, object]:
+        generation = self._turn_generation
+        claim = self._abort_claim
+        if claim is not None and claim[0] == generation:
+            return await asyncio.shield(claim[1])
+        turn_task = self._turn_task
+        if turn_task is None or turn_task.done():
+            return {"aborted": False}
+        completion = asyncio.create_task(self._abort_turn(turn_task, scope))
+        self._abort_claim = (generation, completion)
+        if use is not None:
+            use.transfer_to(completion)
+        return await asyncio.shield(completion)
+
+    async def _abort_turn(
+        self, turn_task: asyncio.Task[None], scope: abort_scope.AbortScope
     ) -> dict[str, object]:
         session_id = self.runtime.session_id
         outcome = (
@@ -787,8 +818,6 @@ class ServeControl:
             if scope == "foreground"
             else TurnOutcome.SESSION_CANCELED
         )
-        turn_task = self._turn_task
-
         def mark_canceled() -> None:
             if turn_task is not None and not turn_task.done():
                 self._turn_cancel_outcome = outcome
@@ -921,6 +950,8 @@ class ServeControl:
         ) or not loop.schedule_notification_turn():
             return
         self._notification_turn_started = False
+        self._turn_generation += 1
+        self._abort_claim = None
         self._turn_task = self._notification_task = asyncio.create_task(
             self._run_notification_turn(
                 session_id, host_commands, turn_id=uuid.uuid4().hex

@@ -161,19 +161,29 @@ class _AppendClientDeliveryCommand(_StoreMutationCommand):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _DeliverClientSteeringCommand(_StoreMutationCommand):
-    batch: Any
+    claim: Any
+    require_active: Callable[[], None]
+    consume: Callable[[], None]
 
     def apply(self, store: Any) -> None:
-        store._deliver_client_steering(self.batch)
+        store._deliver_client_steering(self.claim, self.require_active)
+
+    def after_persisted(self) -> None:
+        self.consume()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _DropClientSteeringCommand(_StoreMutationCommand):
     queued: tuple[Any, ...]
     reason: Any
+    consume: Callable[[], None]
 
     def apply(self, store: Any) -> Any:
-        return store._drop_client_steering(self.queued, self.reason)
+        with store._append_lock():
+            return store._drop_client_steering_unlocked(self.queued, self.reason)
+
+    def after_persisted(self) -> None:
+        self.consume()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1114,32 +1124,37 @@ class AsyncDurableWritesMixin:
         self: ConversationStore, command: _StoreMutationCommand
     ) -> Any:
         async with self._async_write_lock:
-            command = replace(
-                command,
-                baseline_count=len(self._resident_rows.rows),
-                baseline_digest=self._entry_prefix_digest,
-                baseline_patch=_snapshot_patch_fields(self, command.patch_fields),
-            )
-            resident_generation = self.conversation_generation
-            try:
-                delta = await self._commit_async_unlocked(command, resident_generation)
-            except ConversationGenerationConflict:
-                if command.accept_external_generation:
-                    raise
-                if self.conversation_generation != resident_generation:
-                    command = replace(
-                        command,
-                        baseline_count=len(self._resident_rows.rows),
-                        baseline_digest=self._entry_prefix_digest,
-                        baseline_patch=_snapshot_patch_fields(
-                            self, command.patch_fields
-                        ),
-                    )
-                delta = await self._commit_async_unlocked(
-                    replace(command, accept_external_generation=True),
-                    self.conversation_generation,
+            return await self._commit_storage_command_unlocked(command)
+
+    async def _commit_storage_command_unlocked(
+        self: ConversationStore, command: _StoreMutationCommand
+    ) -> Any:
+        command = replace(
+            command,
+            baseline_count=len(self._resident_rows.rows),
+            baseline_digest=self._entry_prefix_digest,
+            baseline_patch=_snapshot_patch_fields(self, command.patch_fields),
+        )
+        resident_generation = self.conversation_generation
+        try:
+            delta = await self._commit_async_unlocked(command, resident_generation)
+        except ConversationGenerationConflict:
+            if command.accept_external_generation:
+                raise
+            if self.conversation_generation != resident_generation:
+                command = replace(
+                    command,
+                    baseline_count=len(self._resident_rows.rows),
+                    baseline_digest=self._entry_prefix_digest,
+                    baseline_patch=_snapshot_patch_fields(
+                        self, command.patch_fields
+                    ),
                 )
-            return delta.result
+            delta = await self._commit_async_unlocked(
+                replace(command, accept_external_generation=True),
+                self.conversation_generation,
+            )
+        return delta.result
 
     async def _refresh_off_loop(self: ConversationStore) -> None:
         await self._commit_storage_command(

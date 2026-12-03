@@ -1008,7 +1008,6 @@ class AgentLoop(
                         # a tool result can announce new tools; give that refresh its capped wait
                         await self._wait_for_pending_mcp_refreshes()
                         active_tools = self._active_tool_schemas()
-                        steering = self.store.pending_client_steering()
                         notification_context = system_message if notification_turn else None
                         self._set_pre_dispatch_step("admitting request")
                         if owner is not None:
@@ -1017,7 +1016,7 @@ class AgentLoop(
                             "request admission", "admitting request",
                             partial(
                                 step_delivery.prepare_request,
-                                "after_tools", context_messages, steering, active_tools,
+                                "after_tools" if new_request else "retry", context_messages, active_tools,
                                 notification_context=notification_context,
                             ),
                         )
@@ -1026,7 +1025,6 @@ class AgentLoop(
                         )
                         self._delivery_wake_pending = False
                         context_messages = list(prepared_delivery.messages)
-                        steering = prepared_delivery.steering
                         self._delivering_prompt_id = prepared_delivery.prompt_id
                         disposition = delivery_disposition(
                             step_delivery,
@@ -1091,8 +1089,7 @@ class AgentLoop(
                     has_active_delivery = prepared_delivery.has_active_delivery and not delivery_published
                     provider_stream = observed_completion(
                         completion,
-                        self.store,
-                        steering,
+                        step_delivery.publish_active_steering,
                     )
                     async for event in provider_stream:
                         if event.type in {

@@ -135,14 +135,18 @@ async def _serve(
     serve = Serve(server, transport, controller, observer, created["result"]["session"]["session_id"])
     assert server.connections is not None
     original = server.connections._replay_covers
+    deferred_facts: dict[DeferredFrame, rows.RowFacts] = {}
 
     def recorded(
         event: EventDescriptor, session_id: str | None, fields: dict[str, Any], replay_row: Any, *rest: Any
     ) -> Any:
         covers = original(event, session_id, fields, replay_row, *rest)
         # a publish-first frame is recorded when its deferred copy is admitted
-        if not isinstance(covers, DeferredFrame):
-            serve.published.append((event, dict(fields), replay_row or rows.RowFacts(), covers))
+        facts = replay_row or rows.RowFacts()
+        if isinstance(covers, DeferredFrame):
+            deferred_facts[covers] = facts
+        else:
+            serve.published.append((event, dict(fields), facts, covers))
         return covers
 
     publish_session = server.connections.publish_session
@@ -155,9 +159,9 @@ async def _serve(
 
     admit_deferred = server.connections._admit_deferred
 
-    def recorded_deferred(record: DeferredFrame, covers: Any) -> None:
-        serve.published.append((record.event, dict(record.fields), record.facts, covers))
-        admit_deferred(record, covers)
+    def recorded_deferred(record: DeferredFrame, scope: Any, covers: Any) -> None:
+        serve.published.append((record.event, dict(record.fields), deferred_facts.pop(record), covers))
+        admit_deferred(record, scope, covers)
 
     # test-contract: seam observe each publication's internal covers before the wire strips it
     server.connections._replay_covers = recorded  # type: ignore[method-assign]
