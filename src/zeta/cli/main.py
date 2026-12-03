@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     import httpx
 
     from ..accounts import AccountCredentials, AccountId, AccountStore
+    from ..accounts.static import StaticCredentials
     from ..oauth import OAuthTokens
 
 
@@ -311,17 +312,19 @@ def build_parser() -> argparse.ArgumentParser:
     bridge_parser.set_defaults(_hidden=True)
     bridge_parser.add_argument("bridge_action", choices=("list", "attach"))
     bridge_parser.add_argument("descriptor", nargs="?")
-    login_parser = commands.add_parser("login", help="log in to an OAuth provider")
+    login_parser = commands.add_parser("login", help="log in to a named provider account")
     login_parser.add_argument(
         "provider",
-        choices=("anthropic", "codex"),
+        choices=("anthropic", "codex", "openai"),
         nargs="?",
         default="anthropic",
     )
     login_parser.add_argument("--account")
     login_parser.add_argument("--replace", action="store_true")
+    login_parser.add_argument("--profile", help="OpenAI endpoint profile for login")
+    login_parser.add_argument("--paste", action="store_true", help="import an API key without echo")
     accounts_parser = commands.add_parser(
-        "accounts", help="manage subscription accounts"
+        "accounts", help="manage named provider accounts"
     )
     accounts_parser.add_argument(
         "action",
@@ -335,6 +338,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--refresh", dest="status_refresh", action="store_true"
     )
     accounts_parser.add_argument("--replace", action="store_true")
+    accounts_parser.add_argument("--profile")
+    accounts_parser.add_argument("--paste", action="store_true")
     from .decisions import add_subcommand as _add_decisions_subcommand
     from .inbox import add_subcommand as _add_inbox_subcommand
     from .project import add_subcommand as _add_project_subcommand
@@ -492,7 +497,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _run_login(
-    provider: str, label: str = "default", replace_existing: bool = False
+    provider: str, label: str = "default", replace_existing: bool = False,
+    *, profile: str | None = None, paste: bool = False,
 ) -> str | None:
     from ..accounts.login import login_named_account
     from ..core.login_flow import run_login as default_run_login
@@ -502,6 +508,8 @@ def _run_login(
         provider,
         label,
         replace_existing=replace_existing,
+        profile=profile,
+        paste=paste,
         login=globals().get("run_login") or default_run_login,
     )
 
@@ -527,7 +535,12 @@ def _handle_login(args: argparse.Namespace) -> int:
     from ..accounts.login import login_failure_message
 
     try:
-        handle = _run_login(args.provider, _login_label(args), args.replace)
+        options = {}
+        if (profile := getattr(args, "profile", None)) is not None:
+            options["profile"] = profile
+        if getattr(args, "paste", False):
+            options["paste"] = True
+        handle = _run_login(args.provider, _login_label(args), args.replace, **options)
     except KeyboardInterrupt:
         print("login cancelled", file=sys.stderr)
         return 1
@@ -569,9 +582,12 @@ def _print_accounts(store: AccountStore, *, as_json: bool) -> None:
             if store.default(item.account.provider) == item.account
             else ""
         )
-        availability = (
-            "  unavailable: credentials missing" if not item.available else ""
-        )
+        availability = ""
+        if not item.available:
+            availability = (
+                "  unavailable: sign in or import credentials again" if item.account.provider == "openai"
+                else "  unavailable: credentials missing"
+            )
         lines.append(
             str(item)
             + (f"  {item.detail}" if item.detail else "")
@@ -606,8 +622,8 @@ def _refresh_failure(exc: RuntimeError) -> dict[str, object]:
 
 
 async def _read_safe_account_status(
-    credentials: AccountCredentials,
-) -> tuple[OAuthTokens | None, dict[str, object]]:
+    credentials: AccountCredentials | StaticCredentials,
+) -> tuple[OAuthTokens | str | None, dict[str, object]]:
     from ..accounts import AccountCredentialLockTimeoutError, AccountError
     from ..oauth import OAUTH_REFRESH_TIMEOUT_SECONDS as default_refresh_timeout
 
@@ -641,7 +657,7 @@ async def _read_safe_account_status(
             "retryable": exhausted,
         }
     try:
-        expiry = _expiry_iso(tokens.expires_at) if tokens is not None else None
+        expiry = _expiry_iso(tokens.expires_at) if tokens is not None and not isinstance(tokens, str) else None
     except (OSError, OverflowError, ValueError):
         return None, {
             "logged_in": False,
@@ -663,7 +679,16 @@ async def _account_status(
     refresh: bool,
     client: httpx.AsyncClient,
 ) -> tuple[dict[str, object], bool]:
+    from ..accounts.static import StaticCredentials
     from ..providers.factory import credential_store as default_credential_store
+
+    if account.provider == "openai":
+        credentials = StaticCredentials(store, account)
+        tokens, safe_status = await _read_safe_account_status(credentials)
+        return {
+            "provider": account.provider, "account": label, "is_default": default == account,
+            **safe_status,
+        }, tokens is not None
 
     credentials = (globals().get("credential_store") or default_credential_store)(
         "claude" if account.provider == "anthropic" else account.provider,
@@ -839,8 +864,8 @@ def _run_accounts_action(store: AccountStore, args: argparse.Namespace) -> int:
         return 0
     if args.action == "status":
         provider = args.account
-        if provider not in {None, "anthropic", "codex"}:
-            raise AccountError("status provider must be anthropic or codex")
+        if provider not in {None, "anthropic", "codex", "openai"}:
+            raise AccountError("status provider must be anthropic, codex, or openai")
         statuses, all_ok = asyncio.run(
             _account_statuses(store, provider, refresh=args.status_refresh)
         )
@@ -854,14 +879,16 @@ def _handle_accounts(args: argparse.Namespace) -> int:
     from ..accounts import AccountError, AccountStore
 
     if args.action == "login":
-        if args.account not in {"anthropic", "codex"}:
-            print("login requires anthropic or codex", file=sys.stderr)
+        if args.account not in {"anthropic", "codex", "openai"}:
+            print("login requires anthropic, codex, or openai", file=sys.stderr)
             return 1
         return _handle_login(
             argparse.Namespace(
                 provider=args.account,
                 account=args.new_label,
                 replace=args.replace,
+                profile=args.profile,
+                paste=args.paste,
             )
         )
     try:

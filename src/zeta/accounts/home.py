@@ -17,6 +17,7 @@ from ..runtime.cleanup import CloseOnce
 from .registry import AccountError, AccountId
 
 if TYPE_CHECKING:
+    from .static import StaticCredentials
     from .store import AccountCredentials, AccountStore
 
 logger = logging.getLogger(__name__)
@@ -147,6 +148,13 @@ class AccountHome:
         selected = account or self.store.resolve_account(canonical)
         driver = AnthropicCredentialDriver() if canonical == "anthropic" else CodexCredentialDriver()
         return AccountCredentials(self.store, selected, driver)
+
+    def static_credentials(self, account: AccountId | None, *, reference: str | None = None) -> StaticCredentials:
+        from .static import StaticCredentials
+
+        if account is None and reference is not None:
+            account = self.store.resolve_reference("openai", reference)
+        return StaticCredentials(self.store, self.store.resolve_account("openai", account))
 
 
 class AccountHomes:

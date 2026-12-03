@@ -51,7 +51,11 @@ def mkdir_child_durable(parent_fd: int, name: str) -> int:
     else:
         fsync_directory(parent_fd)
     fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
-    os.fchmod(fd, 0o700)
+    try:
+        os.fchmod(fd, 0o700)
+    except OSError:
+        os.close(fd)
+        raise
     return fd
 
 

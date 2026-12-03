@@ -33,6 +33,7 @@ def catalog_display(value: Mapping[str, Any]) -> list[AccountDisplay]:
 
 
 def list_display(store: AccountStore) -> list[AccountDisplay]:
+    from .static import listed_static_key
     from .store import _listed_tokens
     from .usage import read_usage
 
@@ -50,7 +51,8 @@ def list_display(store: AccountStore) -> list[AccountDisplay]:
                     item.label,
                     " · ".join(details) or None,
                     read_usage(store, item.account),
-                    tokens is not None,
+                    listed_static_key(home_fd, item.account)
+                    if item.account.provider == "openai" else tokens is not None,
                 )
             )
     return result

@@ -122,7 +122,8 @@ async def _publish_credentials(
     commit: Callable[[], bool] | None,
 ) -> _PublicationArbiter | None:
     if timeout is None:
-        await asyncio.to_thread(provider.credential_store.save, tokens)
+        publication = asyncio.create_task(asyncio.to_thread(provider.credential_store.save, tokens))
+        await _wait_bounded_work(publication)
         return None
 
     deadline = time.monotonic() + timeout
@@ -228,11 +229,7 @@ class _CallbackReceiver:
             return 400, "login failed: OAuth state mismatch"
         error = _query_value(query, "error")
         if error:
-            description = _query_value(query, "error_description")
-            message = f"OAuth provider returned {error}"
-            if description:
-                message += f": {description}"
-            self._set_result(LoginError(message))
+            self._set_result(LoginError("OAuth provider denied login"))
             return 400, "login failed"
         code = _query_value(query, "code")
         if not code:
@@ -347,23 +344,25 @@ async def run_login(
             raise result
         async with httpx.AsyncClient() as client:
             tokens = await provider.exchange_authorization_code(
-                client,
-                result.code,
-                result.state,
-                verifier,
-                redirect_uri,
-            )
-        async def publish() -> object:
-            return await _publish_credentials(
-                provider, tokens, publication_timeout_seconds, on_publication_commit,
+                client, result.code, result.state, verifier, redirect_uri,
             )
 
-        if publication_owner is None:
-            await publish()
-        else:
-            await publication_owner(publish)
-        published = True
-        return provider.token_handle(tokens)
+            async def publish() -> object:
+                return await _publish_credentials(
+                    provider, tokens, publication_timeout_seconds, on_publication_commit,
+                )
+
+            if publication_owner is None:
+                await publish()
+            else:
+                await publication_owner(publish)
+            published = True
+            handle = provider.token_handle(tokens)
+        return handle
+    except asyncio.CancelledError:
+        if not published:
+            raise
+        return handle
     finally:
         server.close()
         try:

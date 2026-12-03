@@ -78,10 +78,10 @@ _zeta() {
         argument)
             case $command_name in
                 login)
-                    _arguments '--account=[account name]:account:' '--replace[replace existing account]' '1:provider:(anthropic codex)'
+                    _arguments '--account=[account name]:account:' '--replace[replace existing account]' '--profile=[OpenAI endpoint profile]:profile:' '--paste[import API key without echo]' '1:provider:(anthropic codex openai)'
                     ;;
                 accounts)
-                    _arguments '--json[print JSON]' '--refresh[refresh credentials for status]' '--replace[replace existing account]' '1:action:(default login refresh rename status)' '2:account or provider:' '3:new label:'
+                    _arguments '--json[print JSON]' '--refresh[refresh credentials for status]' '--replace[replace existing account]' '--profile=[OpenAI endpoint profile]:profile:' '--paste[import API key without echo]' '1:action:(default login logout refresh rename status)' '2:account or provider:' '3:new label:'
                     ;;
                 decisions)
                     _arguments '--input=[input text file]:file:_files' '--questions=[JSON question array]:file:_files' '*--question=[JSON question object]:JSON:'
@@ -221,10 +221,10 @@ def bash_script() -> str:
 
     case "$command" in
         login)
-            COMPREPLY=( $(compgen -W "anthropic codex --account --replace" -- "$cur") )
+            COMPREPLY=( $(compgen -W "anthropic codex openai --account --replace --profile --paste" -- "$cur") )
             ;;
         accounts)
-            COMPREPLY=( $(compgen -W "--json --refresh --replace default login refresh rename status anthropic codex" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--json --refresh --replace --profile --paste default login logout refresh rename status anthropic codex openai" -- "$cur") )
             ;;
         decisions)
             COMPREPLY=( $(compgen -W "--input --questions --question" -- "$cur") )

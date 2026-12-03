@@ -39,7 +39,6 @@ from .ollama import (
     model_context_window,
 )
 from .openai_compat import OpenAICompatBackend
-from .openai_errors import OpenAICompatError
 
 DEFAULT_CLAUDE_MODEL = "claude-sonnet-4-6"
 
@@ -166,10 +165,14 @@ def build_backend(
         endpoint = load_settings(home=runtime_home).settings.openai_endpoints.get(name.profile)
         if endpoint is None:
             raise ValueError("OpenAI endpoint profile is not configured")
-        if endpoint.auth != "none":
-            raise OpenAICompatError("OpenAI-compatible authentication is not available yet", code="auth_error")
+        credential = None
+        if endpoint.auth == "key":
+            account_runtime = account_runtime or AccountHome(AccountStore(account_home(runtime_home)))
+            credential = account_runtime.static_credentials(account, reference=endpoint.account)
+            if require_credentials and credential.read() is None:
+                raise credential.login_required_error()
         return OpenAICompatBackend(
-            model=model, base_url=endpoint.base_url,
+            model=model, base_url=endpoint.base_url, credential=credential,
             capabilities=openai_model_metadata(model), **stall_kwargs,
         ), model
     if provider == "ollama":
