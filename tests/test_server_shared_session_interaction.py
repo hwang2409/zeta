@@ -344,20 +344,39 @@ async def test_join_failure_only_completes_its_own_generation(tmp_path, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_participant_join_preserves_durable_turn_cause(tmp_path):
+async def test_participant_join_preserves_durable_turn_cause(tmp_path, monkeypatch):
     backend = FakeBackend([ScriptedTurn([TextContent("acknowledged")])])
-    async with shared(tmp_path, backend=backend) as (server, _, owner_peer, client, _, sid, _):
+    async with shared(tmp_path, backend=backend) as (server, _, owner_peer, client, _, sid, connect):
         joined = (await client.request(2, JOIN, {"session_id": sid}))["result"]
         stream = joined["replay"]["stream_id"]
-        runtime = server.controllers.session_of(owner_peer).runtime
-        runtime.opened.store.append_agent_notification(
-            "child", child_session_path="/tmp/child", description="child", status="completed", text="child done",
-        )
-        runtime._background_wake_sink(sid)
-        start = await client.event("turn_start", {"stream_id": stream})
-        await client.event("agent_end", {"stream_id": stream})
+        catching_up, peer, _ = await connect(extra=FEATURES)
+        history_entered, read_history = asyncio.Event(), asyncio.Event()
+        original_read = server.connections.read_replay_history
+
+        async def delayed_history(connection, *args):
+            if connection is peer:
+                history_entered.set()
+                await await_or_fail(read_history.wait(), what="read snapshot after the durable wake")
+            return await original_read(connection, *args)
+
+        monkeypatch.setattr(server.connections, "read_replay_history", delayed_history)
+        try:
+            await catching_up.send(2, JOIN, {"session_id": sid})
+            await await_or_fail(history_entered.wait(), what="install pending replay before wake")
+            runtime = server.controllers.session_of(owner_peer).runtime
+            runtime.opened.store.append_agent_notification(
+                "child", child_session_path="/tmp/child", description="child", status="completed", text="child done",
+            )
+            runtime._background_wake_sink(sid)
+            start = await client.event("turn_start", {"stream_id": stream})
+            await client.event("agent_end", {"stream_id": stream})
+        finally:
+            read_history.set()
         assert start["data"]["cause"], "the durable wake has a real cause, not a foreground null"
-        replayed = (await client.request(3, JOIN, {"session_id": sid}))["result"]
+        replayed = (await catching_up.response(2))["result"]
         [row] = [row for row in replayed["messages"] if row.get("event") == "turn_start"]
         assert row["data"] == start["data"]
-        assert len([frame for frame in client.wire_received if frame.get("params", {}).get("event") == "turn_start"]) == 1
+        await catching_up.request(3, "ping", {})
+        assert not any(
+            frame.get("params", {}).get("event") == "turn_start" for frame in catching_up.wire_received
+        ), "a wake in the history frontier must not also be sent as a live-only turn start"
