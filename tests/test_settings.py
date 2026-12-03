@@ -18,6 +18,7 @@ from zeta.config.settings import (
 )
 from zeta.core.approval import ApprovalDecision, ApprovalPolicy
 from zeta.core.store import ConversationStore
+from zeta.models.catalog import REMOVED_PROVIDER_ERROR
 from zeta.tools._action_metadata import ApprovalBinding, ResolvedCapability
 
 
@@ -394,7 +395,7 @@ def test_removed_fake_provider_has_clear_settings_error(tmp_path: Path) -> None:
 
     with pytest.raises(
         SettingsError,
-        match="the fake provider was removed; choose claude, codex or ollama",
+        match=REMOVED_PROVIDER_ERROR,
     ):
         load_settings(home=home)
 
