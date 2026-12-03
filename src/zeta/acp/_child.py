@@ -10,7 +10,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from ..agent.background_lifecycle import _complete_despite_cancellation
-from ..agent.child_run_owner import ChildControlError
+from ..agent.child_run_owner import ChildControlError, ChildRunTransitionOwner
 from ..core.store._async_writes import _CommitExternalProcessCommand
 from ..protocol.types import (
     MESSAGE_ORIGIN_METADATA,
@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from ..core.store import ConversationStore
     from ..runtime.loop import AgentLoop
     from ..tools._shared.tool_process_record import ExternalProcessRecord
-    from .session import ACPSession
+    from .session import ACPSession, _RequestApproval
 
 type _ExternalTurn = Callable[
     [AgentLoop, str, MessageOrigin, Callable[[], None]], AsyncIterator[StreamEvent]
@@ -69,27 +69,35 @@ class _ExternalChild:
 
     @asynccontextmanager
     async def open_turns(
-        self, parent_store: ConversationStore, child_store: ConversationStore, run_id: str,
+        self, parent_store: ConversationStore, child_store: ConversationStore,
+        owner: ChildRunTransitionOwner, request_approval: _RequestApproval | None,
     ) -> AsyncIterator[_ExternalTurn]:
         from .session import ACPSession
 
         async def commit_process(record: ExternalProcessRecord) -> None:
             await parent_store._commit_storage_command(_CommitExternalProcessCommand(
-                run_id=run_id, process=asdict(record),
+                run_id=owner.run_id, process=asdict(record),
             ))
 
-        session = ACPSession(child_store.session_dir)
+        session = ACPSession(child_store.session_dir, request_approval)
+
+        async def close() -> None:
+            try:
+                await owner._withdraw_external_questions()
+            finally:
+                await session.close()
+
         try:
-            await session.start(self.config, str(child_store.cwd), run_id, self.harness, commit_process)
-            yield partial(_turn, session)
+            await session.start(self.config, str(child_store.cwd), owner.run_id, self.harness, commit_process)
+            yield partial(_turn, session, owner)
         finally:
-            cleanup = asyncio.create_task(session.close())
+            cleanup = asyncio.create_task(close())
             if await _complete_despite_cancellation(cleanup):
                 raise asyncio.CancelledError
 
 
 async def _turn(
-    session: ACPSession, child: AgentLoop, prompt: str, origin: MessageOrigin,
+    session: ACPSession, owner: ChildRunTransitionOwner, child: AgentLoop, prompt: str, origin: MessageOrigin,
     record_tool_call: Callable[[], None],
 ) -> AsyncIterator[StreamEvent]:
     flow = await child._ensure_step_delivery()
@@ -97,7 +105,7 @@ async def _turn(
         await child.store.append_message_async(Message(
             MessageRole.USER, [TextContent(prompt)], metadata={MESSAGE_ORIGIN_METADATA: origin.value},
         ))
-    request = await flow.prepare_request("idle_start", ())
+    request = await flow.prepare_request("idle_start", (), prefer_question_answer=session.question is not None)
     if request.overflow_message is not None:
         raise ValueError("external child input exceeds the delivery budget")
     suffix = [block.text for msg in request.messages for block in msg.content if isinstance(block, TextContent)]
@@ -118,4 +126,6 @@ async def _turn(
         child._publish_background_event(event)
     if control is not None:
         control.finish_completion()
+    if session.question is not None:
+        await owner._ask_external_parent(session.question)
     yield StreamEvent(StreamEventType.TURN_END, message=reply, data={"tool_calls": 0})

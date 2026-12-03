@@ -20,6 +20,7 @@ def render_approval_card(
     key: str | None = None,
     shortcut: bool = True,
     trusted_display: MacroDisplay | None = None,
+    can_remember: bool = True,
     execution_display: tuple[str | None, str | None] | None = None,
 ) -> Panel:
     """Render an inline permission-request card styled like Claude/Codex.
@@ -39,6 +40,7 @@ def render_approval_card(
         header.append(f"  [{key}]", style=theme.DIM)
     details, controls = _capability_presentation(
         arguments, key=key, shortcut=shortcut, trusted_display=trusted_display,
+        can_remember=can_remember,
     )
     for name, value in zip(
         ("cwd", "resolved_path"),
@@ -60,7 +62,7 @@ def render_approval_card(
 
 def _capability_presentation(
     arguments: dict[str, object], *, key: str | None, shortcut: bool,
-    trusted_display: MacroDisplay | None,
+    trusted_display: MacroDisplay | None, can_remember: bool,
 ) -> tuple[list[Text], list[Text]]:
     details: list[Text] = []
     if trusted_display is not None:
@@ -78,12 +80,22 @@ def _capability_presentation(
                 details.append(
                     Text(f"  [{index}] {value}", style=theme.DIM, overflow="fold")
                 )
+    elif not can_remember:
+        for name, value in arguments.items():
+            if isinstance(value, list):
+                details.append(Text(f"{name}:", style=theme.DIM))
+                details.extend(Text(f"  {item!r}", style=theme.DIM, overflow="fold") for item in value)
+            else:
+                details.append(Text(f"{name}={value!r}", style=theme.DIM, overflow="fold"))
     else:
         arg_line = _arguments(arguments)
         if arg_line:
             details.append(
                 Text(arg_line, style=theme.DIM, overflow="ellipsis", no_wrap=True)
             )
+    if not can_remember:
+        affordance = "y approve · n deny" if shortcut else f"/approve {key} · /deny {key}"
+        return details, [Text(affordance, style=theme.AFFORDANCE)]
     if shortcut:
         affordance = "y approve · n deny · /always grants tool/action for this session"
     else:

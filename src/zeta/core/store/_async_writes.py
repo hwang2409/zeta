@@ -246,6 +246,7 @@ class _StageDeliveryRequestCommand(_StoreMutationCommand):
     notification_selector: Any
     notification_context: Any
     ignore_prompts: bool = False
+    prefer_question_answer: bool = False
 
     def apply(self, store: Any) -> Any:
         return store._stage_delivery_request(
@@ -254,6 +255,7 @@ class _StageDeliveryRequestCommand(_StoreMutationCommand):
             self.notification_selector,
             self.notification_context,
             self.ignore_prompts,
+            self.prefer_question_answer,
         )
 
 
@@ -1190,6 +1192,7 @@ class AsyncDurableWritesMixin:
         notification_context: Any,
         *,
         ignore_prompts: bool = False,
+        prefer_question_answer: bool = False,
     ) -> Any:
         return await self._commit_storage_command(
             _StageDeliveryRequestCommand(
@@ -1198,6 +1201,7 @@ class AsyncDurableWritesMixin:
                 notification_selector=notification_selector,
                 notification_context=notification_context,
                 ignore_prompts=ignore_prompts,
+                prefer_question_answer=prefer_question_answer,
             )
         )
 

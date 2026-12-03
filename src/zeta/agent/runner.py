@@ -802,7 +802,7 @@ async def _run_child(
                 f"agent error: {error_message(exc)}", code="state_unavailable",
             )
     follow_up_loop = has_follow_up_loop(
-        accepts_follow_ups=preset.accepts_follow_ups,
+        accepts_follow_ups=preset.accepts_follow_ups or external_child is not None,
         background=background,
     )
     stored_agent_type = (
@@ -1297,7 +1297,11 @@ async def _run_installed_child(
         )
 
     turn_context = (
-        external_child.open_turns(loop.store, child_store, child_instance_id)
+        external_child.open_turns(
+            loop.store, child_store, run_owner,
+            partial(child_policy._request_external_approval, publish=publish_lifecycle)
+            if child_policy is not None else None,
+        )
         if external_child is not None else nullcontext()
     )
     initial_prompt = f"{preset.body}\n\n{prompt}" if external_child is not None and preset.body else prompt

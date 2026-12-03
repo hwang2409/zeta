@@ -94,6 +94,66 @@ def run():
             time.sleep(0.01)  # test-contract: latency poll the integration test release file
         assert Path("release-prompt").exists()
 
+    if SCENARIO.startswith("controls-"):
+        scenario = SCENARIO.removeprefix("controls-")
+        options = [{"kind": kind, "optionId": oid, "name": name} for kind, oid, name in [
+            ("allow_always", "sticky-a", "Persist in vendor"),
+            ("reject_once", "odd-deny", "Decline this operation"),
+            ("allow_once", "odd-allow", "Permit this operation"),
+            ("reject_always", "sticky-r", "Never in vendor"),
+        ]]
+        if scenario == "absent":
+            options = []
+        elif scenario == "ambiguous":
+            options.append({**options[2], "optionId": "another"})
+        elif scenario == "duplicate":
+            options[0]["optionId"] = options[2]["optionId"]
+        elif scenario == "always":
+            options = [options[0], options[3]]
+        elif scenario == "unknown":
+            options[2]["kind"] = "future_kind"
+        permission(options, call={"toolCallId": "one", "title": "Inspect workspace", "kind": "execute",
+                                  "locations": [{"path": "sample.txt"}], "rawInput": {"command": "fake-op"}})
+        if scenario == "cancel":
+            until = time.monotonic() + 10
+            while not Path("release-control").exists() and time.monotonic() < until:
+                time.sleep(0.01)  # test-contract: latency poll the integration test release file
+            assert Path("release-control").exists()
+            send(method="$/cancel_request", params={"requestId": 19})
+        while (response := receive()) is not None:
+            if response.get("id") == 19:
+                break
+        if response is None:
+            return
+        if scenario == "unknown":
+            while receive() is not None:
+                pass
+            return
+        update(text="permission finished")
+        send(id=prompt["id"], result={"stopReason": "end_turn"})
+        while receive() is not None:
+            pass
+        return
+    if SCENARIO.startswith("question-"):
+        case = SCENARIO.removeprefix("question-")
+        chunks, stop = json.loads(task.split("\n\n")[-1])
+        for chunk in chunks:
+            update(text=chunk)
+        if case == "streaming":
+            record(ready=True)
+            until = time.monotonic() + 10
+            while not Path("release-question").exists() and time.monotonic() < until:
+                time.sleep(0.01)  # test-contract: latency poll the integration test release file
+            assert Path("release-question").exists()
+        if case == "tool-after":
+            update(tag="tool_call", content=[], toolCallId="after", title="unexpected tool")
+        send(id=prompt["id"], result={"stopReason": stop})
+        while (frame := receive()) is not None:
+            if frame.get("method") == "session/prompt":
+                update(text="answer received")
+                send(id=frame["id"], result={"stopReason": "end_turn"})
+        return
+
     match SCENARIO:
         case "utf8":
             raw(b"\xff" + SECRET.encode() + b"\n")
@@ -117,6 +177,10 @@ def run():
                 send(method="unknown/large", params={"padding": SECRET * 40_000})
         case "exit":
             os._exit(17)
+        case "partial_final":
+            raw(encode(id=prompt["id"], result={"stopReason": "end_turn"}).rstrip(b"\n"))
+            os.close(sys.stdout.fileno())
+            signal.pause()
         case "stdout_eof":
             os.close(sys.stdout.fileno())
             signal.pause()  # EOF must reach the client before the process exits.

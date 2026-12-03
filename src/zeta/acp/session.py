@@ -13,14 +13,21 @@ from typing import cast
 import acp
 from acp.schema import (
     AgentMessageChunk,
+    AllowedOutcome,
     ClientCapabilities,
     DeniedOutcome,
     Implementation,
+    PermissionOption,
     RequestPermissionResponse,
     TextContentBlock,
+    ToolCallProgress,
     ToolCallStart,
+    ToolCallUpdate,
 )
 
+from ..agent.background_lifecycle import _complete_despite_cancellation
+from ..core.abort import AbortSignal
+from ..core.approval import ApprovalDecision
 from ..core.process_env import external_subprocess_env
 from ..runtime.offload import await_joined_offload
 from ..tools._shared.background_spawn import _DeferredCancellation
@@ -33,10 +40,16 @@ from . import client
 from .client import ACPError, BoundedACPTransport
 from .config import ACPAgentConfig
 
+type _RequestApproval = Callable[[dict[str, object], AbortSignal], Awaitable[ApprovalDecision | None]]
+
 
 class ACPSession:
-    def __init__(self, directory: Path) -> None:
+    def __init__(self, directory: Path, request_approval: _RequestApproval | None = None) -> None:
         self.directory = directory
+        self._request_approval = request_approval
+        self._permission_work: dict[asyncio.Task, AbortSignal] = {}
+        self.question: str | None = None
+        self._mixed_or_truncated = False
         self.record: ExternalProcessRecord | None = None
         self.process: subprocess.Popen | None = None
         self.pipes: list[asyncio.BaseTransport] = []
@@ -101,6 +114,8 @@ class ACPSession:
         assert self.connection is not None
         if not 1 <= len(text) <= 100_000:
             raise ACPError("acp_limit", "invalid prompt size")
+        self.question = None
+        self._mixed_or_truncated = False
         self.text.clear()
         self.remaining = 10_000
         self.tools.clear()
@@ -120,7 +135,14 @@ class ACPSession:
             raise ACPError(kind) from None
         finally:
             self.transport.prompting = False
-        return "".join(self.text), len(self.tools)
+            if self._permission_work:
+                cleanup = asyncio.create_task(self._settle_permissions())
+                if await _complete_despite_cancellation(cleanup):
+                    raise asyncio.CancelledError
+        text = "".join(self.text)
+        if response.stop_reason == "end_turn" and not self._mixed_or_truncated:
+            self.question = _final_question(text)
+        return text, len(self.tools)
 
     async def _reader(self, file) -> asyncio.StreamReader:
         reader = asyncio.StreamReader(limit=client.FRAME_BYTES + 1)
@@ -164,18 +186,66 @@ class ACPSession:
         await self.connection.new_session(cwd=cwd, mcp_servers=[])
 
     async def session_update(self, session_id: str, update: object, **_: object) -> None:
-        if not self.transport.prompting or self.transport.failure:
+        if not self._live_prompt(session_id):
             return
-        if isinstance(update, AgentMessageChunk) and isinstance(update.content, TextContentBlock):
-            text = _safe_text(update.content.text)[:self.remaining]
+        if isinstance(update, AgentMessageChunk):
+            if not isinstance(update.content, TextContentBlock):
+                self._mixed_or_truncated = True
+                return
+            raw = update.content.text
+            text = _safe_text(raw)[:self.remaining]
+            self._mixed_or_truncated |= text != raw
             if text:
                 self.text.append(text)
                 self.remaining -= len(text)
         elif isinstance(update, ToolCallStart):
             self.tools.add(update.tool_call_id)
+            self._mixed_or_truncated |= bool(self.text)
+        elif isinstance(update, ToolCallProgress):
+            self._mixed_or_truncated |= bool(self.text)
 
-    async def request_permission(self, **_: object) -> RequestPermissionResponse:
-        return RequestPermissionResponse(outcome=DeniedOutcome(outcome="cancelled"))
+    def _live_prompt(self, session_id: str) -> bool:
+        return (
+            self.transport.prompting and self.transport.session_id == session_id
+            and not self.transport.prompt_settled.is_set() and not self.transport.failure
+        )
+
+    async def request_permission(
+        self, *, session_id: str, tool_call: ToolCallUpdate, options: list[PermissionOption], **_: object,
+    ) -> RequestPermissionResponse:
+        cancelled = RequestPermissionResponse(outcome=DeniedOutcome(outcome="cancelled"))
+        if self._request_approval is None or not self._live_prompt(session_id):
+            return cancelled
+        self._mixed_or_truncated |= bool(self.text)
+        signal = AbortSignal()
+        operation = {
+            "title": _safe_text(tool_call.title or "").replace("\n", " ").replace("\t", " ") or "external operation",
+            "tool_call": tool_call.model_dump(mode="json", by_alias=True, exclude_none=True),
+            "options": [option.model_dump(mode="json", by_alias=True, exclude_none=True) for option in options],
+        }
+        work = asyncio.create_task(self._request_approval(operation, signal))
+        self._permission_work[work] = signal
+        try:
+            decision = await asyncio.shield(work)
+        except asyncio.CancelledError:
+            signal.abort()
+            await _complete_despite_cancellation(work)
+            return cancelled
+        finally:
+            del self._permission_work[work]
+        if signal.is_set() or not self._live_prompt(session_id):
+            return cancelled
+        kind = {ApprovalDecision.ALLOW: "allow_once", ApprovalDecision.DENY: "reject_once"}.get(decision)
+        candidates = [option.option_id for option in options if option.kind == kind]
+        if len(candidates) != 1 or not candidates[0] or sum(o.option_id == candidates[0] for o in options) != 1:
+            return cancelled
+        return RequestPermissionResponse(outcome=AllowedOutcome(outcome="selected", option_id=candidates[0]))
+
+    async def _settle_permissions(self) -> None:
+        pending = tuple(self._permission_work.items())
+        for _, signal in pending:
+            signal.abort()
+        await asyncio.gather(*(task for task, _ in pending), return_exceptions=True)
 
     async def create_terminal(self, **_: object) -> None:
         # SDK treats omitted terminal callbacks as optional successful no-ops.
@@ -187,6 +257,7 @@ class ACPSession:
         process = self.process
         if process is None:
             return
+        await self._settle_permissions()
         for task in self.tasks:
             task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
@@ -217,3 +288,14 @@ class ACPSession:
 
 def _safe_text(text: str) -> str:
     return "".join(c for c in text if c in "\n\t" or not unicodedata.category(c).startswith("C"))
+
+
+def _final_question(text: str) -> str | None:
+    line = text.removesuffix("\n")
+    prefix = "QUESTION: "
+    if not line.startswith(prefix) or len(line.splitlines()) != 1 or "\n" in line or "\t" in line:
+        return None
+    question = line[len(prefix):]
+    if not 1 <= len(question) <= 4_000 or question != question.strip() or "QUESTION:" in question:
+        return None
+    return question

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -147,6 +148,43 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
             abort_or_winner=lambda: self._resolve_abort_or_winner(tool_call.id, capability=capability),
             abort_child=lambda: abort_signal.abort(),
         )
+
+    async def _request_external_approval(
+        self, operation: dict[str, Any], abort_signal: AbortSignal,
+        publish: Callable[[str, ToolCall], None],
+    ) -> ApprovalDecision | None:
+        request_id = uuid.uuid4().hex
+        request = ApprovalRequest(
+            request_id, ToolCall(request_id, "external_operation", operation),
+            label=f"{self.description}: {operation['title']}",
+            child_instance_id=self.child_instance_id, capability_resolved=False,
+        )
+
+        async def settle_abort() -> ApprovalDecision | None:
+            admitted = self._request_serve_abort(request_id)
+            if admitted is not None:
+                resolution = await admitted
+            else:
+                await self.child_store._to_thread_store(lambda: self.child_store.resolve_approval(
+                    request_id, "abort", reason="child_cleanup",
+                ))
+                resolution = self.child_store.approval_resolution_now(request_id)
+            return _approval_decision(resolution["decision"] if resolution is not None else None)
+
+        started = False
+
+        def pending() -> None:
+            nonlocal started
+            started = True
+            publish("approval_start", request.tool_call)
+
+        try:
+            return await self.root._request_delegated_decision(
+                self.child_store, request, abort_signal, settle_abort, pending,
+            )
+        finally:
+            if started:
+                publish("approval_end", request.tool_call)
 
     def abort(self, request_id: str) -> bool:
         self.root.discard_authorization((self.child_instance_id, request_id))

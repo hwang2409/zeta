@@ -231,7 +231,7 @@ async def consume_run(
 
         flow = await child_loop._ensure_step_delivery()
         show_idle()
-        while owner.pending_questions() and (settlement or not flow.has_pending_edge):
+        while owner.pending_questions() and (settlement or kwargs.get("_external_turn") or not flow.has_pending_edge):
             action = await idle_lifecycle.wait_for_idle_action(
                 lambda: channel.wait(owner.run_id), owner, display_only=True,
             )

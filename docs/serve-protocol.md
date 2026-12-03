@@ -2262,6 +2262,13 @@ are `controller_disconnected`, `turn_canceled`, `child_cleanup`,
 is an opaque server-issued key, even when the parent and child use the same raw
 tool call ID.
 
+An ACP child permission is a delegated approval whose `tool_call.name` is
+`external_operation`. Its arguments include the vendor's `tool_call` and offered
+`options`. `approve` and `deny` can select only a uniquely offered `allow_once`
+or `reject_once` option, respectively. If there is no unambiguous matching
+option, Zeta returns cancellation to the agent; it never selects a persistent
+vendor option or remembers the decision as a Zeta rule.
+
 `server_restarted` is emitted only to a client that negotiated the
 `approval_restart_reason` feature. On start, before the server admits any
 session join, the owner durably closes every approval request that a restarted

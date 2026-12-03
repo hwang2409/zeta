@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Literal
@@ -365,6 +366,19 @@ class ChildRunTransitionOwner:
                 return False
             self.question_settlement = True
             return True
+
+    async def _ask_external_parent(self, question: str) -> None:
+        assert self._tree is not None and self.durable_questions
+        await self._tree.conversation_channel.publish_question(
+            child_instance_id=self.run_id, question_id=uuid.uuid4().hex,
+            question=question, options=None,
+        )
+        self.finish_waits_for_answer = True
+
+    async def _withdraw_external_questions(self) -> None:
+        async with self._lock:
+            if self.pending_questions():
+                await self.withdraw_questions()
 
     async def withdraw_questions(self) -> None:
         await self.write_questions(*({**q, "state": "withdrawn"} for q in self.pending_questions()))

@@ -124,6 +124,7 @@ async def test_permission_is_denied_without_zeta_approval(agent):
     ("wrong_session", "acp_protocol", "invalid update session", None),
     ("early_commands_mismatch", "acp_protocol", "invalid session id", None),
     ("exit", "acp_protocol", "agent exited", None),
+    ("partial_final", "acp_protocol", "incomplete frame", None),
     ("stdout_eof", "acp_protocol", "agent exited", None),
     ("duplicate_response", "acp_protocol", "duplicate response", None),
     ("unoffered", "acp_protocol", "unoffered notification", None),

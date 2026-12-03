@@ -182,6 +182,7 @@ def _approval_card(item: OwnedApproval, shortcut: bool, label: str | None) -> Pa
         key=item.handle or str(request.key),
         shortcut=shortcut,
         trusted_display=trusted_macro_display(request.tool_call.id),
+        can_remember=request.capability_resolved,
         execution_display=(request.effective_cwd, request.resolved_path)
         if request.effective_cwd is not None
         or request.resolved_path is not None
