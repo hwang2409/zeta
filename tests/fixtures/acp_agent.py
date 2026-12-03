@@ -48,14 +48,76 @@ def update(tag="agent_message_chunk", text="hello ", sid=SID, **fields):
     }})
 
 
-def permission(options):
+def permission(options, *, sid=SID, call=None, call_id="one"):
     send(id=19, method="session/request_permission", params={
-        "sessionId": SID, "options": options, "toolCall": {"toolCallId": "one", "title": SECRET},
+        "sessionId": sid, "options": options, "toolCall": call or {"toolCallId": call_id, "title": SECRET},
     })
 
 
+
+def approval_scenario(prompt):
+    mode = SCENARIO.removeprefix("approval_")
+    options = [{"name": SECRET, "optionId": kind, "kind": kind} for kind in (
+        "allow_always", "reject_always", "allow_once", "reject_once",
+    ) if kind != mode.removeprefix("no_")]
+    call = {
+        "toolCallId": "operation", "title": "read \x1b\u202e\u200b\U000e0041 input", "kind": "read",
+        "locations": [{"path": "/work/" + "long-" * 34 + "input.txt", "line": 4}],
+        "content": [
+            {"type": "content", "content": {"type": "text", "text": "read this file"}},
+            {"type": "terminal", "terminalId": SECRET},
+        ],
+        "rawInput": SECRET, "rawOutput": SECRET, "_meta": {"path": SECRET},
+    }
+    if mode == "history":
+        send(method="session/update", params={"sessionId": SID, "update": {
+            "sessionUpdate": "tool_call_update", "toolCallId": "operation", "title": "prior title",
+            "kind": "delete", "locations": [{"path": "/prior/path"}],
+        }})
+    if mode == "large_string":
+        call["locations"][0]["path"] = "é" * 2049
+    if mode == "large_total":
+        call["locations"] = [{"path": "x" * 4000}] * 5
+    if mode == "large_count":
+        call["locations"] *= 32
+    if mode == "no_details":
+        call.pop("locations")
+    if mode == "bad_kind":
+        options[0]["kind"] = SECRET
+    if mode == "duplicate_option":
+        options.append(options[0])
+    if mode == "empty_options":
+        options.clear()
+    if mode == "empty_call":
+        call["toolCallId"] = ""
+    if mode == "late":
+        send(id=prompt["id"], result={"stopReason": "end_turn"})
+    permission(options, sid=SECRET if mode == "wrong_session" else SID, call=call)
+    if mode == "duplicate":
+        signal.sigwait({signal.SIGUSR1})
+        permission(options, call=call)
+    while (reply := receive()) is not None and reply.get("method") == "$/cancel_request":
+        pass
+    if reply is None:
+        return
+    assert reply["id"] == 19
+    if mode == "repeat":
+        permission(options, call=call)
+    if mode not in {"cancel", "late", "post_cancel", "timeout"}:
+        send(id=prompt["id"], result={"stopReason": "end_turn"})
+    while (frame := receive()) is not None:
+        if frame.get("method") == "session/cancel" and mode in {"cancel", "post_cancel", "timeout"}:
+            if mode == "post_cancel":
+                permission(options, call_id="after-cancel")
+                assert receive()["result"]["outcome"] == {"outcome": "cancelled"}
+            send(id=prompt["id"], result={"stopReason": "cancelled"})
+        if frame.get("method") == "session/close":
+            send(id=frame["id"], result={})
+
 def run():
     signal.alarm(25)
+    if SCENARIO == "approval_duplicate":
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
     if SCENARIO == "ignore_cancel":
         child = os.fork()
         if not child:
@@ -99,6 +161,9 @@ def run():
     assert prompt["params"]["prompt"] == [{"type": "text", "text": prompt["params"]["prompt"][0]["text"]}]
     task = prompt["params"]["prompt"][0]["text"]
 
+    if SCENARIO.startswith("approval_"):
+        approval_scenario(prompt)
+        return
     match SCENARIO:
         case "utf8":
             raw(b"\xff" + SECRET.encode() + b"\n")
@@ -139,7 +204,7 @@ def run():
                     assert reply["id"] == 19
                     assert reply["result"]["outcome"] == {"outcome": "cancelled"}
                     if _ == 0:
-                        permission(options)
+                        permission(options, call_id="two")
         case "stderr":
             data = SECRET.encode() * 2048
             for _ in range(128):

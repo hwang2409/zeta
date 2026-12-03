@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import fnmatch
 import os
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import StrEnum
@@ -93,6 +94,7 @@ class SessionGrantNotFound(ValueError):
         self.grant = grant
 
 
+ACP_PERMISSION_TOOL = "acp_permission"
 ApprovalKey = str | tuple[str, str]
 _BINDING_UNAVAILABLE = "approval binding unavailable; submit a new tool request"
 
@@ -214,6 +216,8 @@ class ApprovalRequest:
     def always_allow_rule(self) -> ApprovalRule:
         """Return the tool/action session grant offered for this request."""
 
+        if self.tool_call.name == ACP_PERMISSION_TOOL:
+            raise ValueError("external ACP approvals are once-only")
         if not self.capability_resolved:
             raise ValueError(
                 f"cannot resolve persisted tool call: {self.tool_call.name}"
@@ -987,6 +991,15 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         execution_token: str | None = None,
         capability: ApprovalCapability,
     ) -> ApprovalDecision | None:
+        if execution_token is None:
+            return self._abort_or_winner(request_id)
+        return self._abort_or_winner(
+            request_id, finish_allow=lambda: self.finish_approval(request_id, capability, execution_token),
+        )
+
+    def _abort_or_winner(
+        self, request_id: str, *, finish_allow: Callable[[], ApprovalDecision] | None = None,
+    ) -> ApprovalDecision | None:
         if self._request_serve_abort(request_id) is not None:
             self.discard_authorization(request_id)
             return None
@@ -1009,8 +1022,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             state = store.approval_state_now(request_id)
             decision = _resolved_decision(state[1] if state is not None else None)
         if decision is ApprovalDecision.ALLOW:
-            return (self.finish_approval(request_id, capability, execution_token)
-                    if execution_token is not None else decision)
+            return finish_allow() if finish_allow is not None else decision
         self.discard_authorization(request_id)
         return decision
 
@@ -1182,7 +1194,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             key=tool_call.id, rule_cwd=cwd, target_cwd=lambda: cwd,
             persist_request=persist_request, execution_token=execution_token,
             on_pending=on_pending, on_resolved=on_resolved,
-            abort_or_winner=lambda: self._resolve_abort_or_winner(tool_call.id, capability=capability),
+            abort_or_winner=lambda: self._resolve_abort_or_winner(tool_call.id),
         )
 
     async def authorize_request(
@@ -1212,30 +1224,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             if on_resolved is not None:
                 on_resolved()
             return current_decision(state[1])
-        active = self._authorizing.get(key)
-        if active is not None:
-            if active != tool_call:
-                raise ValueError(f"approval request tool call mismatch: {tool_call.id}")
-            raise ValueError(f"tool execution already claimed: {tool_call.id}")
-        retained = self._pending.get(key)
-        if retained is not None and retained[0] != tool_call:
-            raise ValueError(f"approval request tool call mismatch: {tool_call.id}")
-        self._authorizing[key] = deepcopy(tool_call)
-        self._denial_reasons.pop(key, None)
-        slot = False
-        published = False
-        delegated = isinstance(key, tuple)
-
-        async def current() -> tuple[bool, ApprovalDecision | None]:
-            ephemeral = self._ephemeral.get(request_id) if not delegated else None
-            if ephemeral is not None and ephemeral[1] is not None:
-                return True, current_decision(ephemeral[1])
-            state = await store.approval_state(request_id)
-            if state is not None and state[1] is not None:
-                return True, current_decision(state[1])
-            return store.closed, None
-
-        try:
+        with self._claim_approval(key, tool_call):
             if state is None:
                 authorization = await self.authorize_capability(
                     tool_call, capability, request_key=key, rule_cwd=rule_cwd, target_cwd=target_cwd,
@@ -1259,21 +1248,99 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                     decision = current_decision(state[1])
                     return (self.finish_approval(key, capability, execution_token)
                             if decision is ApprovalDecision.ALLOW else decision)
-            if self._serve_control is not None:
+            slot = self._serve_control is not None
+            if slot:
                 await self._approval_slots.acquire()
-                slot = True
-            request = self._bound_request(key, tool_call, action=capability.action, label=label)
-            # From here on, even a publish that raises after writing must
-            # leave no usable approval behind.
-            published = True
-            if state is None:
+            try:
+                request = self._bound_request(key, tool_call, action=capability.action, label=label)
+                decision = await self._settle_ask(
+                    store, request, abort_signal, key=key, new_request=state is None,
+                    persist_request=persist_request, on_pending=on_pending,
+                    abort_or_winner=abort_or_winner, current_decision=current_decision,
+                )
+                return (self.finish_approval(key, capability, execution_token)
+                        if decision is ApprovalDecision.ALLOW else decision)
+            finally:
+                if slot:
+                    self._approval_slots.release()
+
+    async def request_external_approval(
+        self, tool_call: ToolCall, abort_signal: _AbortSignal, *, on_pending: Callable[[], None],
+    ) -> ApprovalDecision | None:
+        """Force ASK for a fresh, durable request that cannot grant execution authority."""
+        store = self._require_store()
+        request_id = tool_call.id
+        state = store.approval_state_now(request_id)
+        if state is None:
+            state = await store.approval_state(request_id)
+        if (state is not None or store.approval_state_now(request_id) is not None
+                or tool_call.name != ACP_PERMISSION_TOOL):
+            raise ValueError("external approval requires a fresh synthetic tool call")
+        with self._claim_approval(request_id, tool_call):
+            slot = self._serve_control is not None
+            if slot and not await self._acquire_external_slot(abort_signal):
+                return None
+            try:
+                if abort_signal.is_set():
+                    return None
+                return await self._settle_ask(
+                    store, ApprovalRequest(request_id, tool_call), abort_signal,
+                    key=request_id, new_request=True, persist_request=True, on_pending=on_pending,
+                    abort_or_winner=lambda: self._resolve_abort_or_winner(request_id),
+                    current_decision=_resolved_decision,
+                )
+            finally:
+                if slot:
+                    self._approval_slots.release()
+
+    @contextmanager
+    def _claim_approval(self, key: ApprovalKey, tool_call: ToolCall) -> Iterator[None]:
+        active = self._authorizing.get(key)
+        if active is not None:
+            if active != tool_call:
+                raise ValueError(f"approval request tool call mismatch: {tool_call.id}")
+            raise ValueError(f"tool execution already claimed: {tool_call.id}")
+        retained = self._pending.get(key)
+        if retained is not None and retained[0] != tool_call:
+            raise ValueError(f"approval request tool call mismatch: {tool_call.id}")
+        self._authorizing[key] = deepcopy(tool_call)
+        self._denial_reasons.pop(key, None)
+        try:
+            yield
+        finally:
+            entry = self._pending.pop(key, None)
+            if entry is not None:
+                entry[1].cancel()
+            self._authorizing.pop(key, None)
+
+    async def _settle_ask(
+        self, store: ConversationStore, request: ApprovalRequest, abort_signal: _AbortSignal,
+        *, key: ApprovalKey, new_request: bool, persist_request: bool,
+        on_pending: Callable[[], None] | None,
+        abort_or_winner: Callable[[], Awaitable[ApprovalDecision | None]],
+        current_decision: Callable[[str], ApprovalDecision | None],
+    ) -> ApprovalDecision | None:
+        request_id = request.request_id
+        delegated = isinstance(key, tuple)
+
+        async def current() -> tuple[bool, ApprovalDecision | None]:
+            ephemeral = self._ephemeral.get(request_id) if not delegated else None
+            if ephemeral is not None and ephemeral[1] is not None:
+                return True, current_decision(ephemeral[1])
+            state = await store.approval_state(request_id)
+            if state is not None and state[1] is not None:
+                return True, current_decision(state[1])
+            return store.closed, None
+
+        try:
+            if new_request:
                 if persist_request:
                     store.append_message_with_approval_requests(
                         Message(
-                            MessageRole.ASSISTANT, [ToolUseContent(tool_call)],
+                            MessageRole.ASSISTANT, [ToolUseContent(request.tool_call)],
                             metadata={"response_state": ASSISTANT_RESPONSE_SYNTHETIC},
                         ),
-                        [(request_id, tool_call, request.audit_facts(), request.audit_display())],
+                        [request.audit_record()],
                     )
                 else:
                     self._ephemeral[request_id] = (request, None)
@@ -1281,22 +1348,34 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 self.register_delegated(request, store, child_instance_id=key[0])
             if on_pending is not None:
                 on_pending()
-            decision = await _poll_approval_resolution(
+            return await _poll_approval_resolution(
                 abort_signal, current=current, abort_or_winner=abort_or_winner,
             )
-            return (self.finish_approval(key, capability, execution_token)
-                    if decision is ApprovalDecision.ALLOW else decision)
         except Exception:
-            if published and persist_request and not store.closed:
+            # A publisher can raise after the durable request was written.
+            if persist_request and not store.closed:
                 store.resolve_approval(request_id, "abort", reason="turn_canceled")
             raise
-        finally:
-            if slot:
+
+    async def _acquire_external_slot(self, signal: _AbortSignal) -> bool:
+        if signal.is_set():
+            return False
+        if not self._approval_slots.locked():
+            return await self._approval_slots.acquire()
+        slot = asyncio.create_task(self._approval_slots.acquire())
+        abort = asyncio.create_task(signal.wait())
+        try:
+            try:
+                await asyncio.wait((slot, abort), return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                slot.cancel()
+                abort.cancel()
+                await asyncio.gather(slot, abort, return_exceptions=True)
+        except asyncio.CancelledError:
+            if slot.done() and not slot.cancelled() and slot.result():
                 self._approval_slots.release()
-            entry = self._pending.pop(key, None)
-            if entry is not None:
-                entry[1].cancel()
-            self._authorizing.pop(key, None)
+            raise
+        return not slot.cancelled() and slot.result()
 
     @staticmethod
     def _binding_required(key: ApprovalKey, capability: ApprovalCapability) -> bool:
@@ -1331,14 +1410,11 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         self._ephemeral.pop(request_id, None)
 
     async def _resolve_abort_or_winner(
-        self,
-        request_id: str,
-        *,
-        capability: ApprovalCapability,
+        self, request_id: str,
     ) -> ApprovalDecision | None:
         settlement = self._request_serve_abort(request_id)
         if settlement is None:
-            return await self.abort_or_winner(request_id, capability=capability)
+            return self._abort_or_winner(request_id)
         # the serve gate is cancel-safe: a cancelled turn leaves the abort running
         resolution = await settlement
         return _resolved_decision(
