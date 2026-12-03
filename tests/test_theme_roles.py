@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 
 import pytest
+from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
 
@@ -136,8 +137,15 @@ def test_agent_failure_notification_stays_error_red() -> None:
             },
         )
     )
-    assert isinstance(rendered, Text)
-    assert rendered.style == theme.ERROR
+    assert isinstance(rendered, Panel)
+    console = Console(width=80, theme=theme.RICH_THEME, color_system="truecolor")
+    error_color = console.get_style(theme.ERROR).color
+    assert any(
+        segment.text.strip() == "· failed"
+        and segment.style is not None
+        and segment.style.color == error_color
+        for segment in console.render(rendered)
+    )
 
 
 def test_status_bar_spinner_uses_main_agent_role() -> None:

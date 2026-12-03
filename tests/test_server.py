@@ -41,6 +41,7 @@ from tests.support.branch_reads import branch_entries, branch_messages, resident
 from tests.support.completion import completion_control
 from tests.support.credentials import named_account_credentials
 from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import notification_payloads
 from tests.support.owned import await_or_fail
 from tests.support.processes import wait_for_path_command
 from tests.support.serve_close import close_serve
@@ -836,29 +837,36 @@ async def test_protocol_1_2_client_receives_explicit_notification_events(
         )[-1]["result"]
         assert hello["protocol_version"] == "1.2"
         await _request(reader, writer, 2, "new_session", {"provider": "codex"})
-        session_id = server.controllers.attached().runtime.session_id
-        for kind in (*NOTIFICATION_KINDS, "future_kind"):
-            data = {"kind": kind}
-            if kind == "child_question":
-                data["agent_description"] = "nested verifier"
+        runtime = server.controllers.attached().runtime
+        session_id = runtime.session_id
+        payloads = notification_payloads()
+        payloads["child_question"]["agent_description"] = "nested verifier"
+        entries = runtime.opened.store.append_many(
+            ("notification", payloads[kind]) for kind in NOTIFICATION_KINDS
+        )
+        live_payloads = [{**entry.data, "notification_id": entry.id} for entry in entries]
+        live_payloads.append({"kind": "future_kind"})
+        for data in live_payloads:
             await server.controllers.attached().control._event(
-                StreamEvent(
-                    StreamEventType.AGENT_NOTIFICATION,
-                    data=data,
-                ),
+                StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=data),
                 session_id=session_id,
             )
-        notifications = [
-            (await _read(reader))["params"]
-            for _ in (*NOTIFICATION_KINDS, "future_kind")
-        ]
+        notifications = [(await _read(reader))["params"] for _ in live_payloads]
 
         assert [item["event"] for item in notifications] == [
             *(NOTIFICATION_WIRE_EVENTS[kind] for kind in NOTIFICATION_KINDS),
             "sub_agent_receipt",
         ]
-        question = notifications[NOTIFICATION_KINDS.index("child_question")]
-        assert question["data"]["agent_description"] == "nested verifier"
+        assert [item["data"] for item in notifications] == live_payloads
+
+        history = (
+            await _request(reader, writer, 3, "session_history", {"session_id": session_id})
+        )[-1]["result"]["messages"]
+        by_id = {row["id"]: row["notification"] for row in history if "notification" in row}
+        # History intentionally rewrites project inbox text, which is not a child notice.
+        for kind, entry in zip(NOTIFICATION_KINDS, entries, strict=True):
+            if kind != "project_inbox":
+                assert by_id[entry.id] == payloads[kind]
     finally:
         await close_serve(server, writer)
 
