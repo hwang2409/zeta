@@ -362,23 +362,27 @@ class TurnConsumerMixin:
         if event.type is not StreamEventType.AGENT_NOTIFICATION:
             return False
         notification_id = event.data.get("notification_id")
-        if isinstance(notification_id, str) and (
+        if not isinstance(notification_id, str):
+            self._print_unit(rendered, blank_before=True)
+            return True
+        if (
             event.data.get("tui_presented") is True
+            or notification_id in self._presenting_notifications
             or self.loop.store.is_agent_notification_presented_to_tui(notification_id)
         ):
             return True
-        self._root_notices.publish(
-            rendered,
-            receipt_id=notification_id if isinstance(notification_id, str) else None,
-            blank_before=True,
-        )
-        if not isinstance(notification_id, str):
-            return True
-        marker = asyncio.create_task(
-            self.loop.store.mark_agent_notifications_presented_to_tui_async(
-                [notification_id]
-            )
-        )
+        self._print_unit(rendered, blank_before=True)
+        self._presenting_notifications.add(notification_id)
+
+        async def mark() -> None:
+            try:
+                await self.loop.store.mark_agent_notifications_presented_to_tui_async([notification_id])
+            finally:
+                self._presenting_notifications.discard(notification_id)
+
+        marker = asyncio.create_task(mark())
+        self._history_marker_tasks.add(marker)
+        marker.add_done_callback(self._history_marker_tasks.discard)
         cancelled = False
         while not marker.done():
             try:

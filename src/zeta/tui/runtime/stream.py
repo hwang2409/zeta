@@ -103,14 +103,10 @@ class StreamEventMixin:
         if event.type in render.BACKGROUND_EVENTS_RENDERED_IMMEDIATELY:
             rendered = self._presenter.render_event(event)
             if rendered is not None:
-                receipt_id = (
-                    event.data.get("notification_id")
-                    if event.type is StreamEventType.AGENT_NOTIFICATION
-                    else None
-                )
-                self._root_notices.publish(
-                    rendered, receipt_id=receipt_id if isinstance(receipt_id, str) else None
-                )
+                try:
+                    self._print(rendered)
+                except (ValueError, BrokenPipeError, OSError):
+                    pass
                 self._invalidate_background_prompt()
             return
         if event.type in {
@@ -174,7 +170,7 @@ class StreamEventMixin:
 
     def _invalidate_prompt(self) -> None:
         # Suspended behind a discussion fork: keep working but do not paint over
-        # the fork that owns the terminal (output rebuilds from the store later).
+        # the fork that owns the terminal.
         if self._fork_controller is not None and not self._fork_controller.is_visible(
             self
         ):
