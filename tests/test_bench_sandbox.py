@@ -420,8 +420,23 @@ def test_sandbox_setup_failure_removes_root_and_closes_stub(
     assert [stub.closed for stub in stubs] == ([] if failing == "stub" else [True])
 
 
-@pytest.mark.parametrize("scenario", ["eviction", "fallback", "low-disk", "symlink", "hardlink"])
-def test_eviction_replay_owns_only_private_top_level_files(tmp_path, scenario):
+@pytest.mark.parametrize(("scenario", "options", "parse_error"), [
+    ("selected", ["--eviction-window", "large=200000", "--eviction-window", "small=32768"], None),
+    ("eviction", [], None),
+    ("fallback", [], None),
+    ("low-disk", [], None),
+    ("symlink", [], None),
+    ("hardlink", [], None),
+    ("wrong-probe", ["--eviction-window", "large=200000"], "requires --probe eviction"),
+    ("malformed", ["--eviction-window", "200000"], "expected LABEL=INTEGER"),
+    ("noninteger", ["--eviction-window", "large=32k"], "expected LABEL=INTEGER"),
+    ("bad-label", ["--eviction-window", "bad.label=32768"], "expected LABEL=INTEGER"),
+    ("duplicate", ["--eviction-window", "same=200000", "--eviction-window", "same=32768"], "duplicate label"),
+    ("zero", ["--eviction-window", "small=0"], "at least 8192"),
+    ("negative", ["--eviction-window", "small=-1"], "at least 8192"),
+    ("too-small", ["--eviction-window", "small=8191"], "at least 8192"),
+])
+def test_eviction_replay_owns_only_private_top_level_files(tmp_path, scenario, options, parse_error):
     from zeta.core.session import SessionManager
     from zeta.protocol.types import Message, MessageRole, ToolCall, ToolUseContent
 
@@ -483,15 +498,16 @@ if windows := os.environ.get("REPLAY_WINDOWS"):
 ''')
     record = tmp_path / "disk-checks"
     windows = tmp_path / "stub-windows.json"
-    if scenario == "fallback":
+    if scenario in {"selected", "fallback"}:
         env["REPLAY_WINDOWS"] = str(windows)
     env.update(
         PYTHONPATH=os.pathsep.join([str(site), str(ROOT / "src"), env.get("PYTHONPATH", "")]),
         REPLAY_SESSION=sid, REPLAY_CHECKS=str(record),
         REPLAY_FREE=str(20 * 2**30 - (scenario == "low-disk")),
     )
+    probe = "store" if scenario == "wrong-probe" else "eviction"
     run = subprocess.run(
-        [sys.executable, str(ROOT / "scripts/bench/bench.py"), "--session", str(source), "--probe", "eviction"],
+        [sys.executable, str(ROOT / "scripts/bench/bench.py"), "--session", str(source), "--probe", probe, *options],
         env=env, capture_output=True, text=True, timeout=120, check=False,
     )
     assert not list((fake_home / ".zeta" / "scratch" / "perf").glob("sandbox-eviction-*"))
@@ -502,7 +518,11 @@ if windows := os.environ.get("REPLAY_WINDOWS"):
             info.st_ino, info.st_size, info.st_mtime_ns, info.st_nlink,
         )
         assert path.read_bytes() == data
-    if scenario not in {"eviction", "fallback"}:
+    if parse_error:
+        assert run.returncode == 2 and parse_error in run.stderr, run.stderr
+        assert not record.exists() and not (fake_home / ".zeta").exists()
+        return
+    if scenario not in {"selected", "eviction", "fallback"}:
         assert run.returncode != 0
         error = {
             "low-disk": "need at least 20 GiB",
@@ -516,13 +536,19 @@ if windows := os.environ.get("REPLAY_WINDOWS"):
     assert result["source_unchanged"] and result["sandbox_removed"]
     assert result["session"] == sid and Path(result["zeta_file"]).is_relative_to(ROOT / "src")
     assert set(result["source_files"]) <= {"meta.json", "conversation.jsonl", "session_state.json"}
-    assert len(record.read_text().splitlines()) == 3 * len(result["source_files"])
-    if scenario == "fallback":
-        assert json.loads(windows.read_text()) == [200_000, 32_768, 8_192]
-    for label, expected in (("baseline", 200_000), ("known", 32_768), ("unknown", 8_192)):
+    expected_windows = (
+        {"large": 200_000, "small": 32_768} if scenario == "selected"
+        else {"baseline": 200_000, "known": 32_768, "unknown": 8_192}
+    )
+    assert list(result["budgets"]) == list(expected_windows)
+    assert len(record.read_text().splitlines()) == len(expected_windows) * len(result["source_files"])
+    if scenario in {"selected", "fallback"}:
+        assert json.loads(windows.read_text()) == list(expected_windows.values())
+    for label, expected in expected_windows.items():
         budget = result["budgets"][label]
         assert budget["token_budget"] == expected
         assert budget["metadata_window"] == (None if label == "baseline" else expected)
+        assert budget["free_before_copy"] == dict.fromkeys(result["source_files"], 20 * 2**30)
         first, second, third = budget["cycles"]
         assert first["compaction_kind"] == ("summary" if scenario == "fallback" else "evict")
         assert first["source_seq_end"] < second["source_seq_end"] < third["source_seq_end"]

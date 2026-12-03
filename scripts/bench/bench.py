@@ -75,6 +75,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--tree", type=Path, default=HERE, help="zeta checkout whose src/ is measured"
     )
+    parser.add_argument(
+        "--eviction-window", action="append", metavar="LABEL=INTEGER",
+        help="eviction only: known context window (at least 8192 tokens); repeat to replace the default matrix",
+    )
     parser.add_argument("--idle-seconds", type=int, default=60)
     parser.add_argument("--keep", action="store_true")
     parser.add_argument(
@@ -83,6 +87,24 @@ def parse_args() -> argparse.Namespace:
         help="serve probe: one lifetime per session and no timed samples",
     )
     args = parser.parse_args()
+    windows: dict[str, int] = {}
+    if args.eviction_window and args.probe != ["eviction"]:
+        parser.error("--eviction-window requires --probe eviction alone")
+    for entry in args.eviction_window or ():
+        match = re.fullmatch(r"([a-zA-Z0-9_-]{1,64})=(-?[0-9]+)", entry)
+        if match is None:
+            parser.error("--eviction-window: expected LABEL=INTEGER (1–64 letters, digits, _ or - in labels)")
+        label, value = match.groups()
+        try:
+            window = int(value)
+        except ValueError:
+            parser.error(f"--eviction-window: invalid integer for {label!r}")
+        if label in windows:
+            parser.error(f"--eviction-window: duplicate label {label!r}")
+        if window < 8_192:
+            parser.error(f"--eviction-window: {label!r} must be at least 8192 tokens")
+        windows[label] = window
+    args.eviction_window = windows
     names = args.session or ["fresh"]
     if "eviction" in (args.probe or ()) and (
         args.probe != ["eviction"] or len(names) != 1 or names[0] == "fresh" or args.keep
@@ -311,24 +333,34 @@ async def evict_cycles(home: Path, sid: str, budget: int, stub_url: str) -> list
         return reports
 
 
-def eviction_replay(source: Path) -> dict[str, Any]:
+def eviction_replay(source: Path, windows: dict[str, int]) -> dict[str, Any]:
     revision = subprocess.check_output(["git", "-C", str(TREE_SRC.parent), "rev-parse", "HEAD"], text=True).strip()
     original = replay_files(source)
     result: dict[str, Any] = {"revision": revision, "zeta_file": zeta.__file__, "session": source.name,
                               "source_files": original, "budgets": {}}
     try:
         with Sandbox("sandbox-eviction") as box:
+            # Configured models have no catalog entry on the stub, so their
+            # context metadata comes from the same settings as a user profile.
+            models = "".join(
+                f"[openai.endpoints.replay.models.configured-{label}]\ncontext_window = {window}\n"
+                for label, window in windows.items()
+            )
             settings = validate_home_settings(f'''
 [openai.endpoints.replay]
 base_url = "{box.stub_url}/v1"
 auth = "none"
 catalog = "openrouter"
-'''.encode(), box.root)
-            for label, provider, model, expected in (
-                ("baseline", "codex", "gpt-5.6-sol", 200_000),
-                ("known", "openai", "openai:replay/known", 32_768),
-                ("unknown", "openai", "openai:replay/unknown", 8_192),
-            ):
+{models}'''.encode(), box.root)
+            matrix = (
+                [(label, "openai", f"openai:replay/configured-{label}", window) for label, window in windows.items()]
+                if windows else [
+                    ("baseline", "codex", "gpt-5.6-sol", 200_000),
+                    ("known", "openai", "openai:replay/known", 32_768),
+                    ("unknown", "openai", "openai:replay/unknown", 8_192),
+                ]
+            )
+            for label, provider, model, expected in matrix:
                 home = box.root / "home"
                 (home / "sessions").mkdir(parents=True)
                 box.use_home(home)
@@ -339,12 +371,13 @@ catalog = "openrouter"
                     raise OSError("retained source changed before replay")
                 budget, _, metadata = prepare_session_budget(
                     home, settings.openai_endpoints, provider, model,
-                    override=expected if label == "baseline" else None,
+                    override=expected if provider == "codex" else None,
                 )
-                if budget != expected or (provider == "openai" and (metadata is None or metadata.window != budget)):
-                    raise RuntimeError(f"unexpected {label} replay budget: {budget}")
+                window = (metadata.context_window if windows else metadata.window) if metadata else None
+                if budget != expected or (provider == "openai" and window != budget):
+                    raise RuntimeError(f"unexpected {label} replay budget: {budget} (metadata window: {window})")
                 result["budgets"][label] = {
-                    "token_budget": budget, "metadata_window": metadata.window if metadata else None,
+                    "token_budget": budget, "metadata_window": window,
                     "free_before_copy": free,
                     "cycles": asyncio.run(evict_cycles(home, source.name, budget, box.stub_url)),
                 }
@@ -967,7 +1000,7 @@ def sandbox_sessions(box: Sandbox, names: list[str]) -> tuple[Path, dict[str, An
 def main() -> None:
     names = ARGS.session or ["fresh"]
     if ARGS.probe == ["eviction"]:
-        print(json.dumps(eviction_replay(retained_session(names[0])), indent=2))
+        print(json.dumps(eviction_replay(retained_session(names[0]), ARGS.eviction_window), indent=2))
         return
     selected = set(ARGS.probe or PROBES)
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
