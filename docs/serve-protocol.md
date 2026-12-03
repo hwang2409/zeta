@@ -255,8 +255,9 @@ If the resident owner disconnects first, existing participants keep using the
 same runtime, turn, approvals, and relay. Join and leave do not change relay
 presence, bindings, or metadata. Relay imports and notification wakes stay on
 that runtime; relay request authority stays scoped to that exact session. New
-participants cannot join until there is a connected resident owner. When the last participant leaves and no
-owner or acquisition remains, the server releases the session once using the
+participants cannot join until there is a connected resident owner. When the
+last participant leaves and no owner or acquisition remains, the server releases
+the session once using the
 last committed owner's `approval_reconnect` and `turn_reconnect` features, not
 the last participant's features. Server shutdown releases without reconnect
 grace.
@@ -320,8 +321,8 @@ connection. Closing records count against capacity until cleanup settles.
 
 When a multi controller disconnects with no other controller presence on its
 session, that session can keep its own reconnect grace. Parked sessions likewise
-keep their own grace. While in grace, a resident
-session can be reclaimed in place only by `hello` with its exact `session_id`
+keep their own grace. While in grace, a resident session can be reclaimed in
+place only by `hello` with its exact `session_id`
 or by `resume` with `resume_attach` negotiated and that exact id. Any
 controller that presents the exact id this way reclaims it, not only the one
 that disconnected: the server has no client identity, and the trust model is

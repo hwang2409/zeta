@@ -146,6 +146,8 @@ async def test_terminal_replay_exit_revokes_authority_and_releases_last_presence
             newcomer, _, _ = await _connect(extra=FEATURES)
             assert (await newcomer.request(2, JOIN, {"session_id": sid}))["error"] == {
                 "code": -32003, "message": "session is not live with a resident owner",
+                "data": {"code": "session_mismatch"},
+
             }
         # test-contract: seam owner loss does not release a record that still has a participant.
         release.assert_not_called()
