@@ -695,8 +695,10 @@ class SessionControllers:
     def acquisition_target(
         self, connection: object, session_id: str, *, reconnect: bool,
     ) -> SessionController | None:
-        """Find a resident target, refusing another controller's charge before setup."""
+        """Find a resident target, refusing an existing reservation before lifecycle fences."""
         self._require_open()
+        if isinstance(self._by_session.get(session_id), SessionAcquisition):
+            raise self._controlled(session_id)
         record = self.resident(session_id)
         if record is not None:
             self._require_acquirable(connection, record, session_id, reconnect=reconnect)
@@ -729,8 +731,7 @@ class SessionControllers:
         """Reserve a session synchronously, before any target setup can await."""
         resident = self.acquisition_target(connection, session_id, reconnect=candidate is None)
         existing = self._by_session.get(session_id)
-        if isinstance(existing, SessionAcquisition):
-            raise self._controlled(session_id)
+        assert not isinstance(existing, SessionAcquisition)
         target = candidate if candidate is not None else resident
         if target is None or target.closing:
             raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "session is not active")
