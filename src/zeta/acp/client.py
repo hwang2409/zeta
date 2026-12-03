@@ -93,6 +93,8 @@ class BoundedACPTransport:
         self.unknown_session_update = 0
         self.unknown_notification = 0
         self.session_id: str | None = None
+        # Only a confirmed ID may be used for prompt, cancel, or close.
+        self._pending_session_id: str | None = None
         self.prompting = False
         self.prompt_settled = asyncio.Event()
         self.incoming: dict[int | str, str] = {}
@@ -216,10 +218,19 @@ class BoundedACPTransport:
         self.outgoing[request_id] = None
         if request_method == "session/prompt":
             self.prompt_settled.set()
-        if request_method == "initialize" and "result" in message:
+        if "result" in message:
             result = message["result"]
-            if not isinstance(result, dict) or type(result.get("protocolVersion")) is not int:
-                self.fail("acp_protocol", "invalid protocol version")
+            if request_method == "initialize":
+                if not isinstance(result, dict) or type(result.get("protocolVersion")) is not int:
+                    self.fail("acp_protocol", "invalid protocol version")
+            elif request_method == "session/new":
+                session_id = result.get("sessionId") if isinstance(result, dict) else None
+                known_id = self.session_id or self._pending_session_id
+                if not isinstance(session_id, str) or not session_id or known_id not in (None, session_id):
+                    self.fail("acp_protocol", "invalid session id")
+                    return False
+                self.session_id = session_id
+                self._pending_session_id = None
         return self.failure is None
 
     def _accept_request(self, method: str, message: dict[str, Any]) -> bool:
@@ -247,7 +258,10 @@ class BoundedACPTransport:
             self.unknown_notification += 1  # Bounded by accepted raw wire bytes.
             return False
         params = message.get("params")
-        if not isinstance(params, dict) or not self.prompting or params.get("sessionId") != self.session_id:
+        session_id = params.get("sessionId") if isinstance(params, dict) else None
+        known_id = self.session_id or self._pending_session_id
+        if (not isinstance(session_id, str) or not session_id or known_id not in (None, session_id)
+                or (self.session_id is None and sum(m == "session/new" for m in self.outgoing.values()) != 1)):
             self.fail("acp_protocol", "invalid update session")
             return False
         update = params.get("update")
@@ -265,6 +279,8 @@ class BoundedACPTransport:
         except (ValidationError, RecursionError):
             self.fail("acp_protocol", "invalid update")
             return False
+        if known_id is None:
+            self._pending_session_id = session_id
         return True
 
     async def close(self) -> None:
