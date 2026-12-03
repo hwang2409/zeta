@@ -476,7 +476,7 @@ class AccountStore(_AccountRegistry):
         return self.accounts / account.provider / account.name / credential_filename(account.provider)
 
     def resolve_account(
-        self, provider: str, account: AccountId | None = None
+        self, provider: str, account: AccountId | None = None, *, reference: str | None = None
     ) -> AccountId:
         """Resolve an account or the global default."""
 
@@ -485,6 +485,8 @@ class AccountStore(_AccountRegistry):
             raise ValueError("invalid account provider")
         if account is not None and account.provider != provider:
             raise ValueError("account provider does not match")
+        if account is None and reference is not None:
+            account = self.resolve_reference(provider, reference)
         resolved = account or self.default(provider) or AccountId(provider, "default")
         with self.credential_guard(
             resolved, timeout=credential_wait_timeout_seconds()
@@ -1163,7 +1165,7 @@ def _live_child_pins(session_path: Path, account: AccountId) -> bool:
         if "agent_lifecycle.json" not in files or not session_is_live(Path(root)):
             continue
         pins = _read_child_account_pins(Path(root))
-        if pins.get(account.provider) == str(account):
+        if str(account) in pins.values():
             return True
     return False
 
@@ -1188,7 +1190,7 @@ def _live_session_pins(sessions_root: Path, account: AccountId) -> bool:
                 raise AccountError(
                     "could not verify live session account pins"
                 ) from exc
-            if metadata.selected_accounts.get(account.provider) == str(account):
+            if str(account) in metadata.selected_accounts.values():
                 return True
         if _live_child_pins(path, account):
             return True

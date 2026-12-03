@@ -7,7 +7,8 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ..accounts.session import account_provider, api_key_mode
+from ..account_pins import account_pin_key
+from ..accounts.session import api_key_mode
 from ..core.abort import AbortSignal
 from ..core.checkpoints import _now
 from ..core.store._async_writes import (
@@ -116,12 +117,12 @@ async def _resume_child(
         def load_backend() -> tuple[Any, Any, dict[str, str] | None]:
             context = getattr(parent, "account_context", None)
             if saved["account_pins"] == "pending":
-                context = context.child_snapshot(saved["provider"]) if context is not None else None
+                context = context.child_snapshot(saved["provider"], saved["model"]) if context is not None else None
                 selected = {name: str(pin) for name, pin in context.snapshot().items()} if context is not None else {}
                 return _resolve_backend(parent, saved, context), context, selected
             elif context is not None:
-                context = context.restore_child_snapshot(saved["provider"], pins)
-            elif account_provider(saved["provider"]) in pins and not api_key_mode(saved["provider"]):
+                context = context.restore_child_snapshot(saved["provider"], pins, saved["model"])
+            elif account_pin_key(saved["provider"], saved["model"]) in pins and not api_key_mode(saved["provider"]):
                 raise ValueError("saved account context is unavailable")
             return _resolve_backend(parent, saved, context), context, None
 

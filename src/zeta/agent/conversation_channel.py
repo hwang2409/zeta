@@ -9,7 +9,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from ..accounts.session import SessionAccountContext, account_provider
+from ..account_pins import account_provider
+from ..accounts.session import SessionAccountContext
 from ..accounts.status import AccountStatus, account_status_text
 from ..core.agent_progress import publish_child_ended
 from ..core.checkpoints import ConversationEntry
@@ -224,8 +225,8 @@ class HoldWake:
         self._woken = True
         # a subscription hold names its account; a rate limit uses the child's pin
         accounts = (
-            self._accounts.snapshot()
-            if hasattr(self._accounts, "snapshot")
+            self._accounts.selected_accounts()
+            if isinstance(self._accounts, SessionAccountContext)
             else self._accounts
         )
         pinned = accounts.get(account_provider(str(hold["provider"])) or "")

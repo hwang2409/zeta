@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from ...account_pins import pin_key_provider
 from ...config.tool_policy import validate_tool_patterns
 from ...models.catalog import OpenAIModelName
 from ...skills import SkillCatalog
@@ -37,20 +38,19 @@ def _account_metadata(
     selected = value.get("selected_accounts", {})
     sequences = value.get("account_switch_sequences", {})
     boundaries = value.get("native_context_boundaries", {})
-    valid_providers = {"anthropic", "codex"}
     if (
         type(selected) is not dict
         or any(
-            provider not in valid_providers
+            (provider := pin_key_provider(key)) is None
             or type(account) is not str
             or not account.startswith(f"{provider}:")
-            for provider, account in selected.items()
+            for key, account in selected.items()
         )
         or any(
             type(items) is not dict
             or any(
-                provider not in valid_providers or type(number) is not int or number < 0
-                for provider, number in items.items()
+                pin_key_provider(key) is None or type(number) is not int or number < 0
+                for key, number in items.items()
             )
             for items in (sequences, boundaries)
         )

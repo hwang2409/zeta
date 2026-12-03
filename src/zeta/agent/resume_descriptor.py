@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from ..account_pins import pin_key_provider
 from ..storage_format import ACCEPTED_KEY_SETS
 from .presets import AgentPreset, valid_max_turns
 
@@ -52,4 +53,8 @@ def validate_child_resume(value: object) -> None:
     pins = value["selected_accounts"]
     require(phase in ("pending", "selected") and type(pins) is dict)
     require(phase != "pending" or not pins)
-    require(all(type(key) is str and bool(key) and type(pin) is str and pin.startswith(key + ":") and len(pin) > len(key) + 1 for key, pin in pins.items()))
+    require(all(
+        type(key) is str and (provider := pin_key_provider(key)) is not None
+        and type(pin) is str and pin.startswith(provider + ":") and len(pin) > len(provider) + 1
+        for key, pin in pins.items()
+    ))

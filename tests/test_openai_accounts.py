@@ -392,3 +392,211 @@ async def test_rejected_key_is_absent_from_real_error_surfaces(tmp_path, monkeyp
             await server.close()
     if key in rendered or "upstream-private" in rendered:
         pytest.fail("the error surface exposed the API key or provider body", pytrace=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["terminal", "serve"])
+async def test_live_openai_switch_replaces_backend_credentials(tmp_path, monkeypatch, surface):
+    from io import StringIO
+
+    from rich.console import Console
+
+    from tests.support.serve_contract import ServeClient
+    from tests.support.server_client import tcp_token
+    from zeta.accounts.session import SessionAccountContext
+    from zeta.core.session import SessionManager
+    from zeta.runtime.loop import AgentLoop
+    from zeta.server import ZetaServer
+    from zeta.skills import SkillCatalog
+    from zeta.tui.app import TUIApp
+
+    second = AccountId("openai", "second")
+    store = AccountStore(tmp_path)
+    keys = [secrets.token_hex(32), secrets.token_hex(32)]
+    for account, key in zip((ACCOUNT, second), keys, strict=True):
+        await asyncio.to_thread(StaticCredentials(store, account).save, key)
+    await asyncio.to_thread(store.set_default, second)
+    profile(tmp_path, "https://fixture.invalid/v1", "generic")
+    received = []
+
+    def respond(request):
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "model"}]})
+        assert request.url.path == "/v1/chat/completions"
+        received.append(next((i for i, key in enumerate(keys)
+                              if request.headers.get("Authorization") == f"Bearer {key}"), -1))
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": "answer"}}]})
+
+    transport = httpx.MockTransport(respond)
+    real_async, real_sync = httpx.AsyncClient, httpx.Client
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real_async(**{**kw, "transport": transport}))
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real_sync(**{**kw, "transport": transport}))
+    monkeypatch.delenv("ZETA_TEST_SCRIPTED_PROVIDER", raising=False)
+    manager = SessionManager(tmp_path)
+    def load_backend(metadata):
+        context = SessionAccountContext.load(tmp_path, manager, metadata)
+        backend, _ = build_backend("openai", MODEL, **context.backend_kwargs("openai"))
+        return backend, context
+
+    if surface == "terminal":
+        opened = await asyncio.to_thread(manager.create, provider="openai", model=MODEL, cwd=tmp_path)
+        with opened.store:
+            backend, context = await asyncio.to_thread(load_backend, opened.metadata)
+            loop = AgentLoop(backend, opened.store, skill_catalog=SkillCatalog.empty())
+            loop.account_context = context
+            output = StringIO()
+            app = TUIApp(loop, provider="openai", model=MODEL, console=Console(file=output, force_terminal=False))
+            try:
+                await app._consume_turn("first turn")
+                app._show_accounts_picker(await context.list_snapshot())
+                app._accounts_picker.index = app._accounts_picker.accounts.index(second)
+                await await_or_fail(app.accounts_picker_select(), what="switch OpenAI account")
+                assert f"account: {second}" in output.getvalue(), "terminal did not switch the live OpenAI account"
+                await app._consume_turn("second turn")
+            finally:
+                await app.close()
+        sid = opened.metadata.session_id
+    else:
+        server = ZetaServer(home=tmp_path, cwd=tmp_path, port=0, provider="openai")
+        await server.start()
+        try:
+            client = ServeClient(*await asyncio.open_connection("127.0.0.1", server.port))
+            try:
+                await client.request("hello", "hello", {"protocol_version": "1.2", "token": tcp_token(tmp_path, server.port)})
+                created = await client.request("new", "new_session", {"model": MODEL, "provider": "openai"})
+                sid = created["result"]["session"]["session_id"]
+                assert "result" in await client.request("one", "send", {"text": "first turn"})
+                await client.event("agent_end")
+                switched = await client.request("switch", "account_switch", {"session_id": sid, "account": str(second)})
+                assert "result" in switched, "serve did not switch the live OpenAI account"
+                assert "result" in await client.request("two", "send", {"text": "second turn"})
+                await client.event("agent_end")
+            finally:
+                await client.close()
+        finally:
+            await server.close()
+    assert received == [0, 1], "replacement backend did not send the selected credential"
+    resumed = await asyncio.to_thread(manager.open, sid)
+    with resumed.store:
+        backend, _ = await asyncio.to_thread(load_backend, resumed.metadata)
+        try:
+            run = backend.complete([], [], control=completion_control())
+            try:
+                assert [event async for event in run]
+            finally:
+                await run.aclose()
+        finally:
+            await backend.aclose()
+    assert received == [0, 1, 1], "resume used the profile account instead of the stored selection"
+
+
+@pytest.mark.parametrize("owner", ["root", "child"])
+def test_logout_refuses_live_openai_session_pin(tmp_path, owner):
+    from zeta.accounts.session import SessionAccountContext
+    from zeta.core.session import SessionManager
+    from zeta.core.store import ConversationStore
+
+    profile(tmp_path, "https://fixture.invalid/v1", "generic")
+    # No explicit account: the global default must still become a durable pin.
+    settings = tmp_path / "settings.toml"
+    settings.write_text(settings.read_text().replace('account = "test"\n', ""))
+    store = AccountStore(tmp_path)
+    StaticCredentials(store, ACCOUNT).save(secrets.token_hex(32))
+    store.set_default(ACCOUNT)
+    manager = SessionManager(tmp_path)
+    opened = manager.create(provider="openai", model=MODEL, cwd=tmp_path)
+    with opened.store:
+        context = SessionAccountContext.load(tmp_path, manager, opened.metadata)
+        if owner == "root":
+            with pytest.raises(AccountError, match="pinned by a live session"):
+                store.logout(ACCOUNT, sessions_root=manager.sessions_dir)
+            return
+        pins = context.child_snapshot("openai").snapshot()
+        child = ConversationStore(opened.store.session_dir / "agents", session_id="1")
+    with child:
+        child.activate_runtime_lease()
+        child.start_agent_lifecycle(
+            handle=f"{opened.metadata.session_id}:1", started_at="2026-01-01T00:00:00Z",
+            depth=1, agent_type="worker", description="child inherits parent's account",
+            selected_accounts={provider: str(account) for provider, account in pins.items()},
+        )
+        with pytest.raises(AccountError, match="pinned by a live session"):
+            store.logout(ACCOUNT, sessions_root=manager.sessions_dir)
+
+
+@pytest.mark.asyncio
+async def test_openai_child_and_model_switch_require_target_profile_account(tmp_path, monkeypatch):
+    from zeta.accounts.session import SessionAccountContext
+    from zeta.agent.child_context import resolve_child_backend
+    from zeta.core.session import SessionManager
+    from zeta.runtime.loop import AgentLoop
+    from zeta.skills import SkillCatalog
+
+    second = AccountId("openai", "second")
+    store = AccountStore(tmp_path)
+    discarded_default = AccountId("openai", "discarded")
+    await asyncio.to_thread(StaticCredentials(store, discarded_default).save, secrets.token_hex(32))
+    keys = {"fixture.invalid": secrets.token_hex(32), "other.invalid": secrets.token_hex(32)}
+    await asyncio.to_thread(StaticCredentials(store, ACCOUNT).save, keys["fixture.invalid"])
+    await asyncio.to_thread(StaticCredentials(store, second).save, keys["other.invalid"])
+    await asyncio.to_thread(store.logout, discarded_default, sessions_root=tmp_path / "sessions")
+    profile(tmp_path, "https://fixture.invalid/v1", "generic")
+    with (tmp_path / "settings.toml").open("a") as config:
+        config.write('[openai.endpoints.other]\nbase_url = "https://other.invalid/v1"\naccount = "second"\n'
+                     '[openai.endpoints.unbound]\nbase_url = "https://unbound.invalid/v1"\n')
+    other = "openai:other/model"
+    unbound = "openai:unbound/model"
+    requests = []
+
+    def respond(request):
+        host = request.url.host
+        requests.append((host, host in keys and request.headers.get("Authorization") == f"Bearer {keys[host]}"))
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": "answer"}}]})
+
+    real_async = httpx.AsyncClient
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real_async(**{**kw, "transport": transport}))
+    manager = SessionManager(tmp_path)
+    opened = await asyncio.to_thread(manager.create, provider="openai", model=MODEL, cwd=tmp_path)
+
+    async def complete(backend):
+        run = backend.complete([], [], control=completion_control())
+        try:
+            assert [event async for event in run]
+        finally:
+            await run.aclose()
+
+    with opened.store:
+        context = await asyncio.to_thread(SessionAccountContext.load, tmp_path, manager, opened.metadata)
+        initial, _ = await asyncio.to_thread(build_backend, "openai", MODEL, home=tmp_path)
+        loop = AgentLoop(initial, opened.store, skill_catalog=SkillCatalog.empty())
+        loop.account_context = context
+        try:
+            child, error = await asyncio.to_thread(resolve_child_backend, loop, unbound)
+            if child is not None:
+                await child.aclose()
+            assert child is None and error is not None, "child accepted a key profile without a valid selection"
+
+            def prepare(metadata):
+                return manager._apply_session_settings(
+                    metadata, model=other, provider="openai", approval_mode="ask", budget=8192,
+                )
+
+            def replacement(metadata):
+                selected = metadata.selected_accounts.get("openai:other")
+                assert selected == str(second), "model transition did not prepare the target profile pin"
+                return build_backend("openai", metadata.model, home=tmp_path, account=AccountId(*selected.split(":", 1)))[0]
+
+            await context.switch_model(loop, prepare=prepare, build_backend=replacement)
+            await complete(loop.backend)
+            settings = tmp_path / "settings.toml"
+            settings.write_text(settings.read_text().replace('account = "test"', 'account = "second"'))
+            child, error = await asyncio.to_thread(resolve_child_backend, loop, MODEL)
+            assert error is None
+            try:
+                await complete(child)
+            finally:
+                await child.aclose()
+            assert requests == [("other.invalid", True), ("fixture.invalid", True)], "model switch or child used the wrong endpoint credential"
+        finally:
+            await loop.close()

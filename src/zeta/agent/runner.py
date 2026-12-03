@@ -878,7 +878,8 @@ async def _run_child(
     try:
         child_account_pins = (
             await await_joined_offload(
-                account_context.child_snapshot, getattr(child_backend, "provider", None)
+                account_context.child_snapshot, getattr(child_backend, "provider", None),
+                getattr(child_backend, "model", None),
             )
             if account_context is not None
             else None

@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from rich.text import Text
 
-from ..accounts import AccountId, AccountStore, account_provider
+from ..accounts import AccountId, AccountStore
 from ..accounts.home import AccountHome, AccountHomes
 from ..config.settings import ResolvedConfig, SettingsError
 from ..config.settings import resolve as resolve_settings
@@ -529,12 +529,6 @@ def _create_app_with_root(
             )
 
         def prepare_backend(current: SessionMetadata) -> CompletionBackend | PreparedBackendState:
-            selected = current.selected_accounts.get(
-                account_provider(current.provider) or ""
-            )
-            account = (
-                AccountId(*selected.split(":", 1)) if selected is not None else None
-            )
             backend, _ = _app.build_backend(
                 current.provider,
                 current.model,
@@ -542,7 +536,7 @@ def _create_app_with_root(
                 stall_seconds=config.stream_stall_seconds,
                 stall_retries=config.stream_stall_retries,
                 token_budget=current.compaction_budget,
-                account=account,
+                account=context.selected_account(current),
                 account_runtime=context.account_runtime,
             )
             snapshot = (

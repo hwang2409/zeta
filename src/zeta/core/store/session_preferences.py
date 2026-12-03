@@ -15,6 +15,7 @@ class SessionPreferenceMixin:
         account: Any,
         *,
         boundary: int,
+        pin_key: str | None = None,
         switched: bool = False,
         lock_timeout: float | None = None,
     ) -> None:
@@ -22,7 +23,7 @@ class SessionPreferenceMixin:
 
         def update(item: Any) -> Any:
             return self._apply_account_selection(
-                item, account, boundary=boundary, switched=switched
+                item, account, boundary=boundary, switched=switched, pin_key=pin_key
             )
 
         current = self._mutate(
@@ -40,9 +41,10 @@ class SessionPreferenceMixin:
         account: Any,
         *,
         boundary: int,
+        pin_key: str | None = None,
         switched: bool,
     ) -> Any:
-        provider = account.provider
+        provider = pin_key or account.provider
         metadata.selected_accounts[provider] = str(account)
         metadata.native_context_boundaries[provider] = (
             max(boundary, metadata.native_context_boundaries.get(provider, 0) + 1)
