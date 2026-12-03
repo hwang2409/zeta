@@ -454,7 +454,7 @@ class DeliveryRequests:
                 # request reads the queued steering, and its end wakes as needed.
                 return
             steering = state.opened.store.pending_client_steering()
-            if steering is None:
+            if not steering:
                 control._schedule_background_wake(session_id)
                 return
             controllers = control.server.controllers
@@ -473,7 +473,7 @@ class DeliveryRequests:
                 control.start_turn(
                     "\n\n".join(
                         block.text
-                        for message in steering.messages
+                        for message in steering
                         for block in message.content
                         if isinstance(block, TextContent)
                     ),

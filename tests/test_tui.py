@@ -732,7 +732,7 @@ async def test_live_notification_presentation_survives_tui_resume(
         console=Console(file=output, force_terminal=False, width=160),
     )
     flow = await loop._ensure_step_delivery()
-    prepared = await flow.prepare_request("terminal_fallback", [], None)
+    prepared = await flow.prepare_request("terminal_fallback", [])
     assert prepared.notification_ids == (notification.id,)
     event = loop._delivery_publication_events(flow.active_publications)[0]
     rendered = render_event(event)
@@ -798,7 +798,7 @@ async def test_canceled_live_notification_marks_presentation_before_resume(
         console=Console(file=output, force_terminal=False, width=160),
     )
     flow = await loop._ensure_step_delivery()
-    await flow.prepare_request("terminal_fallback", [], None)
+    await flow.prepare_request("terminal_fallback", [])
     event = loop._delivery_publication_events(flow.active_publications)[0]
     rendered = render_event(event)
     assert rendered is not None
@@ -15128,7 +15128,7 @@ async def test_tui_ollama_model_switch_keeps_budget_equal_everywhere(
             text="done",
         )
         flow = await loop._ensure_step_delivery()
-        prepared = await flow.prepare_request("after_tools", [], None)
+        prepared = await flow.prepare_request("after_tools", [])
         assert prepared.notification_ids
     finally:
         await loop.close()
@@ -15745,7 +15745,7 @@ async def test_account_switch_applies_prepared_compaction_budget(
             text="done",
         )
         flow = await loop._ensure_step_delivery()
-        assert (await flow.prepare_request("after_tools", [], None)).notification_ids
+        assert (await flow.prepare_request("after_tools", [])).notification_ids
     finally:
         await loop.close()
         opened.store.close()
