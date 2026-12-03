@@ -13,6 +13,7 @@ from rich.panel import Panel
 from rich.syntax import Syntax
 from rich.text import Text
 
+from ...acp.config import ACP_AGENT_ARGUMENT
 from ...protocol.types import StreamEvent, ToolCall, ToolResult, flatten_tool_content
 from .. import theme
 from .shared import BoundedToolOutput, scan_tool_output
@@ -140,7 +141,7 @@ def safe_text(value: str, *, style: str, wrap: bool = False) -> Text:
 
 def tool_header(call: ToolCall) -> RenderableType:
     if call.name == "delegate_acp":
-        return safe_text(f"external acp: {call.arguments.get('agent', '?')}", style=theme.COMMAND)
+        return safe_text(f"external acp: {call.arguments.get(ACP_AGENT_ARGUMENT, '?')}", style=theme.COMMAND)
     value = command(call.arguments)
     if value is not None:
         return Columns(

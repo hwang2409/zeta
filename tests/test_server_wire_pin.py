@@ -73,7 +73,11 @@ async def test_real_unix_wire_pin_allows_only_w4_deltas(tmp_path: Path) -> None:
         case = pin["case"]
         role, _hello, version, raw_features = case.split(" ", 3)
         features = ast.literal_eval(raw_features)
-        hello_contract = await ServeContract.start(tmp_path / f"hello-{index}", "unix")
+        root = tmp_path / f"hello-{index}"
+        home = root / "home"
+        home.mkdir(parents=True)
+        (home / "acp.json").write_text('{"agents":{"sample":{"command":"false","args":[]}}}')
+        hello_contract = await ServeContract.start(root, "unix")
         try:
             client = await hello_contract.connect(role)  # type: ignore[arg-type]
             actual = await client.request_raw(

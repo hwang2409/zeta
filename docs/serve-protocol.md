@@ -2164,8 +2164,9 @@ they cannot grant persistent or zeta tool execution authority.
 Only trusted home-level `$ZETA_HOME/acp.json` selects Agent executables. An ACP
 Agent runs with the local process user's authority; it is not sandboxed and may
 act without asking. The calling session's cwd is fixed for the delegation and
-is not a tool argument. Restart zeta TUI and serve processes to pick up changes
-to the configured Agents. No new JSON-RPC method, event, or protocol version is
+is not a tool argument. If ACP config is absent, has no enabled Agents, or is
+invalid, `delegate_acp` is not loaded and `hello.result.notices` reports why.
+Restart zeta TUI and serve processes to pick up changes to the configured Agents. No new JSON-RPC method, event, or protocol version is
 introduced; existing clients need no protocol upgrade.
 
 When a served session reaches the configured provider-turn limit, the

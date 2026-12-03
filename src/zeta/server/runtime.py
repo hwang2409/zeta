@@ -13,6 +13,7 @@ from typing import Any
 
 from ..accounts import AccountId, account_provider, api_key_mode
 from ..accounts.home import AccountHome, AccountHomes
+from ..acp.config import ACPToolConfig
 from ..config.settings import load_settings
 from ..config.settings import resolve as resolve_settings
 from ..core.approval import ApprovalPolicy
@@ -211,6 +212,7 @@ class ServerRuntime:
 
     # one shared object: sibling() copies the reference
     _launch_scope: ReadScope | _LaunchScopeState = _LaunchScopeState.NOT_CAPTURED
+    acp_config: ACPToolConfig | None = None
 
     def __init__(
         self,
@@ -354,6 +356,7 @@ class ServerRuntime:
             "_server_disallowed_tools", "_require_tools", "_allow_hooks",
             "_auto_memory", "_cli_yolo", "_max_turns", "_test_scripted_provider",
             "backend_factory", "manager", "retention_event_sink", "retention_wake", "_launch_scope",
+            "acp_config",
         ):
             if hasattr(self, name):
                 setattr(runtime, name, getattr(self, name))
@@ -930,6 +933,7 @@ class ServerRuntime:
             project_id=project_id,
             on_plan_mode_change=persist_plan_mode,
             telemetry=self.telemetry,
+            acp_config=self.acp_config,
             require_selected_account=(
                 self.backend_factory is None and not self._test_scripted_provider
             ),

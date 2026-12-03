@@ -21,9 +21,10 @@ from tests.support.owned import owned_app
 from tests.support.serve_close import close_serve
 from tests.support.sockets import short_socket_path
 from tests.test_server import _event, _frames_until_event, _ready, _request
-from zeta.acp import ACPDelegation, ACPError
 from zeta.acp import client as limits
+from zeta.acp.client import ACPError
 from zeta.acp.config import ACPAgentConfig
+from zeta.acp.delegation import ACPDelegation
 from zeta.core.approval import ApprovalDecision, ApprovalPolicy
 from zeta.core.session import env_home
 from zeta.core.store import ConversationStore
@@ -31,7 +32,6 @@ from zeta.protocol.types import TextContent, ToolCall
 from zeta.runtime.loop import AgentLoop
 from zeta.server import ZetaServer
 from zeta.skills import SkillCatalog
-from zeta.tools._shared.user_discovery import apply_external_tools
 from zeta.tools.approval_gate import ApprovalGate
 from zeta.tools.registry import ToolRegistry
 from zeta.tui.app import TUIApp
@@ -604,10 +604,9 @@ async def test_invalid_or_empty_home_disables_packaged_acp(tmp_path, monkeypatch
         (home / "acp.json").write_text('{"agents":{"fixture":{"command":"ignored","args":[],"enabled":false}}}')
     registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
     try:
-        discovery = apply_external_tools(registry, home=home, project_dir=None)
         assert not {"delegate_acp", "acp_permission"}.intersection(s["name"] for s in registry.schemas)
         assert "agent" in registry.registered_names
-        notice, = discovery.notices
+        notice, = registry.tool_load_notices
         assert "delegate_acp disabled" in notice and MARKER not in notice
     finally:
         await registry.close()

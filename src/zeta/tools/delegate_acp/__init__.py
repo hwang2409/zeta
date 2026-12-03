@@ -7,9 +7,7 @@ from collections.abc import Mapping
 from functools import partial
 from typing import Any
 
-from ...acp import ACPDelegation, ACPError
-from ...acp.client import WIRE_BYTES
-from ...acp.config import ACPAgentConfig, ACPConfigError, load_acp_config
+from ...acp.config import ACP_AGENT_ARGUMENT, ACPAgentConfig, acp_tool_config
 from ...protocol.types import StructuredToolResult
 from ...runtime.execution import AbortSignal, ToolExecutionContext, ToolStreamPublisher
 from .._results import _error_result, _success_result, text_block
@@ -27,9 +25,12 @@ async def _delegate(
     execution_context: ToolExecutionContext,
     stream_publisher: ToolStreamPublisher | None = None,
 ) -> StructuredToolResult:
+    from ...acp.client import WIRE_BYTES, ACPError
+    from ...acp.delegation import ACPDelegation
+
     del abort_signal
 
-    agent = arguments["agent"]
+    agent = arguments[ACP_AGENT_ARGUMENT]
     if stream_publisher is not None:
         stream_publisher.set_metadata({"source": "acp", "agent": agent})
 
@@ -76,13 +77,10 @@ async def _delegate(
 
 
 def register(registry: ToolRegistry) -> None:
-    try:
-        agents = load_acp_config()
-    except ACPConfigError as exc:
-        registry.tool_load_notices += (f"tools · delegate_acp disabled: {exc}",)
-        return
+    config = registry.acp_config or acp_tool_config()
+    registry.tool_load_notices += config.notices
+    agents = config.agents
     if not agents:
-        registry.tool_load_notices += ("tools · delegate_acp disabled: no enabled Agents in home acp.json",)
         return
     registry.register_session_tool(
         "delegate_acp", partial(_delegate, agents), binding="shared",
@@ -91,9 +89,9 @@ def register(registry: ToolRegistry) -> None:
             "the final result returns when that Agent finishes. This does not create a zeta child session."
         ),
         parameters={
-            "type": "object", "additionalProperties": False, "required": ["agent", "task"],
+            "type": "object", "additionalProperties": False, "required": [ACP_AGENT_ARGUMENT, "task"],
             "properties": {
-                "agent": {"type": "string", "enum": list(agents)},
+                ACP_AGENT_ARGUMENT: {"type": "string", "enum": list(agents)},
                 "task": {"type": "string", "minLength": 1, "maxLength": 100_000},
             },
         },

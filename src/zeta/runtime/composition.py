@@ -11,6 +11,7 @@ from typing import Any
 
 from ..accounts import SessionAccountContext, account_provider
 from ..accounts.home import AccountHomes
+from ..acp.config import ACPToolConfig, acp_tool_config
 from ..agent.recovery_lease import bootstrap_agent_children
 from ..config.settings import ResolvedConfig
 from ..config.tool_policy import ToolPolicy
@@ -108,6 +109,7 @@ def compose_runtime(
     require_selected_account: bool = True,
     telemetry: Telemetry | None = None,
     durable_relay: bool = False,
+    acp_config: ACPToolConfig | None = None,
 ) -> RuntimeComposition:
     """Build one session, policy, loop, and tool registry for any frontend."""
 
@@ -280,6 +282,7 @@ def compose_runtime(
             loop_kwargs["max_turns"] = max_turns
         registry = ToolRegistry(
             opened.store.cwd,
+            acp_config=acp_config or acp_tool_config(home),
             skill_catalog=skill_catalog,
             agent_catalog=agent_catalog,
             project_id=metadata.project_id,

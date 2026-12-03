@@ -21,6 +21,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from ..acp.config import ACPToolConfig
 from ..agent.receipt import MIN_AGENT_RECEIPT_BYTES
 from ..config.tool_policy import ToolPolicy, parse_tool_selector
 from ..core.abort import AbortGenerationRegistry
@@ -248,6 +249,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         image_policy: ImagePolicy = ANTHROPIC_IMAGE_POLICY,
         account_context: Any = None,
         mcp_limits: Any = None,
+        acp_config: ACPToolConfig | None = None,
     ) -> None:
         """Create a registry with a shared tool-output limit.
         ``max_output_chars`` bounds ordinary tool results. Terminal agent
@@ -351,6 +353,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         self._closed = False
         self._close_task: asyncio.Task[tuple[str, ...]] | None = None
         self.web_clients = SessionWebClients()
+        self.acp_config = acp_config
         self.tool_load_notices: tuple[str, ...] = ()
         self._cleanup_callbacks: list[Callable[[], Awaitable[None]]] = []
         self.skill_catalog = skill_catalog
@@ -901,7 +904,13 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             self._closed = True
             self._close_task = asyncio.create_task(self._close(background_task_cause))
         cancellation = _DeferredCancellation()
-        killed = await cancellation.finish(self._close_task)
+        close_task = self._close_task
+        try:
+            killed = await cancellation.finish(close_task)
+        except BaseException:
+            if self._close_task is close_task:
+                self._close_task = None
+            raise
         if cancellation.cancelled:
             raise asyncio.CancelledError
         return killed
