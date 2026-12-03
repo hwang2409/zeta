@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..project_registry import ProjectRegistry
 from . import SentLedgerOutcome, SentMessageTracker
+
+if TYPE_CHECKING:
+    from ..project_inbox import InboxMessageSender
 
 _Signature = tuple[int, tuple[tuple[str, int], ...]]
 
@@ -54,7 +57,7 @@ class ProjectInboxScanner:
         """The last poll's durable-intent recovery failure, if any."""
         return self._recovery_warning
 
-    def poll(self) -> tuple[tuple[dict[str, Any], ...] | None, tuple[dict[str, Any], ...]]:
+    def poll(self) -> tuple[tuple[InboxMessageSender, ...] | None, tuple[dict[str, Any], ...]]:
         """Return one complete incoming and sent snapshot for a supervisor."""
         self._recovery_warning = None
         if self.tracker is not None and self.inbox.generation_enabled:
@@ -74,7 +77,7 @@ class ProjectInboxScanner:
 
     def _poll_by_generation(
         self,
-    ) -> tuple[tuple[dict[str, Any], ...] | None, tuple[dict[str, Any], ...]]:
+    ) -> tuple[tuple[InboxMessageSender, ...] | None, tuple[dict[str, Any], ...]]:
         """Skip the whole scan when no inbox generation moved since last poll."""
         signature = self._generation_signature()
         if self._signature is not None and signature == self._signature:
@@ -96,7 +99,7 @@ class ProjectInboxScanner:
             for target in sorted(targets)
         )
 
-    def scan(self) -> tuple[dict[str, Any], ...] | None:
+    def scan(self) -> tuple[InboxMessageSender, ...] | None:
         current = self._directory_fingerprint()
         if self._fingerprint is not None and current == self._fingerprint:
             return None

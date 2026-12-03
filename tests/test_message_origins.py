@@ -31,6 +31,7 @@ from zeta.core.store import ConversationStore
 from zeta.mcp import MCPPrompt, MCPPromptArgument
 from zeta.memory.reconciler import Transcript, prepare_request
 from zeta.model_input import ModelInputEnvelope
+from zeta.project_inbox import InboxMessageSender
 from zeta.protocol.types import (
     MESSAGE_ORIGIN_METADATA,
     Message,
@@ -621,7 +622,7 @@ async def _audit_production_row(path: str, tmp_path: Path) -> dict[str, object]:
             session_id = None
 
             @staticmethod
-            def scan() -> tuple[dict[str, object], ...]:
+            def scan() -> tuple[InboxMessageSender, ...]:
                 return ({"message_id": "message", "sender": {"project": "sender", "session": "1"}},)
 
             @staticmethod
@@ -629,7 +630,7 @@ async def _audit_production_row(path: str, tmp_path: Path) -> dict[str, object]:
                 return ()
 
             @staticmethod
-            def poll() -> tuple[tuple[dict[str, object], ...], tuple[dict[str, object], ...]]:
+            def poll() -> tuple[tuple[InboxMessageSender, ...], tuple[dict[str, object], ...]]:
                 return Scanner.scan(), Scanner.scan_sent()
 
         loop._inbox_scanner = Scanner()

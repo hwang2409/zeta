@@ -10,6 +10,7 @@ from ...agent.pending_delivery import NotificationInput
 from ...project_inbox import (
     SENT_STATUS_EVENT,
     InboxError,
+    InboxMessageSender,
     ProjectInboxScanner,
 )
 from ...project_inbox_sent import SentMessageTracker
@@ -22,7 +23,7 @@ _MAX_SENT_STATUS_LINES = 10
 
 @dataclass(frozen=True, slots=True)
 class _PollResult:
-    messages: tuple[dict[str, Any], ...]
+    messages: tuple[InboxMessageSender, ...]
     sent: tuple[dict[str, Any], ...]
 
 

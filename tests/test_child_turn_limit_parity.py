@@ -112,6 +112,8 @@ async def _unset_child_snapshot(
 
     # test-contract: seam release the nested child after the finish-gate notice turn
     monkeypatch.setattr(finish_gate_module, "_wait_for_finish", wait_for_finish)
+    # test-contract: seam fix foreground elapsed time so rounding cannot hide the duration
+    monkeypatch.setattr(agent_runner_module, "_lifecycle_elapsed", lambda _lifecycle: 0.1)
     catalog = AgentCatalog(
         (
             AgentPreset(
