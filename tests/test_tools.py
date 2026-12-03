@@ -27,7 +27,11 @@ from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
 from tests.support.processes import read_pid_file, wait_pid_exited
 from zeta.agent.receipt import build_agent_receipt, receipt_message_size
-from zeta.core.process_env import CREDENTIAL_ENV_NAMES, subprocess_env
+from zeta.core.process_env import (
+    CREDENTIAL_ENV_NAMES,
+    acp_subprocess_env,
+    subprocess_env,
+)
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
     MessageOrigin,
@@ -3048,6 +3052,47 @@ async def test_session_host_commands_reach_approved_cwd_bash_spawn(
         assert result["structuredContent"]["stdout"] == "approved-pass"
     finally:
         await registry.close()
+
+
+def test_acp_subprocess_env_keeps_os_context_but_denies_credentials_and_zeta_vars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "settings.toml").write_text('env_passthrough = ["GH_TOKEN"]\n', encoding="utf-8")
+    keep = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path / "user"),
+        "LANG": "en_US.UTF-8",
+        "TMPDIR": str(tmp_path / "temp"),
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+        "XDG_RUNTIME_DIR": "/run/user/1000",
+        "SSH_AUTH_SOCK": "/tmp/keyring.sock",
+        "__CF_USER_TEXT_ENCODING": "0x1F5:0x0:0x0",
+    }
+    denied = {
+        "ZETA_HOME": str(tmp_path),
+        "ZETA_ACCOUNT_HOME": "/account",
+        "ZETA_SESSION_ID": "session",
+        "ZeTa_Private": "private",
+        "GH_TOKEN": "fake-passthrough",
+        "x-api-key": "fake-exact-match",
+        "SOME_SERVICE_SECRET": "fake-suffix-match",
+    }
+    for name, value in (keep | denied | {"TMUX": "host", "TMUX_PANE": "%1"}).items():
+        monkeypatch.setenv(name, value)
+    for name in ("TMUX_TMPDIR", "GIT_TERMINAL_PROMPT", "DEBIAN_FRONTEND", "PAGER", "GIT_PAGER"):
+        monkeypatch.delenv(name, raising=False)
+
+    overrides = {"zEtA_OTHER": "override", "NEW_TOKEN": "fake-override", "PAGER": "less"}
+    env = acp_subprocess_env(overrides)
+
+    assert not (denied.keys() | {"zEtA_OTHER", "NEW_TOKEN", "ZETA_TOOL_SUBPROCESS"}) & env.keys()
+    assert {name: env[name] for name in keep} == keep
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+    assert env["DEBIAN_FRONTEND"] == "noninteractive"
+    assert env["GIT_PAGER"] == "cat"
+    assert env["PAGER"] == "less"
+    assert {"TMUX", "TMUX_PANE"}.isdisjoint(env)
+    assert env["TMUX_TMPDIR"] == str(tmp_path / "run" / "tmux")
 
 
 def test_subprocess_env_passthrough_matches_exact_names(
