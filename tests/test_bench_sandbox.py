@@ -420,14 +420,22 @@ def test_sandbox_setup_failure_removes_root_and_closes_stub(
     assert [stub.closed for stub in stubs] == ([] if failing == "stub" else [True])
 
 
-@pytest.mark.parametrize("failure", [None, "low-disk", "symlink", "hardlink"])
-def test_eviction_replay_owns_only_private_top_level_files(tmp_path, failure):
+@pytest.mark.parametrize("scenario", ["eviction", "fallback", "low-disk", "symlink", "hardlink"])
+def test_eviction_replay_owns_only_private_top_level_files(tmp_path, scenario):
     from zeta.core.session import SessionManager
+    from zeta.protocol.types import Message, MessageRole, ToolCall, ToolUseContent
 
     home = tmp_path / "source"
     opened = SessionManager(home).create(provider="ollama", model="fixture", cwd=tmp_path, auto_project=False)
     sid = opened.metadata.session_id
-    opened.store.close()
+    try:
+        if scenario == "fallback":
+            # Eviction protects agent calls that have no durable result.
+            opened.store.append_message(Message(MessageRole.ASSISTANT, [
+                ToolUseContent(ToolCall("interrupted", "agent", {"message": "detail " * 130_000})),
+            ]))
+    finally:
+        opened.store.close()
     source = home / "sessions" / sid
     log = source / "conversation.jsonl"
     if not log.exists():
@@ -435,10 +443,10 @@ def test_eviction_replay_owns_only_private_top_level_files(tmp_path, failure):
     child = source / "agents" / "child"
     child.mkdir(parents=True)
     (child / "conversation.jsonl").symlink_to("missing-never-follow")
-    if failure in {"symlink", "hardlink"}:
+    if scenario in {"symlink", "hardlink"}:
         target = tmp_path / "target"
         log.rename(target)
-        if failure == "symlink":
+        if scenario == "symlink":
             log.symlink_to(target)
         else:
             os.link(target, log)
@@ -466,7 +474,7 @@ shutil.disk_usage = disk_usage
     env.update(
         PYTHONPATH=os.pathsep.join([str(site), str(ROOT / "src"), env.get("PYTHONPATH", "")]),
         REPLAY_SESSION=sid, REPLAY_CHECKS=str(record),
-        REPLAY_FREE=str(20 * 2**30 - (failure == "low-disk")),
+        REPLAY_FREE=str(20 * 2**30 - (scenario == "low-disk")),
     )
     run = subprocess.run(
         [sys.executable, str(ROOT / "scripts/bench/bench.py"), "--session", str(source), "--probe", "eviction"],
@@ -480,13 +488,13 @@ shutil.disk_usage = disk_usage
             info.st_ino, info.st_size, info.st_mtime_ns, info.st_nlink,
         )
         assert path.read_bytes() == data
-    if failure:
+    if scenario not in {"eviction", "fallback"}:
         assert run.returncode != 0
         error = {
             "low-disk": "need at least 20 GiB",
             "symlink": "refusing symlink session file",
             "hardlink": "not a regular unshared session file",
-        }[failure]
+        }[scenario]
         assert error in run.stderr
         return
     assert run.returncode == 0, run.stderr
@@ -500,5 +508,6 @@ shutil.disk_usage = disk_usage
         assert budget["token_budget"] == expected
         assert budget["metadata_window"] == (None if label == "baseline" else expected)
         first, second, third = budget["cycles"]
+        assert first["compaction_kind"] == ("summary" if scenario == "fallback" else "evict")
         assert first["source_seq_end"] < second["source_seq_end"] < third["source_seq_end"]
         assert all(row["estimated_tokens"] <= expected for row in budget["cycles"])
