@@ -8,6 +8,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 
+from ..storage_format import StorageFormatError, reject_unknown_keys
+
 _AGENT_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]*")
 
 
@@ -36,18 +38,28 @@ def load_acp_config() -> Mapping[str, ACPAgentConfig]:
         root = json.loads(text, object_pairs_hook=_unique_object)
     except (ValueError, RecursionError):
         raise ACPConfigError("invalid JSON in home acp.json") from None
-    if not isinstance(root, dict) or root.keys() != {"agents"}:
-        raise ACPConfigError("acp.json must contain only an agents object")
+    root_error = "acp.json must contain only an agents object"
+    if not isinstance(root, dict) or "agents" not in root:
+        raise ACPConfigError(root_error)
+    try:
+        reject_unknown_keys(root, "acp_config")
+    except StorageFormatError:
+        raise ACPConfigError(root_error) from None
     agents = root["agents"]
     if not isinstance(agents, dict):
         raise ACPConfigError("acp.json agents must be an object")
 
     enabled_agents = {}
+    entry_error = "acp.json agent fields must be command, args, and optional enabled"
     for name, entry in agents.items():
         if not _AGENT_NAME.fullmatch(name):
             raise ACPConfigError("invalid agent identifier in acp.json")
-        if not isinstance(entry, dict) or entry.keys() - {"command", "args", "enabled"}:
-            raise ACPConfigError("acp.json agent fields must be command, args, and optional enabled")
+        if not isinstance(entry, dict):
+            raise ACPConfigError(entry_error)
+        try:
+            reject_unknown_keys(entry, "acp_agent_config")
+        except StorageFormatError:
+            raise ACPConfigError(entry_error) from None
         command, args, enabled = entry.get("command"), entry.get("args"), entry.get("enabled", True)
         if not isinstance(command, str) or not command.strip() or "\0" in command:
             raise ACPConfigError("acp.json agent command must be a non-empty executable string")

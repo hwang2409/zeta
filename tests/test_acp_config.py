@@ -36,7 +36,6 @@ def test_load_acp_config_returns_immutable_enabled_agents(tmp_path: Path, monkey
         "[]",
         "{}",
         '{"agents": []}',
-        '{"agents": {}, "project": {"agents": {}}}',
         '{"agents": {}, "agents": {}}',
     ],
 )
@@ -87,8 +86,20 @@ def test_load_acp_config_rejects_extra_fields_even_for_agy(field, tmp_path: Path
         encoding="utf-8",
     )
 
-    with pytest.raises(ACPConfigError):
+    with pytest.raises(ACPConfigError) as error:
         load_acp_config()
+    assert str(error.value) == "acp.json agent fields must be command, args, and optional enabled"
+    assert error.value.__suppress_context__
+
+
+def test_load_acp_config_rejects_extra_root_fields_without_echoing_them(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("ZETA_HOME", str(tmp_path))
+    (tmp_path / "acp.json").write_text('{"agents": {}, "private-field": "fake"}', encoding="utf-8")
+
+    with pytest.raises(ACPConfigError) as error:
+        load_acp_config()
+    assert str(error.value) == "acp.json must contain only an agents object"
+    assert error.value.__suppress_context__
 
 
 def test_load_acp_config_ignores_project_config_and_config_path_override(tmp_path: Path, monkeypatch):

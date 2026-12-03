@@ -13,6 +13,7 @@ from unittest import mock
 import pytest
 
 from zeta.accounts.store import _read_publication_pending
+from zeta.acp.config import load_acp_config
 from zeta.agent.resume_descriptor import validate_child_resume
 from zeta.attention_forks import read_attention_fork
 from zeta.attention_records import AttentionRecord
@@ -138,7 +139,9 @@ def test_every_registry_name_has_one_production_owner() -> None:
     }
 
 
-def test_strict_production_validators_are_bound_to_registry(tmp_path: Path) -> None:
+def test_strict_production_validators_are_bound_to_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     store = ConversationStore(tmp_path / "session")
 
     def store_entry(entry_type: str) -> Validator:
@@ -148,6 +151,15 @@ def test_strict_production_validators_are_bound_to_registry(tmp_path: Path) -> N
             return True
 
         return validate
+
+    def acp_root(payload: dict[str, object]) -> object:
+        (tmp_path / "acp.json").write_text(json.dumps(payload), encoding="utf-8")
+        with monkeypatch.context() as env:
+            env.setenv("ZETA_HOME", str(tmp_path))
+            return load_acp_config()
+
+    def acp_agent(payload: dict[str, object]) -> object:
+        return acp_root({"agents": {"test-agent": payload}})
 
     def hook_root(payload: dict[str, object]) -> object:
         return _parse_hooks(payload, tmp_path / "hooks.toml")
@@ -493,6 +505,13 @@ def test_strict_production_validators_are_bound_to_registry(tmp_path: Path) -> N
         "held_at_turn_limit": True, "ancestor_target_ids": [None], "settlement_turn": 2,
     }
     cases = [
+        ShapeCase("acp_config", acp_root, {"agents": {}}, frozenset({"agents"})),
+        ShapeCase(
+            "acp_agent_config",
+            acp_agent,
+            {"command": "agent", "args": [], "enabled": True},
+            frozenset({"command", "args"}),
+        ),
         ShapeCase("child_question_state", store_entry("child_question_state"), question,
                   frozenset(question) - {"settlement_turn"}),
         ShapeCase("child_resume", validate_child_resume, resume, frozenset(resume)),
