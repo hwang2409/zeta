@@ -102,9 +102,10 @@ def _notification_message(
         "notification_ids": ids,
     }
     text = (
-        "Background updates only. They do not replace the active user request. "
-        "Continue and finish the active user request; use these updates only when "
-        "relevant.\n" + json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        "Background updates only. One line per new child completion or failure: "
+        "acknowledge or act before the user request unless no reply is needed. "
+        "Other updates only if relevant.\n"
+        + json.dumps(payload, ensure_ascii=False, sort_keys=True)
     )
     return harness_notice(
         "background update",
