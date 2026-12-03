@@ -475,10 +475,8 @@ def stop_external_process(
             os.killpg(record.pgid, signal.SIGTERM)
             time.sleep(0.1)
             after = _group_members(record, before)
-            if not record.matches(_external_launcher.identity(record.pid)):
-                raise ExternalTreeUnproven()
             if after:
-                if not after & before:
+                if not after & before or not record.matches(_external_launcher.identity(record.pid)):
                     raise ExternalTreeUnproven()
                 os.killpg(record.pgid, signal.SIGKILL)
             deadline = time.monotonic() + _STOP_TIMEOUT_SECONDS
