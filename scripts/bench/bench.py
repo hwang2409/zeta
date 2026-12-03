@@ -261,6 +261,7 @@ async def evict_cycles(home: Path, sid: str, budget: int, stub_url: str) -> list
         client = await resources.enter_async_context(httpx.AsyncClient(trust_env=False))
         backend = OllamaBackend(
             model=STUB_MODEL, base_url=stub_url, client=client, token_budget=budget,
+            model_context_window=budget,
         )
         assembler = ContextAssembler(
             store, token_budget=budget, retained_tail=opened.metadata.retained_tail,

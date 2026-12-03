@@ -469,8 +469,22 @@ def disk_usage(path):
         return type(original(path))(40 * 2**30, 0, int(os.environ["REPLAY_FREE"]))
     return original(path)
 shutil.disk_usage = disk_usage
+if windows := os.environ.get("REPLAY_WINDOWS"):
+    import atexit, json
+    from unittest.mock import patch
+    from zeta.providers.ollama import OllamaBackend
+
+    constructor = patch.object(
+        OllamaBackend, "__init__", autospec=True, side_effect=OllamaBackend.__init__,
+    ).start()
+    atexit.register(lambda: Path(windows).write_text(json.dumps([
+        call.args[0].model_context_window for call in constructor.call_args_list
+    ])))
 ''')
     record = tmp_path / "disk-checks"
+    windows = tmp_path / "stub-windows.json"
+    if scenario == "fallback":
+        env["REPLAY_WINDOWS"] = str(windows)
     env.update(
         PYTHONPATH=os.pathsep.join([str(site), str(ROOT / "src"), env.get("PYTHONPATH", "")]),
         REPLAY_SESSION=sid, REPLAY_CHECKS=str(record),
@@ -503,6 +517,8 @@ shutil.disk_usage = disk_usage
     assert result["session"] == sid and Path(result["zeta_file"]).is_relative_to(ROOT / "src")
     assert set(result["source_files"]) <= {"meta.json", "conversation.jsonl", "session_state.json"}
     assert len(record.read_text().splitlines()) == 3 * len(result["source_files"])
+    if scenario == "fallback":
+        assert json.loads(windows.read_text()) == [200_000, 32_768, 8_192]
     for label, expected in (("baseline", 200_000), ("known", 32_768), ("unknown", 8_192)):
         budget = result["budgets"][label]
         assert budget["token_budget"] == expected
