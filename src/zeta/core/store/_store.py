@@ -1213,7 +1213,7 @@ class ConversationStore(
         ref = rows.rows[-1] if rows.rows else None
         while (
             ref is not None and ref.type == "warning"
-            and self.entry(ref).data.get("kind") == WAKE_START
+            and ref.facts == (WAKE_START,)
         ):
             ref = rows.row_by_id(ref.parent_id) if ref.parent_id else None
         return ref.seq if ref is not None else 0

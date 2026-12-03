@@ -231,6 +231,8 @@ def row_facts(entry: ConversationEntry) -> object | None:
             entry.data.get("created_at"),
             entry.data.get("todo_dismissed", False),
         )
+    if entry.type == "warning":
+        return (entry.data.get("kind"),)
     if entry.type == "notification":
         data = entry.data
         return tuple(data.get(key) for key in ("kind", "task_id", "child_instance_id", "display_only"))
