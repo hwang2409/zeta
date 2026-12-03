@@ -49,7 +49,7 @@ from zeta.server.server import _Client
 pytest_plugins = ("tests.support.socket_fixtures",)
 
 TRANSPORTS: tuple[Transport, ...] = ("unix", "websocket")
-FEATURES = ("delivery_id", "user_message_event", "user_message_delivery_id", "model_input_ids")
+FEATURES = ("abort_scope", "delivery_id", "user_message_event", "user_message_delivery_id", "model_input_ids")
 PNG = bytes.fromhex(
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
     "0000000d49444154789c6360f8cf00000004000101a2e0c4b00000000049454e44ae426082"
@@ -436,7 +436,7 @@ SENDS: dict[str, Callable[[Serve], Any]] = {
 }
 
 
-def _hold_user_row(serve: Serve, gates: Gates) -> None:
+def _hold_user_row(serve: Serve, gates: Gates, *, fail: bool = False) -> None:
     """Hold the user row's append, then hold MCP startup after it installed."""
     loop_owner = serve.loop_owner
     append = loop_owner._append_turn_message
@@ -445,6 +445,8 @@ def _hold_user_row(serve: Serve, gates: Gates) -> None:
     async def held_append(message: Any, *args: Any, **kwargs: Any) -> Any:
         if message.role is MessageRole.USER:
             await gates.hold("user_row")
+            if fail:
+                raise OSError("test user row failure")
         return await append(message, *args, **kwargs)
 
     async def held_mcp() -> Any:
@@ -485,6 +487,45 @@ async def test_join_while_user_row_is_held_sees_echo_once(
         # latency bound: a replay stream's echo goes out with AGENT_START, not later
         kinds = [frame["event"] for frame in frames["before"]]
         assert kinds.index("user_message") < kinds.index("agent_start"), kinds
+    finally:
+        await serve.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", TRANSPORTS)
+@pytest.mark.parametrize("outcome", ["completed", "aborted", "failed"])
+async def test_live_replay_waits_behind_held_user_row(tmp_path: Path, transport: Transport, outcome: str) -> None:
+    gates = Gates()
+    serve = await _serve(tmp_path, transport, FakeBackend([ScriptedTurn([TextContent("ok")])]), gates)
+    try:
+        observer, _ = await serve.joined()
+        closing, _ = await serve.joined()
+        _hold_user_row(serve, gates, fail=outcome == "failed")
+        send = await serve.controller.request(serve.request_id(), "send", {"text": "first"})
+        assert send["result"]["accepted"]
+        await gates.reached("user_row")
+        steer = await serve.controller.request(serve.request_id(), "steer", {"text": "second"})
+        assert steer["result"]["accepted"]
+        cleared = await serve.controller.request(serve.request_id(), "clear_steering", {})
+        assert cleared["result"]["cleared"] == 1
+        owner_modes = [p["mode"] for p in await serve.live(serve.controller) if p["event"] == "user_message"]
+        assert owner_modes == ["send", "steer"]
+        held = await serve.live(observer)
+        await closing.close()
+        if outcome == "aborted":
+            abort = await serve.controller.request(serve.request_id(), "abort", {"scope": "foreground"})
+            assert abort["result"]["aborted"]
+            await _event(serve.controller, "turn_aborted")
+        else:
+            gates.release("user_row")
+            gates.release("mcp")
+            await _event(serve.controller, "error" if outcome == "failed" else "agent_end")
+        frames = held + await serve.live(observer)
+        echoes = [(p["seq"], p["mode"]) for p in frames if p["event"] == "user_message"]
+        assert echoes == [(1, "send"), (2, "steer")], "replay must preserve publication order"
+        assert not held, "neither echo can pass the held row"
+        if outcome == "failed":
+            assert any(p["event"] == "error" for p in frames)
     finally:
         await serve.close()
 
