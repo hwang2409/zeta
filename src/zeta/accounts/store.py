@@ -35,7 +35,7 @@ from ..core.session_files import (
     read_session_file,
     require_off_loop_lock,
 )
-from ..core.thread_call import run_must_complete_thread_call
+from ..core.thread_call import run_must_complete_thread_call, run_owned_thread_call
 from ..oauth import (
     ACCOUNT_LOCK_TURN_WAIT_SECONDS,
     OAUTH_REFRESH_TIMEOUT_SECONDS,
@@ -251,6 +251,11 @@ class AccountStore(_AccountRegistry):
                 AccountId(*key.split(":", 1))
                 for key in self._read_registry(home_fd)["accounts"]
             ]
+
+    def is_registered(self, account: AccountId) -> bool:
+        """Read the atomic registry snapshot without a credential or registry lock."""
+        with self._home() as home_fd:
+            return str(account) in self._read_registry(home_fd)["accounts"]
 
     def public_identity(self, account: AccountId) -> dict[str, str]:
         """Name an already selected account without credentials or a writer lease."""
@@ -857,6 +862,12 @@ class AccountCredentials:
     async def refresh_token(self, client: httpx.AsyncClient) -> str:
         return await self._token(client, ACCOUNT_LOCK_TURN_WAIT_SECONDS, refresh=True)
 
+    async def access_existing_token(self, client: httpx.AsyncClient) -> str:
+        """Use only the selected account; never bootstrap ambient credentials."""
+        return await self._token(
+            client, ACCOUNT_LOCK_TURN_WAIT_SECONDS, refresh=False, existing=True
+        )
+
     async def refresh_existing_token(self, client: httpx.AsyncClient) -> str:
         """Refresh a catalog account without registry lookup or bootstrap."""
         return await self._token(
@@ -1014,22 +1025,30 @@ class AccountCredentials:
 
     @asynccontextmanager
     async def _async_guard(self, *, registry: bool, timeout: float) -> Iterator[int]:
-        stack = ExitStack()
-        guard = (
-            self.store.credential_guard(self.account, timeout=timeout)
-            if registry
-            else self.store.lifecycle_guard(self.account, timeout=timeout)
-        )
-        home_fd = await asyncio.to_thread(stack.enter_context, guard)
+        guard = self.store.credential_guard if registry else self.store.lifecycle_guard
+
+        def acquire() -> tuple[ExitStack, int]:
+            stack = ExitStack()
+            return stack, stack.enter_context(guard(self.account, wait=False))
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            try:
+                stack, home_fd = await run_owned_thread_call(
+                    acquire, lambda result: result[0].close(), close_is_thread_safe=True,
+                )
+            except AccountError as exc:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise AccountCredentialLockTimeoutError(self.account) from exc
+                await asyncio.sleep(min(0.05, remaining))
+            else:
+                break
         try:
             yield home_fd
         finally:
-            release = asyncio.create_task(asyncio.to_thread(stack.close))
-            try:
-                await asyncio.shield(release)
-            except asyncio.CancelledError:
-                await release
-                raise
+            await run_must_complete_thread_call(stack.close)
 
 
 @contextmanager

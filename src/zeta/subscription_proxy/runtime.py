@@ -1,0 +1,312 @@
+"""Own the foreground Messages listener, admitted work and account homes."""
+
+import asyncio
+import json
+import os
+import secrets
+import signal
+import stat
+import sys
+from collections import deque
+from contextlib import suppress
+from http import HTTPStatus
+from ipaddress import ip_address
+from pathlib import Path
+from uuid import uuid4
+
+from .._unix_permissions import prepare_socket_directory
+from ..accounts.home import AccountHomes
+from ..accounts.publication import atomic_publish
+from ..core.http_privacy import private_http_io
+from ..core.session import account_home, env_home
+from ..protocol.types import (
+    OwnedCompletionBackend,
+    StreamEventType,
+    is_owned_completion_backend,
+)
+from ..providers.completion import CompletionControl, CompletionRetryBudget, ResetPolicy
+from ..providers.factory import build_backend
+from . import anthropic, request, routing
+from .errors import Fault, Rejected, classify
+
+SOCKETS = 16
+ACTIVE = 4
+COMPLETION_SECONDS = 30 * 60
+DRAIN_SECONDS = 2
+SETTLE_SECONDS = 5
+SHUTDOWN_SECONDS = 10
+
+
+def _status(text: str) -> None:
+    with suppress(OSError):
+        print(text, file=sys.stderr, flush=True)
+
+
+def _cancel(task: asyncio.Task) -> None:
+    if not task.done() and not task.cancelling():
+        task.cancel()
+
+
+class _Connection(asyncio.StreamReaderProtocol):
+    def __init__(self, runtime: "ProxyRuntime") -> None:
+        self.reader = asyncio.StreamReader(limit=request.HEADER_LINE)
+        self.active: asyncio.Task | None = None
+        self.gone = False
+        super().__init__(self.reader, lambda _, writer: runtime._accept(self, writer))
+
+    def _disconnect(self) -> None:
+        self.gone = True
+        if self.active is not None:
+            _cancel(self.active)
+
+    def eof_received(self) -> bool | None:
+        self._disconnect()
+        return super().eof_received()
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        self._disconnect()
+        super().connection_lost(exc)
+
+
+class ProxyRuntime:
+    """Enter to publish the private descriptor; exit to drain and close everything."""
+
+    def __init__(self, home: Path, port: int = 0, *, factory=build_backend) -> None:
+        self._home = home.absolute()
+        self._port = port
+        self._factory = factory
+        self._homes = AccountHomes()
+        self._server: asyncio.Server | None = None
+        self._dir_fd: int | None = None
+        self._published = False
+        self._closing = False
+        self._descriptor = self._home / "run" / f"subscription-proxy.{os.getpid()}.json"
+        self._bearer = secrets.token_urlsafe(32).encode("ascii")
+        self._host = b""
+        self._connections: dict[asyncio.Task, tuple[_Connection, asyncio.StreamWriter]] = {}
+        self._admitted: set[asyncio.Task] = set()
+        self._invalid_auth: deque[float] = deque()
+
+    async def __aenter__(self) -> Path:
+        try:
+            if not 0 <= self._port <= 65535:
+                raise ValueError("invalid port")
+            self._account = await asyncio.to_thread(self._homes.open, account_home(self._home))
+            self._server = await asyncio.get_running_loop().create_server(
+                lambda: _Connection(self), "127.0.0.1", self._port, start_serving=False,
+            )
+            port = self._server.sockets[0].getsockname()[1]
+            self._host = f"127.0.0.1:{port}".encode("ascii")
+            parent = self._descriptor.parent
+            prepare_socket_directory(parent)
+            self._dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            info = os.fstat(self._dir_fd)
+            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise ValueError("unsafe run directory")
+            self._published = True
+            atomic_publish(self._dir_fd, self._descriptor.name, json.dumps({
+                "version": 1, "base_url": f"http://127.0.0.1:{port}",
+                "bearer": self._bearer.decode("ascii"), "pid": os.getpid(),
+            }).encode())
+            await self._server.start_serving()
+        except BaseException as exc:
+            await self.__aexit__(None, None, None)
+            if not isinstance(exc, Exception):
+                raise
+            raise RuntimeError("Subscription proxy could not start.") from None
+        _status("subscription proxy ready")
+        return self._descriptor
+
+    def _accept(self, connection: _Connection, writer: asyncio.StreamWriter) -> None:
+        peer = writer.get_extra_info("peername")
+        if self._closing or not peer or not ip_address(peer[0]).is_loopback or len(self._connections) >= SOCKETS:
+            writer.close()
+            return
+        task = asyncio.create_task(self._serve(connection, writer))
+        self._connections[task] = connection, writer
+        task.add_done_callback(self._connections.pop)
+
+    async def _serve(self, connection: _Connection, writer: asyncio.StreamWriter) -> None:
+        reader = connection.reader
+        try:
+            while not (self._closing or connection.gone):
+                async with asyncio.timeout(request.IDLE_SECONDS):
+                    first = await reader.read(1)
+                if not first:
+                    return
+                request_id = f"req_{uuid4().hex}"
+                close = False
+                retry = False
+                try:
+                    length, close = await request.envelope(
+                        reader, first, self._host, self._bearer, self._invalid_auth,
+                    )
+                    if self._closing or connection.gone:
+                        return
+                    if len(self._admitted) >= ACTIVE:
+                        raise Rejected(Fault.BUSY)
+                    item = anthropic.parse(await request.body(reader, length))
+                    if self._closing or connection.gone:
+                        return
+                    if len(self._admitted) >= ACTIVE:
+                        raise Rejected(Fault.BUSY)
+                    status, data = await self._admit(connection, item, request_id)
+                except Rejected as exc:
+                    status, data = exc.fault.response(request_id)
+                    close = True
+                    retry = exc.fault is Fault.BUSY
+                except TimeoutError:
+                    status, data = Fault.INVALID.response(request_id)
+                    close = True
+                if connection.gone or writer.is_closing():
+                    return
+                close = close or self._closing
+                content = json.dumps(data, allow_nan=False).encode("ascii")
+                writer.write(
+                    f"HTTP/1.1 {status} {HTTPStatus(status).phrase}\r\n"
+                    f"Content-Type: application/json\r\nContent-Length: {len(content)}\r\n"
+                    f"Connection: {'close' if close else 'keep-alive'}\r\n".encode("ascii")
+                    + (b"Retry-After: 1\r\n" if retry else b"") + b"\r\n" + content
+                )
+                async with asyncio.timeout(request.IDLE_SECONDS):
+                    await writer.drain()
+                if close:
+                    return
+        except (OSError, TimeoutError, asyncio.CancelledError):
+            return
+        except Exception:  # noqa: BLE001 - never expose an exception at the proxy boundary
+            _status("subscription proxy connection failed")
+        finally:
+            writer.close()
+
+    async def _admit(
+        self, connection: _Connection, item: anthropic.MessagesRequest, request_id: str,
+    ) -> tuple[int, dict]:
+        task = asyncio.create_task(self._complete(item, request_id))
+        self._admitted.add(task)
+        connection.active = task
+        _status(f"subscription proxy active: {len(self._admitted)}")
+        try:
+            return await asyncio.shield(task)
+        finally:
+            connection.active = None
+            self._admitted.discard(task)
+            _status(f"subscription proxy active: {len(self._admitted)}")
+
+    async def _complete(self, item: anthropic.MessagesRequest, request_id: str) -> tuple[int, dict]:
+        backend: OwnedCompletionBackend | None = None
+        run = None
+        with private_http_io("zeta.providers.", "zeta.oauth", "zeta.accounts."):
+            try:
+                async with asyncio.timeout(COMPLETION_SECONDS):
+                    account, model = await asyncio.to_thread(
+                        routing.route, item.model, item.max_tokens, self._account.store,
+                    )
+                    candidate, _ = self._factory(
+                        "claude", model, home=self._home, account=account,
+                        account_runtime=self._account, max_output_tokens=item.max_tokens,
+                        thinking_budget=0, registered_account_only=True,
+                    )
+                    if not is_owned_completion_backend(candidate):
+                        raise Rejected(Fault.INTERNAL)
+                    backend = candidate
+                    run = backend.complete(item.messages, item.tools, control=CompletionControl(
+                        None, ResetPolicy.ALLOW_ASSISTANT_RESET, CompletionRetryBudget(), None,
+                    ))
+                    terminal = None
+                    async for event in run:
+                        if event.type is StreamEventType.ASSISTANT_RESET:
+                            terminal = None
+                        elif event.type is StreamEventType.ERROR:
+                            raise Rejected(classify(event.error) if event.error else Fault.UPSTREAM)
+                        elif (
+                            event.type is StreamEventType.RETRY
+                            and event.data.get("kind") == "provider_rate_limit_hold"
+                        ):
+                            limited = event.data.get("limit") == "subscription" or event.data.get("status_code") == 429
+                            raise Rejected(Fault.LIMITED if limited else Fault.UPSTREAM)
+                        elif terminal is not None:
+                            raise Rejected(Fault.UPSTREAM)
+                        elif event.type is StreamEventType.MESSAGE_END:
+                            terminal = event
+                    if terminal is None:
+                        raise Rejected(Fault.UPSTREAM)
+                    try:
+                        payload = anthropic.project(terminal, item.model)
+                        json.dumps(payload, allow_nan=False)
+                    except (ValueError, TypeError, AttributeError, RecursionError):
+                        raise Rejected(Fault.UPSTREAM) from None
+                    return 200, payload
+            except Exception as exc:  # noqa: BLE001 - project errors without exception text
+                return classify(exc).response(request_id)
+            finally:
+                try:
+                    if run is not None:
+                        await run.aclose()
+                except Exception:  # noqa: BLE001 - never expose an exception at the proxy boundary
+                    _status("subscription proxy completion close failed")
+                finally:
+                    if backend is not None:
+                        try:
+                            await backend.aclose(report_failure=lambda *_: _status("subscription proxy backend close failed"))
+                        except Exception:  # noqa: BLE001 - never expose an exception at the proxy boundary
+                            _status("subscription proxy backend close failed")
+
+    async def __aexit__(self, *_exc: object) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        end = asyncio.get_running_loop().time() + SHUTDOWN_SECONDS
+        if self._server is not None:
+            self._server.close()
+        if self._dir_fd is not None:
+            try:
+                if self._published:
+                    os.unlink(self._descriptor.name, dir_fd=self._dir_fd)
+            except OSError:
+                _status("subscription proxy descriptor removal failed")
+            finally:
+                os.close(self._dir_fd)
+        for connection, writer in self._connections.values():
+            if connection.active is None:
+                writer.transport.abort()
+        pending = set(self._admitted)
+        if pending:
+            _, pending = await asyncio.wait(pending, timeout=DRAIN_SECONDS)
+        for task in pending:
+            _cancel(task)
+        if pending:
+            _, pending = await asyncio.wait(pending, timeout=SETTLE_SECONDS)
+        if pending:
+            _status("subscription proxy cancellation settlement timed out")
+        for _, writer in self._connections.values():
+            writer.transport.abort()
+        try:
+            async with asyncio.timeout_at(end):
+                with private_http_io("zeta.accounts."):
+                    await self._homes.close()
+                if self._server is not None:
+                    await self._server.wait_closed()
+                if self._connections:
+                    await asyncio.wait(tuple(self._connections))
+        except Exception:  # noqa: BLE001 - never expose an exception at the proxy boundary
+            _status("subscription proxy shutdown did not complete cleanly")
+        _status("subscription proxy stopped")
+
+
+async def run_foreground(port: int) -> int:
+    loop = asyncio.get_running_loop()
+    stopped = asyncio.Event()
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(signum, stopped.set)
+    try:
+        async with ProxyRuntime(env_home(), port) as descriptor:
+            print(descriptor, flush=True)
+            await stopped.wait()
+        return 0
+    except Exception:  # noqa: BLE001 - never expose an exception at the proxy boundary
+        _status("subscription proxy failed")
+        return 2
+    finally:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            loop.remove_signal_handler(signum)

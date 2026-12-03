@@ -1,0 +1,412 @@
+import asyncio
+import json
+import logging
+import os
+import stat
+from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
+
+import httpx
+import pytest
+
+from tests.support.credentials import named_account_credentials
+from zeta.accounts import AccountCredentials
+from zeta.oauth import OAuthTokens
+from zeta.providers import factory as provider_factory
+from zeta.providers.anthropic import AnthropicBackend, AnthropicCredentialDriver
+from zeta.subscription_proxy import request, routing, runtime
+
+MODEL = "claude:one/claude-sonnet-4-6"
+BASIC = {"model": MODEL, "messages": [{"role": "user", "content": "prompt-canary"}], "max_tokens": 1}
+TOOL = {"type": "tool_use", "id": "call-1", "name": "tool", "input": {"arg": "argument-canary"}}
+RESULT = {"type": "tool_result", "tool_use_id": "call-1", "content": [
+    {"type": "text", "text": "result-canary"}, {"type": "text", "text": ""},
+], "is_error": True}
+USAGE = {"input_tokens": 2, "output_tokens": 1, "cache_creation_input_tokens": 3, "cache_read_input_tokens": 4}
+
+
+@pytest.fixture(autouse=True)
+def fake_home(tmp_path, monkeypatch):
+    home = tmp_path.resolve()
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    monkeypatch.setenv("ZETA_ACCOUNT_HOME", str(home))
+    return home
+
+
+def forbidden(*_args, **_kwargs):
+    pytest.fail("unexpected access to the backend, credential, or network seam")
+
+
+@asynccontextmanager
+async def launched(home, *, factory=forbidden):
+    async with runtime.ProxyRuntime(home, factory=factory) as path:
+        descriptor = json.loads(path.read_text())
+        yield path, descriptor
+
+
+def wire(descriptor, body=BASIC, *, start=b"POST /v1/messages HTTP/1.1", changes=(), extra=()):
+    data = body if isinstance(body, bytes) else json.dumps(body).encode()
+    host = urlsplit(descriptor["base_url"]).netloc.encode()
+    headers = {
+        b"Host": host, b"Authorization": b"Bearer " + descriptor["bearer"].encode(),
+        b"Content-Type": b"application/json", b"anthropic-version": b"2023-06-01",
+        b"Content-Length": str(len(data)).encode(),
+    }
+    for key, value in changes:
+        if value is None:
+            headers.pop(key)
+        else:
+            headers[key] = value
+    return b"\r\n".join([start, *(key + b": " + val for key, val in headers.items()), *extra, b"", data])
+
+
+@asynccontextmanager
+async def connection(descriptor):
+    reader, writer = await asyncio.open_connection("127.0.0.1", urlsplit(descriptor["base_url"]).port)
+    try:
+        async with asyncio.timeout(5):
+            yield reader, writer
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+async def reply(reader):
+    first, *lines = (await reader.readuntil(b"\r\n\r\n")).split(b"\r\n")
+    headers = dict(line.decode().lower().split(": ", 1) for line in lines if line)
+    return int(first.split()[1]), headers, json.loads(await reader.readexactly(int(headers["content-length"])))
+
+
+async def exchange(descriptor, data):
+    async with connection(descriptor) as (reader, writer):
+        writer.write(data)
+        return await reply(reader)
+
+
+@pytest.mark.asyncio
+async def test_envelope_and_descriptor(fake_home):
+    async with launched(fake_home) as (path, descriptor):
+        assert set(descriptor) == {"version", "base_url", "bearer", "pid"}
+        assert descriptor["version"] == 1 and descriptor["pid"] == os.getpid()
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+        for start in [b"GET /v1/messages HTTP/1.1", b"POST /v1/messages HTTP/1.0",
+                      b"POST /v1/messages?x HTTP/1.1", b"POST http://127.0.0.1/v1/messages HTTP/1.1",
+                      b"P" * request.REQUEST_LINE]:
+            assert (await exchange(descriptor, wire(descriptor, start=start)))[0] == 400
+        for key, value in [(b"Host", b"localhost"), (b"Host", None),
+                           (b"Content-Type", b"application/json; charset=utf-8"),
+                           (b"anthropic-version", b"wrong"), (b"Content-Length", b"5, 5"),
+                           (b"Content-Length", None), (b"Connection", b"upgrade")]:
+            assert (await exchange(descriptor, wire(descriptor, changes=[(key, value)])))[0] == 400
+        for extra in [[b"Origin:"], [b"Host: duplicate"], [b"Content-Length: 2"],
+                      [b"Transfer-Encoding: chunked"], [b"Content-Encoding: gzip"],
+                      [b"Upgrade: websocket"], [b"Trailer: something"], [b" expect: fold"],
+                      [b"anthropic-beta: anything"], [b"anthropic-other: anything"],
+                      [b"X: " + b"a" * request.HEADER_LINE],
+                      [b"X: " + b"a" * 7000] * 5, [b"X: x"] * request.HEADER_COUNT]:
+            assert (await exchange(descriptor, wire(descriptor, extra=extra)))[0] == 400
+        oversized = wire(descriptor, b"", changes=[(b"Content-Length", str(request.BODY + 1).encode())])
+        assert (await exchange(descriptor, oversized))[0] == 413
+        alternate = wire(descriptor, {**BASIC, "stream": True}, changes=[(b"Authorization", None)],
+                         extra=[b"x-api-key: " + descriptor["bearer"].encode()])
+        assert (await exchange(descriptor, alternate))[2]["error"]["message"] == "Streaming is not supported."
+    assert not path.exists()
+
+    path.parent.chmod(0o755)
+    try:
+        with pytest.raises(RuntimeError, match="Subscription proxy could not start"):
+            async with launched(fake_home):
+                pytest.fail("published a descriptor outside the private run directory")
+        assert not path.exists()
+    finally:
+        path.parent.chmod(0o700)
+
+
+@pytest.mark.asyncio
+async def test_auth_failure_rate_is_shared_before_body(fake_home, monkeypatch):
+    now = 0.0
+    monkeypatch.setattr(request, "monotonic", lambda: now)
+    async with launched(fake_home) as (_, descriptor):
+        invalid = [([(b"Authorization", None)], []), ([(b"Authorization", b"Bearer wrong")], []),
+                   ([(b"Authorization", b"Basic wrong")], []), ([], [b"Authorization: duplicate"]),
+                   ([], [b"x-api-key: wrong"]), ([(b"Authorization", None)], [b"x-api-key: wrong"] * 2)]
+        for index in range(request.AUTH_ATTEMPTS):
+            changes, extra = invalid[index % len(invalid)]
+            data = wire(descriptor, b"", changes=[*changes, (b"Content-Length", b"1000")], extra=extra)
+            assert (await exchange(descriptor, data))[0] == 401
+        status, headers, _ = await exchange(descriptor, wire(descriptor))
+        assert (status, headers["retry-after"]) == (429, "1")
+        now += request.AUTH_WINDOW
+        assert (await exchange(descriptor, wire(descriptor, {**BASIC, "stream": True})))[0] == 400
+
+
+@pytest.mark.asyncio
+async def test_peer_socket_and_read_deadlines(fake_home, monkeypatch):
+    monkeypatch.setattr(request, "HEADER_SECONDS", 0.15)
+    monkeypatch.setattr(request, "BODY_SECONDS", 0.15)
+    monkeypatch.setattr(request, "IDLE_SECONDS", 0.3)
+    async with launched(fake_home) as (_, descriptor):
+        async with connection(descriptor) as (reader, writer):
+            writer.write(b"P")
+            assert (await reply(reader))[0] == 400
+        async with connection(descriptor) as (reader, writer):
+            writer.write(wire(descriptor, b"", changes=[(b"Content-Length", b"9")]))
+            assert (await reply(reader))[0] == 400
+        async with connection(descriptor) as (reader, _):
+            assert await reader.read() == b""
+        ties = []
+        try:
+            for _ in range(runtime.SOCKETS):
+                ties.append(await asyncio.open_connection("127.0.0.1", urlsplit(descriptor["base_url"]).port))
+            async with connection(descriptor) as (reader, _):
+                assert await asyncio.wait_for(reader.read(), 10) == b""
+        finally:
+            for _, writer in ties:
+                writer.close()
+                await writer.wait_closed()
+        monkeypatch.setattr(runtime, "ip_address", lambda _: type("Peer", (), {"is_loopback": False})())
+        async with connection(descriptor) as (reader, _):
+            assert await asyncio.wait_for(reader.read(), 10) == b""
+
+
+def with_content(*blocks, role="user"):
+    return {**BASIC, "messages": [{"role": role, "content": list(blocks)}]}
+
+
+@pytest.mark.asyncio
+async def test_closed_input_before_route_factory_or_credentials(fake_home, monkeypatch):
+    monkeypatch.setattr(routing, "route", forbidden)
+    monkeypatch.setattr(AccountCredentials, "access_token", forbidden)
+    monkeypatch.setattr(AccountCredentials, "access_existing_token", forbidden)
+    monkeypatch.setattr(AnthropicCredentialDriver, "refresh", forbidden)
+    monkeypatch.setattr(httpx.AsyncClient, "send", forbidden)
+    fields = "temperature top_p top_k stop_sequences tool_choice thinking metadata service_tier output_config container context_management mcp_servers future"
+    text = {"type": "text", "text": "x"}
+    tool = {"name": "tool", "input_schema": {"type": "object"}}
+    bad = [{**BASIC, key: None} for key in fields.split()] + [
+        {**BASIC, "stream": 0}, {**BASIC, "max_tokens": True}, {**BASIC, "max_tokens": 0},
+        {**BASIC, "model": "x" * 513}, {**BASIC, "messages": []},
+        {**BASIC, "system": []}, {**BASIC, "system": [{**text, "cache_control": {}}]},
+        {**BASIC, "messages": [{"role": "system", "content": "x"}]},
+        {**BASIC, "messages": [{"role": "user", "content": "x", "extra": True}]},
+        {**BASIC, "messages": BASIC["messages"] * 1025}, with_content(*([text] * 1025)),
+        with_content({**text, "citations": []}), with_content(TOOL), with_content(RESULT),
+        with_content({**TOOL, "input": []}, role="assistant"),
+        with_content({**TOOL, "id": "x" * 257}, role="assistant"),
+        with_content({**TOOL, "cache_control": {}}, role="assistant"),
+        with_content(TOOL, role="assistant"),
+        {**BASIC, "tools": [tool] * 257}, {**BASIC, "tools": [{**tool, "input_schema": {"type": "string"}}]},
+        *[{**BASIC, "tools": [{**tool, field: False}]} for field in ("type", "cache_control", "strict", "defer_loading")],
+        *[with_content({"type": kind}) for kind in ("image", "document", "thinking", "redacted_thinking", "server_tool_use")],
+        b'{"a":1,"a":2}', b'{"value":NaN}', b'{"value":1e1000}', b'{"value":"\\ud800"}', b'\xff',
+        b"[" * 65 + b"0" + b"]" * 65, with_content({**text, "text": "x" * (request.STRING + 1)}),
+    ]
+    assistant = {"role": "assistant", "content": [TOOL]}
+    bad.extend({**BASIC, "messages": [assistant, {"role": "user", "content": blocks}]}
+               for blocks in ([{**RESULT, "extra": True}], [{**RESULT, "is_error": 0}],
+                              [{**RESULT, "content": [{"type": "image"}]}], [{**RESULT, "tool_use_id": "other"}],
+                              [RESULT, RESULT], [text, RESULT]))
+    async with launched(fake_home) as (_, descriptor):
+        for item in bad:
+            status, _, data = await exchange(descriptor, wire(descriptor, item))
+            assert (status, data["error"]["type"]) == (400, "invalid_request_error")
+        status, _, data = await exchange(descriptor, wire(descriptor, {**BASIC, "stream": True, "model": "not-a-route"}))
+        assert (status, data["error"]["message"]) == (400, "Streaming is not supported.")
+
+
+def sse(content, reason, *, usage=USAGE, sequence=None, truncated=False):
+    events = [{"type": "message_start", "message": {"type": "message", "role": "assistant", "content": [],
+               "usage": {key: value for key, value in usage.items() if key != "output_tokens"}}}]
+    for index, block in enumerate(content):
+        is_text = block["type"] == "text"
+        start = {"type": "text", "text": ""} if is_text else block
+        events.append({"type": "content_block_start", "index": index, "content_block": start})
+        if is_text and block["text"]:
+            events.append({"type": "content_block_delta", "index": index,
+                           "delta": {"type": "text_delta", "text": block["text"]}})
+        if not (truncated and index == len(content) - 1):
+            events.append({"type": "content_block_stop", "index": index})
+    events.extend([{"type": "message_delta", "delta": {"stop_reason": reason, "stop_sequence": sequence},
+                    "usage": {key: value for key, value in usage.items() if key == "output_tokens"}},
+                   {"type": "message_stop"}])
+    return "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
+
+
+@pytest.mark.asyncio
+async def test_two_account_real_backend_round_trip_and_no_leak(fake_home, monkeypatch, caplog, capsys):
+    caplog.set_level(logging.DEBUG)
+    one = named_account_credentials(fake_home, "anthropic", "one")
+    two = named_account_credentials(fake_home, "anthropic", "two")
+    one.save(OAuthTokens("expired-canary", "refresh-canary", 1))
+    two.save(OAuthTokens("second-canary", "other-refresh-canary", 4_000_000_000))
+    monkeypatch.setenv("ZETA_ALLOW_API_KEY", "1")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "ambient-canary")
+    monkeypatch.setenv("ZETA_ANTHROPIC_OAUTH_COMPAT", "1")
+    monkeypatch.setattr(AnthropicCredentialDriver, "bootstrap", forbidden)
+    calls = []
+    blocks = [{"type": "text", "text": ""}, TOOL, {"type": "text", "text": "output-canary"}]
+    stop = "tool_use"
+    final = {}
+    clients = []
+
+    async def upstream(req):
+        assert req.url.host == "127.0.0.1"
+        data = json.loads(req.content)
+        if req.url.path == "/fake-token":
+            assert data["refresh_token"] == "refresh-canary"
+            assert any(task.get_coro().__qualname__.endswith("refresh_and_release") for task in asyncio.all_tasks())
+            return httpx.Response(200, json={"access_token": "upstream-canary", "refresh_token": "rotated-canary", "expires_in": 3600})
+        assert "x-api-key" not in req.headers and "x-local-only" not in req.headers
+        calls.append((req.headers["authorization"], data))
+        if stop in ("error", "unavailable"):
+            return httpx.Response(429 if stop == "error" else 503, headers={"Set-Cookie": "upstream-cookie-canary", "Retry-After": "3600"}, json={"error": {"message": "error-body-canary"}})
+        return httpx.Response(200, text=sse(blocks, stop, **final), headers={"request-id": "upstream-header-canary"})
+
+    class FakeUpstreamBackend(AnthropicBackend):
+        def __init__(self, **kwargs):
+            client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+            clients.append(client)
+            super().__init__(**kwargs, client=client, base_url="http://127.0.0.1/fake-messages")
+            self.token_store._driver.token_url = "http://127.0.0.1/fake-token"
+
+    monkeypatch.setattr(provider_factory, "AnthropicBackend", FakeUpstreamBackend)
+    system = [{"type": "text", "text": ""}, {"type": "text", "text": "system-canary"}]
+    tool = {"name": "tool", "input_schema": {"type": "object", "description": "schema-canary"}}
+    try:
+        async with launched(fake_home, factory=provider_factory.build_backend) as (_, descriptor):
+            for index, stop in enumerate(("tool_use", "end_turn", "max_tokens", "pause_turn", "refusal", "error")):
+                model = MODEL if index == 0 else MODEL.replace(":one/", ":two/")
+                item = {**BASIC, "model": model, "max_tokens": 1 if index == 0 else 128000,
+                        "system": system, "tools": [tool]}
+                if index:
+                    item["messages"] = [*BASIC["messages"], {"role": "assistant", "content": blocks},
+                                        {"role": "user", "content": [RESULT]}]
+                status, _, data = await exchange(descriptor, wire(descriptor, item, extra=[b"x-local-only: local-header-canary"]))
+                assert status == (429 if stop == "error" else 200), data
+                auth, payload = calls[-1]
+                assert auth == ("Bearer upstream-canary" if index == 0 else "Bearer second-canary")
+                expected_messages = [{"role": "user", "content": [{"type": "text", "text": "prompt-canary"}]}]
+                if index:
+                    expected_messages.extend(item["messages"][1:])
+                assert payload == {"model": "claude-sonnet-4-6", "max_tokens": item["max_tokens"],
+                                   "system": system, "tools": [tool], "stream": True, "messages": expected_messages}
+                if stop == "error":
+                    assert status == 429 and data["error"] == {"type": "rate_limit_error", "message": "Provider request limit reached."}
+                    continue
+                assert status == 200 and data.pop("id").startswith("msg_")
+                assert data == {"type": "message", "role": "assistant", "model": model, "content": blocks,
+                                "stop_reason": stop, "stop_sequence": None, "usage": USAGE}
+            for model, limit, expected in [("claude-sonnet-4-6", 1, 400), (MODEL.replace(":one/", ":ONE/"), 1, 400),
+                                           (MODEL.replace(":one/", ":missing/"), 1, 404), (MODEL + "-unknown", 1, 404),
+                                           (MODEL, 128001, 400)]:
+                assert (await exchange(descriptor, wire(descriptor, {**BASIC, "model": model, "max_tokens": limit})))[0] == expected
+            assert len(calls) == len(clients) == 6
+            assert one.read().access_token == "upstream-canary"
+            stop = "unavailable"
+            assert (await exchange(descriptor, wire(descriptor)))[0] == 502
+            stop = "end_turn"
+            for bad_final in [
+                {"usage": {"input_tokens": 0}}, {"usage": {**USAGE, "output_tokens": True}},
+                {"usage": {**USAGE, "output_tokens": -1}}, {"usage": {**USAGE, "unknown": 1}},
+                {"sequence": "stop-sequence-canary"}, {"truncated": True},
+            ]:
+                final = bad_final
+                status, headers, data = await exchange(descriptor, wire(descriptor))
+                assert (status, headers.get("request-id"), headers.get("set-cookie"), data["error"]) == (
+                    502, None, None, {"type": "api_error", "message": "Provider completion failed."},
+                )
+            final = {}
+            stop = "end_turn"
+            async with connection(descriptor) as (reader, writer):
+                for blocks in ([{"type": "text", "text": "output-canary"}], []):
+                    writer.write(wire(descriptor))
+                    status, _, data = await reply(reader)
+                    assert (status, data["content"]) == (200, blocks)
+            blocks = [{"type": "text", "text": "\ud800"}]
+            assert (await exchange(descriptor, wire(descriptor)))[0] == 502
+            blocks = []
+            for stop in (None, "future", "stop_sequence"):
+                assert (await exchange(descriptor, wire(descriptor)))[0] == 502
+            stop = "end_turn"
+            blocks = [{"type": "redacted_thinking", "data": "thinking-canary"}]
+            assert (await exchange(descriptor, wire(descriptor)))[0] == 502
+        captured = capsys.readouterr()
+        logs = caplog.text + captured.out + captured.err
+        assert descriptor["bearer"] not in logs
+        assert "-canary" not in logs
+        assert not (fake_home / "logs" / "stream-diagnostics.jsonl").exists()
+    finally:
+        for client in clients:
+            await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trigger", ["disconnect", "deadline", "shutdown"])
+async def test_inflight_completion_has_one_owner(fake_home, monkeypatch, trigger):
+    named_account_credentials(fake_home, "anthropic", "one").save(OAuthTokens("fake", "fake", 4_000_000_000))
+    monkeypatch.setattr(runtime, "ACTIVE", 1)
+    monkeypatch.setattr(runtime, "DRAIN_SECONDS", 0.02)
+    monkeypatch.setattr(runtime, "SETTLE_SECONDS", 0.3)
+    monkeypatch.setattr(runtime, "SHUTDOWN_SECONDS", 1)
+    if trigger == "deadline":
+        monkeypatch.setattr(runtime, "COMPLETION_SECONDS", 0.3)
+    started = asyncio.Event()
+    closed = asyncio.Event()
+    calls = []
+    homes_close = runtime.AccountHomes.close
+
+    async def close_homes(self):
+        calls.append("homes close")
+        await homes_close(self)
+
+    monkeypatch.setattr(runtime.AccountHomes, "close", close_homes)
+
+    class Run:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            started.set()
+            try:
+                await asyncio.wait_for(asyncio.Event().wait(), 10)
+            except asyncio.CancelledError:
+                calls.append("cancelled")
+                raise
+
+        async def aclose(self):
+            calls.append("run close")
+
+    class Backend:
+        provider = "claude"
+        model = "claude-sonnet-4-6"
+        connection_setup_count = 0
+        retire = forbidden
+
+        def complete(self, *_args, **_kwargs):
+            return Run()
+
+        async def aclose(self, **_kwargs):
+            calls.append("backend close")
+            closed.set()
+
+    owner = runtime.ProxyRuntime(fake_home, factory=lambda *_args, **_kwargs: (Backend(), Backend.model))
+    async with asyncio.timeout(2), owner as path:
+        descriptor = json.loads(path.read_text())
+        async with connection(descriptor) as (reader, writer):
+            writer.write(wire(descriptor))
+            await asyncio.wait_for(started.wait(), 10)
+            if trigger == "shutdown":
+                busy = wire(descriptor, b"", changes=[(b"Content-Length", b"200")])
+                status, headers, _ = await exchange(descriptor, busy)
+                assert (status, headers["retry-after"]) == (429, "1")
+                # test-contract: latency shutdown must settle within the scaled outer deadline
+                await asyncio.wait_for(owner.__aexit__(None, None, None), 1)
+                assert await reader.read() == b""
+            elif trigger == "disconnect":
+                writer.close()
+            else:
+                assert (await reply(reader))[0] == 502
+            await asyncio.wait_for(closed.wait(), 10)
+    assert not path.exists()
+    assert calls == ["cancelled", "run close", "backend close", "homes close"]

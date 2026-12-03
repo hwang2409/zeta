@@ -211,10 +211,10 @@ class HTTPClientLease:
     )
 
     def __init__(
-        self, configured: httpx.AsyncClient | None, *, timeout: object = None
+        self, configured: httpx.AsyncClient | None, *, timeout: object = None, trust_env: bool = True
     ) -> None:
         self.owned = configured is None
-        self.client = configured or httpx.AsyncClient(timeout=timeout)
+        self.client = configured or httpx.AsyncClient(timeout=timeout, trust_env=trust_env)
         self.connection_setup_count = int(self.owned)
         self._borrowers: Counter[str] = Counter()
         self._background_reporter_registered = False
