@@ -8,10 +8,12 @@ import signal
 import stat
 import sys
 from collections import deque
+from concurrent.futures import Future
 from contextlib import suppress
 from http import HTTPStatus
 from ipaddress import ip_address
 from pathlib import Path
+from threading import Thread
 from uuid import uuid4
 
 from .._unix_permissions import prepare_socket_directory
@@ -26,6 +28,7 @@ from ..protocol.types import (
 )
 from ..providers.completion import CompletionControl, CompletionRetryBudget, ResetPolicy
 from ..providers.factory import build_backend
+from ..runtime.offload import await_joined_offload
 from . import anthropic, request, routing
 from .errors import Fault, Rejected, classify
 
@@ -78,7 +81,6 @@ class ProxyRuntime:
         self._homes = AccountHomes()
         self._server: asyncio.Server | None = None
         self._dir_fd: int | None = None
-        self._published = False
         self._closing = False
         self._descriptor = self._home / "run" / f"subscription-proxy.{os.getpid()}.json"
         self._bearer = secrets.token_urlsafe(32).encode("ascii")
@@ -97,17 +99,8 @@ class ProxyRuntime:
             )
             port = self._server.sockets[0].getsockname()[1]
             self._host = f"127.0.0.1:{port}".encode("ascii")
-            parent = self._descriptor.parent
-            prepare_socket_directory(parent)
-            self._dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            info = os.fstat(self._dir_fd)
-            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
-                raise ValueError("unsafe run directory")
-            self._published = True
-            atomic_publish(self._dir_fd, self._descriptor.name, json.dumps({
-                "version": 1, "base_url": f"http://127.0.0.1:{port}",
-                "bearer": self._bearer.decode("ascii"), "pid": os.getpid(),
-            }).encode())
+            # Join even on cancellation so rollback owns any published descriptor.
+            await await_joined_offload(self._publish_descriptor, port)
             await self._server.start_serving()
         except BaseException as exc:
             await self.__aexit__(None, None, None)
@@ -116,6 +109,49 @@ class ProxyRuntime:
             raise RuntimeError("Subscription proxy could not start.") from None
         _status("subscription proxy ready")
         return self._descriptor
+
+    def _publish_descriptor(self, port: int) -> None:
+        parent = self._descriptor.parent
+        prepare_socket_directory(parent)
+        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise ValueError("unsafe run directory")
+        except BaseException:
+            os.close(fd)
+            raise
+        try:
+            atomic_publish(fd, self._descriptor.name, json.dumps({
+                "version": 1, "base_url": f"http://127.0.0.1:{port}",
+                "bearer": self._bearer.decode("ascii"), "pid": os.getpid(),
+            }).encode())
+        except BaseException:
+            self._remove_descriptor(fd)
+            raise
+        self._dir_fd = fd
+
+    def _remove_descriptor(self, fd: int) -> None:
+        try:
+            try:
+                os.unlink(self._descriptor.name, dir_fd=fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            _status("subscription proxy descriptor removal failed")
+
+    def _start_descriptor_removal(self, fd: int) -> asyncio.Future[None]:
+        done: Future[None] = Future()
+
+        def remove() -> None:
+            try:
+                self._remove_descriptor(fd)
+            finally:
+                done.set_result(None)
+
+        # asyncio.run joins its default executor after the runtime deadline.
+        Thread(target=remove, name="zeta-proxy-descriptor", daemon=True).start()
+        return asyncio.wrap_future(done)
 
     def _accept(self, connection: _Connection, writer: asyncio.StreamWriter) -> None:
         peer = writer.get_extra_info("peername")
@@ -256,17 +292,14 @@ class ProxyRuntime:
         if self._closing:
             return
         self._closing = True
-        end = asyncio.get_running_loop().time() + SHUTDOWN_SECONDS
+        loop = asyncio.get_running_loop()
+        end = loop.time() + SHUTDOWN_SECONDS
         if self._server is not None:
             self._server.close()
-        if self._dir_fd is not None:
-            try:
-                if self._published:
-                    os.unlink(self._descriptor.name, dir_fd=self._dir_fd)
-            except OSError:
-                _status("subscription proxy descriptor removal failed")
-            finally:
-                os.close(self._dir_fd)
+        fd, self._dir_fd = self._dir_fd, None
+        # Transfer the FD to the worker before draining. The deadline stops
+        # waiting, not descriptor cleanup, and does not spend the refresh budget.
+        removal = self._start_descriptor_removal(fd) if fd is not None else None
         for connection, writer in self._connections.values():
             if connection.active is None:
                 writer.transport.abort()
@@ -289,6 +322,8 @@ class ProxyRuntime:
                     await self._server.wait_closed()
                 if self._connections:
                     await asyncio.wait(tuple(self._connections))
+                if removal is not None:
+                    await asyncio.shield(removal)
         except Exception:  # noqa: BLE001 - never expose an exception at the proxy boundary
             _status("subscription proxy shutdown did not complete cleanly")
         _status("subscription proxy stopped")

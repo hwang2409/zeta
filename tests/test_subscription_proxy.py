@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import stat
+import threading
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 
@@ -84,7 +85,23 @@ async def exchange(descriptor, data):
 
 
 @pytest.mark.asyncio
-async def test_envelope_and_descriptor(fake_home):
+async def test_envelope_and_descriptor(fake_home, monkeypatch):
+    loop_thread = threading.get_ident()
+    filesystem_threads = []
+    publish, unlink = runtime.atomic_publish, os.unlink
+    name = f"subscription-proxy.{os.getpid()}.json"
+
+    def record_publish(*args):
+        filesystem_threads.append(("publish", threading.get_ident()))
+        return publish(*args)
+
+    def record_unlink(path, *args, **kwargs):
+        if path == name:
+            filesystem_threads.append(("remove", threading.get_ident()))
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(runtime, "atomic_publish", record_publish)
+    monkeypatch.setattr(os, "unlink", record_unlink)
     async with launched(fake_home) as (path, descriptor):
         assert set(descriptor) == {"version", "base_url", "bearer", "pid"}
         assert descriptor["version"] == 1 and descriptor["pid"] == os.getpid()
@@ -112,6 +129,8 @@ async def test_envelope_and_descriptor(fake_home):
                          extra=[b"x-api-key: " + descriptor["bearer"].encode()])
         assert (await exchange(descriptor, alternate))[2]["error"]["message"] == "Streaming is not supported."
     assert not path.exists()
+    assert [operation for operation, _ in filesystem_threads] == ["publish", "remove"]
+    assert all(thread != loop_thread for _, thread in filesystem_threads)
 
     path.parent.chmod(0o755)
     try:
@@ -121,6 +140,60 @@ async def test_envelope_and_descriptor(fake_home):
         assert not path.exists()
     finally:
         path.parent.chmod(0o700)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_startup_rolls_back_descriptor(fake_home, monkeypatch):
+    loop = asyncio.get_running_loop()
+    published = asyncio.Event()
+    release = threading.Event()
+    publish = runtime.atomic_publish
+
+    def pause_after_publish(*args):
+        publish(*args)
+        loop.call_soon_threadsafe(published.set)
+        assert release.wait(10)
+
+    monkeypatch.setattr(runtime, "atomic_publish", pause_after_publish)
+    owner = runtime.ProxyRuntime(fake_home, factory=forbidden)
+    startup = asyncio.create_task(owner.__aenter__())
+    try:
+        await asyncio.wait_for(published.wait(), 10)
+    finally:
+        startup.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(startup, 10)
+    assert not list((fake_home / "run").glob("subscription-proxy.*.json"))
+
+
+@pytest.mark.asyncio
+async def test_descriptor_removal_does_not_hold_shutdown_open(fake_home, monkeypatch):
+    loop = asyncio.get_running_loop()
+    removed = asyncio.Event()
+    release = threading.Event()
+    unlink = os.unlink
+    name = f"subscription-proxy.{os.getpid()}.json"
+
+    def pause_before_removal(path, *args, **kwargs):
+        if path != name:
+            return unlink(path, *args, **kwargs)
+        try:
+            assert release.wait(10)
+        finally:
+            unlink(path, *args, **kwargs)
+            loop.call_soon_threadsafe(removed.set)
+
+    monkeypatch.setattr(os, "unlink", pause_before_removal)
+    monkeypatch.setattr(runtime, "SHUTDOWN_SECONDS", 0.05)
+    try:
+        async with asyncio.timeout(10), launched(fake_home) as (path, _):
+            pass
+        assert path.exists() and not removed.is_set()
+    finally:
+        release.set()
+        await asyncio.wait_for(removed.wait(), 10)
+    assert not path.exists()
 
 
 @pytest.mark.asyncio
