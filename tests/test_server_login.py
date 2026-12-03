@@ -806,3 +806,81 @@ async def test_serve_login_clears_the_accounts_old_auth_error(tmp_path, monkeypa
         assert AccountId(suffix, "work") in await asyncio.to_thread(named.store.list)
     finally:
         await close_serve(server, writer)
+
+
+@pytest.mark.parametrize("outcome", ["succeeded", "failed", "cancelled"])
+async def test_openrouter_named_login(tmp_path, monkeypatch, outcome):
+    from zeta.accounts import AccountId
+    from zeta.accounts.static import StaticCredentials
+    from zeta.providers import openrouter_login
+
+    monkeypatch.setenv("ZETA_ACCOUNT_HOME", str(tmp_path / "zeta"))
+    home = tmp_path / "zeta"
+    home.mkdir(exist_ok=True)
+    (home / "settings.toml").write_text(f'''
+[openai.endpoints.openrouter]
+base_url = "{openrouter_login.BASE_URL}"
+auth = "key"
+catalog = "openrouter"
+[openai.endpoints.local]
+base_url = "http://127.0.0.1:1/v1"
+auth = "key"
+''')
+    key = "fixture-exchange-secret"
+    exchanged = []
+
+    async def exchange(_client, code, state, verifier, redirect):
+        exchanged.append((code, state, verifier, redirect))
+        if outcome == "failed":
+            raise login_flow.LoginError(key)
+        return key
+
+    monkeypatch.setattr(openrouter_login, "exchange_key", exchange)
+    server, reader, writer, _ = await connect(tmp_path, features=["account_list_idle_v1"])
+    try:
+        params = {"provider": "openai", "account": "work"}
+        if outcome != "succeeded":
+            params["profile"] = "openrouter"
+        started = await rpc(reader, writer, "login_start", **params)
+        assert started.get("result", {}).get("state") == "pending", started
+        url = started["result"]["authorization_url"]
+        query = parse_qs(urlsplit(url).query)
+        target = query["callback_url"][0]
+        status = await rpc(reader, writer, "login_status", provider="openai")
+        assert status["result"] == {"state": "pending"}
+        duplicate = await rpc(reader, writer, "login_start", **{**params, "account": "other"})
+        assert duplicate["error"]["data"]["code"] == "login_in_progress"
+        if outcome == "cancelled":
+            cancelled = await rpc(reader, writer, "login_cancel", provider="openai")
+            assert cancelled["result"] == {"state": "cancelled"}
+            with pytest.raises(OSError):
+                await asyncio.wait_for(callback(target, {}), 10)
+        else:
+            state = parse_qs(urlsplit(target).query)["state"][0]
+            assert await asyncio.wait_for(callback(target, {"code": "synthetic-callback-code", "state": state}), 10) == 200
+            task = next(iter(server.connections.clients())).logins.tasks["openai"]
+            await asyncio.wait_for(task, 10)
+            assert len(exchanged) == 1 and exchanged[0][0] == "synthetic-callback-code"
+        finished = await rpc(reader, writer, "login_status", provider="openai")
+        expected = {"state": outcome}
+        if outcome == "failed":
+            expected["error"] = {
+                "code": "login_callback_error",
+                "message": "Sign-in was rejected or the browser callback was invalid. Please try again.",
+            }
+        assert finished["result"] == expected
+        saved = StaticCredentials(AccountStore(home), AccountId("openai", "work"))
+        assert await asyncio.wait_for(asyncio.to_thread(saved.read), 10) == (key if outcome == "succeeded" else None)
+        assert key not in repr((started, status, finished))
+        if outcome == "cancelled":
+            assert not exchanged
+            for invalid in ({"account": "../work"}, {"profile": None}, {"profile": "x" * 33},
+                            {"provider": "codex", "profile": "openrouter"}):
+                reply = await rpc(reader, writer, "login_start", **{**params, **invalid})
+                assert reply["error"]["data"]["code"] == "invalid_params"
+            for profile in ("missing", "local"):
+                rejected = await rpc(reader, writer, "login_start", **{**params, "profile": profile})
+                assert rejected["result"]["state"] == "failed"
+                assert "authorization_url" not in rejected["result"]
+    finally:
+        await close_serve(server, writer)

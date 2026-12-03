@@ -31,6 +31,7 @@ from . import (
     settings,
     validation,
 )
+from .resources import account_list as account_list_resource
 from .run_work import cancel_background_task, list_run_work
 from .state import (
     state_accounts,
@@ -190,6 +191,8 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     ("mcp_management_v1", "mcp_auth_status"): _N,
     ("mcp_management_v1", "mcp_auth_cancel"): _O,
     ("mcp_management_v1", "mcp_auth_logout"): _O,
+    # openai_account_import_v1
+    ("openai_account_import_v1", "account_import_key"): _O,
     # project_init_v1
     ("project_init_v1", "project_init"): _O,
     # project_writes_v1
@@ -503,11 +506,15 @@ async def login_start(client, request_id, params, controller):
 
 
 async def login_status(client, request_id, params, controller):
-    return await client.logins.login_status(params)
+    return await client.logins.login_status(
+        params, openai_allowed=account_list_resource.FEATURE in client.features,
+    )
 
 
 async def login_cancel(client, request_id, params, controller):
-    return await client.logins.login_cancel(params)
+    return await client.logins.login_cancel(
+        params, openai_allowed=account_list_resource.FEATURE in client.features,
+    )
 
 
 async def login_providers(client, request_id, params, controller):

@@ -2664,6 +2664,18 @@ with `data.code: "state_unavailable"`. An observer receives `-32008` with
 `data.code` and `data.reason` set to `observer_read_only` and
 `data.method: "login_start"` before params are validated.
 
+With this feature, `login_start` also accepts `provider: "openai"`, an optional
+`account` (1–32 ASCII letters, digits, `_` or `-`, normalized to lowercase,
+default `default`), and an optional `profile` (1–32 lowercase ASCII letters,
+digits, `_` or `-`, default `openrouter`). The profile must be a configured
+key-auth profile pointing to the official OpenRouter endpoint and using the
+OpenRouter catalog. A non-OpenRouter profile or an existing account is refused
+without opening the browser; use key import for other profiles or explicit
+replacement. `login_status` and `login_cancel` take `provider: "openai"` on the
+same connection and use the same states as the other providers. The provider
+lock allows only one OpenAI login at a time across accounts and profiles.
+`login_providers` keeps its existing Claude/Codex list.
+
 When a named subscription account fails authentication, the live `error`
 event adds `params.data.auth_account: {account, label, provider}` for each
 connection that negotiated this feature, including observers subscribed to the
@@ -2678,6 +2690,40 @@ shapes are unchanged.
 Unexpected errors that reach the negotiated resource handler's error boundary
 return `-32000` with the fixed message `unexpected server or storage failure`.
 The unnegotiated methods keep legacy error handling.
+
+### OpenAI key import (`openai_account_import_v1` feature)
+
+| method | since | feature | access |
+| --- | --- | --- | --- |
+| `account_import_key` | `1.1` | `openai_account_import_v1` | `controller_write` |
+
+Negotiate `openai_account_import_v1` in `hello` to advertise and use this
+controller-only method. No session is required. Params are a strict object:
+
+- `provider`: exactly `"openai"`.
+- `account`: required short name or label, 1–32 ASCII letters, digits, `_` or
+  `-`; normalized to lowercase. Do not include the provider prefix.
+- `key`: required, 1–4,096 printable ASCII characters (U+0021–U+007E), no whitespace.
+- `profile`: optional, 1–32 lowercase ASCII letters, digits, `_` or `-`. If
+  supplied, it must name a configured key-auth profile. It is not stored with
+  the key and does not change the profile or the session's selection.
+- `replace`: optional boolean, default `false`. Set it to `true` to overwrite an
+  existing account's key. Unknown fields and explicit `null` are rejected.
+
+Success returns `{"account":"openai:work","state":"succeeded"}` with the actual
+canonical account identity. The key is written only to checked private account
+credential storage. Do not put it in settings, shell arguments, or a client
+log. The server does not include it in replies, errors, logs, events, public
+revisions, or telemetry, and does not validate it by calling a provider. It
+emits no import event. An imported account can be read with `account_list` and
+selected with the existing account controls.
+
+Invalid input and refused imports (for example, an existing account without
+`replace` or an unknown profile) return `-32602` / `invalid_params`. Contention
+with a same-provider login returns `-32004` / `operation_busy`. Other storage
+failures return a generic closed error (`-32000`). Observers receive `-32008` /
+`observer_read_only` before params are validated. Clients that do not negotiate
+the feature cannot invoke the method.
 
 ### skills and agent profiles (`library_read_v1` feature)
 
@@ -3586,15 +3632,27 @@ error code and message. Provider status and origin remain internal.
   existing active-session requirement.
   With `openai_model_metadata` negotiated, the response also includes canonical
   `openai:<profile>/<remote-model-id>` names and a `model_metadata` map for those
-  names. Entries contain the profile slug, effective `context_window`, an optional
-  `warning` (the 8,192-token fallback), input modalities, tool and supported
-  parameter metadata, optional maximum completion tokens, and optional decimal
-  string input/output prices per token. This read can refresh the unauthenticated
-  `/models` cache; it does not return account references or endpoint URLs.
+  names. No compact labels appear on the wire. Example `model_metadata` entry
+  keyed by `openai:openrouter/vendor/model`:
+  ```json
+  {"profile":"openrouter","context_window":32768,"warning":null,
+   "input_modalities":["text","image"],"tools":true,
+   "supported_parameters":["tools"],"max_completion_tokens":4096,
+   "input_price":"0.000002","output_price":"0"}
+  ```
+  Prices are provider strings per token, not numbers or billing estimates;
+  unavailable prices and completion limits are `null`. Unknown context reports
+  the effective `context_window: 8192` and
+  `warning: "unknown context; using 8,192 tokens"`. This read can refresh the
+  unauthenticated `/models` cache; it does not return account references or
+  endpoint URLs. Without negotiation, the existing catalog shape is unchanged.
 - `session_settings`: returns `model`, `approval_mode`, `plan_mode`, and
   `relay_authority` (`information` or `trusted_assignment`). With the negotiated
   `otel` feature it also returns `telemetry` (`enabled`, `state`, and `reason`); endpoint and exporter details are never returned.
-  With `openai_model_metadata` negotiated and an OpenAI-compatible model selected, `model_metadata` contains that model's entry.
+  With `openai_model_metadata` negotiated and an OpenAI-compatible model selected,
+  `session_settings` and `set_settings` include that model's single metadata
+  entry as `model_metadata`. The `model` value remains canonical. Without the
+  feature, neither response adds metadata or changes shape.
   Controllers and observers must both pass `session_id`. A missing or empty
   `session_id` returns `-32602` (`session_id must be a nonempty string`). A
   `session_id` that is not the active session (for an observer, the session it
@@ -3866,7 +3924,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `turn_context` | adds `set_turn_context` for one-shot context on the next server-started turn |
 | `delivery_id` | `send` and `steer` accept durable idempotency IDs; with `send_images_delivery_id`, `send_images` does too; adds `delivery_status` |
 | `projects-memory-v2` | requires `projects`; `project_show` and `project_memory_log` return the entry-memory views |
-| `account_list_idle_v1` | enables controller-only idle `account_list` and named `login_start`; adds public failed-account identity to live auth errors for controllers and observers |
+| `account_list_idle_v1` | enables controller-only idle `account_list` and named `login_start`, including OpenRouter OAuth; adds public failed-account identity to live subscription auth errors for controllers and observers |
 | `serve_observers` | `hello` accepts `role: "observer"` for a read-only connection (see "read-only observers"); observers use the same `list_sessions` catalog projection as controllers |
 | `session_grants` | adds `session_grants`, controller-only `revoke_session_grants`, and live `session_grants_changed` events for inspecting and removing session approval grants |
 | `approval_history` | advertises that `session_history` includes durable `approval_request` and `approval_end` rows; no rows then means the session had no approvals, and a failed decision or history write marks approval persistence unhealthy. it changes no output |

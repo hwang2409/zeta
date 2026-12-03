@@ -110,11 +110,12 @@ def _named_account(
 def import_openai_key(
     home: Path, label: str, key: str | Callable[[], str], *,
     profile: str | None = None, replace_existing: bool = False,
-) -> None:
+) -> AccountId:
     """Publish a collected key; the CLI can defer its prompt until admission."""
     with _named_account(home, "openai", label, replace_existing=replace_existing,
                         profile=profile, paste=True) as (store, account):
         StaticCredentials(store, account).save(key() if callable(key) else key)
+        return account
 
 
 async def oauth_named_account(

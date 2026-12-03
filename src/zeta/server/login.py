@@ -18,6 +18,7 @@ from ..accounts import (
     AccountRegistryMissingError,
     AccountStore,
 )
+from ..accounts.login import oauth_named_account
 from ..core.login_flow import (
     LoginError,
     LoginPortInUseError,
@@ -26,6 +27,7 @@ from ..core.login_flow import (
     run_login,
 )
 from ..core.session import account_home
+from ..models.catalog import ENDPOINT_SLUG
 from ..providers.factory import credential_store
 from ..providers.login import build_login_provider, pkce_values
 from ..storage_format import StorageFormatError
@@ -40,6 +42,7 @@ if TYPE_CHECKING:
     from .accounts import AccountOperations
 
 LOGIN_PUBLICATION_TIMEOUT_SECONDS = 60.0
+_SUBSCRIPTION_PROVIDERS = ("claude", "codex")
 
 
 def failure(code: str, message: str) -> dict:
@@ -89,7 +92,7 @@ class Logins:
 
     def providers(self) -> dict:
         rows = []
-        for provider in ("claude", "codex"):
+        for provider in _SUBSCRIPTION_PROVIDERS:
             store = credential_store(provider, home=self.home)
             try:
                 present = (store.read() or store.bootstrap()) is not None
@@ -101,31 +104,49 @@ class Logins:
     async def login_providers(self, params: dict) -> dict:
         return await asyncio.to_thread(self.providers)
 
-    def _provider_task(self, params: dict) -> tuple[str, asyncio.Task[dict] | None]:
+    def _provider_task(
+        self, params: dict, *, openai_allowed: bool,
+    ) -> tuple[str, asyncio.Task[dict] | None]:
         provider = params.get("provider")
-        if provider not in ("claude", "codex"):
+        if provider not in _SUBSCRIPTION_PROVIDERS and not (openai_allowed and provider == "openai"):
             raise ProtocolError(
                 ErrorDescriptor.INVALID_PARAMS, "unsupported login provider"
             )
         return provider, self.tasks.get(provider)
 
     async def login_start(self, params: dict, *, named_accounts: bool = False) -> dict:
-        if named_accounts and params.get("provider") not in ("claude", "codex"):
-            raise invalid_resource_params()
-        provider, task = self._provider_task(params)
+        try:
+            provider, task = self._provider_task(params, openai_allowed=named_accounts)
+        except ProtocolError:
+            if named_accounts:
+                raise invalid_resource_params() from None
+            raise
         if task is not None and not task.done():
             raise ProtocolError(
                 ErrorDescriptor.LOGIN_IN_PROGRESS, "login is already pending"
             )
-        account = "default"
-        if named_accounts and "account" in params:
+        account, profile = "default", None
+        if provider == "openai":
+            raw_account = params.get("account", account)
+            if (type(raw_account) is not str or not 1 <= len(raw_account) <= 32
+                    or not raw_account.isascii()):
+                raise invalid_resource_params()
+            try:
+                account = AccountId(provider, raw_account).name
+            except ValueError:
+                raise invalid_resource_params() from None
+            if "profile" in params:
+                profile = params["profile"]
+                if type(profile) is not str or not ENDPOINT_SLUG.fullmatch(profile):
+                    raise invalid_resource_params()
+        elif named_accounts and "account" in params:
             account = await asyncio.to_thread(self._resolve_account, provider, params["account"])
         if self._closed:
             raise ProtocolError(ErrorDescriptor.OPERATION_BUSY, "server is closing")
         url = asyncio.get_running_loop().create_future()
         operation = _LoginOperation()
         task = asyncio.create_task(self._run(
-            provider, url, operation, account=account, named_accounts=named_accounts
+            provider, url, operation, account=account, profile=profile, named_accounts=named_accounts
         ))
         self.tasks[provider] = task
         self.operations[provider] = operation
@@ -141,12 +162,12 @@ class Logins:
                 ) from None
         return {"state": "pending", "authorization_url": url.result()}
 
-    async def login_status(self, params: dict) -> dict:
-        _provider, task = self._provider_task(params)
+    async def login_status(self, params: dict, *, openai_allowed: bool = False) -> dict:
+        _provider, task = self._provider_task(params, openai_allowed=openai_allowed)
         return self._task_status(task)
 
-    async def login_cancel(self, params: dict) -> dict:
-        provider, task = self._provider_task(params)
+    async def login_cancel(self, params: dict, *, openai_allowed: bool = False) -> dict:
+        provider, task = self._provider_task(params, openai_allowed=openai_allowed)
         if task is not None and not task.done():
             self.operations[provider].cancel(task)
             await asyncio.gather(task, return_exceptions=True)
@@ -192,21 +213,30 @@ class Logins:
         url: asyncio.Future[str],
         operation: _LoginOperation,
         account: str,
+        profile: str | None,
     ) -> dict:
         try:
-            login = await asyncio.to_thread(self._prepare, login_provider, account)
+            interactive = partial(
+                run_login,
+                # The outer deadline covers the exchange as well as the callback.
+                timeout_seconds=self.timeout + 1,
+                publication_timeout_seconds=LOGIN_PUBLICATION_TIMEOUT_SECONDS,
+                on_publication_commit=operation.commit,
+                publication_owner=self._publication_owner,
+            )
+            if login_provider != "openai":
+                login = await asyncio.to_thread(self._prepare, login_provider, account)
             async with asyncio.timeout(self.timeout):
-                await run_login(
-                    login,
-                    pkce_values,
-                    # The outer deadline covers the exchange as well as the callback.
-                    timeout_seconds=self.timeout + 1,
-                    on_authorization_url=url.set_result,
-                    publication_timeout_seconds=LOGIN_PUBLICATION_TIMEOUT_SECONDS,
-                    on_publication_commit=operation.commit,
-                    publication_owner=self._publication_owner,
-                )
+                if login_provider == "openai":
+                    await oauth_named_account(
+                        self.home, login_provider, account, profile=profile,
+                        on_authorization_url=url.set_result, login=interactive,
+                    )
+                else:
+                    await interactive(login, pkce_values, on_authorization_url=url.set_result)
             return {"state": "succeeded"}
+        except AccountLockBusyError:
+            raise
         except TimeoutError:
             return failure("login_timeout", "Sign-in timed out. Log in again to retry.")
         except AccountCredentialLockTimeoutError:
@@ -219,7 +249,11 @@ class Logins:
             AccountRegistryBrokenError,
             AccountRegistryMissingError,
         ) as exc:
-            return failure("login_save_failed", str(exc))
+            return failure(
+                "login_save_failed",
+                "Could not save credentials. Check account storage and try again."
+                if login_provider == "openai" else str(exc),
+            )
         except LoginPortInUseError as exc:
             provider_label = exc.provider.capitalize()
             return failure(
@@ -246,21 +280,26 @@ class Logins:
         operation: _LoginOperation | None = None,
         *,
         account: str = "default",
+        profile: str | None = None,
         named_accounts: bool = False,
     ) -> dict:
         operation = operation or _LoginOperation()
         login_provider = "anthropic" if provider == "claude" else provider
-        lock = AccountStore(account_home(self.home)).provider_login_lock(login_provider)
-        locked = False
-        acquisition = asyncio.create_task(asyncio.to_thread(lock.__enter__))
         cancelled = False
         result: dict | None = None
+        # The shared OpenAI owner holds this lock through publication and cleanup.
+        lock = None if login_provider == "openai" else (
+            AccountStore(account_home(self.home)).provider_login_lock(login_provider)
+        )
+        locked = False
         try:
-            cancelled = await _wait_bounded_work(acquisition)
-            locked = acquisition.exception() is None
-            if cancelled:
-                raise asyncio.CancelledError
-            result = await self._attempt(login_provider, url, operation, account)
+            if lock is not None:
+                acquisition = asyncio.create_task(asyncio.to_thread(lock.__enter__))
+                cancelled = await _wait_bounded_work(acquisition)
+                locked = acquisition.exception() is None
+                if cancelled:
+                    raise asyncio.CancelledError
+            result = await self._attempt(login_provider, url, operation, account, profile)
         except asyncio.CancelledError:
             cancelled = True
         except (OSError, RuntimeError, ValueError, httpx.HTTPError) as exc:
@@ -270,7 +309,7 @@ class Logins:
                 "login_failed", "Could not complete sign-in. Please try again."
             )
 
-        if locked:
+        if locked and lock is not None:
             release = asyncio.create_task(
                 asyncio.to_thread(lock.__exit__, None, None, None)
             )
