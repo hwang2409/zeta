@@ -455,14 +455,19 @@ def _group_members(
 
 
 def stop_external_process(
-    session_dir: Path, record: ExternalProcessRecord, *, exited: bool = False,
+    session_dir: Path, record: ExternalProcessRecord | None, *, exited: bool = False,
 ) -> None:
     """Attribute TERM to the leader and KILL only to exact surviving snapshot members."""
     path = _external_record_path(session_dir)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         try:
-            if _read_external_record(fd) != record:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            if record is None:
+                return  # A clean shutdown cleared the checkpoint and the lock.
+            raise
+        try:
+            if record is None or _read_external_record(fd) != record:
                 raise ExternalTreeUnproven()
             leader = _external_launcher.identity(record.pid)
             leader_key = (record.pid, record.birth)
