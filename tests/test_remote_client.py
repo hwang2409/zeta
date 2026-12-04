@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
+import queue
 import re
+import signal
 import threading
 from io import StringIO
 from pathlib import Path
@@ -255,6 +258,68 @@ def _fake_ssh(tmp_path: Path) -> str:
     )
     fake.chmod(0o755)
     return str(fake)
+
+
+@pytest.mark.asyncio
+async def test_remote_exit_joins_transport_without_explicit_close(tmp_path: Path) -> None:
+    loop = asyncio.get_running_loop()
+    exited: asyncio.Future[bytes] = loop.create_future()
+
+    def publish(item: TransportItem) -> None:
+        if item.stream == "exit":
+            loop.call_soon_threadsafe(exited.set_result, item.data)
+
+    transport = RemoteTransport("bad", ssh=_fake_ssh(tmp_path), callback=publish)
+    transport.start("list")
+    thread = transport._thread
+    assert thread is not None
+    try:
+        assert await asyncio.wait_for(exited, 10) == b"255"
+        await asyncio.wait_for(asyncio.to_thread(thread.join, 1), 10)
+        assert not thread.is_alive(), "transport thread survived publication of SSH exit"
+    finally:
+        await asyncio.wait_for(transport.close_async(), 10)
+
+
+@pytest.mark.asyncio
+async def test_remote_close_joins_even_when_cancelled(tmp_path: Path) -> None:
+    fake = tmp_path / "ssh"
+    fake.write_text(
+        "#!/bin/sh\n"
+        "trap '' TERM\n"
+        "while IFS= read -r line; do printf '%s %s\\n' \"$$\" \"$line\"; done\n"
+    )
+    fake.chmod(0o755)
+    loop = asyncio.get_running_loop()
+    stdout = asyncio.StreamReader()
+
+    def publish(item: TransportItem) -> None:
+        if item.stream == "stdout":
+            loop.call_soon_threadsafe(stdout.feed_data, item.data)
+
+    transport = RemoteTransport("good", ssh=str(fake), max_queue=1, callback=publish)
+    transport.send(b"before start\n")
+    with pytest.raises(queue.Full):
+        transport.send(b"overflow\n")
+    transport.start("attach")
+    thread = transport._thread
+    assert thread is not None
+    pid_bytes = b""
+    try:
+        pid_bytes, _, first = (await asyncio.wait_for(stdout.readline(), 10)).partition(b" ")
+        assert first == b"before start\n"
+        transport.send(b"after start\n")
+        assert await asyncio.wait_for(stdout.readline(), 10) == pid_bytes + b" after start\n"
+        closing = asyncio.create_task(transport.close_async())
+        loop.call_soon(closing.cancel)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(closing, 10)
+        assert not thread.is_alive(), "close propagated cancellation before joining the transport"
+    finally:
+        if thread.is_alive() and pid_bytes.isdigit():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pid_bytes), signal.SIGKILL)
+        await asyncio.wait_for(transport.close_async(), 10)
 
 
 @pytest.mark.asyncio
