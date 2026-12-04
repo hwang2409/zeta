@@ -8,6 +8,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from functools import lru_cache
 from io import StringIO
+from itertools import repeat
 from typing import TYPE_CHECKING, TypeVar
 
 from prompt_toolkit.data_structures import Point
@@ -304,7 +305,7 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         # render string: a streaming token re-renders one unit, so only that
         # unit is re-parsed and re-mapped instead of the whole transcript.
         self._unit_lines_cache: dict[
-            int, tuple[tuple[int, int, bool], list[list[tuple[str, str]]]]
+            int, tuple[tuple[int, int, bool], list[list[tuple[str, str]]], list[str]]
         ] = {}
         self._unit_locations_cache: dict[
             int,
@@ -1136,30 +1137,51 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
             renderable = value
         render_width = max(1, width)
         console = self._get_render_console(StringIO(), render_width)
-        seg_lines = console.render_lines(
-            renderable,
-            console.options.update_width(render_width),
-            pad=False,
-            new_lines=False,
-        )
         lines: list[list[tuple[str, str]]] = []
+        plain_lines: list[str] = []
         has_embedded_ansi = False
-        for seg_line in seg_lines:
-            row: list[tuple[str, str]] = []
-            for seg in seg_line:
-                if seg.control or not seg.text:
-                    continue
-                if "\x1b" in seg.text:
+        if isinstance(renderable, _StreamingText):
+            style_str = _rich_style_to_pt(console.get_style(renderable.style))
+            for text_line in renderable.wrapped_lines(console, render_width):
+                plain = text_line.plain
+                if "\x1b" in plain:
                     has_embedded_ansi = True
                     break
-                style_str = _rich_style_to_pt(seg.style)
-                for ch in seg.text:
-                    row.append((style_str, ch))
-            if has_embedded_ansi:
-                break
-            while row and row[-1][0] == "" and row[-1][1] == " ":
-                row.pop()
-            lines.append(row)
+                if style_str == "":
+                    plain = plain.rstrip(" ")
+                lines.append(list(zip(repeat(style_str), plain)))
+                plain_lines.append(plain)
+        else:
+            seg_lines = console.render_lines(
+                renderable,
+                console.options.update_width(render_width),
+                pad=False,
+                new_lines=False,
+            )
+            for seg_line in seg_lines:
+                row: list[tuple[str, str]] = []
+                plain_parts: list[str] = []
+                for seg in seg_line:
+                    if seg.control or not seg.text:
+                        continue
+                    text = seg.text
+                    if "\x1b" in text:
+                        has_embedded_ansi = True
+                        break
+                    style_str = _rich_style_to_pt(seg.style)
+                    row.extend(zip(repeat(style_str), text))
+                    plain_parts.append(text)
+                if has_embedded_ansi:
+                    break
+                trimmed = 0
+                while row and row[-1][0] == "" and row[-1][1] == " ":
+                    row.pop()
+                    trimmed += 1
+                plain = "".join(plain_parts)
+                if trimmed:
+                    plain = plain[:-trimmed]
+                lines.append(row)
+                plain_lines.append(plain)
         if has_embedded_ansi:
             rendered = self._render_unit(unit, width)
             lines = (
@@ -1167,11 +1189,13 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
                 if rendered
                 else [[]]
             )
+            plain_lines = ["".join(text for _, text in line) for line in lines] or [""]
         elif not lines:
             lines = [[]]
+            plain_lines = [""]
         if unit in self._user_unit_set:
             lines = [mark_band(line) for line in lines]
-        self._unit_lines_cache[unit.key] = (cache_key, lines)
+        self._unit_lines_cache[unit.key] = (cache_key, lines, plain_lines)
         return lines
 
     def _finish_assembled_lines(
@@ -1248,15 +1272,10 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
             rendered_lines = self._plain_lines(rendered)
         else:
             line_entry = self._unit_lines_cache.get(unit.key)
-            if line_entry is not None and line_entry[0] == cache_key:
-                rendered_lines = [
-                    "".join(text for _, text in line) for line in line_entry[1]
-                ] or [""]
-            else:
-                lines = self._unit_parsed_lines(unit, width)
-                rendered_lines = [
-                    "".join(text for _, text in line) for line in lines
-                ] or [""]
+            if line_entry is None or line_entry[0] != cache_key:
+                self._unit_parsed_lines(unit, width)
+                line_entry = self._unit_lines_cache.get(unit.key)
+            rendered_lines = line_entry[2] if line_entry is not None else [""]
         renderable = (
             value.renderable if isinstance(value, _ToolUnit) else value
         )
@@ -1289,6 +1308,26 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
     def _compute_locations(
         self, width: int
     ) -> list[tuple[_TranscriptUnit | None, int]]:
+        if self._max_lines is None:
+            locations: list[tuple[_TranscriptUnit | None, int]] = []
+            leading_blank = True
+            for unit in self._units:
+                if unit is None:
+                    if not leading_blank:
+                        locations.append((None, 0))
+                    continue
+                rendered_lines, _ = self._unit_locations(unit, width)
+                pairs = self._unit_locations_cache[unit.key][3]
+                if leading_blank:
+                    first_non_empty = 0
+                    while first_non_empty < len(rendered_lines) and not rendered_lines[first_non_empty]:
+                        first_non_empty += 1
+                    if first_non_empty < len(rendered_lines):
+                        leading_blank = False
+                        locations.extend(pairs[first_non_empty:])
+                else:
+                    locations.extend(pairs)
+            return locations
         raw_lines: list[tuple[str, _TranscriptUnit | None, int]] = []
         for unit in self._units:
             if unit is None:

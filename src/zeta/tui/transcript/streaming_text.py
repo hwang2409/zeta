@@ -76,11 +76,13 @@ class StreamingText:
     def _wrapped(console: Console, value: str, width: int, style: str) -> list[Text]:
         return list(Text(value, style=style).wrap(console, width))
 
-    def tail_with_offset(
-        self, console: Console, width: int, height: int
-    ) -> tuple[int, list[Text]]:
-        """Return the wrapped tail and its line offset in the complete value."""
-
+    def _sync_wrap(
+        self,
+        console: Console,
+        width: int,
+        *,
+        retain_fallback: int | None = None,
+    ) -> tuple[list[Text], list[Text]]:
         entry = self._wraps.get(width)
         if entry is not None:
             consumed, stable, pending, cached_wrapped = entry
@@ -116,20 +118,33 @@ class StreamingText:
                             cut_applied = True
                             break
                         cut_index -= 1
-                    fallback_retained = height + 2
                     if (
                         not cut_applied
-                        and len(wrapped) > fallback_retained
-                        and len(offsets) >= fallback_retained
+                        and retain_fallback is not None
+                        and len(wrapped) > retain_fallback
+                        and len(offsets) >= retain_fallback
                     ):
-                        cut = offsets[-fallback_retained]
-                        stable.extend(wrapped[:-fallback_retained])
+                        cut = offsets[-retain_fallback]
+                        stable.extend(wrapped[:-retain_fallback])
                         pending = pending[cut:]
-                        wrapped = wrapped[-fallback_retained:]
+                        wrapped = wrapped[-retain_fallback:]
             self._wraps[width] = (len(self._chunks), stable, pending, wrapped)
         else:
             wrapped = cached_wrapped
+        return stable, wrapped
 
+    def wrapped_lines(self, console: Console, width: int) -> list[Text]:
+        """Return all wrapped lines, reusing the incremental wrapping cache."""
+
+        stable, wrapped = self._sync_wrap(console, width)
+        return [*stable, *wrapped]
+
+    def tail_with_offset(
+        self, console: Console, width: int, height: int
+    ) -> tuple[int, list[Text]]:
+        """Return the wrapped tail and its line offset in the complete value."""
+
+        stable, wrapped = self._sync_wrap(console, width, retain_fallback=height + 2)
         combined = [*stable[-height:], *wrapped]
         visible = combined[-height:] or [Text("", style=self.style)]
         return max(0, len(stable) + len(wrapped) - len(visible)), visible

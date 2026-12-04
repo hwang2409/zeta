@@ -170,12 +170,15 @@ class SSEEventAccumulator[ErrorT: RuntimeError]:
         if not line:
             return self.finish()
         first = line[0]
-        if first == ":":
-            return None
-        if line.startswith("data:"):
-            self.data.append(line[5:].removeprefix(" "))
-        elif line.startswith("event:"):
-            self.event = line[6:].removeprefix(" ")
+        if first == "d":
+            if line.startswith("data:"):
+                self.data.append(
+                    line[6:] if len(line) > 5 and line[5] == " " else line[5:]
+                )
+        elif first == "e" and line.startswith("event:"):
+            self.event = (
+                line[7:] if len(line) > 6 and line[6] == " " else line[6:]
+            )
         return None
 
     def finish(self) -> tuple[str, dict[str, Any]] | None:

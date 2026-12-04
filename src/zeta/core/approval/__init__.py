@@ -20,7 +20,6 @@ from ...protocol.types import (
     ToolResult,
     ToolUseContent,
 )
-from ..bash_commands import _bash_subjects
 from ..store import ConversationStore
 from ._path import (
     ApprovedCwdExecution,
@@ -28,7 +27,9 @@ from ._path import (
     ApprovedPathExecution,
     _bind_approved_cwd,
     _bind_approved_path,
+    _cached_bash_subjects,
     _canonical_path,
+    _compile_glob_matcher,
     _match_path_pattern,
 )
 
@@ -333,6 +334,15 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         self._allow_by_tool: dict[str, tuple[ApprovalRule, ...]] = {}
         self._deny_by_tool: dict[str, tuple[ApprovalRule, ...]] = {}
         self._ask_by_tool: dict[str, tuple[ApprovalRule, ...]] = {}
+        self._bash_matcher_cache: dict[
+            tuple[str, str | None],
+            tuple[
+                bool,
+                Callable[[str], bool] | Literal["*"] | None,
+                Callable[[str], bool] | Literal["*"] | None,
+                Callable[[str], bool] | Literal["*"] | None,
+            ],
+        ] = {}
         self.always_allow = always_allow
         self.always_deny = always_deny
         self.always_ask = always_ask
@@ -456,6 +466,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         )
         self._effective_always_allow = effective
         self._allow_by_tool = self._index_rules(effective)
+        self._bash_matcher_cache.clear()
 
     def remember_allow(self, request: ApprovalRequest) -> ApprovalRule:
         """Remember and return a tool/action grant for this running session."""
@@ -505,8 +516,10 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             self._rebuild_allow_index()
         elif tier == "always_deny":
             self._deny_by_tool = self._index_rules(resolved)
+            self._bash_matcher_cache.clear()
         elif tier == "always_ask":
             self._ask_by_tool = self._index_rules(resolved)
+            self._bash_matcher_cache.clear()
 
     def _resolve_rules(
         self, source: Iterable[str | ApprovalRule]
@@ -552,8 +565,10 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             setattr(self, f"_{tier}", resolved_set)
             if tier == "always_deny":
                 self._deny_by_tool = self._index_rules(resolved_set)
+                self._bash_matcher_cache.clear()
             elif tier == "always_ask":
                 self._ask_by_tool = self._index_rules(resolved_set)
+                self._bash_matcher_cache.clear()
         self._session_allow = frozenset(
             [await resolver(rule) for rule in self._session_allow]
         )
@@ -713,18 +728,30 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             return None
         return entry[1].result()
 
-    def _decide_bash(
-        self, capability: ApprovalCapability, *, allow_scoped: bool = True
-    ) -> tuple[ApprovalDecision, bool]:
-        """Decide once for both callers; report whether the allow needs cwd binding."""
-
-        tool = capability.tool
-        action = capability.action
+    def _bash_matchers(
+        self, tool: str, action: str | None
+    ) -> tuple[
+        bool,
+        Callable[[str], bool] | Literal["*"] | None,
+        Callable[[str], bool] | Literal["*"] | None,
+        Callable[[str], bool] | Literal["*"] | None,
+    ]:
+        key = (tool, action)
+        cached = self._bash_matcher_cache.get(key)
+        if cached is not None:
+            return cached
         deny_rules = self._deny_by_tool.get(tool, ())
         ask_rules = self._ask_by_tool.get(tool, ())
         allow_rules = self._allow_by_tool.get(tool, ())
         if not (deny_rules or ask_rules or allow_rules):
-            return self.default, False
+            result: tuple[
+                bool,
+                Callable[[str], bool] | Literal["*"] | None,
+                Callable[[str], bool] | Literal["*"] | None,
+                Callable[[str], bool] | Literal["*"] | None,
+            ] = (False, None, None, None)
+            self._bash_matcher_cache[key] = result
+            return result
         deny = {
             rule.pattern
             for rule in deny_rules
@@ -740,33 +767,61 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             for rule in allow_rules
             if rule.action is None or rule.action == action
         }
-        if not (deny or ask or allow):
+        deny_m = _compile_glob_matcher(deny)
+        ask_m = _compile_glob_matcher(ask)
+        allow_m = _compile_glob_matcher(allow)
+        result = (
+            deny_m is not None or ask_m is not None or allow_m is not None,
+            deny_m,
+            ask_m,
+            allow_m,
+        )
+        self._bash_matcher_cache[key] = result
+        return result
+
+    def _decide_bash(
+        self, capability: ApprovalCapability, *, allow_scoped: bool = True
+    ) -> tuple[ApprovalDecision, bool]:
+        """Decide once for both callers; report whether the allow needs cwd binding."""
+
+        has_any, deny_m, ask_m, allow_m = self._bash_matchers(
+            capability.tool, capability.action
+        )
+        if not has_any:
             return self.default, False
         value = capability.subject_value  # Legacy cmd alone has no canonical approval subject.
         command = value if isinstance(value, str) and value else None
-        subjects, allow_subjects = (
-            _bash_subjects(command, restrictive=bool(deny or ask))
-            if command is not None else (set(), [])
+        if command is None:
+            if deny_m is not None:
+                return ApprovalDecision.DENY, False
+            if ask_m is not None:
+                return ApprovalDecision.ASK, False
+            if allow_m == "*":
+                return ApprovalDecision.ALLOW, False
+            return self.default, False
+        if deny_m == "*":
+            return ApprovalDecision.DENY, False
+        if ask_m == "*" and deny_m is None:
+            return ApprovalDecision.ASK, False
+        subjects, allow_subjects = _cached_bash_subjects(
+            command, restrictive=(deny_m is not None or ask_m is not None)
         )
-        for patterns, decision in ((deny, ApprovalDecision.DENY), (ask, ApprovalDecision.ASK)):
-            if not patterns:
-                continue
-            if None in patterns or command is None:
-                return decision, False
-            # fnmatchcase uses atomic groups between stars, so a fixed rule scans subjects
-            # without combinatorial backtracking. Keep the original 1a glob semantics.
-            if any(
-                fnmatch.fnmatchcase(subject, pattern)
-                for pattern in patterns if pattern is not None
-                for subject in subjects
-            ):
-                return decision, False
-        if None in allow:
+        if deny_m is not None:
+            for subject in subjects:
+                if deny_m(subject):
+                    return ApprovalDecision.DENY, False
+        if ask_m is not None:
+            if ask_m == "*":
+                return ApprovalDecision.ASK, False
+            for subject in subjects:
+                if ask_m(subject):
+                    return ApprovalDecision.ASK, False
+        if allow_m == "*":
             return ApprovalDecision.ALLOW, False
-        if allow_scoped and allow and allow_subjects and all(
-            any(fnmatch.fnmatchcase(subject, pattern) for pattern in allow if pattern is not None)
-            for subject in allow_subjects
-        ):
+        if allow_scoped and allow_m is not None and allow_subjects:
+            for subject in allow_subjects:
+                if not allow_m(subject):
+                    return self.default, False
             return ApprovalDecision.ALLOW, True
         return self.default, False
 

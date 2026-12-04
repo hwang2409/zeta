@@ -37,8 +37,15 @@ from ._history_index_types import (
     StaleHistorySnapshot,
     _encode_ascii_json_bytes,
 )
+from ._rows import MessageFacts, warm_facts_dict
 
 _HISTORY_PAGE_ATTEMPTS = 16
+
+
+def _warm_facts(facts: object) -> object:
+    if type(facts) is MessageFacts and facts.calibration is None:
+        return warm_facts_dict(facts)
+    return history_status.warm_facts(facts)
 
 if TYPE_CHECKING:
     from ._store import ConversationStore
@@ -255,24 +262,13 @@ class HistoryIndex:
                 encode = _SORTED_JSON_ENCODE
                 sha256 = hashlib.sha256
                 for seq, entry_id, parent_id, lane, entry_type, data in indexed_entries:
-                    encoded_line = b"".join(
-                        (
-                            b'{"data":',
-                            data.encode(),
-                            b',"id":',
-                            encode(entry_id).encode(),
-                            b',"lane":',
-                            b'"main"' if lane == "main" else encode(lane).encode(),
-                            b',"parent_id":',
-                            b"null" if parent_id is None else encode(parent_id).encode(),
-                            b',"seq":',
-                            str(seq).encode(),
-                            b',"type":',
-                            b'"message"' if entry_type == "message" else encode(entry_type).encode(),
-                            b"}\n",
-                        )
-                    )
-                    digest = sha256(digest + encoded_line).digest()
+                    id_j = f'"{entry_id}"' if entry_id.isascii() and '"' not in entry_id and "\\" not in entry_id else encode(entry_id)
+                    p_j = "null" if parent_id is None else (f'"{parent_id}"' if parent_id.isascii() and '"' not in parent_id and "\\" not in parent_id else encode(parent_id))
+                    l_j = '"main"' if lane == "main" else encode(lane)
+                    t_j = '"message"' if entry_type == "message" else encode(entry_type)
+                    h = sha256(digest)
+                    h.update(f'{{"data":{data},"id":{id_j},"lane":{l_j},"parent_id":{p_j},"seq":{seq},"type":{t_j}}}\n'.encode())
+                    digest = h.digest()
                 if digest != expected_digest:
                     return None
                 rows = connection.execute(
@@ -378,65 +374,58 @@ class HistoryIndex:
                 count = 0
                 entry_batch: list[tuple[object, ...]] = []
                 warm_batch: list[tuple[object, ...]] = []
+                search_batch: list[tuple[object, ...]] = []
+                tool_batch: list[tuple[object, ...]] = []
+                history_extra = _row_history._HISTORY_EXTRA_TYPES
+                starts_next = _row_history.starts_next_group
+                searchable_units = _row_history.searchable_units
+                encode_val = self._value
                 for ref, entry in zip(row_refs, validated_rows, strict=True):
                     count += 1
                     seq, entry_id, parent_id, lane, entry_type, encoded = self._row(entry)
                     data = (
                         entry["data"]
-                        if isinstance(entry, Mapping)
+                        if type(entry) is dict or isinstance(entry, Mapping)
                         else getattr(entry, "data", None)
                     )
                     active = entry_id in active_ids
-                    history_group = (
-                        group if active and _row_history.belongs_in_history(entry_type, data) else None
-                    )
-                    if active and _row_history.starts_next_group(entry_type, data):
-                        group += 1
-                    tui_history_group = tui_group if active else None
                     if active:
+                        next_group = starts_next(entry_type, data)
+                        history_group = group if (next_group or entry_type in history_extra) else None
+                        if next_group:
+                            group += 1
+                        tui_history_group = tui_group
                         tui_group += 1
-                    entry_batch.append(
-                        (
-                            seq, entry_id, parent_id, lane, entry_type, encoded,
-                            history_group, tui_history_group,
-                        )
-                    )
-                    warm_batch.append(
-                        (
-                            seq,
-                            int(getattr(ref, "offset", 0)),
-                            int(getattr(ref, "length", 0)),
-                            self._value(history_status.warm_facts(getattr(ref, "facts", None))),
-                        )
-                    )
+                    else:
+                        history_group = tui_history_group = None
+                    entry_batch.append((seq, entry_id, parent_id, lane, entry_type, encoded, history_group, tui_history_group))
+                    warm_batch.append((seq, int(getattr(ref, "offset", 0)), int(getattr(ref, "length", 0)), encode_val(_warm_facts(getattr(ref, "facts", None)))))
                     if len(entry_batch) == 2048:
-                        connection.executemany(
-                            "INSERT INTO entries("
-                            "seq,id,parent_id,lane,type,data,history_group,tui_group) "
-                            "VALUES(?,?,?,?,?,?,?,?)",
-                            entry_batch,
-                        )
-                        connection.executemany(
-                            "INSERT INTO warm_rows(seq,byte_offset,byte_length,facts) "
-                            "VALUES(?,?,?,?)",
-                            warm_batch,
-                        )
+                        connection.executemany("INSERT INTO entries(seq,id,parent_id,lane,type,data,history_group,tui_group) VALUES(?,?,?,?,?,?,?,?)", entry_batch)
+                        connection.executemany("INSERT INTO warm_rows(seq,byte_offset,byte_length,facts) VALUES(?,?,?,?)", warm_batch)
                         entry_batch.clear()
                         warm_batch.clear()
                     if active:
-                        _row_history.write_text(
-                            connection, seq, entry_id, entry_type, data
-                        )
+                        for unit_ordinal, text in enumerate(searchable_units(entry_type, data)):
+                            search_batch.append((seq, entry_id, unit_ordinal, text.casefold()))
                     if active and entry_type == "message":
-                        self._write_tool_calls(connection, seq, entry_id, data)
+                        msg = data.get("message")
+                        if type(msg) is dict and type(content := msg.get("content")) is list:
+                            ordinal = 0
+                            for block in content:
+                                if type(block) is dict and block.get("type") == "tool_use":
+                                    call = block.get("tool_call")
+                                    if type(call) is dict and type(call_id := call.get("id")) is str:
+                                        tool_batch.append((seq, ordinal, entry_id, call_id, encode_val(call)))
+                                        ordinal += 1
                         for approval in data.get("approval_requests", ()):
                             connection.execute(
                                 "INSERT OR REPLACE INTO approval_calls(request_id,tool_call) VALUES(?,?)",
-                                (approval["request_id"], self._value(approval["tool_call"])),
+                                (approval["request_id"], encode_val(approval["tool_call"])),
                             )
                             connection.execute(
                                 "INSERT INTO active_approval_requests(request_id,request_seq,request_entry_id,tool_call) VALUES(?,?,?,?)",
-                                (approval["request_id"], seq, entry_id, self._value(approval["tool_call"])),
+                                (approval["request_id"], seq, entry_id, encode_val(approval["tool_call"])),
                             )
                     if active and entry_type == "approval_resolution":
                         connection.execute(
@@ -446,19 +435,14 @@ class HistoryIndex:
                     if active and entry_type == "client_delivery" and isinstance(data.get("accepted_message"), dict):
                         connection.execute(
                             "INSERT OR REPLACE INTO accepted_messages(delivery_id,message) VALUES(?,?)",
-                            (data["delivery_id"], self._value(data["accepted_message"])),
+                            (data["delivery_id"], encode_val(data["accepted_message"])),
                         )
-                connection.executemany(
-                    "INSERT INTO entries("
-                    "seq,id,parent_id,lane,type,data,history_group,tui_group) "
-                    "VALUES(?,?,?,?,?,?,?,?)",
-                    entry_batch,
-                )
-                connection.executemany(
-                    "INSERT INTO warm_rows(seq,byte_offset,byte_length,facts) "
-                    "VALUES(?,?,?,?)",
-                    warm_batch,
-                )
+                connection.executemany("INSERT INTO entries(seq,id,parent_id,lane,type,data,history_group,tui_group) VALUES(?,?,?,?,?,?,?,?)", entry_batch)
+                connection.executemany("INSERT INTO warm_rows(seq,byte_offset,byte_length,facts) VALUES(?,?,?,?)", warm_batch)
+                if search_batch:
+                    connection.executemany("INSERT INTO message_search(entry_seq,entry_id,unit_ordinal,text) VALUES(?,?,?,?)", search_batch)
+                if tool_batch:
+                    connection.executemany("INSERT OR REPLACE INTO message_tool_calls(entry_seq,tool_ordinal,entry_id,call_id,call_data) VALUES(?,?,?,?,?)", tool_batch)
                 connection.execute("CREATE INDEX entries_parent ON entries(parent_id)")
                 connection.execute("CREATE INDEX entries_type ON entries(type)")
                 connection.execute(

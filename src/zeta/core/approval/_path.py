@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import fnmatch
+import functools
 import glob
 import os
 import re
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Literal
+
+from ..bash_commands import _bash_subjects
 
 _GLOB_MAGIC_RE = re.compile(r"[*?[]")
 
@@ -146,3 +151,67 @@ def _bind_approved_cwd(cwd: str) -> ApprovedCwdExecution | None:
     if not stat.S_ISDIR(cwd_stat.st_mode):
         return None
     return ApprovedCwdExecution(cwd, (cwd_stat.st_dev, cwd_stat.st_ino))
+
+
+_GLOB_CHARS = frozenset("*?[")
+
+
+def _compile_glob_matcher(
+    patterns: set[str | None],
+) -> Callable[[str], bool] | Literal["*"] | None:
+    """Compile a set of fnmatchcase glob patterns into a fast predicate."""
+
+    if not patterns:
+        return None
+    if None in patterns:
+        return "*"
+    exact: set[str] = set()
+    prefixes: list[str] = []
+    complex_patterns: list[str] = []
+    for pattern in patterns:
+        assert pattern is not None
+        if not any(ch in _GLOB_CHARS for ch in pattern):
+            exact.add(pattern)
+        elif pattern.endswith("*") and not any(
+            ch in _GLOB_CHARS for ch in pattern[:-1]
+        ):
+            prefixes.append(pattern[:-1])
+        else:
+            complex_patterns.append(pattern)
+    exact_fs = frozenset(exact)
+    prefix_tuple = tuple(prefixes)
+    regex_match = (
+        re.compile(
+            "|".join(fnmatch.translate(p) for p in complex_patterns)
+        ).match
+        if complex_patterns
+        else None
+    )
+    if not exact_fs and regex_match is None:
+        return lambda subject, p=prefix_tuple: subject.startswith(p)
+    if not prefix_tuple and regex_match is None:
+        return exact_fs.__contains__
+    if not exact_fs and not prefix_tuple and regex_match is not None:
+        return lambda subject, m=regex_match: m(subject) is not None
+
+    def _match(
+        subject: str,
+        _exact: frozenset[str] = exact_fs,
+        _prefixes: tuple[str, ...] = prefix_tuple,
+        _regex: Callable[[str], object] | None = regex_match,
+    ) -> bool:
+        if _exact and subject in _exact:
+            return True
+        if _prefixes and subject.startswith(_prefixes):
+            return True
+        return _regex is not None and _regex(subject) is not None
+
+    return _match
+
+
+@functools.lru_cache(maxsize=1024)
+def _cached_bash_subjects(
+    command: str, restrictive: bool
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    subjects, allow_subjects = _bash_subjects(command, restrictive=restrictive)
+    return tuple(subjects), tuple(allow_subjects)

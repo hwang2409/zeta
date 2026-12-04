@@ -173,9 +173,12 @@ def _message_identity_digest(message: Mapping[str, object]) -> str:
 
 
 def _message_projection_digest(message: Mapping[str, object]) -> str:
-    metadata = message.get("metadata", {})
+    metadata = message.get("metadata")
     projection: Mapping[str, object] = message
-    if isinstance(metadata, Mapping) and CLIENT_DELIVERY_METADATA in metadata:
+    if (
+        (type(metadata) is dict or isinstance(metadata, Mapping))
+        and CLIENT_DELIVERY_METADATA in metadata
+    ):
         projection = dict(message)
         projection_metadata = dict(metadata)
         del projection_metadata[CLIENT_DELIVERY_METADATA]
@@ -189,29 +192,36 @@ def _message_projection_digest(message: Mapping[str, object]) -> str:
 
 def _message_facts(entry: ConversationEntry) -> MessageFacts:
     message = entry.data["message"]
-    projection_digest = _message_projection_digest(message)
+    metadata = message.get("metadata")
+    is_meta_mapping = type(metadata) is dict or isinstance(metadata, Mapping)
+    identity_digest = _message_identity_digest(message)
+    if is_meta_mapping and CLIENT_DELIVERY_METADATA in metadata:
+        projection_digest = _message_projection_digest(message)
+    else:
+        projection_digest = identity_digest
     is_user = message["role"] == "user"
-    text = " ".join(
-        block["text"].strip()
+    parts = [
+        stripped
         for block in message["content"]
-        if block["type"] == "text" and block["text"].strip()
-    )
-    metadata = message.get("metadata", {})
-    context_exception = isinstance(metadata, Mapping) and bool(
+        if block["type"] == "text" and (stripped := block["text"].strip())
+    ]
+    preview = " ".join(" ".join(parts).split())[:80] if parts else None
+    context_exception = is_meta_mapping and bool(
         metadata.get("turn_failed")
         or metadata.get("zeta.pending_prompt_id")
         or metadata.get("zeta.step_delivery")
     )
+    approvals = entry.data.get("approval_requests")
     return MessageFacts(
         context_calibration_record(entry),
         sent_message_receipts(entry),
-        tuple(request["request_id"] for request in entry.data.get("approval_requests", ())),
+        tuple(request["request_id"] for request in approvals) if approvals else (),
         context_exception,
         is_user,
         is_user and not is_passive_harness_message(message),
-        " ".join(text.split())[:80] if text else None,
+        preview,
         projection_digest,
-        _message_identity_digest(message),
+        identity_digest,
     )
 
 
@@ -246,47 +256,65 @@ def _encode_ascii_json_bytes(value: object) -> bytes:
     return encode_json(value)
 
 
+def warm_facts_dict(facts: MessageFacts) -> dict[str, object]:
+    return {
+        "kind": "MessageFacts",
+        "value": {
+            "calibration": None,
+            "receipts": facts.receipts,
+            "approval_request_ids": facts.approval_request_ids,
+            "context_exception": facts.context_exception,
+            "is_user": facts.is_user,
+            "is_user_forkpoint": facts.is_user_forkpoint,
+            "message_preview": facts.message_preview,
+            "projection_digest": facts.projection_digest,
+            "identity_digest": facts.identity_digest,
+        },
+    }
+
+
 def decode_row_facts(raw: str | bytes) -> object:
     try:
         stored = _json_loads(raw)
     except (ValueError, TypeError) as exc:
         raise ConversationIntegrityError("warm row facts are malformed") from exc
-    if isinstance(stored, list):
-        return tuple(
-            tuple(value) if isinstance(value, list) else value for value in stored
-        )
-    if not isinstance(stored, dict):
-        raise ConversationIntegrityError("warm row facts are malformed")
-    kind = stored.get("kind")
-    value = stored.get("value")
-    if kind == "NoneType":
-        return None
-    if kind == "tuple" and isinstance(value, list):
-        return tuple(value)
-    if kind == "MessageFacts" and isinstance(value, dict):
-        calibration = value.get("calibration")
-        projection_digest = value.get("projection_digest")
-        identity_digest = value.get("identity_digest")
-        if not isinstance(projection_digest, str):
-            raise ConversationIntegrityError("warm message facts lack projection digest")
-        if not isinstance(identity_digest, str):
-            raise ConversationIntegrityError("warm message facts lack identity digest")
-        return MessageFacts(
-            calibration=(
+    stored_type = type(stored)
+    if stored_type is dict:
+        kind = stored.get("kind")
+        value = stored.get("value")
+        if kind == "MessageFacts" and type(value) is dict:
+            projection_digest = value.get("projection_digest")
+            identity_digest = value.get("identity_digest")
+            if type(projection_digest) is not str:
+                raise ConversationIntegrityError("warm message facts lack projection digest")
+            if type(identity_digest) is not str:
+                raise ConversationIntegrityError("warm message facts lack identity digest")
+            calibration = value.get("calibration")
+            raw_receipts = value.get("receipts")
+            raw_approvals = value.get("approval_request_ids")
+            return MessageFacts(
                 ContextCalibrationRecord(**calibration)
-                if isinstance(calibration, dict)
-                else None
-            ),
-            receipts=tuple(tuple(item) for item in value.get("receipts", ())),
-            approval_request_ids=tuple(value.get("approval_request_ids", ())),
-            context_exception=bool(value.get("context_exception")),
-            is_user=bool(value.get("is_user")),
-            is_user_forkpoint=bool(value.get("is_user_forkpoint")),
-            message_preview=value.get("message_preview"),
-            projection_digest=projection_digest,
-            identity_digest=identity_digest,
+                if type(calibration) is dict
+                else None,
+                tuple(tuple(item) for item in raw_receipts) if raw_receipts else (),
+                tuple(raw_approvals) if raw_approvals else (),
+                bool(value.get("context_exception")),
+                bool(value.get("is_user")),
+                bool(value.get("is_user_forkpoint")),
+                value.get("message_preview"),
+                projection_digest,
+                identity_digest,
+            )
+        if kind == "NoneType":
+            return None
+        if kind == "tuple" and type(value) is list:
+            return tuple(value)
+        raise ConversationIntegrityError(f"unsupported warm row facts: {kind}")
+    if stored_type is list:
+        return tuple(
+            tuple(value) if type(value) is list else value for value in stored
         )
-    raise ConversationIntegrityError(f"unsupported warm row facts: {kind}")
+    raise ConversationIntegrityError("warm row facts are malformed")
 
 
 class ResidentRows:
@@ -453,26 +481,36 @@ class ResidentRows:
         payload_entries: Iterable[ConversationEntry],
     ) -> ResidentRows:
         rows = cls()
-        for raw in raw_rows:
-            seq, entry_id, parent_id, lane, entry_type, offset, length, facts = raw
-            rows.rows.append(
-                RowRef(
-                    seq=int(seq),
-                    id=str(entry_id),
-                    parent_id=None if parent_id is None else str(parent_id),
-                    lane=str(lane),
-                    type=str(entry_type),
-                    offset=int(offset),
-                    length=int(length),
-                    facts=decode_row_facts(facts),
-                )
+        decode = decode_row_facts
+        row_list = [
+            RowRef(
+                seq if type(seq) is int else int(seq),
+                entry_id if type(entry_id) is str else str(entry_id),
+                None if parent_id is None else (parent_id if type(parent_id) is str else str(parent_id)),
+                lane if type(lane) is str else str(lane),
+                entry_type if type(entry_type) is str else str(entry_type),
+                offset if type(offset) is int else int(offset),
+                length if type(length) is int else int(length),
+                decode(facts),
             )
-        rows._rows_by_id = {row.id: row for row in rows.rows}
+            for seq, entry_id, parent_id, lane, entry_type, offset, length, facts in raw_rows
+        ]
+        rows.rows = row_list
+        rows_by_id = {row.id: row for row in row_list}
+        rows._rows_by_id = rows_by_id
         rows._rebuild_branch()
-        for entry in payload_entries:
-            ref = rows._rows_by_id[entry.id]
-            rows._store_payload(ref, entry)
         rows._rebalance_resident()
+        pinned = rows._pinned
+        if rows.payload_cache_bytes <= 0:
+            for entry in payload_entries:
+                ref = rows_by_id[entry.id]
+                if ref.seq in pinned:
+                    rows._store_payload(ref, entry)
+        else:
+            for entry in payload_entries:
+                ref = rows_by_id[entry.id]
+                rows._store_payload(ref, entry)
+            rows._trim_payload_cache()
         return rows
 
     def clone(self) -> ResidentRows:

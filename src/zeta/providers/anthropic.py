@@ -43,12 +43,15 @@ from .anthropic_errors import (
     http_error as _http_error,
 )
 from .completion import (
+    _ACTIVITY_REPORTER,
+    _NON_PROGRESS_EVENTS,
     MAX_STALL_RETRIES,
     TRANSPORT_IDLE_SECONDS,
     AuthIteratorProviderAttempt,
     CompletionControl,
     CompletionRun,
     ProviderAttempt,
+    TransportActivity,
     complete as own_completion,
     is_completion_sentinel,
     report_provider_record,
@@ -66,7 +69,6 @@ from .transport import (
     close_transport_resources,
     is_control_exception,
     request_error,
-    sse_lines,
 )
 from .usage import normalize_usage
 from ..protocol.types import (
@@ -856,17 +858,64 @@ async def _decode_response(
                 return None, None
             return salvage(type(exc)), exc
 
+    activity_reporter = _ACTIVITY_REPORTER.get()
+    decoder_data = decoder.data
+    decoder_finish = decoder.finish
     try:
-        async for line in sse_lines(response):
-            bytes_received += (len(line) if line.isascii() else len(line.encode())) + 1
-            record = decoder.feed(line)
-            if record is None:
+        async for line in response.aiter_lines():
+            if activity_reporter is not None:
+                activity_reporter(TransportActivity.TRANSPORT_ONLY)
+            if diagnostics is not None:
+                bytes_received += (
+                    len(line) if line.isascii() else len(line.encode())
+                ) + 1
+            if not line:
+                record = decoder_finish()
+                if record is None:
+                    continue
+            else:
+                first = line[0]
+                if first == "d":
+                    if line.startswith("data:"):
+                        decoder_data.append(
+                            line[6:] if len(line) > 5 and line[5] == " " else line[5:]
+                        )
+                elif first == "e" and line.startswith("event:"):
+                    decoder.event = (
+                        line[7:] if len(line) > 6 and line[6] == " " else line[6:]
+                    )
                 continue
-            report_provider_record(record[1].get("type", record[0]))
-            now = time.monotonic()
-            progress.observe(record, now=now)
-            sse_events_received += 1
-            last_event_at = now
+            event, payload = record
+            event_type = payload.get("type", event)
+            if activity_reporter is not None:
+                activity_reporter(
+                    TransportActivity.TRANSPORT_ONLY
+                    if event_type in _NON_PROGRESS_EVENTS
+                    else TransportActivity.MODEL_PROGRESS
+                )
+            if diagnostics is not None:
+                now = time.monotonic()
+                progress.observe(record, now=now)
+                sse_events_received += 1
+                last_event_at = now
+            if event_type == "content_block_delta" and message_state == "started":
+                index = payload.get("index")
+                if type(index) is int and index in active_blocks:
+                    block = blocks.get(index)
+                    delta = payload.get("delta")
+                    if (
+                        block is not None
+                        and block.kind == "text"
+                        and type(delta) is dict
+                        and delta.get("type") == "text_delta"
+                    ):
+                        text = delta.get("text")
+                        if type(text) is str:
+                            block.text_parts.append(text)
+                            yield StreamEvent(
+                                StreamEventType.MESSAGE_UPDATE, delta=text
+                            )
+                            continue
             translated, provider_error = process_provider_error(record)
             if translated is None:
                 continue

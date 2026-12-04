@@ -31,12 +31,15 @@ from typing import Any
 import httpx
 
 from .completion import (
+    _ACTIVITY_REPORTER,
+    _NON_PROGRESS_EVENTS,
     MAX_STALL_RETRIES,
     TRANSPORT_IDLE_SECONDS,
     AuthIteratorProviderAttempt,
     CompletionControl,
     CompletionRun,
     ProviderAttempt,
+    TransportActivity,
     complete as own_completion,
     is_completion_sentinel,
     report_provider_record,
@@ -59,7 +62,6 @@ from .transport import (
     is_control_exception,
     request_error,
     retry_after_seconds,
-    sse_lines,
 )
 from .usage import normalize_usage
 from ..protocol.types import (
@@ -475,15 +477,75 @@ async def _decode_response(
                 diagnostics_path, provider="codex", count=reassembly.mismatches
             )
 
-    async for line in sse_lines(response):
-        record = decoder.feed(line)
-        if record is None:
+    activity_reporter = _ACTIVITY_REPORTER.get()
+    decoder_data = decoder.data
+    decoder_finish = decoder.finish
+    event_count = 0
+    async for line in response.aiter_lines():
+        if activity_reporter is not None:
+            activity_reporter(TransportActivity.TRANSPORT_ONLY)
+        if not line:
+            record = decoder_finish()
+            if record is None:
+                continue
+        else:
+            first = line[0]
+            if first == "d":
+                if line.startswith("data:"):
+                    decoder_data.append(
+                        line[6:] if len(line) > 5 and line[5] == " " else line[5:]
+                    )
+            elif first == "e" and line.startswith("event:"):
+                decoder.event = (
+                    line[7:] if len(line) > 6 and line[6] == " " else line[6:]
+                )
             continue
-        report_provider_record(record[1].get("type", record[0]))
-        progress.observe(record)
-        response_data["max_progress_gap_s"] = progress.max_gap_s
         event, payload = record
-        response_data["event_count"] = response_data.get("event_count", 0) + 1
+        event_type = payload.get("type", event)
+        if activity_reporter is not None:
+            activity_reporter(
+                TransportActivity.TRANSPORT_ONLY
+                if event_type in _NON_PROGRESS_EVENTS
+                else TransportActivity.MODEL_PROGRESS
+            )
+        event_count += 1
+        if event_type == "response.output_text.delta" and response_state == "started":
+            now = monotonic()
+            gap = now - progress.last_at
+            progress.max_gap_s = max(progress.max_gap_s, gap)
+            progress.last_at = now
+            index = payload.get("output_index")
+            content_index = payload.get("content_index")
+            if (
+                type(index) is int
+                and index >= 0
+                and type(content_index) is int
+                and content_index >= 0
+            ):
+                item = items.get(index)
+                if (
+                    item is not None
+                    and item.state == "active"
+                    and item.kind == "message"
+                    and ("item_id" not in payload or payload["item_id"] == item.item_id)
+                ):
+                    block = blocks.get((index, "message", content_index))
+                    if (
+                        block is not None
+                        and block.kind == "output_text"
+                        and block.state == "active"
+                    ):
+                        delta = payload.get("delta")
+                        if type(delta) is str:
+                            block.text_parts.append(delta)
+                            yield StreamEvent(
+                                StreamEventType.MESSAGE_UPDATE, delta=delta
+                            )
+                            continue
+        else:
+            progress.observe(record)
+        response_data["max_progress_gap_s"] = progress.max_gap_s
+        response_data["event_count"] = event_count
         translated, response_state = _translate_event(
             event,
             payload,
@@ -502,8 +564,9 @@ async def _decode_response(
     if record is not None:
         report_provider_record(record[1].get("type", record[0]))
         progress.observe(record)
+        event_count += 1
         response_data["max_progress_gap_s"] = progress.maximum_gap_s()
-        response_data["event_count"] = response_data.get("event_count", 0) + 1
+        response_data["event_count"] = event_count
         translated, response_state = _translate_event(
             record[0],
             record[1],

@@ -32,7 +32,31 @@ class DeliveryFold:
     """Resident notification/prompt/receipt relations for one active branch."""
 
     __slots__ = (
+        "_last_message",
+        "_last_message_raw",
         "_validated_message",
+        "active_notifications",
+        "active_prompts",
+        "agent_call_ids",
+        "agent_receipts",
+        "child_questions",
+        "completions_by_child",
+        "delivery_message",
+        "last_terminal_transition",
+        "last_turn_end",
+        "notification_ids",
+        "open_tool_calls",
+        "presented",
+        "prompt_ids",
+        "prompt_messages",
+        "question_cards",
+        "queue_closed",
+        "recoveries_by_id",
+        "tool_result_receipts",
+        "tool_result_seqs",
+    )
+
+    _EQ_FIELDS = (
         "active_notifications",
         "active_prompts",
         "agent_call_ids",
@@ -73,10 +97,23 @@ class DeliveryFold:
         self.prompt_messages: dict[str, Message] = {}
         self.queue_closed = False
         self.delivery_message: Message | None = None
-        self.last_message: Message | None = None
+        self._last_message: Message | None = None
+        self._last_message_raw: dict[str, object] | None = None
         self.last_turn_end: ConversationEntry | None = None
         self.last_terminal_transition: ConversationEntry | None = None
         self._validated_message: Message | None = None
+
+    @property
+    def last_message(self) -> Message | None:
+        if self._last_message is None and self._last_message_raw is not None:
+            self._last_message = Message.from_dict(self._last_message_raw)
+            self._last_message_raw = None
+        return self._last_message
+
+    @last_message.setter
+    def last_message(self, value: Message | None) -> None:
+        self._last_message = value
+        self._last_message_raw = None
 
     # An installed fold is immutable, so a copy is the same object. This removes
     # the per-command deep copy of the whole fold.
@@ -98,7 +135,7 @@ class DeliveryFold:
             return True
         if not isinstance(other, DeliveryFold):
             return NotImplemented
-        return all(getattr(self, name) == getattr(other, name) for name in self.__slots__)
+        return all(getattr(self, name) == getattr(other, name) for name in self._EQ_FIELDS)
 
     __hash__ = None
 
@@ -122,7 +159,8 @@ class DeliveryFold:
         new.prompt_messages = dict(self.prompt_messages)
         new.queue_closed = self.queue_closed
         new.delivery_message = self.delivery_message
-        new.last_message = self.last_message
+        new._last_message = self._last_message
+        new._last_message_raw = self._last_message_raw
         new.last_turn_end = self.last_turn_end
         new.last_terminal_transition = self.last_terminal_transition
         new._validated_message = None
@@ -207,8 +245,64 @@ class DeliveryFold:
             self._validated_message = None
 
     def _apply_message(self, entry: ConversationEntry) -> None:
-        message = self._validated_message or Message.from_dict(entry.data["message"])
-        self.last_message = message
+        message = self._validated_message
+        if message is None:
+            raw = entry.data["message"]
+            if type(raw) is dict:
+                self._last_message = None
+                self._last_message_raw = raw
+                metadata = raw.get("metadata")
+                if type(metadata) is dict:
+                    prompt_id = metadata.get("zeta.pending_prompt_id")
+                    if type(prompt_id) is str:
+                        message = Message.from_dict(raw)
+                        self._last_message = message
+                        self._last_message_raw = None
+                        self.prompt_messages[prompt_id] = message
+                    identity = metadata.get("zeta.step_delivery")
+                    if type(identity) is dict and identity.get("notification_ids"):
+                        if message is None:
+                            message = Message.from_dict(raw)
+                            self._last_message = message
+                            self._last_message_raw = None
+                        self.delivery_message = message
+                raw_tool_result = raw.get("tool_result")
+                tool_result = (
+                    ToolResult.from_dict(raw_tool_result)
+                    if type(raw_tool_result) is dict
+                    else None
+                )
+                if tool_result is not None:
+                    self.tool_result_seqs[tool_result.tool_call_id] = entry.seq
+                    receipt = self._agent_receipt(tool_result)
+                    if receipt is not None:
+                        self.tool_result_receipts[tool_result.tool_call_id] = receipt
+                content = raw.get("content")
+                if type(content) is list:
+                    for block in content:
+                        if type(block) is not dict or block.get("type") != "tool_use":
+                            continue
+                        call = block.get("tool_call")
+                        if type(call) is not dict:
+                            continue
+                        call_id = call.get("id")
+                        if type(call_id) is not str:
+                            continue
+                        self.open_tool_calls.add(call_id)
+                        call_name = call.get("name")
+                        if type(call_name) is str and call_name.casefold() == "agent":
+                            self.agent_call_ids.add(call_id)
+                            prior_receipt = self.tool_result_receipts.get(call_id)
+                            if prior_receipt is not None:
+                                self.agent_receipts.append(prior_receipt)
+                if tool_result is not None:
+                    self.open_tool_calls.discard(tool_result.tool_call_id)
+                    if tool_result.tool_call_id in self.agent_call_ids:
+                        self._record_agent_receipt(tool_result)
+                return
+            message = Message.from_dict(raw)
+        self._last_message = message
+        self._last_message_raw = None
         prompt_id = message.metadata.get("zeta.pending_prompt_id")
         if type(prompt_id) is str:
             self.prompt_messages[prompt_id] = message

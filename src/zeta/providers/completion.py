@@ -341,6 +341,10 @@ _ACTIVITY_REPORTER: ContextVar[Callable[[TransportActivity], None] | None] = (
     ContextVar("provider_activity_reporter", default=None)
 )
 
+_NON_PROGRESS_EVENTS: frozenset[str] = frozenset(
+    {"keepalive", "ping", "response.in_progress", "response.metadata"}
+)
+
 
 def report_transport_activity(
     activity: TransportActivity = TransportActivity.TRANSPORT_ONLY,
@@ -351,13 +355,13 @@ def report_transport_activity(
 
 
 def report_provider_record(event_type: str) -> None:
-    activity = (
-        TransportActivity.TRANSPORT_ONLY
-        if event_type
-        in {"keepalive", "ping", "response.in_progress", "response.metadata"}
-        else TransportActivity.MODEL_PROGRESS
-    )
-    report_transport_activity(activity)
+    reporter = _ACTIVITY_REPORTER.get()
+    if reporter is not None:
+        reporter(
+            TransportActivity.TRANSPORT_ONLY
+            if event_type in _NON_PROGRESS_EVENTS
+            else TransportActivity.MODEL_PROGRESS
+        )
 
 
 def is_completion_sentinel(event: StreamEvent) -> bool:
