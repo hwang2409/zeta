@@ -64,10 +64,10 @@ def wire(descriptor, body=BASIC, *, start=b"POST /v1/messages HTTP/1.1", changes
 
 
 @asynccontextmanager
-async def connection(descriptor):
+async def connection(descriptor, *, timeout=5):
     reader, writer = await asyncio.open_connection("127.0.0.1", urlsplit(descriptor["base_url"]).port)
     try:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(timeout):
             yield reader, writer
     finally:
         writer.close()
