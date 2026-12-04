@@ -1,17 +1,21 @@
-"""Closed Google g0 wire operations, reachable only through an injected transport."""
+"""Closed synthetic Google wire operations over one injected transport."""
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import json
+import math
 import re
 import time
 import unicodedata
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from email.errors import HeaderParseError
 from email.headerregistry import Address
+from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlencode
+from uuid import uuid4
 
 import httpx
 
@@ -21,6 +25,25 @@ from ..oauth import (
     GoogleAccountState,
     OAuthTokens,
 )
+from ..protocol.types import (
+    Message,
+    MessageRole,
+    StreamEvent,
+    StreamEventType,
+    TextContent,
+    ToolCall,
+    ToolUseContent,
+)
+
+if TYPE_CHECKING:
+    from .google import _GoogleAttemptContext
+
+
+type GoogleOperation = Literal[
+    "token_exchange", "token_refresh", "identity", "load_code_assist", "onboard_post", "onboard_poll",
+    "downscope", "fetch_available_models", "fetch_config", "fetch_licenses", "fetch_quota_status",
+    "generate_content", "stream_generate_content",
+]
 
 _CLOUD = "https://daily-cloudcode-pa.googleapis.com"
 _OAUTH = "https://oauth2.googleapis.com/token"
@@ -63,7 +86,7 @@ class GooglePublicClientConfig:
 
 class GoogleWireError(RuntimeError):
     def __init__(
-        self, operation: str, kind: str, http_status: int | None = None,
+        self, operation: GoogleOperation, kind: str, http_status: int | None = None,
         *, wire_code: str | None = None,
     ) -> None:
         self.operation = operation
@@ -199,12 +222,16 @@ def _wire_result(op: str, status: int, body: dict, *, oauth: bool) -> dict:
     return body
 
 
-async def _body(response: httpx.Response, cap: int) -> bytes:
+def _check_content_type(response: httpx.Response, media: str) -> None:
     if response.headers.get("content-encoding", "identity").lower() != "identity":
         raise _Invalid
     content_type = response.headers.get("content-type", "")
-    if re.fullmatch(r'application/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?', content_type, re.IGNORECASE) is None:
+    if re.fullmatch(rf'{media}(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?', content_type, re.IGNORECASE) is None:
         raise _Invalid
+
+
+async def _body(response: httpx.Response, cap: int) -> bytes:
+    _check_content_type(response, "application/json")
     if response.is_stream_consumed:
         if len(response.content) > cap:
             raise _Invalid
@@ -441,6 +468,36 @@ class GoogleWire:
         # Raise outside the handler so provider data cannot appear in exception context.
         raise GoogleWireError(op, kind, status if status is not None and 100 <= status <= 599 else None)
 
+    def generate_content(self, context: _GoogleAttemptContext, session_id: str, prepared: bytes) -> asyncio.Task[httpx.Response]:
+        return self._generation_request(context, session_id, prepared, stream=False)
+
+    def stream_generate_content(self, context: _GoogleAttemptContext, session_id: str, prepared: bytes) -> asyncio.Task[httpx.Response]:
+        return self._generation_request(context, session_id, prepared, stream=True)
+
+    def _generation_request(
+        self, context: _GoogleAttemptContext, session_id: str, prepared: bytes, *, stream: bool,
+    ) -> asyncio.Task[httpx.Response]:
+        path = "streamGenerateContent?alt=sse" if stream else "generateContent"
+        # The inner request is validated before credential acquisition.
+        metadata = _compact({
+            "project": context.project, "model": _matching(context.model, _MODEL_ID),
+            "sessionId": session_id, "requestId": f"req_{uuid4().hex}",
+        })
+        content = metadata[:-1] + b',"request":' + prepared + b"}"
+        if len(content) > _GENERATION_CAP:
+            raise _Invalid
+        request = httpx.Request(
+            "POST", f"{context.endpoint}/v1alpha:{path}", content=content,
+            headers={
+                "Accept": "text/event-stream" if stream else "application/json",
+                "Accept-Encoding": "identity", "User-Agent": "zeta-google-g1/1",
+                "Authorization": f"Bearer {context.downscoped_token}",
+                "X-Goog-User-Project": context.project, "Content-Type": "application/json",
+            }, extensions={"timeout": _TIMEOUT.as_dict()},
+        )
+        # Eager start hands the request to the transport before the credential guard releases.
+        return asyncio.Task(self._transport.handle_async_request(request), loop=asyncio.get_running_loop(), eager_start=True)
+
     def authorization_url(self, state: str, challenge: str, redirect: str) -> str:
         if redirect != GOOGLE_REDIRECT_URI:
             raise GoogleWireError("token_exchange", "protocol")
@@ -540,3 +597,190 @@ class GoogleWire:
             "fetch_quota_status", _quota, _AICODE + "/v1alpha:fetchQuotaStatus", token=downscoped, project=project,
         )
         return frozenset(model for model, enum in experiences.items() if models.get(model) == enum), licenses
+
+
+# Generation permits ordinary JSON text and schema data, unlike the g0 RPCs.
+_GENERATION_CAP = 8 * 1024 * 1024
+_FIELD_CAP = 1024 * 1024
+_USAGE_CAP = 9_007_199_254_740_991
+_CALL_ID = re.compile(r"[!-~]{1,256}")
+_FUNCTION_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,127}")
+_FINISH = {"STOP": "stop", "FUNCTION_CALL": "tool_calls", "MAX_TOKENS": "length", "SAFETY": "content_filter"}
+
+
+def _generation_json(value, depth=0):
+    if isinstance(value, (dict, list)) and depth >= 64:
+        raise _Invalid
+    if isinstance(value, dict):
+        for key, child in value.items():
+            _generation_json(key, depth + 1)
+            _generation_json(child, depth + 1)
+    elif isinstance(value, list):
+        for child in value:
+            _generation_json(child, depth + 1)
+    elif isinstance(value, str):
+        if len(value.encode()) > _FIELD_CAP:
+            raise _Invalid
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            raise _Invalid
+    elif value is not None and type(value) not in (bool, int):
+        raise _Invalid
+    return value
+
+
+def _compact(value) -> bytes:
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+
+
+def _generation_part(part: object) -> TextContent | ToolUseContent:
+    if type(part) is dict and part.keys() == {"text"}:
+        if type(part["text"]) is not str:
+            raise _Invalid
+        return TextContent(part["text"])
+    call = _shape(_shape(part, "functionCall")["functionCall"], "id name args")
+    args = call["args"]
+    if type(args) is not dict or len(_compact(args)) > _FIELD_CAP:
+        raise _Invalid
+    return ToolUseContent(ToolCall(_matching(call["id"], _CALL_ID), _matching(call["name"], _FUNCTION_NAME), args))
+
+
+def _generation_candidate(obj: dict) -> dict:
+    candidates = _entries(obj["candidates"], 1)
+    candidate = _shape(candidates[0], "index", "content finishReason")
+    if type(candidate["index"]) is not int or candidate["index"] != 0:
+        raise _Invalid
+    return candidate
+
+
+def _generation_parts(value: object) -> list[TextContent | ToolUseContent]:
+    content = _shape(value, "role parts")
+    if content["role"] != "model":
+        raise _Invalid
+    return [_generation_part(part) for part in _entries(content["parts"], 256)]
+
+
+class _GenerationResult:
+    def __init__(self) -> None:
+        self.parts: list[TextContent | ToolUseContent] = []
+        self.calls: set[str] = set()
+
+    def append(self, part: TextContent | ToolUseContent) -> None:
+        if isinstance(part, ToolUseContent):
+            call_id = part.tool_call.id
+            if call_id in self.calls or len(self.calls) == 256:
+                raise _Invalid
+            self.calls.add(call_id)
+        self.parts.append(part)
+
+    def finish(self, reason: object, usage: object) -> StreamEvent:
+        if type(reason) is not str or reason not in _FINISH or not self.parts:
+            raise _Invalid
+        if (reason == "FUNCTION_CALL" and len(self.calls) != len(self.parts)) or (reason != "FUNCTION_CALL" and self.calls):
+            raise _Invalid
+        obj = _shape(usage, "promptTokenCount candidatesTokenCount totalTokenCount")
+        if any(type(value) is not int or not 0 <= value <= _USAGE_CAP for value in obj.values()):
+            raise _Invalid
+        prompt, completion, total = (obj[key] for key in ("promptTokenCount", "candidatesTokenCount", "totalTokenCount"))
+        if total != prompt + completion:
+            raise _Invalid
+        return StreamEvent(StreamEventType.MESSAGE_END, message=Message(MessageRole.ASSISTANT, self.parts), data={
+            "stop_reason": _FINISH[reason],
+            "usage": {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": total},
+        })
+
+
+def _decode_generation(raw: bytes) -> dict:
+    return _shape(_generation_json(json.loads(raw.decode(), object_pairs_hook=_unique)), "candidates", "usageMetadata")
+
+
+def _nonstream_generation(raw: bytes) -> StreamEvent:
+    obj = _shape(_decode_generation(raw), "candidates usageMetadata")
+    candidate = _shape(_generation_candidate(obj), "index content finishReason")
+    result = _GenerationResult()
+    for part in _generation_parts(candidate["content"]):
+        result.append(part)
+    return result.finish(candidate["finishReason"], obj["usageMetadata"])
+
+
+async def _raw_chunks(response: httpx.Response):
+    if response.is_stream_consumed:
+        yield response.content
+    else:
+        async for chunk in response.aiter_raw():
+            yield chunk
+
+
+async def _sse_records(response: httpx.Response):
+    pending = bytearray()
+    total = count = 0
+    async for chunk in _raw_chunks(response):
+        total += len(chunk)
+        if total > _GENERATION_CAP:
+            raise _Invalid
+        cursor = 0
+        while cursor < len(chunk):
+            end = chunk.find(b"\n", cursor)
+            stop = end + 1 if end >= 0 else len(chunk)
+            if len(pending) + stop - cursor > _FIELD_CAP:
+                raise _Invalid
+            pending.extend(chunk[cursor:stop])
+            cursor = stop
+            if pending.endswith(b"\r\n\r\n"):
+                count += 1
+                if count > 8192:
+                    raise _Invalid
+                yield bytes(pending)
+                pending.clear()
+    if pending:
+        raise _Invalid
+
+
+async def _stream_generation(response: httpx.Response):
+    result = _GenerationResult()
+    terminal = None
+    done = False
+    async for record in _sse_records(response):
+        if terminal is not None:
+            if done or record != b"event: done\r\ndata: [DONE]\r\n\r\n":
+                raise _Invalid
+            done = True
+            continue
+        prefix = b"event: message\r\ndata: "
+        if not record.startswith(prefix):
+            raise _Invalid
+        data = record[len(prefix):-4]
+        if not data.startswith(b"{") or not data.endswith(b"}") or b"\r" in data or b"\n" in data:
+            raise _Invalid
+        obj = _decode_generation(data)
+        candidate = _generation_candidate(obj)
+        if "usageMetadata" in obj:
+            _shape(candidate, "index finishReason")
+            terminal = result.finish(candidate["finishReason"], obj["usageMetadata"])
+            continue
+        for part in _generation_parts(_shape(candidate, "index content")["content"]):
+            result.append(part)
+            if isinstance(part, TextContent):
+                yield StreamEvent(StreamEventType.MESSAGE_UPDATE, delta=part.text)
+            else:
+                yield StreamEvent(StreamEventType.MESSAGE_UPDATE, tool_call=part.tool_call)
+    if not done:
+        raise _Invalid
+    yield terminal
+
+
+async def generation_events(response: httpx.Response, *, stream: bool):
+    status = response.status_code
+    if status != 200:
+        if not 400 <= status <= 599:
+            raise _Invalid
+        operation = "stream_generate_content" if stream else "generate_content"
+        _wire_result(operation, status, _parse(await _body(response, 65536)), oauth=False)
+        raise _Invalid
+    if not stream:
+        yield _nonstream_generation(await _body(response, _GENERATION_CAP))
+        return
+    _check_content_type(response, "text/event-stream")
+    async with aclosing(_stream_generation(response)) as events:
+        async for event in events:
+            yield event

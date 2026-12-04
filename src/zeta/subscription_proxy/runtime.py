@@ -1,4 +1,4 @@
-"""Own the foreground Messages listener, admitted work and account homes."""
+"""Own the foreground subscription listener, admitted work and account homes."""
 
 import asyncio
 import json
@@ -28,8 +28,10 @@ from ..protocol.types import (
 )
 from ..providers.completion import CompletionControl, CompletionRetryBudget, ResetPolicy
 from ..providers.factory import build_backend
+from ..providers.google import GoogleBackend, GoogleCredentialDriver
+from ..providers.google_unavailable import GoogleIntegrationUnavailable
 from ..runtime.offload import await_joined_offload
-from . import anthropic, request, routing
+from . import anthropic, chat, request, routing
 from .errors import Fault, Rejected, classify
 
 SOCKETS = 16
@@ -71,13 +73,69 @@ class _Connection(asyncio.StreamReaderProtocol):
         super().connection_lost(exc)
 
 
+class _ChatStream:
+    def __init__(self, writer, projection) -> None:
+        self._writer = writer
+        self._projection = projection
+        self.started = False
+
+    async def _write(self, frame: bytes) -> None:
+        self._writer.write(frame)
+        async with asyncio.timeout(request.IDLE_SECONDS):
+            await self._writer.drain()
+
+    async def send(self, run, event) -> None:
+        frame = self._projection.delta(event)
+        if frame is None:
+            return
+        if not self.started:
+            run.commit()
+            self.started = True
+            await self._write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                + self._projection.chunk({"role": "assistant"}),
+            )
+        await self._write(frame)
+
+    async def finish(self, event) -> None:
+        if not self.started:
+            raise Rejected(Fault.UPSTREAM)
+        await self._write(self._projection.chunk({}, event.data["stop_reason"]))
+        await self._write(b"data: [DONE]\n\n")
+
+
+async def _terminal(run, output):
+    terminal = None
+    async for event in run:
+        if event.type is StreamEventType.ASSISTANT_RESET:
+            terminal = None
+        elif event.type is StreamEventType.ERROR:
+            raise Rejected(classify(event.error) if event.error else Fault.UPSTREAM)
+        elif event.type is StreamEventType.RETRY and event.data.get("kind") == "provider_rate_limit_hold":
+            limited = event.data.get("limit") == "subscription" or event.data.get("status_code") == 429
+            raise Rejected(Fault.LIMITED if limited else Fault.UPSTREAM)
+        elif terminal is not None:
+            raise Rejected(Fault.UPSTREAM)
+        elif event.type is StreamEventType.MESSAGE_END:
+            terminal = event
+        elif output is not None:
+            await output.send(run, event)
+    if terminal is None:
+        raise Rejected(Fault.UPSTREAM)
+    return terminal
+
+
 class ProxyRuntime:
     """Enter to publish the private descriptor; exit to drain and close everything."""
 
-    def __init__(self, home: Path, port: int = 0, *, factory=build_backend) -> None:
+    def __init__(
+        self, home: Path, port: int = 0, *, factory=None,
+        _google_driver: GoogleCredentialDriver | None = None,
+    ) -> None:
         self._home = home.absolute()
         self._port = port
         self._factory = factory
+        self._google_driver = _google_driver
         self._homes = AccountHomes()
         self._server: asyncio.Server | None = None
         self._dir_fd: int | None = None
@@ -93,7 +151,9 @@ class ProxyRuntime:
         try:
             if not 0 <= self._port <= 65535:
                 raise ValueError("invalid port")
-            self._account = await asyncio.to_thread(self._homes.open, account_home(self._home))
+            self._account = await asyncio.to_thread(
+                self._homes.open, account_home(self._home), _google_driver=self._google_driver,
+            )
             self._server = await asyncio.get_running_loop().create_server(
                 lambda: _Connection(self), "127.0.0.1", self._port, start_serving=False,
             )
@@ -173,31 +233,38 @@ class ProxyRuntime:
                 request_id = f"req_{uuid4().hex}"
                 close = False
                 retry = False
+                path = None
                 try:
-                    length, close = await request.envelope(
-                        reader, first, self._host, self._bearer, self._invalid_auth,
-                    )
+                    async with asyncio.timeout(request.HEADER_SECONDS):
+                        path = await request.target(reader, first)
+                        path, length, close = await request.envelope(
+                            reader, path, self._host, self._bearer, self._invalid_auth,
+                        )
                     if self._closing or connection.gone:
                         return
                     if len(self._admitted) >= ACTIVE:
                         raise Rejected(Fault.BUSY)
-                    item = anthropic.parse(await request.body(reader, length))
+                    parser = chat.parse if path == request.CHAT else anthropic.parse
+                    item = parser(await request.body(reader, length))
                     if self._closing or connection.gone:
                         return
                     if len(self._admitted) >= ACTIVE:
                         raise Rejected(Fault.BUSY)
-                    status, data = await self._admit(connection, item, request_id)
+                    result = await self._admit(connection, writer, item)
+                    if result is None:
+                        return
+                    status, data = self._project_result(path, request_id, result)
                 except Rejected as exc:
-                    status, data = exc.fault.response(request_id)
+                    status, data = self._project_result(path, request_id, exc.fault)
                     close = True
                     retry = exc.fault is Fault.BUSY
                 except TimeoutError:
-                    status, data = Fault.INVALID.response(request_id)
+                    status, data = self._project_result(path, request_id, Fault.INVALID)
                     close = True
                 if connection.gone or writer.is_closing():
                     return
                 close = close or self._closing
-                content = json.dumps(data, allow_nan=False).encode("ascii")
+                content = json.dumps(data, allow_nan=False, separators=(",", ":")).encode("ascii")
                 writer.write(
                     f"HTTP/1.1 {status} {HTTPStatus(status).phrase}\r\n"
                     f"Content-Type: application/json\r\nContent-Length: {len(content)}\r\n"
@@ -215,10 +282,14 @@ class ProxyRuntime:
         finally:
             writer.close()
 
-    async def _admit(
-        self, connection: _Connection, item: anthropic.MessagesRequest, request_id: str,
-    ) -> tuple[int, dict]:
-        task = asyncio.create_task(self._complete(item, request_id))
+    @staticmethod
+    def _project_result(path, request_id, result):
+        if isinstance(result, Fault):
+            return chat.error(result) if path == request.CHAT else result.response(request_id)
+        return 200, result
+
+    async def _admit(self, connection: _Connection, writer: asyncio.StreamWriter, item):
+        task = asyncio.create_task(self._complete(item, writer))
         self._admitted.add(task)
         connection.active = task
         _status(f"subscription proxy active: {len(self._admitted)}")
@@ -229,52 +300,58 @@ class ProxyRuntime:
             self._admitted.discard(task)
             _status(f"subscription proxy active: {len(self._admitted)}")
 
-    async def _complete(self, item: anthropic.MessagesRequest, request_id: str) -> tuple[int, dict]:
+    async def _backend(self, item) -> OwnedCompletionBackend:
+        google = isinstance(item, chat.ChatRequest)
+        if google and self._google_driver is None:
+            raise GoogleIntegrationUnavailable
+        options = {} if google else {"max_tokens": item.max_tokens}
+        account, model = await asyncio.to_thread(
+            routing.route, item.model, self._account.store, google=google, **options,
+        )
+        if google and self._factory is None:
+            backend = GoogleBackend(self._account.credentials("google", account), self._google_driver, model)
+        else:
+            options = {} if google else {
+                "max_output_tokens": item.max_tokens, "thinking_budget": 0, "registered_account_only": True,
+            }
+            backend, _ = (self._factory or build_backend)(
+                "google" if google else "claude", model, home=self._home, account=account,
+                account_runtime=self._account, **options,
+            )
+        if not is_owned_completion_backend(backend):
+            raise Rejected(Fault.INTERNAL)
+        return backend
+
+    async def _complete(self, item, writer):
         backend: OwnedCompletionBackend | None = None
         run = None
+        stream = isinstance(item, chat.ChatRequest) and item.stream
+        projection = chat.Response(item.model) if isinstance(item, chat.ChatRequest) else None
+        output = _ChatStream(writer, projection) if stream else None
         with private_http_io("zeta.providers.", "zeta.oauth", "zeta.accounts."):
             try:
                 async with asyncio.timeout(COMPLETION_SECONDS):
-                    account, model = await asyncio.to_thread(
-                        routing.route, item.model, item.max_tokens, self._account.store,
+                    backend = await self._backend(item)
+                    control = CompletionControl(
+                        None, ResetPolicy.NO_RESET if stream else ResetPolicy.ALLOW_ASSISTANT_RESET,
+                        CompletionRetryBudget(), None,
                     )
-                    candidate, _ = self._factory(
-                        "claude", model, home=self._home, account=account,
-                        account_runtime=self._account, max_output_tokens=item.max_tokens,
-                        thinking_budget=0, registered_account_only=True,
-                    )
-                    if not is_owned_completion_backend(candidate):
-                        raise Rejected(Fault.INTERNAL)
-                    backend = candidate
-                    run = backend.complete(item.messages, item.tools, control=CompletionControl(
-                        None, ResetPolicy.ALLOW_ASSISTANT_RESET, CompletionRetryBudget(), None,
-                    ))
-                    terminal = None
-                    async for event in run:
-                        if event.type is StreamEventType.ASSISTANT_RESET:
-                            terminal = None
-                        elif event.type is StreamEventType.ERROR:
-                            raise Rejected(classify(event.error) if event.error else Fault.UPSTREAM)
-                        elif (
-                            event.type is StreamEventType.RETRY
-                            and event.data.get("kind") == "provider_rate_limit_hold"
-                        ):
-                            limited = event.data.get("limit") == "subscription" or event.data.get("status_code") == 429
-                            raise Rejected(Fault.LIMITED if limited else Fault.UPSTREAM)
-                        elif terminal is not None:
-                            raise Rejected(Fault.UPSTREAM)
-                        elif event.type is StreamEventType.MESSAGE_END:
-                            terminal = event
-                    if terminal is None:
-                        raise Rejected(Fault.UPSTREAM)
+                    if isinstance(backend, GoogleBackend):
+                        run = backend.complete(item.messages, item.tools, control=control, stream=stream)
+                    else:
+                        run = backend.complete(item.messages, item.tools, control=control)
+                    terminal = await _terminal(run, output)
+                    if output is not None:
+                        await output.finish(terminal)
+                        return None
                     try:
-                        payload = anthropic.project(terminal, item.model)
+                        payload = projection.project(terminal) if projection else anthropic.project(terminal, item.model)
                         json.dumps(payload, allow_nan=False)
                     except (ValueError, TypeError, AttributeError, RecursionError):
                         raise Rejected(Fault.UPSTREAM) from None
-                    return 200, payload
+                    return payload
             except Exception as exc:  # noqa: BLE001 - project errors without exception text
-                return classify(exc).response(request_id)
+                return None if output is not None and output.started else classify(exc)
             finally:
                 try:
                     if run is not None:
