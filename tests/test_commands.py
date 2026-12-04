@@ -1734,9 +1734,12 @@ async def test_inline_shell_preserves_cwd_and_runs_each_span_hook(tmp_path: Path
         hooked.append(arguments["command"])
 
     registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty(), pre_execute_hook=hook)
-    outputs = await run_inline_shell_batch(
-        registry, ("cd child", "pwd"), lifecycle_sink=lambda _kind, _call: None,
-    )
+    try:
+        outputs = await run_inline_shell_batch(
+            registry, ("cd child", "pwd"), lifecycle_sink=lambda _kind, _call: None,
+        )
+    finally:
+        await registry.close()
 
     assert outputs == ("", f"{target.resolve()}\n")
     assert hooked == ["cd child", "pwd"]
