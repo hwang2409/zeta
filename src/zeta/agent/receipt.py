@@ -448,6 +448,7 @@ def _compact_structured_content(
     # descriptive fields. Values that are themselves oversized are skipped.
     compact: dict[str, Any] = {}
     for key in (
+        "terminal_error",
         "child_instance_id",
         "report_status",
         "summary",

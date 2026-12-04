@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from ...agent.receipt import valid_killed_task_fields
+from ...protocol.terminal_error import read_terminal_error
 from ...protocol.types import Message, MessageRole
 from ...storage_format import reject_unknown_keys
 
@@ -233,6 +234,9 @@ def validate_agent_notification_data(data: Mapping[str, Any]) -> None:
         or ("display_only" in data and data["display_only"] is not True)
         or not valid_killed_task_fields(data)
         or not _valid_explicit_finish_fields(data)
+        or ("terminal_error" in data and (
+            data["status"] != "error" or read_terminal_error(data["terminal_error"]) is None
+        ))
     ):
         raise ValueError("invalid agent notification")
 

@@ -4538,7 +4538,13 @@ async def test_response_failed_server_error_is_retryable() -> None:
 
 
 @pytest.mark.asyncio
-async def test_response_failed_diagnostic_records_structured_context(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("code", "safe_code"), [
+    ("server_error", "server_error"), ("cyber_policy", "cyber_policy"),
+    pytest.param("sk-provider-supplied-secret" * 400, "unknown", id="unsafe-code"),
+])
+async def test_response_failed_diagnostic_records_structured_context(
+    tmp_path: Path, code: str, safe_code: str,
+) -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
@@ -4550,7 +4556,7 @@ async def test_response_failed_diagnostic_records_structured_context(tmp_path: P
                         "response.failed",
                         response={
                             "error": {
-                                "code": "server_error",
+                                "code": code,
                                 "status_code": 400,
                                 "message": "raw provider message must not be logged",
                             }
@@ -4574,7 +4580,7 @@ async def test_response_failed_diagnostic_records_structured_context(tmp_path: P
     record = records[0]
     assert record["model"] == DEFAULT_CODEX_MODEL
     assert record["provider"] == "codex"
-    assert record["code"] == "server_error"
+    assert record["code"] == safe_code
     assert record["status"] == 400
     assert record["response_id"] == "resp-diag"
     assert record["terminal_event_type"] == "response.failed"
@@ -4585,7 +4591,7 @@ async def test_response_failed_diagnostic_records_structured_context(tmp_path: P
     assert record["will_retry"] is False
     serialized = (tmp_path / "diagnostics.jsonl").read_text()
     assert "raw provider message" not in serialized
-    assert "secret provider text" not in serialized
+    assert "sk-provider-supplied-secret" not in serialized
     await client.aclose()
 
 

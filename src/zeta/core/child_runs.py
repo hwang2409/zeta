@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from ..accounts.status import project_account_status
+from ..protocol.terminal_error import read_terminal_error
 from ..protocol.types import StructuredContentValue, ToolCall
 from .agent_progress import live_agent_lifecycle
 from .agent_state import (
@@ -312,6 +313,8 @@ def project_agent_status(
         account_status := project_account_status(lifecycle.get("account_status"))
     ) is not None:
         item["account_status"] = dict(account_status)
+    if state == "failed" and (error := read_terminal_error(lifecycle.get("terminal_error"))) is not None:
+        item["terminal_error"] = dict(error)
     if state == "idle":
         idle_since = lifecycle.get("idle_since")
         if type(idle_since) is str:
@@ -440,6 +443,7 @@ def project_child_run_row(
         "tool_count": item["tool_calls"],
         "current_step": _bounded_text(item["current_step"], 3_998),
         **_provider_retry_fields(item),
+        **({"terminal_error": item["terminal_error"]} if "terminal_error" in item else {}),
         "started_at": _bounded_text(item["started_at"], 3_998),
         "finished_at": (
             _bounded_text(item["finished_at"], 3_998)

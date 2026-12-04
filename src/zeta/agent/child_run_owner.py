@@ -16,6 +16,7 @@ from ..core.store._async_writes import (
     _ReserveQuestionSettlementCommand,
 )
 from ..core.store._child_runs import child_run_segments
+from ..protocol.terminal_error import TerminalError
 from ..protocol.types import StreamEvent, StreamEventType
 from ..providers.recovery_probe import recovery_account
 from ..providers.recovery_schedule import RecoverySchedule
@@ -561,6 +562,7 @@ class ChildRunTransitionOwner:
 
     async def complete_foreground(
         self, state: str, text: str, turns_used: int, *, canonical: bool = False,
+        terminal_error: TerminalError | None = None,
     ) -> None:
         async with self._lock:
             if self._winner == "cancel" or self.suspending:
@@ -570,6 +572,7 @@ class ChildRunTransitionOwner:
                     state=state, final_result=text, turns_used=turns_used,
                     killed_task_ids=None, killed_task_count=None,
                     killed_task_ids_truncated=None, canonical_receipt=canonical, current_step=state,
+                    terminal_error=terminal_error,
                 ))
                 self._winner = "complete"
 

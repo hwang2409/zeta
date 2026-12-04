@@ -24,10 +24,16 @@ from ..core.store._async_writes import (
 from ..media.image_policy import image_policy_for_provider
 from ..path_identity import same_physical_path
 from ..project_registry import ProjectRegistryError
+from ..protocol.terminal_error import (
+    TerminalError,
+    provider_terminal_error,
+    read_terminal_error,
+)
 from ..protocol.types import (
     ASSISTANT_RESPONSE_STATE,
     ASSISTANT_RESPONSE_SYNTHETIC,
     CompletionBackend,
+    ErrorInfo,
     Message,
     MessageOrigin,
     MessageRole,
@@ -141,7 +147,7 @@ async def consume_child(
     final_message: Message | None = None
     last_message: Message | None = None
     failure_message: str | None = None
-    failure_error: tuple[str, str] | None = None
+    failure_error: ErrorInfo | None = None
     explicit_report: dict[str, object] | None = None
 
     def terminal_result(
@@ -230,7 +236,7 @@ async def consume_child(
                 if gate_control is not None and gate_control.turn_ended():
                     return
             elif event.type is StreamEventType.ERROR and event.error is not None:
-                failure_error = (event.error.code, event.error.message)
+                failure_error = event.error
                 failure_message = event.error.message
 
     def owned_children() -> tuple[tuple[str, str], ...]:
@@ -363,21 +369,30 @@ async def consume_child(
     finally:
         stream.close()
     if failure_message is not None:
-        if failure_error is not None and failure_error[0] in {
+        if failure_error is not None and failure_error.code in {
             "account_lock_timeout",
             "no_progress_loop",
         }:
-            return recoverable_error_result(terminal_result, failure_message, *failure_error)
+            return recoverable_error_result(
+                terminal_result, failure_message, failure_error.code, failure_error.message,
+            )
         if (
             failure_error is not None
-            and failure_error[0] == "pre_dispatch_timeout"
+            and failure_error.code == "pre_dispatch_timeout"
             and background
             and child_loop.step_delivery is not None
             and child_loop.step_delivery.has_pending_edge
         ):
-            return recoverable_error_result(terminal_result, failure_message, *failure_error)
-        if failure_error is not None and failure_error[0] == "empty_turn":
+            return recoverable_error_result(
+                terminal_result, failure_message, failure_error.code, failure_error.message,
+            )
+        if failure_error is not None and failure_error.code == "empty_turn":
             return clean_no_output(f"agent error: {failure_message}")
+        if failure_error is not None and failure_error.provider_error:
+            error = provider_terminal_error(failure_error.code, retryable=failure_error.retryable)
+            return terminal_result(
+                state="failed", text=f"agent error: {error['message']}", terminal_error=error,
+            )
         return terminal_result(state="failed", text=f"agent error: {failure_message}")
     if final_message is None:
         return clean_no_output("agent error: child ended without a final response")
@@ -1145,6 +1160,7 @@ async def _run_installed_child(
         notice_items: Sequence[str] | None = None,
         max_bytes: int | None = None,
         persist_receipt: bool = True,
+        terminal_error: TerminalError | None = None,
     ) -> dict[str, object]:
         nonlocal canonical_text
         payload = loop._child_result_payload(
@@ -1163,6 +1179,7 @@ async def _run_installed_child(
             notice=notice,
             notice_items=notice_items,
             max_bytes=max_bytes,
+            terminal_error=terminal_error,
         )
         if not background and state is not None and persist_receipt:
             content = payload.get("content")
@@ -1280,8 +1297,10 @@ async def _run_installed_child(
                 candidate = content[0].get("text")
                 if isinstance(candidate, str):
                     text = candidate
+        structured = result.get("structuredContent")
         await run_owner.complete_foreground(
             terminal_state, text or terminal_text, child_turns(), canonical=text is not None,
+            terminal_error=read_terminal_error(structured.get("terminal_error")) if isinstance(structured, dict) else None,
         )
 
     async def run_child() -> dict[str, object]:
@@ -1385,7 +1404,7 @@ async def _run_installed_child(
                     child_path=child_path,
                     description=description,
                     child_turns=child_turns,
-                    build_result=lambda text, error, status, stats, notice=None, notice_items=None: (
+                    build_result=lambda text, error, status, stats, notice=None, notice_items=None, terminal_error=None: (
                         child_result(
                             text,
                             error=error,
@@ -1395,6 +1414,7 @@ async def _run_installed_child(
                             notice=notice,
                             notice_items=notice_items,
                             max_bytes=background_receipt_bytes,
+                            terminal_error=terminal_error,
                         )
                     ),
                     validate_result=validate_result,
