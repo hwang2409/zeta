@@ -181,10 +181,11 @@ def build_messages_payload(
     model: str,
     max_tokens: int,
     thinking_budget: int = 8_192,
-    session_shaping: bool = True,
+    normalize_history: bool = True,
 ) -> dict[str, Any]:
     _validate_thinking_parameters(max_tokens, thinking_budget)
-    if session_shaping:
+    # The proxy already validates client history; it is not zeta session history.
+    if normalize_history:
         messages = provider_messages(complete_tool_batches(messages))
     system: list[dict[str, Any]] = []
     wire_messages: list[dict[str, Any]] = []
@@ -194,7 +195,7 @@ def build_messages_payload(
         if message.role is MessageRole.SYSTEM:
             content = _wire_content(message.content)
             if system_at_head and not is_harness_notification(message):
-                if not session_shaping or (content and any(
+                if not normalize_history or (content and any(
                     block.get("type") != "text" or block.get("text", "").strip()
                     for block in content
                 )):
@@ -225,7 +226,7 @@ def build_messages_payload(
                     "type": "tool_result",
                     "tool_use_id": message.tool_result.tool_call_id,
                     "content": _wire_tool_result_content(
-                        message.tool_result, preserve_text_blocks=not session_shaping,
+                        message.tool_result, preserve_text_blocks=not normalize_history,
                     ),
                     "is_error": message.tool_result.is_error,
                 }
@@ -240,7 +241,7 @@ def build_messages_payload(
             else message.content
         )
         content = _wire_content(blocks)
-        message_was_appended = bool(content or role != "assistant" or not session_shaping)
+        message_was_appended = bool(content or role != "assistant" or not normalize_history)
         if message_was_appended:
             wire_messages.append({"role": role, "content": content})
         previous_message_was_nudge = (
@@ -249,10 +250,10 @@ def build_messages_payload(
             and message.metadata.get("zeta_event") == "empty_turn_nudge"
         )
 
-    if system and session_shaping:
+    if system:
         system[-1]["cache_control"] = {"type": "ephemeral", "ttl": "1h"}
     tools = [_wire_tool_schema(schema) for schema in tool_schemas]
-    if tools and session_shaping:
+    if tools:
         tools[-1]["cache_control"] = {"type": "ephemeral", "ttl": "1h"}
     payload: dict[str, Any] = {
         "model": model,
@@ -266,8 +267,6 @@ def build_messages_payload(
         payload["system"] = system
     if tools:
         payload["tools"] = tools
-    if not session_shaping:
-        return payload
     # Keep the previous request's last user block in reach even when a tool
     # batch adds more than Anthropic's 20-block cache lookback limit.
     last_assistant = next(

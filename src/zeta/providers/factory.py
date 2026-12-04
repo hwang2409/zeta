@@ -107,6 +107,10 @@ def child_credential_error(
     return None
 
 
+def load_anthropic_oauth_compat(home: Path) -> bool:
+    return load_settings(home=home).settings.anthropic_oauth_compat is True
+
+
 def build_backend(
     provider: str,
     model: str | None,
@@ -122,6 +126,7 @@ def build_backend(
     max_output_tokens: int | None = None,
     thinking_budget: int | None = None,
     registered_account_only: bool = False,
+    oauth_compat_setting: bool | None = None,
 ) -> tuple[CompletionBackend, str]:
     """Build a network provider backend and report the model it settled on."""
 
@@ -130,6 +135,7 @@ def build_backend(
     require_login_available(provider)
     if provider != "claude" and (
         max_output_tokens is not None or thinking_budget is not None or registered_account_only
+        or oauth_compat_setting is not None
     ):
         raise ValueError("Claude-only backend options")
     if registered_account_only and (account is None or account_runtime is None or require_credentials):
@@ -153,9 +159,8 @@ def build_backend(
         selected_model = model or DEFAULT_CLAUDE_MODEL
         if require_credentials:
             _require_credentials(credential)
-        oauth_compat_setting = (
-            not registered_account_only and load_settings(home=runtime_home).settings.anthropic_oauth_compat is True
-        )
+        if oauth_compat_setting is None:
+            oauth_compat_setting = load_anthropic_oauth_compat(runtime_home)
         return AnthropicBackend(
             model=selected_model,
             max_tokens=max_output_tokens,

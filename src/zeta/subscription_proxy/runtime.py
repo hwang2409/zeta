@@ -27,7 +27,7 @@ from ..protocol.types import (
     is_owned_completion_backend,
 )
 from ..providers.completion import CompletionControl, CompletionRetryBudget, ResetPolicy
-from ..providers.factory import build_backend
+from ..providers.factory import build_backend, load_anthropic_oauth_compat
 from ..providers.google import GoogleBackend, GoogleCredentialDriver
 from ..providers.google_unavailable import GoogleIntegrationUnavailable
 from ..runtime.offload import await_joined_offload
@@ -418,6 +418,7 @@ class ProxyRuntime:
         else:
             options = {} if google else {
                 "max_output_tokens": item.max_tokens, "thinking_budget": 0, "registered_account_only": True,
+                "oauth_compat_setting": await asyncio.to_thread(load_anthropic_oauth_compat, self._home),
             }
             backend, _ = (self._factory or build_backend)(
                 "google" if google else "claude", model, home=self._home, account=account,
