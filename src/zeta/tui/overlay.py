@@ -141,6 +141,8 @@ def _truncate(line: FragmentLine, width: int) -> tuple[FragmentLine, int]:
                 kept.append((style, clipped_text, fragment[2]))
             else:
                 kept.append((style, clipped_text))
+        if len(piece) < len(text):
+            break
     return kept, cells
 
 
