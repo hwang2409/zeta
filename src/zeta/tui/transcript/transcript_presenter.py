@@ -571,9 +571,16 @@ class TranscriptPresenter:
                     rendered,
                     event,
                     compact=event.tool_call.name == "code",
-                    on_final_tail=lambda: self._tool_region.update(
-                        self._tool_region_renderable()
-                    ) if self._tool_region is not None else None,
+                )
+
+                def invalidate_region() -> None:
+                    if self._tool_region is not None:
+                        self._tool_region.update(self._tool_region_renderable())
+
+                self.transcript._schedule_final_tail(
+                    unit,
+                    lambda: self._tool_region_units.get(lifecycle_key) is unit,
+                    invalidate_region,
                 )
                 rendered = unit.renderable
         if rendered is not None:

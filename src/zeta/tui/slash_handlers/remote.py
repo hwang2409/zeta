@@ -287,6 +287,8 @@ class RemoteViewMixin:
         if task is not None and task is not asyncio.current_task():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        if self._remote_view is not None:
+            await self._remote_view.transcript.drain_final_tails()
         if self._remote_session_client is not None:
             await self._remote_session_client.detach()
         self._agent_navigation.clear_external_view()

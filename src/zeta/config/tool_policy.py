@@ -9,6 +9,7 @@ from fnmatch import fnmatchcase
 from functools import lru_cache
 from typing import Any, Protocol
 
+MCP_TOOL_SEPARATOR = "__"
 _GLOB_CHARACTERS = frozenset("*?[")
 
 
@@ -261,7 +262,7 @@ class ToolPolicy:
     def allows_mcp_server(self, server: str) -> bool:
         """Return whether a server namespace can contain an allowed tool."""
 
-        prefix = f"{server}__"
+        prefix = f"{server}{MCP_TOOL_SEPARATOR}"
         layers = tuple(tuple(_selectors(layer)) for layer in self.allow_layers)
         if not all(
             any(
@@ -338,6 +339,6 @@ def _pattern_may_match_namespace(pattern: str, prefix: str) -> bool:
     if first_glob < 0:
         return pattern.startswith(prefix)
     fixed_prefix = pattern[:first_glob]
-    if "__" not in fixed_prefix:
+    if MCP_TOOL_SEPARATOR not in fixed_prefix:
         return True
     return prefix.startswith(fixed_prefix) or fixed_prefix.startswith(prefix)

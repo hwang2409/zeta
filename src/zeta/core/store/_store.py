@@ -96,7 +96,7 @@ from ._pending_prompts import (
     PendingPromptsClosedError,  # noqa: F401 - re-exported by store facade
     PendingPromptStoreMixin,
 )
-from ._row_history import RecentRowsMixin, TurnHistoryMixin
+from ._row_history import WAKE_START, RecentRowsMixin, TurnHistoryMixin
 from ._rows import (
     MessageFacts,
     ResidentRows,
@@ -1213,6 +1213,17 @@ class ConversationStore(
         """Return the active leaf sequence without materializing the branch."""
         return self._resident_rows.rows[-1].seq if self._resident_rows.rows else 0
 
+    def dispatch_progress_sequence(self) -> int:
+        """Return the head sequence excluding trailing turn-start receipts."""
+        rows = self._resident_rows
+        ref = rows.rows[-1] if rows.rows else None
+        while (
+            ref is not None and ref.type == "warning"
+            and ref.facts == (WAKE_START,)
+        ):
+            ref = rows.row_by_id(ref.parent_id) if ref.parent_id else None
+        return ref.seq if ref is not None else 0
+
     def branch_refs(self):
         return self._resident_rows.branch_refs()
 
@@ -1222,8 +1233,8 @@ class ConversationStore(
     def context_source_seqs(self):
         return self._resident_rows.context_source_seqs()
 
-    def legacy_pinned_source_seq(self, marker_id: str) -> int | None:
-        return self._resident_rows.legacy_pinned_source_seq(marker_id)
+    def pinned_source_seq(self, marker: ConversationEntry) -> int | None:
+        return self._resident_rows.pinned_source_seq(marker)
 
     def last_message_ref(self):
         return self._resident_rows.last_message_ref()

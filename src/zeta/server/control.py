@@ -7,7 +7,7 @@ import functools
 import logging
 import uuid
 from collections.abc import Awaitable, Callable, Iterator, Mapping
-from contextlib import aclosing, contextmanager
+from contextlib import ExitStack, aclosing, contextmanager
 from typing import TYPE_CHECKING, Any
 
 from ..core.approval import (
@@ -96,9 +96,12 @@ class ServeControl:
         # this control's unfinished reply; a join reads the attached control's
         self.in_flight = InFlightReply()
         self.foreground_event_publisher = foreground_event_publisher
+        self._turn_generation = 0
+        self._abort_claim: tuple[int, asyncio.Task[dict[str, object]]] | None = None
         self._turn_task: asyncio.Task[None] | None = None
         # The scheduled notification turn; a send may preempt it before it starts.
         self._notification_task: asyncio.Task[None] | None = None
+        self._background_wake_pending: str | None = None
         self._turn_handoff_task: asyncio.Task[None] | None = None
         self._turn_end_published = False
         self._notification_turn_started = False
@@ -166,6 +169,8 @@ class ServeControl:
             loop.cancel_scheduled_notification_turn()
             if notification_task is not None and not notification_task.done():
                 notification_task.cancel()
+        self._turn_generation += 1
+        self._abort_claim = None
         self._turn_task = asyncio.create_task(
             self._run_turn(
                 text,
@@ -229,6 +234,9 @@ class ServeControl:
     def _turn_done(self, task: asyncio.Task[None]) -> None:
         if not task.cancelled() and (exc := task.exception()) is not None:
             logger.error("serve turn task failed", exc_info=exc)
+        if (session_id := self._background_wake_pending) is not None:
+            self._background_wake_pending = None
+            self._schedule_background_wake(session_id)
         self._maybe_idle()
 
     def _maybe_idle(self) -> None:
@@ -334,11 +342,11 @@ class ServeControl:
             )
 
     @contextmanager
-    def reserve_session_swap(self) -> Iterator[None]:
-        if self.state_change_busy() or (
+    def reserve_session_swap(self, *, check_busy: bool = True) -> Iterator[None]:
+        if check_busy and (self.state_change_busy() or (
             self._turn_handoff_task is not None
             and not self._turn_handoff_task.done()
-        ):
+        )):
             raise ProtocolError(
                 ErrorDescriptor.OPERATION_BUSY, "a turn is already running"
             )
@@ -553,10 +561,13 @@ class ServeControl:
         async def disconnect() -> None:
             if clear_task is not None:
                 await asyncio.shield(clear_task)
-            await self._terminate_pending_approvals(suppress_write_errors=True)
-            await self._disconnect_turn()
+            await self._disconnect_controller_work()
 
         return disconnect()
+
+    async def _disconnect_controller_work(self) -> None:
+        await self._terminate_pending_approvals(suppress_write_errors=True)
+        await self._disconnect_turn()
 
     def _grace_protected(
         self, wake: asyncio.Task[None] | None = None
@@ -632,7 +643,13 @@ class ServeControl:
             await asyncio.gather(task, return_exceptions=True)
             self._grace_task = None
         self._end_grace_deadline()
-        await self.controller_released()
+        release = self._controller_release_task
+        if (not self._controller_attached and release is not None and release.done()
+                and not release.cancelled() and release.exception() is None):
+            # Grace or a later background wake can still have work to terminate.
+            await self._disconnect_controller_work()
+        else:
+            await self.controller_released()
         await self._finish_turn_handoff()
 
     async def _finish_turn_handoff(self) -> None:
@@ -736,6 +753,8 @@ class ServeControl:
             host_commands = self._active_host_commands
             if self.runtime.state is not None:
                 self.runtime.state.tool_started()
+            self._turn_generation += 1
+            self._abort_claim = None
             self._turn_task = asyncio.create_task(
                 self._resume_tool(core_key, host_commands, turn_id=uuid.uuid4().hex)
             )
@@ -785,7 +804,23 @@ class ServeControl:
         )
 
     async def abort(
-        self, scope: abort_scope.AbortScope = "session"
+        self, scope: abort_scope.AbortScope = "session", *, use: SessionUse | None = None
+    ) -> dict[str, object]:
+        generation = self._turn_generation
+        claim = self._abort_claim
+        if claim is not None and claim[0] == generation:
+            return await asyncio.shield(claim[1])
+        turn_task = self._turn_task
+        if turn_task is None or turn_task.done():
+            return {"aborted": False}
+        completion = asyncio.create_task(self._abort_turn(turn_task, scope))
+        self._abort_claim = (generation, completion)
+        if use is not None:
+            use.transfer_to(completion)
+        return await asyncio.shield(completion)
+
+    async def _abort_turn(
+        self, turn_task: asyncio.Task[None], scope: abort_scope.AbortScope
     ) -> dict[str, object]:
         session_id = self.runtime.session_id
         outcome = (
@@ -793,8 +828,6 @@ class ServeControl:
             if scope == "foreground"
             else TurnOutcome.SESSION_CANCELED
         )
-        turn_task = self._turn_task
-
         def mark_canceled() -> None:
             if turn_task is not None and not turn_task.done():
                 self._turn_cancel_outcome = outcome
@@ -846,58 +879,53 @@ class ServeControl:
         pending_turn_end: ServeEvent | None = None
         terminal_error: dict[str, object] | None = None
         agent_end: ServeEvent | None = None
-        try:
-            async with aclosing(
-                self.foreground_event_publisher.serve_events(
-                    source,
-                    loop.run_turn(
-                        text,
-                        origin=origin,
-                        user_message=user_message,
-                        persist_user_message=persist_user_message,
-                        host_environment=None
-                        if host_commands is None
-                        else host_commands.environment,
-                        host_instruction=""
-                        if host_commands is None
-                        else host_commands.instruction,
-                        allow_assistant_reset=allow_assistant_reset,
-                    )
+        with loop.inbox_turn_delivery() as inbox_delivery:
+            try:
+                events = loop.run_turn(
+                    text,
+                    origin=origin,
+                    user_message=user_message,
+                    persist_user_message=persist_user_message,
+                    host_environment=host_commands.environment if host_commands is not None else None,
+                    host_instruction=host_commands.instruction if host_commands is not None else "",
+                    allow_assistant_reset=allow_assistant_reset,
+                    inbox_delivery=inbox_delivery,
                 )
-            ) as event_stream:
-                async for envelope in event_stream:
-                    event = envelope.event
-                    if pending_turn_end is not None:
-                        if event.type is StreamEventType.AGENT_END:
-                            terminal_events.append(pending_turn_end)
+                async with aclosing(self.foreground_event_publisher.serve_events(source, events)) as event_stream:
+                    async for envelope in event_stream:
+                        event = envelope.event
+                        if pending_turn_end is not None:
+                            if event.type is StreamEventType.AGENT_END:
+                                terminal_events.append(pending_turn_end)
+                            else:
+                                await self.server.route_serve_event(pending_turn_end, turn_id=turn_id)
+                            pending_turn_end = None
+                        if event.type is StreamEventType.TURN_END:
+                            pending_turn_end = envelope
+                        elif event.type is StreamEventType.ERROR:
+                            outcome = TurnOutcome.FAILED
+                            terminal_events.append(envelope)
+                        elif event.type is StreamEventType.AGENT_END:
+                            agent_end = envelope
                         else:
-                            await self.server.route_serve_event(pending_turn_end, turn_id=turn_id)
-                        pending_turn_end = None
-                    if event.type is StreamEventType.TURN_END:
-                        pending_turn_end = envelope
-                    elif event.type is StreamEventType.ERROR:
-                        outcome = TurnOutcome.FAILED
-                        terminal_events.append(envelope)
-                    elif event.type is StreamEventType.AGENT_END:
-                        agent_end = envelope
-                    else:
-                        await self.server.route_serve_event(envelope, turn_id=turn_id)
-        except asyncio.CancelledError:
-            outcome = self._turn_cancel_outcome or TurnOutcome.SESSION_CANCELED
-            raise
-        except Exception as exc:  # noqa: BLE001 - serialize all turn failures
-            outcome = TurnOutcome.FAILED
-            terminal_error = {"code": "server_error", "message": str(exc)}
-        finally:
-            if self._turn_cancel_outcome is not None:
-                outcome = self._turn_cancel_outcome
-                terminal_events.clear()
-                terminal_error = None
-                agent_end = None
-            self._close_deferred_replay(session_id)
-            outcome = await self.deliveries.finalize_or_fail(
-                session_id, state, turn_id, outcome
-            )
+                            await self.server.route_serve_event(envelope, turn_id=turn_id)
+            except asyncio.CancelledError:
+                outcome = self._turn_cancel_outcome or TurnOutcome.SESSION_CANCELED
+                raise
+            except Exception as exc:  # noqa: BLE001 - serialize all turn failures
+                outcome = TurnOutcome.FAILED
+                terminal_error = {"code": "server_error", "message": str(exc)}
+            finally:
+                if self._turn_cancel_outcome is not None:
+                    outcome = self._turn_cancel_outcome
+                    terminal_events.clear()
+                    terminal_error = None
+                    agent_end = None
+                self._close_deferred_replay(session_id)
+                outcome = await self.deliveries.finalize_or_fail(
+                    session_id, state, turn_id, outcome,
+                    agent_end=None if agent_end is None else agent_end.event,
+                )
         if terminal_error is not None:
             await self._notify(
                 event_contract.STREAM_EVENT_WIRE_EVENTS[StreamEventType.ERROR],
@@ -921,12 +949,20 @@ class ServeControl:
         state = self.runtime.state
         if loop is None or state is None or state.session_id != session_id:
             return
+        if self._turn_task is not None and not self._turn_task.done():
+            # Stream cleanup can signal a wake while this slot is still finalizing.
+            self._background_wake_pending = session_id
+            return
+        self._background_wake_pending = None
         host_commands = self._active_host_commands
         if (
             self._host_binding_required and host_commands is None
         ) or not loop.schedule_notification_turn():
             return
         self._notification_turn_started = False
+        self._turn_generation += 1
+        self._abort_claim = None
+        self._turn_cancel_outcome = None
         self._turn_task = self._notification_task = asyncio.create_task(
             self._run_notification_turn(
                 session_id, host_commands, turn_id=uuid.uuid4().hex
@@ -956,7 +992,9 @@ class ServeControl:
             session_id: str | None = None,
             background: bool = False,
         ) -> None:
-            nonlocal started
+            nonlocal started, turn_id
+            if event.type is StreamEventType.TURN_START and event.row_seq is not None:
+                turn_id = event.data["turn_id"]
             if event.type in {StreamEventType.TURN_END, StreamEventType.ERROR}:
                 terminal_events.append(event)
             else:
@@ -972,51 +1010,55 @@ class ServeControl:
                     started = True
                     state.turn_started()
 
-        try:
-            # a second change can take the hold before this wake resumes
-            while self._state_changes:
-                await self._no_state_change.wait()
-            if self.runtime.loop is not loop:
-                return  # a session change ran while this wake waited
-            self._wake_admitted = True
-            success, agent_end = await self.server.turn_contexts.run_notification_turn(
-                session_id,
-                loop,
-                publish,
-                host_environment=None
-                if host_commands is None
-                else host_commands.environment,
-                host_instruction=""
-                if host_commands is None
-                else host_commands.instruction,
-            )
-            outcome = TurnOutcome.COMPLETED if success else TurnOutcome.FAILED
-        except asyncio.CancelledError:
-            outcome = self._turn_cancel_outcome or TurnOutcome.SESSION_CANCELED
-            raise
-        except Exception as exc:  # noqa: BLE001 - serialize all turn failures
-            outcome = TurnOutcome.FAILED
-            terminal_events.append(
-                StreamEvent(
-                    StreamEventType.ERROR,
-                    error=ErrorInfo("server_error", str(exc)),
+        with ExitStack() as turn_scope:
+            try:
+                # a second change can take the hold before this wake resumes
+                while self._state_changes:
+                    await self._no_state_change.wait()
+                if self.runtime.loop is not loop:
+                    return  # a session change ran while this wake waited
+                self._wake_admitted = True
+                inbox_delivery = turn_scope.enter_context(loop.inbox_turn_delivery())
+                success, agent_end = await self.server.turn_contexts.run_notification_turn(
+                    session_id,
+                    loop,
+                    publish,
+                    inbox_delivery=inbox_delivery,
+                    host_environment=None
+                    if host_commands is None
+                    else host_commands.environment,
+                    host_instruction=""
+                    if host_commands is None
+                    else host_commands.instruction,
                 )
-            )
-        finally:
-            if not started and loop.notification_turn_state == "scheduled":
-                loop.cancel_scheduled_notification_turn()
-            if (
-                outcome is TurnOutcome.FOREGROUND_CANCELED
-                and loop.notification_system_message() is not None
-            ):
-                self._schedule_background_wake(session_id)
-            self._notification_turn_started = False
-            self._wake_admitted = False
-            if started:
-                self._close_deferred_replay(session_id)
-                outcome = await self.deliveries.finalize_or_fail(
-                    session_id, state, turn_id, outcome
+                outcome = TurnOutcome.COMPLETED if success else TurnOutcome.FAILED
+            except asyncio.CancelledError:
+                outcome = self._turn_cancel_outcome or TurnOutcome.SESSION_CANCELED
+                raise
+            except Exception as exc:  # noqa: BLE001 - serialize all turn failures
+                outcome = TurnOutcome.FAILED
+                terminal_events.append(
+                    StreamEvent(
+                        StreamEventType.ERROR,
+                        error=ErrorInfo("server_error", str(exc)),
+                    )
                 )
+            finally:
+                if not started and loop.notification_turn_state == "scheduled":
+                    loop.cancel_scheduled_notification_turn()
+                if (
+                    outcome is TurnOutcome.FOREGROUND_CANCELED
+                    and loop.notification_system_message() is not None
+                ):
+                    self._schedule_background_wake(session_id)
+                self._notification_turn_started = False
+                self._wake_admitted = False
+                if started:
+                    self._close_deferred_replay(session_id)
+                    outcome = await self.deliveries.finalize_or_fail(
+                        session_id, state, turn_id, outcome,
+                        agent_end=agent_end,
+                    )
         for event in terminal_events:
             await self._event(event, session_id=session_id, turn_id=turn_id)
         if agent_end is not None:
@@ -1175,8 +1217,13 @@ class ServeControl:
             return
         if kind is StreamEventType.TURN_START:
             data = dict(event.data)
+            data.pop("turn_id", None)
+            data.setdefault("cause", None)
             overrides = {"served_turn_end": {"data": {**data, "turn_id": turn_id}}} if turn_id is not None else None
-            await self._notify(wire_event, session_id, data=data, feature_fields=overrides)
+            await self._notify(
+                wire_event, session_id, data=data, feature_fields=overrides,
+                replay_row=RowFacts(seq=event.row_seq),
+            )
             return
         if kind is StreamEventType.TOOL_EXECUTION_UPDATE:
             fields = event_contract.tool_output(event)

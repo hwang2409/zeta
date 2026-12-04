@@ -12,12 +12,11 @@ from typing import TYPE_CHECKING, Any
 from ...agent.turn_limit import project_notification_data, project_tool_result_data
 from ...core.context_parts.code_audit import nested_approval_anchors, nested_call_data
 from ...core.store._client_delivery import CLIENT_DELIVERY_METADATA
+from ...core.store._row_history import starts_next_group, wake_turn_start_data
 from ...protocol.types import (
     FAILED_TURN_ERROR,
     FAILED_TURN_MARKER,
     Message,
-    is_passive_harness_message,
-    is_visible_harness_notice,
 )
 from .. import event_contract
 from ..protocol import MAX_FRAME_BYTES, MAX_REQUEST_ID_BYTES, FrameCodec, bounded
@@ -366,12 +365,7 @@ def history_projection(
             if requests:
                 for request in requests:
                     approval_calls[request["request_id"]] = request["tool_call"]
-            message = entry.data["message"]
-            if is_passive_harness_message(message) and not is_visible_harness_notice(message):
-                continue
-        if entry_type in _GROUP_BREAK_ENTRY_TYPES or (
-            entry_type == "warning" and entry.data.get("kind") == "transcript_recovery"
-        ):
+        if starts_next_group(entry_type, entry.data):
             entries[-1].append(entry)
             if child_runs and (
                 ended := child_run_lifecycle.ended_entry(store, entry, runs)
@@ -541,6 +535,8 @@ def _history_entry_rows(
         )
         return [{"id": entry.id, "role": "system", "event": "approval_end", **payload}]
     if entry_type == "warning":
+        if (data := wake_turn_start_data(entry)) is not None:
+            return [{"id": entry.id, "role": "system", "event": "turn_start", "data": data}]
         return [_transcript_recovery_history_row(entry)]
     if entry_type == "notification":
         data = project_notification_data(entry.data)

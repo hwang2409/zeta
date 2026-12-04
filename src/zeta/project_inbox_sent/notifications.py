@@ -19,6 +19,8 @@ def project_inbox_notification(data: Mapping[str, Any]) -> dict[str, Any]:
     result = dict(data)
     if result.get("kind") != PROJECT_INBOX_NOTIFICATION_KIND:
         return result
+    # Turn attribution uses this snapshot, not the notification wire or model payload.
+    result.pop("message_senders", None)
     # every epoch: a stored wake text must never call inbox messages work
     result["text"] = NEUTRAL_INBOX_TEXT
     # below INBOX_DELEGATION zeta never writes author/authority, so this is a no-op there

@@ -107,6 +107,7 @@ def compose_runtime(
     memory_notice: Callable[[str], None] | None = None,
     require_selected_account: bool = True,
     telemetry: Telemetry | None = None,
+    durable_relay: bool = False,
 ) -> RuntimeComposition:
     """Build one session, policy, loop, and tool registry for any frontend."""
 
@@ -218,10 +219,15 @@ def compose_runtime(
                 opened.store.execution_lease,
             )
         )
+        default = ApprovalDecision.ASK
+        if not config.enforce_approvals:
+            default = metadata.approval_mode or (
+                ApprovalDecision.ALLOW if config.yolo else ApprovalDecision.ASK
+            )
         policy = ApprovalPolicy(
             store=opened.store,
-            default=metadata.approval_mode
-            or (ApprovalDecision.ALLOW if config.yolo else ApprovalDecision.ASK),
+            default=default,
+            persistent_grants_allowed=not config.enforce_approvals,
             always_allow=config.approval_allow,
             always_deny=config.approval_deny,
             always_ask=config.approval_ask,
@@ -252,7 +258,6 @@ def compose_runtime(
             if account_provider(memory_provider) is not None:
                 memory_account = account_context.resolve(memory_provider)
         loop_kwargs: dict[str, Any] = {
-            "approval_policy": policy,
             "configured_model": config.configured_model,
             "hooks": (
                 load_hooks_for_provider(home, provider)
@@ -279,6 +284,8 @@ def compose_runtime(
             loop_kwargs["max_turns"] = max_turns
         registry = ToolRegistry(
             opened.store.cwd,
+            approval_policy=policy,
+            enforce_approvals=config.enforce_approvals,
             skill_catalog=skill_catalog,
             agent_catalog=agent_catalog,
             project_id=metadata.project_id,
@@ -328,7 +335,9 @@ def compose_runtime(
             **loop_kwargs,
         )
         if project_registry is not None and metadata.project_id and not metadata.parent_session_id:
-            register_relay(registry, loop._get_relay_bridge)
+            register_relay(registry, lambda: loop.relay_bridge)
+        if metadata.project_id and not metadata.parent_session_id:
+            loop.configure_relay(manager, metadata, durable=durable_relay)
         loop.explicit_finish = config.agents_explicit_finish
 
         def prepare_project_context(projection: Any) -> ProjectContext:

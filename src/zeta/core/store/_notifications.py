@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from ...agent.receipt import valid_killed_task_fields
 from ...project_inbox_sent.notifications import NEUTRAL_INBOX_TEXT
+from ...protocol.terminal_error import TerminalError
 from ...protocol.types import MessageOrigin
 from ..checkpoints import ConversationEntry
 from ..child_questions import reply_prefix
@@ -74,6 +75,7 @@ class NotificationStateMixin:
         background_metadata: tuple[str, str] | None = None,
         display_only: bool = False,
         report: dict[str, object] | None = None,
+        terminal_error: TerminalError | None = None,
     ) -> dict[str, Any]:
         if (
             not child_instance_id
@@ -106,6 +108,8 @@ class NotificationStateMixin:
         }
         if stats is not None:
             data["stats"] = dict(stats)
+        if terminal_error is not None:
+            data["terminal_error"] = terminal_error
         if killed_task_ids:
             data["killed_task_ids"] = list(killed_task_ids)
         if killed_task_count is not None:

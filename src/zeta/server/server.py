@@ -17,6 +17,7 @@ from types import MappingProxyType, TracebackType
 from typing import Any
 
 from .._unix_permissions import prepare_socket_directory
+from ..config import home_settings
 from ..config.settings import load_settings
 from ..core.session import SessionError
 from ..locking import socket_lock
@@ -49,6 +50,7 @@ from .handlers.projects import ProjectRequests
 from .handlers.registry import dispatch as _dispatch_request
 from .handlers.registry import state_read_available
 from .handlers.request_errors import request_error_frame
+from .handlers.resources._home_approval import HomeApproval
 from .handlers.resources._mcp_auth import MCPAuth, MCPAuthConnection
 from .parking import ParkedPairs
 from .protocol import (
@@ -69,6 +71,7 @@ from .protocol import (
 from .runtime import BackendFactory, ServerRuntime
 from .session_controllers import (
     HelloAdmission,
+    ResidentReleasePolicy,
     SessionController,
     SessionControllers,
     SessionUse,
@@ -79,7 +82,7 @@ from .transport import TcpDiscovery, WebSocketServer, token_matches
 from .turn_context import PendingTurnContexts
 
 logger = logging.getLogger(__name__)
-_JOIN_METHODS = frozenset({"session_history_and_subscribe", "child_run_events"})
+_JOIN_METHODS = frozenset({"session_history_and_subscribe", "session_interaction_join", "child_run_events"})
 
 
 def _report_close_failure(error: BaseException) -> None:
@@ -280,6 +283,8 @@ class ZetaServer:
             max_turns=max_turns,
             backend_factory=backend_factory,
         )
+        self._enforce_approvals = runtime.enforce_approvals
+        self._home_approval = HomeApproval(runtime.cli_yolo, runtime.enforce_approvals)
         self._mcp_auth = MCPAuth()
         self._max_role = max_role
         self._foreground_event_publisher = foreground_event_publisher
@@ -519,6 +524,13 @@ class ZetaServer:
             return f"127.0.0.1:{self.port}"
         return str(self.socket_path)
 
+    async def commit_home_settings(self, call: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+        assert self.connections is not None
+        return await self._home_approval.commit(self.connections, call)
+
+    async def refresh_home_settings(self) -> dict[str, Any]:
+        return await self.commit_home_settings(lambda: home_settings.get(self.home))
+
     async def start(self) -> None:
         if self.port is None and self._prebound_socket is None:
             # Account migration can chmod ZETA_HOME; prove privacy before that side effect.
@@ -545,6 +557,8 @@ class ZetaServer:
         self.connections = ConnectionRegistry(
             asyncio.get_running_loop(), self._publish_child_event
         )
+        if (await self.refresh_home_settings())["settings_malformed"]:
+            raise SessionError("settings.toml is malformed")
         if self.port is None:
             if self._prebound_socket is not None:
                 self._server = await asyncio.start_unix_server(
@@ -646,6 +660,10 @@ class ZetaServer:
         await drain(handlers)
         await drain(releases)
         await attempt(self.account_operations.drain())
+        if registry is not None:
+            for client in self.controllers.interaction_connections():
+                await attempt(registry.flush(client))
+                registry.invalidate_replay_connection(client)
 
         # The record owner waits for setup and transferred read completions.
         await attempt(self.controllers.close(records, approval_settlement_timeout))
@@ -967,22 +985,17 @@ class _Client:
             await self._reply_error(settlement, frame, internal=exc if unexpected else None)
         else:
             if request["method"] in _JOIN_METHODS:
-                baseline_builder = (
-                    lambda result: self.connections._shape_history_for_features(
+                def baseline_builder(result):
+                    return self.connections._shape_history_for_features(
                         self, self.connections.child_runs.with_baseline(result)
                     )
-                )
                 written = await self.connections.admit_join_response(
                     self, request_id, result, baseline_builder
                 )
             else:
                 written = await self._write(self.codec.response(request_id, result))
-            if (
-                written
-                and request["method"] == "hello"
-                and self.role == "controller"
-                and "approval_reconnect" in self.features
-            ):
+            if (written and request["method"] == "hello" and self.role == "controller"
+                    and "approval_reconnect" in self.features):
                 if self.server.controllers.controller_mode == "multi":
                     record = self.server.controllers.controller_for(self)
                     if record is None:
@@ -1117,6 +1130,13 @@ class _Client:
             self._read_buffer.extend(chunk[newline + 1 :])
             return prefix + b"\n"
 
+    @property
+    def resident_release_policy(self) -> ResidentReleasePolicy:
+        return ResidentReleasePolicy(
+            reconnect="approval_reconnect" in self.features,
+            keep_turn="turn_reconnect" in self.features,
+        )
+
     def _begin_controller_release(self) -> asyncio.Future[object] | None:
         if self._controller_release is not None:
             return self._controller_release
@@ -1125,13 +1145,11 @@ class _Client:
             and self._hello_admission is not None
             and self.connections.is_controller(self)
         ):
-            reconnect = "approval_reconnect" in self.features and not self.connections.frozen
-            keep_turn = "turn_reconnect" in self.features
             if self.server.controllers.controller_mode == "multi":
-                self._controller_release = self.server.controllers.begin_controller_release(
-                    self, reconnect=reconnect, keep_turn=keep_turn
-                )
+                self._controller_release = self.server.controllers.begin_controller_release(self)
             else:
+                reconnect = "approval_reconnect" in self.features and not self.connections.frozen
+                keep_turn = "turn_reconnect" in self.features
                 self._controller_release = asyncio.gather(*(
                     control.begin_controller_release(
                         reconnect=reconnect, keep_turn=keep_turn
@@ -1244,7 +1262,8 @@ class _Client:
                     acquisition = controller.acquisition
                     if multi:
                         self._claim_hello_role(hello)
-                    await self._setup_controller_hello(params, deadline, controller)
+                    with controller.control.hold_wake_start():
+                        await self._setup_controller_hello(params, deadline, controller)
             elif "mcp_bindings" in params:
                 raise ProtocolError(
                     ErrorDescriptor.INVALID_PARAMS,
@@ -1253,14 +1272,16 @@ class _Client:
             if admission is not None:
                 self.server.controllers.commit_hello(admission)
             if acquisition is not None:
-                self.server.controllers.commit_session(acquisition).release()
+                self.server.controllers.commit_session(acquisition, self.resident_release_policy).release()
             self.handshaken = True
         except BaseException:
-            if acquisition is not None:
-                closed = self.server.controllers.abort_session(acquisition)
-                if closed is not None:
-                    await asyncio.shield(closed)
-            await self._rollback_hello(admission)
+            try:
+                if acquisition is not None:
+                    released = self.server.controllers.abort_session(acquisition)
+                    if released is not None:
+                        await asyncio.shield(released)
+            finally:
+                await self._rollback_hello(admission)
             raise
         return True, result
 
@@ -1404,6 +1425,10 @@ class _Client:
             accepted.remove("projects-memory-v2")
         if "turn_reconnect" in accepted and "approval_reconnect" not in accepted:
             accepted.remove("turn_reconnect")
+        if "shared_session_interaction" in accepted and (
+            not {"multi_controller", "session_replay_seq"} <= set(accepted)
+        ):
+            accepted.remove("shared_session_interaction")
         if "in_flight_replay" in accepted and "session_replay_seq" not in accepted:
             accepted.remove("in_flight_replay")
         if "session_park" in accepted and (
@@ -1445,6 +1470,12 @@ class _Client:
             hello.protocol_version,
             capabilities,
             unavailable.warning if unavailable is not None else None,
+        )
+        snapshot = self.server._home_approval.snapshot
+        result.update(
+            enforce_approvals=self.server._enforce_approvals,
+            default_approval_mode=snapshot.effective_default,
+            persistent_approval_grants_allowed=not self.server._enforce_approvals,
         )
         if self.server._account_warnings:
             notices = result.setdefault("notices", [])

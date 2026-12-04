@@ -18,7 +18,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 
 from zeta.protocol._fast_json import (
     dumps_bytes as _fast_json_dumps_bytes,
@@ -278,6 +278,16 @@ def _remove_terminal_body(bodies_fd: int, message_id: str) -> None:
     os.unlink(body_name, dir_fd=bodies_fd)
 
 
+class InboxSender(TypedDict):
+    project: str
+    session: str
+
+
+class InboxMessageSender(TypedDict):
+    message_id: str
+    sender: InboxSender
+
+
 class ProjectInbox:
     """Own inbox storage, validation, claiming, completion, and stale recovery."""
 
@@ -383,7 +393,7 @@ class ProjectInbox:
         return result
 
     def decorate(self, project_id: str, record: dict[str, Any]) -> dict[str, Any]:
-        return decorate(self.registry, project_id, record, self._delegations(project_id))
+        return decorate(self.registry, project_id, record, self._delegations(project_id), self.sessions_root)
 
     def send(
         self,
@@ -508,6 +518,8 @@ class ProjectInbox:
         origin: str = AGENT_ORIGIN,
     ) -> tuple[str, str, str, str | None, str, dict[str, Any]]:
         try:
+            if origin not in {AGENT_ORIGIN, USER_ORIGIN, LEGACY_LOCAL_ORIGIN}:
+                raise InboxError("invalid outgoing message origin")
             sender = self._resolve_project(from_project)
             target = self._resolve_project(to_project)
             session = _id(from_session, "session id")
@@ -648,9 +660,11 @@ class ProjectInbox:
                     if record.get("to_session") in {None, session_id}
                 ]
         result["done"].sort(key=lambda item: item.get("done_at", ""), reverse=True)
+        delegations = self._delegations(target.project_id)
         for status in ("new", "claimed", "done"):
             result[status] = [
-                decorate(self.registry, target.project_id, item, self._delegations(target.project_id)) for item in result[status]
+                decorate(self.registry, target.project_id, item, delegations, self.sessions_root)
+                for item in result[status]
             ]
         return result
 
@@ -756,7 +770,7 @@ class ProjectInbox:
                         if record["to_project"] != project_id:
                             raise InboxError("inbox recipient does not match project")
                         body = record["body"]
-                        decorated = decorate(self.registry, project_id, record, delegations)
+                        decorated = decorate(self.registry, project_id, record, delegations, self.sessions_root)
                         row = {
                             "message_id": record["id"], "project_id": project_id,
                             "kind": record["kind"], "status": state,
@@ -817,7 +831,14 @@ class ProjectInbox:
     def new_ids(
         self, project: str, *, session_id: str | None = None
     ) -> tuple[str, ...]:
-        """Return validated new-message IDs without loading spilled bodies."""
+        return tuple(message["message_id"] for message in self.new_message_senders(
+            project, session_id=session_id
+        ))
+
+    def new_message_senders(
+        self, project: str, *, session_id: str | None = None
+    ) -> tuple[InboxMessageSender, ...]:
+        """Snapshot new-message identities without loading spilled bodies."""
         target = self._resolve_project(project)
         self._ensure_directories(target.project_id)
         invalid: list[dict[str, str]] = []
@@ -835,7 +856,12 @@ class ProjectInbox:
                 for record in records
                 if record.get("to_session") in {None, session_id}
             ]
-        return tuple(record["id"] for record in records)
+        return tuple(
+            {"message_id": record["id"], "sender": {
+                "project": record["from"]["project"], "session": record["from"]["session"],
+            }}
+            for record in records
+        )
 
     def claim_wake(self, project: str, message_ids: tuple[str, ...]) -> bool:
         """Atomically claim one short-lived model wake for an inbox change."""

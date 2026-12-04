@@ -5,10 +5,13 @@ from __future__ import annotations
 import os
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..project_registry import ProjectRegistry
 from . import SentLedgerOutcome, SentMessageTracker
+
+if TYPE_CHECKING:
+    from ..project_inbox import InboxMessageSender
 
 _Signature = tuple[int, tuple[tuple[str, int], ...]]
 
@@ -60,7 +63,7 @@ class ProjectInboxScanner:
         """The last poll's durable-intent recovery failure, if any."""
         return self._recovery_warning
 
-    def poll(self) -> tuple[tuple[str, ...] | None, tuple[dict[str, Any], ...]]:
+    def poll(self) -> tuple[tuple[InboxMessageSender, ...] | None, tuple[dict[str, Any], ...]]:
         """Return one complete incoming and sent snapshot for a supervisor."""
         self._recovery_warning = None
         if self.tracker is not None and self.inbox.generation_enabled:
@@ -74,23 +77,23 @@ class ProjectInboxScanner:
             self.tracker is not None and self.tracker.broken_cached
         ):
             return self._poll_by_generation()
-        message_ids = self.scan()
+        messages = self.scan()
         sent = self.scan_sent()
-        return message_ids, sent
+        return messages, sent
 
     def _poll_by_generation(
         self,
-    ) -> tuple[tuple[str, ...] | None, tuple[dict[str, Any], ...]]:
+    ) -> tuple[tuple[InboxMessageSender, ...] | None, tuple[dict[str, Any], ...]]:
         """Skip the whole scan when no inbox generation moved since last poll."""
         signature = self._generation_signature()
         if self._signature is not None and signature == self._signature:
             return None, ()
-        message_ids = self.inbox.new_ids(self.project_id, session_id=self.session_id)
+        messages = self.inbox.new_message_senders(self.project_id, session_id=self.session_id)
         sent = self.scan_sent()
         # Commit the pre-scan generation; a mutation during the scan only causes
         # one extra conservative rescan on the next poll.
         self._signature = signature
-        return message_ids, sent
+        return messages, sent
 
     def _generation_signature(self) -> _Signature:
         targets = (
@@ -101,17 +104,17 @@ class ProjectInboxScanner:
         gens = self.inbox.generation.project_generations([self.project_id, *targets])
         return gens[0], tuple(zip(targets, gens[1:], strict=True))
 
-    def scan(self) -> tuple[str, ...] | None:
+    def scan(self) -> tuple[InboxMessageSender, ...] | None:
         current = self._directory_fingerprint()
         if self._fingerprint is not None and current == self._fingerprint:
             return None
-        message_ids = self.inbox.new_ids(self.project_id, session_id=self.session_id)
+        messages = self.inbox.new_message_senders(self.project_id, session_id=self.session_id)
         self._fingerprint = (
             current
             if any(item is not None for item in current)
             else self._directory_fingerprint()
         )
-        return message_ids
+        return messages
 
     def scan_sent(self) -> tuple[dict[str, Any], ...]:
         """Read only sender-tracked targets; empty tracking has no inbox I/O."""

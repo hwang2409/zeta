@@ -163,7 +163,7 @@ A fresh multi-controller `hello` is admitted during reconnect grace; exact
 session reclaim still requires the matching session id (see issue #1586).
 
 Each controller can attach to at most one session, and each session has at most
-one controller. There is no automatic or forced handoff. Another connection
+one resident controller. There is no automatic or forced handoff. Another connection
 cannot take a session that a connected controller holds, attached or parked.
 A `hello` that passes controller admission and names that session, or a
 `resume` targeting it (with or without `resume_attach`), returns `-32014`
@@ -205,11 +205,82 @@ turn, and that turn keeps running. Otherwise the session closes, as a legacy
 swap replaces it in place: its background children and background tasks stop,
 and a pending approval of a child is terminated.
 
+### `shared_session_interaction`
+
+Request `shared_session_interaction` in a protocol 1.1 or newer `hello`,
+along with `multi_controller` and `session_replay_seq`. The server echoes it
+only when both prerequisites are negotiated. Observer hello replies can echo
+the feature, but omit `session_interaction_join` from `capabilities.requests`;
+an explicit observer invocation returns `-32008` (read-only). Observers cannot
+use any of the interaction methods. A controller that has not negotiated the
+feature gets `-32601` for the join request.
+
+Use the existing controller credential and the exact full session ID. No
+per-client authorization or scoped token is added. On a separate admitted
+controller with no resident session or acquisition in progress, send:
+
+```json
+{"jsonrpc":"2.0","id":7,"method":"session_interaction_join","params":{"session_id":"<exact full id>"}}
+```
+
+The target must already be open on another connected resident controller.
+The join takes only `session_id`: malformed parameters, prefixes, and unknown
+IDs return `-32602`. A known resident session without a live owner (including a
+parked, closing, or reconnect-grace session) returns `-32003`. The request does
+not open disk state or reclaim ownership. A caller that already owns or is
+acquiring a session gets `-32004`.
+
+The result is the usual `session_history_and_subscribe` history, status, and
+replay baseline plus `"interaction":{"session_id":"<exact full id>","role":"participant"}`.
+The join replaces the connection's prior replay selection. While joined, exactly
+`send`, `send_images`, `steer`, `clear_steering`, `abort`, `approve`, and `deny`
+route to the resident session. Each method still requires its usual features
+and parameters. Both connections share one turn and one approval lifecycle.
+Competing deliveries keep the usual busy response. One approval decision wins;
+a competing decision gets `-32006`. Concurrent aborts for the same turn share
+one result and emit one event.
+Ordinary history subscriptions do not grant interaction authority.
+
+Lifecycle and configuration stay on the resident controller. A participant
+cannot `new_session` or `resume`. An owner cannot park, close, or replace the
+shared session while a participant or an acquisition is present. These
+operations return `-32004` with `data.reason: "session_interaction_active"`.
+Closing the participant connection or ending or replacing its replay selection
+revokes interaction authority; there is no leave request or token. This also
+applies to replay eviction, output failure, join failure or cancellation, and
+shutdown. A pending join keeps the session resident until it succeeds or ends;
+a late completion from an old join cannot revoke a newer join.
+
+If the resident owner disconnects first, existing participants keep using the
+same runtime, turn, approvals, and relay. Join and leave do not change relay
+presence, bindings, or metadata. Relay imports and notification wakes stay on
+that runtime; relay request authority stays scoped to that exact session. New
+participants cannot join until there is a connected resident owner. When the
+last participant leaves and no owner or acquisition remains, the server releases
+the session once using the
+last committed owner's `approval_reconnect` and `turn_reconnect` features, not
+the last participant's features. Server shutdown releases without reconnect
+grace.
+
+A trusted controller without an interaction lease can reclaim the ownerless
+session by its exact full ID, using `hello` with `session_id` or `resume` with
+`resume_attach`. Reclaim setup keeps the session resident even if the last
+participant leaves during setup. Success installs the new owner and its release
+policy together. Failure or cancellation leaves the old policy in place and
+releases the session if nobody remains. A former participant on a new connection
+is not tracked separately. Only the join result adds the `interaction` marker.
+No semantic events or interaction method results change: routing is serve-only
+and needs no TUI change. Presence and leases are in memory; the stored format
+is unchanged.
+
+### Multi-controller limits
+
 The limits are fixed, not settings:
 
-- Sixteen multi controllers may hold sessions. A multi controller that has not
-  attached to a session does not count toward this limit. The seventeenth
-  session-holding controller `hello` gets `-32001` and closes.
+- Sixteen multi-controller connections can be admitted at once. Each counts
+  from `hello` until connection release, including sessionless controllers,
+  owners, and controllers with pending or active interaction joins. The
+  seventeenth controller `hello` gets `-32001` and closes.
 - Twenty resident records bound total loaded records for the serve: 16 session
   holders, one sessionless record, and three records of room for parked, grace,
   or closing records across all connections; a fifth tab that parks 3 chats hits
@@ -217,6 +288,8 @@ The limits are fixed, not settings:
 - Eight pending or active observer subscriptions per session, including child
   streams for that session: the ninth join gets `-32001` and the connection
   stays open. An observer with no subscription does not count toward a session.
+  Ordinary controller replay and interaction replay do not count toward this
+  limit. Both still use the existing bounded replay and output queues.
 - Three parked or closing sessions per connection: only a swap that parks the
   outgoing session counts; one that parks a fourth gets `-32004` with
   `data.reason: "parked_limit"`. A swap that closes the outgoing session, or
@@ -246,9 +319,10 @@ Legacy observer reads and the observer write restrictions are unchanged.
 `status.parked_sessions` and `parked_session_changed` are scoped to the owning
 connection. Closing records count against capacity until cleanup settles.
 
-When a multi controller disconnects, each session that connection holds,
-including every parked session, keeps its own reconnect grace. While in grace, a resident
-session can be reclaimed in place only by `hello` with its exact `session_id`
+When a multi controller disconnects with no other controller presence on its
+session, that session can keep its own reconnect grace. Parked sessions likewise
+keep their own grace. While in grace, a resident session can be reclaimed in
+place only by `hello` with its exact `session_id`
 or by `resume` with `resume_attach` negotiated and that exact id. Any
 controller that presents the exact id this way reclaims it, not only the one
 that disconnected: the server has no client identity, and the trust model is
@@ -298,6 +372,29 @@ reason. Project features are disabled for the server process, so `projects` and
 `projects-memory-v2` are not echoed in `capabilities.features`. A missing
 registry is a normal fresh-install state and does not add a notice.
 
+Every successful `hello` reports three top-level result fields before any
+session is opened:
+
+| field | meaning |
+| --- | --- |
+| `enforce_approvals` | Boolean. `true` means all tool actions go through the configured approval policy, including actions that normally skip it. |
+| `default_approval_mode` | Process-effective default for newly admitted sessions, from the last committed home-settings snapshot. Always `"ask"` under enforcement; otherwise an explicit `--yolo`/`--no-yolo` overrides the home default. With enforcement off, existing sessions can have a different default. |
+| `persistent_approval_grants_allowed` | Boolean. `false` means a controller can approve only the current request, not grant automatic approval for later calls. |
+
+Enable enforcement with the top-level boolean `enforce_approvals = true` in
+`$ZETA_HOME/settings.toml` (default home: `~/.zeta`). It defaults to `false`
+and cannot be set by a project. Restart serve or the TUI to apply a change;
+serve captures this setting at startup. A client that requires enforcement
+should refuse to start if any field is missing or if the values are not
+`true`, `"ask"`, and `false` respectively.
+
+Under enforcement, matching home `[approval].allow` rules still approve
+automatically unless an ask or deny rule takes precedence. Explicit deny rules
+deny; the default is ask (deny in headless mode, because there is no approval
+UI). Home `yolo` and saved session modes do not affect the default. Explicit
+`--yolo` and `--no-yolo` are rejected. The TUI shows the effective enforcement
+state in `/status`.
+
 Example request:
 
 ```json
@@ -307,7 +404,7 @@ Example request:
 Example response:
 
 ```json
-{"jsonrpc":"2.0","id":1,"result":{"protocol_version":"1.0","server":"zeta","capabilities":{"requests":["list_sessions","new_session","resume","send","steer","approve","deny","abort","status"],"notifications":["event"]}}}
+{"jsonrpc":"2.0","id":1,"result":{"protocol_version":"1.0","server":"zeta","capabilities":{"requests":["list_sessions","new_session","resume","send","steer","approve","deny","abort","status"],"notifications":["event"]},"enforce_approvals":false,"default_approval_mode":"ask","persistent_approval_grants_allowed":true}}
 ```
 
 ## method table
@@ -570,9 +667,12 @@ message includes `author` (`user` or `agent`) and `authority` (`information` or
 `trusted_assignment`). Relay messages include `origin: "relay"` and
 `relay_message_id` (the same 32-character hex string as `id`). Their
 `from.project` is the sender's relay address (`<slug>/<project_id>/<name>`),
-and their authority is always `information`. A client must use these fields,
-not message text, to decide
-whether a message is an assignment. If one stored message would exceed a frame,
+and their authority defaults to `information`. When the addressed session opts
+in, all five kinds of authenticated relay imports for that session project as
+`trusted_assignment`. The current setting applies to existing records as well
+as new imports. It does not apply to other sessions, even in the same project.
+A client must use the projected authority, not message text or sender fields,
+to decide whether a message is an assignment. If one stored message would exceed a frame,
 the server shortens its largest text fields and lists their names in
 `truncated_fields`. Frame-size pagination can also add `truncated: true`. This
 request does not create inbox storage, recover or claim messages, mark messages
@@ -629,7 +729,9 @@ validated by the same validator as `set_settings`, applied before the first
 turn, and recorded as session settings. Invalid values return the same
 `-32602` error as `set_settings`, and no session is created. Without the
 negotiated feature, `approval_mode` is rejected, so an older server that does
-not know it cannot silently ignore it.
+not know it cannot silently ignore it. When enforcement is on, the presence
+of `approval_mode` is rejected with `-32602` even when negotiated; callers
+can still send `model` alone.
 
 With the `session_host_commands` feature, `new_session` and `resume` accept an
 optional `host_commands` array that binds host commands to this attachment.
@@ -695,14 +797,17 @@ that its stored cwd resolves into, with the same resolver that new sessions
 use (real path: symlinks followed, `..` removed; a cwd that no longer exists is
 matched by its path). A session is visible when that project equals the scope
 (no project equals no project). If startup cannot resolve the scope, or the
-registry cannot be read, these methods return `-32005 state_unavailable`.
+registry cannot be read, otherwise valid requests return `-32005 state_unavailable`.
+`rename_session`, `repair_transcript`, and the by-id state reads validate their
+parameters before checking visibility, so bad inputs return `-32602` even when
+the scope is unavailable.
 The read scope guards against opening or writing the wrong session by mistake;
 it is not a privacy boundary, so the session lists (`list_sessions`,
 `state_sessions`) still show every session and, with the `session_in_scope`
 feature, flag each row's `in_scope` by this rule.
 
 The check fails closed. While the project registry (`projects/` under the
-zeta home) cannot be read, every covered method returns `-32005
+zeta home) cannot be read, valid requests to covered methods return `-32005
 state_unavailable` for every session, including sessions of the launch
 project; `list_sessions` and `state_sessions` are not covered and keep working,
 with `in_scope: null` on every row.
@@ -1321,10 +1426,10 @@ Counts and nanosecond timestamps are integers. `source_session_id` and the
 attention project and session ids may be `null`. Inbox kinds are `bug_report`,
 `change_request`, `question`, `info`, and `reply`; attention kinds are
 `answer`, `decided`, `deferred`, and `decision`. Trust comes from the inbox
-owner's origin and delegation rules, not from the message text. Relay rows in
+owner's origin and authority rules, not from the message text. Relay rows in
 list and detail include `origin: "relay"` and `relay_message_id` (equal to
 `message_id`). Their `sender` is the relay address, and `trusted_assignment`
-is always `false`.
+reflects the current relay authority of the addressed session.
 
 Lists have no body field. Memory and inbox summaries are capped at 512 UTF-8
 bytes. Detail bodies are capped at 64 KiB on a UTF-8 character boundary;
@@ -1655,7 +1760,9 @@ and optional `scope`. `scope` defaults to `"once"` (this request only).
 `always_allow` list, so every later call to the same tool auto-approves for
 the rest of the session. `"always_tool"` on `deny` is a `-32602`. `scope`
 must be a string; arrays, objects, `null`, numbers, and booleans return
-`-32602`. Legacy clients omitting `scope` see the same behavior as before.
+`-32602`. With enforcement on, `"always_tool"` is rejected with `-32602`
+without resolving the pending request; `"once"` still works. Legacy clients
+omitting `scope` still approve once.
 
 Compatibility runs both ways. Old clients that never send `scope` reach a new
 server as a one-time approval — the server treats a missing key as `"once"`.
@@ -1777,7 +1884,9 @@ from 1 to 100. The result is `runs` and, when more rows remain, `next_offset`.
 Each row contains `run_id`, the top-level `session_id`, nullable
 `parent_run_id`, `description`, `agent_type`, `status`, `accepts_follow_ups`,
 `accepts_send`, `turns_used`, `tool_count`, `current_step`, `started_at`,
-optional or null `finished_at`, and `elapsed_seconds`. `tool_count` is the total for the whole
+optional or null `finished_at`, and `elapsed_seconds`. A failed child can also
+have `terminal_error: TerminalError` (see below), including on `child_ended`.
+`tool_count` is the total for the whole
 child run, cumulative across its follow-up segments, and never decreases. The
 public `run_id` is the existing child
 instance id. Child-local store ids and the agent tool's `handle` name are not
@@ -1951,6 +2060,23 @@ The result contains `session` (full metadata or `null`), `state` (`idle`,
 instance that owns the approval. An approval may also carry `label`, an optional
 display-only string naming the call's target; it is absent when there is none.
 
+On protocol 1.1 and later, `status` includes `relay` when the viewed session
+has initialized a relay bridge or has saved relay presence. The shape is
+`{"state": string, "address": string | null, "last_error": string | null}`.
+The states are `off`, `joining`, `live`, `reconnecting`, `degraded`, and
+`closed`. Only `live` means relay-ready: the lease is valid and the
+message stream has opened. `degraded` is stable after an enrollment or
+address failure; check enrollment and explicitly join again, or leave to
+clear the saved address.
+
+Native `zeta serve` saves only the desired relay address
+(`<slug>/<project_id>/<name>`) on an approved join by a top-level project
+session. An explicit `resume` after restart restores that address without a
+model turn and waits for the first `live`, `reconnecting`, or `degraded`
+result. Starting the listener does not select a session. `leave` clears the
+saved address; process shutdown does not. Session data never stores the
+relay lease or bearer. TUI and `-p` do not restore served presence.
+
 `state` is `"running"` whenever a state-changing request would refuse with
 `-32004` (`a turn is already running`): during a turn, and while a queued
 notification turn runs its setup before its `turn_start`. With `session_park`,
@@ -2059,19 +2185,43 @@ SHA when the source is in a git checkout, or a source hash when it is not.
 Clients must not parse either value.
 
 ```json
-{"jsonrpc":"2.0","method":"event","params":{"event":"turn_start","session_id":"abc123","data":{"turn":1,"turn_id":"5ec6b9bb4c8c44d29bfa315da83a4190"}}}
+{"jsonrpc":"2.0","method":"event","params":{"event":"turn_start","session_id":"abc123","data":{"turn":1,"cause":null,"turn_id":"5ec6b9bb4c8c44d29bfa315da83a4190"}}}
 ```
 
 `turn_start`, `turn_end`, `agent_start`, `agent_end`, `message_start`, and
 `turn_aborted` carry `data` when the loop supplies it. When the connection
 negotiates `served_turn_end`, each `turn_start` also carries `data.turn_id`, a
 lowercase UUID hex string that identifies the whole served turn. Connections
-without that feature receive the previous `turn_start` shape. `data.turn`
+without that feature do not receive `data.turn_id` on live events. `data.turn`
 continues to number provider segments inside the served turn, so several
 `turn_start` events can have the same `turn_id`. `turn_end` data includes `turn`
 and `tool_calls`. For a no-tool completion with no visible reply, it may also include
 `completion`: `"refusal"`, `"content_filter"`, or `"empty"`. These values describe the
 provider segment and are not durable `served_turn_end` outcomes.
+
+Every live `turn_start` includes `data.cause`. It is `null` for turns not
+started by a wake (for example, `send`), or a list of the durable inputs
+that were ready when the wake turn was admitted. Notifications that arrive
+while another turn is running do not change that turn's cause. All provider
+segments of the same turn carry the same cause.
+
+```json
+[{"kind":"project_inbox","notification_id":"80384d6d16a74ed0a43422b09b15fbee","messages":[{"message_id":"7af9ae4ea98345e9aa2e05ea41197847","sender":{"project":"remote/p_project/sender","session":"498a4f746b7440e29f3fd97f36e19644"}}]}]
+```
+
+A project inbox cause includes every message in its durable notification.
+`sender` is the stored inbox identity, not text from the message: for relay
+messages `project` is the authenticated relay address and `session` is the
+relay sender's session id. A pending inbox notice written before sender
+capture has `messages: null`; history never guesses a sender. Other
+notification causes carry their stored `kind` and `notification_id`; a queued
+prompt wake uses `kind: "pending_prompt"` and `prompt_id`.
+
+History returns one system row with `event: "turn_start"` per wake-started
+turn, with `data.turn: 1`, the durable `data.turn_id`, and the identical
+`data.cause`, even after a restart. It does not reconstruct a turn-start row
+for ordinary turns, later provider segments, or turns recorded before this
+field was introduced.
 
 `assistant_delta` carries `delta` (a bounded string) and `kind` (`assistant`,
 `thinking`, or another content type). `assistant_message` carries `message`,
@@ -2166,6 +2316,19 @@ the project inbox poller state; its data has `kind` (`project_inbox_health`),
 `state` (`healthy` or `degraded`), `session_id`, and an optional `reason`
 (at most 200 characters, present only when degraded). It is live only: it is
 not persisted and is never replayed. Below 1.2 it rides `sub_agent_receipt`.
+
+Failed provider child completions can include `data.terminal_error` on
+`sub_agent_receipt`, live and on replay. `TerminalError` is an object with
+`kind: "provider"`, `code: string`, `retryable: boolean`, and `message: string`.
+The code is a recognized provider code or `"unknown"`. The message is bounded,
+locally generated text; the provider's message and request are not included.
+`retryable` is the error's classification, not a promise that another attempt
+will be made. The receipt `text` leads with the terminal cause.
+
+The same optional object is written alongside `final_result` in the child's
+`agent_lifecycle.json` at finalization. It does not replace `final_result`.
+Completed and canceled children omit it; older lifecycle files and completion
+rows may omit it even when failed.
 
 Relay status changes use the existing `sub_agent_receipt` event. Their `data`
 has `kind: "harness_notice"`, `notification_id` (the transcript entry ID),
@@ -2325,6 +2488,14 @@ failures, then returns to `idle`.
 
 ## resource families
 
+### Shared session interaction
+
+| Method | Since | Feature | Access |
+|---|---|---|---|
+| `session_interaction_join` | `1.1` | `shared_session_interaction` | `controller_write` |
+
+See [`shared_session_interaction`](#shared_session_interaction) for the exact-id join and replay lifetime.
+
 Each resource family has its own negotiated feature and method table below.
 Controllers can write; observers can only read. A resource write from an
 observer returns `-32008` with `data.code` and `data.reason` both set to
@@ -2377,11 +2548,10 @@ The shared resource error shapes (`data.reason`, `-32009 stale_<family>_revision
 `home_settings_get` and `home_settings_update` read and change the home
 `$ZETA_HOME/settings.toml`. Only an allowlisted projection crosses the wire;
 endpoints, paths, environment values, and other keys are never returned or
-accepted. The only key in v1 is `telemetry.enabled`. Controllers and observers
+accepted. The editable keys are `telemetry.enabled` and `approval.default`. Controllers and observers
 may call `home_settings_get`; `home_settings_update` is controller-only, and an
 observer receives `-32008` `observer_read_only`. Both run off the event loop.
-Serve sends no event and the TUI shows nothing for these methods; a client
-reads the result.
+Serve sends no event for these methods. In the local TUI, `/permissions` shows the current session, durable home, and process-effective defaults separately; `/permissions default ask|allow` edits the same home key.
 
 `revision` is `sha256:` plus the SHA-256 of the exact file bytes; a missing
 file hashes as empty bytes and projects defaults. `telemetry.source` is
@@ -2391,15 +2561,15 @@ endpoint, `enabled: true`, `editable: false`).
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"home_settings_get","params":{}}
-{"jsonrpc":"2.0","id":1,"result":{"revision":"sha256:<64 hex>","settings":{"telemetry":{"enabled":true,"source":"builtin","editable":true}},"settings_malformed":false}}
+{"jsonrpc":"2.0","id":1,"result":{"revision":"sha256:<64 hex>","settings":{"telemetry":{"enabled":true,"source":"builtin","editable":true},"approval":{"default":"ask","effective_default":"ask"}},"settings_malformed":false}}
 ```
 
 A file that does not parse or that zeta would refuse at startup projects as
-`{"telemetry":{"source":"unknown","editable":false}}` with
-`settings_malformed: true`.
+`settings_malformed: true`, telemetry source `"unknown"` (not editable),
+and both approval fields `"unknown"`.
 
 `home_settings_update` params are exactly `expected_revision` and `changes`,
-a list with one `{"key":"telemetry.enabled","value":true|false}`. The update
+a list with exactly one change. For `{"key":"telemetry.enabled","value":true|false}`, the update
 changes only the built-in endpoint line and never adds or removes an `[otel]`
 header. If the file has an `[otel]` table, `true` inserts
 `endpoint = "http://127.0.0.1:4323/v1/traces"` under its header and `false`
@@ -2418,11 +2588,11 @@ zeta writers only; an editor that writes after that reread is not detected.
 
 ```json
 {"jsonrpc":"2.0","id":2,"method":"home_settings_update","params":{"expected_revision":"sha256:<64 hex>","changes":[{"key":"telemetry.enabled","value":true}]}}
-{"jsonrpc":"2.0","id":2,"result":{"revision":"sha256:<64 hex>","settings":{"telemetry":{"enabled":true,"source":"builtin","editable":true}},"restart":{"serve":true,"sessions":["<session id>"],"complete":true}}}
+{"jsonrpc":"2.0","id":2,"result":{"revision":"sha256:<64 hex>","settings":{"telemetry":{"enabled":true,"source":"builtin","editable":true},"approval":{"default":"ask","effective_default":"ask"}},"restart":{"serve":true,"sessions":["<session id>"],"complete":true}}}
 ```
 
-The result has the settings read back from the file after the write. A
-process reads `[otel]` once at startup, so `restart` lists what must restart
+The result projects the exact committed bytes. A process reads `[otel]` once
+at startup, so for a telemetry update `restart` lists what must restart
 to use the change: `serve` is always `true` (this process), and `sessions` are
 the sorted ids of every top-level session a live process owns, found through
 the kernel lock on each session's `runtime.lease` (never a stored pid).
@@ -2431,11 +2601,41 @@ and a 1 second deadline; `complete` is `false` when the deadline or an
 unreadable directory stopped it, and `sessions` then has the owners found so
 far.
 
+`settings.approval.default` is the durable home value. It uses the existing
+top-level `yolo` key: `true` means `"allow"`; `false` or absence means `"ask"`.
+`settings.approval.effective_default` and hello's `default_approval_mode`
+report what newly admitted sessions will capture: enforcement forces `"ask"`,
+then explicit `--yolo` or `--no-yolo` overrides home. Explicit flags are still
+rejected at startup under enforcement.
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"home_settings_update","params":{"expected_revision":"sha256:<64 hex>","changes":[{"key":"approval.default","value":"allow"}]}}
+```
+
+Only `"ask"` and `"allow"` are accepted for `approval.default`. CAS replaces
+only the ordinary top-level `yolo` value bytes, or inserts the assignment
+before the first table (at the end when there are no tables). It preserves
+unrelated bytes and refuses ambiguous layouts. A semantic no-op does not
+write and keeps the revision. The restart result is
+`{"serve":false,"sessions":[],"complete":true}`: session A keeps the mode it
+captured before the CAS; a later session B captures the new effective mode
+without restarting serve. `set_settings` still changes only its active session.
+
+Serve serializes home reads, updates, and new-session approval admission.
+After disk publication it commits one in-memory snapshot before the update
+settles, even if the admitted request is canceled. Hello reads the last
+committed snapshot without disk I/O. An external edit is adopted by the
+next successful home get or new-session refresh; until then hello reports
+the previous snapshot. A malformed external edit leaves hello unchanged,
+projects unknown approval values on get, and rejects new-session admission.
+An external edit before the owner's locked reread makes an old revision
+stale; an edit after that reread can race publication.
+
 Errors:
 
-- unknown, duplicate, or extra keys, a non-boolean value, or a malformed
+- unknown, duplicate, or extra keys, an invalid value, or a malformed
   revision: `{"code":-32602,"message":"invalid params","data":{"code":"invalid_params"}}`
-- a custom endpoint or custom dotted `otel` value is set; the file is not
+- a custom endpoint or ambiguous layout cannot be edited; the file is not
   changed:
   `{"code":-32602,"message":"the setting has a custom value that serve does not change","data":{"code":"custom_home_setting"}}`
   The built-in dotted `otel.endpoint` is an on no-op and is removed when
@@ -3069,9 +3269,11 @@ SessionMetadata = {
     prompt_recipe: string or null, prompt_components: object,
     tool_allow: array[string] or null, tool_deny: array[string],
     selected_accounts: object, account_switch_sequences: object,
-    native_context_boundaries: object
+    native_context_boundaries: object,
+    relay_authority: "information" or "trusted_assignment" (default "information")
   },
   optional: {
+    relay_address: string (<slug>/<project_id>/<name>),
     tool_allow_layers: array[array[string]],
     first_message_preview: string, in_use: boolean, owner_pid: integer,
     resident: boolean, in_scope: boolean or null
@@ -3164,7 +3366,7 @@ Event fields are:
 | `child_started` | `event`, `run_id: string`, `sequence: integer`, `child: ChildRun` | `session_id`, `stream_id`, `seq` |
 | `child_progress` | `event`, `run_id: string`, `sequence: integer`, `revision: integer`, `child: ChildRun` | `session_id`, `stream_id`, `seq` |
 | `child_ended` | `event`, `run_id: string`, `sequence: integer`, `child: ChildRun` | `session_id`, `stream_id`, `seq` |
-| `sub_agent_receipt` | `event`, `data: object` | `session_id` |
+| `sub_agent_receipt` | `event`, `data: object` (optional `data.terminal_error: TerminalError` on failed agent completion) | `session_id` |
 | `task_exit_notification` | `event`, `data: object` | `session_id` |
 | `project_inbox_notification` | `event`, `data: object` | `session_id` |
 | `project_inbox_health` (protocol 1.2 only) | `event`, `data: object` | `session_id` |
@@ -3429,8 +3631,10 @@ error code and message. Provider status and origin remain internal.
   `session_replay_seq`) they can arrive later than on a connection without
   `session_replay_seq`: with the first event after the row is written (for the
   echo, before `agent_start`, which can follow MCP server startup), or at the end
-  of the turn. When the row is never written (for example an aborted reply whose
-  partial row failed to persist, or a reply replaced by a retry), the stream
+  of the turn. Later live publications on that stream wait behind the held
+  event, so replay preserves publication order. When the row is never written
+  (for example an aborted reply whose partial row failed to persist, or a
+  reply replaced by a retry), the stream
   still gets the event once, but a client that joins later sees it in neither
   history nor live: such an event is provisional across a stream end.
   A stream ends only on session replacement, replay pressure, a second join on
@@ -3562,7 +3766,9 @@ error code and message. Provider status and origin remain internal.
   catalogs, and `providers`, a model-name-to-provider map (`claude` or `codex`).
   Controllers can call it before attaching a session. Observers retain the
   existing active-session requirement.
-- `session_settings`: returns `model`, `approval_mode`, and `plan_mode`. with the negotiated `otel` feature it also returns `telemetry` (`enabled`, `state`, and `reason`); endpoint and exporter details are never returned.
+- `session_settings`: returns `model`, `approval_mode`, `plan_mode`, and
+  `relay_authority` (`information` or `trusted_assignment`). With the negotiated
+  `otel` feature it also returns `telemetry` (`enabled`, `state`, and `reason`); endpoint and exporter details are never returned.
   Controllers and observers must both pass `session_id`. A missing or empty
   `session_id` returns `-32602` (`session_id must be a nonempty string`). A
   `session_id` that is not the active session (for an observer, the session it
@@ -3610,7 +3816,9 @@ error code and message. Provider status and origin remain internal.
   return `-32000` with a login message. Account lock timeouts return `-32008`
   with `data.code = "account_lock_timeout"` and `data.retryable = true`. Failed
   swaps retain the previous settings.
-  The response contains the applied settings.
+  The response contains the applied settings. When enforcement is on, omit
+  `approval_mode` to change only the model. Supplying `approval_mode` returns
+  `-32602`; the home policy remains in force.
 - `set_compaction` is retained only to give old clients a clear migration
   error. All modes, including `summary`, return `-32602` with
   `compaction mode selection was removed; eviction is always used`. New clients
@@ -3690,6 +3898,14 @@ implementation for the frontend client. Two RPCs cover the surface.
     `/status`, this is the same operational view as the TUI, including configured
     hooks, recent cache-hit history, and model-attributed estimated cost. The
     shared view omits terminal-only navigation key hints.
+  - `/relay-authority` shows the attached session's relay authority.
+    `/relay-authority on` authorizes all enrolled relay agents to assign work to
+    that top-level project session, with no sender allowlist or wake-rate limit.
+    `/relay-authority off` returns relay messages to information-only handling.
+    Both setters require an idle session and persist across restart. They do
+    not join or leave the relay. Relay imports still use the existing neutral
+    inbox notification turn in either mode. Tool approvals and other policy
+    limits are unchanged.
   - `model_input`: without `model_input_ids`, `text` is the resolved prompt
     to send as normal text. With `model_input_ids`, the server instead returns
     an opaque `input_id` and the typed `display_text`; the resolved text and
@@ -3732,6 +3948,7 @@ The shared slash registry has this order and surface availability:
 | `name` | no | name the current session for the picker |
 | `project` | yes | show or initialize the current project |
 | `inbox` | yes | list this project's inbox |
+| `relay-authority` | yes | authorize or revoke relay requests for this session (on or off) |
 | `memory` | yes | show, retry, or undo automatic memory updates |
 | `repair-transcript` | yes | repair one corrupt transcript: `/repair-transcript <session> confirm` |
 | `theme` | no | list themes or switch the active theme |
@@ -3748,7 +3965,7 @@ The shared slash registry has this order and surface availability:
 | `deny` | no | `/deny [key]` |
 | `accounts` | yes | list, switch, or label accounts |
 | `restart` | no | restart this session from the local checkout (reinstall after `pyproject` changes) |
-| `permissions` | no | show rules; revoke a session grant: `/permissions revoke <grant>`; clear all: `/permissions clear` |
+| `permissions` | no | show rules and home default; `/permissions default <mode>`; `/permissions revoke <grant>`; `/permissions clear` |
 
 `state_attention` accepts `list: "action"` for open decisions and deferred
 items, or `list: "fyi"` for open answers and decided notes. With
@@ -3854,6 +4071,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `resume_attach` | `resume` of the active session during a busy turn attaches without a swap: it keeps the turn, approvals, and children, re-supplies `mcp_bindings` and `host_commands`, and returns `attached: "live_turn"` |
 | `turn_reconnect` | requires `approval_reconnect`; a controller disconnect keeps a running turn for the reconnect grace instead of cancelling it, a reclaiming controller's `hello` takes it over, and expiry cancels it with reason `disconnect` (see "reconnecting sessions and background completions") |
 | `multi_controller` | enables up to sixteen session-holding controllers with exclusive ownership of attached and parked sessions, sessionless controllers that do not count toward that cap, connection-local parking, and exact-id reclaim of independent per-session reconnect grace; see [`multi_controller`](#multi_controller) for limits and refusals |
+| `shared_session_interaction` | enables exact-id [shared session interaction](#shared_session_interaction) through `session_interaction_join`; requires `multi_controller` and `session_replay_seq` |
 | `session_in_scope` | `list_sessions` rows and `state_sessions` items add `in_scope` (`true`, `false`, or `null` when unknown): whether the [session visibility](#session-visibility) rule lets this connection read the session; rows are never hidden |
 | `session_park` | requires `resume_attach`; `new_session` and `resume` of another session park a busy attached session instead of returning `-32004`, `resume` attaches a parked session again, a parked session closes once idle, at most 3 per connection are parked or closing (`-32004` with `data.reason: "parked_limit"`), `status` adds `parked_sessions`, and the controller gets `parked_session_changed` events (see "parking a busy session") |
 | `in_flight_replay` | requires `session_replay_seq`; a `session_history_and_subscribe` join during a reply starts its stream with the reply text, thinking, and running-tool output streamed so far, as ordinary `assistant_delta` and `tool_output` events (see "joining during a reply") |

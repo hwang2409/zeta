@@ -170,6 +170,7 @@ _NOTIFICATION_EVENTS = (
     EventDescriptor.CHILD_QUESTION_WITHDRAWN,
 )
 _VARIANTS: dict[EventDescriptor, Classifier] = {
+    EventDescriptor.TURN_START: lambda fields, facts, owner: "durable" if facts.seq is not None else "",
     EventDescriptor.USER_MESSAGE: _user_message,
     EventDescriptor.TOOL_END: _tool_end,
     EventDescriptor.APPROVAL_REQUEST: _approval_request,
@@ -188,7 +189,6 @@ NOT_PUBLISHED = frozenset(
 )
 _LIVE_KINDS = (
     EventDescriptor.AGENT_START,
-    EventDescriptor.TURN_START,
     EventDescriptor.COMPACTION_START,
     EventDescriptor.COMPACTION_END,
     EventDescriptor.MESSAGE_START,
@@ -217,6 +217,8 @@ _LIVE_KINDS = (
 
 ROUTES: dict[tuple[EventDescriptor, str], Source] = {
     **{(event, ""): LIVE for event in _LIVE_KINDS},
+    (EventDescriptor.TURN_START, ""): LIVE,
+    (EventDescriptor.TURN_START, "durable"): CARRIED,
     (EventDescriptor.USER_MESSAGE, "committed"): CARRIED,
     (EventDescriptor.USER_MESSAGE, "delivered"): lambda fields, facts: DeliveredMessage(
         str(facts.delivery_id)
@@ -294,6 +296,10 @@ def route(
         return ROUTES[(event, variant_name)]
     except KeyError:
         raise UnroutedEvent(f"{event}/{variant_name or '-'}") from None
+
+
+def always_live(event: EventDescriptor) -> bool:
+    return event not in _VARIANTS and ROUTES.get((event, "")) is LIVE
 
 
 def covers(

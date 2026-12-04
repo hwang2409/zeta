@@ -26,7 +26,7 @@ from ...protocol.types import (
     is_passive_harness_message,
 )
 from ...storage_format import reject_unknown_keys
-from ._async_writes import _AppendTurnEndCommand
+from ._async_writes import _AppendTurnEndCommand, _AppendWakeStartCommand
 from ._client_delivery import CLIENT_DELIVERY_METADATA
 
 if TYPE_CHECKING:
@@ -48,6 +48,7 @@ _TURN_END_TEXT = {
     "error": "turn ended with an error",
     "disconnect": "turn ended when the controller disconnected",
 }
+WAKE_START = "wake_start"
 
 
 def starts_next_group(entry_type: str, data: Mapping[str, object]) -> bool:
@@ -63,7 +64,7 @@ def starts_next_group(entry_type: str, data: Mapping[str, object]) -> bool:
             return metadata.get("zeta.notice_visible") is True
         return True
     return entry_type == "notification" or (
-        entry_type == "warning" and data.get("kind") == "transcript_recovery"
+        entry_type == "warning" and data.get("kind") in ("transcript_recovery", WAKE_START)
     )
 
 
@@ -226,17 +227,34 @@ def validate_turn_end_data(data: Mapping[str, object]) -> None:
         raise ValueError("invalid turn end")
 
 
+def wake_turn_start_data(entry: ConversationEntry) -> dict[str, Any] | None:
+    if entry.type == "warning" and entry.data.get("kind") == WAKE_START:
+        return {"turn": 1, "cause": entry.data["cause"], "turn_id": entry.id}
+    return None
+
+
 class TurnHistoryMixin:
+    async def append_wake_start_async(
+        self: ConversationStore, cause: list[dict[str, Any]],
+    ) -> ConversationEntry:
+        # A warning row is transcript-only; it does not add a model message.
+        return await self._commit_storage_command(_AppendWakeStartCommand(
+            data={"kind": WAKE_START, "message": "turn started by a wake", "cause": cause},
+        ))
+
     def last_turn_end(self: ConversationStore) -> ConversationEntry | None:
         entry = self._delivery_fold.last_turn_end
         return self._snapshot_entry(entry) if entry is not None else None
 
     async def append_turn_end_async(
-        self: ConversationStore, turn_id: str, reason: TurnEndReason
+        self: ConversationStore, turn_id: str, reason: TurnEndReason,
+        *, inbox_message_ids: tuple[str, ...] = (),
     ) -> None:
         data = {"turn_id": turn_id, "reason": reason}
         validate_turn_end_data(data)
-        await self._commit_storage_command(_AppendTurnEndCommand(data=data))
+        await self._commit_storage_command(_AppendTurnEndCommand(
+            data=data, inbox_message_ids=inbox_message_ids if reason == "completed" else (),
+        ))
 
 
 class RecentRowsMixin:

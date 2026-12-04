@@ -323,6 +323,12 @@ def _agent_status_row(
             fields.append(value)
     row = " · ".join(fields)
     reason = child.get("reason")
+    terminal_error = child.get("terminal_error")
+    if terminal_error is not None:
+        from ...protocol.terminal_error import read_terminal_error
+
+        if (error := read_terminal_error(terminal_error)) is not None:
+            reason = error["message"]
     if child.get("suspension_reason") == "provider_unavailable":
         reason = _provider_retry_text(child)
     if isinstance(reason, str) and reason:

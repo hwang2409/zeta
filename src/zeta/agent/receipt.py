@@ -14,7 +14,9 @@ from markdown_it import MarkdownIt
 from ..core.agent_progress import publish_child_ended
 from ..core.checkpoints import ConversationEntry
 from ..protocol import _fast_json
+from ..protocol.terminal_error import provider_terminal_error
 from ..protocol.types import (
+    ErrorInfo,
     Message,
     MessageRole,
     StructuredToolResult,
@@ -146,23 +148,34 @@ _SUFFIX_RE = re.compile(
 )
 
 
-def recoverable_error_result(
+def child_failure_result(
     terminal_result: Callable[..., dict[str, object]],
+    clean_no_output: Callable[[str], dict[str, object]],
     failure_message: str,
-    code: str,
-    message: str,
+    error: ErrorInfo | None,
+    *,
+    pending_edge: bool,
 ) -> dict[str, object]:
-    """Keep the child running after an error it can recover from."""
-    result = terminal_result(
-        state="idle",
-        text=f"agent error: {failure_message}",
-        error=False,
-        status="running",
-    )
-    structured = result.get("structuredContent")
-    if isinstance(structured, dict):
-        structured["recoverable_error"] = {"code": code, "message": message}
-    return result
+    """Assemble a receipt for recoverable, empty, or terminal child failures."""
+    text = f"agent error: {failure_message}"
+    if error is not None:
+        if error.code in {"account_lock_timeout", "no_progress_loop"} or (
+            error.code == "pre_dispatch_timeout" and pending_edge
+        ):
+            result = terminal_result(state="idle", text=text, error=False, status="running")
+            structured = result.get("structuredContent")
+            if isinstance(structured, dict):
+                structured["recoverable_error"] = {"code": error.code, "message": error.message}
+            return result
+        if error.code == "empty_turn":
+            return clean_no_output(text)
+        if error.provider_error and not error.local_connection_failure:
+            terminal_error = provider_terminal_error(error.code, retryable=error.retryable)
+            return terminal_result(
+                state="failed", text=f"agent error: {terminal_error['message']}",
+                terminal_error=terminal_error,
+            )
+    return terminal_result(state="failed", text=text)
 
 
 _MARKDOWN_PARSER = MarkdownIt("commonmark").enable("table")
@@ -469,6 +482,7 @@ def _compact_structured_content(
     # descriptive fields. Values that are themselves oversized are skipped.
     compact: dict[str, Any] = {}
     for key in (
+        "terminal_error",
         "child_instance_id",
         "report_status",
         "summary",

@@ -308,6 +308,11 @@ class ProjectRegistry(
         return registry
 
     @property
+    def writer_root(self) -> Path:
+        """Identify the writer root by its canonical home without following the root itself."""
+        return self._storage_lease.home / self.root.name
+
+    @property
     def observed_storage_epoch(self) -> int:
         """The stored-format epoch observed when this registry opened its lease."""
         if self._read_epoch is not None:

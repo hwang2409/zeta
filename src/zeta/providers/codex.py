@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import re
 import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -59,6 +58,7 @@ from .transport import (
     build_response_error,
     cleanup_transport,
     close_transport_resources,
+    http_error_detail,
     is_control_exception,
     request_error,
     retry_after_seconds,
@@ -380,8 +380,11 @@ class CodexBackend(CompletionBackend):
             if (
                 primary_exception is not None
                 and self.diagnostics_path is not None
-                and getattr(primary_exception, "code", None)
-                in {"server_error", "invalid_request_error"}
+                and (
+                    isinstance(primary_exception, CodexStreamError)
+                    or getattr(primary_exception, "code", None)
+                    in {"server_error", "invalid_request_error"}
+                )
             ):
                 primary_exception.stream_diagnostic = (
                     self.diagnostics_path,
@@ -440,18 +443,13 @@ def _http_error(
         if limit is not None:
             error.subscription_limit = limit
     if status_code == 400:
-        try:
-            payload = json.loads(body)
-        except (json.JSONDecodeError, TypeError):
-            payload = None
-        if isinstance(payload, Mapping):
-            detail = payload.get("error")
-            if (
-                isinstance(detail, Mapping)
-                and detail.get("code") == "context_length_exceeded"
-            ):
-                error.code = "context_length_exceeded"
-                error.provider_prompt_tokens = _provider_prompt_tokens(detail)
+        error_detail = http_error_detail(body)
+        if (
+            error_detail is not None
+            and error_detail.get("code") == "context_length_exceeded"
+        ):
+            error.code = "context_length_exceeded"
+            error.provider_prompt_tokens = _provider_prompt_tokens(error_detail)
     return error
 
 
@@ -995,7 +993,6 @@ def _finish_block(
             "thinking_raw",
         }:
             _reconcile_completed_text(block, complete_text, reassembly)
-            _rebuild_item_text(item, blocks)
         complete_args = payload.get("arguments")
         if type(complete_args) is str and block.kind == "tool_call":
             streamed_args = item.joined_arguments()
@@ -1028,21 +1025,6 @@ def _reconcile_completed_text(
     if streamed:
         reassembly.reconcile(complete_text, streamed)
     block.set_text(complete_text)
-
-
-def _rebuild_item_text(
-    item: _ItemState, blocks: Mapping[BlockKey, _BlockState]
-) -> None:
-    def joined(kind: str) -> str:
-        return "".join(
-            blocks[key].joined_text() for key in sorted(item.blocks) if key[1] == kind
-        )
-
-    if item.kind == "message":
-        item.text = joined("message")
-    elif item.kind == "reasoning":
-        item.summary_text = joined("thinking")
-        item.raw_text = joined("thinking_raw")
 
 
 def _require_tool_match(actual: Any, streamed: Any, error: str) -> None:
@@ -1225,7 +1207,6 @@ def _finish_reasoning_summary_part(
         raise CodexStreamError("Codex reasoning summary text is invalid")
     if isinstance(complete_text, str):
         _reconcile_completed_text(block, complete_text, reassembly)
-        _rebuild_item_text(item, blocks)
     block.state = "stopped"
 
 
@@ -1279,7 +1260,9 @@ def _merge_completed_item(
                 raise CodexStreamError("Codex completed reasoning summary is invalid")
             completed_summary.append(part["text"])
         streamed_summary = [
-            blocks[key].joined_text() for key in sorted(item.blocks) if key[1] == "thinking"
+            blocks[key].joined_text()
+            for key in sorted(item.blocks)
+            if key[1] == "thinking"
         ]
         reassembly.reconcile(completed_summary, streamed_summary)
         item.summary_text = "".join(completed_summary)
@@ -1300,7 +1283,9 @@ def _merge_completed_item(
                     )
                 completed_raw.append(part["text"])
         streamed_raw = [
-            blocks[key].joined_text() for key in sorted(item.blocks) if key[1] == "thinking_raw"
+            blocks[key].joined_text()
+            for key in sorted(item.blocks)
+            if key[1] == "thinking_raw"
         ]
         reassembly.reconcile(completed_raw, streamed_raw)
         item.raw_text = "".join(completed_raw)

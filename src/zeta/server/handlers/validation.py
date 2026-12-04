@@ -27,6 +27,16 @@ def required_string(params: dict[str, Any], name: str) -> str:
     return value
 
 
+def approval_mode(runtime: ServerRuntime, params: dict[str, Any], *, required: bool = False) -> str | None:
+    if runtime.enforce_approvals:
+        if "approval_mode" in params:
+            raise ProtocolError(
+                ErrorDescriptor.INVALID_PARAMS, "approval_mode is fixed by enforce_approvals"
+            )
+        return runtime.policy.default.value if required else None
+    return (required_string if required else optional_string)(params, "approval_mode")
+
+
 def integer(
     params: dict[str, Any], name: str, default: int | None, *, minimum: int
 ) -> int | None:

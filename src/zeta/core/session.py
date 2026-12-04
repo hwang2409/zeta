@@ -881,6 +881,22 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         )
         self._copy_metadata(metadata, current)
 
+    def set_relay_address(self, metadata: SessionMetadata, address: str | None) -> None:
+        def update(item: SessionMetadata) -> SessionMetadata:
+            item.relay_address = address
+            return item
+
+        current = self._mutate(metadata.session_id, update, execution_lease=metadata._execution_lease)
+        self._copy_metadata(metadata, current)
+
+    def set_relay_authority(self, metadata: SessionMetadata, authority: str) -> None:
+        def update(item: SessionMetadata) -> SessionMetadata:
+            item.relay_authority = authority
+            return item
+
+        current = self._mutate(metadata.session_id, update, execution_lease=metadata._execution_lease)
+        self._copy_metadata(metadata, current)
+
     def refresh_recency(
         self,
         session_id: str,
@@ -1250,7 +1266,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         SessionMetadata.from_dict(
             value, path=self.sessions_dir / metadata.session_id / "meta.json"
         )
-        delete = () if "tool_allow_layers" in value else ("tool_allow_layers",)
+        delete = tuple(field for field in ("tool_allow_layers", "relay_address") if field not in value)
         self._storage_lease.publish_json(
             directory_fd,
             "meta.json",

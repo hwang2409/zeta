@@ -6736,6 +6736,7 @@ async def test_settings_apply_to_active_session_and_resume(tmp_path):
             "model": "gpt-5.6-luna",
             "approval_mode": "ask",
             "plan_mode": False,
+            "relay_authority": "information",
         }
         for model, mode in (("invalid", "ask"), ("gpt-5.6-luna", "invalid")):
             assert (await rpc("set_settings", model=model, approval_mode=mode))[
@@ -6786,6 +6787,7 @@ async def test_settings_apply_to_active_session_and_resume(tmp_path):
         assert (await rpc("session_settings"))["result"] == {
             **settings,
             "plan_mode": False,
+            "relay_authority": "information",
         }
         assert not (tmp_path / "settings.json").exists()
     finally:
@@ -6986,7 +6988,7 @@ async def test_serve_model_transition_recomputes_every_budget_and_admission(
             text="done",
         )
         flow = await runtime.loop._ensure_step_delivery()
-        prepared = await flow.prepare_request("after_tools", [], None)
+        prepared = await flow.prepare_request("after_tools", [])
         assert prepared.notification_ids
     finally:
         await close_serve(server, writer)
@@ -13012,8 +13014,8 @@ async def test_8k_steering_alone_over_budget_keeps_main_requeue_serve(
             {"text": oversized, "delivery_id": "oversized-steering"},
         )
         captured = server.controllers.attached().runtime.loop.store.pending_client_steering()
-        assert captured is not None
-        steering_tokens = assembler.estimate_messages(captured.messages)
+        assert captured
+        steering_tokens = assembler.estimate_messages(captured)
         assert server.controllers.attached().runtime.loop.step_delivery is not None
         await server.controllers.attached().runtime.loop.step_delivery.produce(
             pending_delivery_module.PromptInput(

@@ -12,7 +12,8 @@ import httpx
 
 from zeta.protocol._fast_json import dumps_bytes, loads
 
-from .credential import BEARER, ID, SLUG, Credential, validate_origin
+from .address import valid_address
+from .credential import BEARER, ID, Credential, validate_origin
 
 KINDS = frozenset({"bug_report", "change_request", "question", "info", "reply"})
 _MAX_CURSOR = 2**63 - 1
@@ -20,8 +21,6 @@ _MAX_REQUEST = 70 * 1024
 # Even ASCII-escaped JSON control characters expand by at most six bytes each.
 _MAX_LINE = 6 * _MAX_REQUEST
 _LINE_END = re.compile(rb"\r\n?|\n")
-_PROJECT = re.compile(r"(?!\.{1,2}$)[a-zA-Z0-9_.-]{1,128}")
-_NAME = re.compile(r"[a-zA-Z0-9_-]{1,32}")
 _TIMESTAMP_RE = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z")
 _CURSOR_RE = re.compile(rb"[0-9]{1,19}")
 _CODES = frozenset({
@@ -115,15 +114,8 @@ def _matched(row: dict, name: str, pattern: re.Pattern[str]) -> str:
 
 def _address(row: dict, name: str) -> str:
     value = row.get(name)
-    if isinstance(value, str):
-        parts = value.split("/")
-        if (
-            len(parts) == 3
-            and SLUG.fullmatch(parts[0])
-            and _PROJECT.fullmatch(parts[1])
-            and _NAME.fullmatch(parts[2])
-        ):
-            return value
+    if isinstance(value, str) and valid_address(value):
+        return value
     raise RelayProtocolError(f"invalid relay {name} address")
 
 

@@ -252,11 +252,11 @@ class DispatchProgress:
         """Return "dispatch", or stop with a typed error and keep the input pending."""
 
         mark = (
-            store.active_branch_head_sequence(),
+            store.dispatch_progress_sequence(),
             prepared.prompt_id,
             prepared.notification_ids,
         )
-        if retry or prepared.steering is not None or mark != self._mark:
+        if retry or prepared.has_steering or mark != self._mark:
             self._mark = mark
             self._repeats = 0
             return "dispatch"

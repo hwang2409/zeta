@@ -89,6 +89,8 @@ def run_headless(args: argparse.Namespace, prompt: str) -> int:
             if policy is not None and policy.default is not ApprovalDecision.ALLOW:
                 # Headless has no UI to answer ASK prompts.
                 policy.default = ApprovalDecision.DENY
+                if loop.tool_registry.enforce_approvals:
+                    policy.always_deny |= policy.always_ask
                 policy.always_ask = frozenset()
 
             # Detach the TUI sinks the create_app path wired up; without a running

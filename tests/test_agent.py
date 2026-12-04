@@ -142,7 +142,7 @@ async def test_observed_completion_does_not_leave_a_producer_task(
             Message(MessageRole.USER, [TextContent("steer")]), MessageOrigin.USER
         )
     )
-    steering = store.pending_client_steering()
+    steering = store.claim_client_steering()
     assert steering is not None
     completion_closed = asyncio.Event()
 
@@ -154,7 +154,7 @@ async def test_observed_completion_does_not_leave_a_producer_task(
             completion_closed.set()
 
     before = set(asyncio.all_tasks())
-    stream = observed_completion(completion(), store, steering)
+    stream = observed_completion(completion(), lambda: store.deliver_client_steering(steering))
     event = await await_or_fail(anext(stream), what="first observed completion event")
     if close:
         await await_or_fail(stream.aclose(), what="observed completion close")
@@ -4597,7 +4597,7 @@ class CancelledBeforeAnswerBackend(CompletionBackend):
         self.calls += 1
         self.started.set()
         if self.calls <= self.cancelled_calls:
-            await await_or_fail(asyncio.Event().wait(), what="caller cancels the call")
+            await asyncio.wait_for(asyncio.Event().wait(), timeout=10)
         yield StreamEvent(StreamEventType.MESSAGE_START)
         yield StreamEvent(
             StreamEventType.MESSAGE_END,
@@ -11088,7 +11088,7 @@ async def test_consume_run_after_finish_gate_terminal(
         else:
             # A delivered turn (only expected on a bug): consume what was staged
             # and ack it as a real turn does, so the loop still terminates.
-            prepared = await flow.prepare_request("terminal_fallback", [], None)
+            prepared = await flow.prepare_request("terminal_fallback", [])
             if prepared.has_active_delivery:
                 await flow.acknowledge_active()
         own_text = _OWN_CHILD_REPORT if kind == "child_completion" else "done"
@@ -11557,11 +11557,11 @@ async def test_two_agent_sends_before_step_deliver_fifo_on_consecutive_requests(
             pending_delivery_module.PromptInput(text, MessageOrigin.AGENT_SEND, None)
         )
 
-    first = await flow.prepare_request("terminal_fallback", [], None)
+    first = await flow.prepare_request("terminal_fallback", [])
     assert first.messages[-1].content == [TextContent("first")]
     assert flow.has_prompt_edge
     await flow.acknowledge_active()
-    second = await flow.prepare_request("terminal_fallback", [], None)
+    second = await flow.prepare_request("terminal_fallback", [])
     assert second.messages[-1].content == [TextContent("second")]
     await flow.acknowledge_active()
 
@@ -11577,7 +11577,7 @@ async def test_agent_send_racing_wake_clear_remains_armed(
     for producer_first in (True, False):
         store = ConversationStore(tmp_path / str(producer_first))
         flow = pending_delivery_module.StepDeliveryFlow(store)
-        await flow.prepare_request("terminal_fallback", [], None)
+        await flow.prepare_request("terminal_fallback", [])
         entered = threading.Event()
         release = threading.Event()
 
@@ -11609,10 +11609,10 @@ async def test_agent_send_racing_wake_clear_remains_armed(
                 )
             )
             release.set()
-            prepared = await flow.prepare_request("terminal_fallback", [], None)
+            prepared = await flow.prepare_request("terminal_fallback", [])
         else:
             prepare = asyncio.create_task(
-                flow.prepare_request("terminal_fallback", [], None)
+                flow.prepare_request("terminal_fallback", [])
             )
             assert await asyncio.to_thread(entered.wait, 2)
             produce = asyncio.create_task(
@@ -11624,10 +11624,10 @@ async def test_agent_send_racing_wake_clear_remains_armed(
             )
             release.set()
             prepared = await asyncio.wait_for(prepare, timeout=2)
-            await produce
+            await await_or_fail(produce, what="racing prompt production")
         if prepared.prompt_id is None:
             assert flow.has_prompt_edge
-            prepared = await flow.prepare_request("terminal_fallback", [], None)
+            prepared = await await_or_fail(flow.prepare_request("terminal_fallback", []), what="racing prompt preparation")
         assert prepared.messages[-1].content == [TextContent("racing")]
         await flow.acknowledge_active()
         assert await asyncio.to_thread(store.pending_prompts) == []
@@ -11739,7 +11739,7 @@ async def test_step_delivery_never_reads_log_on_loop_after_foreign_change(
         dedupe_key="task-1",
     )
     await flow.produce(notification)
-    prepared = await flow.prepare_request("terminal_fallback", [], None)
+    prepared = await flow.prepare_request("terminal_fallback", [])
     assert prepared.prompt_id is not None
     assert prepared.notification_ids
     await flow.acknowledge_active()
@@ -11835,13 +11835,13 @@ async def test_step_delivery_send_copies_bounded_snapshots_over_50k_rows(
         ConversationStore, "_snapshot_entry", staticmethod(count_snapshot_calls)
     )
     flow = pending_delivery_module.StepDeliveryFlow(store)
-    await flow.prepare_request("terminal_fallback", [], None)
+    await flow.prepare_request("terminal_fallback", [])
 
     first = await flow.produce(
         pending_delivery_module.PromptInput("first", MessageOrigin.AGENT_SEND, None)
     )
     await flow.produce(_task_exit_input("large-store"))
-    staged = await flow.prepare_request("terminal_fallback", [], None)
+    staged = await flow.prepare_request("terminal_fallback", [])
     assert staged.prompt_id == first.entries[0].id
     await flow.acknowledge_active()
     await flow.produce(
@@ -11866,7 +11866,7 @@ async def test_step_delivery_indexes_remain_pending_only_after_acknowledgements(
             )
         )
         await flow.produce(_task_exit_input(f"task-{index}"))
-        await flow.prepare_request("terminal_fallback", [], None)
+        await flow.prepare_request("terminal_fallback", [])
         await flow.acknowledge_active()
         assert len(store.delivery_fold.active_notifications) == 0
         assert len(store.delivery_fold.active_prompts) == 0
@@ -11888,7 +11888,7 @@ async def test_step_delivery_indexes_remain_pending_only_after_acknowledgements(
     monkeypatch.setattr(reopened, "_snapshot_entry", count_snapshot_calls)
     flow = pending_delivery_module.StepDeliveryFlow(reopened)
     for _ in range(25):
-        await flow.prepare_request("terminal_fallback", [], None)
+        await flow.prepare_request("terminal_fallback", [])
     assert snapshot_calls == 0
     await asyncio.to_thread(reopened.close)
 
@@ -11900,17 +11900,17 @@ async def test_provider_retry_preserves_next_prompt_wake(tmp_path: Path) -> None
     await flow.produce(
         pending_delivery_module.PromptInput("first", MessageOrigin.AGENT_SEND, None)
     )
-    first = await flow.prepare_request("terminal_fallback", [], None)
+    first = await flow.prepare_request("terminal_fallback", [])
     await flow.produce(
         pending_delivery_module.PromptInput("second", MessageOrigin.AGENT_SEND, None)
     )
 
-    retry = await flow.prepare_request("retry", [], None)
+    retry = await flow.prepare_request("retry", [])
     assert retry.prompt_id == first.prompt_id
     assert retry.messages[-1].content == [TextContent("first")]
     assert flow.has_prompt_edge
     await flow.acknowledge_active()
-    following = await flow.prepare_request("terminal_fallback", [], None)
+    following = await flow.prepare_request("terminal_fallback", [])
     assert following.prompt_id != first.prompt_id
     assert following.messages[-1].content == [TextContent("second")]
     await flow.acknowledge_active()
@@ -12290,7 +12290,7 @@ async def test_accepted_delivery_publishes_exact_staged_ids_before_acknowledgeme
         pending_delivery_module.PromptInput("follow up", MessageOrigin.AGENT_SEND, None)
     )
     notification = await flow.produce(_task_exit_input("task-atomic"))
-    prepared = await flow.prepare_request("terminal_fallback", [], None)
+    prepared = await flow.prepare_request("terminal_fallback", [])
     assert prepared.prompt_id == prompt.entries[0].id
     assert prepared.notification_ids == (notification.entries[0].id,)
     publication_checked = False
@@ -12329,7 +12329,7 @@ async def test_cancel_after_notification_ack_commit_keeps_completion_visible(
     store = ConversationStore(tmp_path)
     flow = pending_delivery_module.StepDeliveryFlow(store)
     notification = await flow.produce(_task_exit_input("task-cancel-publication"))
-    await flow.prepare_request("terminal_fallback", [], None)
+    await flow.prepare_request("terminal_fallback", [])
     original_durable_write = type(store)._run_committed_mutation
     ack_committed = threading.Event()
     release_ack = threading.Event()
@@ -12382,7 +12382,7 @@ async def test_cancel_after_notification_publication_retries_model_delivery_once
     store = ConversationStore(tmp_path)
     flow = pending_delivery_module.StepDeliveryFlow(store)
     notification = await flow.produce(_task_exit_input("task-cancel-before-ack"))
-    prepared = await flow.prepare_request("terminal_fallback", [], None)
+    prepared = await flow.prepare_request("terminal_fallback", [])
     assert prepared.notification_ids == (notification.entries[0].id,)
 
     assert (
@@ -12506,10 +12506,10 @@ async def test_notification_producer_races_step_snapshot_once(
         if producer_first:
             await flow.produce(_task_exit_input("task-race"))
             release.set()
-            prepared = await flow.prepare_request("terminal_fallback", [], None)
+            prepared = await flow.prepare_request("terminal_fallback", [])
         else:
             prepare = asyncio.create_task(
-                flow.prepare_request("terminal_fallback", [], None)
+                flow.prepare_request("terminal_fallback", [])
             )
             assert await asyncio.to_thread(entered.wait, 2)
             produce = asyncio.create_task(flow.produce(_task_exit_input("task-race")))
@@ -12518,7 +12518,7 @@ async def test_notification_producer_races_step_snapshot_once(
             await asyncio.wait_for(produce, 10)
         if not prepared.notification_ids:
             assert flow.has_pending_edge
-            prepared = await flow.prepare_request("terminal_fallback", [], None)
+            prepared = await flow.prepare_request("terminal_fallback", [])
         assert len(prepared.notification_ids) == 1
         await flow.acknowledge_active()
         assert store.agent_notifications() == []
@@ -12574,7 +12574,7 @@ async def test_notification_producer_races_turn_end_once(
             terminal = await asyncio.wait_for(admit, timeout=2)
             await asyncio.wait_for(produce, 10)
         assert terminal.pending or flow.has_pending_edge
-        prepared = await flow.prepare_request("terminal_fallback", [], None)
+        prepared = await flow.prepare_request("terminal_fallback", [])
         assert len(prepared.notification_ids) == 1
         await flow.acknowledge_active()
         assert store.agent_notifications() == []
@@ -12880,7 +12880,7 @@ async def test_consume_run_keeps_pending_entry_when_delivery_fails(
     ] == ["follow up"]
     terminal = await child_loop.step_delivery.admit_terminal("segment_end")
     assert terminal.pending
-    await child_loop.step_delivery.prepare_request("terminal_fallback", [], None)
+    await child_loop.step_delivery.prepare_request("terminal_fallback", [])
     await child_loop.step_delivery.acknowledge_active()
     terminal = await child_loop.step_delivery.admit_terminal("segment_end")
     assert terminal.closed_empty
@@ -12914,7 +12914,7 @@ async def test_restart_keeps_run_lifecycle_open_for_an_in_flight_prompt(
         nonlocal checked_restart
         if prompts:
             flow = await child_loop._ensure_step_delivery()
-            prepared = await flow.prepare_request("terminal_fallback", [], None)
+            prepared = await flow.prepare_request("terminal_fallback", [])
             assert prepared.prompt_id is not None
             prompt = prepared.messages[-1].content[0].text
             restarted = ConversationStore(tmp_path, session_id="run")
@@ -17793,7 +17793,7 @@ async def test_idle_with_open_work_does_not_notify_parent(
             question="approve?",
             options=None,
         )
-        prepared = await parent_flow.prepare_request("idle_start", [], None)
+        prepared = await parent_flow.prepare_request("idle_start", [])
         assert prepared.notification_ids
         await parent_flow.acknowledge_active()
         wakes.clear()
@@ -18191,7 +18191,7 @@ async def test_question_answer_then_later_stall_starts_new_notice_episode(
         await _ack_fake_delivery(child, kwargs)
         if not prompt and loop.step_delivery.has_prompt_edge:
             prepared = await loop.step_delivery.prepare_request(
-                "terminal_fallback", [], None
+                "terminal_fallback", []
             )
             assert prepared.prompt_id is not None
             prompt = prepared.messages[-1].content[0].text
@@ -18263,7 +18263,7 @@ async def test_question_answer_then_later_stall_starts_new_notice_episode(
             )
             == 1
         )
-        prepared = await parent_flow.prepare_request("idle_start", [], None)
+        prepared = await parent_flow.prepare_request("idle_start", [])
         assert prepared.notification_ids
         await parent_flow.acknowledge_active()
         if extra_idle_wake:
@@ -18338,7 +18338,7 @@ async def test_real_input_wins_over_immediate_reminder(
         await _ack_fake_delivery(store, kwargs)
         if not prompt and loop.step_delivery.has_prompt_edge:
             prepared = await loop.step_delivery.prepare_request(
-                "terminal_fallback", [], None
+                "terminal_fallback", []
             )
             assert prepared.prompt_id is not None
             prompt = prepared.messages[-1].content[0].text
@@ -18809,7 +18809,7 @@ async def test_idle_child_is_running_during_wake_turn(
         nonlocal calls, second_idle_lifecycle
         await _ack_fake_delivery(child_store, kwargs)
         if not _prompt and loop.step_delivery.has_prompt_edge:
-            await loop.step_delivery.prepare_request("terminal_fallback", [], None)
+            await loop.step_delivery.prepare_request("terminal_fallback", [])
             await loop.step_delivery.acknowledge_active()
         calls += 1
         if calls == 2:
@@ -19081,7 +19081,7 @@ async def test_idle_child_wakes_for_task_and_child_completion_only(
     async def fake_consume(_loop, _prompt, *, origin, **kwargs):
         await _ack_fake_delivery(store, kwargs)
         if not _prompt and loop.step_delivery.has_pending_edge:
-            await loop.step_delivery.prepare_request("terminal_fallback", [], None)
+            await loop.step_delivery.prepare_request("terminal_fallback", [])
             await loop.step_delivery.acknowledge_active()
         turns.append(origin)
         if len(turns) < 4:
@@ -19335,7 +19335,7 @@ async def test_task_completion_turn_rearms_full_safety_window(
         await asyncio.wait_for(_ack_fake_delivery(store, kwargs), timeout=10)
         if not prompt and loop.step_delivery.has_pending_edge:
             await asyncio.wait_for(
-                loop.step_delivery.prepare_request("terminal_fallback", [], None),
+                loop.step_delivery.prepare_request("terminal_fallback", []),
                 timeout=10,
             )
             await asyncio.wait_for(loop.step_delivery.acknowledge_active(), timeout=10)
@@ -19469,7 +19469,7 @@ async def _idle_nudge_run(
         await _ack_fake_delivery(store, kwargs)
         if not prompt and loop.step_delivery.has_prompt_edge:
             prepared = await loop.step_delivery.prepare_request(
-                "terminal_fallback", [], None
+                "terminal_fallback", []
             )
             assert prepared.prompt_id is not None
             prompt = prepared.messages[-1].content[0].text
@@ -22077,7 +22077,7 @@ async def test_offload_uses_isolated_writer_not_resident_store(
     monkeypatch.setattr(ConversationStore, "_stage_delivery_request", inspect_store)
 
     prepared = await pending_delivery_module.StepDeliveryFlow(store).prepare_request(
-        "terminal_fallback", [], None
+        "terminal_fallback", []
     )
     assert prepared.prompt_id is None
     assert len(seen_store_ids) == 1
@@ -22527,7 +22527,7 @@ async def test_pending_task_or_child_notification_rejects_finish(
     )
     assert reserved["isError"] is True
 
-    prepared = await flow.prepare_request("terminal_fallback", [], None)
+    prepared = await flow.prepare_request("terminal_fallback", [])
     assert prepared.notification_ids
     await flow.acknowledge_active()
     delivered = await registry.execute(
@@ -22897,14 +22897,14 @@ async def test_large_request_admission_counts_off_loop_without_stalling_heartbea
 
     assembler._request_admission._estimate = gated_estimate
     preparation = asyncio.create_task(
-        flow.prepare_request("after_tools", messages, None)
+        flow.prepare_request("after_tools", messages)
     )
     try:
         # This event cannot run if admission calls the gated estimator on-loop.
         await asyncio.wait_for(estimator_started.wait(), 10)
     finally:
         release_estimator.set()
-    await preparation
+    await await_or_fail(preparation, what="request preparation")
 
     assert estimator_threads
     assert all(thread != owner_thread for thread in estimator_threads)
@@ -22972,7 +22972,7 @@ async def test_notification_batch_uses_whole_request_budget(
     assembler = ContextAssembler(store, token_budget=token_budget, retained_tail=1)
     flow = pending_delivery_module.StepDeliveryFlow(store, context_assembler=assembler)
     prepared = await flow.prepare_request(
-        "after_tools", await assembler.assemble(), store.pending_client_steering()
+        "after_tools", await assembler.assemble()
     )
 
     assert assembler.estimate_messages(prepared.messages) <= (
@@ -22987,7 +22987,7 @@ async def test_notification_batch_uses_whole_request_budget(
         len(json.dumps(message.to_dict()).encode()) <= 65_536
         for message in notification_messages
     )
-    if prepared.steering is not None:
+    if prepared.has_steering:
         assert prepared.messages[-1].content[0].text == "s" * 2_000
 
 
@@ -23027,15 +23027,14 @@ async def _budget_delivery_flow(
 async def test_8k_window_max_prompt_and_max_fitting_steering_reserves_whole_suffix(
     tmp_path: Path,
 ) -> None:
-    store, assembler, flow = await _budget_delivery_flow(
+    _store, assembler, flow = await _budget_delivery_flow(
         tmp_path, steering_chars=14_000
     )
     prepared = await flow.prepare_request(
-        "after_tools", await assembler.assemble(), store.pending_client_steering()
+        "after_tools", await assembler.assemble()
     )
 
     assert prepared.prompt_id is not None
-    assert prepared.steering is not None
     assert prepared.messages[-1].content[0].text == "s" * 14_000
     assert assembler.estimate_messages(prepared.messages) <= 8_192
 
@@ -23048,11 +23047,10 @@ async def test_8k_window_impossible_fixed_suffix_defers_agent_send(
         tmp_path, steering_chars=20_000
     )
     prepared = await flow.prepare_request(
-        "after_tools", await assembler.assemble(), store.pending_client_steering()
+        "after_tools", await assembler.assemble()
     )
 
     assert prepared.prompt_id is None
-    assert prepared.steering is not None
     assert prepared.messages[-1].content[0].text == "s" * 20_000
     assert flow.prompt_priority is not None
     assert len(await asyncio.to_thread(store.pending_prompts)) == 1
@@ -23159,10 +23157,10 @@ async def test_real_loop_prompt_priority_survives_every_pre_evidence_outcome(
         admitted_requests.append(request)
         request_texts = _user_texts(request.messages)
         steering = store.pending_client_steering()
-        if steering is not None:
+        if steering:
             dispatched_steering_ids.extend(
                 text
-                for text in _user_texts(steering.messages)
+                for text in _user_texts(steering)
                 if text.startswith("steer-") and text in request_texts
             )
         return dispatch_admitted_request(backend, request, control=control)
@@ -23322,7 +23320,7 @@ async def test_notification_defers_when_capacity_below_minimal_digest(
     minimum = _notification_digest_tokens(store, assembler)
     context = _context_message_near_budget(assembler, remaining_tokens=minimum - 1)
 
-    deferred = await flow.prepare_request("idle_start", [context], None)
+    deferred = await flow.prepare_request("idle_start", [context])
 
     assert deferred.deferred_low_capacity is True
     assert deferred.notification_ids == ()
@@ -23332,7 +23330,7 @@ async def test_notification_defers_when_capacity_below_minimal_digest(
     flow.release_active()
     assembler.update_token_budget(400_000)
     flow.capacity_changed()
-    delivered = await flow.prepare_request("after_tools", [], None)
+    delivered = await flow.prepare_request("after_tools", [])
     assert delivered.deferred_low_capacity is False
     assert len(delivered.notification_ids) == 1
 
@@ -23350,7 +23348,7 @@ async def test_persistent_low_capacity_is_quiescent_and_finish_proceeds(
     )
     minimum = _notification_digest_tokens(store, assembler)
     context = _context_message_near_budget(assembler, remaining_tokens=minimum - 1)
-    deferred = await flow.prepare_request("idle_start", [context], None)
+    deferred = await flow.prepare_request("idle_start", [context])
     assert deferred.low_capacity_notice is not None
 
     wakes.clear()
@@ -23375,7 +23373,7 @@ async def test_low_capacity_clears_after_compaction_on_agent_send_and_nudge(
     minimum = _notification_digest_tokens(store, assembler)
     context = _context_message_near_budget(assembler, remaining_tokens=minimum - 1)
     assert (
-        await flow.prepare_request("idle_start", [context], None)
+        await flow.prepare_request("idle_start", [context])
     ).deferred_low_capacity
     if source == "agent_send":
         await flow.produce(
@@ -23386,7 +23384,7 @@ async def test_low_capacity_clears_after_compaction_on_agent_send_and_nudge(
 
     assembler.update_token_budget(80_000)
     flow.capacity_changed()
-    prepared = await flow.prepare_request("after_tools", [], None)
+    prepared = await flow.prepare_request("after_tools", [])
 
     assert prepared.deferred_low_capacity is False
     assert prepared.notification_ids
@@ -23431,7 +23429,7 @@ async def test_finish_gate_low_capacity_notification_does_not_block_completion(
     minimum = _notification_digest_tokens(store, assembler)
     context = _context_message_near_budget(assembler, remaining_tokens=minimum - 1)
     assert (
-        await flow.prepare_request("terminal_fallback", [context], None)
+        await flow.prepare_request("terminal_fallback", [context])
     ).deferred_low_capacity
 
     admitted = await flow.admit_terminal("finish_gate_wait")
@@ -23467,7 +23465,7 @@ async def test_8k_window_prompt_alone_over_budget_keeps_priority(
     flow = pending_delivery_module.StepDeliveryFlow(store, context_assembler=assembler)
 
     prepared = await flow.prepare_request(
-        "idle_start", await assembler.assemble(force=True, emergency=True), None
+        "idle_start", await assembler.assemble(force=True, emergency=True)
     )
 
     assert prepared.overflow_message is not None

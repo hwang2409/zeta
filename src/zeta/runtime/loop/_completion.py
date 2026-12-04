@@ -18,7 +18,6 @@ from collections.abc import (
     Mapping,
 )
 from dataclasses import replace
-from functools import partial
 from typing import TYPE_CHECKING, Any, Self
 
 import httpx
@@ -36,14 +35,12 @@ from ...protocol.types import (
 )
 
 if TYPE_CHECKING:
-    from ...core.store import ConversationStore
-    from ...core.store._client_delivery import ClientSteeringBatch
     from ...telemetry import SpanHandle
 
 MAX_ERROR_MESSAGE = 400
 
 
-async def provider_events(
+async def observed_completion(
     completion: AsyncIterator[StreamEvent],
     on_started: Callable[[], Awaitable[None]],
 ) -> AsyncIterator[StreamEvent]:
@@ -52,20 +49,6 @@ async def provider_events(
     await on_started()
     async for event in completion:
         yield event
-
-
-def observed_completion(
-    completion: AsyncIterator[StreamEvent],
-    store: ConversationStore,
-    steering: ClientSteeringBatch | None,
-) -> AsyncIterator[StreamEvent]:
-    """Publish steering when provider consumption starts, keeping event order."""
-
-    if steering is None:
-        return completion
-    return provider_events(
-        completion, partial(store.deliver_client_steering, steering)
-    )
 
 
 def _is_permission_error(error: BaseException) -> bool:
@@ -125,6 +108,8 @@ def _error_info(error: BaseException, *, provider_error: bool = False) -> ErrorI
         message,
         status_code=getattr(error, "status_code", None),
         provider_error=provider_error,
+        # A locally raised connection exception is not a provider stream payload.
+        local_connection_failure=isinstance(error, ConnectionError) and code == "transport_error",
     )
 
 

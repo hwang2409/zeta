@@ -72,6 +72,8 @@ class _OwnedLease:
     state: Literal["owned", "recovery", "releasing"]
     mutation_lock: threading.RLock = field(default_factory=threading.RLock)
     active_runtimes: int = 0
+    relay_owner: object | None = None
+    relay_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 _REGISTRY: dict[tuple[int, int], _OwnedLease] = {}
@@ -336,6 +338,19 @@ class SessionExecutionLease:
         with execution_lock(), self._owned.mutation_lock:
             self.assert_owned()
             yield
+
+    def claim_relay(self, owner: object) -> bool:
+        """Only one of the retained in-process capabilities may own the relay."""
+        with self._owned.relay_lock:
+            if self._owned.relay_owner is not None:
+                return False
+            self._owned.relay_owner = owner
+            return True
+
+    def release_relay(self, owner: object) -> None:
+        with self._owned.relay_lock:
+            if self._owned.relay_owner is owner:
+                self._owned.relay_owner = None
 
     def activate_runtime(self) -> None:
         """Mark this retained capability as one active runtime."""

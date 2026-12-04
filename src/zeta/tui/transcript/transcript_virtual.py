@@ -6,8 +6,12 @@ import asyncio
 import copy
 import time
 from dataclasses import dataclass
+from functools import lru_cache
 from io import StringIO
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from rich.style import Style
 
 from prompt_toolkit.application.current import get_app
 from prompt_toolkit.data_structures import Point
@@ -888,3 +892,54 @@ class TranscriptVirtualMixin:
         if preceding:
             return preceding[-1][0]
         return candidates[0][0]
+
+
+_ANSI_STANDARD_NAMES = (
+    "ansiblack", "ansired", "ansigreen", "ansiyellow",
+    "ansiblue", "ansimagenta", "ansicyan", "ansigray",
+    "ansibrightblack", "ansibrightred", "ansibrightgreen", "ansibrightyellow",
+    "ansibrightblue", "ansibrightmagenta", "ansibrightcyan", "ansiwhite",
+)
+
+
+@lru_cache(maxsize=512)
+def _rich_style_to_pt(style: Style | None) -> str:
+    from rich.color import ColorType
+    from rich.style import Style as RichStyle
+
+    if style is None or style == RichStyle.null():
+        return ""
+    parts: list[str] = []
+    color = style.color
+    if color is not None:
+        if color.type == ColorType.DEFAULT:
+            parts.append("ansidefault")
+        elif color.type == ColorType.STANDARD and color.number is not None and 0 <= color.number < 16:
+            parts.append(_ANSI_STANDARD_NAMES[color.number])
+        else:
+            tc = color.get_truecolor()
+            parts.append(f"#{tc.red:02x}{tc.green:02x}{tc.blue:02x}")
+    bgcolor = style.bgcolor
+    if bgcolor is not None:
+        if bgcolor.type == ColorType.DEFAULT:
+            parts.append("bg:ansidefault")
+        elif bgcolor.type == ColorType.STANDARD and bgcolor.number is not None and 0 <= bgcolor.number < 16:
+            parts.append(f"bg:{_ANSI_STANDARD_NAMES[bgcolor.number]}")
+        else:
+            tc = bgcolor.get_truecolor()
+            parts.append(f"bg:#{tc.red:02x}{tc.green:02x}{tc.blue:02x}")
+    if style.bold:
+        parts.append("bold")
+    if style.dim:
+        parts.append("dim")
+    if style.italic:
+        parts.append("italic")
+    if style.underline:
+        parts.append("underline")
+    if style.blink:
+        parts.append("blink")
+    if style.reverse:
+        parts.append("reverse")
+    if style.strike:
+        parts.append("strike")
+    return " ".join(parts)

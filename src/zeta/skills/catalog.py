@@ -63,40 +63,18 @@ class SkillCatalog:
         ]
         if not entries:
             return "\n".join(prefix + ["- none"] + suffix)
+        rendered = "\n".join(prefix + entries + suffix)
+        size = len(rendered.encode("utf-8"))
+        if size <= SKILL_INDEX_BYTE_LIMIT:
+            return rendered
 
-        entry_bytes = [len(entry.encode("utf-8")) for entry in entries]
-        base_bytes = (
-            len("\n".join(prefix).encode("utf-8"))
-            + 1
-            + len("\n".join(suffix).encode("utf-8"))
-        )
-        total_all = base_bytes + sum(entry_bytes) + len(entries)
-        if total_all <= SKILL_INDEX_BYTE_LIMIT:
-            return "\n".join(prefix + entries + suffix)
-
-        total_entries = len(entries)
-        # Accumulate entries while reserving space for the omission footer.
-        used = base_bytes
-        count = 0
-        for size in entry_bytes:
-            next_used = used + size + 1
-            omitted = total_entries - (count + 1)
-            footer_bytes = (
-                len(f"- ...{omitted} more skills omitted".encode()) + 1
-                if omitted
-                else 0
-            )
-            if next_used + footer_bytes > SKILL_INDEX_BYTE_LIMIT:
+        for omitted, entry in enumerate(reversed(entries), 1):
+            size -= len(entry.encode("utf-8")) + 1
+            footer = f"- ...{omitted} more skills omitted"
+            if size + len(footer) + 1 <= SKILL_INDEX_BYTE_LIMIT:
                 break
-            used = next_used
-            count += 1
-
-        omitted = total_entries - count
-        lines = prefix + entries[:count]
-        if omitted:
-            lines.append(f"- ...{omitted} more skills omitted")
-        lines.extend(suffix)
-        return "\n".join(lines)
+        # Keep the omission notice even when the cap cannot fit it.
+        return "\n".join(prefix + entries[:-omitted] + [footer] + suffix)
 
     def find(self, name: str) -> SkillMeta:
         for skill in self.skills:

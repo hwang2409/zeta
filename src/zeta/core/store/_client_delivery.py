@@ -6,9 +6,11 @@ import base64
 import binascii
 import hashlib
 import re
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypeGuard
 
@@ -69,9 +71,9 @@ class _QueuedSteering:
     delivery_id: str | None
 
 
-@dataclass(frozen=True, slots=True)
-class ClientSteeringBatch:
-    """One immutable provider-request snapshot of queued steering."""
+@dataclass(frozen=True, slots=True, eq=False)
+class ClientSteeringClaim:
+    """The exact queued prefix reserved for one provider request."""
 
     _queued: tuple[_QueuedSteering, ...]
 
@@ -146,7 +148,8 @@ class ClientDeliveryMixin:
 
     def _initialize_client_delivery_lifecycle(self: ConversationStore) -> None:
         self._rebuild_client_deliveries(())
-        self._client_steering: deque[_QueuedSteering] = deque()
+        self._client_steering: list[_QueuedSteering] = []
+        self._client_steering_claim: ClientSteeringClaim | None = None
 
     def _rebuild_client_deliveries(
         self: ConversationStore, entries: Iterable[ConversationEntry]
@@ -353,32 +356,65 @@ class ClientDeliveryMixin:
     def has_pending_client_steering(self: ConversationStore) -> bool:
         return bool(self._client_steering)
 
-    def pending_client_steering(self: ConversationStore) -> ClientSteeringBatch | None:
-        """Snapshot steering to include in one provider request."""
+    def pending_client_steering(self: ConversationStore) -> tuple[Message, ...]:
+        """Inspect pending input without reserving it for dispatch."""
 
-        if not self._client_steering:
-            return None
-        return ClientSteeringBatch(tuple(self._client_steering))
+        return tuple(without_client_delivery_marker(item.message) for item in self._client_steering)
+
+    @property
+    def client_steering_claim(self: ConversationStore) -> ClientSteeringClaim | None:
+        return self._client_steering_claim
+
+    def claim_client_steering(self: ConversationStore) -> ClientSteeringClaim | None:
+        if self._client_steering_claim is not None:
+            raise RuntimeError("client steering is already claimed")
+        if self._client_steering:
+            self._client_steering_claim = ClientSteeringClaim(tuple(self._client_steering))
+        return self._client_steering_claim
+
+    def _require_client_steering_claim(self: ConversationStore, claim: ClientSteeringClaim) -> None:
+        if self._client_steering_claim is not claim:
+            raise RuntimeError("client steering claim is not active")
+
+    def release_client_steering_claim(self: ConversationStore, claim: ClientSteeringClaim) -> None:
+        self._require_client_steering_claim(claim)
+        self._client_steering_claim = None
+
+    def _consume_client_steering(
+        self: ConversationStore, queued: tuple[_QueuedSteering, ...]
+    ) -> None:
+        # A synchronous terminal drop may have already removed this prefix.
+        count = 0
+        for expected, current in zip(queued, self._client_steering):
+            if current is not expected:
+                break
+            count += 1
+        if count:
+            del self._client_steering[:count]
+            self._client_steering_claim = None
 
     async def deliver_client_steering(
-        self: ConversationStore, batch: ClientSteeringBatch
+        self: ConversationStore, claim: ClientSteeringClaim
     ) -> None:
-        """Publish a dispatched steering batch as one durable append."""
+        """Consume the exact claim on durable provider-start publication."""
 
-        await self._commit_storage_command(
-            _DeliverClientSteeringCommand(batch=batch)
-        )
-        for expected in batch._queued:
-            if not self._client_steering or self._client_steering[0] != expected:
-                raise RuntimeError("client steering queue changed during delivery")
-            self._client_steering.popleft()
+        require_active = partial(self._require_client_steering_claim, claim)
+        async with self._async_write_lock:
+            require_active()
+            await self._commit_storage_command_unlocked(_DeliverClientSteeringCommand(
+                claim=claim,
+                require_active=require_active,
+                consume=partial(self._consume_client_steering, claim._queued),
+            ))
 
     def _deliver_client_steering(
-        self: ConversationStore, batch: ClientSteeringBatch
+        self: ConversationStore, claim: ClientSteeringClaim, require_active: Callable[[], None]
     ) -> None:
         with self._append_lock():
+            # Order against synchronous terminal drops, including untagged steering.
+            require_active()
             rows: list[tuple[str, dict[str, object]]] = []
-            for queued in batch._queued:
+            for queued in claim._queued:
                 delivery_id = queued.delivery_id
                 if (
                     delivery_id is not None
@@ -405,54 +441,57 @@ class ClientDeliveryMixin:
     def drop_client_steering(
         self: ConversationStore, reason: DeliveryDropReason
     ) -> int:
-        """Durably drop every queued delivery before releasing queue ownership."""
+        """Clear the unclaimed suffix, or drop all input at terminal cleanup."""
 
-        queued = tuple(self._client_steering)
-        self._drop_client_steering(queued, reason)
-        self._client_steering.clear()
+        claim = self._client_steering_claim
+        start = len(claim._queued) if reason == "clear" and claim is not None else 0
+        queued = tuple(self._client_steering[start:])
+        if not queued:
+            return 0
+        durable = any(item.delivery_id is not None for item in queued)
+        with self._append_lock() if durable else nullcontext():
+            if durable:
+                self._drop_client_steering_unlocked(queued, reason)
+            if reason != "clear":
+                self._client_steering_claim = None
+            del self._client_steering[start:]
         return len(queued)
 
-    def _drop_client_steering(
+    def _drop_client_steering_unlocked(
         self: ConversationStore,
         queued: tuple[_QueuedSteering, ...],
         reason: DeliveryDropReason,
     ) -> list[ConversationEntry]:
-        delivery_ids = [
-            item.delivery_id for item in queued if item.delivery_id is not None
+        rows = [
+            _transition_row(item.delivery_id, "dropped", reason)
+            for item in queued
+            if item.delivery_id is not None and self.client_delivery_outcome(item.delivery_id) == "queued"
         ]
-        if not delivery_ids:
+        if not rows:
             return []
-        with self._append_lock():
-            rows = [
-                _transition_row(delivery_id, "dropped", reason)
-                for delivery_id in delivery_ids
-                if self.client_delivery_outcome(delivery_id) == "queued"
-            ]
-            if not rows:
-                return []
-            return [
-                self._snapshot_entry(entry)
-                for entry in self._append_many_unlocked(rows)
-            ]
+        return [
+            self._snapshot_entry(entry)
+            for entry in self._append_many_unlocked(rows)
+        ]
 
     async def drop_client_steering_async(
-        self: ConversationStore, reason: DeliveryDropReason
+        self: ConversationStore, reason: Literal["abort", "disconnect", "turn_end", "failed"]
     ) -> tuple[tuple[ConversationEntry, Message], ...]:
-        """Commit queued drops off-loop, then release their queue ownership."""
+        """Commit terminal drops off-loop before releasing queue ownership."""
 
-        queued = tuple(self._client_steering)
-        entries = await self._commit_storage_command(
-            _DropClientSteeringCommand(queued=queued, reason=reason)
-        )
+        async with self._async_write_lock:
+            queued = tuple(self._client_steering)
+            if not queued:
+                return ()
+            entries = await self._commit_storage_command_unlocked(_DropClientSteeringCommand(
+                queued=queued, reason=reason,
+                consume=partial(self._consume_client_steering, queued),
+            ))
         messages = {
             item.delivery_id: without_client_delivery_marker(item.message)
             for item in queued
             if item.delivery_id is not None
         }
-        for expected in queued:
-            if not self._client_steering or self._client_steering[0] != expected:
-                raise RuntimeError("client steering queue changed during drop")
-            self._client_steering.popleft()
         return tuple((entry, messages[entry.data["delivery_id"]]) for entry in entries)
 
 

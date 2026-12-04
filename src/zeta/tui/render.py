@@ -114,7 +114,6 @@ _IGNORED_EVENTS = frozenset(
         StreamEventType.AGENT_END,
         StreamEventType.COMPACTION_START,
         StreamEventType.COMPACTION_END,
-        StreamEventType.TURN_START,
     }
 )
 _VALID_LOOP_STATES = frozenset(
@@ -812,6 +811,18 @@ def render_event(
         return render_error_card(event)
     if event_type in _IGNORED_EVENTS:
         return None
+    if event_type is StreamEventType.TURN_START:
+        cause = event.data.get("cause")
+        if event.data.get("turn") != 1 or not cause:
+            return None
+        labels = []
+        for wake in cause:
+            if wake["kind"] == "project_inbox" and wake.get("messages"):
+                senders = dict.fromkeys(item["sender"]["project"] for item in wake["messages"])
+                labels.append("project inbox: " + ", ".join(senders))
+            else:
+                labels.append(wake["kind"].replace("_", " "))
+        return _safe_text("turn started by " + "; ".join(labels), style=theme.NOTICE)
     return None
 
 

@@ -732,7 +732,7 @@ async def test_live_notification_presentation_survives_tui_resume(
         console=Console(file=output, force_terminal=False, width=160),
     )
     flow = await loop._ensure_step_delivery()
-    prepared = await flow.prepare_request("terminal_fallback", [], None)
+    prepared = await flow.prepare_request("terminal_fallback", [])
     assert prepared.notification_ids == (notification.id,)
     event = loop._delivery_publication_events(flow.active_publications)[0]
     rendered = render_event(event)
@@ -798,7 +798,7 @@ async def test_canceled_live_notification_marks_presentation_before_resume(
         console=Console(file=output, force_terminal=False, width=160),
     )
     flow = await loop._ensure_step_delivery()
-    await flow.prepare_request("terminal_fallback", [], None)
+    await flow.prepare_request("terminal_fallback", [])
     event = loop._delivery_publication_events(flow.active_publications)[0]
     rendered = render_event(event)
     assert rendered is not None
@@ -7438,7 +7438,8 @@ def test_status_card_output_fixture_uses_shared_status_text() -> None:
         "vim_mode: on\nplan_mode: off\nexplicit_finish: on\nmax_agent_depth: 3\n"
         "retained_tail: 6\ntokens_used_this_session: 150\n"
         "tokens_in_current_context: 120\ncompaction_marker_count: 1\n"
-        "checkpoint_count: 2\nlive_pending_approvals: 1 (approval-1 (bash))\n"
+        "checkpoint_count: 2\napproval enforcement: off\n"
+        "live_pending_approvals: 1 (approval-1 (bash))\n"
         "mcp: 1 mounted, 0 failed\nusage:\n  input_tokens: 10\n"
         "  output_tokens: 50\n  cache_read_tokens: 60\n  cache_write_tokens: 30\n"
         "  cache_hit_rate: 60.0%\n  child_cache_read_tokens: 0\n"
@@ -7452,6 +7453,7 @@ def test_status_card_output_fixture_uses_shared_status_text() -> None:
         "context_files: /repo/AGENTS.md\n"
         "hooks: stop: true\nautomatic_memory_failure: none\n"
         "transcript_index_failure: none\nproject_context_health: healthy\n"
+        "relay authority: information\n"
         "\0overlay-rule\0\n"
         "↑/↓ or j/k scroll · pgup/pgdn page · home/end jump · esc close"
     )
@@ -8397,6 +8399,58 @@ async def test_queued_user_output_waits_for_assistant_flush(tmp_path: Path) -> N
 
     rendered = output.getvalue()
     assert rendered.index("name") < rendered.index("second")
+
+
+@pytest.mark.asyncio
+async def test_failed_steer_presentation_keeps_follow_up_behind_active_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = GateBackend()
+    output = StringIO()
+    app = TUIApp(
+        AgentLoop(
+            backend,
+            ConversationStore(tmp_path / "sessions"),
+            skill_catalog=SkillCatalog.empty(),
+        ),
+        provider="codex",
+        model="offline",
+        console=Console(file=output, force_terminal=False),
+    )
+    loop = asyncio.get_running_loop()
+    after_failure = loop.create_future()
+    presented: list[str] = []
+    print_user = app._print_user
+
+    def fail_once(message: Message) -> None:
+        text = next(
+            block.text for block in message.content if isinstance(block, TextContent)
+        )
+        presented.append(text)
+        if text == "broken" and presented.count("broken") == 1:
+            loop.call_soon(lambda: after_failure.set_result(presented.copy()))
+            raise RuntimeError("failed to present steer")
+        print_user(message)
+
+    # test-contract: seam inject a presentation exception before provider admission
+    monkeypatch.setattr(app, "_print_user", fail_once)
+    try:
+        app._submit_input("first")
+        await await_or_fail(backend.started.wait(), what="first turn start")
+        app._submit_input("broken")
+        app._submit_input("\\ follow-up")
+
+        assert await await_or_fail(after_failure, what="steer presentation") == [
+            "first",
+            "broken",
+        ]
+        backend.release.set()
+        await wait_until(lambda: "reply 1" in output.getvalue())
+        assert presented == ["first", "broken", "follow-up"]
+        assert output.getvalue().index("reply 0") < output.getvalue().index("follow-up")
+    finally:
+        backend.release.set()
+        await app.close()
 
 
 @pytest.mark.asyncio
@@ -14984,11 +15038,22 @@ async def test_notification_turn_empty_reply_is_silent(tmp_path: Path) -> None:
         console=Console(file=output, force_terminal=False),
     )
 
-    await app._consume_turn("", notification=True)
+    try:
+        await app._consume_turn("", notification=True)
 
-    rendered = Text.from_ansi(output.getvalue()).plain
-    assert "model returned an empty response" not in rendered
-    assert "no response" not in rendered
+        rendered = Text.from_ansi(output.getvalue()).plain
+        assert "turn started by agent completion" in rendered
+        assert "model returned an empty response" not in rendered
+        assert "no response" not in rendered
+
+        output.truncate(0)
+        output.seek(0)
+        await app._rebuild_transcript_async()
+        replayed = Text.from_ansi(output.getvalue()).plain
+        assert replayed.count("turn started by agent completion") == 1
+    finally:
+        await app.loop.close()
+        store.close()
 
 
 @pytest.mark.asyncio
@@ -15124,7 +15189,7 @@ async def test_tui_ollama_model_switch_keeps_budget_equal_everywhere(
             text="done",
         )
         flow = await loop._ensure_step_delivery()
-        prepared = await flow.prepare_request("after_tools", [], None)
+        prepared = await flow.prepare_request("after_tools", [])
         assert prepared.notification_ids
     finally:
         await loop.close()
@@ -15560,7 +15625,7 @@ async def test_account_switch_serializes_real_prompt_submission(
     loop.tool_registry.account_context = context
     app = TUIApp(loop, provider="codex", model="offline", zeta_home=home)
     app._active_session = app._make_session()
-    app._presenter.print_unit = lambda _renderable: None
+    app._presenter.print_unit = lambda _renderable, **_kwargs: None
     entered = asyncio.Event()
     release = asyncio.Event()
     original_switch = SessionAccountContext.switch_active
@@ -15592,14 +15657,10 @@ async def test_account_switch_serializes_real_prompt_submission(
         await asyncio.sleep(0)
         assert not app.account_switch_pending
         assert loop.backend is switched_backend
-        await wait_until(
-            lambda: any(
-                entry.state.value == "dispatched"
-                for entry in app._submissions._entries.values()
-            )
-        )
+        await wait_until(lambda: bool(switched_backend.calls))
         await wait_until(lambda: not app._submissions.active)
         assert await asyncio.to_thread(context.resolve, "codex") == second
+        assert len(switched_backend.calls) == 1
         assert initial_backend.calls == []
     finally:
         release.set()
@@ -15741,7 +15802,7 @@ async def test_account_switch_applies_prepared_compaction_budget(
             text="done",
         )
         flow = await loop._ensure_step_delivery()
-        assert (await flow.prepare_request("after_tools", [], None)).notification_ids
+        assert (await flow.prepare_request("after_tools", [])).notification_ids
     finally:
         await loop.close()
         opened.store.close()

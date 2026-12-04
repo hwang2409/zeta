@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Mapping
+import uuid
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import replace
 from typing import Literal
 
 from ..core.abort import AbortSignal as ToolAbortSignal
@@ -48,6 +51,7 @@ class AgentNotificationMixin:
 
     _notification_turn_scheduled: bool = False
     step_delivery: StepDeliveryFlow | None = None
+    _inbox_delivery_in_flight: set[str] | None
 
     def _initialize_step_delivery(self, store: ConversationStore) -> None:
         try:
@@ -67,11 +71,11 @@ class AgentNotificationMixin:
         self.step_delivery = flow
 
     def _accepted_delivery_events(
-        self, flow: StepDeliveryFlow
+        self, flow: StepDeliveryFlow, inbox_delivery: set[str],
     ) -> AsyncIterator[StreamEvent]:
         return complete_delivery(
             flow.active_publications,
-            self._acknowledge_step_delivery,
+            lambda: self._acknowledge_step_delivery(flow, inbox_delivery),
             self._delivery_publication_events,
         )
 
@@ -111,10 +115,12 @@ class AgentNotificationMixin:
             )
         return tuple(events)
 
-    async def _acknowledge_step_delivery(self) -> DeliveryPublications:
-        flow = self.step_delivery
-        if flow is None:
-            return DeliveryPublications()
+    async def _acknowledge_step_delivery(
+        self, flow: StepDeliveryFlow, inbox_delivery: set[str],
+    ) -> DeliveryPublications:
+        for entry in flow.active_publications.notifications:
+            if entry.data.get("kind") == "project_inbox":
+                inbox_delivery.update(entry.data.get("message_ids", ()))
         publications = await flow.acknowledge_active()
         self._delivering_prompt_id = None
         return publications
@@ -189,6 +195,7 @@ class AgentNotificationMixin:
         host_environment: Mapping[str, str] | None = None,
         host_instruction: str = "",
         allow_assistant_reset: bool = True,
+        inbox_delivery: set[str] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         self._abort_admitted = False
         return self._run_turn(
@@ -200,6 +207,7 @@ class AgentNotificationMixin:
             host_environment=host_environment,
             host_instruction=host_instruction,
             allow_assistant_reset=allow_assistant_reset,
+            inbox_delivery=inbox_delivery,
         )
 
     async def _run_turn(
@@ -218,6 +226,7 @@ class AgentNotificationMixin:
         host_instruction: str = "",
         allow_assistant_reset: bool = True,
         task_deadline: float | None = None,
+        inbox_delivery: set[str] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         if turn_context is not None:
             if system_message is not None:
@@ -225,20 +234,7 @@ class AgentNotificationMixin:
             system_message = _turn_context_message(turn_context)
         self._notification_turn_scheduled = False
         self._turn_active = True
-        stream = self._run_turn_impl(
-            user_text,
-            origin=origin,
-            user_message=user_message,
-            persist_user_message=persist_user_message,
-            abort_signal=abort_signal,
-            system_message=system_message,
-            on_persisted=on_turn_context_persisted,
-            notification_turn=notification_turn,
-            host_environment=host_environment,
-            host_instruction=host_instruction,
-            allow_assistant_reset=allow_assistant_reset,
-            task_deadline=task_deadline,
-        )
+        turn_id = None
         telemetry = self.telemetry
         turn_span: SpanHandle | None = None
         run_id = self.agent_instance_id
@@ -256,7 +252,7 @@ class AgentNotificationMixin:
                 settle(turn_span, turn_outcome)
                 turn_span.__exit__(None if exc is None else type(exc), exc, None)
 
-        with telemetry.agent_span(
+        with self._inbox_delivery_scope(inbox_delivery) as receipt, telemetry.agent_span(
             self.agent_profile,
             agent_name=self.agent_profile,
             conversation_id=self.conversation_id,
@@ -266,12 +262,29 @@ class AgentNotificationMixin:
             run_id=run_id,
             parent_run_id=None if run_id is None else run_row_identity(run_id)[1],
         ) as agent_span:
+            stream = self._run_turn_impl(
+                user_text,
+                origin=origin,
+                user_message=user_message,
+                persist_user_message=persist_user_message,
+                abort_signal=abort_signal,
+                system_message=system_message,
+                on_persisted=on_turn_context_persisted,
+                notification_turn=notification_turn,
+                host_environment=host_environment,
+                host_instruction=host_instruction,
+                allow_assistant_reset=allow_assistant_reset,
+                task_deadline=task_deadline,
+                inbox_delivery=receipt,
+            )
             try:
                 try:
                     async for event in stream:
                         # turn spans follow the loop's own turn events, so the
                         # inference span the loop opens next is their child
                         if event.type is StreamEventType.TURN_START:
+                            if event.row_seq is not None:
+                                turn_id = event.data["turn_id"]
                             close_turn("redispatched")  # a redispatch starts a turn without TURN_END
                             turn_span = telemetry.turn_span(
                                 conversation_id=self.conversation_id,
@@ -286,6 +299,10 @@ class AgentNotificationMixin:
                         elif event.type is StreamEventType.ERROR:
                             failure = event.error
                             outcome = "turn_limit" if getattr(failure, "code", None) == "max_turns" else "failed"
+                        elif event.type is StreamEventType.AGENT_END:
+                            event = await self._complete_inbox_delivery(
+                                event, turn_id, outcome, receipt, defer_turn_end=inbox_delivery is not None,
+                            )
                         yield event
                 finally:
                     try:
@@ -314,6 +331,37 @@ class AgentNotificationMixin:
                 outcome = "turn_limit"
             settle(agent_span, outcome)
             close_turn(outcome)
+
+    async def _complete_inbox_delivery(
+        self, event: StreamEvent, turn_id: str | None, outcome: str,
+        receipt: set[str], *, defer_turn_end: bool,
+    ) -> StreamEvent:
+        if (
+            not receipt or outcome != "finished" or self._abort_admitted
+            or (self.child_turn_control and self.child_turn_control.exhausted)
+        ):
+            return event
+        message_ids = tuple(sorted(receipt))
+        if defer_turn_end:
+            return replace(event, inbox_message_ids=message_ids)
+        await self.store.append_turn_end_async(
+            turn_id or uuid.uuid4().hex, "completed", inbox_message_ids=message_ids,
+        )
+        return event
+
+    @contextmanager
+    def inbox_turn_delivery(self) -> Iterator[set[str]]:
+        """Expose this turn’s consumed ids to the inbox scanner until settlement."""
+        receipt: set[str] = set()
+        previous = self._inbox_delivery_in_flight
+        self._inbox_delivery_in_flight = receipt
+        try:
+            yield receipt
+        finally:
+            self._inbox_delivery_in_flight = previous
+
+    def _inbox_delivery_scope(self, served: set[str] | None) -> AbstractContextManager[set[str]]:
+        return self.inbox_turn_delivery() if served is None else nullcontext(served)
 
     def set_background_wake_callback(self, callback: Callable[[], None] | None) -> None:
         if callback is None:
@@ -377,6 +425,7 @@ class AgentNotificationMixin:
         host_environment: Mapping[str, str] | None = None,
         host_instruction: str = "",
         task_deadline: float | None = None,
+        inbox_delivery: set[str] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         if (
             not self._notification_turn_scheduled
@@ -390,6 +439,7 @@ class AgentNotificationMixin:
             persist_user_message=False,
             abort_signal=abort_signal,
             notification_turn=True,
+            inbox_delivery=inbox_delivery,
             turn_context=turn_context,
             on_turn_context_persisted=on_turn_context_persisted,
             host_environment=host_environment,

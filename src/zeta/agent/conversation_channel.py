@@ -17,6 +17,7 @@ from ..core.child_questions import reply_prefix
 from ..core.store import MAX_AGENT_NOTIFICATION_TEXT, ConversationStore
 from ..core.store._child_runs import child_run_segments
 from ..core.store._step_delivery import TerminalTargetSealedError
+from ..protocol.terminal_error import read_terminal_error
 from ..protocol.types import StreamEvent, StreamEventType
 from ..providers.rate_limit_hold import caller_outwaited
 from ..runtime.offload import await_joined_offload
@@ -529,6 +530,10 @@ class ConversationChannel:
                 killed_task_ids_truncated=killed_task_ids_truncated,
                 display_only=display_only,
                 report=report,
+                terminal_error=(
+                    read_terminal_error(child_lifecycle.get("terminal_error"))
+                    if status == "error" and isinstance(child_lifecycle, dict) else None
+                ),
             )
 
         def build(store: ConversationStore) -> NotificationInput:

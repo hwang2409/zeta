@@ -1310,12 +1310,20 @@ def test_documented_session_metadata_matches_the_serializer() -> None:
         "compaction_budget": 1000,
     }
     plain = SessionMetadata.new(**common).to_dict()
-    layered = SessionMetadata.new(
-        **common, tool_allow=("read",), tool_allow_layers=(("read",), ("read", "bash"))
+    project = SessionMetadata.new(
+        **common,
+        project_id="project_1",
+        tool_allow=("read",),
+        tool_allow_layers=(("read",), ("read", "bash")),
     ).to_dict()
+    address = "my-machine/project_1/agent"
+    joined = SessionMetadata.from_dict(
+        {**project, "relay_address": address}, path=Path("meta.json")
+    ).to_dict()
+    assert joined["relay_address"] == address
     assert required == set(plain)
-    assert set(layered) - set(plain) <= optional
-    assert optional == (set(layered) - set(plain)) | {
+    assert set(joined) - set(plain) <= optional
+    assert optional == (set(joined) - set(plain)) | {
         "first_message_preview", "in_use", "owner_pid", "resident", "in_scope"
     }
 

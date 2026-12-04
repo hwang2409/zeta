@@ -17,6 +17,10 @@ class _Message(Protocol):  # noqa: PYI046 - the pipeline queue item type
     pass
 
 
+class _DispatchReady:
+    """Check the remaining queue without requesting a notification wake."""
+
+
 @dataclass(frozen=True, slots=True)
 class _Submit:
     submission: Submission

@@ -11,20 +11,20 @@ import hashlib
 import io
 import json
 import os
-import pickle
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
+from typing import Any, BinaryIO
 
 from ..core.process_env import subprocess_env
-from .image_policy import ImagePolicy
+from .image_policy import MAX_NORMALIZABLE_PIXELS, ImagePolicy
 from .images import detect_image_media_type, image_dimensions, jpeg_dimensions
 
 WORKER_RSS_BUDGET_BYTES = 1024 * 1024 * 1024
 WORKER_DEADLINE_SECONDS = 30.0
-MAX_NORMALIZABLE_PIXELS = 1_000_000_000
 _RSS_POLL_SECONDS = 0.2 if sys.platform == "darwin" else 0.05
 _FORMAT_NAMES = {"GIF": "gif", "JPEG": "jpeg", "PNG": "png", "WEBP": "webp"}
 
@@ -302,6 +302,127 @@ async def _watch_worker(process: asyncio.subprocess.Process) -> str | None:
     return None
 
 
+_IMAGE_FIELDS = {
+    "data_size",
+    "media_type",
+    "original_bytes",
+    "original_width",
+    "original_height",
+    "original_format",
+    "sent_width",
+    "sent_height",
+    "sent_format",
+    "original_sha256",
+    "note",
+}
+
+
+def _dimensions_in_range(width: object, height: object) -> bool:
+    return all(type(side) is int and 0 < side < 2**31 for side in (width, height))
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate worker metadata field")
+    return result
+
+
+def _decode_worker_image(
+    output: BinaryIO,
+    image: dict[str, Any],
+    body_size: int,
+    file_descriptor: int,
+    file_size: int,
+    policy: ImagePolicy,
+) -> PreparedImage:
+    if not isinstance(image, dict) or image.keys() != _IMAGE_FIELDS:
+        raise ValueError
+    if type(image["original_bytes"]) is not int or not 0 < file_size == image["original_bytes"]:
+        raise ValueError
+    width, height = image["original_width"], image["original_height"]
+    original_format = image["original_format"]
+    if not _dimensions_in_range(width, height) or original_format not in _FORMAT_NAMES.values():
+        raise ValueError
+    if image["note"] is not None and not isinstance(image["note"], str):
+        raise ValueError
+    data_size = image.pop("data_size")
+    sent = (image["sent_width"], image["sent_height"], image["sent_format"])
+    if data_size is None:
+        if (body_size, sent, image["media_type"]) != (
+            0, (None, None, None), f"image/{original_format}"
+        ):
+            raise ValueError
+        if width * height <= MAX_NORMALIZABLE_PIXELS:
+            raise ValueError
+        data = None
+    else:
+        data = _read_worker_image_body(
+            output, sent, image["media_type"], data_size, body_size, policy
+        )
+    if image["original_sha256"] != _sha256(file_descriptor, file_size):
+        raise ValueError
+    return PreparedImage(data=data, **image)
+
+
+def _read_worker_image_body(
+    output: BinaryIO,
+    sent: tuple[int, int, str],
+    media_type: str,
+    data_size: int,
+    body_size: int,
+    policy: ImagePolicy,
+) -> bytes:
+    width, height, format_name = sent
+    if format_name not in _FORMAT_NAMES.values() or format_name not in policy.accepted_formats:
+        raise ValueError
+    if media_type != f"image/{format_name}" or not _dimensions_in_range(width, height):
+        raise ValueError
+    if not (
+        type(data_size) is int
+        and 0 < data_size == body_size <= policy.max_worker_raw_bytes(media_type)
+    ):
+        raise ValueError
+    if width * height > MAX_NORMALIZABLE_PIXELS or (
+        policy.max_dimension is not None and max(width, height) > policy.max_dimension
+    ):
+        raise ValueError
+    data = output.read(data_size)
+    if len(data) != data_size or detect_image_media_type(data, complete=True) != media_type:
+        raise ValueError
+    if image_dimensions(
+        {"type": "image", "data": "", "mimeType": media_type}, data
+    ) != (width, height):
+        raise ValueError
+    return data
+
+
+def _read_worker_result(
+    output: BinaryIO, file_descriptor: int, file_size: int, policy: ImagePolicy
+) -> NormalizationResult:
+    try:
+        output.seek(0)
+        metadata = output.readline(64 * 1024)
+        if not metadata.endswith(b"\n"):
+            raise ValueError
+        payload = json.loads(metadata, object_pairs_hook=_unique_json_object)
+        body_size = os.fstat(output.fileno()).st_size - output.tell()
+        match payload:
+            case {"kind": "image", "image": image} if len(payload) == 2:
+                return NormalizationResult(
+                    image=_decode_worker_image(
+                        output, image, body_size, file_descriptor, file_size, policy
+                    )
+                )
+            case {"kind": "text"} if len(payload) == 1 and body_size == 0:
+                return NormalizationResult(utf8_text=True)
+            case {"kind": "error", "error": str(error)} if len(payload) == 2 and body_size == 0:
+                return NormalizationResult(error=error)
+    except (RecursionError, TypeError, ValueError):
+        pass
+    return NormalizationResult(error="invalid image worker response")
+
+
 async def normalize_image_bytes(data: bytes, policy: ImagePolicy) -> PreparedImage:
     """Normalize an in-memory image through the isolated worker."""
 
@@ -340,7 +461,8 @@ async def prepare_image(
     its hard RSS or time budget. Larger valid images return metadata and a hash.
     """
 
-    try:
+    with ExitStack() as input_cleanup:
+        input_cleanup.callback(os.close, file_descriptor)
         header, prefetched = _header(file_descriptor, file_size)
         if (
             header is not None
@@ -363,7 +485,8 @@ async def prepare_image(
         serialized["wire_limit_unit"] = policy.wire_limit_unit.value
         serialized["animation"] = policy.animation.value
         config = json.dumps(serialized)
-        with tempfile.TemporaryFile() as output:
+        with ExitStack() as cleanup:
+            output = cleanup.enter_context(tempfile.TemporaryFile())
             process = await asyncio.create_subprocess_exec(
                 sys.executable,
                 "-m",
@@ -403,17 +526,17 @@ async def prepare_image(
                         "the original remains available at the reported path.",
                     )
                 return NormalizationResult(error=f"image normalization hit the {limit}")
-            output.seek(0)
             if process.returncode != 0:
                 detail = stderr.decode("utf-8", "replace").strip()
                 return NormalizationResult(
                     error=f"image worker failed: {detail or process.returncode}"
                 )
-            payload = pickle.load(output)
-            if payload["kind"] == "image":
-                return NormalizationResult(image=PreparedImage(**payload["image"]))
-            if payload["kind"] == "text":
-                return NormalizationResult(utf8_text=True)
-            return NormalizationResult(error=payload["error"])
-    finally:
-        os.close(file_descriptor)
+            # The decoder owns both files even if its caller is cancelled.
+            cleanup.enter_context(input_cleanup.pop_all())
+            owned = cleanup.pop_all()
+
+            def decode() -> NormalizationResult:
+                with owned:
+                    return _read_worker_result(output, file_descriptor, file_size, policy)
+
+            return await asyncio.shield(asyncio.to_thread(decode))

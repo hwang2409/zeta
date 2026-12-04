@@ -801,11 +801,14 @@ class AgentTranscriptControl(UIControl):
         self._invalidate = None
         self.on_history_edge = None
         source, self._source = self._source, None
-        if source is not None:
-            if inspect.iscoroutinefunction(source.close):
-                await source.close()
-            else:
-                await asyncio.to_thread(source.close)
+        try:
+            if source is not None:
+                if inspect.iscoroutinefunction(source.close):
+                    await source.close()
+                else:
+                    await asyncio.to_thread(source.close)
+        finally:
+            await self.transcript.drain_final_tails()
 
     def scroll(self, amount: int) -> None:
         self.cancel_finder_return()
@@ -851,6 +854,7 @@ class AgentNavigation:
         self.current_path = self.root_path
         self._path_stack: list[Path] = [self.root_path]
         self._breadcrumb_labels = ["main"]
+        self._terminal_error_message: str | None = None
         self.entries: list[AgentEntry] = []
         self.selected_index = 0
         self._fork_title: str | None = None
@@ -916,6 +920,8 @@ class AgentNavigation:
                 else "class:agent-breadcrumb.child"
             )
             fragments.append((role, label))
+        if self._terminal_error_message is not None:
+            fragments.append(("class:agent-breadcrumb", f" · failed: {self._terminal_error_message}"))
         return fragments
 
     @property
@@ -1319,6 +1325,7 @@ class AgentNavigation:
             tuple(self.entries),
             self.selected_index,
             focused,
+            self._terminal_error_message,
         )
 
     def _rollback_view_transition(self, generation: int) -> None:
@@ -1332,6 +1339,7 @@ class AgentNavigation:
         self.current_path = snapshot.current_path
         self._path_stack = list(snapshot.path_stack)
         self._breadcrumb_labels = list(snapshot.breadcrumb_labels)
+        self._terminal_error_message = snapshot.terminal_error_message
         self.entries = list(snapshot.entries)
         self.selected_index = snapshot.selected_index
         self._resize_list_window()
@@ -1383,7 +1391,14 @@ class AgentNavigation:
         entries.extend(children)
         if path == self.root_path and not children and len(entries) == 1:
             entries.clear()
-        return _PreparedNavigation(tuple(entries))
+        terminal_error = None
+        if path != self.root_path:
+            from ..protocol.terminal_error import read_terminal_error
+
+            terminal_error = read_terminal_error(
+                _durable_agent_metadata(path).get("terminal_error")
+            )
+        return _PreparedNavigation(tuple(entries), terminal_error["message"] if terminal_error else None)
 
     def _commit_view_path(
         self, path: Path, prepared: _PreparedNavigation, generation: int
@@ -1413,6 +1428,7 @@ class AgentNavigation:
         )
         self.current_path = path
         self.entries = list(prepared.entries)
+        self._terminal_error_message = prepared.terminal_error_message
         if path == self.root_path or path == previous:
             self.selected_index = next(
                 (

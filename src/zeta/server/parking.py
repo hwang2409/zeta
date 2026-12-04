@@ -67,7 +67,7 @@ class ParkedPairs:
         if control not in self._controllers.parked_controls():
             return
         self._publish(control, control.parked_row())
-        if not control.holds_work() and not self._controllers.parked_in_grace(control):
+        if not control.holds_work() and self._controllers.parked_can_retire(control):
             self.close(control)
 
     def _publish(

@@ -124,6 +124,7 @@ _EXPECTED_OWNERSHIP = {
         library_read_v1:agent_profile_catalog library_read_v1:agent_profile_read
         mcp_management_v1:mcp_server_list session_history_read_v1:session_history_read
     """,
+    Resolve.INTERACTION_JOIN: "shared_session_interaction:session_interaction_join",
     Resolve.SELECTED: """
         session_tree session_history session_history_and_subscribe
         child_run_history child_run_events path_complete child_run_list
@@ -147,6 +148,20 @@ _EXPECTED_OWNERSHIP = {
         mcp_management_v1:mcp_auth_status
     """,
 }
+
+
+def test_only_the_interaction_join_can_select_an_exact_controller_write_target() -> None:
+    from dataclasses import replace
+
+    from zeta.server.handlers.registry import _valid_resolve_policy
+
+    joins = [item for item in served_methods() if item.wire == "session_interaction_join"]
+    [join] = joins
+    assert _valid_resolve_policy(join, Resolve.INTERACTION_JOIN)
+    assert not _valid_resolve_policy(join, Resolve.OWNED)
+    unrelated = replace(join, wire="other_controller_write")
+    assert not _valid_resolve_policy(unrelated, Resolve.INTERACTION_JOIN)
+    assert _valid_resolve_policy(unrelated, Resolve.OWNED)
 
 
 def test_request_ownership_is_exhaustive() -> None:
@@ -209,9 +224,10 @@ _REVISION = "0" * 64
 _MCP_OWNER = "zeta.mcp.management.MCPManagementService"
 # Valid inputs and the owner entry point each registered method must reach.
 _OWNER_FAILURE_CASES = {
+    "session_interaction_join": ("zeta.server.session_replay.join_interaction", {"session_id": "session"}),
     "home_settings_get": ("zeta.config.home_settings.get", {}),
     "home_settings_update": ("zeta.config.home_settings.update", {
-        "expected_revision": f"sha256:{_REVISION}", "changes": {"telemetry": {"enabled": True}},
+        "expected_revision": f"sha256:{_REVISION}", "changes": [{"key": "telemetry.enabled", "value": True}],
     }),
     "agent_run_catalog": ("zeta.server.handlers.resources._agent_run_catalog.read_page", {}),
     "child_run_spawn": ("zeta.agent.runner.spawn_child", {
@@ -280,6 +296,11 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
     async def run_read(_client, call, _controller, *, fence):
         return await run_blocking(call)
 
+    async def refresh_home_settings():
+        from zeta.config import home_settings
+
+        return await run_blocking(lambda: home_settings.get(tmp_path))
+
     registry = ProjectRegistry.for_state_read(tmp_path / "projects", 0)
     manager = SimpleNamespace(project_registry=registry)
     client = SimpleNamespace(
@@ -289,6 +310,7 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
         mcp_auth_owner=None,
         server=SimpleNamespace(
             home=tmp_path, _mcp_auth=MCPAuth(),
+            refresh_home_settings=refresh_home_settings, commit_home_settings=run_blocking,
             projects=ProjectRequests(home=tmp_path, manager=manager, registry=registry),
         ),
     )
@@ -445,6 +467,7 @@ async def test_every_observer_request_has_transport_parity(
         assert settings["result"] == {
             "model": "gpt-5.6-luna",
             "approval_mode": "ask",
+            "relay_authority": "information",
         }
         ping = await observer.request("observer-ping", "ping")
         assert ping["result"] == {"pong": True}
@@ -568,6 +591,7 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
         "memory",
         "model",
         "project",
+        "relay-authority",
         "retention",
         "status",
         "vim",
@@ -579,6 +603,7 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
     )
     assert registry.command_for("memory").serve.can_run_while_busy("")
     assert not registry.command_for("memory").serve.can_run_while_busy("undo")
+    assert not registry.command_for("relay-authority").serve.can_run_while_busy("off")
     assert not registry.command_for("plan").serve.can_run_while_busy("")
     assert not registry.command_for("plan").serve.can_run_while_busy("on")
     assert not registry.command_for("plan").serve.can_run_while_busy("write a plan")
@@ -1636,14 +1661,14 @@ async def test_session_settings_telemetry_is_negotiated_on_every_reply(
 
     extra = {} if telemetry is None else {"telemetry": telemetry}
     assert [json.loads(reply)["result"] for reply in raw] == [
-        {"model": "gpt-5.6-luna", "approval_mode": "ask", **extra, "plan_mode": False},
+        {"model": "gpt-5.6-luna", "approval_mode": "ask", **extra, "plan_mode": False, "relay_authority": "information"},
         {"model": "gpt-5.6-luna", "approval_mode": "ask", **extra},
-        {"model": "gpt-5.6-luna", "approval_mode": "ask", **extra},
+        {"model": "gpt-5.6-luna", "approval_mode": "ask", **extra, "relay_authority": "information"},
     ]
     if not negotiated:
-        # the exact bytes the pre-otel server sent, whether or not telemetry is configured
+        # no telemetry fields on the wire unless negotiated
         assert raw == [
-            '{"jsonrpc":"2.0","id":"get","result":{"model":"gpt-5.6-luna","approval_mode":"ask","plan_mode":false}}\n',
+            '{"jsonrpc":"2.0","id":"get","result":{"model":"gpt-5.6-luna","approval_mode":"ask","relay_authority":"information","plan_mode":false}}\n',
             '{"jsonrpc":"2.0","id":"set","result":{"model":"gpt-5.6-luna","approval_mode":"ask"}}\n',
-            '{"jsonrpc":"2.0","id":"observe","result":{"model":"gpt-5.6-luna","approval_mode":"ask"}}\n',
+            '{"jsonrpc":"2.0","id":"observe","result":{"model":"gpt-5.6-luna","approval_mode":"ask","relay_authority":"information"}}\n',
         ]

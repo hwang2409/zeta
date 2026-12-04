@@ -68,7 +68,7 @@ async def test_grandchild_completion_is_display_only_for_root_while_parent_lives
     await _publish_completion(owner, grandchild_id)
     await asyncio.wait_for(owner.conversation_channel.wait(parent_id), timeout=1)
 
-    parent_message = (await parent_flow.prepare_request("idle_start", [], None)).messages[-1]
+    parent_message = (await parent_flow.prepare_request("idle_start", [])).messages[-1]
     assert parent_message is not None
     assert parent_message.metadata["notifications"][0]["child_instance_id"] == (
         grandchild_id
@@ -77,7 +77,7 @@ async def test_grandchild_completion_is_display_only_for_root_while_parent_lives
     assert len(root_entries) == 1
     assert root_entries[0].data["display_only"] is True
     assert root_store.agent_notifications() == []
-    assert (await root_flow.prepare_request("idle_start", [], None)).messages == ()
+    assert (await root_flow.prepare_request("idle_start", [])).messages == ()
     assert root_wakes == []
 
     await owner.conversation_channel.unregister_delivery_flow(None)
@@ -130,7 +130,7 @@ async def test_grandchild_completion_reaches_root_when_parent_is_not_live(
 
     await _publish_completion(owner, grandchild_id)
 
-    root_message = (await root_flow.prepare_request("idle_start", [], None)).messages[-1]
+    root_message = (await root_flow.prepare_request("idle_start", [])).messages[-1]
     assert root_message is not None
     assert root_message.metadata["notifications"][0]["child_instance_id"] == (
         grandchild_id

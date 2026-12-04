@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 from ...context_accounting import cooperative_pause
@@ -32,33 +33,26 @@ class ContextMarkerMixin:
         if entry.data.get("kind") == EVICTION_KIND:
             view = entry.data["view"]
             valid = valid_eviction_view(entry, active_source_seqs)
+            pinned_message = None
+            pinned_seq = None
             if valid:
                 pinned = entry.data.get("pinned_message")
                 pinned_message = None if pinned is None else Message.from_dict(pinned)
-                if (
-                    pinned_message is not None
-                    and "source_seq" not in pinned_message.metadata
-                ):
+                if pinned_message is not None:
                     pinned_seq = legacy_pinned_seq
                     if pinned_seq is None:
                         pinned_seq = ContextMarkerMixin._legacy_pinned_seq(
                             entry, pinned_message, source_entries
                         )
-                    if pinned_seq is not None:
-                        pinned_message = Message(
-                            pinned_message.role,
-                            list(pinned_message.content),
-                            tool_result=pinned_message.tool_result,
-                            metadata={
-                                **pinned_message.metadata,
-                                "source_seq": pinned_seq,
-                            },
-                        )
+                    stored_seq = pinned_message.metadata.pop("source_seq", None)
+                    if pinned_seq is None and type(stored_seq) is int:
+                        pinned_seq = stored_seq
                 messages = ContextMarkerMixin._eviction_view_messages(
                     view,
                     pinned_message,
                     _fact_floor.projected_fact_floor(entry.data.get("fact_floor")),
                     sources,
+                    pinned_seq=pinned_seq,
                 )
             else:
                 messages = [
@@ -78,7 +72,10 @@ class ContextMarkerMixin:
                     for message in [Message.from_dict(item["message"])]
                 ]
             items = [
-                _ContextItem(entry, message, count_source=sources.get(id(message)))
+                _ContextItem(
+                    entry, message, count_source=sources.get(id(message)),
+                    pinned_source_seq=pinned_seq if message is pinned_message else None,
+                )
                 for message in messages
             ]
         else:
@@ -102,18 +99,21 @@ class ContextMarkerMixin:
     ) -> int | None:
         start = entry.data["source_seq_start"]
         end = entry.data["source_seq_end"]
-        normalized_pinned = without_client_delivery_marker(pinned)
-        for source in reversed(source_entries):
-            if (
-                start <= source.seq <= end
-                and source.type == "message"
-                and without_client_delivery_marker(
-                    Message.from_dict(source.data["message"])
-                )
-                == normalized_pinned
-            ):
-                return source.seq
-        return None
+        pinned = without_client_delivery_marker(pinned)
+        metadata = dict(pinned.metadata)
+        stored_seq = metadata.pop("source_seq", None)
+        normalized = replace(pinned, metadata=metadata)
+        matches = (
+            source.seq
+            for source in source_entries
+            if start <= source.seq <= end
+            and source.type == "message"
+            and without_client_delivery_marker(
+                Message.from_dict(source.data["message"])
+            )
+            == normalized
+        )
+        return max(matches, key=lambda seq: (seq == stored_seq, seq), default=None)
 
     @staticmethod
     def _eviction_view_messages(
@@ -121,9 +121,12 @@ class ContextMarkerMixin:
         pinned: Message | None = None,
         floor: Sequence[Message] = (),
         sources: dict[int, Mapping[str, Any]] | None = None,
+        *,
+        pinned_seq: int | None = None,
     ) -> list[Message]:
         """Project every evicted message once, at its source sequence."""
-        pinned_seq = None if pinned is None else pinned.metadata.get("source_seq")
+        if pinned is not None and pinned_seq is None:
+            pinned_seq = pinned.metadata.get("source_seq")
         has_int_pinned_seq = type(pinned_seq) is int
         normalized_pinned: Message | None = None
         pinned_meta_without_seq: dict[str, Any] | None = None

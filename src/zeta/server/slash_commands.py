@@ -540,6 +540,11 @@ class ServerSlashSession:
             raise RuntimeError(_UNAVAILABLE_NOTICE)
         return await self._runtime.loop.slash_mcp(stripped)
 
+    async def slash_relay_authority(self, args: str) -> str:
+        if self._runtime.loop is None:
+            raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "no active session")
+        return await self._runtime.loop.slash_relay_authority(args)
+
     async def slash_inbox(self, args: str) -> str:
         runtime = self._runtime
         if runtime.loop is None or runtime.opened is None:

@@ -262,6 +262,7 @@ class AgentLoop(
         self._children_recovered = False
         self._closed = False
         self._turn_active = False
+        self._inbox_delivery_in_flight: set[str] | None = None
         self._abort_admitted = False
         self._delivery_wake_pending = False
         self.explicit_finish = False
@@ -672,6 +673,7 @@ class AgentLoop(
         if self.memory_reconciler is not None:
             self.memory_reconciler.activity()
         await self._activate_project_inbox()
+        await self._activate_relay()
         # Render now; MCP-dependent operations await the background connection.
         if not self._mcp_mount_attempted and self._mcp_mount_task is None:
             self._mcp_mount_task = asyncio.create_task(self._mount_mcp_servers())
@@ -806,6 +808,7 @@ class AgentLoop(
         user_text: str,
         *,
         origin: MessageOrigin,
+        inbox_delivery: set[str],
         user_message: Message | None = None,
         persist_user_message: bool = True,
         abort_signal: ToolAbortSignal | None = None,
@@ -818,6 +821,7 @@ class AgentLoop(
         task_deadline: float | None = None,
     ) -> AsyncIterator[StreamEvent]:
         step_delivery = await self._ensure_step_delivery()
+        cause = step_delivery.wake_turn_cause() if notification_turn else None
         self._advance_project_context_recovery()
         reload_child_profile = CHILD_PROFILE_BODY in self._skill_prompt_base().prompt_components
         if not reload_child_profile:
@@ -889,6 +893,7 @@ class AgentLoop(
             return
         yield StreamEvent(StreamEventType.AGENT_START)
         turn_number = 0
+        wake_start = None
         redispatch: Literal["context", "account", "provider"] | None = None
         overflow_context_tokens: int | None = None
         self._turn_provider_retry_records = []
@@ -936,8 +941,16 @@ class AgentLoop(
             watchdog = PreDispatchWatchdog(self._pre_dispatch_clock, self._report_pre_dispatch_stall)
             self._set_pre_dispatch_step("preparing context")
             if new_request:
+                if turn_number == 1 and cause:
+                    wake_start = await self.store.append_wake_start_async(cause)
                 yield StreamEvent(
-                    StreamEventType.TURN_START, data={"turn": turn_number}
+                    StreamEventType.TURN_START,
+                    data={
+                        "turn": turn_number,
+                        "cause": cause or None,
+                        **({"turn_id": wake_start.id} if wake_start is not None else {}),
+                    },
+                    row_seq=wake_start.seq if turn_number == 1 and wake_start is not None else None,
                 )
             turn_abort_signal = abort_signal or self.tool_registry.abort_signal
             partial_blocks: list[ContentBlock] = []
@@ -1025,7 +1038,6 @@ class AgentLoop(
                         # a tool result can announce new tools; give that refresh its capped wait
                         await self._wait_for_pending_mcp_refreshes()
                         active_tools = self._active_tool_schemas()
-                        steering = self.store.pending_client_steering()
                         notification_context = system_message if notification_turn else None
                         self._set_pre_dispatch_step("admitting request")
                         if owner is not None:
@@ -1034,7 +1046,7 @@ class AgentLoop(
                             "request admission", "admitting request",
                             partial(
                                 step_delivery.prepare_request,
-                                "after_tools", context_messages, steering, active_tools,
+                                "after_tools" if new_request else "retry", context_messages, active_tools,
                                 notification_context=notification_context,
                             ),
                         )
@@ -1043,7 +1055,6 @@ class AgentLoop(
                         )
                         self._delivery_wake_pending = False
                         context_messages = list(prepared_delivery.messages)
-                        steering = prepared_delivery.steering
                         self._delivering_prompt_id = prepared_delivery.prompt_id
                         disposition = delivery_disposition(
                             step_delivery,
@@ -1108,8 +1119,7 @@ class AgentLoop(
                     has_active_delivery = prepared_delivery.has_active_delivery and not delivery_published
                     provider_stream = observed_completion(
                         completion,
-                        self.store,
-                        steering,
+                        step_delivery.publish_active_steering,
                     )
                     async for event in provider_stream:
                         event_type = event.type
@@ -1237,7 +1247,7 @@ class AgentLoop(
                     provider_retry_usage = dict(retry_usage)
                 if provider_started and has_active_delivery:
                     async for publication in self._accepted_delivery_events(
-                        step_delivery
+                        step_delivery, inbox_delivery,
                     ):
                         yield publication
                 if self._can_recover_provider(owner, provider_retry_budget):
@@ -1287,7 +1297,7 @@ class AgentLoop(
                 return
             redispatch = None
             if provider_started and has_active_delivery:
-                async for publication in self._accepted_delivery_events(step_delivery):
+                async for publication in self._accepted_delivery_events(step_delivery, inbox_delivery):
                     yield publication
             if completion_succeeded and self.on_completion_success is not None:
                 completion_result = self.on_completion_success()

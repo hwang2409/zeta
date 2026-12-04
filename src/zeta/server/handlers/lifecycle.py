@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from ...config.home_settings import HomeSettingsError
 from ...core.session_execution import SessionOwnedError
 from ...core.session_files import SessionIdAmbiguousError, SessionNotFoundError
 from ...mcp.config import (
@@ -26,11 +27,11 @@ from ..host_commands import SessionHostCommands
 from ..protocol import MAX_FRAME_BYTES, ErrorDescriptor, ProtocolError
 from ..session_visibility import ListedSessions, list_scope, require_stored_visible
 from . import validation
+from .resources.home_settings import home_settings_error
 from .telemetry import live_view
 
 if TYPE_CHECKING:
     from ...runtime.loop import AgentLoop
-    from ..control import ServeControl
     from ..session_controllers import SessionController, SessionUse
 
 
@@ -89,12 +90,9 @@ class _Outgoing:
             # a swap is not a disconnect: park as legacy attach does; grace starts at disconnect
             client.server.parking.leave(self.record, client)
             return
-        try:
-            cancelled = await _settle_controller_release(client, self.record.control)
-        finally:
-            client.server.controllers.retire(self.record)
-        if cancelled:
-            raise asyncio.CancelledError
+        client.server.controllers.retire(self.record)
+        if self.record.final_release is not None:
+            await asyncio.shield(self.record.final_release)
 
 
 @contextmanager
@@ -115,6 +113,7 @@ def _outgoing(
     if record is None or record is target or record.runtime.opened is None:
         yield _Outgoing()
         return
+    controllers.require_lifecycle_idle(record)
     control = record.control
     session_park = "session_park" in self.features
     retire = control.unhealthy() or record.runtime.session_id == target_id
@@ -122,7 +121,7 @@ def _outgoing(
         with controllers.reserve_park(self, record, target=target):
             yield _Outgoing(record, park=True)
         return
-    with contextlib.nullcontext() if session_park and retire else control.reserve_session_swap():
+    with control.reserve_session_swap(check_busy=not (session_park and retire)):
         yield _Outgoing(record)
 
 
@@ -158,7 +157,7 @@ async def _session_swap(
             except BaseException:
                 if (
                     not incoming.control.attached
-                    and server.controllers.controller_for(self) is not incoming
+                    and (not multi or incoming.setup_by is self)
                 ):
                     closed = server.controllers.retire(incoming)
                     reservation.release()
@@ -187,25 +186,6 @@ async def _setup(self, body: Any, params: dict[str, Any], controller: SessionUse
     return await controller.run(setup())
 
 
-async def _settle_controller_release(
-    self: Any, control: ServeControl
-) -> bool:
-    """Finish one semantic release and report deferred caller cancellation."""
-    release = control.begin_controller_release(
-        reconnect="approval_reconnect" in self.features,
-        keep_turn="turn_reconnect" in self.features,
-    )
-    cancelled = False
-    while True:
-        try:
-            await asyncio.shield(release)
-            return cancelled
-        except asyncio.CancelledError:
-            if release.cancelled():
-                raise
-            cancelled = True
-
-
 async def _new_session(
     self, params: dict[str, Any], controller: SessionUse | SessionController
 ) -> dict[str, object]:
@@ -213,7 +193,7 @@ async def _new_session(
     try:
         bindings = await mcp_bindings(self, params, controller)
         initial_model = validation.optional_string(params, "model")
-        initial_mode = validation.optional_string(params, "approval_mode")
+        initial_mode = validation.approval_mode(controller.runtime, params)
         if initial_mode is not None:
             validation.require_feature(self, "new_session_settings", "approval_mode")
             if initial_model is None:
@@ -225,12 +205,19 @@ async def _new_session(
             if "cwd" in params:
                 validation.require_feature(self, "session_cwd", "cwd")
                 cwd = validation.directory(params, "cwd")
+            try:
+                home_settings = await self.server.refresh_home_settings()
+                if home_settings["settings_malformed"]:
+                    raise HomeSettingsError("settings_malformed")
+            except HomeSettingsError as exc:
+                raise home_settings_error(exc) from None
             if incoming is None:
                 await controller.control._terminate_pending_approvals()
             await (incoming.control if incoming is not None else controller.control).runtime.create_session(
                 provider=validation.optional_string(params, "provider"),
                 model=initial_model,
                 cwd=cwd,
+                home_yolo=home_settings["home_yolo"],
             )
             if incoming is not None:
                 if self.server.controllers.controller_mode == "multi":
@@ -270,7 +257,7 @@ async def _new_session(
             await controller.control.publish_session_grant_reset()
             snapshot = {"session": session_snapshot(self, controller)}
             if acquisition is not None:
-                self.server.controllers.commit_session(acquisition).release()
+                self.server.controllers.commit_session(acquisition, self.resident_release_policy).release()
                 await leaving.leave(self)
             return snapshot
     except BaseException:
@@ -330,6 +317,7 @@ async def _multi_resident(
     if resident is None:
         return None
     if resident.control.unhealthy():
+        controllers.require_lifecycle_idle(resident)
         if resident.control is not controller.control and controllers.owner_of(resident) in (None, self):
             # a parked one also gets its closed row, as on the legacy path
             self.server.parking.close(resident.control)
@@ -351,44 +339,35 @@ async def _resume_resident(
     """Attach this multi controller to the session's resident record."""
     acquisition = None
     target_use = None
-    resident_claimed = False
     try:
         with _outgoing(self, session_id, resident) as leaving:
             acquisition = self.server.controllers.reserve_existing(self, session_id)
             target_use = self.server.controllers.use_acquisition(acquisition)
-            if acquisition.previous is not acquisition.target:
-                resident_claimed = True
-                claimed = await target_use.control.controller_claimed(
-                    reconnect="approval_reconnect" in self.features,
-                    require_host_binding="session_host_commands" in self.features,
-                    deadline=control_module.CONTROLLER_HANDOFF_DEADLINE_SECONDS,
-                )
-                if not claimed:
-                    raise ProtocolError(
-                        ErrorDescriptor.CONNECTION_CAPACITY, "another client is already connected"
+            with target_use.control.hold_wake_start():
+                if acquisition.previous is not acquisition.target:
+                    claimed = await target_use.control.controller_claimed(
+                        reconnect="approval_reconnect" in self.features,
+                        require_host_binding="session_host_commands" in self.features,
+                        deadline=control_module.CONTROLLER_HANDOFF_DEADLINE_SECONDS,
                     )
-            attached = await _attach_live_turn(
-                self, bindings, commands, controller=target_use
-            )
-            if acquisition.previous is not acquisition.target:
-                await target_use.control.publish_session_grant_reset()
-            self.server.controllers.commit_session(acquisition).release()
-            resident_claimed = False
+                    if not claimed:
+                        raise ProtocolError(
+                            ErrorDescriptor.CONNECTION_CAPACITY, "another client is already connected"
+                        )
+                attached = await _attach_live_turn(
+                    self, bindings, commands, controller=target_use
+                )
+                if acquisition.previous is not acquisition.target:
+                    await target_use.control.publish_session_grant_reset()
+                self.server.controllers.commit_session(acquisition, self.resident_release_policy).release()
             await leaving.leave(self)
             return attached
     except BaseException:
-        deferred_cancel = False
-        if resident_claimed and acquisition is not None:
-            deferred_cancel = await _settle_controller_release(
-                self, acquisition.target.control
-            )
         if acquisition is not None:
             closed = self.server.controllers.abort_session(acquisition)
             if closed is not None:
                 await asyncio.shield(closed)
         _clear_unopened_host_commands(controller)
-        if deferred_cancel:
-            raise asyncio.CancelledError
         raise
     finally:
         if target_use is not None:
@@ -503,7 +482,7 @@ async def _resume_reopen(
             await controller.control.publish_session_grant_reset()
             snapshot = {"session": session_snapshot(self, controller)}
             if acquisition is not None:
-                self.server.controllers.commit_session(acquisition).release()
+                self.server.controllers.commit_session(acquisition, self.resident_release_policy).release()
                 await leaving.leave(self)
             return snapshot
     except BaseException:
@@ -902,6 +881,8 @@ async def status(
         "store": runtime.opened.store if runtime.opened is not None else None,
     }
     status.update(suffix)
+    if self.protocol_version != "1.0" and loop is not None and (relay := loop.relay_status()) is not None:
+        status["relay"] = relay
     if "session_park" in self.features:
         status["parked_sessions"] = self.server.parking.rows(self)
     if "telemetry_read_v1" in self.features:

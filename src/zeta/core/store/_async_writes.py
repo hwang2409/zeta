@@ -11,6 +11,7 @@ from dataclasses import field as dataclass_field
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from ...agent.receipt import encode_json
+from ...protocol.terminal_error import TerminalError
 from ..checkpoints import ConversationIntegrityError
 from ..checkpoints.mutation import (
     CommittedDelta,
@@ -161,27 +162,57 @@ class _AppendClientDeliveryCommand(_StoreMutationCommand):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _DeliverClientSteeringCommand(_StoreMutationCommand):
-    batch: Any
+    claim: Any
+    require_active: Callable[[], None]
+    consume: Callable[[], None]
 
     def apply(self, store: Any) -> None:
-        store._deliver_client_steering(self.batch)
+        store._deliver_client_steering(self.claim, self.require_active)
+
+    def after_persisted(self) -> None:
+        self.consume()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _DropClientSteeringCommand(_StoreMutationCommand):
     queued: tuple[Any, ...]
     reason: Any
+    consume: Callable[[], None]
 
     def apply(self, store: Any) -> Any:
-        return store._drop_client_steering(self.queued, self.reason)
+        with store._append_lock():
+            return store._drop_client_steering_unlocked(self.queued, self.reason)
+
+    def after_persisted(self) -> None:
+        self.consume()
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _AppendWakeStartCommand(_StoreMutationCommand):
+    data: dict[str, Any]
+
+    def apply(self, store: Any) -> Any:
+        return store._append_row("warning", self.data)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _AppendTurnEndCommand(_StoreMutationCommand):
     data: dict[str, Any]
+    inbox_message_ids: tuple[str, ...]
 
     def apply(self, store: Any) -> None:
-        store._append_row("turn_end", self.data)
+        if not self.inbox_message_ids:
+            store._append_row("turn_end", self.data)
+            return
+        store.append_many([
+            ("warning", {
+                "kind": "turn_inbox_delivery",
+                "message": "inbox delivery completed by this turn",
+                "turn_id": self.data["turn_id"],
+                "message_ids": list(self.inbox_message_ids),
+            }),
+            ("turn_end", self.data),
+        ])
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -520,6 +551,7 @@ class _FinishAgentLifecycleCommand(_StoreMutationCommand):
     killed_task_ids_truncated: bool | None
     canonical_receipt: bool
     current_step: str | None = None
+    terminal_error: TerminalError | None = None
 
     def apply(self, store: Any) -> None:
         store.finish_agent_lifecycle(
@@ -531,6 +563,7 @@ class _FinishAgentLifecycleCommand(_StoreMutationCommand):
             killed_task_ids_truncated=self.killed_task_ids_truncated,
             canonical_receipt=self.canonical_receipt,
             current_step=self.current_step,
+            terminal_error=self.terminal_error,
         )
 
 
@@ -1101,32 +1134,37 @@ class AsyncDurableWritesMixin:
         self: ConversationStore, command: _StoreMutationCommand
     ) -> Any:
         async with self._async_write_lock:
-            command = replace(
-                command,
-                baseline_count=len(self._resident_rows.rows),
-                baseline_digest=self._entry_prefix_digest,
-                baseline_patch=_snapshot_patch_fields(self, command.patch_fields),
-            )
-            resident_generation = self.conversation_generation
-            try:
-                delta = await self._commit_async_unlocked(command, resident_generation)
-            except ConversationGenerationConflict:
-                if command.accept_external_generation:
-                    raise
-                if self.conversation_generation != resident_generation:
-                    command = replace(
-                        command,
-                        baseline_count=len(self._resident_rows.rows),
-                        baseline_digest=self._entry_prefix_digest,
-                        baseline_patch=_snapshot_patch_fields(
-                            self, command.patch_fields
-                        ),
-                    )
-                delta = await self._commit_async_unlocked(
-                    replace(command, accept_external_generation=True),
-                    self.conversation_generation,
+            return await self._commit_storage_command_unlocked(command)
+
+    async def _commit_storage_command_unlocked(
+        self: ConversationStore, command: _StoreMutationCommand
+    ) -> Any:
+        command = replace(
+            command,
+            baseline_count=len(self._resident_rows.rows),
+            baseline_digest=self._entry_prefix_digest,
+            baseline_patch=_snapshot_patch_fields(self, command.patch_fields),
+        )
+        resident_generation = self.conversation_generation
+        try:
+            delta = await self._commit_async_unlocked(command, resident_generation)
+        except ConversationGenerationConflict:
+            if command.accept_external_generation:
+                raise
+            if self.conversation_generation != resident_generation:
+                command = replace(
+                    command,
+                    baseline_count=len(self._resident_rows.rows),
+                    baseline_digest=self._entry_prefix_digest,
+                    baseline_patch=_snapshot_patch_fields(
+                        self, command.patch_fields
+                    ),
                 )
-            return delta.result
+            delta = await self._commit_async_unlocked(
+                replace(command, accept_external_generation=True),
+                self.conversation_generation,
+            )
+        return delta.result
 
     async def _refresh_off_loop(self: ConversationStore) -> None:
         await self._commit_storage_command(
