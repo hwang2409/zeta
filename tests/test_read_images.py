@@ -1026,6 +1026,7 @@ async def test_prepare_image_checks_worker_limit_before_reading(
         ({"original_width": -1}, PNG),
         ({"original_bytes": 6}, PNG),
         ({"original_sha256": "not a sha256"}, PNG),
+        pytest.param({"original_sha256": "0" * 64}, PNG, id="wrong-original-sha256"),
         ({"note": []}, PNG),
         ({"extra": "unexpected"}, PNG),
         ({"data_size": len(PNG) + 1}, PNG),

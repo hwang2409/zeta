@@ -10,7 +10,6 @@ import asyncio
 import hashlib
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -277,6 +276,7 @@ def _decode_worker_image(
     output: BinaryIO,
     image: dict[str, Any],
     body_size: int,
+    file_descriptor: int,
     file_size: int,
     policy: ImagePolicy,
 ) -> PreparedImage:
@@ -287,8 +287,6 @@ def _decode_worker_image(
     width, height = image["original_width"], image["original_height"]
     original_format = image["original_format"]
     if not _dimensions_in_range(width, height) or original_format not in _FORMAT_NAMES.values():
-        raise ValueError
-    if re.fullmatch(r"[0-9a-f]{64}", image["original_sha256"]) is None:
         raise ValueError
     if image["note"] is not None and not isinstance(image["note"], str):
         raise ValueError
@@ -301,10 +299,13 @@ def _decode_worker_image(
             raise ValueError
         if width * height <= MAX_NORMALIZABLE_PIXELS:
             raise ValueError
-        return PreparedImage(data=None, **image)
-    data = _read_worker_image_body(
-        output, sent, image["media_type"], data_size, body_size, policy
-    )
+        data = None
+    else:
+        data = _read_worker_image_body(
+            output, sent, image["media_type"], data_size, body_size, policy
+        )
+    if image["original_sha256"] != _sha256(file_descriptor, file_size):
+        raise ValueError
     return PreparedImage(data=data, **image)
 
 
@@ -341,7 +342,7 @@ def _read_worker_image_body(
 
 
 def _read_worker_result(
-    output: BinaryIO, file_size: int, policy: ImagePolicy
+    output: BinaryIO, file_descriptor: int, file_size: int, policy: ImagePolicy
 ) -> NormalizationResult:
     try:
         output.seek(0)
@@ -353,7 +354,9 @@ def _read_worker_result(
         match payload:
             case {"kind": "image", "image": image} if len(payload) == 2:
                 return NormalizationResult(
-                    image=_decode_worker_image(output, image, body_size, file_size, policy)
+                    image=_decode_worker_image(
+                        output, image, body_size, file_descriptor, file_size, policy
+                    )
                 )
             case {"kind": "text"} if len(payload) == 1 and body_size == 0:
                 return NormalizationResult(utf8_text=True)
@@ -391,7 +394,8 @@ async def prepare_image(
     its hard RSS or time budget. Larger valid images return metadata and a hash.
     """
 
-    try:
+    with ExitStack() as input_cleanup:
+        input_cleanup.callback(os.close, file_descriptor)
         header = _header(file_descriptor, file_size)
         if (
             header is not None
@@ -460,13 +464,12 @@ async def prepare_image(
                 return NormalizationResult(
                     error=f"image worker failed: {detail or process.returncode}"
                 )
-            # The decoder owns the file even if its caller is cancelled.
+            # The decoder owns both files even if its caller is cancelled.
+            cleanup.enter_context(input_cleanup.pop_all())
             owned = cleanup.pop_all()
 
             def decode() -> NormalizationResult:
                 with owned:
-                    return _read_worker_result(output, file_size, policy)
+                    return _read_worker_result(output, file_descriptor, file_size, policy)
 
             return await asyncio.shield(asyncio.to_thread(decode))
-    finally:
-        os.close(file_descriptor)
