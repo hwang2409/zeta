@@ -131,7 +131,7 @@ def _codex_stream_failure(
 class _BlockState:
     kind: str
     state: str = "active"
-    text: str = ""
+    text_parts: list[str] = field(default_factory=list)
     text_done: bool = False
 
 
@@ -786,8 +786,7 @@ def _translate_delta(
             delta = payload.get("delta")
             if type(delta) is not str:
                 raise CodexStreamError("Codex reasoning delta is invalid")
-            block.text += delta
-            item.raw_text += delta
+            block.text_parts.append(delta)
             # Keep raw reasoning in provider state for Codex replay. Do not
             # attach it to the shared stream because it is never display-safe.
             return StreamEvent(
@@ -809,8 +808,7 @@ def _translate_delta(
         delta = payload.get("delta")
         if type(delta) is not str:
             raise CodexStreamError("Codex reasoning delta is invalid")
-        block.text += delta
-        item.summary_text += delta
+        block.text_parts.append(delta)
         return StreamEvent(
             StreamEventType.MESSAGE_UPDATE,
             content=ThinkingContent(delta),
@@ -832,8 +830,7 @@ def _translate_delta(
     delta = payload.get("delta")
     if type(delta) is not str:
         raise CodexStreamError("Codex text delta is invalid")
-    block.text += delta
-    item.text += delta
+    block.text_parts.append(delta)
     return StreamEvent(StreamEventType.MESSAGE_UPDATE, delta=delta)
 
 
@@ -909,7 +906,6 @@ def _finish_block(
             "thinking_raw",
         }:
             _reconcile_completed_text(block, complete_text, reassembly)
-            _rebuild_item_text(item, blocks)
         complete_args = payload.get("arguments")
         if type(complete_args) is str and block.kind == "tool_call":
             if item.arguments and complete_args != item.arguments:
@@ -937,24 +933,10 @@ def _reconcile_completed_text(
     complete_text: str,
     reassembly: _ReassemblyState,
 ) -> None:
-    if block.text:
-        reassembly.reconcile(complete_text, block.text)
-    block.text = complete_text
-
-
-def _rebuild_item_text(
-    item: _ItemState, blocks: Mapping[BlockKey, _BlockState]
-) -> None:
-    def joined(kind: str) -> str:
-        return "".join(
-            blocks[key].text for key in sorted(item.blocks) if key[1] == kind
-        )
-
-    if item.kind == "message":
-        item.text = joined("message")
-    elif item.kind == "reasoning":
-        item.summary_text = joined("thinking")
-        item.raw_text = joined("thinking_raw")
+    streamed = "".join(block.text_parts)
+    if streamed:
+        reassembly.reconcile(complete_text, streamed)
+    block.text_parts = [complete_text]
 
 
 def _require_tool_match(actual: Any, streamed: Any, error: str) -> None:
@@ -1137,7 +1119,6 @@ def _finish_reasoning_summary_part(
         raise CodexStreamError("Codex reasoning summary text is invalid")
     if isinstance(complete_text, str):
         _reconcile_completed_text(block, complete_text, reassembly)
-        _rebuild_item_text(item, blocks)
     block.state = "stopped"
 
 
@@ -1171,7 +1152,7 @@ def _merge_completed_item(
                 raise CodexStreamError("Codex completed message part is invalid")
             completed_parts.append((part_type, part[text_key]))
         streamed_parts = [
-            (blocks[key].kind, blocks[key].text)
+            (blocks[key].kind, "".join(blocks[key].text_parts))
             for key in sorted(item.blocks)
             if key[1] == "message"
         ]
@@ -1191,7 +1172,9 @@ def _merge_completed_item(
                 raise CodexStreamError("Codex completed reasoning summary is invalid")
             completed_summary.append(part["text"])
         streamed_summary = [
-            blocks[key].text for key in sorted(item.blocks) if key[1] == "thinking"
+            "".join(blocks[key].text_parts)
+            for key in sorted(item.blocks)
+            if key[1] == "thinking"
         ]
         reassembly.reconcile(completed_summary, streamed_summary)
         item.summary_text = "".join(completed_summary)
@@ -1212,7 +1195,9 @@ def _merge_completed_item(
                     )
                 completed_raw.append(part["text"])
         streamed_raw = [
-            blocks[key].text for key in sorted(item.blocks) if key[1] == "thinking_raw"
+            "".join(blocks[key].text_parts)
+            for key in sorted(item.blocks)
+            if key[1] == "thinking_raw"
         ]
         reassembly.reconcile(completed_raw, streamed_raw)
         item.raw_text = "".join(completed_raw)
