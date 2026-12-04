@@ -251,3 +251,56 @@ async def test_state_port_gate(tmp_path, monkeypatch):
         assert not expected.intersection(partial["requests"])
     finally:
         await await_or_fail(server.close(), what="serve close")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("observer", [False, True])
+async def test_process_status_is_live_and_session_independent(tmp_path, monkeypatch, observer):
+    from types import SimpleNamespace
+
+    from zeta.subscription_proxy import status
+
+    tick = 100 * status.NS
+    monkeypatch.setattr(status, "time", SimpleNamespace(monotonic_ns=lambda: tick))
+
+    home = tmp_path / "home"
+    await asyncio.to_thread(seed, home)
+    server = _server(home, monkeypatch, cwd=tmp_path)
+    owner = status.CodexProcessStatusOwner(home)
+    ready = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    publish = owner._publish
+
+    def observe(*args):
+        publish(*args)
+        loop.call_soon_threadsafe(ready.set)
+
+    # test-contract: seam synchronize with the status-only daemon after publication.
+    monkeypatch.setattr(owner, "_publish", observe)
+    try:
+        await await_or_fail(server.start(), what="serve start")
+        ws = server._websocket
+        token = ws.observer_token if observer else ws.controller_token
+        async with connect(f"ws://127.0.0.1:{ws.port}/", subprotocols=["zeta.v1", f"zeta.bearer.{token}"]) as wire:
+            client = ServeClient(websocket=wire)
+            hello = await client.request("hello", "hello", {
+                "protocol_version": "1.2", "features": ["process_status_v1", "serve_observers"],
+                "role": "observer" if observer else "controller",
+            })
+            assert "process_status" in hello["result"]["capabilities"]["requests"]
+            start = tick + status.NS
+            owner.prepare_saving(visible_after_ns=start, deadline_ns=start + 37 * status.NS)
+            await await_or_fail(ready.wait(), what="process status publication")
+            tick = start
+            reply = (await client.request("status", "process_status", {}))["result"]
+            assert reply["scope"] == "subscription_proxy_process"
+            assert reply["label"] == "subscription proxy"
+            assert reply["items"] == [{
+                "kind": "codex_token_save", "text": "saving Codex token, up to 37s", "remaining_seconds": 37,
+                "owner_pid": os.getpid(), "owner_start_nonce": reply["items"][0]["owner_start_nonce"],
+            }]
+            owner.deactivate()
+            assert (await client.request("clear", "process_status", {}))["result"]["items"] == []
+    finally:
+        owner.deactivate()
+        await await_or_fail(server.close(), what="serve close")
