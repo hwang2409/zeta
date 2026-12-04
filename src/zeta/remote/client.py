@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import Callable
 from pathlib import Path
 
+from ..protocol import _fast_json
 from ..protocol.types import StreamEvent
 from .discovery import (
     RemoteSession,
@@ -44,15 +44,18 @@ def _session_row(line: bytes, display: str) -> RemoteSession | None:
     if len(line) > MAX_ROW_BYTES:
         raise RemoteWireError("remote session row is too large")
     try:
-        value = json.loads(line)
+        value = _fast_json.loads(line)
         if not isinstance(value, dict) or value.get("kind") != "session":
             return None
-        session_id, name, state, machine_id = (value.get(key) for key in _ROW_FIELDS)
+        state = value.get("state")
         return RemoteSession(
-            display, validate_host(str(session_id)), str(name or ""),
-            state if isinstance(state, str) else None, str(machine_id or ""),
+            display,
+            validate_host(str(value.get("session_id"))),
+            str(value.get("name") or ""),
+            state if isinstance(state, str) else None,
+            str(value.get("machine_id") or ""),
         )
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError):
         return None
 
 
@@ -127,7 +130,7 @@ class RemoteSessionClient:
             {"jsonrpc": "2.0", "id": 1, "method": "hello", "params": {"protocol_version": "1.1", "role": "observer", "features": ["session_replay_seq", "serve_observers"]}},
             {"jsonrpc": "2.0", "id": HISTORY_REQUEST_ID, "method": "session_history_and_subscribe", "params": {"session_id": session_id}},
         ):
-            transport.send((json.dumps(request, separators=(",", ":")) + "\n").encode())
+            transport.send(_fast_json.dumps_bytes(request) + b"\n")
         self.transport = transport
         self._event_task = asyncio.create_task(self._consume(self._queue, self._events, target.name))
 

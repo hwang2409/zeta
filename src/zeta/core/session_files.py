@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import fcntl
-import json
 import os
 import stat
 import time
@@ -22,6 +21,7 @@ from ..locking import (
     open_created,
     shape_lock,
 )
+from ..protocol import _fast_json
 from ..storage_format import (
     StorageFeature,
     WriterLease,
@@ -611,7 +611,7 @@ def write_json_file(
     write_session_file(
         directory_fd,
         name,
-        (json.dumps(value, separators=(",", ":"), sort_keys=True) + "\n").encode(),
+        _fast_json.dumps_bytes(value, sort_keys=True) + b"\n",
         sync=sync,
     )
 
@@ -698,16 +698,21 @@ def copy_session_tree(source_fd: int, destination_fd: int) -> None:
     """
     import shutil
 
-    names = set(os.listdir(source_fd))
-    for name in set(os.listdir(destination_fd)) - names:
-        info = os.stat(name, dir_fd=destination_fd, follow_symlinks=False)
-        if stat.S_ISDIR(info.st_mode):
-            shutil.rmtree(name, dir_fd=destination_fd)
-        else:
-            os.unlink(name, dir_fd=destination_fd)
-    for name in names:
-        info = os.stat(name, dir_fd=source_fd, follow_symlinks=False)
-        if stat.S_ISDIR(info.st_mode):
+    with os.scandir(source_fd) as src_entries:
+        source_items = [
+            (entry.name, entry.is_dir(follow_symlinks=False))
+            for entry in src_entries
+        ]
+    names = {name for name, _ in source_items}
+    with os.scandir(destination_fd) as dst_entries:
+        for entry in dst_entries:
+            if entry.name not in names:
+                if entry.is_dir(follow_symlinks=False):
+                    shutil.rmtree(entry.name, dir_fd=destination_fd)
+                else:
+                    os.unlink(entry.name, dir_fd=destination_fd)
+    for name, is_dir in source_items:
+        if is_dir:
             with (
                 child_directory(source_fd, name) as source_child,
                 child_directory(destination_fd, name, create=True) as destination_child,

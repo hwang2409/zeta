@@ -4,7 +4,6 @@ from __future__ import annotations
 import contextlib
 import errno
 import hashlib
-import json
 import os
 import socket
 import stat
@@ -12,10 +11,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .._unix_permissions import prepare_socket_directory
+from ..protocol import _fast_json
 
 MAX_SOCKET_BYTES = 90
 MAX_DESCRIPTOR_BYTES = 8192
 MAX_DISPLAY_BYTES = 256
+_ALLOWED_DESCRIPTOR_FIELDS = frozenset(("socket", "session_id", "pid", "name", "cwd", "provider", "model"))
+_DISPLAY_FIELDS = ("name", "cwd", "provider", "model")
 
 
 class DescriptorError(ValueError):
@@ -104,7 +106,7 @@ class Descriptor:
         }
 
     def encode(self) -> bytes:
-        value = json.dumps(self.payload(), separators=(",", ":"), sort_keys=True).encode()
+        value = _fast_json.dumps_bytes(self.payload(), sort_keys=True)
         if len(value) > MAX_DESCRIPTOR_BYTES:
             raise DescriptorError("observer descriptor is too large")
         return value
@@ -114,22 +116,25 @@ class Descriptor:
         if len(raw) > MAX_DESCRIPTOR_BYTES:
             raise DescriptorError("observer descriptor is too large")
         try:
-            value = json.loads(raw)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            value = _fast_json.loads(raw)
+        except (UnicodeDecodeError, ValueError) as exc:
             raise DescriptorError("invalid observer descriptor") from exc
         if not isinstance(value, dict):
             raise DescriptorError("invalid observer descriptor")
-        allowed = ("socket", "session_id", "pid", "name", "cwd", "provider", "model")
-        if any(key not in allowed for key in value):
+        if any(key not in _ALLOWED_DESCRIPTOR_FIELDS for key in value):
             raise DescriptorError("unknown observer descriptor field")
-        if not all(isinstance(value.get(key), str) for key in ("socket", "session_id")):
+        if not isinstance(value.get("socket"), str) or not isinstance(value.get("session_id"), str):
             raise DescriptorError("invalid observer descriptor")
-        if any(key in value and (not isinstance(value[key], str) or len(value[key].encode()) > MAX_DISPLAY_BYTES) for key in ("name", "cwd", "provider", "model")):
-            raise DescriptorError("invalid observer descriptor")
-        if not isinstance(value.get("pid"), int) or isinstance(value["pid"], bool):
+        for key in _DISPLAY_FIELDS:
+            if key in value:
+                field = value[key]
+                if not isinstance(field, str) or len(field.encode()) > MAX_DISPLAY_BYTES:
+                    raise DescriptorError("invalid observer descriptor")
+        pid = value.get("pid")
+        if not isinstance(pid, int) or isinstance(pid, bool):
             raise DescriptorError("invalid observer descriptor")
         return cls(
-            socket=value["socket"], session_id=value["session_id"], pid=value["pid"],
+            socket=value["socket"], session_id=value["session_id"], pid=pid,
             name=value.get("name", ""), cwd=value.get("cwd", ""),
             provider=value.get("provider", ""), model=value.get("model", ""),
         )

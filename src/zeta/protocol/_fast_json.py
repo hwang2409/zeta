@@ -24,12 +24,20 @@ def dumps_bytes(obj: Any, *, sort_keys: bool = False) -> bytes:
             return orjson.dumps(obj, option=_SORT_KEYS)
         return orjson.dumps(obj)
     except TypeError:
-        return json.dumps(
-            obj,
-            ensure_ascii=False,
-            separators=(",", ":"),
-            sort_keys=sort_keys,
-        ).encode("utf-8")
+        try:
+            return json.dumps(
+                obj,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                sort_keys=sort_keys,
+            ).encode("utf-8")
+        except UnicodeEncodeError:
+            return json.dumps(
+                obj,
+                ensure_ascii=True,
+                separators=(",", ":"),
+                sort_keys=sort_keys,
+            ).encode("utf-8")
 
 
 def dumps_str(obj: Any, *, sort_keys: bool = False) -> str:

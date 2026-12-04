@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Literal
+
+from ..protocol import _fast_json
 
 
 class ChildRunPhase(Enum):
@@ -138,6 +139,48 @@ _FINISH_GATE_PHASES = frozenset(
         ChildRunPhase.FINISH_GATE_POST_TASK_MODEL,
     }
 )
+_NON_PROGRESS_PHASES = _TERMINAL_PHASES | frozenset(
+    {
+        ChildRunPhase.STARTING,
+        ChildRunPhase.CANCELING,
+        ChildRunPhase.FINISHING,
+    }
+)
+_GATE_WAIT_PHASES = frozenset(
+    {
+        ChildRunPhase.FINISH_GATE_MODEL,
+        ChildRunPhase.FINISH_GATE_POST_TASK_MODEL,
+    }
+)
+_GATE_WAIT_TASK_SAFETY_PHASES = frozenset(
+    {
+        ChildRunPhase.FINISH_GATE_MODEL,
+        ChildRunPhase.FINISH_GATE_WAIT_WORK,
+    }
+)
+_GATE_DELIVER_PHASES = frozenset(
+    {
+        ChildRunPhase.FINISH_GATE_WAIT_WORK,
+        ChildRunPhase.FINISH_GATE_WAIT_TASK_SAFETY,
+    }
+)
+_ACCEPT_FINISH_PHASES = frozenset({ChildRunPhase.RUNNING, ChildRunPhase.IDLE})
+_CANCELABLE_PHASES = (
+    frozenset({ChildRunPhase.STARTING, ChildRunPhase.RUNNING, ChildRunPhase.IDLE})
+    | _FINISH_GATE_PHASES
+)
+_COMPLETE_UNREPORTED_PHASES = frozenset({ChildRunPhase.RUNNING}) | _FINISH_GATE_PHASES
+_LEGACY_PHASES = {
+    phase.value: phase
+    for phase in (
+        ChildRunPhase.RUNNING,
+        ChildRunPhase.IDLE,
+        ChildRunPhase.FINISHING,
+        ChildRunPhase.COMPLETED,
+        ChildRunPhase.CANCELED,
+        ChildRunPhase.FAILED,
+    )
+}
 
 
 def _require_record(current: ChildRunRecord | None) -> ChildRunRecord:
@@ -185,11 +228,7 @@ def transition_child_run(
     phase = record.phase
     if event is ChildRunEvent.RUNTIME_STARTED and phase is ChildRunPhase.STARTING:
         return replace(record, phase=ChildRunPhase.RUNNING)
-    if event is ChildRunEvent.PROGRESS and phase not in _TERMINAL_PHASES | {
-        ChildRunPhase.STARTING,
-        ChildRunPhase.CANCELING,
-        ChildRunPhase.FINISHING,
-    }:
+    if event is ChildRunEvent.PROGRESS and phase not in _NON_PROGRESS_PHASES:
         progress = facts.progress
         if (
             progress is None
@@ -211,32 +250,23 @@ def transition_child_run(
             phase=ChildRunPhase.FINISH_GATE_MODEL,
             finish_gate=facts.finish_gate,
         )
-    if event is ChildRunEvent.GATE_WAIT and phase in {
-        ChildRunPhase.FINISH_GATE_MODEL,
-        ChildRunPhase.FINISH_GATE_POST_TASK_MODEL,
-    }:
+    if event is ChildRunEvent.GATE_WAIT and phase in _GATE_WAIT_PHASES:
         return replace(record, phase=ChildRunPhase.FINISH_GATE_WAIT_WORK)
-    if event is ChildRunEvent.GATE_WAIT_TASK_SAFETY and phase in {
-        ChildRunPhase.FINISH_GATE_MODEL,
-        ChildRunPhase.FINISH_GATE_WAIT_WORK,
-    }:
+    if (
+        event is ChildRunEvent.GATE_WAIT_TASK_SAFETY
+        and phase in _GATE_WAIT_TASK_SAFETY_PHASES
+    ):
         if record.finish_gate is None or not record.finish_gate.task_existed:
             raise ValueError("task evidence is required")
         return replace(record, phase=ChildRunPhase.FINISH_GATE_WAIT_TASK_SAFETY)
-    if event is ChildRunEvent.GATE_DELIVER and phase in {
-        ChildRunPhase.FINISH_GATE_WAIT_WORK,
-        ChildRunPhase.FINISH_GATE_WAIT_TASK_SAFETY,
-    }:
+    if event is ChildRunEvent.GATE_DELIVER and phase in _GATE_DELIVER_PHASES:
         return replace(record, phase=ChildRunPhase.FINISH_GATE_MODEL)
     if (
         event is ChildRunEvent.GATE_TASKS_DRAINED
         and phase is ChildRunPhase.FINISH_GATE_WAIT_TASK_SAFETY
     ):
         return replace(record, phase=ChildRunPhase.FINISH_GATE_POST_TASK_MODEL)
-    if event is ChildRunEvent.ACCEPT_FINISH and phase in {
-        ChildRunPhase.RUNNING,
-        ChildRunPhase.IDLE,
-    }:
+    if event is ChildRunEvent.ACCEPT_FINISH and phase in _ACCEPT_FINISH_PHASES:
         if not isinstance(facts.finish_evidence, ExplicitFinishReport):
             raise ValueError("accepted finish evidence is required")
         return replace(
@@ -264,12 +294,7 @@ def transition_child_run(
             outcome=outcome,
             cleanup=facts.cleanup or record.cleanup,
         )
-    if event is ChildRunEvent.REQUEST_CANCEL and phase in {
-        ChildRunPhase.STARTING,
-        ChildRunPhase.RUNNING,
-        ChildRunPhase.IDLE,
-        *_FINISH_GATE_PHASES,
-    }:
+    if event is ChildRunEvent.REQUEST_CANCEL and phase in _CANCELABLE_PHASES:
         return replace(record, phase=ChildRunPhase.CANCELING)
     if event is ChildRunEvent.CANCEL_CONFIRMED and phase is ChildRunPhase.CANCELING:
         return replace(
@@ -279,22 +304,17 @@ def transition_child_run(
             outcome=_require_outcome(facts, "canceled"),
             cleanup=facts.cleanup or record.cleanup,
         )
-    if event is ChildRunEvent.COMPLETE_UNREPORTED and phase in {
-        ChildRunPhase.RUNNING,
-        *_FINISH_GATE_PHASES,
-    }:
+    if (
+        event is ChildRunEvent.COMPLETE_UNREPORTED
+        and phase in _COMPLETE_UNREPORTED_PHASES
+    ):
         return replace(
             record,
             phase=ChildRunPhase.COMPLETED,
             finished_at=facts.finished_at,
             outcome=_require_outcome(facts, "completed"),
         )
-    if event is ChildRunEvent.FAIL_UNREPORTED and phase in {
-        ChildRunPhase.STARTING,
-        ChildRunPhase.RUNNING,
-        ChildRunPhase.IDLE,
-        *_FINISH_GATE_PHASES,
-    }:
+    if event is ChildRunEvent.FAIL_UNREPORTED and phase in _CANCELABLE_PHASES:
         return replace(
             record,
             phase=ChildRunPhase.FAILED,
@@ -323,20 +343,9 @@ def parse_legacy_child_lifecycle(lifecycle: dict[str, object]) -> ChildRunRecord
     finished_at = lifecycle.get("finished_at")
     if type(handle) is not str or not handle or type(started_at) is not str:
         raise ValueError("invalid legacy child lifecycle identity")
-    legacy_phases = {
-        phase.value: phase
-        for phase in (
-            ChildRunPhase.RUNNING,
-            ChildRunPhase.IDLE,
-            ChildRunPhase.FINISHING,
-            ChildRunPhase.COMPLETED,
-            ChildRunPhase.CANCELED,
-            ChildRunPhase.FAILED,
-        )
-    }
-    if type(state) is not str or state not in legacy_phases:
+    if type(state) is not str or state not in _LEGACY_PHASES:
         raise ValueError("invalid legacy child lifecycle state")
-    phase = legacy_phases[state]
+    phase = _LEGACY_PHASES[state]
     if phase in _TERMINAL_PHASES:
         if type(finished_at) is not str:
             raise ValueError("terminal legacy lifecycle has no finish time")
@@ -365,7 +374,7 @@ def parse_legacy_child_lifecycle(lifecycle: dict[str, object]) -> ChildRunRecord
         progress=ChildProgress(step, turns, calls),
         finish_gate=None,
         cleanup=ChildCleanupData(),
-        _legacy_json=json.dumps(lifecycle, ensure_ascii=False, separators=(",", ":")),
+        _legacy_json=_fast_json.dumps_str(lifecycle),
     )
 
 
@@ -374,7 +383,7 @@ def project_legacy_child_lifecycle(record: ChildRunRecord) -> dict[str, object]:
 
     if record._legacy_json is None:
         raise ValueError("child record has no legacy projection")
-    value = json.loads(record._legacy_json)
+    value = _fast_json.loads(record._legacy_json)
     if type(value) is not dict:
         raise ValueError("invalid legacy child projection")
     return value
@@ -399,4 +408,4 @@ def select_legacy_child_lifecycle(
     selected = live if live is not None else durable
     if selected is None:
         return None
-    return json.loads(json.dumps(selected, ensure_ascii=False))
+    return _fast_json.loads(_fast_json.dumps_bytes(selected))

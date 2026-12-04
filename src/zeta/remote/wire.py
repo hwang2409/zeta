@@ -6,10 +6,10 @@ breaks an older viewer.
 """
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
 from functools import cache
 
+from ..protocol import _fast_json
 from ..protocol.types import Message, StreamEvent, StreamEventType
 
 MAX_FRAME_BYTES = 256 * 1024
@@ -27,16 +27,26 @@ class BoundedLineDecoder:
         self._buffer = bytearray()
 
     def feed(self, chunk: bytes) -> list[bytes]:
-        self._buffer.extend(chunk)
+        buf = self._buffer
+        start = len(buf)
+        buf.extend(chunk)
         lines: list[bytes] = []
-        while b"\n" in self._buffer:
-            line, _, rest = self._buffer.partition(b"\n")
-            self._buffer[:] = rest
-            if len(line) > MAX_FRAME_BYTES:
+        pos = 0
+        # Only need to search from the start of the newly appended chunk
+        # (no '\n' existed in buf before extend).
+        newline = buf.find(b"\n", start)
+        while newline != -1:
+            line_len = newline - pos
+            if line_len > MAX_FRAME_BYTES:
+                del buf[: newline + 1]
                 raise RemoteWireError("remote frame is too large")
-            if line:
-                lines.append(bytes(line))
-        if len(self._buffer) > MAX_FRAME_BYTES:
+            if line_len:
+                lines.append(bytes(buf[pos:newline]))
+            pos = newline + 1
+            newline = buf.find(b"\n", pos)
+        if pos:
+            del buf[:pos]
+        if len(buf) > MAX_FRAME_BYTES:
             raise RemoteWireError("remote frame is too large")
         return lines
 
@@ -54,8 +64,8 @@ def decode_line(raw: bytes) -> tuple[StreamEvent, ...]:
     if len(raw) > MAX_FRAME_BYTES:
         raise RemoteWireError("remote frame is too large")
     try:
-        frame = json.loads(raw)
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        frame = _fast_json.loads(raw)
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise RemoteWireError("invalid remote frame") from exc
     if not isinstance(frame, dict):
         raise RemoteWireError("invalid remote frame")
@@ -74,13 +84,16 @@ def _event(params: Mapping[str, object]) -> StreamEvent | None:
         return None
     if kind is StreamEventType.MESSAGE_UPDATE and params.get("kind", "assistant") != "assistant":
         return None
-    value: dict[str, object] = {key: params[key] for key in _EVENT_KEYS if key in params}
+    value: dict[str, object] = {"type": kind.value}
+    for key in _EVENT_KEYS:
+        if key in params:
+            value[key] = params[key]
     if kind is StreamEventType.TOOL_EXECUTION_UPDATE and "output" in params:
         value["delta"] = params["output"]
     if not isinstance(value.get("data", {}), dict):
         return None
     try:
-        return StreamEvent.from_dict({**value, "type": kind.value})
+        return StreamEvent.from_dict(value)
     except (KeyError, TypeError, ValueError):
         return None
 
@@ -92,10 +105,13 @@ def history_events(result: Mapping[str, object]) -> tuple[StreamEvent, ...]:
     events: list[StreamEvent] = []
     for row in messages:
         try:
-            message = Message.from_dict(
-                # the server sends "tool_result": null on every non-tool row; Message rejects a null.
-                {key: row[key] for key in ("role", "content", "tool_result", "metadata") if row.get(key) is not None}
-            )
+            # the server sends "tool_result": null on every non-tool row; Message rejects a null.
+            cleaned = {
+                key: val
+                for key in ("role", "content", "tool_result", "metadata")
+                if (val := row.get(key)) is not None
+            }
+            message = Message.from_dict(cleaned)
         except (KeyError, TypeError, ValueError, AttributeError):
             continue
         events.append(StreamEvent(StreamEventType.MESSAGE_END, message=message, data={"remote_history": True}))

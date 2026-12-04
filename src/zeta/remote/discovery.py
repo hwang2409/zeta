@@ -1,6 +1,7 @@
 """Remote host and observer row discovery."""
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,6 +10,7 @@ from urllib.parse import unquote, urlparse
 MAX_ROWS = 128
 MAX_HOST_BYTES = 255
 MAX_PREFIX_BYTES = 128
+_COMPONENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]*\Z", re.ASCII)
 
 @dataclass(frozen=True, slots=True)
 class RemoteTarget:
@@ -27,10 +29,7 @@ class RemoteSession:
 
 
 def _validate_component(value: str, label: str, limit: int) -> str:
-    encoded = value.encode("ascii", "strict")
-    if not 1 <= len(encoded) <= limit or not value[0].isalnum() or any(
-        not (char.isalnum() or char in "._-@") for char in value
-    ):
+    if not 1 <= len(value) <= limit or _COMPONENT_RE.match(value) is None:
         raise ValueError(f"invalid remote {label}")
     return value
 

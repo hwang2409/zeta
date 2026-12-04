@@ -2405,8 +2405,12 @@ def test_broken_projection_keeps_identity_when_spilled_body_is_undecodable(
 
 def test_broken_sent_projection_prunes_completed_row_with_both_receipts(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     home, registry, project_a, project_b = _projects(tmp_path)
+    tracker_module = sys.modules[SentMessageTracker.__module__]
+    history_limit = 4
+    monkeypatch.setattr(tracker_module, "SENT_HISTORY_LIMIT", history_limit)
     session_id = "a" * 32
     session_dir = home / "sessions" / session_id
     session_dir.mkdir(parents=True)
@@ -2420,7 +2424,7 @@ def test_broken_sent_projection_prunes_completed_row_with_both_receipts(
     )
     expected_ids = []
     send_error = None
-    for index in range(513):
+    for index in range(history_limit + 1):
         message_id = f"{index:032x}"
         try:
             inbox.send_user(
@@ -2472,7 +2476,7 @@ def test_broken_sent_projection_prunes_completed_row_with_both_receipts(
             break
         offset = page["next_offset"]
 
-    assert page["total"] == 512
+    assert page["total"] == history_limit
     assert set(actual_ids) == set(expected_ids)
     assert completed_id not in actual_ids
     assert ledger.read_bytes() == b"{"

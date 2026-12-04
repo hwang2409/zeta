@@ -1830,6 +1830,8 @@ async def test_real_child_spawns_repeat_after_generation_changes(
     monkeypatch.setattr(
         loop.store, "append_child_run_started_async", stop_after_publication
     )
+    bound = 4
+    monkeypatch.setattr(session_links, "_CHILD_LINK_MAX_ENTRIES_PER_PASS", bound)
     first_batch_ready = threading.Event()
     release_first_batch = threading.Event()
     all_admissions_ready = threading.Event()
@@ -1842,7 +1844,7 @@ async def test_real_child_spawns_repeat_after_generation_changes(
         real_persist(*args, **kwargs)
         with admission_lock:
             admission_count += 1
-            if admission_count == 257:
+            if admission_count == bound + 1:
                 all_admissions_ready.set()
 
     # test-contract: seam count real admissions before the second bounded pass
@@ -1893,7 +1895,7 @@ async def test_real_child_spawns_repeat_after_generation_changes(
                 "background": False,
             },
         )
-        for index in range(257)
+        for index in range(bound + 1)
     ]
     tasks: list[asyncio.Task[object]] = []
     try:
@@ -1906,7 +1908,7 @@ async def test_real_child_spawns_repeat_after_generation_changes(
         assert await asyncio.to_thread(first_batch_ready.wait, 10), (
             "first_batch_ready not reached"
         )
-        for call in calls[1:256]:
+        for call in calls[1:bound]:
             tasks.append(
                 asyncio.create_task(
                     loop._run_agent_tool(
@@ -1916,7 +1918,7 @@ async def test_real_child_spawns_repeat_after_generation_changes(
             )
         last = asyncio.create_task(
             loop._run_agent_tool(
-                calls[256], calls[256].arguments, signals.new_generation(), None
+                calls[bound], calls[bound].arguments, signals.new_generation(), None
             )
         )
         tasks.append(last)
