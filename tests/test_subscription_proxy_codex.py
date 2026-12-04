@@ -572,3 +572,32 @@ def test_child_restores_terminal_before_parent_suspend_and_rehands_it_after_cont
         ("suspend", os.getpid(), signal.SIGTSTP), ("continue", child_group, signal.SIGCONT),
         ("foreground", child_group), ("foreground", parent_group), ("restore", parent_group),
     ]
+
+
+def test_private_home_config_and_cleanup_use_open_directory_identity(tmp_path, monkeypatch):
+    import stat
+    import tempfile
+    import tomllib
+
+    from zeta.accounts.registry import AccountId
+    from zeta.subscription_proxy.codex_command import _configure, _PrivateHome
+
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    private = _PrivateHome()
+    moved = tmp_path / "moved-private"
+    try:
+        assert stat.S_IMODE(private.root.stat().st_mode) == 0o700
+        private.root.rename(moved)
+        private.root.mkdir()
+        sentinel = private.root / "outside"
+        sentinel.write_text("synthetic directory must survive failed cleanup")
+        _configure(private, AccountId("codex", "fixture"), 12345, "synthetic-loopback-bearer")
+        assert sorted(path.name for path in moved.iterdir()) == ["config.toml", "models.json"]
+        assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in moved.iterdir())
+        cfg = tomllib.loads((moved / "config.toml").read_text())
+        assert cfg["model"] == "codex:fixture/gpt-5.6-luna"
+        assert not (private.root / "config.toml").exists()
+    finally:
+        with pytest.raises(OSError, match="private home identity changed"):
+            private.cleanup()
+    assert sentinel.read_text() == "synthetic directory must survive failed cleanup"

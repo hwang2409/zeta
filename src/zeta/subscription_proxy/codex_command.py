@@ -5,6 +5,8 @@ import asyncio
 import hashlib
 import json
 import os
+import secrets
+import shutil
 import signal
 import stat
 import tempfile
@@ -61,12 +63,49 @@ def _write(directory: int, name: str, data: bytes) -> None:
             raise OSError("private configuration verification failed")
 
 
-def _configure(root: Path, account: AccountId, port: int, bearer: str) -> None:
+class _PrivateHome:
+    """Own the private home by directory identity through configuration and cleanup."""
+
+    def __init__(self) -> None:
+        parent = Path(tempfile.gettempdir()).resolve(strict=True)
+        self.root = parent / f"zeta-codex-{secrets.token_hex(16)}"
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        self._parent = os.open(parent, flags)
+        try:
+            os.mkdir(self.root.name, 0o700, dir_fd=self._parent)
+            try:
+                self.fd = os.open(self.root.name, flags, dir_fd=self._parent)
+                try:
+                    info = os.fstat(self.fd)
+                    if info.st_uid != os.geteuid() or info.st_mode != stat.S_IFDIR | 0o700:
+                        raise OSError("private home not owner-only")
+                except BaseException:
+                    os.close(self.fd)
+                    raise
+            except BaseException:
+                os.rmdir(self.root.name, dir_fd=self._parent)
+                raise
+        except BaseException:
+            os.close(self._parent)
+            raise
+
+    def cleanup(self) -> None:
+        try:
+            info = os.stat(self.root.name, dir_fd=self._parent, follow_symlinks=False)
+            if not os.path.samestat(info, os.fstat(self.fd)):
+                raise OSError("private home identity changed")
+            shutil.rmtree(self.root.name, dir_fd=self._parent)
+        finally:
+            os.close(self.fd)
+            os.close(self._parent)
+
+
+def _configure(private: _PrivateHome, account: AccountId, port: int, bearer: str) -> None:
     catalog = files(__package__).joinpath("data/codex_model_catalog.json").read_bytes()
     model = f"{account}/{MODEL}"
     config = f'''model = "{model}"
 model_provider = "zeta-loopback"
-model_catalog_json = {json.dumps(str(root / 'models.json'), ensure_ascii=False)}
+model_catalog_json = {json.dumps(str(private.root / 'models.json'), ensure_ascii=False)}
 model_reasoning_effort = "medium"
 model_verbosity = "low"
 
@@ -83,13 +122,9 @@ requires_openai_auth = false
 supports_websockets = false
 '''
     try:
-        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        try:
-            _write(fd, "models.json", catalog.replace(b"<account>", account.name.encode("ascii"), 1))
-            _write(fd, "config.toml", config.encode("utf-8"))
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        _write(private.fd, "models.json", catalog.replace(b"<account>", account.name.encode("ascii"), 1))
+        _write(private.fd, "config.toml", config.encode("utf-8"))
+        os.fsync(private.fd)
     except (OSError, ValueError) as exc:
         raise CodexStartupError("codex_private_home_failed") from exc
 
@@ -132,11 +167,10 @@ async def run_codex(argv: list[str], *, _platform=platform_identity, _child=Code
         child = _child(config, platform)
         await await_joined_offload(admit_executable, config, platform)
         try:
-            private = await await_joined_offload(tempfile.TemporaryDirectory, prefix="zeta-codex-")
-            root = await await_joined_offload(Path(private.name).resolve, strict=True)
+            private = await await_joined_offload(_PrivateHome)
         except (OSError, ValueError) as exc:
             raise CodexStartupError("codex_private_home_failed") from exc
-        env = child_environment(root)
+        env = child_environment(private.root)
         for signum in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(signum, stop.set)
             signals.append(signum)
@@ -144,7 +178,7 @@ async def run_codex(argv: list[str], *, _platform=platform_identity, _child=Code
         owner = await await_joined_offload(CodexProcessStatusOwner, home)
         runtime = ProxyRuntime(home, _codex_account=account, _codex_client=_client)
         port, bearer = await runtime.bind_codex()
-        await await_joined_offload(_configure, root, account, port, bearer)
+        await await_joined_offload(_configure, private, account, port, bearer)
         await runtime.admit_codex()
         await await_joined_offload(child.start, args, cwd, env)
         try:
