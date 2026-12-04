@@ -547,7 +547,7 @@ async def test_external_question_boundary(tmp_path, case, chunks, stop, question
                           if row.get("data", {}).get("kind") == "agent_completion"]
             assert (persisted.get("harness"), completion.get("harness"), receipt["data"].get("harness")) == ("agy",) * 3
             card = StringIO()
-            Console(file=card, width=160).print(render_event(StreamEvent(
+            Console(file=card, width=160, color_system=None).print(render_event(StreamEvent(
                 StreamEventType.AGENT_NOTIFICATION, data=receipt["data"],
             )))
             assert f":{run_id.rsplit(':', 1)[-1]} (agy) · completed" in card.getvalue()
