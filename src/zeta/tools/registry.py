@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..agent.receipt import MIN_AGENT_RECEIPT_BYTES
-from ..config.tool_policy import ToolPolicy, parse_tool_selector
+from ..config.tool_policy import MCP_TOOL_SEPARATOR, ToolPolicy, parse_tool_selector
 from ..core.abort import AbortGenerationRegistry
 from ..core.abort import AbortSignal as ToolAbortSignal
 from ..core.approval import (
@@ -516,6 +516,8 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
     ) -> ToolDefinition:
         if type(name) is not str or not name:
             raise ValueError("tool name must be a nonempty string")
+        if MCP_TOOL_SEPARATOR in name and name in self._tools:
+            raise ValueError(f"tool {name!r} is already registered")
         if binding not in {"loop", "shared"}:
             raise ValueError("tool binding must be 'loop' or 'shared'")
         if not callable(handler):

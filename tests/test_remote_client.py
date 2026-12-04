@@ -171,6 +171,29 @@ async def test_every_server_event_frame_decodes_or_is_ignored_never_fatal() -> N
 
 
 @pytest.mark.asyncio
+async def test_fatal_frame_closes_transport_before_consumer_drains() -> None:
+    frame = bytes(FrameCodec().notification(EventDescriptor.ASSISTANT_DELTA, "abc123", delta="hi"))
+    transport = _scripted_transport([frame * 256 + b"not json\n"], exit_after=False)
+    closed = asyncio.Event()
+
+    class ClosingTransport(transport):
+        async def close_async(self) -> None:
+            closed.set()
+
+    client = RemoteSessionClient(Path("/tmp/remote-test"), transport_factory=ClosingTransport)
+    await client.attach("home", "abc123")
+    try:
+        # Let the scheduled transport callbacks and consumer run without reading an event.
+        await asyncio.sleep(0)
+        assert closed.is_set(), "a full consumer queue blocked transport close"
+        while not isinstance(event := await asyncio.wait_for(client.next_event(), 10), str):
+            pass
+        assert event == "fatal: invalid remote frame"
+    finally:
+        await client.detach()
+
+
+@pytest.mark.asyncio
 async def test_attach_ignores_hello_result_before_history() -> None:
     frames = [
         b'{"jsonrpc":"2.0","id":1,"result":{"protocol_version":"1.1"}}\n',

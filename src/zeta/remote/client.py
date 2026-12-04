@@ -25,7 +25,7 @@ MAX_LIST_BYTES = 1024 * 1024
 MAX_ROW_BYTES = 8192
 MAX_ERROR_CHARS = 200
 _ROW_FIELDS = ("session_id", "name", "state", "machine_id")
-# the overflow item tells the consumer that _admit dropped the stream.
+_EVENT_BACKLOG = 256
 _OVERFLOW = TransportItem("overflow", b"")
 
 
@@ -59,11 +59,9 @@ def _session_row(line: bytes, display: str) -> RemoteSession | None:
 class RemoteSessionClient:
     def __init__(self, home: Path, *, ssh: str = "ssh", transport_factory: Callable[..., RemoteTransport] = RemoteTransport) -> None:
         self.home, self.ssh, self._transport_factory = home, ssh, transport_factory
-        self.transport: RemoteTransport | None = None
-        self._queue: asyncio.Queue[TransportItem] | None = None
+        self._queue: asyncio.Queue[TransportItem | None] | None = None
         self._events: asyncio.Queue[StreamEvent | str] | None = None
         self._event_task: asyncio.Task[None] | None = None
-        self._generation = 0
         self._targets: dict[str, RemoteTarget] = {}
 
     async def discover(
@@ -119,51 +117,70 @@ class RemoteSessionClient:
         session_id = validate_host(session.session_id if isinstance(session, RemoteSession) else session)
         if prefix is not None and session_id != prefix: raise ValueError("attach requires a selected session")
         await self.detach()
-        loop = asyncio.get_running_loop(); self._generation += 1; generation = self._generation
-        self._queue = asyncio.Queue(maxsize=256); self._events = asyncio.Queue(maxsize=256)
-        transport = self._transport(target, lambda item: loop.call_soon_threadsafe(self._admit, generation, item))
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[TransportItem | None] = asyncio.Queue(maxsize=256)
+        # Reserve one slot so the terminal result never waits behind render events.
+        events: asyncio.Queue[StreamEvent | str] = asyncio.Queue(maxsize=_EVENT_BACKLOG + 1)
+        transport = self._transport(target, lambda item: loop.call_soon_threadsafe(self._admit, queue, item))
         transport.start(remote_bridge_command("attach", session_id, target.remote_home))
         for request in (
             {"jsonrpc": "2.0", "id": 1, "method": "hello", "params": {"protocol_version": "1.1", "role": "observer", "features": ["session_replay_seq", "serve_observers"]}},
             {"jsonrpc": "2.0", "id": HISTORY_REQUEST_ID, "method": "session_history_and_subscribe", "params": {"session_id": session_id}},
         ):
             transport.send((json.dumps(request, separators=(",", ":")) + "\n").encode())
-        self.transport = transport
-        self._event_task = asyncio.create_task(self._consume(self._queue, self._events, target.name))
+        self._queue, self._events = queue, events
+        self._event_task = asyncio.create_task(self._consume(transport, queue, events, target.name))
 
-    def _admit(self, generation: int, item: TransportItem) -> None:
-        if generation != self._generation or self._queue is None: return
-        try: self._queue.put_nowait(item)
-        except asyncio.QueueFull:
-            # the consumer is behind; drop the backlog and end the link instead of growing without bound.
-            while not self._queue.empty(): self._queue.get_nowait()
-            self._queue.put_nowait(_OVERFLOW)
-            self._queue = None
+    def _admit(self, queue: asyncio.Queue[TransportItem | None], item: TransportItem | None) -> None:
+        if self._queue is not queue: return
+        if item is not None and not queue.full():
+            queue.put_nowait(item)
+            return
+        # Detach or ingress overflow abandons the pending chunks.
+        self._queue = None
+        while not queue.empty(): queue.get_nowait()
+        queue.put_nowait(None if item is None else _OVERFLOW)
 
-    async def _consume(self, queue: asyncio.Queue[TransportItem], events: asyncio.Queue[StreamEvent | str], display: str) -> None:
+    async def _consume(
+        self, transport: RemoteTransport, queue: asyncio.Queue[TransportItem | None],
+        events: asyncio.Queue[StreamEvent | str], display: str,
+    ) -> None:
         decoder = BoundedLineDecoder()
         diagnostics = bytearray()
         try:
-            while (item := await queue.get()).stream != "exit":
+            while True:
+                item = await queue.get()
+                if item is None: return
                 if item is _OVERFLOW: raise RemoteWireError("remote stream overflow")
+                if item.stream == "exit":
+                    _check_compatible(item.data, bytes(diagnostics), display)
+                    if item.data != b"0": raise _ssh_failure(item.data, bytes(diagnostics), display)
+                    break
                 if item.stream == "stderr": diagnostics.extend(item.data[:MAX_DIAGNOSTIC_BYTES - len(diagnostics)])
                 else:
                     for line in decoder.feed(item.data):
-                        for event in decode_line(line): await events.put(event)
-            _check_compatible(item.data, bytes(diagnostics), display)
-            if item.data != b"0": raise _ssh_failure(item.data, bytes(diagnostics), display)
-            await events.put("disconnected")
+                        for event in decode_line(line):
+                            if events.qsize() == _EVENT_BACKLOG:
+                                # One history frame can fill the backlog before a ready view runs.
+                                await asyncio.sleep(0)
+                                if events.qsize() == _EVENT_BACKLOG:
+                                    raise RemoteWireError("remote stream overflow")
+                            events.put_nowait(event)
         except Exception as exc:  # noqa: BLE001 - every failure must end the view with a visible reason
-            await events.put("fatal: " + (str(exc) or type(exc).__name__))
-            if self.transport is not None: await self.transport.close_async()
+            events.put_nowait("fatal: " + (str(exc) or type(exc).__name__))
+        else:
+            events.put_nowait("disconnected")
+        finally:
+            if self._queue is queue: self._queue = None
+            await transport.close_async()
 
     async def next_event(self) -> StreamEvent | str:
         if self._events is None: raise RuntimeError("no remote attachment")
         return await self._events.get()
 
     async def detach(self) -> None:
-        self._generation += 1
-        task, transport = self._event_task, self.transport
-        self._event_task = self._queue = self._events = self.transport = None
-        if task is not None: task.cancel(); await asyncio.gather(task, return_exceptions=True)
-        if transport is not None: await transport.close_async()
+        if self._queue is not None: self._admit(self._queue, None)
+        task = self._event_task
+        self._event_task = self._events = None
+        # The consumer may not have started yet; let it reach its transport close.
+        if task is not None: await asyncio.shield(task)
