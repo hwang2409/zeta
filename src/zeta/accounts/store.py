@@ -24,7 +24,6 @@ from contextlib import (
 )
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NewType, Protocol
 
@@ -72,6 +71,7 @@ from .files import (
     read_optional_bytes as _read_optional_bytes,
 )
 from .home import _RefreshTasks, home_identity
+from .migration_policy import LoginToKeep, UnreadableLogin, choose_login
 from .publication import atomic_publish, discard_credential_temps, publish_mapping
 from .registry import (
     _PROVIDERS,
@@ -704,16 +704,16 @@ class AccountStore(_AccountRegistry):
             try:
                 self._recover_account(home_fd, account)
             except AccountError:
-                pass  # an unreadable account file: _keep_token keeps it
+                pass  # an unreadable account file: choose_login keeps it
             try:
                 with _open_account_directory(home_fd, account) as account_fd:
                     account_tokens = _tokens_or_unreadable(account_fd, "oauth.json")
             except FileNotFoundError:
                 account_tokens = None
-            keep = _keep_token(
+            keep = choose_login(
                 account_tokens, _tokens_or_unreadable(home_fd, legacy_name)
             )
-            if keep is _Keep.BOTH:
+            if keep is LoginToKeep.BOTH:
                 warnings.append(
                     f"kept {self.credential_path(account)} and {legacy_path}: "
                     "could not tell which login is newer; delete the one you "
@@ -722,7 +722,7 @@ class AccountStore(_AccountRegistry):
                 logger.warning("%s", warnings[-1])
                 return
             # read before creating the account directory: a failed read leaves no trace
-            tokens = _read_tokens(home_fd, legacy_name) if keep is _Keep.LEGACY else None
+            tokens = _read_tokens(home_fd, legacy_name) if keep is LoginToKeep.LEGACY else None
             with _account_directory(home_fd, account) as account_fd:
                 if tokens is not None:
                     self._stage_account_tokens(account_fd, account, tokens)
@@ -1034,7 +1034,10 @@ class AccountCredentials:
                     refresh_client = client if borrow is None else await transport.enter_async_context(borrow)
                     return await self._refresh_locked(lease, tokens, refresh_client)
 
-            task = owner.start(self.store, self.account, refresh_and_release(), bounded=bounded)
+            task = owner.start(
+                self.store, self.account, refresh_and_release(),
+                bounded=bounded, network_timeout=OAUTH_REFRESH_TIMEOUT_SECONDS,
+            )
             return await owner.observe(task, join=borrow is None)
 
     def _existing_attempt(self, home_fd: int) -> ExistingCredentialAttempt:
@@ -1417,54 +1420,14 @@ def _read_tokens(directory_fd: int, name: str) -> OAuthTokens:
         raise AccountError("OAuth credentials are invalid; login required") from exc
 
 
-class _Unreadable(Enum):
-    TOKENS = "unreadable"
-
-
-class _Keep(Enum):
-    """Which login migration keeps when legacy and account credentials meet."""
-
-    LEGACY = "legacy"
-    ACCOUNT = "account"
-    BOTH = "both"
-
-
 def _tokens_or_unreadable(
     directory_fd: int, name: str
-) -> OAuthTokens | None | _Unreadable:
+) -> OAuthTokens | None | UnreadableLogin:
     try:
         credential = _read_optional_bytes(directory_fd, name)
         return None if credential is None else _tokens_from_bytes(credential)
     except (AccountError, OSError):
-        return _Unreadable.TOKENS
-
-
-def _keep_token(
-    account: OAuthTokens | None | _Unreadable, legacy: OAuthTokens | None | _Unreadable
-) -> _Keep:
-    """Choose between accounts/<p>/default/oauth.json and a legacy <p>-oauth.json.
-
-    The newer login has the later expires_at: every refresh moves it forward.
-    mtime is not used because copying or restoring a home resets mtimes, so an
-    older token can carry the newer mtime. A missing account file lets the
-    legacy login win; anything that cannot prove which is newer (a tie, an
-    unreadable file, a missing expires_at, which reads as 0) keeps both files.
-    """
-
-    if account is None:
-        return _Keep.LEGACY
-    # compare parsed tokens only: two unreadable files are equal sentinels
-    if not isinstance(account, OAuthTokens) or not isinstance(legacy, OAuthTokens):
-        return _Keep.BOTH
-    if account == legacy:
-        return _Keep.ACCOUNT
-    if not min(account.expires_at, legacy.expires_at) > 0:
-        return _Keep.BOTH
-    if legacy.expires_at > account.expires_at:
-        return _Keep.LEGACY
-    if account.expires_at > legacy.expires_at:
-        return _Keep.ACCOUNT
-    return _Keep.BOTH
+        return UnreadableLogin.TOKENS
 
 
 def _read_optional_tokens(directory_fd: int, account: AccountId) -> OAuthTokens | None:

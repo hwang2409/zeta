@@ -66,6 +66,8 @@ _RAW_PUBLICATION = {
     ("memory/reconciliation_state.py", "_publish_bytes", "os.replace"),
     ("memory/auto.py", "_append_diagnostic_record", "os.replace"),
     ("server/transport.py", "write_connection_file", "os.replace"),
+    # Redacted transient process status, visible only under the active lease.
+    ("subscription_proxy/status.py", "_publish", "os.replace"),
     ("remote/descriptor.py", "publish", "os.replace"),
     # Standalone enrollment secret, not session or project stored-format state.
     ("relay/credential.py", "_publish", "os.replace"),

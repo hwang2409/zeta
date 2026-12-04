@@ -16,7 +16,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from ..oauth import OAUTH_REFRESH_TIMEOUT_SECONDS
 from ..runtime.cleanup import CloseOnce
 from .registry import AccountError, AccountId
 
@@ -124,7 +123,7 @@ class _RefreshTasks:
 
     def start(
         self, store: AccountStore, account: AccountId,
-        operation: Coroutine[None, None, ExistingCredentialAttempt], *, bounded: bool,
+        operation: Coroutine[None, None, ExistingCredentialAttempt], *, bounded: bool, network_timeout: float,
     ) -> asyncio.Task[ExistingCredentialAttempt]:
         loop = asyncio.get_running_loop()
         key = (store, loop, account)
@@ -136,7 +135,7 @@ class _RefreshTasks:
                 started = time.monotonic()
                 self._next_id += 1
                 attempt = _RefreshAttempt(
-                    self._next_id, started, started + OAUTH_REFRESH_TIMEOUT_SECONDS, receipt, store, account, bounded,
+                    self._next_id, started, started + network_timeout, receipt, store, account, bounded,
                 )
                 self._pending[attempt.attempt_id] = attempt
         if closing:
