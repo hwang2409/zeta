@@ -613,6 +613,17 @@ def _format_section(path: Path, content: str) -> str:
     )
 
 
+_AUTOMATIC_MEMORY_WRAPPER_BYTES = len(
+    (
+        _AUTOMATIC_MEMORY_START
+        + "\n"
+        + _AUTOMATIC_MEMORY_FRAME
+        + "\n\n\n"
+        + _AUTOMATIC_MEMORY_END
+    ).encode("utf-8")
+)
+
+
 def budget_memory_block(
     home: Path, project_id: str, entries: Iterable[MemoryContextEntry], budget: int
 ) -> tuple[str, list[Path], list[str]]:
@@ -625,17 +636,35 @@ def budget_memory_block(
     automatic: list[str] = []
     admitted: list[Path] = []
     skipped: list[str] = []
+    memory_dir = home / "projects" / project_id / "memory"
+    current_bytes = len(
+        (
+            PROJECT_MEMORY_START
+            + "\nproject-id: "
+            + project_id
+            + "\n"
+            + PROJECT_MEMORY_END
+        ).encode("utf-8")
+    )
     for entry in entries:
-        path = home / "projects" / project_id / "memory" / entry.name
-        candidate_manual = list(manual)
-        candidate_automatic = list(automatic)
-        target = candidate_automatic if entry.automatic else candidate_manual
-        target.append(_format_section(path, entry.content))
-        candidate = _render_memory_block(
-            project_id, candidate_manual, candidate_automatic
-        )
-        if len(candidate.encode("utf-8")) <= budget:
-            manual, automatic = candidate_manual, candidate_automatic
+        path = memory_dir / entry.name
+        section = _format_section(path, entry.content)
+        section_bytes = len(section.encode("utf-8"))
+        if entry.automatic:
+            if not automatic:
+                delta = _AUTOMATIC_MEMORY_WRAPPER_BYTES + section_bytes + (
+                    2 if manual else 1
+                )
+            else:
+                delta = section_bytes + 2
+        else:
+            delta = section_bytes + (2 if (manual or automatic) else 1)
+        if current_bytes + delta <= budget:
+            if entry.automatic:
+                automatic.append(section)
+            else:
+                manual.append(section)
+            current_bytes += delta
             admitted.append(path)
         else:
             skipped.append(entry.name)
