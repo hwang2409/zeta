@@ -58,6 +58,7 @@ from ...core.session_files import (
 )
 from ...core.store import ConversationStore
 from ...models.catalog import known_model_names
+from ...protocol.terminal_error import TerminalError, read_terminal_error
 from ...protocol.types import (
     Message,
     StructuredContentValue,
@@ -521,6 +522,8 @@ def _project_agent_status(
     if projection is not None:
         item["handoff_path"] = projection.handoff_path
         item["final_result"] = projection.readable_text
+    if state == "failed" and (error := read_terminal_error(lifecycle.get("terminal_error"))) is not None:
+        item["terminal_error"] = dict(error)
     if state == "idle":
         idle_since = lifecycle.get("idle_since")
         if type(idle_since) is str:
@@ -954,6 +957,7 @@ def agent_result(
     canceled: bool = False,
     notice: str | None = None,
     notice_items: Sequence[str] | None = None,
+    terminal_error: TerminalError | None = None,
     max_bytes: int = MAX_AGENT_RESULT_BYTES,
 ) -> dict[str, object]:
     structured_content: dict[str, object] = {
@@ -981,6 +985,8 @@ def agent_result(
             include_stats=include_stats,
         )
     state = terminal_state(error=error, canceled=canceled, status=status)
+    if state == "failed" and terminal_error is not None:
+        structured_content["terminal_error"] = terminal_error
     return build_agent_receipt(
         state,
         text,
