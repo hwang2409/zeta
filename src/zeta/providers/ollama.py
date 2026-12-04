@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
 from pathlib import Path
@@ -10,6 +9,7 @@ from typing import Any
 
 import httpx
 
+from .._fast_json import loads as fast_json_loads
 from ..core.slash import DEFAULT_OLLAMA_TOKEN_BUDGET, context_window
 from ..protocol.tool_batches import complete_tool_batches
 from ..protocol.types import (
@@ -382,8 +382,8 @@ class OllamaBackend(CompletionBackend):
                     if not line.strip():
                         continue
                     try:
-                        item = json.loads(line)
-                    except json.JSONDecodeError as exc:
+                        item = fast_json_loads(line)
+                    except ValueError as exc:
                         raise OllamaError(
                             "Ollama stream contained malformed JSON"
                         ) from exc
@@ -420,8 +420,8 @@ class OllamaBackend(CompletionBackend):
                             raise OllamaError("Ollama tool call name is invalid")
                         if isinstance(args, str):
                             try:
-                                args = json.loads(args)
-                            except json.JSONDecodeError as exc:
+                                args = fast_json_loads(args)
+                            except ValueError as exc:
                                 raise OllamaError(
                                     "Ollama tool arguments are malformed JSON"
                                 ) from exc

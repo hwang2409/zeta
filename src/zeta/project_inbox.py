@@ -5,6 +5,7 @@ from __future__ import annotations
 import codecs
 import datetime as dt
 import hashlib
+import heapq
 import json
 import logging
 import os
@@ -19,6 +20,12 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Literal
 
+from ._fast_json import (
+    dumps_bytes as _fast_json_dumps_bytes,
+)
+from ._fast_json import (
+    loads as _fast_json_loads,
+)
 from .core.session_files import (
     SessionError,
     atomic_publish_file,
@@ -45,6 +52,8 @@ from .storage_format import (
     reject_unknown_keys,
     require_closed_variant,
 )
+
+_STDLIB_JSON_LOADS = json.loads
 
 SCHEMA_VERSION = 1
 BODY_SPILL_BYTES = 64 * 1024
@@ -347,8 +356,7 @@ class ProjectInbox:
     def _delegations(self, project_id: str) -> set[tuple[str, str]]:
         path = self.registry.root / project_id / "inbox" / "delegations.json"
         try:
-            with path.open(encoding="utf-8") as stream:
-                value = json.load(stream)
+            value = _fast_json_loads(path.read_bytes())
         except FileNotFoundError:
             return set()
         if not isinstance(value, dict) or set(value) != {"schema_version", "delegations"}:
@@ -433,11 +441,10 @@ class ProjectInbox:
                 {"from_project": source, "kind": message_kind}
                 for source, message_kind in sorted(current)
             ]
-            payload = json.dumps(
+            payload = _fast_json_dumps_bytes(
                 {"schema_version": 1, "delegations": rows},
-                separators=(",", ":"),
                 sort_keys=True,
-            ).encode()
+            )
             inbox_fd = os.open(
                 "inbox", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=project_fd
             )
@@ -1229,8 +1236,11 @@ class ProjectInbox:
             data = stream.read(_MAX_FILE_BYTES + 1)
         if len(data) > _MAX_FILE_BYTES:
             raise InboxError(f"inbox message is too large: {name}")
+        decoder = (
+            _fast_json_loads if json.loads is _STDLIB_JSON_LOADS else json.loads
+        )
         return validate_inbox_record(
-            json.loads(data), name, bodies_fd=bodies_fd, resolve_body=resolve_body
+            decoder(data), name, bodies_fd=bodies_fd, resolve_body=resolve_body
         )
 
     def _read_directory(
@@ -1246,15 +1256,15 @@ class ProjectInbox:
         records = []
         names = os.listdir(directory_fd)
         if limit is not None:
-            names.sort(
+            names = heapq.nlargest(
+                limit,
+                names,
                 key=lambda name: (
                     os.stat(
                         name, dir_fd=directory_fd, follow_symlinks=False
                     ).st_mtime_ns
                 ),
-                reverse=True,
             )
-            names = names[:limit]
         else:
             names.sort()
         for name in names:

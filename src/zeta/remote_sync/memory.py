@@ -18,6 +18,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, Protocol
 
+from .._fast_json import (
+    dumps_bytes as _fast_json_dumps_bytes,
+)
+from .._fast_json import (
+    loads as _fast_json_loads,
+)
 from ..memory.entry_store import state_digest
 from ..memory.entry_sync import (
     EntryMemoryExport,
@@ -866,11 +872,7 @@ def _finish_entry_transition(
 
 
 def _sync_state_digest(state: dict[str, object]) -> str:
-    return hashlib.sha256(
-        json.dumps(
-            state, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-        ).encode()
-    ).hexdigest()
+    return hashlib.sha256(_fast_json_dumps_bytes(state, sort_keys=True)).hexdigest()
 
 def _read_state(
     project: Path,
@@ -889,7 +891,7 @@ def _read_state(
             encoded = stream.read(_MAX_STATE_BYTES + 1)
             if len(encoded) > _MAX_STATE_BYTES:
                 raise RemoteSyncError("memory synchronization state is invalid")
-        value = json.loads(encoded)
+        value = _fast_json_loads(encoded)
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise RemoteSyncError("memory synchronization state is invalid") from exc
     if not _valid_state(value, project_id):

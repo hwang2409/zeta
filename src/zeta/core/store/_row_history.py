@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import sqlite3
 import threading
@@ -10,6 +9,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
+from ..._fast_json import loads as _json_loads
 from ...protocol.types import (
     ASSISTANT_RESPONSE_ABORTED,
     ASSISTANT_RESPONSE_COMPLETED,
@@ -494,7 +494,7 @@ def nested_anchors(
                 "ORDER BY 1", (call_id, entry.seq, parent, entry.seq),
             )
             anchors.update(nested_approval_anchors(tuple(
-                ConversationEntry(seq, eid, pid, lane, kind, json.loads(data))
+                ConversationEntry(seq, eid, pid, lane, kind, _json_loads(data))
                 for seq, eid, pid, lane, kind, data in rows
             )))
     return frozenset(anchors)

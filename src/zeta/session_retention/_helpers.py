@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import fcntl
-import json
 import os
 import stat
 from collections.abc import Callable
@@ -11,6 +10,7 @@ from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 
+from .._fast_json import loads as fast_json_loads
 from ..attention_forks import read_attention_fork
 from ..attention_records import AttentionRecord
 from ..core.agent_state import _parse_agent_state
@@ -317,7 +317,7 @@ def _header_created_ns(directory_fd: int, scan: _ClosureBudget) -> int | None:
     if not first:
         return 0
     try:
-        header = json.loads(first)
+        header = fast_json_loads(first)
         text = header["data"]["created_at"]
         if header["type"] != "header" or type(text) is not str:
             raise ValueError

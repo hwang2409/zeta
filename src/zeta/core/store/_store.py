@@ -27,6 +27,7 @@ from contextlib import (  # noqa: F401 - re-exported by the store facade
 from pathlib import Path
 from typing import Any, Self  # noqa: F401 - re-exported by the store facade
 
+from ..._fast_json import dumps_bytes as _json_dumps_bytes
 from ...agent.receipt import encode_json
 from ...locking import shape_lock
 from ...protocol.types import (
@@ -696,7 +697,10 @@ class ConversationStore(
             self._validate_entries(approvals, {entry.id for entry in entries})
         finally:
             self._resident_rows.truncate_to(resident_length)
-        encoded_rows = [encode_json(entry.to_dict()) + b"\n" for entry in entries]
+        encoded_rows = [
+            (_b if (_b := _json_dumps_bytes(entry.to_dict(), sort_keys=True)).isascii() else encode_json(entry.to_dict())) + b"\n"
+            for entry in entries
+        ]
         encoded = b"".join(encoded_rows)
         self._write_bytes(encoded)
         start_offset = (
@@ -782,7 +786,8 @@ class ConversationStore(
                     self._validate_entries()
                 finally:
                     self._resident_rows.truncate_to(resident_length)
-        encoded_length = len(encode_json(entry.to_dict())) + 1
+        _encoded = _json_dumps_bytes(entry.to_dict(), sort_keys=True)
+        encoded_length = len(_encoded if _encoded.isascii() else encode_json(entry.to_dict())) + 1
         previous_deadline = self._write_deadline
         self._write_deadline = deadline
         try:

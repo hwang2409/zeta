@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
 from collections import OrderedDict
@@ -11,6 +10,8 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..._fast_json import dumps_bytes as _json_dumps_bytes
+from ..._fast_json import loads as _json_loads
 from ...agent.receipt import encode_json
 from ...protocol.types import Message, is_passive_harness_message
 from ..checkpoints import (
@@ -167,7 +168,7 @@ class StartupFactsMixin:
 
 
 def _message_identity_digest(message: Mapping[str, object]) -> str:
-    return hashlib.sha256(encode_json(message)).hexdigest()
+    return hashlib.sha256(_encode_ascii_json_bytes(message)).hexdigest()
 
 
 def _message_projection_digest(message: Mapping[str, object]) -> str:
@@ -182,7 +183,7 @@ def _message_projection_digest(message: Mapping[str, object]) -> str:
             projection["metadata"] = projection_metadata
         else:
             projection.pop("metadata", None)
-    return hashlib.sha256(encode_json(projection)).hexdigest()
+    return hashlib.sha256(_encode_ascii_json_bytes(projection)).hexdigest()
 
 
 def _message_facts(entry: ConversationEntry) -> MessageFacts:
@@ -237,9 +238,16 @@ def row_facts(entry: ConversationEntry) -> object | None:
     return None
 
 
+def _encode_ascii_json_bytes(value: object) -> bytes:
+    encoded = _json_dumps_bytes(value, sort_keys=True)
+    if encoded.isascii():
+        return encoded
+    return encode_json(value)
+
+
 def decode_row_facts(raw: str | bytes) -> object:
     try:
-        stored = json.loads(raw)
+        stored = _json_loads(raw)
     except (ValueError, TypeError) as exc:
         raise ConversationIntegrityError("warm row facts are malformed") from exc
     if isinstance(stored, list):
@@ -387,7 +395,7 @@ class ResidentRows:
         self, entry: ConversationEntry, *, offset: int, length: int
     ) -> tuple[RowRef | None, RowRef]:
         previous = self.rows[-1] if self.rows else None
-        size = length or len(encode_json(entry.to_dict())) + 1
+        size = length or len(_encode_ascii_json_bytes(entry.to_dict())) + 1
         if not self.rows and offset == 0:
             self._relative_offsets = True
         elif self._relative_offsets and previous is not None:
@@ -415,7 +423,7 @@ class ResidentRows:
     ) -> None:
         offset = start_offset
         for entry in entries:
-            length = len(encode_json(entry.to_dict())) + 1
+            length = len(_encode_ascii_json_bytes(entry.to_dict())) + 1
             self.append(
                 entry,
                 offset=0 if offset is None else offset,
@@ -772,7 +780,7 @@ class ResidentRows:
                 entry = self.payloads.get(ref.seq)
                 if entry is None:
                     fd = self._open_source() if fd is None else fd
-                    entry = json.loads(self._raw(fd, ref))
+                    entry = _json_loads(self._raw(fd, ref))
                     if (
                         entry.get("seq") != ref.seq
                         or entry.get("id") != ref.id

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Mapping
 from typing import Any
 
+from .._fast_json import loads as fast_json_loads
 from ..accounts.exhaustion import classify_subscription_limit
 from ..oauth import error_body_excerpt
 from .transport import retry_after_seconds
@@ -131,8 +131,8 @@ def http_error(
 
 def _is_context_overflow_body(body: bytes) -> bool:
     try:
-        payload: Any = json.loads(body)
-    except (json.JSONDecodeError, TypeError):
+        payload: Any = fast_json_loads(body)
+    except (ValueError, TypeError):
         return False
     if not isinstance(payload, Mapping):
         return False
@@ -147,8 +147,8 @@ def _is_context_overflow_body(body: bytes) -> bool:
 
 def _is_overloaded_body(body: bytes) -> bool:
     try:
-        payload: Any = json.loads(body)
-    except (json.JSONDecodeError, TypeError):
+        payload: Any = fast_json_loads(body)
+    except (ValueError, TypeError):
         return False
     if not isinstance(payload, Mapping):
         return False

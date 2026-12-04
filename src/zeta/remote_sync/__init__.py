@@ -23,6 +23,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
+from .._fast_json import (
+    dumps_bytes as _fast_json_dumps_bytes,
+)
+from .._fast_json import (
+    loads as _fast_json_loads,
+)
 from ..core.process_env import subprocess_env
 from ..core.session import SessionManager
 from ..core.session_execution import RUNTIME_LEASE_NAME
@@ -539,7 +545,14 @@ def _rewrite_cwd(snapshot: Path, cwd: Path) -> None:
     meta = _read_json(meta_path)
     meta["cwd"] = cwd_text
     _write_metadata(meta_path, meta)
-    for log in snapshot.rglob("conversation.jsonl"):
+    conversation_logs: list[Path] = []
+    state_paths: list[Path] = []
+    for dirpath, _dirnames, filenames in os.walk(snapshot):
+        if "conversation.jsonl" in filenames:
+            conversation_logs.append(Path(dirpath) / "conversation.jsonl")
+        if "session_state.json" in filenames:
+            state_paths.append(Path(dirpath) / "session_state.json")
+    for log in conversation_logs:
         temporary = log.with_name(f".{log.name}.{os.getpid()}.tmp")
         original = log.stat()
         try:
@@ -551,13 +564,10 @@ def _rewrite_cwd(snapshot: Path, cwd: Path) -> None:
                     b"\n"
                 ):
                     raise RemoteSyncError(f"conversation header is too large: {log}")
-                header = json.loads(first)
+                header = _fast_json_loads(first)
                 header["data"]["cwd"] = cwd_text
                 with temporary.open("xb") as output:
-                    output.write(
-                        json.dumps(header, separators=(",", ":")).encode("utf-8")
-                        + b"\n"
-                    )
+                    output.write(_fast_json_dumps_bytes(header) + b"\n")
                     shutil.copyfileobj(source, output, length=1024 * 1024)
             temporary.chmod(0o600)
             # A cwd rewrite is not activity; keep the transcript's retention age.
@@ -565,7 +575,7 @@ def _rewrite_cwd(snapshot: Path, cwd: Path) -> None:
             os.replace(temporary, log)
         finally:
             temporary.unlink(missing_ok=True)
-    for state_path in snapshot.rglob("session_state.json"):
+    for state_path in state_paths:
         state = _read_json(state_path)
         state["bash_cwd"] = cwd_text
         _write_json(state_path, state)
@@ -787,7 +797,7 @@ def _atomic_copy_file(source: Path, destination: Path) -> None:
 
 def _read_json(path: Path) -> dict[str, object]:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        value = _fast_json_loads(path.read_bytes())
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise RemoteSyncError(f"cannot read transfer data: {path}") from exc
     if not isinstance(value, dict):

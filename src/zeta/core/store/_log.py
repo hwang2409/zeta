@@ -22,6 +22,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
+from ..._fast_json import dumps_bytes as _json_dumps_bytes
 from ...agent.receipt import encode_json
 from ...protocol.types import Message
 from ...storage_format import StorageFeature, feature_enabled
@@ -506,7 +507,11 @@ class ConversationLogMixin:
 
     @staticmethod
     def _encoded_entry_line(entry: ConversationEntry) -> bytes:
-        return _SORTED_JSON_ENCODE(entry.to_dict()).encode("utf-8") + b"\n"
+        payload = entry.to_dict()
+        encoded = _json_dumps_bytes(payload, sort_keys=True)
+        if encoded.isascii():
+            return encoded + b"\n"
+        return _SORTED_JSON_ENCODE(payload).encode("utf-8") + b"\n"
 
     @staticmethod
     def _next_entry_prefix_digest(previous: bytes, encoded_line: bytes) -> bytes:
@@ -1256,7 +1261,8 @@ class ConversationLogMixin:
         )
 
     def _write_line(self: ConversationStore, row: dict[str, Any]) -> None:
-        encoded = encode_json(row) + b"\n"
+        encoded_row = _json_dumps_bytes(row, sort_keys=True)
+        encoded = (encoded_row if encoded_row.isascii() else encode_json(row)) + b"\n"
         if (
             self._write_deadline is not None
             and time.monotonic() >= self._write_deadline

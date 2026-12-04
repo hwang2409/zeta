@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import json
+from .._fast_json import dumps_bytes as fast_json_dumps_bytes
 import os
 import time
 from collections.abc import Mapping
@@ -276,6 +276,4 @@ def _truncate(value: str, max_bytes: int) -> str:
 
 
 def _json_line(value: Mapping[str, Any]) -> bytes:
-    return (json.dumps(value, separators=(",", ":"), ensure_ascii=False) + "\n").encode(
-        "utf-8"
-    )
+    return fast_json_dumps_bytes(value) + b"\n"

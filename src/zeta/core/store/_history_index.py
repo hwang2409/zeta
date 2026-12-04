@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..._fast_json import dumps_bytes as _json_dumps_bytes
+from ..._fast_json import loads as _json_loads
 from ...agent.receipt import encode_json
 from ...protocol.types import ToolCall
 from .. import history_status, session_files
@@ -27,6 +29,13 @@ _SORTED_JSON_ENCODE = json.JSONEncoder(
 _ORDERED_JSON_ENCODE = json.JSONEncoder(
     ensure_ascii=True, separators=(",", ":")
 ).encode
+
+
+def _encode_ascii_json_bytes(value: object) -> bytes:
+    encoded = _json_dumps_bytes(value, sort_keys=True)
+    if encoded.isascii():
+        return encoded
+    return encode_json(value)
 
 if TYPE_CHECKING:
     from ._store import ConversationStore
@@ -206,12 +215,18 @@ class HistoryIndex:
 
     @staticmethod
     def _value(value: object) -> str:
+        encoded = _json_dumps_bytes(value, sort_keys=True)
+        if encoded.isascii():
+            return encoded.decode("ascii")
         return _SORTED_JSON_ENCODE(value)
 
     @staticmethod
     def _value_ordered(value: object) -> str:
         # Approval-resolution data is read back and reserialized for a
         # byte-identical transcript row, so its key order must be preserved.
+        encoded = _json_dumps_bytes(value)
+        if encoded.isascii():
+            return encoded.decode("ascii")
         return _ORDERED_JSON_ENCODE(value)
 
     @staticmethod
@@ -386,7 +401,7 @@ class HistoryIndex:
                         "parent_id": row[2],
                         "lane": row[3],
                         "type": row[4],
-                        "data": json.loads(row[5]),
+                        "data": _json_loads(row[5]),
                     }
                     for row in payload_rows
                 ]
@@ -573,7 +588,7 @@ class HistoryIndex:
     @staticmethod
     def _entry_digest(previous: bytes, entry: object) -> bytes:
         value = entry if isinstance(entry, Mapping) else entry.to_dict()
-        return hashlib.sha256(previous + encode_json(value) + b"\n").digest()
+        return hashlib.sha256(previous + _encode_ascii_json_bytes(value) + b"\n").digest()
 
     def _suffix_start(
         self,
@@ -696,7 +711,7 @@ class HistoryIndex:
             )
             from ._rows import row_facts
 
-            lengths = [len(encode_json(entry.to_dict())) + 1 for entry in entries]
+            lengths = [len(_encode_ascii_json_bytes(entry.to_dict())) + 1 for entry in entries]
             offset = int(history_status.facts(facts)["byte_boundary"]) - sum(lengths)
             warm_rows = []
             for entry, length in zip(entries, lengths, strict=True):
@@ -876,7 +891,7 @@ class HistoryIndex:
         groups: list[list[ConversationEntry]] = [[] for _ in range(stop - start)]
         request_ids: set[str] = set()
         for seq, entry_id, parent_id, lane, entry_type, data_json, group in raw:
-            data = json.loads(data_json)
+            data = _json_loads(data_json)
             if entry_type == "approval_resolution":
                 request_ids.add(data["request_id"])
             if entry_type == "client_delivery" and data.get("status") in {"delivered", "dropped"}:
@@ -885,7 +900,7 @@ class HistoryIndex:
                     (data.get("delivery_id"),),
                 ).fetchone()
                 if accepted is not None:
-                    data = {**data, "_accepted_message": json.loads(accepted[0])}
+                    data = {**data, "_accepted_message": _json_loads(accepted[0])}
             groups[int(group) - start].append(
                 ConversationEntry(seq, entry_id, parent_id, lane, entry_type, data)
             )
@@ -898,7 +913,7 @@ class HistoryIndex:
             return {}
         placeholders = ",".join("?" for _ in request_ids)
         return {
-            request_id: json.loads(tool_call)
+            request_id: _json_loads(tool_call)
             for request_id, tool_call in connection.execute(
                 f"SELECT request_id,tool_call FROM approval_calls WHERE request_id IN ({placeholders})",
                 tuple(request_ids),
@@ -985,7 +1000,7 @@ class HistoryIndex:
                 groups = tuple(
                     (
                         ConversationEntry(
-                            seq, entry_id, parent_id, lane, entry_type, json.loads(data)
+                            seq, entry_id, parent_id, lane, entry_type, _json_loads(data)
                         ),
                     )
                     for seq, entry_id, parent_id, lane, entry_type, data in rows
@@ -1053,7 +1068,7 @@ class HistoryIndex:
                     return None
                 seq, entry_id, parent_id, lane, entry_type, data = row
                 return ConversationEntry(
-                    seq, entry_id, parent_id, lane, entry_type, json.loads(data)
+                    seq, entry_id, parent_id, lane, entry_type, _json_loads(data)
                 )
             finally:
                 connection.close()
@@ -1091,7 +1106,7 @@ class HistoryIndex:
                         "message": {
                             "role": "assistant",
                             "content": [
-                                {"type": "tool_use", "tool_call": json.loads(call_data)}
+                                {"type": "tool_use", "tool_call": _json_loads(call_data)}
                             ],
                         }
                     },
@@ -1145,7 +1160,7 @@ class HistoryIndex:
         if not rows:
             return None
         request_entry_id, tool_call, decision = rows[0]
-        return IndexedApprovalState(request_entry_id, json.loads(tool_call), decision)
+        return IndexedApprovalState(request_entry_id, _json_loads(tool_call), decision)
 
     def approval_resolution(
         self, facts: object, request_id: str
@@ -1158,7 +1173,7 @@ class HistoryIndex:
         return (
             None
             if not rows
-            else IndexedApprovalResolution(json.loads(rows[0][0]))
+            else IndexedApprovalResolution(_json_loads(rows[0][0]))
         )
 
     def pending_approval_page(
@@ -1188,7 +1203,7 @@ class HistoryIndex:
         )
         seqs = {row[1] for row in rows}
         return IndexedPendingApprovalPage(
-            tuple((request_id, json.loads(tool_call)) for request_id, _seq, tool_call in rows),
+            tuple((request_id, _json_loads(tool_call)) for request_id, _seq, tool_call in rows),
             int(rows[-1][1]) if len(seqs) == limit else None,
         )
 
@@ -1397,7 +1412,7 @@ class HistoryPageStoreMixin:
         digest = self._entry_prefix_digest
         for entry in entries:
             digest = self._next_entry_prefix_digest(
-                digest, encode_json(entry.to_dict()) + b"\n"
+                digest, _encode_ascii_json_bytes(entry.to_dict()) + b"\n"
             )
         facts = self._history_index_facts()
         last = entries[-1]

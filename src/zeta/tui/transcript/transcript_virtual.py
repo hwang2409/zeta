@@ -204,7 +204,11 @@ class TranscriptVirtualMixin:
                 search_rendered = rendered[2]
             else:
                 search_rendered = self._search_rendered(unit, actual_width)
-            plain = Text.from_ansi(search_rendered).plain
+            plain = (
+                re_ansi.sub("", search_rendered)
+                if "\x1b" in search_rendered
+                else search_rendered
+            )
         self._unit_search_cache.setdefault(unit.key, {})[actual_width] = (
             revision,
             plain,
@@ -526,29 +530,28 @@ class TranscriptVirtualMixin:
             return lines, [
                 (unit, base_offset + offset) for offset in range(len(lines))
             ]
-        rendered_entry = self._render_cache.get(unit.key)
+        cache_key = (width, revision, self._search_active)
         line_entry = self._unit_lines_cache.get(unit.key)
         location_entry = self._unit_locations_cache.get(unit.key)
         if (
-            rendered_entry is not None
-            and rendered_entry[:2] == (width, revision)
-            and line_entry is not None
-            and line_entry[0] is rendered_entry[2]
+            line_entry is not None
+            and line_entry[0] == cache_key
             and location_entry is not None
-            and location_entry[0] is rendered_entry[2]
+            and location_entry[0] == cache_key
         ):
             lines = line_entry[1]
-            self._unit_heights[(width, unit.key, revision)] = len(lines)
-            self._remember_unit_height(width, index, len(lines))
-            return lines, [(unit, offset) for offset in location_entry[2]]
+            height_key = (width, unit.key, revision)
+            line_count = len(lines)
+            if self._unit_heights.get(height_key) != line_count:
+                self._unit_heights[height_key] = line_count
+                self._remember_unit_height(width, index, line_count)
+            return lines, location_entry[3]
         lines = self._unit_parsed_lines(unit, width)
-        self._unit_heights[(width, unit.key, revision)] = len(lines)
-        self._remember_unit_height(width, index, len(lines))
-        # ``_unit_parsed_lines`` populated the render cache. Avoid even a
-        # cached _render_unit call so count-based work remains viewport-bound.
-        rendered = self._render_cache[unit.key][2]
-        _plain, offsets = self._unit_locations(unit, width, rendered)
-        return lines, [(unit, offset) for offset in offsets]
+        line_count = len(lines)
+        self._unit_heights[(width, unit.key, revision)] = line_count
+        self._remember_unit_height(width, index, line_count)
+        self._unit_locations(unit, width)
+        return lines, self._unit_locations_cache[unit.key][3]
 
     def _height_index(self, width: int) -> _HeightIndex:
         index = self._height_indexes.get(width)
@@ -854,13 +857,13 @@ class TranscriptVirtualMixin:
     @staticmethod
     def _plain_lines(rendered: str) -> list[str]:
         if "\x1b" in rendered:
-            rendered = Text.from_ansi(rendered).plain
+            rendered = re_ansi.sub("", rendered)
         return rendered.splitlines() or [""]
 
     @staticmethod
     def _strip_padding(line: str) -> str:
         if "\x1b" in line:
-            line = Text.from_ansi(line).plain
+            line = re_ansi.sub("", line)
         return line.rstrip()
 
     @staticmethod

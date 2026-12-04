@@ -5,10 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 from collections.abc import Mapping
 from enum import Enum, StrEnum
 from typing import Any
 
+import orjson
+
+from .. import _fast_json as fast_json
 from .resource_protocol import Access, ResourceDescriptor, collect_families
 
 logger = logging.getLogger(__name__)
@@ -834,18 +838,21 @@ class FrameCodec:
                 request_id=_request_id_hint(line[:MAX_FRAME_BYTES]),
             )
         try:
-            value = _JSON_DECODER.decode(line.decode("utf-8"))
-        except (
-            UnicodeDecodeError,
-            json.JSONDecodeError,
-            RecursionError,
-            ValueError,
-        ) as exc:
-            raise ProtocolError(
-                ErrorDescriptor.PARSE_ERROR,
-                "invalid JSON frame",
-                request_id=_request_id_hint(line),
-            ) from exc
+            value = fast_json.loads(line)
+        except json.JSONDecodeError:
+            try:
+                value = _JSON_DECODER.decode(line.decode("utf-8"))
+            except (
+                UnicodeDecodeError,
+                json.JSONDecodeError,
+                RecursionError,
+                ValueError,
+            ) as exc:
+                raise ProtocolError(
+                    ErrorDescriptor.PARSE_ERROR,
+                    "invalid JSON frame",
+                    request_id=_request_id_hint(line),
+                ) from exc
         if not isinstance(value, dict) or value.get("jsonrpc") != "2.0":
             raise ProtocolError(
                 ErrorDescriptor.INVALID_REQUEST,
@@ -854,6 +861,21 @@ class FrameCodec:
             )
 
         raw_request_id = value.get("id")
+        if type(raw_request_id) is float:
+            try:
+                value = _JSON_DECODER.decode(line.decode("utf-8"))
+            except (
+                UnicodeDecodeError,
+                json.JSONDecodeError,
+                RecursionError,
+                ValueError,
+            ) as exc:
+                raise ProtocolError(
+                    ErrorDescriptor.PARSE_ERROR,
+                    "invalid JSON frame",
+                    request_id=_request_id_hint(line),
+                ) from exc
+            raw_request_id = value.get("id")
         request_id = _safe_request_id(raw_request_id)
         if isinstance(raw_request_id, _OversizedInteger):
             raise ProtocolError(
@@ -1008,7 +1030,13 @@ class FrameCodec:
 
     @staticmethod
     def _json_bytes(value: object) -> _Frame:
-        return _Frame((_JSON_ENCODER.encode(value) + "\n").encode("utf-8"))
+        try:
+            raw = orjson.dumps(value, option=_ORJSON_FRAME_OPT)
+        except TypeError:
+            return _Frame((_JSON_ENCODER.encode(value) + "\n").encode("utf-8"))
+        if b"null" in raw:
+            _reject_nonfinite_floats(value)
+        return _Frame(raw)
 
     def _minimal_error(
         self, request_id: str | int | None, descriptor: ErrorDescriptor, message: str
@@ -1060,6 +1088,35 @@ def _parse_integer(value: str) -> int | _OversizedInteger:
 
 def _reject_constant(value: str) -> None:
     raise ValueError(f"invalid JSON constant: {value}")
+
+
+_ORJSON_FRAME_OPT = orjson.OPT_APPEND_NEWLINE
+_ISFINITE = math.isfinite
+
+
+def _reject_nonfinite_floats(value: object) -> None:
+    """Reject NaN/Infinity floats to preserve stdlib allow_nan=False semantics."""
+    value_type = type(value)
+    if value_type is float:
+        if not _ISFINITE(value):
+            raise ValueError(f"Out of range float values are not JSON compliant: {value!r}")
+        return
+    if value_type is dict:
+        for item in value.values():
+            item_type = type(item)
+            if item_type is str or item_type is int or item_type is bool or item is None:
+                continue
+            _reject_nonfinite_floats(item)
+        return
+    if value_type is list or value_type is tuple:
+        for item in value:
+            item_type = type(item)
+            if item_type is str or item_type is int or item_type is bool or item is None:
+                continue
+            _reject_nonfinite_floats(item)
+        return
+    if isinstance(value, float) and not _ISFINITE(value):
+        raise ValueError(f"Out of range float values are not JSON compliant: {value!r}")
 
 
 _JSON_ENCODER = json.JSONEncoder(

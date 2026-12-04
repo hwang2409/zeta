@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import fcntl
-import json
 import logging
 import os
 import re
@@ -17,6 +16,10 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
+
+from zeta._fast_json import dumps_bytes as _json_dumps_bytes
+from zeta._fast_json import dumps_str as _json_dumps_str
+from zeta._fast_json import loads as _json_loads
 
 if TYPE_CHECKING:
     from zeta.project_registry import ProjectRegistry
@@ -122,7 +125,7 @@ class _StoredCursor:
             self.source_size,
             self.incremental_ready,
             self.last_entry_id,
-            tuple(json.loads(self.active_tail_json)),
+            tuple(_json_loads(self.active_tail_json)),
             self.prefix_digest,
         )
 
@@ -608,14 +611,13 @@ class TranscriptIndex:
                 self.project_id, source.session_id, render_rows
             )
             active_tail = _active_tail(render_rows)
-        tail_json = (
-            "[]"
-            if not active_tail
-            else json.dumps(active_tail, separators=(",", ":"), sort_keys=True)
-        )
-        incremental_ready = len(tail_json.encode("utf-8")) <= MAX_ACTIVE_TAIL_BYTES
-        if not incremental_ready:
+        if not active_tail:
             tail_json = "[]"
+            incremental_ready = True
+        else:
+            tail_bytes = _json_dumps_bytes(active_tail, sort_keys=True)
+            incremental_ready = len(tail_bytes) <= MAX_ACTIVE_TAIL_BYTES
+            tail_json = tail_bytes.decode("utf-8") if incremental_ready else "[]"
         return _PreparedAppend(
             source=source,
             expected_cursor=snapshot.expected,
@@ -749,7 +751,7 @@ class TranscriptIndex:
                 payload.extend(chunk)
             if len(payload) > MAX_META_BYTES:
                 return False
-            value = json.loads(payload)
+            value = _json_loads(payload)
         except (OSError, ValueError, TypeError):
             return False
         finally:
@@ -803,9 +805,7 @@ class TranscriptIndex:
         active_tail_json = (
             "[]"
             if raw_tail == "[]"
-            else json.dumps(
-                json.loads(raw_tail), separators=(",", ":"), sort_keys=True
-            )
+            else _json_dumps_str(_json_loads(raw_tail), sort_keys=True)
         )
         return _StoredCursor(
             *(int(row[index]) for index in range(7)),

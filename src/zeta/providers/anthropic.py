@@ -17,6 +17,7 @@ from urllib.parse import urlencode
 
 import httpx
 
+from .._fast_json import dumps_bytes as fast_json_dumps_bytes
 from ..oauth import OAuthTokens, _display_metadata, error_body_excerpt
 from .anthropic_payload import (
     ANTHROPIC_MAX_BASE64_CHARACTERS,
@@ -1307,6 +1308,4 @@ def build_request_payload(
 
 
 def serialize_request_payload(payload: Mapping[str, Any]) -> bytes:
-    return json.dumps(
-        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-    ).encode()
+    return fast_json_dumps_bytes(payload, sort_keys=True)

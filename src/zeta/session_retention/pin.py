@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import json
 import os
 import stat
 from pathlib import Path
 
+from .._fast_json import loads as fast_json_loads
 from ..core.session_files import (
     SessionError,
     atomic_publish_file,
@@ -28,11 +28,23 @@ def is_retention_pinned(directory_fd: int, *, scan=None) -> bool:
         fd = open_session_file(directory_fd, RETENTION_PIN_FILENAME, os.O_RDONLY)
     except FileNotFoundError:
         try:
-            charge = scan.charge_entry if scan is not None else (lambda _size: None)
-            with _PinEntryScan(directory_fd, charge) as entries:
+            if scan is None:
+                dir_fd = os.open(
+                    ".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory_fd
+                )
+                try:
+                    prefix = f".{RETENTION_PIN_FILENAME}."
+                    with os.scandir(dir_fd) as entries:
+                        return any(
+                            entry.name.startswith(prefix) and entry.name.endswith(".tmp")
+                            for entry in entries
+                        )
+                finally:
+                    os.close(dir_fd)
+            with _PinEntryScan(directory_fd, scan.charge_entry) as entries:
+                prefix = f".{RETENTION_PIN_FILENAME}."
                 return any(
-                    entry.name.startswith(f".{RETENTION_PIN_FILENAME}.")
-                    and entry.name.endswith(".tmp")
+                    entry.name.startswith(prefix) and entry.name.endswith(".tmp")
                     for entry in entries
                 )
         except OSError:
@@ -51,8 +63,8 @@ def is_retention_pinned(directory_fd: int, *, scan=None) -> bool:
         with os.fdopen(fd, "rb") as stream:
             fd = -1
             try:
-                json.loads(stream.read(_MAX_PIN_BYTES + 1))
-            except (UnicodeDecodeError, json.JSONDecodeError, OSError):
+                fast_json_loads(stream.read(_MAX_PIN_BYTES + 1))
+            except (UnicodeDecodeError, ValueError, OSError):
                 return True
         return True
     except (OSError, ValueError):

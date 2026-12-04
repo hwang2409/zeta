@@ -29,6 +29,8 @@ from typing import Any, Protocol
 
 import httpx
 
+from .._fast_json import dumps_bytes as fast_json_dumps_bytes
+from .._fast_json import loads as fast_json_loads
 from ..core.session_files import (
     child_directory,
     open_session_file,
@@ -209,13 +211,17 @@ class AccountStore(_AccountRegistry):
                 stack.enter_context(self._lock_at(lock_fd, name, wait=wait))
             yield
 
+    def _read_usage_bytes_at(self, home_fd: int, account: AccountId) -> bytes | None:
+        try:
+            with _open_account_directory(home_fd, account) as account_fd:
+                return _read_optional_bytes(account_fd, "usage.json")
+        except FileNotFoundError:
+            return None
+
     def _read_usage_bytes(self, account: AccountId) -> bytes | None:
         try:
-            with (
-                _owned_fd(os.open(self.home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)) as home_fd,
-                _open_account_directory(home_fd, account) as account_fd,
-            ):
-                return _read_optional_bytes(account_fd, "usage.json")
+            with _owned_fd(os.open(self.home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)) as home_fd:
+                return self._read_usage_bytes_at(home_fd, account)
         except FileNotFoundError:
             return None
 
@@ -225,7 +231,7 @@ class AccountStore(_AccountRegistry):
             _account_directory(home_fd, account) as account_fd,
         ):
             publish_mapping(
-                self.home, account_fd, "usage.json", json.loads(data), atomic_publish
+                self.home, account_fd, "usage.json", fast_json_loads(data), atomic_publish
             )
             _fsync_directory(account_fd)
 
@@ -321,7 +327,7 @@ class AccountStore(_AccountRegistry):
             for item in availability.catalog_display(registry):
                 available = _listed_tokens(home_fd, item.account) is not None
                 try:
-                    usage = read_usage(self, item.account)
+                    usage = read_usage(self, item.account, _home_fd=home_fd)
                 except (OverflowError, RecursionError):
                     usage = UsageState(None, "usage unknown", "invalid usage response")
                 displays.append(availability.AccountDisplay(
@@ -329,7 +335,7 @@ class AccountStore(_AccountRegistry):
                 ))
                 # Do not hash tokens or derived freshness, which can change without a file write.
                 content.append((str(item.account), item.label, available, usage_json(usage)["snapshot"]))
-            revision = hashlib.sha256(json.dumps((defaults, content), sort_keys=True).encode()).hexdigest()
+            revision = hashlib.sha256(fast_json_dumps_bytes((defaults, content), sort_keys=True)).hexdigest()
         return revision, displays, defaults
 
     def list_display(self) -> list[availability.AccountDisplay]:
@@ -721,7 +727,7 @@ class AccountStore(_AccountRegistry):
                 "account registry change is invalid; accounts.json was not changed"
             ) from exc
         raw = _read_optional(home_fd, "accounts.json")
-        current = json.loads(raw) if raw is not None else {}
+        current = fast_json_loads(raw) if raw is not None else {}
         mutations = [
             SetValue(("version",), 1),
             SetValue(("accounts",), value["accounts"]),
@@ -1059,7 +1065,7 @@ def _bounded_guard(
 def _read_child_account_pins(path: Path) -> Mapping[str, Any]:
     directory_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        lifecycle = json.loads(read_session_file(directory_fd, "agent_lifecycle.json"))
+        lifecycle = fast_json_loads(read_session_file(directory_fd, "agent_lifecycle.json"))
     except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
         raise AccountError("could not verify live child account pins") from exc
     finally:
@@ -1177,7 +1183,7 @@ def _open_account_directory(home_fd: int, account: AccountId) -> Iterator[int]:
 
 
 def _token_bytes(tokens: OAuthTokens) -> bytes:
-    return (json.dumps(tokens.to_dict(), separators=(",", ":")) + "\n").encode()
+    return fast_json_dumps_bytes(tokens.to_dict()) + b"\n"
 
 
 def _delete_publication_pending(directory_fd: int) -> None:
@@ -1336,7 +1342,7 @@ def _failed_path(home: Path, name: str) -> Path:
 
 def _tokens_from_bytes(credential: bytes) -> OAuthTokens:
     try:
-        value = json.loads(credential)
+        value = fast_json_loads(credential)
         if not isinstance(value, Mapping):
             raise TypeError
         return OAuthTokens.from_mapping(value, error_type=AccountError)

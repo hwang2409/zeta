@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
-import json
 import os
 import re
 import threading
@@ -12,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .._fast_json import loads as _fast_json_loads
 from ..core.session_files import (
     SessionError,
     atomic_publish_file,
@@ -580,13 +580,21 @@ class SentMessageTracker:
         return record["created_at"], record["id"]
 
     def _prune(self) -> None:
-        while len(self._records) > SENT_HISTORY_LIMIT:
-            terminal = next((r for r in self._records if "done" in r["reported"]), None)
-            if terminal is None:
-                return
-            self._records.remove(terminal)
-            self._pending.discard(terminal["id"])
-            self._deleted_ids.add(terminal["id"])
+        excess = len(self._records) - SENT_HISTORY_LIMIT
+        if excess <= 0:
+            return
+        kept: list[dict[str, Any]] = []
+        removed = 0
+        for record in self._records:
+            if removed < excess and "done" in record["reported"]:
+                record_id = record["id"]
+                self._pending.discard(record_id)
+                self._deleted_ids.add(record_id)
+                removed += 1
+            else:
+                kept.append(record)
+        if removed:
+            self._records = kept
 
     def _load_state(self) -> _Missing | _Loaded | _Broken:
         path = self.path
@@ -600,7 +608,7 @@ class SentMessageTracker:
         if len(payload) > _MAX_FILE_BYTES:
             return _Broken(path, "too_large")
         try:
-            value = json.loads(payload)
+            value = _fast_json_loads(payload)
         except (ValueError, RecursionError):
             return _Broken(path, "invalid_json")
         return self._classify_value(value)

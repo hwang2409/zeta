@@ -8,7 +8,6 @@ manifest replay, and bounded tree removal behind one ``advance`` interface.
 from __future__ import annotations
 
 import errno
-import json
 import os
 import stat
 import time
@@ -19,6 +18,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
 
+from .._fast_json import loads as fast_json_loads
 from ..attention_forks import remove_attention_source_links
 from ..attention_records import remove_fork_session_links
 from ..core.session_files import (
@@ -717,7 +717,7 @@ def _read_optional_validated_json(directory_fd, name, validate) -> dict | None:
             raise TransactionError(f"unsafe retention record: {name}")
         with os.fdopen(fd, "rb") as stream:
             fd = -1
-            value = json.load(stream)
+            value = fast_json_loads(stream.read())
     except (OSError, ValueError) as exc:
         raise TransactionError(f"malformed retention record: {name}") from exc
     finally:

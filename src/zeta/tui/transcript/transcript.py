@@ -6,6 +6,7 @@ import asyncio
 import re
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
+from functools import lru_cache
 from io import StringIO
 from typing import TYPE_CHECKING, TypeVar
 
@@ -16,7 +17,9 @@ from prompt_toolkit.layout.containers import Window
 from prompt_toolkit.layout.controls import UIContent, UIControl
 from prompt_toolkit.layout.dimension import AnyDimension, Dimension
 from prompt_toolkit.mouse_events import MouseEvent, MouseEventType
+from rich.color import ColorType
 from rich.console import Console, RenderableType
+from rich.style import Style
 from rich.text import Text
 
 from ...protocol.types import (
@@ -40,6 +43,66 @@ from .transcript_search import (
     SearchMatch,
     find_matches,
 )
+
+_ANSI_STANDARD_NAMES = (
+    "ansiblack",
+    "ansired",
+    "ansigreen",
+    "ansiyellow",
+    "ansiblue",
+    "ansimagenta",
+    "ansicyan",
+    "ansiwhite",
+    "ansibrightblack",
+    "ansibrightred",
+    "ansibrightgreen",
+    "ansibrightyellow",
+    "ansibrightblue",
+    "ansibrightmagenta",
+    "ansibrightcyan",
+    "ansibrightwhite",
+)
+
+
+@lru_cache(maxsize=512)
+def _rich_style_to_pt(style: Style | None) -> str:
+    if style is None or style == Style.null():
+        return ""
+    parts: list[str] = []
+    color = style.color
+    if color is not None:
+        if color.type == ColorType.DEFAULT:
+            parts.append("ansidefault")
+        elif color.type == ColorType.STANDARD and color.number is not None and 0 <= color.number < 16:
+            parts.append(_ANSI_STANDARD_NAMES[color.number])
+        else:
+            tc = color.get_truecolor()
+            parts.append(f"#{tc.red:02x}{tc.green:02x}{tc.blue:02x}")
+    bgcolor = style.bgcolor
+    if bgcolor is not None:
+        if bgcolor.type == ColorType.DEFAULT:
+            parts.append("bg:ansidefault")
+        elif bgcolor.type == ColorType.STANDARD and bgcolor.number is not None and 0 <= bgcolor.number < 16:
+            parts.append(f"bg:{_ANSI_STANDARD_NAMES[bgcolor.number]}")
+        else:
+            tc = bgcolor.get_truecolor()
+            parts.append(f"bg:#{tc.red:02x}{tc.green:02x}{tc.blue:02x}")
+    if style.bold:
+        parts.append("bold")
+    if style.dim:
+        parts.append("dim")
+    if style.italic:
+        parts.append("italic")
+    if style.underline:
+        parts.append("underline")
+    if style.blink:
+        parts.append("blink")
+    if style.reverse:
+        parts.append("reverse")
+    if style.strike:
+        parts.append("strike")
+    return " ".join(parts)
+
 
 if TYPE_CHECKING:
     from .message_finder import MessageFinder
@@ -240,8 +303,18 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         # Per-unit paint caches, validated by the identity of the unit's cached
         # render string: a streaming token re-renders one unit, so only that
         # unit is re-parsed and re-mapped instead of the whole transcript.
-        self._unit_lines_cache: dict[int, tuple[str, list[list[tuple[str, str]]]]] = {}
-        self._unit_locations_cache: dict[int, tuple[str, list[str], list[int]]] = {}
+        self._unit_lines_cache: dict[
+            int, tuple[tuple[int, int, bool], list[list[tuple[str, str]]]]
+        ] = {}
+        self._unit_locations_cache: dict[
+            int,
+            tuple[
+                tuple[int, int, bool],
+                list[str],
+                list[int],
+                list[tuple[_TranscriptUnit, int]],
+            ],
+        ] = {}
         self._unit_search_cache: dict[int, dict[int, tuple[int, str]]] = {}
         self._unit_search_widths: OrderedDict[int, None] = OrderedDict()
         self._prefix_lines = 0
@@ -360,6 +433,8 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
             return self._append_unit(renderable)
         unit.value = renderable
         self._render_cache.pop(unit.key, None)
+        self._unit_lines_cache.pop(unit.key, None)
+        self._unit_locations_cache.pop(unit.key, None)
         self._bump_revision()
         self._prime_search_unit(unit)
         return unit
@@ -368,6 +443,8 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         """Invalidate derived content after an append to a mutable unit."""
 
         self._render_cache.pop(unit.key, None)
+        self._unit_lines_cache.pop(unit.key, None)
+        self._unit_locations_cache.pop(unit.key, None)
         self._bump_revision()
         self._prime_search_unit(unit)
 
@@ -592,6 +669,8 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
             self._anchor = None
         for key in removed_keys:
             self._render_cache.pop(key, None)
+            self._unit_lines_cache.pop(key, None)
+            self._unit_locations_cache.pop(key, None)
         self._tools = {
             lifecycle_key: unit
             for lifecycle_key, unit in self._tools.items()
@@ -1037,18 +1116,62 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
     def _unit_parsed_lines(
         self, unit: _TranscriptUnit, width: int
     ) -> list[list[tuple[str, str]]]:
-        """Parse one unit's render into fragment lines, reusing it while unchanged."""
+        """Render one unit directly into fragment lines, reusing it while unchanged."""
 
-        rendered = self._render_unit(unit, width)
-        cached = self._unit_lines_cache.get(unit.key)
-        if cached is not None and cached[0] is rendered:
-            return cached[1]
-        lines = (
-            list(split_lines(to_formatted_text(ANSI(rendered)))) if rendered else [[]]
+        value = unit.value
+        if value is None:
+            return [[]]
+        revision = (
+            value.revision if isinstance(value, (_StreamingText, _ToolUnit)) else 0
         )
+        cache_key = (width, revision, self._search_active)
+        cached = self._unit_lines_cache.get(unit.key)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
+        if isinstance(value, _ToolUnit):
+            renderable = (
+                value.search_renderable if self._search_active else value.renderable
+            )
+        else:
+            renderable = value
+        render_width = max(1, width)
+        console = self._get_render_console(StringIO(), render_width)
+        seg_lines = console.render_lines(
+            renderable,
+            console.options.update_width(render_width),
+            pad=False,
+            new_lines=False,
+        )
+        lines: list[list[tuple[str, str]]] = []
+        has_embedded_ansi = False
+        for seg_line in seg_lines:
+            row: list[tuple[str, str]] = []
+            for seg in seg_line:
+                if seg.control or not seg.text:
+                    continue
+                if "\x1b" in seg.text:
+                    has_embedded_ansi = True
+                    break
+                style_str = _rich_style_to_pt(seg.style)
+                for ch in seg.text:
+                    row.append((style_str, ch))
+            if has_embedded_ansi:
+                break
+            while row and row[-1][0] == "" and row[-1][1] == " ":
+                row.pop()
+            lines.append(row)
+        if has_embedded_ansi:
+            rendered = self._render_unit(unit, width)
+            lines = (
+                list(split_lines(to_formatted_text(ANSI(rendered))))
+                if rendered
+                else [[]]
+            )
+        elif not lines:
+            lines = [[]]
         if unit in self._user_unit_set:
             lines = [mark_band(line) for line in lines]
-        self._unit_lines_cache[unit.key] = (rendered, lines)
+        self._unit_lines_cache[unit.key] = (cache_key, lines)
         return lines
 
     def _finish_assembled_lines(
@@ -1113,14 +1236,29 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
     ) -> tuple[list[str], list[int]]:
         """Map one unit's rendered lines to source offsets, reusing while unchanged."""
 
-        if rendered is None:
-            rendered = self._render_unit(unit, width)
+        value = unit.value
+        revision = (
+            value.revision if isinstance(value, (_StreamingText, _ToolUnit)) else 0
+        )
+        cache_key = (width, revision, self._search_active)
         cached = self._unit_locations_cache.get(unit.key)
-        if cached is not None and cached[0] is rendered:
+        if cached is not None and cached[0] == cache_key:
             return cached[1], cached[2]
-        rendered_lines = self._plain_lines(rendered)
+        if rendered is not None:
+            rendered_lines = self._plain_lines(rendered)
+        else:
+            line_entry = self._unit_lines_cache.get(unit.key)
+            if line_entry is not None and line_entry[0] == cache_key:
+                rendered_lines = [
+                    "".join(text for _, text in line) for line in line_entry[1]
+                ] or [""]
+            else:
+                lines = self._unit_parsed_lines(unit, width)
+                rendered_lines = [
+                    "".join(text for _, text in line) for line in lines
+                ] or [""]
         renderable = (
-            unit.value.renderable if isinstance(unit.value, _ToolUnit) else unit.value
+            value.renderable if isinstance(value, _ToolUnit) else value
         )
         source = getattr(renderable, "plain", None)
         if not isinstance(source, str):
@@ -1140,7 +1278,12 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
                     offset = source_offset
             offsets.append(offset)
             source_offset = offset + matched_length
-        self._unit_locations_cache[unit.key] = (rendered, rendered_lines, offsets)
+        self._unit_locations_cache[unit.key] = (
+            cache_key,
+            rendered_lines,
+            offsets,
+            [(unit, offset) for offset in offsets],
+        )
         return rendered_lines, offsets
 
     def _compute_locations(

@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import difflib
-import json
 from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ... import _fast_json as fast_json
 from ...memory.entry_store import MemoryEntry
 from ...memory.entry_views import entry_value, kind_views, render_all_kinds
 from ...project_errors import (
@@ -704,7 +704,7 @@ class EntryProjectViews:
             if with_sources:
                 largest = max(
                     with_sources,
-                    key=lambda item: len(json.dumps(item["sources"]).encode()),
+                    key=lambda item: len(fast_json.dumps_bytes(item["sources"])),
                 )
                 sources = largest["sources"]
                 assert isinstance(sources, list)
@@ -818,7 +818,7 @@ def _copy_optional_json(value: object) -> object:
 
 
 def _json_size(value: object) -> int:
-    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+    return len(fast_json.dumps_bytes(value))
 
 
 def _field_path(path: tuple[str | int, ...]) -> str:

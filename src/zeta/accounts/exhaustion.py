@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+from .._fast_json import loads as fast_json_loads
 from .store import AccountId
 from .usage import UsageSnapshot, UsageState, UsageWindow
 
@@ -78,8 +78,8 @@ def _error_object(failure: object) -> Mapping[str, object] | None:
     if not isinstance(body, bytes):
         return None
     try:
-        payload = json.loads(body)
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        payload = fast_json_loads(body)
+    except (UnicodeDecodeError, ValueError):
         return None
     error = payload.get("error") if isinstance(payload, Mapping) else None
     return error if isinstance(error, Mapping) else None

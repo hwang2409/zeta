@@ -14,6 +14,7 @@ from typing import Any, ClassVar, TypeVar
 
 import httpx
 
+from .._fast_json import loads as fast_json_loads
 from ..accounts.store import refresh_client_borrow
 from ..runtime._async_close import (
     CloseFailureReporter,
@@ -188,9 +189,14 @@ class SSEEventAccumulator[ErrorT: RuntimeError]:
         if value == "[DONE]":
             return event, {"type": "done"}
         try:
-            payload = json.loads(value)
-        except (json.JSONDecodeError, TypeError) as exc:
-            raise self.error_type(f"{self.provider} returned invalid SSE JSON") from exc
+            payload = fast_json_loads(value)
+        except (ValueError, TypeError):
+            try:
+                payload = json.loads(value)
+            except (json.JSONDecodeError, TypeError) as exc:
+                raise self.error_type(
+                    f"{self.provider} returned invalid SSE JSON"
+                ) from exc
         if not isinstance(payload, dict):
             raise self.error_type(f"{self.provider} SSE payload is not an object")
         return event, payload

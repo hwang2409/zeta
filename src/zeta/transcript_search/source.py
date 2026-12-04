@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import stat
 from collections.abc import Mapping
@@ -11,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from zeta._fast_json import loads as _json_loads
 from zeta.core.checkpoints import ConversationEntry
 from zeta.core.store import PersistedAppend, TranscriptLoadError
 from zeta.memory.safety import redact_secrets
@@ -273,7 +273,7 @@ def _read_transcript(
                     break
                 offset += line_len
                 try:
-                    value = json.loads(line)
+                    value = _json_loads(line)
                 except ValueError as exc:
                     raise corrupt("invalid_json") from exc
                 if not isinstance(value, dict):

@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from .._fast_json import dumps_str as fast_json_dumps_str
 from ..codex import CodexHTTPError
 from ..media.images import (
     SUPPORTED_IMAGE_MEDIA_TYPES,
@@ -89,8 +89,8 @@ def _wire_text(blocks: Sequence[ContentBlock], *, output: bool) -> list[dict[str
                         "type": "function_call",
                         "call_id": block.tool_call.id,
                         "name": block.tool_call.name,
-                        "arguments": json.dumps(
-                            block.tool_call.arguments, sort_keys=True, separators=(",", ":")
+                        "arguments": fast_json_dumps_str(
+                            block.tool_call.arguments, sort_keys=True
                         ),
                     }
                 )
@@ -318,7 +318,7 @@ def _cache_affinity_json(
     if isinstance(tools, list):
         static["tools"] = sorted(tools, key=lambda tool: tool["name"])
     affinity = _cache_affinity_prefix(static, messages, model)
-    return json.dumps(affinity, sort_keys=True)
+    return fast_json_dumps_str(affinity, sort_keys=True)
 
 
 __all__ = ["build_responses_payload"]
