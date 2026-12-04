@@ -319,7 +319,7 @@ def build_parser() -> argparse.ArgumentParser:
     bridge_parser.set_defaults(_hidden=True)
     bridge_parser.add_argument("bridge_action", choices=("list", "attach"))
     bridge_parser.add_argument("descriptor", nargs="?")
-    proxy = commands.add_parser("subscription-proxy", help="run the local Claude Messages proxy")
+    proxy = commands.add_parser("subscription-proxy", help="run the local subscription proxy")
     proxy.add_argument("--port", type=int, default=0, metavar="PORT")
 
     login_parser = commands.add_parser(

@@ -31,7 +31,7 @@ from ..providers.factory import build_backend
 from ..providers.google import GoogleBackend, GoogleCredentialDriver
 from ..providers.google_unavailable import GoogleIntegrationUnavailable
 from ..runtime.offload import await_joined_offload
-from . import anthropic, chat, request, routing
+from . import anthropic, chat, gemini, request, routing
 from .errors import Fault, Rejected, classify
 
 SOCKETS = 16
@@ -233,19 +233,26 @@ class ProxyRuntime:
                 request_id = f"req_{uuid4().hex}"
                 close = False
                 retry = False
-                path = None
+                kind = None
                 try:
                     async with asyncio.timeout(request.HEADER_SECONDS):
-                        path = await request.target(reader, first)
-                        path, length, close = await request.envelope(
-                            reader, path, self._host, self._bearer, self._invalid_auth,
+                        target = await request.target(reader, first)
+                        kind = target.kind
+                        if kind is request.Kind.GEMINI and target.model is None:
+                            raise Rejected()
+                        length, close = await request.envelope(
+                            reader, kind, self._host, self._bearer, self._invalid_auth,
                         )
                     if self._closing or connection.gone:
                         return
                     if len(self._admitted) >= ACTIVE:
                         raise Rejected(Fault.BUSY)
-                    parser = chat.parse if path == request.CHAT else anthropic.parse
-                    item = parser(await request.body(reader, length))
+                    body = await request.body(reader, length)
+                    if target.model is not None:
+                        item = gemini.parse(body, target.model)
+                    else:
+                        parser = chat.parse if kind is request.Kind.CHAT else anthropic.parse
+                        item = parser(body)
                     if self._closing or connection.gone:
                         return
                     if len(self._admitted) >= ACTIVE:
@@ -253,13 +260,13 @@ class ProxyRuntime:
                     result = await self._admit(connection, writer, item)
                     if result is None:
                         return
-                    status, data = self._project_result(path, request_id, result)
+                    status, data = self._project_result(kind, request_id, result)
                 except Rejected as exc:
-                    status, data = self._project_result(path, request_id, exc.fault)
+                    status, data = self._project_result(kind, request_id, exc.fault)
                     close = True
                     retry = exc.fault is Fault.BUSY
                 except TimeoutError:
-                    status, data = self._project_result(path, request_id, Fault.INVALID)
+                    status, data = self._project_result(kind, request_id, Fault.INVALID)
                     close = True
                 if connection.gone or writer.is_closing():
                     return
@@ -283,9 +290,11 @@ class ProxyRuntime:
             writer.close()
 
     @staticmethod
-    def _project_result(path, request_id, result):
+    def _project_result(kind, request_id, result):
         if isinstance(result, Fault):
-            return chat.error(result) if path == request.CHAT else result.response(request_id)
+            if kind is request.Kind.GEMINI:
+                return gemini.error(result)
+            return chat.error(result) if kind is request.Kind.CHAT else result.response(request_id)
         return 200, result
 
     async def _admit(self, connection: _Connection, writer: asyncio.StreamWriter, item):
@@ -301,7 +310,7 @@ class ProxyRuntime:
             _status(f"subscription proxy active: {len(self._admitted)}")
 
     async def _backend(self, item) -> OwnedCompletionBackend:
-        google = isinstance(item, chat.ChatRequest)
+        google = isinstance(item, (chat.ChatRequest, gemini.GeminiRequest))
         if google and self._google_driver is None:
             raise GoogleIntegrationUnavailable
         options = {} if google else {"max_tokens": item.max_tokens}
@@ -345,7 +354,10 @@ class ProxyRuntime:
                         await output.finish(terminal)
                         return None
                     try:
-                        payload = projection.project(terminal) if projection else anthropic.project(terminal, item.model)
+                        if isinstance(item, gemini.GeminiRequest):
+                            payload = gemini.project(terminal)
+                        else:
+                            payload = projection.project(terminal) if projection else anthropic.project(terminal, item.model)
                         json.dumps(payload, allow_nan=False)
                     except (ValueError, TypeError, AttributeError, RecursionError):
                         raise Rejected(Fault.UPSTREAM) from None

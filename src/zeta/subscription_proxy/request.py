@@ -6,8 +6,12 @@ import json
 import math
 import re
 from collections import deque
+from dataclasses import dataclass
+from enum import Enum
 from time import monotonic
+from urllib.parse import quote, unquote_to_bytes
 
+from . import routing
 from .errors import Fault, Rejected
 
 REQUEST_LINE = 4 * 1024
@@ -23,9 +27,22 @@ IDLE_SECONDS = 5
 AUTH_ATTEMPTS = 8
 AUTH_WINDOW = 60
 _TOKEN = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
-MESSAGES = b"/v1/messages"
-CHAT = b"/v1/chat/completions"
-_CHAT_HEADERS = {b"host", b"content-type", b"authorization", b"content-length", b"connection"}
+class Kind(Enum):
+    MESSAGES = b"/v1/messages"
+    CHAT = b"/v1/chat/completions"
+    GEMINI = b"/v1beta/models/"
+
+
+@dataclass(frozen=True, slots=True)
+class Target:
+    kind: Kind
+    model: str | None = None
+
+
+_GOOG_KEY = b"x-goog-api-key"
+_JSON_HEADERS = {b"host", b"content-type", b"content-length", b"connection"}
+_GEMINI_SUFFIX = b":generateContent"
+_BAD_ESCAPE = re.compile(rb"%(?![0-9A-Fa-f]{2})")
 _FORBIDDEN = {
     b"origin", b"transfer-encoding", b"content-encoding", b"upgrade",
     b"trailer", b"te", b"expect", b"proxy-connection",
@@ -42,18 +59,50 @@ async def _line(reader: asyncio.StreamReader, limit: int, prefix: bytes = b"") -
     return raw[:-2]
 
 
-async def target(reader: asyncio.StreamReader, first: bytes) -> bytes:
+def _native_model(method: bytes, path: bytes, version: bytes) -> str | None:
+    if method != b"POST" or version != b"HTTP/1.1" or not path.endswith(_GEMINI_SUFFIX):
+        return None
+    encoded = path[len(Kind.GEMINI.value):-len(_GEMINI_SUFFIX)]
+    if not 1 <= len(encoded) <= 300 or _BAD_ESCAPE.search(encoded):
+        return None
+    try:
+        model = unquote_to_bytes(encoded).decode("utf-8")
+        routing.google_route_identity(model)
+    except (UnicodeDecodeError, Rejected):
+        return None
+    return model if quote(model, safe="").encode("ascii") == encoded else None
+
+
+async def target(reader: asyncio.StreamReader, first: bytes) -> Target:
     line = await _line(reader, REQUEST_LINE, first)
-    for path in (MESSAGES, CHAT):
-        if line == b"POST " + path + b" HTTP/1.1":
-            return path
+    fields = line.split(b" ")
+    if len(fields) != 3 or not all(fields):
+        raise Rejected()
+    method, path, version = fields
+    if path.startswith(Kind.GEMINI.value):
+        return Target(Kind.GEMINI, _native_model(method, path, version))
+    if method == b"POST" and version == b"HTTP/1.1":
+        for kind in (Kind.MESSAGES, Kind.CHAT):
+            if path == kind.value:
+                return Target(kind)
     raise Rejected()
 
 
+def _authenticated(headers: dict[bytes, list[bytes]], kind: Kind, bearer: bytes) -> bool:
+    auth, api_key = headers.get(b"authorization", []), headers.get(b"x-api-key", [])
+    if kind is Kind.GEMINI:
+        key = headers.get(_GOOG_KEY, [])
+        return len(key) == 1 and not auth and not api_key and hmac.compare_digest(key[0], bearer)
+    return (
+        len(auth) == 1 and not api_key and hmac.compare_digest(auth[0], b"Bearer " + bearer)
+        or kind is Kind.MESSAGES and len(api_key) == 1 and not auth and hmac.compare_digest(api_key[0], bearer)
+    )
+
+
 async def envelope(
-    reader: asyncio.StreamReader, path: bytes, host: bytes, bearer: bytes,
+    reader: asyncio.StreamReader, kind: Kind, host: bytes, bearer: bytes,
     invalid_auth: deque[float],
-) -> tuple[bytes, int, bool]:
+) -> tuple[int, bool]:
     headers: dict[bytes, list[bytes]] = {}
     size = 0
     for count in range(HEADER_COUNT + 1):
@@ -79,17 +128,14 @@ async def envelope(
         invalid_auth.popleft()
     if len(invalid_auth) >= AUTH_ATTEMPTS:
         raise Rejected(Fault.BUSY)
-    auth, api_key = headers.get(b"authorization", []), headers.get(b"x-api-key", [])
-    if not (
-        len(auth) == 1 and not api_key and hmac.compare_digest(auth[0], b"Bearer " + bearer)
-        or path == MESSAGES and len(api_key) == 1 and not auth and hmac.compare_digest(api_key[0], bearer)
-    ):
+    if not _authenticated(headers, kind, bearer):
         invalid_auth.append(now)
         raise Rejected(Fault.AUTH)
     if headers.get(b"content-type") != [b"application/json"]:
         raise Rejected()
-    if path == CHAT:
-        if headers.keys() - _CHAT_HEADERS:
+    if kind is not Kind.MESSAGES:
+        auth_header = _GOOG_KEY if kind is Kind.GEMINI else b"authorization"
+        if headers.keys() - (_JSON_HEADERS | {auth_header}):
             raise Rejected()
     elif (
         headers.get(b"anthropic-version") != [b"2023-06-01"]
@@ -102,7 +148,7 @@ async def envelope(
     digits = length[0].lstrip(b"0") or b"0"
     if len(digits) > len(str(BODY)) or int(digits) > BODY:
         raise Rejected(Fault.LARGE)
-    return path, int(digits), bool(connection and connection[0].lower() == b"close")
+    return int(digits), bool(connection and connection[0].lower() == b"close")
 
 
 def _object(pairs: list[tuple[str, object]]) -> dict:
