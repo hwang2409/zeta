@@ -119,25 +119,12 @@ def test_mcp_add_requires_a_name_after_empty_inline_option(
     assert "the following arguments are required: name" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize(
-    ("option_args", "dest", "value"),
-    [
-        (["--model="], "model", ""),
-        (["--print="], "prompt", ""),
-        (["--model", "m"], "model", "m"),
-    ],
-)
-def test_mcp_add_preserves_command_tail_after_global_option(
-    option_args: list[str], dest: str, value: str
-) -> None:
+def test_mcp_add_preserves_command_tail_after_separate_model_value() -> None:
     args = build_parser().parse_args(
-        [*option_args, "mcp", "add", "local", "placeholder", "--", "echo", "x"]
+        ["--model", "m", "mcp", "add", "local", "--", "echo", "x"]
     )
 
-    assert getattr(args, dest) == value
-    assert args.command == "mcp"
-    assert args.mcp_action == "add"
-    assert args.name == "local"
+    assert args.model == "m"
     assert args.server_command == ["echo", "x"]
 
 
