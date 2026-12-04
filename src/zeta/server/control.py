@@ -921,7 +921,7 @@ class ServeControl:
             self._close_deferred_replay(session_id)
             outcome = await self.deliveries.finalize_or_fail(
                 session_id, state, turn_id, outcome,
-                inbox_message_ids=agent_end.event.inbox_message_ids if agent_end else (),
+                agent_end=None if agent_end is None else agent_end.event,
             )
         if terminal_error is not None:
             await self._notify(
@@ -1045,7 +1045,7 @@ class ServeControl:
                 self._close_deferred_replay(session_id)
                 outcome = await self.deliveries.finalize_or_fail(
                     session_id, state, turn_id, outcome,
-                    inbox_message_ids=agent_end.inbox_message_ids if agent_end else (),
+                    agent_end=agent_end,
                 )
         for event in terminal_events:
             await self._event(event, session_id=session_id, turn_id=turn_id)

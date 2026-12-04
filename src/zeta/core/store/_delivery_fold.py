@@ -149,18 +149,7 @@ class DeliveryFold:
             approvals.record(entry)
         entry_type = entry.type
         if entry_type == "turn_end":
-            self.last_turn_end = entry
-            delivery, self._inbox_delivery = self._inbox_delivery, None
-            # A torn append can retain the delivery row, but not commit it.
-            if (
-                delivery is not None and entry.parent_id == delivery.id
-                and entry.data["reason"] == "completed"
-                and entry.data["turn_id"] == delivery.data.get("turn_id")
-                and isinstance(ids := delivery.data.get("message_ids"), list)
-            ):
-                self.completed_inbox_message_ids |= frozenset(
-                    message_id for message_id in ids if isinstance(message_id, str)
-                )
+            self._apply_turn_end(entry)
         elif entry_type == "warning" and entry.data.get("kind") == "turn_inbox_delivery":
             self._inbox_delivery = entry
         elif entry_type == "message":
@@ -224,6 +213,20 @@ class DeliveryFold:
             self.apply(entry, approvals)
         finally:
             self._validated_message = None
+
+    def _apply_turn_end(self, entry: ConversationEntry) -> None:
+        self.last_turn_end = entry
+        delivery, self._inbox_delivery = self._inbox_delivery, None
+        # A torn append can retain the delivery row, but not commit it.
+        if (
+            delivery is not None and entry.parent_id == delivery.id
+            and entry.data["reason"] == "completed"
+            and entry.data["turn_id"] == delivery.data.get("turn_id")
+            and isinstance(ids := delivery.data.get("message_ids"), list)
+        ):
+            self.completed_inbox_message_ids |= frozenset(
+                message_id for message_id in ids if isinstance(message_id, str)
+            )
 
     def _apply_message(self, entry: ConversationEntry) -> None:
         message = self._validated_message or Message.from_dict(entry.data["message"])

@@ -298,20 +298,10 @@ class AgentNotificationMixin:
                         elif event.type is StreamEventType.ERROR:
                             failure = event.error
                             outcome = "turn_limit" if getattr(failure, "code", None) == "max_turns" else "failed"
-                        elif (
-                            event.type is StreamEventType.AGENT_END
-                            and outcome == "finished" and not self._abort_admitted
-                            and not (self.child_turn_control and self.child_turn_control.exhausted)
-                            and self._turn_inbox_message_ids
-                        ):
-                            message_ids = tuple(sorted(self._turn_inbox_message_ids))
-                            if defer_turn_end:
-                                event = replace(event, inbox_message_ids=message_ids)
-                            else:
-                                await self.store.append_turn_end_async(
-                                    turn_id or uuid.uuid4().hex, "completed",
-                                    inbox_message_ids=message_ids,
-                                )
+                        elif event.type is StreamEventType.AGENT_END:
+                            event = await self._complete_inbox_delivery(
+                                event, turn_id, outcome, defer_turn_end=defer_turn_end,
+                            )
                         yield event
                 finally:
                     try:
@@ -322,7 +312,8 @@ class AgentNotificationMixin:
                         self.child_turn_control.abandon_completion()
                     self.store.retire_terminal_approval_executions()
                     self._turn_active = False
-                    self._turn_inbox_message_ids.clear()
+                    if not defer_turn_end:
+                        self.release_turn_inbox_delivery()
                     self._delivering_prompt_id = None
                     flow = self.step_delivery
                     if flow is not None:
@@ -341,6 +332,25 @@ class AgentNotificationMixin:
                 outcome = "turn_limit"
             settle(agent_span, outcome)
             close_turn(outcome)
+
+    async def _complete_inbox_delivery(
+        self, event: StreamEvent, turn_id: str | None, outcome: str, *, defer_turn_end: bool,
+    ) -> StreamEvent:
+        if (
+            not self._turn_inbox_message_ids or outcome != "finished" or self._abort_admitted
+            or (self.child_turn_control and self.child_turn_control.exhausted)
+        ):
+            return event
+        message_ids = tuple(sorted(self._turn_inbox_message_ids))
+        if defer_turn_end:
+            return replace(event, inbox_message_ids=message_ids)
+        await self.store.append_turn_end_async(
+            turn_id or uuid.uuid4().hex, "completed", inbox_message_ids=message_ids,
+        )
+        return event
+
+    def release_turn_inbox_delivery(self) -> None:
+        self._turn_inbox_message_ids.clear()
 
     def set_background_wake_callback(self, callback: Callable[[], None] | None) -> None:
         if callback is None:

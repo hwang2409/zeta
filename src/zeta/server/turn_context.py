@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import aclosing, contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
@@ -70,18 +70,19 @@ class PendingTurnContexts:
         success = True
         agent_end = None
         with self.delivery(session_id) as context:
-            async for event in loop.run_notification_turn(
+            async with aclosing(loop.run_notification_turn(
                 defer_turn_end=True,
                 **context,
                 host_environment=host_environment,
                 host_instruction=host_instruction,
-            ):
-                if event.type is StreamEventType.ERROR:
-                    success = False
-                if event.type is StreamEventType.AGENT_END:
-                    agent_end = event
-                else:
-                    await emit(event, session_id=session_id)
+            )) as events:
+                async for event in events:
+                    if event.type is StreamEventType.ERROR:
+                        success = False
+                    if event.type is StreamEventType.AGENT_END:
+                        agent_end = event
+                    else:
+                        await emit(event, session_id=session_id)
         return success, agent_end
 
     def set(self, session_id: str | None, params: dict[str, Any]) -> dict[str, object]:

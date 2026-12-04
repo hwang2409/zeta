@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
 from tests.support.server_client import frames_until_event, open_serve_tcp, request
 from zeta.core.session import SessionManager
@@ -144,3 +145,73 @@ async def test_relay_batch_turn_cause_survives_serve_restart(tmp_path: Path) -> 
     finally:
         manager._storage_lease.close()
         registry._storage_lease.close()
+
+
+@pytest.mark.asyncio
+async def test_inbox_arrival_while_finalizing_does_not_repeat_consumed_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = ProjectRegistry(tmp_path / "projects")
+    backend = FakeBackend([ScriptedTurn([TextContent("noted")]) for _ in range(2)])
+    server = ZetaServer(
+        home=tmp_path, cwd=tmp_path, provider="codex", port=0,
+        backend_factory=lambda provider, model, home: (backend, model or "offline"),
+    )
+    finalizing, release, polled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    old, new = "1" * 32, "2" * 32
+    writer = None
+    try:
+        project = await asyncio.to_thread(registry.create_project, "project", "test", tmp_path)
+        inbox = ProjectInbox(registry, sessions_root=tmp_path / "sessions")
+        await server.start()
+        reader, writer = await open_serve_tcp(server)
+        await request(reader, writer, 1, "hello", {"protocol_version": "1.2"})
+        created = (await request(reader, writer, 2, "new_session"))[-1]
+        sid = created["result"]["session"]["session_id"]
+        loop = server.controllers.attached().runtime.loop
+        append = loop.store.append_turn_end_async
+        deliver = loop._deliver_project_inbox_poll
+
+        async def blocked_append(turn_id, reason, *, inbox_message_ids=()):
+            if not finalizing.is_set():
+                finalizing.set()
+                await await_or_fail(release.wait(), what="release inbox turn finalization")
+            await append(turn_id, reason, inbox_message_ids=inbox_message_ids)
+
+        async def observe_poll(scanner, poll):
+            await deliver(scanner, poll)
+            if any(message["message_id"] == new for message in poll.messages):
+                polled.set()
+
+        async def send(message_id: str) -> None:
+            await asyncio.to_thread(
+                inbox.send_user, from_project=project.project_id, from_session=sid,
+                to_project=project.project_id, to_session=sid, kind="info",
+                title="An update", body="Hello", message_id=message_id,
+            )
+            loop.notify_project_inbox_publication()
+
+        monkeypatch.setattr(loop.store, "append_turn_end_async", blocked_append)
+        # test-contract: seam observe the real supervisor poll before releasing the commit gate
+        monkeypatch.setattr(loop, "_deliver_project_inbox_poll", observe_poll)
+        await send(old)
+        await await_or_fail(finalizing.wait(), what="first inbox turn reaches finalization")
+        await send(new)
+        await await_or_fail(polled.wait(), what="second message polled before first turn commits")
+        release.set()
+
+        for expected in (old, new):
+            frames = await await_or_fail(
+                frames_until_event(reader, "agent_end"), what="served inbox turn completes",
+            )
+            [start] = [frame["params"]["data"] for frame in frames
+                       if frame.get("params", {}).get("event") == "turn_start"]
+            message_ids = [message["message_id"] for cause in start["cause"]
+                           for message in cause["messages"]]
+            assert message_ids == [expected], "next turn repeated a consumed inbox message"
+    finally:
+        release.set()
+        try:
+            await close_serve(server, *([writer] if writer is not None else []))
+        finally:
+            registry._storage_lease.close()
