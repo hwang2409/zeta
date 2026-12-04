@@ -20,6 +20,9 @@ from ...protocol.types import ToolCall
 from .._shared.sandbox import resolve_shell_cwd
 from ..registry import AbortSignal
 
+_SHELL_TOOLS = frozenset({"bash", "run_background"})
+_FILE_TOOLS = frozenset({"read", "edit", "write"})
+
 
 class ChildApprovalPolicy(ApprovalAbortPolicy):
     """Keep child approval state in both the child and parent stores."""
@@ -103,14 +106,14 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
     def _effective_cwd(
         self, tool_name: str, arguments: Mapping[str, object]
     ) -> Path:
-        if tool_name in {"bash", "run_background"}:
+        if tool_name in _SHELL_TOOLS:
             return Path(
                 resolve_shell_cwd(
                     self.child_store.bash_cwd,
                     arguments.get("cwd"),
                 )
             )
-        if tool_name in {"read", "edit", "write"}:
+        if tool_name in _FILE_TOOLS:
             return Path(self.child_store.bash_cwd)
         return self.child_cwd
 

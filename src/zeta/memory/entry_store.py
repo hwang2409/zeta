@@ -482,10 +482,8 @@ def _entry_dict(entry: MemoryEntry | MissingEntry) -> dict[str, object]:
             None
             if entry.migration_source is None
             else {
-                "filename": entry.migration_source.filename,
-                "section": entry.migration_source.section,
-                "line_start": entry.migration_source.line_start,
-                "line_end": entry.migration_source.line_end,
+                "source_digest": entry.migration_source.source_digest,
+                "source_version": entry.migration_source.source_version,
             }
         ),
     }

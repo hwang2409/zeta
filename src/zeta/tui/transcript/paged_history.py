@@ -13,10 +13,16 @@ from typing import Any, Literal, Protocol
 logger = logging.getLogger(__name__)
 
 
-def _stale_history_snapshot_type() -> type[Exception]:
-    from ...core.store._history_index import StaleHistorySnapshot
+_STALE_HISTORY_SNAPSHOT_TYPE: type[Exception] | None = None
 
-    return StaleHistorySnapshot
+
+def _stale_history_snapshot_type() -> type[Exception]:
+    global _STALE_HISTORY_SNAPSHOT_TYPE
+    if _STALE_HISTORY_SNAPSHOT_TYPE is None:
+        from ...core.store._history_index import StaleHistorySnapshot
+
+        _STALE_HISTORY_SNAPSHOT_TYPE = StaleHistorySnapshot
+    return _STALE_HISTORY_SNAPSHOT_TYPE
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,7 +69,12 @@ class TUIHistoryPage:
 
     @property
     def units(self) -> tuple[TUIHistoryUnit, ...]:
-        return tuple(unit for segment in self.segments for unit in segment.units)
+        segments = self.segments
+        if not segments:
+            return ()
+        if len(segments) == 1:
+            return segments[0].units
+        return tuple(unit for segment in segments for unit in segment.units)
 
 
 class TUIHistorySource(Protocol):
@@ -131,20 +142,26 @@ class PagedTranscriptHistory:
         seen: set[tuple[str, int]] = set()
         pages: list[TUIHistoryPage] = []
         for descriptor in self._segments:
+            page = descriptor.page
+            page_units = page.units
             units: list[TUIHistoryUnit] = []
-            for unit in descriptor.page.units:
+            for unit in page_units:
                 identity = (unit.entry_id, unit.unit_ordinal)
                 if identity not in seen:
                     seen.add(identity)
                     units.append(unit)
-            if units:
+            if not units:
+                continue
+            if len(units) == len(page_units) and len(page.segments) == 1:
+                pages.append(page)
+            else:
                 pages.append(
                     TUIHistoryPage(
-                        (TUIPaintSegment(tuple(units), decoded_bytes=descriptor.page.segments[0].decoded_bytes),),
-                        older=descriptor.page.older,
-                        newer=descriptor.page.newer,
-                        endpoint_id=descriptor.page.endpoint_id,
-                        repair_generation=descriptor.page.repair_generation,
+                        (TUIPaintSegment(tuple(units), decoded_bytes=page.segments[0].decoded_bytes),),
+                        older=page.older,
+                        newer=page.newer,
+                        endpoint_id=page.endpoint_id,
+                        repair_generation=page.repair_generation,
                     )
                 )
         return tuple(pages)
@@ -247,19 +264,23 @@ class PagedTranscriptHistory:
         size = len(str(value).encode("utf-8", errors="replace"))
         unit = TUIHistoryUnit(entry_id, value, unit_ordinal=unit_ordinal)
         for index, descriptor in enumerate(self._segments):
-            units = list(descriptor.page.units)
-            for unit_index, existing in enumerate(units):
-                if (existing.entry_id, existing.unit_ordinal) == (
-                    entry_id,
-                    unit_ordinal,
+            existing_units = descriptor.page.units
+            for unit_index, existing in enumerate(existing_units):
+                if (
+                    existing.entry_id == entry_id
+                    and existing.unit_ordinal == unit_ordinal
                 ):
-                    units[unit_index] = unit
+                    updated_units = (
+                        existing_units[:unit_index]
+                        + (unit,)
+                        + existing_units[unit_index + 1:]
+                    )
                     self._segments[index] = PageDescriptor(
                         descriptor.key,
                         TUIHistoryPage(
                             (
                                 TUIPaintSegment(
-                                    tuple(units),
+                                    updated_units,
                                     decoded_bytes=descriptor.page.segments[0].decoded_bytes,
                                 ),
                             ),

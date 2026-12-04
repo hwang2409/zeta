@@ -138,14 +138,18 @@ def recover_orphaned_questions(
     """Withdraw persisted questions whose child did not survive restart."""
 
     excluded_child_subtrees = excluded_child_subtrees or set()
+    excluded_prefixes = tuple(f"{root}:" for root in excluded_child_subtrees)
     child_ids = {
         child_id
         for entry in store.agent_notifications()
         if entry.data.get("kind") == "child_question"
         and type(child_id := entry.data.get("child_instance_id")) is str
-        and not any(
-            child_id == root or child_id.startswith(f"{root}:")
-            for root in excluded_child_subtrees
+        and (
+            not excluded_child_subtrees
+            or (
+                child_id not in excluded_child_subtrees
+                and not child_id.startswith(excluded_prefixes)
+            )
         )
     }
     return sum(
@@ -203,18 +207,18 @@ class HoldWake:
     async def observe(self, event: StreamEvent) -> bool:
         """Return whether ``event`` is a provider hold; wake on the first long one."""
 
-        if event.type in _HOLD_ENDS:
-            self._woken = False
-            if self._status is not None and self._status["held"]:
-                self._status = {**self._status, "held": False}
-                assert self._store is not None
-                self._store.update_agent_lifecycle(
-                    account_status=self._status, current_step="provider hold ended"
-                )
-        if (
-            event.type is not StreamEventType.RETRY
-            or event.data.get("kind") != "provider_rate_limit_hold"
-        ):
+        event_type = event.type
+        if event_type is not StreamEventType.RETRY:
+            if event_type in _HOLD_ENDS:
+                self._woken = False
+                if self._status is not None and self._status["held"]:
+                    self._status = {**self._status, "held": False}
+                    assert self._store is not None
+                    self._store.update_agent_lifecycle(
+                        account_status=self._status, current_step="provider hold ended"
+                    )
+            return False
+        if event.data.get("kind") != "provider_rate_limit_hold":
             return False
         hold = event.data
         if self._status is None or not self._status["held"]:
@@ -261,6 +265,7 @@ class ConversationChannel:
         self._root_store = root_store
         self._wakes: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Event]] = {}
         self._delivery_targets: dict[str | None, _DeliveryTarget] = {}
+        self._targets_by_store_id: dict[int, tuple[str | None, _DeliveryTarget]] = {}
         self._legacy_pending_questions: dict[str, set[str]] = {}
         self._root_wake: Callable[[], None] | None = None
 
@@ -282,14 +287,19 @@ class ConversationChannel:
     ) -> None:
         if instance_id in self._delivery_targets:
             raise RuntimeError(f"delivery flow already registered: {instance_id!r}")
-        self._delivery_targets[instance_id] = _DeliveryTarget(
-            loop or asyncio.get_running_loop(), flow
-        )
+        target = _DeliveryTarget(loop or asyncio.get_running_loop(), flow)
+        self._delivery_targets[instance_id] = target
+        self._targets_by_store_id[id(flow.store)] = (instance_id, target)
 
     async def unregister_delivery_flow(self, instance_id: str | None) -> None:
         target = self._delivery_targets.pop(instance_id, None)
-        if target is not None and target.accepted:
-            await asyncio.gather(*tuple(target.accepted), return_exceptions=True)
+        if target is not None:
+            store_id = id(target.flow.store)
+            indexed = self._targets_by_store_id.get(store_id)
+            if indexed is not None and indexed[1] is target:
+                self._targets_by_store_id.pop(store_id, None)
+            if target.accepted:
+                await asyncio.gather(*tuple(target.accepted), return_exceptions=True)
 
     async def produce_to(
         self, target_instance_id: str | None, item: DeliveryInput, /
@@ -796,13 +806,11 @@ class ConversationChannel:
             "child_question_close",
             {"child_instance_id": child_instance_id, "reason": reason},
         )
-        targets_by_store = {
-            id(target.flow.store): target for target in self._delivery_targets.values()
-        }
         targets = tuple(
-            target
+            indexed[1]
             for store in self._owner.conversation_stores()
-            if (target := targets_by_store.get(id(store))) is not None
+            if (indexed := self._targets_by_store_id.get(id(store))) is not None
+            and indexed[1].flow.store is store
         )
         reservations = tuple(
             (target, asyncio.get_running_loop().create_future()) for target in targets
@@ -821,6 +829,9 @@ class ConversationChannel:
         return sum(result.affected for result in results)
 
     def _target_for_store(self, store: ConversationStore) -> str | None:
+        indexed = self._targets_by_store_id.get(id(store))
+        if indexed is not None and indexed[1].flow.store is store:
+            return indexed[0]
         for target_id, target in self._delivery_targets.items():
             if target.flow.store is store:
                 return target_id
@@ -830,10 +841,12 @@ class ConversationChannel:
         self, child_instance_id: str
     ) -> tuple[ConversationStore, str | None]:
         store, parent_id = self._owner.parent_edge(child_instance_id, self._root_store)
-        visited = {child_instance_id}
+        visited: set[str] | None = None
         while parent_id is not None and (
             parent_id not in self._wakes or store.pending_prompt_queue._drained
         ):
+            if visited is None:
+                visited = {child_instance_id}
             if parent_id in visited:
                 return self._root_store, None
             visited.add(parent_id)

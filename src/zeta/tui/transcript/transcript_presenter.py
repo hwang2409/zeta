@@ -35,13 +35,13 @@ from .transcript import (
 )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ToolEventPresentation:
     visible_output: bool = False
     stop_after_tool: bool = False
 
 
-@dataclass
+@dataclass(slots=True)
 class _SuspensionNotice:
     event: StreamEvent
     card: RenderableType
@@ -539,18 +539,21 @@ class TranscriptPresenter:
         is_background_start = (
             structured is not None and structured.get("status") == "running"
         )
+        full_screen = self._full_screen_active()
+        lifecycle_key = (
+            _event_tool_lifecycle_key(event) if event.tool_call is not None else None
+        )
         if event.tool_call is not None:
-            lifecycle_key = _event_tool_lifecycle_key(event)
             if lifecycle_key is not None:
                 self._active_tool_calls.discard(lifecycle_key)
             if is_background_start:
                 if lifecycle_key is not None:
                     self._background_tool_ids.add(lifecycle_key)
-                if self._full_screen_active() and lifecycle_key is not None:
+                if full_screen and lifecycle_key is not None:
                     self.transcript.mark_tool_background(lifecycle_key)
                 path = structured.get("child_session_path") if structured else None
                 if isinstance(path, str) and path:
-                    if self._full_screen_active():
+                    if full_screen:
                         if lifecycle_key is not None:
                             self.transcript.set_tool_child_session_path(
                                 lifecycle_key, path
@@ -561,8 +564,7 @@ class TranscriptPresenter:
                             unit.card.set_child_session_path(path)
                 return ToolEventPresentation(visible_output=True)
         rendered = self.render_event(event)
-        if not self._full_screen_active() and event.tool_call is not None:
-            lifecycle_key = _event_tool_lifecycle_key(event)
+        if not full_screen and event.tool_call is not None:
             unit = self._tool_region_units.get(lifecycle_key)
             if unit is not None and rendered is not None:
                 unit.finish(
@@ -575,16 +577,13 @@ class TranscriptPresenter:
                 )
                 rendered = unit.renderable
         if rendered is not None:
-            if self._full_screen_active() and event.tool_call is not None:
-                lifecycle_key = _event_tool_lifecycle_key(event)
+            if full_screen and event.tool_call is not None:
                 if lifecycle_key is not None:
                     self.transcript.finish_tool(lifecycle_key, rendered, event)
             else:
                 self._pending_tool_renders.append(rendered)
-        if event.tool_call is not None:
-            lifecycle_key = _event_tool_lifecycle_key(event)
-            if lifecycle_key is not None:
-                self._background_tool_ids.discard(lifecycle_key)
+        if lifecycle_key is not None:
+            self._background_tool_ids.discard(lifecycle_key)
         if not self._active_tool_calls:
             self.commit_tool_region()
         return ToolEventPresentation(
@@ -637,12 +636,15 @@ class TranscriptPresenter:
     def commit_tool_region(self) -> None:
         final_renders = self._pending_tool_renders
         self._pending_tool_renders = []
-        if self._tool_region is not None:
+        if self._background_tool_ids:
             self._tool_region_units = {
                 call_id: unit
                 for call_id, unit in self._tool_region_units.items()
                 if call_id in self._background_tool_ids
             }
+        else:
+            self._tool_region_units.clear()
+        if self._tool_region is not None:
             if self._background_tool_ids:
                 self._tool_region.update(self._tool_region_renderable())
             else:
@@ -650,12 +652,6 @@ class TranscriptPresenter:
                     self._tool_region.update(Group(*final_renders))
                 self._tool_region.stop()
                 self._tool_region = None
-        else:
-            self._tool_region_units = {
-                call_id: unit
-                for call_id, unit in self._tool_region_units.items()
-                if call_id in self._background_tool_ids
-            }
         for rendered in final_renders:
             self.print(rendered)
         self.reset_assistant_unit()
@@ -664,21 +660,17 @@ class TranscriptPresenter:
         self._pending_tool_renders.clear()
         if self._full_screen_active():
             self.transcript.discard_tools()
-        if self._tool_region is not None:
+        if self._background_tool_ids:
             self._tool_region_units = {
                 call_id: unit
                 for call_id, unit in self._tool_region_units.items()
                 if call_id in self._background_tool_ids
             }
-            if not self._background_tool_ids:
-                self._tool_region.stop()
-                self._tool_region = None
         else:
-            self._tool_region_units = {
-                call_id: unit
-                for call_id, unit in self._tool_region_units.items()
-                if call_id in self._background_tool_ids
-            }
+            self._tool_region_units.clear()
+        if self._tool_region is not None and not self._background_tool_ids:
+            self._tool_region.stop()
+            self._tool_region = None
 
     def clear_active_tool_calls(self) -> None:
         self._active_tool_calls.clear()

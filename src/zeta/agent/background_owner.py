@@ -16,6 +16,7 @@ from .finish_gate import CausalEpisodeRegistry
 
 _AGENT_CANCEL_CONFIRM_TIMEOUT = 1.0
 _CHILD_REGISTRATION_SHUTDOWN_TIMEOUT = 5.0
+_MISSING: Any = object()
 
 
 @dataclass(frozen=True)
@@ -79,6 +80,7 @@ class BackgroundAgentOwner:
         self._pending_stores: set[ConversationStore] = set()
         self._store_close_tasks: set[asyncio.Task[Any]] = set()
         self._store_close_stores: dict[asyncio.Task[Any], ConversationStore] = {}
+        self._store_close_by_store: dict[ConversationStore, asyncio.Task[Any]] = {}
         self._observed_close_failures: set[asyncio.Task[Any]] = set()
         self._setup_tasks: set[asyncio.Task[Any]] = set()
         self._setup_closed = False
@@ -99,6 +101,7 @@ class BackgroundAgentOwner:
             str, asyncio.Task[bool] | asyncio.Task[None]
         ] = {}
         self._parent_ids: dict[str, str | None] = {}
+        self._children_by_parent: dict[str | None, dict[str, None]] = {}
         self._original_parent_ids: dict[str, str | None] = {}
         self._wake_callback: Callable[[], None] | None = None
         self.causal_episodes = CausalEpisodeRegistry()
@@ -135,11 +138,7 @@ class BackgroundAgentOwner:
             raise asyncio.CancelledError
         task = asyncio.create_task(registration())
         self._registrations.add(task)
-
-        def finished(task: asyncio.Task[Any]) -> None:
-            self._registrations.discard(task)
-
-        task.add_done_callback(finished)
+        task.add_done_callback(self._registrations.discard)
         return task
 
     def create_cancellation_task[TaskResult](
@@ -214,13 +213,16 @@ class BackgroundAgentOwner:
 
     def _subtree_ids(self, instance_id: str) -> set[str]:
         selected = {instance_id}
-        changed = True
-        while changed:
-            changed = False
-            for child, parent in self._parent_ids.items():
-                if child not in selected and parent in selected:
+        stack = [instance_id]
+        children_by_parent = self._children_by_parent
+        while stack:
+            children = children_by_parent.get(stack.pop())
+            if not children:
+                continue
+            for child in children:
+                if child not in selected:
                     selected.add(child)
-                    changed = True
+                    stack.append(child)
         return selected
 
     def _request_cancellation(
@@ -303,20 +305,15 @@ class BackgroundAgentOwner:
         that descendant's own completion.
         """
 
+        if not self._pending_stores:
+            return
         referenced = set(self._parent_stores.values())
         for stores in self._active_stores.values():
             referenced.update(stores)
         for store in self._stores:
             if store not in self._pending_stores or store in referenced:
                 continue
-            existing = next(
-                (
-                    task
-                    for task, task_store in self._store_close_stores.items()
-                    if task_store is store
-                ),
-                None,
-            )
+            existing = self._store_close_by_store.get(store)
             if existing is not None:
                 # Retry only a failure that wait_for_store_closes already raised;
                 # an unobserved failure must still reach its waiter.
@@ -325,12 +322,14 @@ class BackgroundAgentOwner:
                 self._observed_close_failures.discard(existing)
                 self._store_close_tasks.discard(existing)
                 self._store_close_stores.pop(existing, None)
+                self._store_close_by_store.pop(store, None)
             close_task = asyncio.create_task(
                 store._to_thread_store(store.close),
                 name=f"close child store {store.session_id}",
             )
             self._store_close_tasks.add(close_task)
             self._store_close_stores[close_task] = store
+            self._store_close_by_store[store] = close_task
 
     def run_transition(self, run_id: str) -> ChildRunTransitionOwner | None:
         return self._runs.get(run_id)
@@ -384,7 +383,15 @@ class BackgroundAgentOwner:
         self._watchers[instance_id] = watcher
         if parent_store is not None:
             self._parent_stores[instance_id] = parent_store
+        old_parent = self._parent_ids.get(instance_id, _MISSING)
+        if old_parent is not _MISSING and old_parent != parent_instance_id:
+            siblings = self._children_by_parent.get(old_parent)
+            if siblings is not None:
+                siblings.pop(instance_id, None)
+                if not siblings:
+                    self._children_by_parent.pop(old_parent, None)
         self._parent_ids[instance_id] = parent_instance_id
+        self._children_by_parent.setdefault(parent_instance_id, {})[instance_id] = None
         self._original_parent_ids[instance_id] = parent_instance_id
         self._active_stores[instance_id] = tuple(
             store for store in (active_store, parent_store) if store is not None
@@ -406,7 +413,15 @@ class BackgroundAgentOwner:
         self._parent_stores.pop(instance_id, None)
         self._active_stores.pop(instance_id, None)
         self._descriptions.pop(instance_id, None)
-        parent_id = self._parent_ids.pop(instance_id, None)
+        parent_id = self._parent_ids.pop(instance_id, _MISSING)
+        if parent_id is not _MISSING:
+            siblings = self._children_by_parent.get(parent_id)
+            if siblings is not None:
+                siblings.pop(instance_id, None)
+                if not siblings:
+                    self._children_by_parent.pop(parent_id, None)
+        else:
+            parent_id = None
         self._original_parent_ids.pop(instance_id, None)
         self._cancel_requested.discard(instance_id)
         self._cancel_confirmations.pop(instance_id, None)
@@ -424,7 +439,15 @@ class BackgroundAgentOwner:
     ) -> None:
         if instance_id in self._watchers:
             self._parent_stores[instance_id] = parent_store
+            old_parent = self._parent_ids.get(instance_id, _MISSING)
+            if old_parent is not _MISSING and old_parent != parent_instance_id:
+                siblings = self._children_by_parent.get(old_parent)
+                if siblings is not None:
+                    siblings.pop(instance_id, None)
+                    if not siblings:
+                        self._children_by_parent.pop(old_parent, None)
             self._parent_ids[instance_id] = parent_instance_id
+            self._children_by_parent.setdefault(parent_instance_id, {})[instance_id] = None
     def controls_child(self, parent: ConversationStore, child: str) -> bool:
         watcher = self._watchers.get(child)
         return bool(
@@ -509,10 +532,15 @@ class BackgroundAgentOwner:
         return frozenset(self._cancellers)
 
     def owned_running(self, parent_instance_id: str) -> tuple[tuple[str, str], ...]:
+        children = self._children_by_parent.get(parent_instance_id)
+        if not children:
+            return ()
+        cancellers = self._cancellers
+        descriptions = self._descriptions
         return tuple(
-            (instance_id, self._descriptions.get(instance_id, "background task"))
-            for instance_id in self._cancellers
-            if self._parent_ids.get(instance_id) == parent_instance_id
+            (instance_id, descriptions.get(instance_id, "background task"))
+            for instance_id in children
+            if instance_id in cancellers
         )
 
     async def wait_for_store_closes(self) -> None:
@@ -535,6 +563,8 @@ class BackgroundAgentOwner:
                 store = self._store_close_stores.pop(task, None)
                 self._store_close_tasks.discard(task)
                 if store is not None:
+                    if self._store_close_by_store.get(store) is task:
+                        self._store_close_by_store.pop(store, None)
                     self._pending_stores.discard(store)
                     self._stores.remove(store)
 
