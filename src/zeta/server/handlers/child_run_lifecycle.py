@@ -17,12 +17,24 @@ BASELINE_ROW_RESERVE = 4_096
 
 def started_entry(store: Any, entry: Any, runs: dict[str, str]) -> Any:
     run_id = entry.data["run_id"]
-    runs[run_id.rsplit(":", 1)[1]] = run_id
+    leaf = run_id.rsplit(":", 1)[1]
+    runs[leaf] = run_id
     marker = store.agent_children().get(run_id) or {}
+    harness = marker.get("resume", {}).get("harness")
+    if not marker:
+        path = store.session_dir.absolute() / "agents" / leaf
+        try:
+            lifecycle, _ = read_child_lifecycle(store, path)
+        except OSError:
+            pass
+        else:
+            if getattr(lifecycle, "value", {}).get("handle") == run_id:
+                harness = lifecycle.value.get("harness")
     session_id, parent_run_id = run_row_identity(run_id)
     row = project_child_run_row(
         {
             "handle": run_id,
+            "harness": harness,
             "description": entry.data.get("task", ""),
             "agent_type": entry.data.get("name") or "general",
             "state": "running",

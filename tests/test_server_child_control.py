@@ -317,11 +317,13 @@ async def test_external_profile_uses_normal_child_controls_and_terminal_card(tmp
             })
             assert "result" in spawned, spawned
             run_id = spawned["result"]["data"]["run_id"]
-            await client.event("child_started", {"run_id": run_id})
+            started = await client.event("child_started", {"run_id": run_id})
             reply = await client.request(5, "child_run_list", scope)
             row, = reply["result"]["runs"]
             assert row["status"] == "running", row
             assert row["run_id"] == run_id and row["accepts_send"], row
+            assert (row.get("execution_kind"), row.get("harness")) == ("external", "agy")
+            assert (started["child"]["execution_kind"], started["child"]["harness"]) == ("external", "agy")
             journal = tmp_path / "wire.jsonl"
 
             async def wait_for_prompts(count):
@@ -353,6 +355,10 @@ async def test_external_profile_uses_normal_child_controls_and_terminal_card(tmp
             assert canceled["result"]["data"]["state"] == "cancelling", canceled
             ended = await client.event("child_ended", {"run_id": run_id})
             assert ended["child"]["status"] == "canceled", ended
+            assert (ended["child"]["execution_kind"], ended["child"]["harness"]) == ("external", "agy")
+            history = await client.request(8, "session_history", scope)
+            [replayed] = [msg["child"] for msg in history["result"]["messages"] if msg.get("event") == "child_started"]
+            assert (replayed["execution_kind"], replayed["harness"]) == ("external", "agy")
             assert "initial probe" in output.getvalue()
             with pytest.raises(ProcessLookupError):
                 os.killpg(pid, 0)
@@ -436,6 +442,8 @@ async def test_external_permission_uses_durable_approval(tmp_path, scenario, act
                 Console(file=output, width=160).print(_approval_card(
                     OwnedApproval(None, request), True, request.label,
                 ))
+                assert f"{run_id} (agy)" in output.getvalue()
+                assert approval.get("harness") == "agy"
                 assert "Inspect workspace" in output.getvalue()
                 assert "always approve" not in output.getvalue()
                 assert all(option["name"] in output.getvalue() for option in args["options"])
@@ -498,9 +506,11 @@ async def test_external_question_boundary(tmp_path, case, chunks, stop, question
             event = await client.event("child_question")
             assert event["data"]["child_instance_id"] == run_id
             assert event["data"]["question"] == question
-            Console(file=output, width=160).print(render_event(StreamEvent(
+            Console(file=output, width=160, color_system=None).print(render_event(StreamEvent(
                 StreamEventType.AGENT_NOTIFICATION, data=event["data"],
             )))
+            assert f":{run_id.rsplit(':', 1)[-1]} (agy)" in output.getvalue()
+            assert event["data"].get("harness") == "agy"
             assert question in output.getvalue()
             assert event["data"]["question_id"] in output.getvalue()
             queued = await client.request(8, "child_run_send", {
@@ -520,6 +530,10 @@ async def test_external_question_boundary(tmp_path, case, chunks, stop, question
         if question:
             durable, = questions
             assert durable["question_id"] == event["data"]["question_id"]
+            assert durable["harness"] == "agy"
+            listed = await client.request(11, "child_run_list", scope)
+            [row] = listed["result"]["runs"]
+            assert (row["status"], row["execution_kind"], row["harness"]) == ("completed", "external", "agy")
 
             assert len(prompts) == 3
             assert "ordinary follow-up" in prompts[2]["prompt"][0]["text"]

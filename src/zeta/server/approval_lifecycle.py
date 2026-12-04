@@ -415,6 +415,7 @@ class ApprovalLifecycle:
                 if request.child_instance_id is not None
                 else {}
             ),
+            **({"harness": request.harness} if request.harness else {}),
             **({"label": request.label} if request.label is not None else {}),
             **(fields or {}),
         }

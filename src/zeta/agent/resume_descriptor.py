@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from ..protocol.types import bounded_child_harness
 from ..storage_format import ACCEPTED_KEY_SETS, CLOSED_VARIANTS
 from .presets import AgentPreset, valid_max_turns
 
@@ -39,7 +40,7 @@ def validate_child_resume(value: object) -> None:
 
     if type(value) is dict and "harness" in value:
         require(set(value) == ACCEPTED_KEY_SETS["external_child_resume"])
-        require(value["harness"] == "agy")
+        require(bounded_child_harness(value["harness"]) is not None)
         require(type(value["depth"]) is int and value["depth"] > 0)
         require(type(value["cwd"]) is str and Path(value["cwd"]).is_absolute())
         require(type(value["description"]) is str and bool(value["description"]))

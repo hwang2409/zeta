@@ -19,7 +19,7 @@ from ...agent.receipt import (
     terminal_state,
 )
 from ...core.child_questions import answer_question_id, reply_prefix
-from ...protocol.types import StreamEvent, ToolCall
+from ...protocol.types import StreamEvent, ToolCall, bounded_child_harness
 from .. import theme
 from .agent import AGENT_TOOL_NAME
 from .base import render_tool_output, safe_text, tool_panel
@@ -153,10 +153,11 @@ def agent_header(
     *,
     state: str | None = None,
     answer_to: str | None = None,
+    harness: str | None = None,
 ) -> Text:
     header = Text.assemble(
         (f"{verb} {direction} ", theme.AGENT_MAIN),
-        (identity.label, theme.AGENT_CHILD),
+        (f"{identity.label} ({harness})" if harness else identity.label, theme.AGENT_CHILD),
     )
     if answer_to is not None:
         header.append(f" · answer to {answer_to}", style=theme.NOTICE)
@@ -569,7 +570,7 @@ def _render_child_question(
     ):
         return _unavailable_notification()
     return render_agent_message(
-        agent_header("ask", "←", identity, state="pending"),
+        agent_header("ask", "←", identity, state="pending", harness=bounded_child_harness(event.data.get("harness"))),
         body=question,
         options=options,
         result=f'Start the agent_send message with "{reply_prefix(question_id)}".',

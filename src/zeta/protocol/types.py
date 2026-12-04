@@ -715,6 +715,10 @@ class Message:
         )
 
 
+def bounded_child_harness(value: object) -> str | None:
+    return "agy" if type(value) is str and value == "agy" else None
+
+
 def harness_notice(
     label: str,
     text: str,

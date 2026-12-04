@@ -232,7 +232,7 @@ async def _resume_external_child(
         if store.agent_lifecycle() is None:
             await store._to_thread_store(lambda: store.start_agent_lifecycle(
                 handle=run_id, started_at=_now(), depth=saved["depth"], agent_type=marker["agent_type"],
-                description=description, cwd=saved["cwd"],
+                description=description, cwd=saved["cwd"], harness=saved["harness"],
             ))
 
     def build_result(text: str, error: bool, status: str) -> dict[str, object]:
@@ -268,6 +268,7 @@ async def _resume_external_child(
     activation = asyncio.Event()
     installed = False
     try:
+        await store._to_thread_store(lambda: store.restore_child_harness(marker))
         await flow.initialize()
         tree.conversation_channel.register_delivery_flow(run_id, flow)
         state = await owner.persist_suspension("owner_lost")

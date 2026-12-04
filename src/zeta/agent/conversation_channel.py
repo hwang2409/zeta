@@ -579,6 +579,9 @@ class ConversationChannel:
     ) -> ConversationStore:
         from .pending_delivery import NotificationInput
 
+        owner = self._owner.run_transition(child_instance_id)
+        harness = owner.harness if owner is not None else None
+
         def build(store: ConversationStore) -> NotificationInput:
             parent_id = self._target_for_store(store)
             routed = parent_id != self._owner.original_parent_instance_id(
@@ -587,6 +590,7 @@ class ConversationChannel:
             data: dict[str, Any] = {
                 "origin": "notification",
                 "kind": "child_question",
+                **({"harness": harness} if harness else {}),
                 "child_instance_id": child_instance_id,
                 "question_id": question_id,
                 "question": question,
@@ -607,7 +611,6 @@ class ConversationChannel:
                 )
             return NotificationInput("child_question", data, dedupe_key=question_id)
 
-        owner = self._owner.run_transition(child_instance_id)
         if owner is not None and owner.durable_questions and existing is not None:
             _result, parent_store = await self.produce_to_live_parent(child_instance_id, build)
             await self._record_question_target(owner, existing, parent_store)

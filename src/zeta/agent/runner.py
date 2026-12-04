@@ -969,6 +969,7 @@ async def _run_child(
             stored_agent_type,
             description,
             accepts_follow_ups=follow_up_loop,
+            harness=preset.harness,
         )
         child_turn_control = turn_control_for(requested_max_turns, child_path)
         await run_owner.start(lambda: start_lifecycle(selected_accounts))

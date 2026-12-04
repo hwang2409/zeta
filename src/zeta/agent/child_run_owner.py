@@ -149,6 +149,10 @@ class ChildRunTransitionOwner:
         return self._background and self._store.child_recovery_enabled
 
     @property
+    def harness(self) -> str | None:
+        return self._store.child_harness()
+
+    @property
     def durable_questions(self) -> bool:
         return self._background and self._store.child_question_hold_enabled
 
