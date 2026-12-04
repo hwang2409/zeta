@@ -859,6 +859,7 @@ class ErrorInfo:
     status_code: int | None = None
     provider_error: bool = False
     retryable: bool = field(default=False, compare=False, repr=False)
+    local_connection_failure: bool = field(default=False, compare=False, repr=False)
 
     @property
     def provider_auth_failure(self) -> bool:

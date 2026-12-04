@@ -26,7 +26,6 @@ from ..path_identity import same_physical_path
 from ..project_registry import ProjectRegistryError
 from ..protocol.terminal_error import (
     TerminalError,
-    provider_terminal_error,
     read_terminal_error,
 )
 from ..protocol.types import (
@@ -94,7 +93,7 @@ from .receipt import (
     MAX_AGENT_RESULT_BYTES,
     TerminalState,
     child_cleanup_details,
-    recoverable_error_result,
+    child_failure_result,
 )
 from .resume_descriptor import preset_snapshot
 from .tool_results import validated_tool_result
@@ -369,31 +368,10 @@ async def consume_child(
     finally:
         stream.close()
     if failure_message is not None:
-        if failure_error is not None and failure_error.code in {
-            "account_lock_timeout",
-            "no_progress_loop",
-        }:
-            return recoverable_error_result(
-                terminal_result, failure_message, failure_error.code, failure_error.message,
-            )
-        if (
-            failure_error is not None
-            and failure_error.code == "pre_dispatch_timeout"
-            and background
-            and child_loop.step_delivery is not None
-            and child_loop.step_delivery.has_pending_edge
-        ):
-            return recoverable_error_result(
-                terminal_result, failure_message, failure_error.code, failure_error.message,
-            )
-        if failure_error is not None and failure_error.code == "empty_turn":
-            return clean_no_output(f"agent error: {failure_message}")
-        if failure_error is not None and failure_error.provider_error:
-            error = provider_terminal_error(failure_error.code, retryable=failure_error.retryable)
-            return terminal_result(
-                state="failed", text=f"agent error: {error['message']}", terminal_error=error,
-            )
-        return terminal_result(state="failed", text=f"agent error: {failure_message}")
+        return child_failure_result(
+            terminal_result, clean_no_output, failure_message, failure_error,
+            pending_edge=background and bool(child_loop.step_delivery and child_loop.step_delivery.has_pending_edge),
+        )
     if final_message is None:
         return clean_no_output("agent error: child ended without a final response")
     from ..runtime.loop.empty_turn import OUTPUT_LIMIT_ERROR_MESSAGE, has_visible_output
