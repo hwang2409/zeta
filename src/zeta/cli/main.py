@@ -105,7 +105,8 @@ class _ArgumentParser(argparse.ArgumentParser):
             token = argv[index]
             if token == "--" or not token.startswith("-"):
                 break
-            option, has_value = token.split("=", 1) if "=" in token else (token, False)
+            option, equals, _ = token.partition("=")
+            has_value = bool(equals)
             action = option_actions.get(option)
             if action is None:
                 break
