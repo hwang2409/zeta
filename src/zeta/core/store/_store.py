@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import fcntl  # noqa: F401 - re-exported by the compatibility store facade
-import json  # noqa: F401 - re-exported by the compatibility store facade
+import json
 import math  # noqa: F401 - re-exported by the compatibility store facade
 import os
 import threading
@@ -111,6 +111,7 @@ from ._validation import (
     MAX_AGENT_NOTIFICATION_TEXT,  # noqa: F401 - re-exported by store facade
     NOTIFICATION_KINDS,
     TASK_EXITED_NOTIFICATION_KIND,  # noqa: F401 - re-exported by store facade
+    _ValidatedAgentNotification,
 )
 
 
@@ -735,14 +736,20 @@ class ConversationStore(
     def _append_row_unlocked(
         self,
         entry_type: str,
-        data: dict[str, Any],
+        data: dict[str, Any] | _ValidatedAgentNotification,
         parent_id: str | None = None,
         *,
         deadline: float | None = None,
         copy_data: bool = True,
     ) -> ConversationEntry:
         self._assert_owner_thread()
-        self._validate_notification_write(entry_type, data)
+        validated_notice = isinstance(data, _ValidatedAgentNotification)
+        if isinstance(data, _ValidatedAgentNotification):
+            assert entry_type == "notification"
+            data = json.loads(data.payload)
+            copy_data = False
+        else:
+            self._validate_notification_write(entry_type, data)
         prior_ids = self._entry_ids
         if parent_id is not None and parent_id not in prior_ids:
             raise ConversationIntegrityError(f"missing prior parent {parent_id}")
@@ -763,7 +770,7 @@ class ConversationStore(
         )
         # Reject with the same payload and relation validators used while loading
         # before any authoritative bytes reach disk.
-        validated_payload = self._validate_entry_payload(entry)
+        validated_payload = None if validated_notice else self._validate_entry_payload(entry)
         validated_message = (
             validated_payload if isinstance(validated_payload, Message) else None
         )

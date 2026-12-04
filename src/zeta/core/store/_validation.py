@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import copy
 import math
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
-from ...agent.receipt import valid_killed_task_fields
+from ...agent.receipt import encode_json, valid_killed_task_fields
 from ...protocol.types import Message, MessageRole, bounded_child_harness
 from ...storage_format import reject_unknown_keys
 
@@ -232,6 +234,21 @@ def validate_agent_notification_data(data: Mapping[str, Any]) -> None:
         or not _valid_explicit_finish_fields(data)
     ):
         raise ValueError("invalid agent notification")
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class _ValidatedAgentNotification:
+    """A completion payload that can cross to the durable writer unchanged."""
+
+    child_instance_id: str
+    payload: bytes
+
+    def __init__(self, data: dict[str, Any]) -> None:
+        snapshot = copy.deepcopy(data)
+        # Validate before JSON can coerce types (e.g. a tuple into a task ID list).
+        validate_agent_notification_data(snapshot)
+        object.__setattr__(self, "child_instance_id", snapshot["child_instance_id"])
+        object.__setattr__(self, "payload", encode_json(snapshot))
 
 
 def validate_child_recovered(data: Mapping[str, Any]) -> None:

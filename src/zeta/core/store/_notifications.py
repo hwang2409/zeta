@@ -20,6 +20,7 @@ from ._validation import (
     MAX_AGENT_NOTIFICATION_TEXT,
     PROJECT_INBOX_NOTIFICATION_KIND,
     TASK_EXITED_NOTIFICATION_KIND,
+    _ValidatedAgentNotification,
     valid_agent_stats,
     validate_agent_notification_data,
 )
@@ -258,10 +259,16 @@ class NotificationStateMixin:
         self: ConversationStore, data: dict[str, Any],
     ) -> tuple[ConversationEntry, bool]:
         """Atomically return the first completion notification or append one."""
-        validate_agent_notification_data(data)
-        child_instance_id = data["child_instance_id"]
+        self._assert_owner_thread()
+        return self._append_validated_agent_notification_if_absent(
+            _ValidatedAgentNotification(data)
+        )
+
+    def _append_validated_agent_notification_if_absent(
+        self: ConversationStore, data: _ValidatedAgentNotification,
+    ) -> tuple[ConversationEntry, bool]:
         with self._append_lock():
-            existing = self._delivery_fold.completions_by_child.get(child_instance_id)
+            existing = self._delivery_fold.completions_by_child.get(data.child_instance_id)
             if existing is not None:
                 return self._snapshot_entry(existing), False
             appended = self._append_row_unlocked("notification", data)
@@ -271,8 +278,10 @@ class NotificationStateMixin:
         self: ConversationStore, data: dict[str, Any],
     ) -> tuple[ConversationEntry, bool]:
         """Return the first completion, draining a submitted write before cancellation."""
+        self._assert_owner_thread()
+        snapshot = _ValidatedAgentNotification(data)
         return await self._commit_storage_command(
-            _AppendAgentNotificationIfAbsentCommand(data=data)
+            _AppendAgentNotificationIfAbsentCommand(data=snapshot)
         )
 
     def agent_completion_notifications_by_child(

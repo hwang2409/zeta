@@ -1,4 +1,5 @@
 import asyncio
+import json
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -115,6 +116,9 @@ async def test_child_repair_notice_finishes_off_loop_before_cancellation_returns
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from zeta.core.checkpoints.mutation import MutationCancellationPolicy
+    from zeta.core.store._async_writes import _AppendAgentNotificationIfAbsentCommand
+
     manager = SessionManager(tmp_path)
     opened = await await_or_fail(
         asyncio.to_thread(
@@ -137,29 +141,48 @@ async def test_child_repair_notice_finishes_off_loop_before_cancellation_returns
     commands = []
     writes = []
     cancellation_policies = []
-    append = ConversationStore.append_agent_notification_if_absent
+    caller_data = None
+    append = root.append_agent_notification_if_absent_async
+    apply = _AppendAgentNotificationIfAbsentCommand.apply
     commit = root._commit_storage_command
 
     async def record_command(command):
         commands.append(command)
         return await commit(command)
 
-    def gated_append(store, data):
-        writes.append((store, data, threading.get_ident()))
+    async def submit_notice(data):
+        nonlocal caller_data
+        data["stats"] = {
+            "turns_used": 0, "elapsed": 0, "tool_calls": 0, "error": True, "canceled": False,
+        }
+        data["killed_task_ids"] = ["original-task"]
+        caller_data = data
+        return await append(data)
+
+    def gated_apply(command, store):
+        writes.append((store, threading.get_ident()))
         loop.call_soon_threadsafe(started.set)
         assert release.wait(10)
-        return append(store, data)
+        return apply(command, store)
 
     # test-contract: seam observe command submission without replacing the durable writer.
     monkeypatch.setattr(root, "_commit_storage_command", record_command)
     # test-contract: durability observe the policy selected when the caller cancels.
     monkeypatch.setattr(root, "_submitted_mutation_cancelled", cancellation_policies.append)
-    monkeypatch.setattr(ConversationStore, "append_agent_notification_if_absent", gated_append)
+    # test-contract: seam retain the submitted caller data and gate the detached apply.
+    monkeypatch.setattr(root, "append_agent_notification_if_absent_async", submit_notice)
+    monkeypatch.setattr(_AppendAgentNotificationIfAbsentCommand, "apply", gated_apply)
     repair = asyncio.create_task(repair_transcript_for_runtime(
         manager, root.session_id, f"{root.session_id}:1", parent_store=root,
     ))
     try:
         await await_or_fail(started.wait(), what="repair notice append entered")
+        data = caller_data
+        assert data is not None
+        original_text = data["text"]
+        data["text"] = "changed after submission"
+        data["stats"]["turns_used"] = 42
+        data["killed_task_ids"].append("added-task")
         repair.cancel()
         await asyncio.sleep(0)
         assert not repair.done()
@@ -169,29 +192,30 @@ async def test_child_repair_notice_finishes_off_loop_before_cancellation_returns
         with pytest.raises(asyncio.CancelledError):
             await await_or_fail(repair, what="canceled repair notice append drained")
 
-        from zeta.core.checkpoints.mutation import MutationCancellationPolicy
-        from zeta.core.store._async_writes import (
-            _AppendAgentNotificationIfAbsentCommand,
-        )
-
         command, = commands
         assert isinstance(command, _AppendAgentNotificationIfAbsentCommand)
         assert cancellation_policies == [MutationCancellationPolicy.FINALIZE_ONCE_SUBMITTED]
-        writer, data, writer_thread = writes[0]
+        writer, writer_thread = writes[0]
         assert writer is not root and writer_thread != loop_thread
         notice, = root.agent_notifications()
-        assert notice.data == data
+        assert notice.data["text"] == original_text
+        assert notice.data["stats"]["turns_used"] == 0
+        assert notice.data["killed_task_ids"] == ["original-task"]
         assert notice.data["status"] == "error"
         assert "child transcript repaired" in notice.data["text"]
         assert root.agent_notifications(pending_only=False) == [notice]
         durable = root.path.read_bytes()
         assert durable.startswith(before)
-        assert len(durable[len(before):].splitlines()) == 1
-        duplicate, appended = await root.append_agent_notification_if_absent_async(
+        (row,) = durable[len(before):].splitlines()
+        assert json.loads(row)["data"] == notice.data
+        duplicate, appended = await append(
             {**notice.data, "text": "not the first writer"}
         )
         assert (duplicate, appended) == (notice, False)
         assert root.agent_notifications() == [notice]
+        with pytest.raises(ValueError, match="invalid agent notification"):
+            await append({**notice.data, "text": ""})
+        assert len(commands) == 2, "invalid notice reached mutation submission"
         assert root.path.read_bytes() == durable
     finally:
         release.set()
