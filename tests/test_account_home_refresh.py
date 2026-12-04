@@ -465,10 +465,10 @@ def test_publication_deadline_does_not_join_daemon_or_accept_late_token(tmp_path
         await await_or_fail(homes.close(), what="logical receipt joins without the daemon")
         return credentials
 
-    from zeta.accounts import home as refresh_home
+    from zeta.accounts import store as account_store
 
     # test-contract: seam shorten this fake attempt's admitted deadline.
-    monkeypatch.setattr(refresh_home, "OAUTH_REFRESH_TIMEOUT_SECONDS", 0.3)
+    monkeypatch.setattr(account_store, "OAUTH_REFRESH_TIMEOUT_SECONDS", 0.3)
     homes = AccountHomes()
     try:
         credentials = asyncio.run(run(homes))
