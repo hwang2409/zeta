@@ -1636,7 +1636,7 @@ async def test_tui_renders_status_and_dispatches_permissions_off_loop(tmp_path: 
 
     from tests.support.owned import await_or_fail
     from zeta.config import home_settings
-    from zeta.tui.slash_handlers import permissions
+    from zeta.core.commands import permissions
 
     calls = []
     loop_thread = threading.get_ident()

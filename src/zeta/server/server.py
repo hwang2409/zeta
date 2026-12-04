@@ -18,7 +18,7 @@ from typing import Any
 
 from .._unix_permissions import prepare_socket_directory
 from ..config import home_settings
-from ..config.settings import load_settings, resolve_approval_default
+from ..config.settings import load_settings
 from ..core.session import SessionError
 from ..locking import socket_lock
 from ..runtime.cleanup import CloseOnce
@@ -50,6 +50,7 @@ from .handlers.projects import ProjectRequests
 from .handlers.registry import dispatch as _dispatch_request
 from .handlers.registry import state_read_available
 from .handlers.request_errors import request_error_frame
+from .handlers.resources._home_approval import HomeApproval
 from .handlers.resources._mcp_auth import MCPAuth, MCPAuthConnection
 from .parking import ParkedPairs
 from .protocol import (
@@ -206,14 +207,6 @@ class _UnixSocketListener:
                 path.unlink()
 
 
-@dataclass(frozen=True)
-class _HomeApproval:
-    revision: str
-    home_yolo: bool | None
-    default: str
-    effective_default: str
-
-
 class ZetaServer:
     """Serve one controller and negotiated observers over local transports."""
 
@@ -289,10 +282,8 @@ class ZetaServer:
             max_turns=max_turns,
             backend_factory=backend_factory,
         )
-        self._cli_yolo = runtime.cli_yolo
         self._enforce_approvals = runtime.enforce_approvals
-        self._home_approval_lock = asyncio.Lock()
-        self._home_approval: _HomeApproval
+        self._home_approval = HomeApproval(runtime.cli_yolo, runtime.enforce_approvals)
         self._mcp_auth = MCPAuth()
         self._max_role = max_role
         self._foreground_event_publisher = foreground_event_publisher
@@ -533,42 +524,8 @@ class ZetaServer:
         return str(self.socket_path)
 
     async def commit_home_settings(self, call: Callable[[], dict[str, Any]]) -> dict[str, Any]:
-        """Serialize owner work through the on-loop approval commit, even when canceled."""
-        async with self._home_approval_lock:
-            assert self.connections is not None
-
-            async def commit() -> dict[str, Any]:
-                result = await self.connections.run_blocking(call)
-                if result.get("settings_malformed"):
-                    result["settings"]["approval"]["effective_default"] = "unknown"
-                    return result
-                home_yolo = result["home_yolo"]
-                snapshot = _HomeApproval(
-                    revision=result["revision"], home_yolo=home_yolo,
-                    default=result["settings"]["approval"]["default"],
-                    effective_default=resolve_approval_default(home_yolo, self._cli_yolo, self._enforce_approvals),
-                )
-                self._home_approval = snapshot
-                result["settings"]["approval"] = {
-                    "default": snapshot.default, "effective_default": snapshot.effective_default,
-                }
-                return result
-
-            work = asyncio.create_task(commit())
-            canceled = None
-            while not work.done():
-                try:
-                    await asyncio.shield(work)
-                except asyncio.CancelledError as exc:
-                    if canceled is None:
-                        canceled = exc
-                except Exception:  # noqa: BLE001 - re-raised by work.result() unless canceled
-                    break  # Retrieve the exception even if cancellation takes precedence.
-            if canceled is not None:
-                if not work.cancelled():
-                    work.exception()
-                raise canceled
-            return work.result()
+        assert self.connections is not None
+        return await self._home_approval.commit(self.connections, call)
 
     async def refresh_home_settings(self) -> dict[str, Any]:
         return await self.commit_home_settings(lambda: home_settings.get(self.home))
@@ -1513,7 +1470,7 @@ class _Client:
             capabilities,
             unavailable.warning if unavailable is not None else None,
         )
-        snapshot = self.server._home_approval
+        snapshot = self.server._home_approval.snapshot
         result.update(
             enforce_approvals=self.server._enforce_approvals,
             default_approval_mode=snapshot.effective_default,

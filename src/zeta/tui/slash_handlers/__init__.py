@@ -33,6 +33,7 @@ from ...accounts.login import (
 from ...accounts.store import rename_account_command
 from ...config.settings import load_settings
 from ...core.approval import ApprovalDecision
+from ...core.commands.permissions import PermissionsInput, PermissionsResult
 from ...core.commands.plan_commands import run_implement_command, run_plan_command
 from ...core.commands.slash_registry import SlashLock, waiting_message
 from ...core.permission_grants import permission_snapshot
@@ -69,7 +70,7 @@ from ..models import known_models, match_models, validate_model_name
 from ..render import render_event
 from .accounts_picker import AccountsPicker
 from .model_picker import ModelPicker
-from .permissions import PermissionsInput, PermissionsResult, publish_permissions
+from .permissions import publish_permissions
 
 
 def _validate_model_name(provider: str, model: str) -> None:

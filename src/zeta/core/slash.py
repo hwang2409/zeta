@@ -9,7 +9,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import Protocol
 
 from ..mcp.prompt_commands import SlashPromptError
 from ..model_input import ModelInputEnvelope
@@ -29,6 +29,7 @@ from .commands.custom_commands import (
     CustomCommand,
     load_custom_commands,
 )
+from .commands.permissions import PermissionsInput, PermissionsResult, run_permissions
 from .commands.slash_registry import (
     ServeSlash,
     SlashCommand,
@@ -591,10 +592,6 @@ def build_slash_status(snapshot: SlashStatusSnapshot) -> SlashStatus:
 
 
 type _SlashOutcome = str | ModelInputEnvelope | SlashPromptError
-
-
-if TYPE_CHECKING:
-    from ..tui.slash_handlers.permissions import PermissionsInput, PermissionsResult
 
 
 class SlashSession(Protocol):
@@ -1248,8 +1245,6 @@ def _register_builtins(
             reason=loop_owned,
         )
     )
-    from ..tui.slash_handlers.permissions import run_permissions
-
     registry.register(
         SlashCommand.worker(
             "permissions",
