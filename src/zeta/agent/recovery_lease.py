@@ -167,7 +167,10 @@ async def activate_agent_children(loop: AgentLoopForRecovery) -> None:
 async def recover_agent_children_off_loop(loop: AgentLoopForRecovery) -> None:
     """Repair orphaned child trees without lease or close work on the loop."""
 
-    from .background_lifecycle import _complete_despite_cancellation, _recover_agent_children
+    from .background_lifecycle import (
+        _complete_despite_cancellation,
+        _recover_agent_children,
+    )
 
     root = loop.store
     notification = loop._background_owner.notification_store
