@@ -57,7 +57,9 @@ async def test_codex_raw_wire_is_bound_before_auth_and_never_forwards_inbound_he
 
     def upstream(request):
         seen.append(request)
-        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=_SSE)
+        return httpx.Response(200, headers={
+            "Content-Type": "text/event-stream", "Set-Cookie": "synthetic=must-not-return; Path=/",
+        }, content=_SSE)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
         runtime = ProxyRuntime(tmp_path, _codex_account=creds.account, _codex_client=client)
@@ -71,7 +73,14 @@ async def test_codex_raw_wire_is_bound_before_auth_and_never_forwards_inbound_he
             assert seen == []
             response = await _send(port, bearer, _BODY)
             assert response == b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n" + _SSE
-            request, = seen
+            assert await _send(port, bearer, _BODY) == response
+            assert len(seen) == 2
+            for sent in seen:
+                assert set(sent.headers) - {"host", "content-length", "connection"} == {
+                    "accept", "authorization", "chatgpt-account-id", "content-type", "originator",
+                    "openai-beta", "user-agent", "session-id",
+                }
+            request = seen[0]
             assert str(request.url) == "https://chatgpt.com/backend-api/codex/responses"
             assert request.headers["authorization"] == f"Bearer {_token('fixture-id')}"
             assert request.headers["chatgpt-account-id"] == "fixture-id"

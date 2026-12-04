@@ -436,7 +436,14 @@ class CodexResponsesTransport:
     """Build the one raw Responses exchange shared by Codex callers."""
 
     @staticmethod
-    def stream(client: httpx.AsyncClient, url: str, headers: Mapping[str, str], session_id: str, payload: bytes):
-        return client.stream(
-            "POST", url, headers={**headers, "session-id": session_id}, content=payload, follow_redirects=False,
-        )
+    @contextlib.asynccontextmanager
+    async def stream(
+        client: httpx.AsyncClient, url: str, headers: Mapping[str, str], session_id: str, payload: bytes,
+    ) -> AsyncIterator[httpx.Response]:
+        # Build the request directly: client defaults, cookies and auth are not part of Responses.
+        request = httpx.Request("POST", url, headers={**headers, "session-id": session_id}, content=payload)
+        response = await client.send(request, auth=None, stream=True, follow_redirects=False)
+        try:
+            yield response
+        finally:
+            await response.aclose()
