@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import re
+import stat
 import uuid
 from collections.abc import Callable, Iterable, Mapping
 from os import PathLike
@@ -37,6 +39,31 @@ def atomic_publish(directory_fd: int, name: str, data: bytes) -> None:
             os.unlink(temporary, dir_fd=directory_fd)
         except FileNotFoundError:
             pass
+
+
+_CREDENTIAL_TEMP = re.compile(r"\.oauth\.json\.[0-9a-f]{32}\.tmp")
+
+
+def discard_credential_temps(directory_fd: int) -> None:
+    """Reclaim only exact publisher temps while holding the credential guard."""
+    removed = False
+    with os.scandir(directory_fd) as entries:
+        for entry in entries:
+            if _CREDENTIAL_TEMP.fullmatch(entry.name) is None:
+                continue
+            try:
+                info = entry.stat(follow_symlinks=False)
+                if (
+                    info.st_uid == os.geteuid()
+                    and info.st_nlink == 1
+                    and info.st_mode == stat.S_IFREG | 0o600
+                ):
+                    os.unlink(entry.name, dir_fd=directory_fd)
+                    removed = True
+            except FileNotFoundError:
+                continue
+    if removed:
+        os.fsync(directory_fd)
 
 
 def publish_mapping(

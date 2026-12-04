@@ -22,7 +22,7 @@ from .registry import AccountError, AccountId
 
 if TYPE_CHECKING:
     from ..providers.google import GoogleCredentialDriver
-    from .store import AccountCredentials, AccountStore
+    from .store import AccountCredentials, AccountStore, ExistingCredentialAttempt
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +60,11 @@ class _RefreshAttempt:
     attempt_started: float
     deadline: float
     receipt: Future[None]
+    store: AccountStore
+    account: AccountId
+    bounded: bool
+    worker: threading.Thread | None = None
+    outcome: ExistingCredentialAttempt | BaseException | None = None
     phase: _Phase = "admitted"
     settled: bool = False
 
@@ -85,16 +90,17 @@ class _RefreshTasks:
         self._stopping: tuple[_RefreshAttempt, ...] = ()
         self._snapshots: dict[int, weakref.ReferenceType[RefreshStopSnapshot]] = {}
         self._next_id = 0
+        self._quarantine: set[tuple[AccountStore, AccountId]] = set()
         self._current: ContextVar[_RefreshAttempt] = ContextVar("refresh_attempt")
         self._slots: dict[
             tuple[AccountStore, asyncio.AbstractEventLoop, AccountId],
-            asyncio.Future[asyncio.Task[str] | None],
+            asyncio.Future[asyncio.Task[ExistingCredentialAttempt] | None],
         ] = {}
 
     @asynccontextmanager
     async def reserve(
         self, store: AccountStore, account: AccountId
-    ) -> AsyncIterator[asyncio.Task[str] | None]:
+    ) -> AsyncIterator[asyncio.Task[ExistingCredentialAttempt] | None]:
         """Yield the admitted task, or let this waiter prepare it cancellably."""
         loop = asyncio.get_running_loop()
         key = (store, loop, account)
@@ -117,8 +123,9 @@ class _RefreshTasks:
                 slot.set_result(None)  # Nothing was admitted; another waiter can prepare.
 
     def start(
-        self, store: AccountStore, account: AccountId, operation: Coroutine[None, None, str]
-    ) -> asyncio.Task[str]:
+        self, store: AccountStore, account: AccountId,
+        operation: Coroutine[None, None, ExistingCredentialAttempt], *, bounded: bool,
+    ) -> asyncio.Task[ExistingCredentialAttempt]:
         loop = asyncio.get_running_loop()
         key = (store, loop, account)
         receipt: Future[None] = Future()
@@ -128,12 +135,15 @@ class _RefreshTasks:
                 slot = self._slots[key]
                 started = time.monotonic()
                 self._next_id += 1
-                attempt = _RefreshAttempt(self._next_id, started, started + OAUTH_REFRESH_TIMEOUT_SECONDS, receipt)
+                attempt = _RefreshAttempt(
+                    self._next_id, started, started + OAUTH_REFRESH_TIMEOUT_SECONDS, receipt, store, account, bounded,
+                )
                 self._pending[attempt.attempt_id] = attempt
         if closing:
             operation.close()
             raise AccountError("account home is closing")
-        async def run() -> str:
+
+        async def run() -> ExistingCredentialAttempt:
             token = self._current.set(attempt)
             try:
                 return await operation
@@ -148,10 +158,12 @@ class _RefreshTasks:
             raise
         slot.set_result(task)
 
-        def done(finished: asyncio.Task[str]) -> None:
+        def done(finished: asyncio.Task[ExistingCredentialAttempt]) -> None:
             if not finished.cancelled() and (error := finished.exception()) is not None:
                 # The one log for this refresh; waiters only re-raise it to their callers.
-                if account.provider == "google":
+                if bounded:
+                    logger.info("Codex credential refresh failed")
+                elif account.provider == "google":
                     logger.info("Google credential refresh failed: %s", type(error).__name__)
                 else:
                     logger.info("%s credential refresh failed: %r", account, error)
@@ -163,7 +175,7 @@ class _RefreshTasks:
         return task
 
     @staticmethod
-    async def observe(task: asyncio.Task[str], *, join: bool) -> str:
+    async def observe(task: asyncio.Task[ExistingCredentialAttempt], *, join: bool) -> ExistingCredentialAttempt:
         """Wait without cancelling the owned refresh; ``join`` holds a cancelled
         waiter until the refresh ends because it runs on that waiter's client."""
         try:
@@ -182,6 +194,78 @@ class _RefreshTasks:
         with self._lock:
             attempt.phase = "network"
             return attempt.deadline - time.monotonic()
+
+    def requires_login(self, store: AccountStore, account: AccountId) -> bool:
+        with self._lock:
+            return (store, account) in self._quarantine
+
+    def login_published(self, store: AccountStore, account: AccountId) -> None:
+        with self._lock:
+            self._quarantine.discard((store, account))
+
+    def _unknown_locked(self, attempt: _RefreshAttempt) -> None:
+        attempt.phase = "deadline_unknown"
+        self._quarantine.add((attempt.store, attempt.account))
+
+    async def publish(
+        self, write: Callable[[], ExistingCredentialAttempt], take_guard: Callable[[], Callable[[], None]],
+    ) -> ExistingCredentialAttempt:
+        attempt = self._current.get()
+        release_guard = take_guard()
+
+        def commit() -> None:
+            try:
+                try:
+                    outcome = write()
+                finally:
+                    release_guard()
+            except BaseException as exc:  # noqa: BLE001 - the owner consumes every worker outcome
+                outcome = exc
+            self._record_publication(attempt, outcome)
+
+        try:
+            worker = threading.Thread(target=commit, name="credential-publication", daemon=True)
+            with self._lock:
+                attempt.worker = worker
+                attempt.phase = "saving"
+            worker.start()
+        except BaseException as exc:
+            try:
+                release_guard()
+            finally:
+                self._record_publication(attempt, exc)
+            raise
+
+        while True:
+            with self._lock:
+                remaining = attempt.deadline - time.monotonic()
+                if attempt.phase == "saving" and attempt.bounded and remaining <= 0:
+                    self._unknown_locked(attempt)
+                phase, outcome = attempt.phase, attempt.outcome
+            if phase == "deadline_unknown":
+                raise AccountError("Codex token save result unknown; re-login required")
+            if isinstance(outcome, BaseException):
+                raise outcome
+            if outcome is not None:
+                return outcome
+            await asyncio.sleep(min(0.02, max(0.0, remaining)) if attempt.bounded else 0.02)
+
+    def _record_publication(
+        self, attempt: _RefreshAttempt, outcome: ExistingCredentialAttempt | BaseException,
+    ) -> None:
+        with self._lock:
+            if attempt.phase == "deadline_unknown":
+                return
+            if attempt.bounded and time.monotonic() >= attempt.deadline:
+                self._unknown_locked(attempt)
+                return
+            if isinstance(outcome, BaseException):
+                attempt.phase = "failed"
+                if attempt.bounded:
+                    self._quarantine.add((attempt.store, attempt.account))
+            else:
+                attempt.phase = "published"
+            attempt.outcome = outcome
 
     def _settle(self, attempt: _RefreshAttempt, *, success: bool = False) -> None:
         with self._lock:

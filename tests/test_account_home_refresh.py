@@ -426,3 +426,62 @@ async def test_account_home_owns_refresh_and_publish(
         assert await home.durable() == f"new-refresh-{refreshes}", "rotated token is durable"
     else:
         assert await home.durable() == expected.get("durable refresh token", "old-refresh")
+
+
+def test_publication_deadline_does_not_join_daemon_or_accept_late_token(tmp_path, monkeypatch):
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    original = AccountCredentials._write
+    synthetic = OAuthTokens("expired", "fake-refresh", 1)
+    rotated = OAuthTokens("late-access", "late-refresh", 4_000_000_000)
+    path = tmp_path / "home"
+    initialize_storage_home(path)
+
+    def block_publication(credentials, fd, tokens):
+        entered.set()
+        try:
+            assert release.wait(timeout=5), "test must release the fake disk"
+            return original(credentials, fd, tokens)
+        finally:
+            finished.set()
+
+    async def provider_refresh(self, token, client):
+        assert token == synthetic.refresh_token
+        return rotated
+
+    async def run(homes):
+        bound = await asyncio.to_thread(homes.open, path)
+        credentials = bound.credentials("codex", ACCOUNT)
+        await asyncio.to_thread(credentials.save, synthetic)
+        # test-contract: seam make only rotated credential publication block.
+        monkeypatch.setattr(AccountCredentials, "_write", block_publication)
+        monkeypatch.setattr(AccountCredentials, "refresh", provider_refresh)
+        async with _REAL_CLIENT(transport=httpx.MockTransport(lambda _: pytest.fail("network"))) as client:
+            @asynccontextmanager
+            async def borrow():
+                yield client
+
+            with pytest.raises(AccountError, match="token save result unknown; re-login required"):
+                await await_or_fail(credentials.access_existing_attempt(client, borrow()), what="save deadline")
+        await await_or_fail(homes.close(), what="logical receipt joins without the daemon")
+        return credentials
+
+    from zeta.accounts import home as refresh_home
+
+    # test-contract: seam shorten this fake attempt's admitted deadline.
+    monkeypatch.setattr(refresh_home, "OAUTH_REFRESH_TIMEOUT_SECONDS", 0.3)
+    homes = AccountHomes()
+    try:
+        credentials = asyncio.run(run(homes))
+        assert entered.is_set()
+        assert not finished.is_set(), "asyncio.run joined a blocked credential write"
+    finally:
+        release.set()
+    assert finished.wait(timeout=5)
+    assert credentials.read(lock_timeout=5) == rotated
+
+    async def refuse_late_token():
+        async with _REAL_CLIENT(transport=httpx.MockTransport(lambda _: pytest.fail("network"))) as client:
+            with pytest.raises(credentials.auth_error_type, match="log in first"):
+                await credentials.access_existing_token(client)
+
+    asyncio.run(refuse_late_token())
