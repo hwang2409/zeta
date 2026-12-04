@@ -125,6 +125,9 @@ def build_backend(
 ) -> tuple[CompletionBackend, str]:
     """Build a network provider backend and report the model it settled on."""
 
+    from .google_unavailable import require_login_available
+
+    require_login_available(provider)
     if provider != "claude" and (
         max_output_tokens is not None or thinking_budget is not None or registered_account_only
     ):
