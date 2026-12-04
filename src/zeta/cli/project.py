@@ -3,21 +3,29 @@
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import sys
-from pathlib import Path
-from typing import IO, Any
+from typing import IO, TYPE_CHECKING, Any
 
-from ..core.session import env_home
-from ..memory.user_authorization import (
-    MemoryMutationAuthorization,
-    memory_accept_preview,
-)
-from ..project_registry import ProjectRegistry, ProjectRegistryError
-from ..runtime.project_registry_state import project_registry
+if TYPE_CHECKING:
+    from ..project_registry import ProjectRegistry
 
 _PROJECT_ID = re.compile(r"p_[0-9a-f]{32}\Z")
+_SYNC_ACTIONS = frozenset({"push", "pull", "resolve"})
+_MIGRATION_ACTIONS = frozenset({"migrate", "rollback", "finalize"})
+
+
+def _dump_json_pretty(value: Any) -> str:
+    import orjson
+
+    try:
+        return orjson.dumps(
+            value, option=orjson.OPT_INDENT_2 | orjson.OPT_SORT_KEYS
+        ).decode("utf-8")
+    except TypeError:
+        import json
+
+        return json.dumps(value, indent=2, sort_keys=True)
 
 
 def _memory_projection(registry: Any, project_id: str) -> Any:
@@ -89,6 +97,16 @@ def run(
     stdout: IO[str] | None = None,
     stderr: IO[str] | None = None,
 ) -> int:
+    from pathlib import Path
+
+    from ..core.session import env_home
+    from ..memory.user_authorization import (
+        MemoryMutationAuthorization,
+        memory_accept_preview,
+    )
+    from ..project_registry import ProjectRegistryError
+    from ..runtime.project_registry_state import project_registry
+
     out = stdout or sys.stdout
     err = stderr or sys.stderr
     registry = project_registry(env_home() / "projects")
@@ -152,7 +170,7 @@ def run(
                 else:
                     registry.accept_memory(project_id, args.remote)
                 value = _memory_projection(registry, project_id).view()
-                print(json.dumps(value, indent=2, sort_keys=True), file=out)
+                print(_dump_json_pretty(value), file=out)
                 return 0
             if args.remote == "accept":
                 if getattr(args, "reason", None) is not None:
@@ -179,16 +197,16 @@ def run(
                 else:
                     registry.accept_memory(project_id, args.action)
                 value = _memory_projection(registry, project_id).view()
-                print(json.dumps(value, indent=2, sort_keys=True), file=out)
+                print(_dump_json_pretty(value), file=out)
                 return 0
-            if args.project in {"push", "pull", "resolve"}:
+            if args.project in _SYNC_ACTIONS:
                 return _run_memory_sync(args, registry, out, err)
             project_id = (
                 args.project
                 if _PROJECT_ID.fullmatch(args.project)
                 else registry.show_project(name=args.project).project_id
             )
-            if args.remote in {"migrate", "rollback", "finalize"}:
+            if args.remote in _MIGRATION_ACTIONS:
                 if getattr(args, "reason", None) is not None:
                     raise ProjectRegistryError("--reason is only valid for memory resolve")
                 if (
@@ -213,7 +231,7 @@ def run(
                     )
                     registry.finalize_memory_migration(project_id)
                 value = _memory_projection(registry, project_id).view()
-                print(json.dumps(value, indent=2, sort_keys=True), file=out)
+                print(_dump_json_pretty(value), file=out)
                 return 0
             if args.remote == "resolve":
                 entry_ids = tuple(
@@ -245,7 +263,7 @@ def run(
                     reason=getattr(args, "reason", None) or "resolved by user",
                 )
                 value = _memory_projection(registry, project_id).view()
-                print(json.dumps(value, indent=2, sort_keys=True), file=out)
+                print(_dump_json_pretty(value), file=out)
                 return 0
             if args.remote == "schema":
                 if getattr(args, "reason", None) is not None:
@@ -271,7 +289,7 @@ def run(
                     resolve_kinds=frozenset(getattr(args, "resolve_kind", [])),
                 )
                 value = _memory_projection(registry, project_id).view()
-                print(json.dumps(value, indent=2, sort_keys=True), file=out)
+                print(_dump_json_pretty(value), file=out)
                 return 0
             if (
                 args.remote is not None
@@ -288,11 +306,6 @@ def run(
                 raise ProjectRegistryError(
                     "remote arguments require: project memory push|pull|resolve HOST"
                 )
-            project_id = (
-                args.project
-                if _PROJECT_ID.fullmatch(args.project)
-                else registry.show_project(name=args.project).project_id
-            )
             supplied = list(args.set) + list(args.from_file)
             projection = _memory_projection(registry, project_id)
             memory_format = projection.format
@@ -341,9 +354,10 @@ def run(
                 for project in registry.list_projects()
             ]
         elif args.project_verb == "show":
+            is_id = bool(_PROJECT_ID.fullmatch(args.project))
             project = registry.show_project(
-                args.project if _PROJECT_ID.fullmatch(args.project) else None,
-                name=args.project if not _PROJECT_ID.fullmatch(args.project) else None,
+                args.project if is_id else None,
+                name=None if is_id else args.project,
             )
             registry.ensure_memory_supported(project.project_id)
             value = project.to_dict()
@@ -360,7 +374,7 @@ def run(
     ) as exc:
         print(f"zeta: {exc}", file=err)
         return 1
-    print(json.dumps(value, indent=2, sort_keys=True), file=out)
+    print(_dump_json_pretty(value), file=out)
     return 0
 
 
@@ -385,7 +399,7 @@ def _run_index(
     if args.index_action == "rebuild":
         index = TranscriptIndex(registry.root / project.project_id, project.project_id)
         status = index.rebuild(linked_transcript_sources(registry, project.project_id))
-        print(json.dumps(_status_value(status), indent=2, sort_keys=True), file=out)
+        print(_dump_json_pretty(_status_value(status)), file=out)
         if status.skipped:
             for message in status.skipped:
                 print(f"zeta: {message}", file=err)
@@ -408,7 +422,7 @@ def _run_index(
         ]
     else:
         value = _status_value(index.status())
-    print(json.dumps(value, indent=2, sort_keys=True), file=out)
+    print(_dump_json_pretty(value), file=out)
     return 0
 
 
@@ -437,6 +451,10 @@ def _run_memory_sync(
     out: IO[str],
     err: IO[str],
 ) -> int:
+    from pathlib import Path
+
+    from ..core.session import env_home
+    from ..project_registry import ProjectRegistryError
     from ..remote_sync import (
         RemoteSyncError,
         pull_project_memory,
@@ -498,11 +516,11 @@ def _run_memory_sync(
     except (ProjectRegistryError, RemoteSyncError, OSError, ValueError) as exc:
         print(f"zeta: {exc}", file=err)
         return 1
-    print(json.dumps({
+    print(_dump_json_pretty({
         "project_id": result.project_id,
         "updated": result.updated,
         "conflicts": result.conflicts,
-    }, indent=2, sort_keys=True), file=out)
+    }), file=out)
     return 1 if result.conflicts else 0
 
 

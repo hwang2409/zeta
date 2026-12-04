@@ -31,6 +31,7 @@ _METHOD = "session_history_read"
 READ_DEADLINE_SECONDS = 10
 RETRY_AFTER_MS = 2000
 _ORDER = (Key("group", int), Key("snapshot", str))
+_DELIVERY_ID_FEATURES = frozenset({"delivery_id", "user_message_event", "user_message_delivery_id"})
 # One in-flight whole-transcript read per serve process, keyed by its event loop.
 _in_flight: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Future] = weakref.WeakKeyDictionary()
 
@@ -50,7 +51,7 @@ def _page(store, request_id, features, source, start, backward, limit, max_bytes
     )
 
     row_features = {
-        "include_delivery_id": {"delivery_id", "user_message_event", "user_message_delivery_id"} <= features,
+        "include_delivery_id": _DELIVERY_ID_FEATURES <= features,
         "fidelity": "session_history_fidelity" in features,
         "content_read": "content_read" in features,
         "approval_origin": "tool_approval_origin" in features,
@@ -60,29 +61,31 @@ def _page(store, request_id, features, source, start, backward, limit, max_bytes
     if start.position is None:
         start = replace(start, pinned=(current,))
     end = start.pinned[0]
-
-    def snapshot():
-        # Appends keep the groups below ``end``; a rewrite or replaced file does not.
-        identity = (source, end, _history_endpoint(projection, end), store.repair_generation)
-        return hashlib.sha256(repr(identity).encode()).hexdigest()
+    endpoint = _history_endpoint(projection, end) if end <= current else None
+    # Appends keep the groups below ``end``; a rewrite or replaced file does not.
+    token = (
+        hashlib.sha256(repr((source, end, endpoint, store.repair_generation)).encode()).hexdigest()
+        if end <= current
+        else None
+    )
 
     last = current if projection.entry_groups[current] else current - 1
     if start.position is None:
         first = last + 1 if backward else 0
     else:
-        group, token = start.position
-        if end > current or token != snapshot():
+        group, supplied_token = start.position
+        if end > current or supplied_token != token:
             raise resource_error(ErrorDescriptor.HISTORY_SNAPSHOT_STALE)
         if not group <= end or (backward and group == 0):
             raise invalid_resource_params()
         first = group if backward else group + 1
     indexes = range(first - 1, -1, -1) if backward else range(first, last + 1)
-    token = snapshot()
-    validator = {"end": end, "entry_id": _history_endpoint(projection, end), "repair_generation": store.repair_generation}
+    validator = {"end": end, "entry_id": endpoint, "repair_generation": store.repair_generation}
+    include_restart_reason = "approval_restart_reason" in features
     groups = [
         shape_approval_history_rows(
             list(_history_group(projection, index, end=current, backward=backward, validator=validator, **row_features)[0]),
-            include_restart_reason="approval_restart_reason" in features,
+            include_restart_reason=include_restart_reason,
         )
         for index in indexes[:limit]
     ]

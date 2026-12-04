@@ -46,22 +46,33 @@ _KNOWN = {
     "max_turns": "turn_limit",
 }
 _STATUS = {400: "invalid_request", 401: "auth", 403: "auth", 404: "model_not_found", 408: "timeout", 429: "rate_limit", 504: "timeout", 529: "overloaded"}
+_CANCELLED_TYPES = (asyncio.CancelledError, GeneratorExit, KeyboardInterrupt)
 ERROR_CODES = frozenset({*_KNOWN.values(), *_STATUS.values(), "cancelled", "network", "tool_error", "unknown"})
 
 
 def error_code(error: object) -> str:
     """Map an exception, exception class, or ``ErrorInfo``-like object onto ``ERROR_CODES``."""
-    kind = error if isinstance(error, type) else type(error)
-    if issubclass(kind, (asyncio.CancelledError, GeneratorExit, KeyboardInterrupt)):
+    is_type = isinstance(error, type)
+    kind = error if is_type else type(error)
+    if issubclass(kind, _CANCELLED_TYPES):
         return "cancelled"
-    if not isinstance(error, type):
-        for field in ("code", "retry_reason"):
-            value = getattr(error, field, None)
-            if isinstance(value, str) and value in _KNOWN:
-                return _KNOWN[value]
+    if not is_type:
+        value = getattr(error, "code", None)
+        if type(value) is str or isinstance(value, str):
+            mapped = _KNOWN.get(value)
+            if mapped is not None:
+                return mapped
+        value = getattr(error, "retry_reason", None)
+        if type(value) is str or isinstance(value, str):
+            mapped = _KNOWN.get(value)
+            if mapped is not None:
+                return mapped
         status = getattr(error, "status_code", None)
         if type(status) is int:
-            return _STATUS.get(status, "server_error" if status >= 500 else "unknown")
+            mapped = _STATUS.get(status)
+            if mapped is not None:
+                return mapped
+            return "server_error" if status >= 500 else "unknown"
     if issubclass(kind, TimeoutError):
         return "timeout"
     if issubclass(kind, ConnectionError):

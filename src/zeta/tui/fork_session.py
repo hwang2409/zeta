@@ -240,7 +240,6 @@ class ForkStackController:
     def _restart_is_idle(self) -> bool:
         return (
             not self.restart_has_running_work
-            and not any(runtime.active for runtime in self._stack)
             and not self.pending_approvals
             and self.visible.composer_empty
         )
@@ -282,27 +281,33 @@ class ForkStackController:
 
     @property
     def pending_approvals(self) -> tuple[OwnedApproval, ...]:
-        pending = [
-            (owner, request)
-            for owner in reversed(self._stack)
-            for request in owner.local_pending_approvals
-        ]
-        active = {(self._owner_token(owner), request.key) for owner, request in pending}
-        self._approval_handles = {
-            key: value
-            for key, value in self._approval_handles.items()
-            if key in active
-        }
-        approvals = []
-        for owner, request in pending:
-            key = (self._owner_token(owner), request.key)
-            current = self._approval_handles.get(key)
+        pending: list[tuple[ForkHost, int, ApprovalRequest]] = []
+        for owner in reversed(self._stack):
+            local = owner.local_pending_approvals
+            if local:
+                token = self._owner_token(owner)
+                for request in local:
+                    pending.append((owner, token, request))
+        if not pending:
+            if self._approval_handles:
+                self._approval_handles.clear()
+            return ()
+        active = {(token, request.key) for _, token, request in pending}
+        handles = self._approval_handles
+        if handles:
+            for key in tuple(handles):
+                if key not in active:
+                    del handles[key]
+        approvals: list[OwnedApproval] = []
+        for owner, token, request in pending:
+            key = (token, request.key)
+            current = handles.get(key)
             # Policy reads reconstruct requests from the store; equivalent
             # requests must keep the handle already shown to the user.
             if current is None or current[0] != request:
                 self._approval_handle_counter += 1
                 handle = f"approval-{self._approval_handle_counter}"
-                self._approval_handles[key] = (request, handle)
+                handles[key] = (request, handle)
             else:
                 handle = current[1]
             approvals.append(OwnedApproval(owner, request, handle))

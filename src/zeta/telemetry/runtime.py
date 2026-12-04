@@ -87,6 +87,11 @@ _STRING_RULES = {
 }
 _INT_KEYS = frozenset({"gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens", "gen_ai.usage.total_tokens", "zeta.tool.call.arguments.size", "zeta.tool.call.result.size", "zeta.agent.depth", "zeta.turn.number", "zeta.tool.count", "zeta.tokens.before", "zeta.tokens.after", "gen_ai.retry.attempt", "gen_ai.retry.delay", "duration", "gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.cache_creation.input_tokens", "zeta.response.time_to_first_token", "zeta.retry.count"})
 _BOOL_KEYS = frozenset({"zeta.background", "zeta.notification", "zeta.stream", "zeta.emergency", "gen_ai.retry.after"})
+_ALLOWED_SCHEMES = frozenset({"http", "https"})
+_SPAN_NAME_KEYS = {"tool": "zeta.tool.name", "inference": "gen_ai.request.model", "serve": "rpc.method"}
+_MCP_TARGET_METHODS = frozenset({"tools/call", "prompts/get"})
+_ERROR_STATUS: object | None = None
+_SPAN_KINDS: dict[str, object] | None = None
 
 
 def _field_value(key: str, value: object) -> object:
@@ -95,15 +100,24 @@ def _field_value(key: str, value: object) -> object:
     if key in _BOOL_KEYS:
         return value if type(value) is bool else False
     rule = _STRING_RULES[key]
-    if not isinstance(value, str) or any(name in value for name in RESERVED_CONTENT_ATTRIBUTES):
+    if type(value) is not str and not isinstance(value, str):
         return "_invalid"
-    if isinstance(rule, frozenset):
+    if type(rule) is frozenset:
         return value if value in rule else "_invalid"
+    if "gen_ai." in value and any(name in value for name in RESERVED_CONTENT_ATTRIBUTES):
+        return "_invalid"
     return value if rule.fullmatch(value) else "_invalid"
 
 
 def _safe_attributes(attributes: Mapping[str, object] | None, allowed_keys: frozenset[str]) -> dict[str, object]:
-    return {key: _field_value(key, value) if isinstance(value, (str, int, bool)) else "_invalid" for key, value in (attributes or {}).items() if key in allowed_keys and value is not None}
+    if not attributes:
+        return {}
+    result: dict[str, object] = {}
+    field_value = _field_value
+    for key, value in attributes.items():
+        if value is not None and key in allowed_keys:
+            result[key] = field_value(key, value) if isinstance(value, (str, int)) else "_invalid"
+    return result
 
 
 # This is the single owner of the loopback endpoint policy.
@@ -116,7 +130,7 @@ def validate_loopback_endpoint(endpoint: str) -> str:
         if port is not None and not 0 <= port <= 65535:
             raise ValueError
         if (
-            parsed.scheme not in {"http", "https"}
+            parsed.scheme not in _ALLOWED_SCHEMES
             or address is None
             or not address.is_loopback
             or parsed.username is not None
@@ -146,6 +160,8 @@ class StatusCell:
 
 class _SpanHandle(SpanHandle):
     """Owns one span through ``scope``; with no scope it only enriches ``span``, whose owner ends it."""
+
+    __slots__ = ("_scope", "_span")
 
     def __init__(self, scope: object | None, span: object | None = None) -> None:
         super().__init__(self)
@@ -223,9 +239,10 @@ class _SpanHandle(SpanHandle):
         self._span.add_event("zeta.approval.resolved", attributes=_safe_attributes({"decision": decision, "scope": scope, "duration": duration}, _EVENT_ATTRIBUTE_KEYS["zeta.approval.resolved"]))
 
     def invalid_propagation(self) -> None:
-        self._span.add_event("zeta.serve.invalid_propagation", attributes=_safe_attributes({}, _EVENT_ATTRIBUTE_KEYS["zeta.serve.invalid_propagation"]))
+        self._span.add_event("zeta.serve.invalid_propagation", attributes={})
 
     def fail(self, error: object | None, *, code: str | None = None) -> None:
+        global _ERROR_STATUS
         # _OTHER is the semconv fallback when no exception class names the failure
         if isinstance(error, type) and issubclass(error, BaseException):
             error_type = error.__qualname__
@@ -233,9 +250,11 @@ class _SpanHandle(SpanHandle):
             error_type = type(error).__qualname__ if isinstance(error, BaseException) else "_OTHER"
         self._set("error.type", error_type)
         self._set("zeta.error.code", code if code is not None else error_code(error))
-        from opentelemetry.trace import Status, StatusCode
+        if _ERROR_STATUS is None:
+            from opentelemetry.trace import Status, StatusCode
 
-        self._span.set_status(Status(StatusCode.ERROR))
+            _ERROR_STATUS = Status(StatusCode.ERROR)
+        self._span.set_status(_ERROR_STATUS)
 
 
 class _Exporter:
@@ -301,12 +320,15 @@ class _Runtime:
                 logger.handlers[:] = handlers
 
     def _span(self, name: str, *, kind: str, attributes: Mapping[str, object] | None, operation: str) -> object:
-        from opentelemetry.trace import SpanKind
+        global _SPAN_KINDS
+        if _SPAN_KINDS is None:
+            from opentelemetry.trace import SpanKind
 
-        span_kind = {"internal": SpanKind.INTERNAL, "client": SpanKind.CLIENT, "server": SpanKind.SERVER}[kind]
+            _SPAN_KINDS = {"internal": SpanKind.INTERNAL, "client": SpanKind.CLIENT, "server": SpanKind.SERVER}
+        span_kind = _SPAN_KINDS[kind]
         if " " in name:
             prefix, suffix = name.split(" ", 1)
-            key = {"tool": "zeta.tool.name", "inference": "gen_ai.request.model", "serve": "rpc.method"}.get(operation, "zeta.agent.name")
+            key = _SPAN_NAME_KEYS.get(operation, "zeta.agent.name")
             name = f"{prefix} {_field_value(key, suffix)}"
         safe_attributes = _safe_attributes(attributes, _OPERATION_ATTRIBUTE_KEYS[operation])
         return _SpanHandle(self._tracer.start_as_current_span(name, kind=span_kind, attributes=safe_attributes, record_exception=False, set_status_on_exception=False))
@@ -317,7 +339,7 @@ class _Runtime:
         method = _field_value("mcp.method.name", method)
         target_key = "gen_ai.prompt.name" if method == "prompts/get" else "gen_ai.tool.name"
         attributes = {"mcp.method.name": method, "zeta.mcp.server.name": server}
-        if method in {"tools/call", "prompts/get"} and target is not None:
+        if method in _MCP_TARGET_METHODS and target is not None:
             attributes[target_key] = target
         safe_attributes = _safe_attributes(attributes, _OPERATION_ATTRIBUTE_KEYS["mcp"])
         current = trace.get_current_span()

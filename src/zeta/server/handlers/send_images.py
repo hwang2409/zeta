@@ -6,8 +6,8 @@ import asyncio
 import base64
 import binascii
 import os
+import re
 import shutil
-import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -31,20 +31,25 @@ from ..protocol import ErrorDescriptor, ProtocolError
 from ..runtime import ServerRuntime
 
 MAX_IMAGE_BYTES = 512 * 1024
+_MAX_B64_BYTES = (MAX_IMAGE_BYTES + 2) // 3 * 4
 IMAGE_EXTENSIONS = {
-    "image/png": {".png"},
-    "image/jpeg": {".jpg", ".jpeg"},
-    "image/gif": {".gif"},
-    "image/webp": {".webp"},
+    "image/png": frozenset({".png"}),
+    "image/jpeg": frozenset({".jpg", ".jpeg"}),
+    "image/gif": frozenset({".gif"}),
+    "image/webp": frozenset({".webp"}),
 }
 DIRECTION_CONTROLS = (
     "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+)
+_DOT_NAMES = frozenset({".", ".."})
+_INVALID_IMAGE_NAME_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069/\\]"
 )
 
 
 def _validated_image_payload(
     params: dict,
-) -> tuple[str, list[tuple[str, str, str, bytes]]]:
+) -> tuple[str, list[tuple[str, str, bytes]]]:
     text = params.get("text", "")
     images = params.get("images")
     if (
@@ -67,12 +72,8 @@ def _validated_image_payload(
             not isinstance(name, str)
             or not name
             or len(name) > 128
-            or "/" in name
-            or "\\" in name
-            or name in {".", ".."}
-            or any(
-                unicodedata.category(c) == "Cc" or c in DIRECTION_CONTROLS for c in name
-            )
+            or name in _DOT_NAMES
+            or _INVALID_IMAGE_NAME_RE.search(name) is not None
         ):
             raise ProtocolError(
                 ErrorDescriptor.INVALID_PARAMS,
@@ -86,15 +87,24 @@ def _validated_image_payload(
             raise ProtocolError(
                 ErrorDescriptor.INVALID_PARAMS, "unsupported image type or data"
             )
-        compact_data = "".join(data.split())
-        if len(compact_data) > (MAX_IMAGE_BYTES + 2) // 3 * 4:
-            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "images exceed 512 KiB")
-        try:
-            raw = base64.b64decode(compact_data, validate=True)
-        except (ValueError, binascii.Error) as exc:
-            raise ProtocolError(
-                ErrorDescriptor.INVALID_PARAMS, "invalid image base64"
-            ) from exc
+        raw: bytes | None = None
+        if len(data) <= _MAX_B64_BYTES:
+            try:
+                raw = base64.b64decode(data, validate=True)
+            except (ValueError, binascii.Error):
+                raw = None
+        if raw is None:
+            compact_data = "".join(data.split())
+            if len(compact_data) > _MAX_B64_BYTES:
+                raise ProtocolError(
+                    ErrorDescriptor.INVALID_PARAMS, "images exceed 512 KiB"
+                )
+            try:
+                raw = base64.b64decode(compact_data, validate=True)
+            except (ValueError, binascii.Error) as exc:
+                raise ProtocolError(
+                    ErrorDescriptor.INVALID_PARAMS, "invalid image base64"
+                ) from exc
         total += len(raw)
         if total > MAX_IMAGE_BYTES:
             raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "images exceed 512 KiB")
@@ -103,12 +113,12 @@ def _validated_image_payload(
                 ErrorDescriptor.INVALID_PARAMS,
                 "image signature does not match its type",
             )
-        if Path(name).suffix.lower() not in IMAGE_EXTENSIONS[mime]:
+        if os.path.splitext(name)[1].lower() not in IMAGE_EXTENSIONS[mime]:
             raise ProtocolError(
                 ErrorDescriptor.INVALID_PARAMS,
                 "image extension does not match its type",
             )
-        decoded.append((name, mime, base64.b64encode(raw).decode(), raw))
+        decoded.append((name, mime, raw))
     return text, decoded
 
 
@@ -126,9 +136,7 @@ def prepare_image_delivery(
     """Decode, normalize, and publish images from an off-loop worker."""
 
     text, decoded = _validated_image_payload(params)
-    payload_digest = _semantic_image_payload_digest(
-        text, [(name, mime, raw) for name, mime, _data, raw in decoded]
-    )
+    payload_digest = _semantic_image_payload_digest(text, decoded)
     provider = runtime.provider
     if provider is None:
         raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "no active provider")
@@ -141,7 +149,7 @@ def prepare_image_delivery(
     ) as attachments_fd:
         directories = []
         try:
-            for name, _mime, _data, raw in decoded:
+            for name, _mime, raw in decoded:
                 try:
                     prepared = asyncio.run(normalize_image_bytes(raw, policy))
                 except ValueError as exc:
@@ -193,7 +201,7 @@ def attachment_summary(message: Message) -> list[dict[str, object]]:
 
     return [
         {
-            "name": Path(block.path).name if block.path else "",
+            "name": os.path.basename(block.path) if block.path else "",
             "mime_type": block.mime_type,
             "size": block.size,
         }

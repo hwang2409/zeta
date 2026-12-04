@@ -3,17 +3,14 @@
 from __future__ import annotations
 
 import argparse
-import json
 import sys
-from pathlib import Path
-from typing import IO
+from typing import IO, TYPE_CHECKING
 
-from ..core.session import (
-    SessionError,
-    SessionManager,
-    env_home,
-    format_relative_age,
-)
+if TYPE_CHECKING:
+    from ..core.session import SessionManager
+
+_TRANSFER_VERBS = frozenset({"push", "pull"})
+_CONFIRM_YES = frozenset({"y", "yes"})
 
 
 def add_subcommand(commands: argparse._SubParsersAction) -> None:
@@ -65,8 +62,10 @@ def run(
     err = stderr if stderr is not None else sys.stderr
     reader = input_reader if input_reader is not None else input
     verb = args.session_verb
-    if verb in {"push", "pull"}:
+    if verb in _TRANSFER_VERBS:
         return _run_transfer(args, out, err)
+    from ..core.session import SessionError, SessionManager, env_home
+
     manager = SessionManager(env_home())
     if verb == "list":
         return _run_list(manager, out)
@@ -87,12 +86,13 @@ def run(
 
 
 def _run_list(manager: SessionManager, out: IO[str]) -> int:
+    from ..core.session import format_relative_age
+
     previews = manager.list_session_previews(limit=1000)
     if not previews:
         print("no stored zeta sessions", file=out)
         return 0
-    header = f"{'ID':10}  {'AGE':>10}  {'NAME':20}  PREVIEW"
-    print(header, file=out)
+    lines = [f"{'ID':10}  {'AGE':>10}  {'NAME':20}  PREVIEW"]
     for preview in previews:
         age = format_relative_age(preview.updated_at)
         name = (preview.name or "-")[:20]
@@ -108,10 +108,10 @@ def _run_list(manager: SessionManager, out: IO[str]) -> int:
                 if preview.owner_pid
                 else " [in use]"
             )
-        print(
-            f"{preview.session_id[:8]:10}  {age:>10}  {name:20}{usage}  {text}",
-            file=out,
+        lines.append(
+            f"{preview.session_id[:8]:10}  {age:>10}  {name:20}{usage}  {text}"
         )
+    out.write("\n".join(lines) + "\n")
     return 0
 
 
@@ -122,6 +122,8 @@ def _run_delete(
     err: IO[str],
     input_reader,
 ) -> int:
+    from ..core.session import SessionError
+
     try:
         full_id = manager.resolve_id(args.session_id)
     except SessionError as exc:
@@ -140,7 +142,7 @@ def _run_delete(
             answer = input_reader(prompt)
         except EOFError:
             answer = ""
-        if answer.strip().lower() not in {"y", "yes"}:
+        if answer.strip().lower() not in _CONFIRM_YES:
             print("aborted", file=out)
             return 1
     try:
@@ -158,6 +160,10 @@ def _run_export(
     out: IO[str],
     err: IO[str],
 ) -> int:
+    from pathlib import Path
+
+    from ..core.session import SessionError
+
     try:
         payload = manager.export(args.session_id)
     except SessionError as exc:
@@ -173,6 +179,9 @@ def _run_export(
 
 
 def _run_transfer(args: argparse.Namespace, out: IO[str], err: IO[str]) -> int:
+    import orjson
+
+    from ..core.session import env_home
     from ..remote_sync import (
         RemoteSyncError,
         pull_session,
@@ -204,12 +213,21 @@ def _run_transfer(args: argparse.Namespace, out: IO[str], err: IO[str]) -> int:
     except (RemoteSyncError, OSError, ValueError) as exc:
         print(f"zeta: {exc}", file=err)
         return 1
-    print(json.dumps({
+    payload = {
         "session_id": result.session_id,
         "last_seq": result.last_seq,
         "digest": result.digest,
         "resume_notice": result.resume_notice,
-    }, indent=2, sort_keys=True), file=out)
+    }
+    try:
+        rendered = orjson.dumps(
+            payload, option=orjson.OPT_INDENT_2 | orjson.OPT_SORT_KEYS
+        ).decode("utf-8")
+    except TypeError:
+        import json
+
+        rendered = json.dumps(payload, indent=2, sort_keys=True)
+    print(rendered, file=out)
     return 0
 
 

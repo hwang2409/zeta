@@ -20,37 +20,61 @@ _MAX_LINES = 4
 
 
 def _cells(text: str) -> int:
-    return sum(max(0, get_cwidth(character)) for character in text)
+    if not text:
+        return 0
+    if text.isascii() and text.isprintable():
+        return len(text)
+    cwidth = get_cwidth
+    total = 0
+    for character in text:
+        w = cwidth(character)
+        if w > 0:
+            total += w
+    return total
 
 
 def _wrap(text: str, width: int) -> list[tuple[str, int, int, int]]:
     width = max(0, width)
     lines: list[tuple[str, int, int, int]] = []
     offset = 0
+    cwidth = get_cwidth
     for source in text.split("\n"):
         if not source:
             lines.append(("", offset, offset, 0))
+        elif source.isascii() and source.isprintable():
+            length = len(source)
+            if width == 0:
+                for pos in range(offset, offset + length):
+                    lines.append(("", pos, pos + 1, 0))
+            elif length <= width:
+                lines.append((source, offset, offset + length, length))
+            else:
+                for i in range(0, length, width):
+                    chunk = source[i : i + width]
+                    chunk_len = len(chunk)
+                    lines.append((chunk, offset + i, offset + i + chunk_len, chunk_len))
+            offset += length
         else:
-            line = ""
             line_cells = 0
             start = offset
-            for character in source:
-                character_cells = max(0, get_cwidth(character))
-                if line and line_cells + character_cells > width:
-                    lines.append((line, start, offset, line_cells))
-                    line = ""
+            seg_start = 0
+            for idx, character in enumerate(source):
+                character_cells = max(0, cwidth(character))
+                if idx > seg_start and line_cells + character_cells > width:
+                    lines.append((source[seg_start:idx], start, offset, line_cells))
                     line_cells = 0
                     start = offset
+                    seg_start = idx
                 if character_cells > width:
                     lines.append(("", offset, offset + 1, 0))
                     offset += 1
                     start = offset
+                    seg_start = idx + 1
                     continue
-                line += character
                 line_cells += character_cells
                 offset += 1
-            if line or start == offset:
-                lines.append((line, start, offset, line_cells))
+            if seg_start < len(source) or start == offset:
+                lines.append((source[seg_start:], start, offset, line_cells))
         offset += 1
     return lines or [("", 0, 0, 0)]
 
@@ -111,13 +135,15 @@ class OverlayTextField:
             self._suppress_text_changed = False
 
     def lines(self, width: int, *, prefix: str = "❯ ", enter: str = "submit") -> list[list[tuple[str, str]]]:
-        available = max(1, width - _cells(prefix))
+        prefix_cells = _cells(prefix)
+        available = max(1, width - prefix_cells)
         wrapped = _wrap(self.text, available - 1)
         cursor = self.buffer.cursor_position
-        cursor_line = next(
-            (index for index, (_, start, end, _) in enumerate(wrapped) if start <= cursor <= end),
-            len(wrapped) - 1,
-        )
+        cursor_line = len(wrapped) - 1
+        for index, (_, start, end, _) in enumerate(wrapped):
+            if start <= cursor <= end:
+                cursor_line = index
+                break
         first_line = max(0, cursor_line - _MAX_LINES + 1)
         visible = wrapped[first_line : first_line + _MAX_LINES]
         vim = None
@@ -127,17 +153,22 @@ class OverlayTextField:
                 vim = "normal" if app.vi_state.input_mode is InputMode.NAVIGATION else "insert"
         except RuntimeError:
             vim = None
+        indent = " " * prefix_cells
+        accent = theme.ACCENT
+        body = theme.BODY
         result: list[list[tuple[str, str]]] = []
         for index, (line, start, _end, _line_cells) in enumerate(visible):
-            absolute = first_line + index
-            marker = "▌" if absolute == cursor_line else ""
-            if marker:
+            lead = prefix if index == 0 else indent
+            if first_line + index == cursor_line:
                 point = min(max(0, cursor - start), len(line))
-                left = line[:point]
-                right = line[point:]
-                fragments = [(theme.ACCENT, prefix if index == 0 else " " * _cells(prefix)), (theme.BODY, left), (f"bold {theme.ACCENT}", marker), (theme.BODY, right)]
+                fragments = [
+                    (accent, lead),
+                    (body, line[:point]),
+                    (f"bold {accent}", "▌"),
+                    (body, line[point:]),
+                ]
             else:
-                fragments = [(theme.ACCENT, prefix if index == 0 else " " * _cells(prefix)), (theme.BODY, line)]
+                fragments = [(accent, lead), (body, line)]
             result.append(fragments)
         if vim == "insert":
             hint = f"insert · enter {enter} · esc normal"

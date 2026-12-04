@@ -41,6 +41,8 @@ if TYPE_CHECKING:
 
 ATTACHMENT_MAX_TEXT_BYTES = 200 * 1024
 ATTACHMENT_TOKEN_RE = re.compile(r'(?<!\S)@(?:"([^"\n]+)"|([^\s]+))')
+_WEBP_CHUNKS = frozenset((b"VP8 ", b"VP8L", b"VP8X"))
+_GIF_PREFIXES = (b"GIF87a", b"GIF89a")
 
 
 class AttachmentError(ValueError):
@@ -78,20 +80,23 @@ def attachment_refs(value: str, base_dir: str | Path) -> tuple[AttachmentRef, ..
     Bare words such as ``@user`` and ``@dataclass`` remain prompt text.
     """
 
-    base = Path(base_dir)
+    if "@" not in value:
+        return ()
+    base: Path | None = None
     refs: list[AttachmentRef] = []
     for match in ATTACHMENT_TOKEN_RE.finditer(value):
-        raw_path = match.group(1) or match.group(2)
-        if raw_path is None:
-            continue
-        quoted = match.group(1) is not None
-        if not quoted and not (
-            "/" in raw_path or raw_path.startswith(("./", "../", "~/"))
-        ):
-            continue
+        quoted_path = match.group(1)
+        if quoted_path is not None:
+            raw_path = quoted_path
+        else:
+            raw_path = match.group(2)
+            if raw_path is None or "/" not in raw_path:
+                continue
         try:
             path = Path(raw_path).expanduser()
             if not path.is_absolute():
+                if base is None:
+                    base = Path(base_dir)
                 path = base / path
             path = _attachment_path(path)
         except (RuntimeError, OSError, ValueError):
@@ -136,17 +141,15 @@ def _image_media_type(data: bytes) -> str | None:
         len(data) >= 16
         and data[:4] == b"RIFF"
         and data[8:12] == b"WEBP"
-        and data[12:16] in {b"VP8 ", b"VP8L", b"VP8X"}
+        and data[12:16] in _WEBP_CHUNKS
     ):
         return "image/webp"
-    candidates = (
-        ("image/png", data.startswith(b"\x89PNG\r\n\x1a\n")),
-        ("image/jpeg", data.startswith(b"\xff\xd8\xff")),
-        ("image/gif", data.startswith((b"GIF87a", b"GIF89a"))),
-    )
-    for media_type, matches in candidates:
-        if matches and image_signature_matches(media_type, data):
-            return media_type
+    if data.startswith(b"\x89PNG\r\n\x1a\n") and image_signature_matches("image/png", data):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff") and image_signature_matches("image/jpeg", data):
+        return "image/jpeg"
+    if data.startswith(_GIF_PREFIXES) and image_signature_matches("image/gif", data):
+        return "image/gif"
     return None
 
 
@@ -222,7 +225,8 @@ def _read_attachment(
                 handle = cleanup.enter_context(path.open("rb"))
             size = os.fstat(handle.fileno()).st_size
             prefix = handle.read(64)
-            if _image_media_type(prefix) is None and size > ATTACHMENT_MAX_TEXT_BYTES:
+            media_type = _image_media_type(prefix)
+            if media_type is None and size > ATTACHMENT_MAX_TEXT_BYTES:
                 raise AttachmentError(
                     f"text file is {size} bytes; limit is {ATTACHMENT_MAX_TEXT_BYTES} bytes: {path}",
                     reason="too large",
@@ -240,7 +244,6 @@ def _read_attachment(
         raise
     except (OSError, ValueError) as exc:
         raise AttachmentError(f"cannot read {path}: {exc}") from exc
-    media_type = _image_media_type(prefix)
     if media_type is not None:
         return _prepare_image_attachment(path, data, media_type, image_policy)
     if b"\x00" in data:

@@ -29,6 +29,11 @@ HISTORY_FIRST_PAGE_ENTRIES = 128
 _STABLE_HISTORY_ATTEMPTS = 16
 _cache_creation_lock = threading.Lock()
 _MISSING_VALIDATOR = object()
+_VALIDATOR_KEYS_2 = frozenset({"end", "entry_id"})
+_VALIDATOR_KEYS_3 = frozenset({"end", "entry_id", "repair_generation"})
+_BACKWARD_HISTORY_PARAMS = frozenset({"session_id", "before", "history_validator"})
+_MAX_REQUEST_ID = "\x00" * MAX_REQUEST_ID_BYTES
+_FRAME_CODEC = FrameCodec()
 
 
 def _stable_history_read[T](
@@ -108,9 +113,9 @@ def history_validator(
     if supplied is _MISSING_VALIDATOR:
         assert emitted is not None
         return emitted
-    if not isinstance(supplied, dict) or set(supplied) not in (
-        {"end", "entry_id"},
-        {"end", "entry_id", "repair_generation"},
+    if not isinstance(supplied, dict) or (
+        supplied.keys() != _VALIDATOR_KEYS_2
+        and supplied.keys() != _VALIDATOR_KEYS_3
     ):
         raise ProtocolError(
             ErrorDescriptor.INVALID_PARAMS, "history_validator is invalid"
@@ -189,8 +194,8 @@ def _fit_history_groups(
     selected: list[int] = []
     response_groups: list[tuple[dict[str, object], ...]] = []
     body_size = 0
-    codec = FrameCodec()
-    request_id = "\x00" * MAX_REQUEST_ID_BYTES
+    codec = _FRAME_CODEC
+    request_id = _MAX_REQUEST_ID
     for index in indexes:
         while index >= len(groups):
             next_index = len(groups)
@@ -235,8 +240,10 @@ def _fit_history_groups(
         if not fits:
             break
         groups[index], sizes[index] = group, size
-        rows.extend(group)
-        body_size += int(bool(rows[: -len(group)] and group)) + size + reserve if group else 0
+        if group:
+            had_rows = bool(rows)
+            rows.extend(group)
+            body_size += (1 if had_rows else 0) + size + reserve
         selected.append(index)
         response_groups.append(group)
     return (
@@ -737,7 +744,7 @@ def _forward_history_request(
 
 
 def _validate_history_params(params: dict) -> None:
-    if set(params) - {"session_id", "before", "history_validator"}:
+    if not params.keys() <= _BACKWARD_HISTORY_PARAMS:
         raise ProtocolError(
             ErrorDescriptor.INVALID_PARAMS,
             "invalid backward session history parameters",
@@ -770,13 +777,14 @@ def history(
     child_runs: bool = False,
     approval_origin: bool = False,
 ) -> dict:
-    backward_keys = {"before", "history_validator"}
-    if backward_keys.intersection(params) and not backward_enabled:
+    has_before = "before" in params
+    has_backward = has_before or "history_validator" in params
+    if has_backward and not backward_enabled:
         raise ProtocolError(
             ErrorDescriptor.INVALID_PARAMS,
             "backward session history requires negotiation",
         )
-    if "before" in params:
+    if has_before:
         _validate_history_params(params)
         return _stable_history_read(
             lambda _final: runtime.opened.store,
@@ -792,7 +800,7 @@ def history(
             ),
             has_end=params["before"] is not None,
         )
-    if backward_keys.intersection(params):
+    if has_backward:
         raise ProtocolError(
             ErrorDescriptor.INVALID_PARAMS, "invalid session history parameters"
         )
