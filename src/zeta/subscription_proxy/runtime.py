@@ -7,6 +7,7 @@ import secrets
 import signal
 import stat
 import sys
+import time
 from collections import deque
 from concurrent.futures import Future
 from contextlib import suppress
@@ -377,12 +378,14 @@ class ProxyRuntime:
                         except Exception:  # noqa: BLE001 - never expose an exception at the proxy boundary
                             _status("subscription proxy backend close failed")
 
+    def _close_request_admission(self) -> None:
+        self._closing = True
+
     async def __aexit__(self, *_exc: object) -> None:
         if self._closing:
             return
-        self._closing = True
-        loop = asyncio.get_running_loop()
-        end = loop.time() + SHUTDOWN_SECONDS
+        snapshot = self._homes.begin_stop(close_request_admission=self._close_request_admission)
+        end = snapshot.stop_started + SHUTDOWN_SECONDS
         if self._server is not None:
             self._server.close()
         fd, self._dir_fd = self._dir_fd, None
@@ -394,17 +397,17 @@ class ProxyRuntime:
                 writer.transport.abort()
         pending = set(self._admitted)
         if pending:
-            _, pending = await asyncio.wait(pending, timeout=DRAIN_SECONDS)
+            _, pending = await asyncio.wait(pending, timeout=max(0.0, min(DRAIN_SECONDS, end - time.monotonic())))
         for task in pending:
             _cancel(task)
         if pending:
-            _, pending = await asyncio.wait(pending, timeout=SETTLE_SECONDS)
+            _, pending = await asyncio.wait(pending, timeout=max(0.0, min(SETTLE_SECONDS, end - time.monotonic())))
         if pending:
             _status("subscription proxy cancellation settlement timed out")
         for _, writer in self._connections.values():
             writer.transport.abort()
         try:
-            async with asyncio.timeout_at(end):
+            async with asyncio.timeout(max(0.0, end - time.monotonic())):
                 with private_http_io("zeta.accounts."):
                     await self._homes.close()
                 if self._server is not None:

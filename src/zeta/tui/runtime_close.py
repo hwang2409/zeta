@@ -6,7 +6,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 
-from ..accounts.home import AccountHomes
+from ..accounts.home import AccountHomes, keep_request_admission
 from ..runtime.cleanup import CloseOnce, close_session
 from .bootstrap import surface_shutdown_notifications
 
@@ -57,7 +57,7 @@ class RuntimeCloseMixin:
     async def _close_runtime(self) -> None:
         self._closing = True
         if self._account_homes is not None:
-            self._account_homes.freeze()
+            self._account_homes.begin_stop(close_request_admission=keep_request_admission)
         first_error: BaseException | None = None
 
         def attempt(action: Callable[[], object]) -> object | None:

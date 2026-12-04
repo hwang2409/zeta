@@ -1044,10 +1044,12 @@ class AccountCredentials:
     async def _refresh_locked(
         self, home_fd: int, tokens: OAuthTokens, client: httpx.AsyncClient
     ) -> str:
+        owner = self.store._refreshes
+        remaining = OAUTH_REFRESH_TIMEOUT_SECONDS if owner is None else owner.begin_network()
         try:
             refreshed = await asyncio.wait_for(
                 self.refresh(tokens.refresh_token, client),
-                timeout=OAUTH_REFRESH_TIMEOUT_SECONDS,
+                timeout=remaining,
             )
         except TimeoutError as exc:
             if self.account.provider == "google":

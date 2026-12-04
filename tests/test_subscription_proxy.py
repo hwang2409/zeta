@@ -11,7 +11,9 @@ import httpx
 import pytest
 
 from tests.support.credentials import named_account_credentials
+from tests.support.owned import await_or_fail
 from zeta.accounts import AccountCredentials
+from zeta.accounts import store as account_store
 from zeta.oauth import OAuthTokens
 from zeta.providers import factory as provider_factory
 from zeta.providers.anthropic import AnthropicBackend, AnthropicCredentialDriver
@@ -328,7 +330,6 @@ async def test_two_account_real_backend_round_trip_and_no_leak(fake_home, monkey
         data = json.loads(req.content)
         if req.url.path == "/fake-token":
             assert data["refresh_token"] == "refresh-canary"
-            assert any(task.get_coro().__qualname__.endswith("refresh_and_release") for task in asyncio.all_tasks())
             return httpx.Response(200, json={"access_token": "upstream-canary", "refresh_token": "rotated-canary", "expires_in": 3600})
         assert "x-api-key" not in req.headers and "x-local-only" not in req.headers
         calls.append((req.headers["authorization"], data))
@@ -492,3 +493,55 @@ async def test_inflight_completion_has_one_owner(fake_home, monkeypatch, trigger
             await asyncio.wait_for(closed.wait(), 10)
     assert not path.exists()
     assert calls == ["cancelled", "run close", "backend close", "homes close"]
+
+
+@pytest.mark.asyncio
+async def test_stop_rejects_refresh_prepared_by_an_admitted_request(fake_home, monkeypatch):
+    named_account_credentials(fake_home, "anthropic", "one").save(OAuthTokens("old", "expired", 1))
+    reading = asyncio.Event()
+    release = threading.Event()
+    listener_closed = asyncio.Event()
+    attempts = []
+    loop = asyncio.get_running_loop()
+    read_tokens = account_store._read_account_tokens
+    close_listener = asyncio.Server.close
+
+    def gated_read(*args):
+        loop.call_soon_threadsafe(reading.set)
+        assert release.wait(timeout=5), "test did not release credential preparation"
+        return read_tokens(*args)
+
+    def observe_listener_close(self):
+        close_listener(self)
+        listener_closed.set()
+
+    def upstream(request):
+        attempts.append(request.url.path)
+        return httpx.Response(503)
+
+    class FakeBackend(AnthropicBackend):
+        def __init__(self, **kwargs):
+            client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+            super().__init__(**kwargs, client=client, base_url="http://127.0.0.1/fake-completion")
+            self.token_store._driver.token_url = "http://127.0.0.1/fake-refresh"
+
+    # test-contract: seam pause credential preparation before refresh admission.
+    monkeypatch.setattr(account_store, "_read_account_tokens", gated_read)
+    monkeypatch.setattr(asyncio.Server, "close", observe_listener_close)
+    # test-contract: seam route all provider requests to the fake transport.
+    monkeypatch.setattr(provider_factory, "AnthropicBackend", FakeBackend)
+    owner = runtime.ProxyRuntime(fake_home)
+    async with owner as path:
+        descriptor = json.loads(path.read_text())
+        async with connection(descriptor) as (_, writer):
+            writer.write(wire(descriptor))
+            stopping = None
+            try:
+                await await_or_fail(reading.wait(), what="request holds the credential guard before refresh")
+                stopping = asyncio.create_task(owner.__aexit__(None, None, None))
+                await await_or_fail(listener_closed.wait(), what="proxy stops accepting requests")
+            finally:
+                release.set()
+                if stopping is not None:
+                    await await_or_fail(stopping, what="proxy settles the prepared request")
+    assert attempts == [], "stop must close refresh admission before a prepared request can refresh"

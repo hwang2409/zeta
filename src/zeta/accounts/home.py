@@ -6,13 +6,17 @@ import asyncio
 import logging
 import os
 import threading
+import time
 import weakref
-from collections.abc import AsyncIterator, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine
 from concurrent.futures import Future
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
+from ..oauth import OAUTH_REFRESH_TIMEOUT_SECONDS
 from ..runtime.cleanup import CloseOnce
 from .registry import AccountError, AccountId
 
@@ -32,17 +36,56 @@ def home_identity(fd: int) -> tuple[int, int]:
     return info.st_dev, info.st_ino
 
 
+_Phase = Literal["admitted", "network", "saving", "published", "failed", "deadline_unknown"]
+
+
+@dataclass(frozen=True, slots=True)
+class RefreshAttemptSnapshot:
+    attempt_id: int
+    phase: _Phase
+    attempt_started: float
+    deadline: float
+
+
+@dataclass(frozen=True, slots=True, weakref_slot=True)
+class RefreshStopSnapshot:
+    stop_started: float
+    attempts: tuple[RefreshAttemptSnapshot, ...]
+    pending_count: int
+
+
+@dataclass(slots=True)
+class _RefreshAttempt:
+    attempt_id: int
+    attempt_started: float
+    deadline: float
+    receipt: Future[None]
+    phase: _Phase = "admitted"
+    settled: bool = False
+
+    def snapshot(self) -> RefreshAttemptSnapshot:
+        return RefreshAttemptSnapshot(self.attempt_id, self.phase, self.attempt_started, self.deadline)
+
+
+def keep_request_admission() -> None:
+    """Ordinary roots close their own request producers independently."""
+
+
 class _RefreshTasks:
     """Own refresh + durable publish per (store, loop, account) for one root; drain by receipt.
 
     A task never crosses loops, waiters only observe it, and only the root's
-    final close (after freeze) joins it.
+    final close joins it.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._frozen = False
-        self._pending: set[Future[None]] = set()
+        self._stop_started: float | None = None
+        self._pending: dict[int, _RefreshAttempt] = {}
+        self._stopping: tuple[_RefreshAttempt, ...] = ()
+        self._snapshots: dict[int, weakref.ReferenceType[RefreshStopSnapshot]] = {}
+        self._next_id = 0
+        self._current: ContextVar[_RefreshAttempt] = ContextVar("refresh_attempt")
         self._slots: dict[
             tuple[AccountStore, asyncio.AbstractEventLoop, AccountId],
             asyncio.Future[asyncio.Task[str] | None],
@@ -56,10 +99,11 @@ class _RefreshTasks:
         loop = asyncio.get_running_loop()
         key = (store, loop, account)
         while True:
+            candidate = loop.create_future()
             with self._lock:
                 slot = self._slots.get(key)
                 if slot is None:
-                    slot = self._slots[key] = loop.create_future()
+                    slot = self._slots[key] = candidate
                     break
             if (task := await asyncio.shield(slot)) is not None:
                 yield task
@@ -79,16 +123,28 @@ class _RefreshTasks:
         key = (store, loop, account)
         receipt: Future[None] = Future()
         with self._lock:
-            if self._frozen:
-                operation.close()
-                raise AccountError("account home is closing")
-            slot = self._slots[key]
-            self._pending.add(receipt)
+            closing = self._stop_started is not None
+            if not closing:
+                slot = self._slots[key]
+                started = time.monotonic()
+                self._next_id += 1
+                attempt = _RefreshAttempt(self._next_id, started, started + OAUTH_REFRESH_TIMEOUT_SECONDS, receipt)
+                self._pending[attempt.attempt_id] = attempt
+        if closing:
+            operation.close()
+            raise AccountError("account home is closing")
+        async def run() -> str:
+            token = self._current.set(attempt)
+            try:
+                return await operation
+            finally:
+                self._current.reset(token)
+
         try:
             # The existing refresh hands off locks and the transport borrow eagerly.
-            task = asyncio.Task(operation, loop=loop, eager_start=True)
+            task = asyncio.Task(run(), loop=loop, eager_start=True)
         except BaseException:
-            self._settle(receipt)
+            self._settle(attempt)
             raise
         slot.set_result(task)
 
@@ -101,7 +157,7 @@ class _RefreshTasks:
                     logger.info("%s credential refresh failed: %r", account, error)
             with self._lock:
                 del self._slots[key]
-            self._settle(receipt)
+            self._settle(attempt, success=not finished.cancelled() and finished.exception() is None)
 
         task.add_done_callback(done)
         return task
@@ -121,15 +177,64 @@ class _RefreshTasks:
             raise
         return task.result()
 
-    def _settle(self, receipt: Future[None]) -> None:
+    def begin_network(self) -> float:
+        attempt = self._current.get()
         with self._lock:
-            self._pending.remove(receipt)
-        receipt.set_result(None)
+            attempt.phase = "network"
+            return attempt.deadline - time.monotonic()
 
-    def freeze(self) -> tuple[Future[None], ...]:
+    def _settle(self, attempt: _RefreshAttempt, *, success: bool = False) -> None:
         with self._lock:
-            self._frozen = True
-            return tuple(self._pending)
+            del self._pending[attempt.attempt_id]
+            attempt.settled = True
+            if attempt.phase not in {"published", "deadline_unknown"}:
+                attempt.phase = "published" if success else "failed"
+        attempt.receipt.set_result(None)
+
+    @property
+    def stopping(self) -> bool:
+        with self._lock:
+            return self._stop_started is not None
+
+    def _snapshot_locked(self) -> RefreshStopSnapshot:
+        assert self._stop_started is not None
+        snapshot = RefreshStopSnapshot(
+            self._stop_started, tuple(attempt.snapshot() for attempt in self._stopping),
+            sum(not attempt.settled for attempt in self._stopping),
+        )
+        self._snapshots = {key: ref for key, ref in self._snapshots.items() if ref() is not None}
+        self._snapshots[id(snapshot)] = weakref.ref(snapshot)
+        return snapshot
+
+    def begin_stop(self, close_request_admission: Callable[[], None]) -> RefreshStopSnapshot:
+        with self._lock:
+            if self._stop_started is None:
+                self._stop_started = time.monotonic()
+                close_request_admission()
+                self._stopping = tuple(self._pending.values())
+            return self._snapshot_locked()
+
+    def _validate_locked(self, snapshot: RefreshStopSnapshot) -> None:
+        ref = self._snapshots.get(id(snapshot))
+        if ref is None or ref() is not snapshot:
+            raise ValueError("refresh stop snapshot belongs to another owner")
+
+    def publication_state(self, snapshot: RefreshStopSnapshot) -> RefreshStopSnapshot:
+        with self._lock:
+            self._validate_locked(snapshot)
+            return self._snapshot_locked()
+
+    def receipts(self, snapshot: RefreshStopSnapshot) -> tuple[Future[None], ...]:
+        with self._lock:
+            self._validate_locked(snapshot)
+            return tuple(attempt.receipt for attempt in self._stopping if not attempt.settled)
+
+    async def close_until(self, snapshot: RefreshStopSnapshot, deadline: float) -> RefreshStopSnapshot:
+        receipts = self.receipts(snapshot)
+        remaining = deadline - time.monotonic()
+        if receipts and remaining > 0:
+            await asyncio.wait(tuple(asyncio.wrap_future(receipt) for receipt in receipts), timeout=remaining)
+        return self.publication_state(snapshot)
 
 
 class AccountHome:
@@ -169,7 +274,6 @@ class AccountHomes:
         self._homes: dict[tuple[int, int], AccountHome] = {}
         self._pins: list[weakref.finalize] = []
         self._refreshes = _RefreshTasks()
-        self._drain: tuple[Future[None], ...] | None = None
         self._close_task: CloseOnce | None = None
 
     def open(
@@ -179,14 +283,14 @@ class AccountHomes:
         from .store import AccountStore
 
         with self._lock:
-            if self._drain is not None:
+            if self._refreshes.stopping:
                 raise AccountError("account home is closing")
         path = Path(home).expanduser().absolute()
         candidate = AccountStore(path.parent.resolve() / path.name, refreshes=self._refreshes)
         with candidate._home() as fd:
             identity = home_identity(fd)
             with self._lock:
-                if self._drain is not None:
+                if self._refreshes.stopping:
                     raise AccountError("account home is closing")
                 existing = self._homes.get(identity)
                 if existing is not None:
@@ -200,21 +304,24 @@ class AccountHomes:
                 bound = self._homes[identity] = AccountHome(candidate)
                 return bound
 
-    def freeze(self) -> None:
-        with self._lock:
-            if self._drain is None:
-                self._drain = self._refreshes.freeze()
+    def begin_stop(self, *, close_request_admission: Callable[[], None]) -> RefreshStopSnapshot:
+        return self._refreshes.begin_stop(close_request_admission)
+
+    def refresh_publication_state(self, snapshot: RefreshStopSnapshot) -> RefreshStopSnapshot:
+        return self._refreshes.publication_state(snapshot)
+
+    async def close_until(self, snapshot: RefreshStopSnapshot, deadline: float) -> RefreshStopSnapshot:
+        return await self._refreshes.close_until(snapshot, deadline)
 
     async def close(self) -> None:
-        """Freeze and join once, on the authoritative root's event loop."""
-        self.freeze()
+        """Close admission and join once, on the authoritative root's event loop."""
+        snapshot = self.begin_stop(close_request_admission=keep_request_admission)
         if self._close_task is None:
-            self._close_task = CloseOnce(self._close(), _report_close_failure)
+            self._close_task = CloseOnce(self._close(snapshot), _report_close_failure)
         await self._close_task.wait(finish_before_cancel=False)
 
-    async def _close(self) -> None:
-        assert self._drain is not None
-        await asyncio.gather(*(asyncio.wrap_future(receipt) for receipt in self._drain))
+    async def _close(self, snapshot: RefreshStopSnapshot) -> None:
+        await asyncio.gather(*(asyncio.wrap_future(receipt) for receipt in self._refreshes.receipts(snapshot)))
         for home in self._homes.values():
             if home.store._google_driver is not None:
                 await home.store._google_driver.close()

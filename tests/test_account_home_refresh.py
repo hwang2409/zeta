@@ -16,7 +16,7 @@ import pytest
 from tests.support.owned import await_or_fail
 from tests.support.storage_homes import initialize_storage_home
 from zeta.accounts import AccountError, AccountId
-from zeta.accounts.home import AccountHome, AccountHomes
+from zeta.accounts.home import AccountHome, AccountHomes, keep_request_admission
 from zeta.accounts.store import AccountCredentials
 from zeta.codex import CodexHTTPError
 from zeta.core.abort import AbortSignal
@@ -95,10 +95,9 @@ async def own_client(
 
 
 def closing(home: Home) -> tuple[asyncio.Task[None], int]:
-    """Start final close; report how many in-flight refreshes its frozen drain must join."""
+    """Start final close; report how many in-flight refreshes its stop snapshot must join."""
 
-    home.homes.freeze()
-    draining = sum(not receipt.done() for receipt in home.homes._drain or ())
+    draining = home.homes.begin_stop(close_request_admission=keep_request_admission).pending_count
     close = asyncio.create_task(home.homes.close())
     close.add_done_callback(lambda _done: home.order.append("home closed"))
     return close, draining
@@ -211,7 +210,7 @@ async def backend_close(home: Home) -> dict[str, object]:
     return {"waiters": (waited, after), "read at backend close": at_close.refresh_token}
 
 
-async def server_freeze(home: Home) -> dict[str, object]:
+async def server_stop(home: Home) -> dict[str, object]:
     sweep = on_thread_loop(home, own_client)
     await home.next_exchange()
     close, draining = closing(home)
@@ -221,8 +220,8 @@ async def server_freeze(home: Home) -> dict[str, object]:
     return {"waiters": (result,), "draining": draining, "order": tuple(home.order)}
 
 
-async def refresh_after_freeze(home: Home) -> dict[str, object]:
-    home.homes.freeze()
+async def refresh_after_stop(home: Home) -> dict[str, object]:
+    home.homes.begin_stop(close_request_admission=keep_request_admission)
     home.allow(2)  # lets an unowned refresh finish, so the old base fails at the assertion
     return {"waiters": (await outcome(asyncio.create_task(lent_client(home))),
                         await outcome(asyncio.create_task(own_client(home))))}
@@ -374,10 +373,10 @@ ROWS = {
         "waiters": ("new-access-1", "cancelled")}),
     "backend-close": (backend_close, 1, {
         "waiters": ("cancelled", "new-access-1"), "read at backend close": "new-refresh-1"}),
-    "server-freeze": (server_freeze, 1, {
+    "server-stop": (server_stop, 1, {
         "waiters": ("new-access-1",), "draining": 1,
         "order": ("exchange returned", "home closed")}),
-    "refresh-after-freeze": (refresh_after_freeze, 0, {
+    "refresh-after-stop": (refresh_after_stop, 0, {
         "waiters": ("account home is closing", "account home is closing")}),
     "two-aliased-adapters": (aliased_adapters, 1, {
         "waiters": ("new-access-1", "new-access-1")}),
