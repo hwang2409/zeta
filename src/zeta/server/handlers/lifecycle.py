@@ -191,7 +191,7 @@ async def _new_session(
     try:
         bindings = await mcp_bindings(self, params, controller)
         initial_model = validation.optional_string(params, "model")
-        initial_mode = validation.optional_string(params, "approval_mode")
+        initial_mode = validation.approval_mode(controller.runtime, params)
         if initial_mode is not None:
             validation.require_feature(self, "new_session_settings", "approval_mode")
             if initial_model is None:

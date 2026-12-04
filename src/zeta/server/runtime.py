@@ -6,7 +6,7 @@ import asyncio
 import logging
 import os
 from collections.abc import AsyncIterator, Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from pathlib import Path
 from typing import Any
@@ -15,7 +15,7 @@ from ..accounts import AccountId, account_provider, api_key_mode
 from ..accounts.home import AccountHome, AccountHomes
 from ..config.settings import load_settings
 from ..config.settings import resolve as resolve_settings
-from ..core.approval import ApprovalPolicy
+from ..core.approval import ApprovalDecision, ApprovalPolicy
 from ..core.project_context import (
     associate_project_discovery,
     discover_project,
@@ -240,7 +240,11 @@ class ServerRuntime:
         self._auto_memory = auto_memory
         self._cli_yolo = cli_yolo
         self._max_turns = max_turns
-        self._server_provider = self._config(None, None).provider
+        # Keep the hello guarantee true for sessions created after an on-disk edit.
+        self.enforce_approvals = load_settings(home=self.home).settings.enforce_approvals
+        config = self._config(None, None)
+        self._server_provider = config.provider
+        self.default_approval_mode = ApprovalDecision.ALLOW if config.yolo else ApprovalDecision.ASK
         self._test_scripted_provider = os.environ.get(TEST_SCRIPTED_PROVIDER_ENV) == "1"
         self.backend_factory = backend_factory
         self.manager = SessionManager(self.home, owner_surface="serve")
@@ -328,6 +332,8 @@ class ServerRuntime:
         runtime._allow_hooks = None
         runtime._auto_memory = None
         runtime._cli_yolo = None
+        runtime.enforce_approvals = loop.tool_registry.enforce_approvals
+        runtime.default_approval_mode = policy.default
         runtime._max_turns = None
         runtime._test_scripted_provider = False
         runtime.backend_factory = None
@@ -353,6 +359,7 @@ class ServerRuntime:
             "home", "cwd", "account_homes", "_server_provider", "_server_model", "_server_tools",
             "_server_disallowed_tools", "_require_tools", "_allow_hooks",
             "_auto_memory", "_cli_yolo", "_max_turns", "_test_scripted_provider",
+            "enforce_approvals", "default_approval_mode",
             "backend_factory", "manager", "retention_event_sink", "retention_wake", "_launch_scope",
         ):
             if hasattr(self, name):
@@ -989,7 +996,7 @@ class ServerRuntime:
         project_dir = (project_root if project_root is not None else self.cwd) / ".zeta"
         settings = load_settings(home=self.home, project_dir=project_dir)
         return resolve_settings(
-            settings.settings,
+            replace(settings.settings, enforce_approvals=self.enforce_approvals),
             cli_provider=provider if provider is not None else self._server_provider,
             cli_model=model if model is not None else self._server_model,
             cli_yolo=self._cli_yolo,

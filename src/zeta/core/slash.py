@@ -553,6 +553,7 @@ class SlashStatus:
     connection_setup_counts: tuple[Mapping[str, object], ...] = ()
     max_agent_depth: int = 3
     unavailable_accounts: tuple[str, ...] = ()
+    enforce_approvals: bool = False
     otel_status: str = "off"
     otel_receiver: str | None = None
 
@@ -759,6 +760,7 @@ def _format_status(status: SlashStatus) -> str:
         f"compaction_marker_count: {status.compaction_marker_count}",
         f"checkpoint_count: {status.checkpoint_count}",
         "unavailable_accounts: " + (", ".join(status.unavailable_accounts) or "none"),
+        f"approval enforcement: {'on' if status.enforce_approvals else 'off'}",
         f"live_pending_approvals: {len(status.pending_approvals)} ({pending})",
         status.mcp_summary,
         "usage:",

@@ -372,6 +372,29 @@ reason. Project features are disabled for the server process, so `projects` and
 `projects-memory-v2` are not echoed in `capabilities.features`. A missing
 registry is a normal fresh-install state and does not add a notice.
 
+Every successful `hello` reports three top-level result fields before any
+session is opened:
+
+| field | meaning |
+| --- | --- |
+| `enforce_approvals` | Boolean. `true` means all tool actions go through the configured approval policy, including actions that normally skip it. |
+| `default_approval_mode` | Serve's startup default for unmatched tool actions. Always `"ask"` under enforcement; otherwise `"ask"` or `"allow"` from the launch settings. With enforcement off, sessions can have a different default. |
+| `persistent_approval_grants_allowed` | Boolean. `false` means a controller can approve only the current request, not grant automatic approval for later calls. |
+
+Enable enforcement with the top-level boolean `enforce_approvals = true` in
+`$ZETA_HOME/settings.toml` (default home: `~/.zeta`). It defaults to `false`
+and cannot be set by a project. Restart serve or the TUI to apply a change;
+serve captures this setting at startup. A client that requires enforcement
+should refuse to start if any field is missing or if the values are not
+`true`, `"ask"`, and `false` respectively.
+
+Under enforcement, matching home `[approval].allow` rules still approve
+automatically unless an ask or deny rule takes precedence. Explicit deny rules
+deny; the default is ask (deny in headless mode, because there is no approval
+UI). Home `yolo` and saved session modes do not affect the default. Explicit
+`--yolo` and `--no-yolo` are rejected. The TUI shows the effective enforcement
+state in `/status`.
+
 Example request:
 
 ```json
@@ -381,7 +404,7 @@ Example request:
 Example response:
 
 ```json
-{"jsonrpc":"2.0","id":1,"result":{"protocol_version":"1.0","server":"zeta","capabilities":{"requests":["list_sessions","new_session","resume","send","steer","approve","deny","abort","status"],"notifications":["event"]}}}
+{"jsonrpc":"2.0","id":1,"result":{"protocol_version":"1.0","server":"zeta","capabilities":{"requests":["list_sessions","new_session","resume","send","steer","approve","deny","abort","status"],"notifications":["event"]},"enforce_approvals":false,"default_approval_mode":"ask","persistent_approval_grants_allowed":true}}
 ```
 
 ## method table
@@ -706,7 +729,9 @@ validated by the same validator as `set_settings`, applied before the first
 turn, and recorded as session settings. Invalid values return the same
 `-32602` error as `set_settings`, and no session is created. Without the
 negotiated feature, `approval_mode` is rejected, so an older server that does
-not know it cannot silently ignore it.
+not know it cannot silently ignore it. When enforcement is on, the presence
+of `approval_mode` is rejected with `-32602` even when negotiated; callers
+can still send `model` alone.
 
 With the `session_host_commands` feature, `new_session` and `resume` accept an
 optional `host_commands` array that binds host commands to this attachment.
@@ -1735,7 +1760,9 @@ and optional `scope`. `scope` defaults to `"once"` (this request only).
 `always_allow` list, so every later call to the same tool auto-approves for
 the rest of the session. `"always_tool"` on `deny` is a `-32602`. `scope`
 must be a string; arrays, objects, `null`, numbers, and booleans return
-`-32602`. Legacy clients omitting `scope` see the same behavior as before.
+`-32602`. With enforcement on, `"always_tool"` is rejected with `-32602`
+without resolving the pending request; `"once"` still works. Legacy clients
+omitting `scope` still approve once.
 
 Compatibility runs both ways. Old clients that never send `scope` reach a new
 server as a one-time approval — the server treats a missing key as `"once"`.
@@ -3745,7 +3772,9 @@ error code and message. Provider status and origin remain internal.
   return `-32000` with a login message. Account lock timeouts return `-32008`
   with `data.code = "account_lock_timeout"` and `data.retryable = true`. Failed
   swaps retain the previous settings.
-  The response contains the applied settings.
+  The response contains the applied settings. When enforcement is on, omit
+  `approval_mode` to change only the model. Supplying `approval_mode` returns
+  `-32602`; the home policy remains in force.
 - `set_compaction` is retained only to give old clients a clear migration
   error. All modes, including `summary`, return `-32602` with
   `compaction mode selection was removed; eviction is always used`. New clients
