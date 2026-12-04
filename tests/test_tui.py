@@ -8395,6 +8395,58 @@ async def test_queued_user_output_waits_for_assistant_flush(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
+async def test_failed_steer_presentation_keeps_follow_up_behind_active_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = GateBackend()
+    output = StringIO()
+    app = TUIApp(
+        AgentLoop(
+            backend,
+            ConversationStore(tmp_path / "sessions"),
+            skill_catalog=SkillCatalog.empty(),
+        ),
+        provider="codex",
+        model="offline",
+        console=Console(file=output, force_terminal=False),
+    )
+    loop = asyncio.get_running_loop()
+    after_failure = loop.create_future()
+    presented: list[str] = []
+    print_user = app._print_user
+
+    def fail_once(message: Message) -> None:
+        text = next(
+            block.text for block in message.content if isinstance(block, TextContent)
+        )
+        presented.append(text)
+        if text == "broken" and presented.count("broken") == 1:
+            loop.call_soon(lambda: after_failure.set_result(presented.copy()))
+            raise RuntimeError("failed to present steer")
+        print_user(message)
+
+    # test-contract: seam inject a presentation exception before provider admission
+    monkeypatch.setattr(app, "_print_user", fail_once)
+    try:
+        app._submit_input("first")
+        await await_or_fail(backend.started.wait(), what="first turn start")
+        app._submit_input("broken")
+        app._submit_input("\\ follow-up")
+
+        assert await await_or_fail(after_failure, what="steer presentation") == [
+            "first",
+            "broken",
+        ]
+        backend.release.set()
+        await wait_until(lambda: "reply 1" in output.getvalue())
+        assert presented == ["first", "broken", "follow-up"]
+        assert output.getvalue().index("reply 0") < output.getvalue().index("follow-up")
+    finally:
+        backend.release.set()
+        await app.close()
+
+
+@pytest.mark.asyncio
 async def test_ctrl_d_resets_cursor_before_prompt_toolkit_exit() -> None:
     stream = StringIO()
     output = Vt100_Output(stream, lambda: Size(rows=24, columns=80))
@@ -15565,7 +15617,7 @@ async def test_account_switch_serializes_real_prompt_submission(
     loop.tool_registry.account_context = context
     app = TUIApp(loop, provider="codex", model="offline", zeta_home=home)
     app._active_session = app._make_session()
-    app._presenter.print_unit = lambda _renderable: None
+    app._presenter.print_unit = lambda _renderable, **_kwargs: None
     entered = asyncio.Event()
     release = asyncio.Event()
     original_switch = SessionAccountContext.switch_active
@@ -15597,14 +15649,10 @@ async def test_account_switch_serializes_real_prompt_submission(
         await asyncio.sleep(0)
         assert not app.account_switch_pending
         assert loop.backend is switched_backend
-        await wait_until(
-            lambda: any(
-                entry.state.value == "dispatched"
-                for entry in app._submissions._entries.values()
-            )
-        )
+        await wait_until(lambda: bool(switched_backend.calls))
         await wait_until(lambda: not app._submissions.active)
         assert await asyncio.to_thread(context.resolve, "codex") == second
+        assert len(switched_backend.calls) == 1
         assert initial_backend.calls == []
     finally:
         release.set()
