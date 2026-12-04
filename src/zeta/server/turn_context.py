@@ -71,6 +71,7 @@ class PendingTurnContexts:
         agent_end = None
         with self.delivery(session_id) as context:
             async for event in loop.run_notification_turn(
+                defer_turn_end=True,
                 **context,
                 host_environment=host_environment,
                 host_instruction=host_instruction,

@@ -247,6 +247,7 @@ class AgentLoop(
         self._children_recovered = False
         self._closed = False
         self._turn_active = False
+        self._turn_inbox_message_ids: set[str] = set()
         self._abort_admitted = False
         self._delivery_wake_pending = False
         self.explicit_finish = False

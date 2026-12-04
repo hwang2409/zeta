@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
+from dataclasses import replace
 from typing import Literal
 
 from ..core.abort import AbortSignal as ToolAbortSignal
@@ -48,6 +50,7 @@ class AgentNotificationMixin:
 
     _notification_turn_scheduled: bool = False
     step_delivery: StepDeliveryFlow | None = None
+    _turn_inbox_message_ids: set[str]
 
     def _initialize_step_delivery(self, store: ConversationStore) -> None:
         try:
@@ -115,6 +118,9 @@ class AgentNotificationMixin:
         flow = self.step_delivery
         if flow is None:
             return DeliveryPublications()
+        for entry in flow.active_publications.notifications:
+            if entry.data.get("kind") == "project_inbox":
+                self._turn_inbox_message_ids.update(entry.data.get("message_ids", ()))
         publications = await flow.acknowledge_active()
         self._delivering_prompt_id = None
         return publications
@@ -189,6 +195,7 @@ class AgentNotificationMixin:
         host_environment: Mapping[str, str] | None = None,
         host_instruction: str = "",
         allow_assistant_reset: bool = True,
+        defer_turn_end: bool = False,
     ) -> AsyncIterator[StreamEvent]:
         self._abort_admitted = False
         return self._run_turn(
@@ -200,6 +207,7 @@ class AgentNotificationMixin:
             host_environment=host_environment,
             host_instruction=host_instruction,
             allow_assistant_reset=allow_assistant_reset,
+            defer_turn_end=defer_turn_end,
         )
 
     async def _run_turn(
@@ -218,6 +226,7 @@ class AgentNotificationMixin:
         host_instruction: str = "",
         allow_assistant_reset: bool = True,
         task_deadline: float | None = None,
+        defer_turn_end: bool = False,
     ) -> AsyncIterator[StreamEvent]:
         if turn_context is not None:
             if system_message is not None:
@@ -225,6 +234,7 @@ class AgentNotificationMixin:
             system_message = _turn_context_message(turn_context)
         self._notification_turn_scheduled = False
         self._turn_active = True
+        turn_id = None
         stream = self._run_turn_impl(
             user_text,
             origin=origin,
@@ -272,6 +282,8 @@ class AgentNotificationMixin:
                         # turn spans follow the loop's own turn events, so the
                         # inference span the loop opens next is their child
                         if event.type is StreamEventType.TURN_START:
+                            if event.row_seq is not None:
+                                turn_id = event.data["turn_id"]
                             close_turn("redispatched")  # a redispatch starts a turn without TURN_END
                             turn_span = telemetry.turn_span(
                                 conversation_id=self.conversation_id,
@@ -286,6 +298,20 @@ class AgentNotificationMixin:
                         elif event.type is StreamEventType.ERROR:
                             failure = event.error
                             outcome = "turn_limit" if getattr(failure, "code", None) == "max_turns" else "failed"
+                        elif (
+                            event.type is StreamEventType.AGENT_END
+                            and outcome == "finished" and not self._abort_admitted
+                            and not (self.child_turn_control and self.child_turn_control.exhausted)
+                            and self._turn_inbox_message_ids
+                        ):
+                            message_ids = tuple(sorted(self._turn_inbox_message_ids))
+                            if defer_turn_end:
+                                event = replace(event, inbox_message_ids=message_ids)
+                            else:
+                                await self.store.append_turn_end_async(
+                                    turn_id or uuid.uuid4().hex, "completed",
+                                    inbox_message_ids=message_ids,
+                                )
                         yield event
                 finally:
                     try:
@@ -296,6 +322,7 @@ class AgentNotificationMixin:
                         self.child_turn_control.abandon_completion()
                     self.store.retire_terminal_approval_executions()
                     self._turn_active = False
+                    self._turn_inbox_message_ids.clear()
                     self._delivering_prompt_id = None
                     flow = self.step_delivery
                     if flow is not None:
@@ -377,6 +404,7 @@ class AgentNotificationMixin:
         host_environment: Mapping[str, str] | None = None,
         host_instruction: str = "",
         task_deadline: float | None = None,
+        defer_turn_end: bool = False,
     ) -> AsyncIterator[StreamEvent]:
         if (
             not self._notification_turn_scheduled
@@ -390,6 +418,7 @@ class AgentNotificationMixin:
             persist_user_message=False,
             abort_signal=abort_signal,
             notification_turn=True,
+            defer_turn_end=defer_turn_end,
             turn_context=turn_context,
             on_turn_context_persisted=on_turn_context_persisted,
             host_environment=host_environment,

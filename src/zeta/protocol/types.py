@@ -894,6 +894,8 @@ class StreamEvent:
     data: dict[str, Any] = field(default_factory=dict)
     # seq of the committed history row this event presents; serve-internal, never sent
     row_seq: int | None = None
+    # Consumed inbox messages on AGENT_END, for the served turn finalizer.
+    inbox_message_ids: tuple[str, ...] = ()
     # Live-only projection from the credential adapter, never persisted.
     auth_account: dict[str, str] | None = None
 

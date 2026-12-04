@@ -329,6 +329,8 @@ class DeliveryRequests:
         state: SessionState,
         turn_id: str,
         outcome: TurnOutcome,
+        *,
+        inbox_message_ids: tuple[str, ...] = (),
     ) -> None:
         """Finish durable lifecycle work despite cancellation of the turn task."""
 
@@ -340,6 +342,7 @@ class DeliveryRequests:
                 turn_id,
                 outcome,
                 owner_task=owner_task,
+                inbox_message_ids=inbox_message_ids,
             )
         )
         while not task.done():
@@ -357,6 +360,7 @@ class DeliveryRequests:
         outcome: TurnOutcome,
         *,
         owner_task: asyncio.Task[Any] | None,
+        inbox_message_ids: tuple[str, ...],
     ) -> None:
         # a completed turn keeps its unconsumed steering: continue_after_turn
         # starts the next turn with it once turn_end is published.
@@ -374,7 +378,8 @@ class DeliveryRequests:
             TurnOutcome.FAILED: "error",
             TurnOutcome.DISCONNECTED: "disconnect",
         }[outcome]
-        await state.opened.store.append_turn_end_async(turn_id, turn_reason)
+        store = state.opened.store
+        await store.append_turn_end_async(turn_id, turn_reason, inbox_message_ids=inbox_message_ids)
         self._release_turn(state, owner_task)
 
     async def finalize_or_fail(
@@ -383,11 +388,15 @@ class DeliveryRequests:
         state: SessionState,
         turn_id: str,
         outcome: TurnOutcome,
+        *,
+        inbox_message_ids: tuple[str, ...] = (),
     ) -> TurnOutcome:
         """Finalize the turn; if that raises, end it as failed so the client
         still gets an error, turn_end, and agent_end, and no steer stays queued."""
         try:
-            await self.finalize_turn(session_id, state, turn_id, outcome)
+            await self.finalize_turn(
+                session_id, state, turn_id, outcome, inbox_message_ids=inbox_message_ids
+            )
             return outcome
         except Exception as exc:  # a raise here would wedge the session
             logger.exception(

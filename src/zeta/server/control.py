@@ -885,6 +885,7 @@ class ServeControl:
                         if host_commands is None
                         else host_commands.instruction,
                         allow_assistant_reset=allow_assistant_reset,
+                        defer_turn_end=True,
                     )
                 )
             ) as event_stream:
@@ -919,7 +920,8 @@ class ServeControl:
                 agent_end = None
             self._close_deferred_replay(session_id)
             outcome = await self.deliveries.finalize_or_fail(
-                session_id, state, turn_id, outcome
+                session_id, state, turn_id, outcome,
+                inbox_message_ids=agent_end.event.inbox_message_ids if agent_end else (),
             )
         if terminal_error is not None:
             await self._notify(
@@ -1042,7 +1044,8 @@ class ServeControl:
             if started:
                 self._close_deferred_replay(session_id)
                 outcome = await self.deliveries.finalize_or_fail(
-                    session_id, state, turn_id, outcome
+                    session_id, state, turn_id, outcome,
+                    inbox_message_ids=agent_end.inbox_message_ids if agent_end else (),
                 )
         for event in terminal_events:
             await self._event(event, session_id=session_id, turn_id=turn_id)
