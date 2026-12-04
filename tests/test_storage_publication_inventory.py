@@ -164,7 +164,7 @@ _RAW_DELETION = {
     ("tools/_spill.py", "_try_unlink", "unlink"),
     ("tools/_spill.py", "_unlink_if_safe", "unlink"),
     ("transcript_search/index.py", "_remove_sqlite_sidecars", "unlink"),
-    ("transcript_search/index.py", "_temporary_database", "unlink"),
+    ("transcript_search/index.py", "_replacement_database", "unlink"),
     ("transcript_search/index.py", "_clear_building_path", "unlink"),
     ("tui/paste_runtime/__init__.py", "_delete_staged", "unlink"),
     # private capture files and a failed model download's partial file
