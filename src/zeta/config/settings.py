@@ -49,7 +49,7 @@ from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from ..agent.budget import DEFAULT_MAX_AGENT_DEPTH, HARD_MAX_AGENT_DEPTH
 from ..core.approval import parse_approval_rule
@@ -336,6 +336,12 @@ def _load_layers(
     return LoadedSettings(settings, tuple(notices), tuple(warnings))
 
 
+def resolve_approval_default(
+    home_yolo: bool | None, cli_yolo: bool | None, enforce_approvals: bool,
+) -> Literal["ask", "allow"]:
+    return "allow" if not enforce_approvals and (home_yolo if cli_yolo is None else cli_yolo) else "ask"
+
+
 def resolve(
     settings: Settings,
     *,
@@ -375,9 +381,7 @@ def resolve(
             ) from exc
     if settings.enforce_approvals and cli_yolo is not None:
         raise SettingsError("--yolo and --no-yolo cannot override enforce_approvals")
-    yolo = not settings.enforce_approvals and (
-        bool(settings.yolo) if cli_yolo is None else cli_yolo
-    )
+    yolo = resolve_approval_default(settings.yolo, cli_yolo, settings.enforce_approvals) == "allow"
     token_budget = (
         cli_token_budget if cli_token_budget is not None else settings.token_budget
     )

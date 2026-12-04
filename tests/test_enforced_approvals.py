@@ -54,14 +54,23 @@ _EXEMPT_CALLS = [
 ]
 
 
+_OPERATIONAL_BASH_DENIES = {
+    "bash(launchctl *)": "launchctl list",
+    "bash(tailscale *)": "tailscale status",
+    "bash(gh pr merge *)": "gh pr merge 1",
+    "bash(git push * main*)": "git push origin main",
+}
+
+
 @asynccontextmanager
 async def _serve(home, *, enabled=True, backend=None, audit=False):
-    policy = '[approval]\nallow = ["todo"]\ndeny = ["list_attention"]\n'
+    denies = ["list_attention", *_OPERATIONAL_BASH_DENIES]
+    policy = f'[approval]\nallow = ["todo"]\ndeny = {denies!r}\n'
     if audit:
         names = sorted({name for name, _ in _EXEMPT_CALLS})
         policy = f"[approval]\ndeny = {names!r}\n[code_mode]\nenabled = true\n"
     (home / "settings.toml").write_text(
-        ("enforce_approvals = true\n" if enabled else "") + policy
+        ("enforce_approvals = true\n" if enabled else "yolo = true\n") + policy
     )
     server = ZetaServer(
         home=home, cwd=home, port=0, provider="codex",
@@ -102,10 +111,24 @@ async def test_home_setting_controls_registry_decisions(tmp_path, enabled):
             registry.execute(ToolCall("attention-call", "list_attention", {})),
             what="configured attention decision",
         )
-        assert (result.get("structuredContent", {}).get("error", {}).get("kind") == "denied") is enabled, result
+        assert (result.get("structuredContent", {}).get("error", {}).get("kind") == "denied"), result
         if not enabled:
             assert hello.get("enforce_approvals") is False
             assert hello.get("persistent_approval_grants_allowed") is True
+            assert hello["default_approval_mode"] == "allow"
+
+            def forbid_execution(tool, arguments):
+                pytest.fail(f"home deny let {tool} reach execution: {arguments}")
+
+            registry.set_pre_execute_hook(forbid_execution)
+            for index, command in enumerate(_OPERATIONAL_BASH_DENIES.values()):
+                result = await await_or_fail(
+                    registry.execute(
+                        ToolCall(f"shell-{index}", "bash", {"command": command}), _skip_approval=True,
+                    ),
+                    what=f"deny {command} under permissive home default",
+                )
+                assert result["structuredContent"]["error"]["kind"] == "denied", result
             return
         allowed = await await_or_fail(
             registry.execute(ToolCall("todo-call", "todo", {})),
@@ -114,8 +137,9 @@ async def test_home_setting_controls_registry_decisions(tmp_path, enabled):
         assert not allowed.get("isError", False), allowed
 
 
-async def test_every_registry_approval_exemption_still_obeys_deny(tmp_path):
-    async with _serve(tmp_path, audit=True) as (server, _, rpc, _):
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_every_registry_approval_exemption_still_obeys_deny(tmp_path, enabled):
+    async with _serve(tmp_path, enabled=enabled, audit=True) as (server, _, rpc, _):
         assert "result" in await rpc("new_session")
         loop = server.controllers.attached().runtime.loop
         registry = loop.tool_registry
@@ -214,3 +238,49 @@ async def test_tui_status_renders_effective_enforcement(tmp_path, monkeypatch):
         assert app.approval_policy.default.value == "ask"
     finally:
         await asyncio.wait_for(app.close(), 10)
+
+
+@pytest.mark.parametrize("tier", ["deny", "ask", "allow"])
+async def test_explicit_deny_wins_over_scoped_and_delegated_exemptions(tmp_path, tier):
+    from zeta.core.approval import ApprovalDecision, ApprovalPolicy
+    from zeta.core.store import ConversationStore
+    from zeta.tools.agent.approval import ChildApprovalPolicy
+
+    parent_store = ConversationStore(tmp_path / "parent", cwd=tmp_path)
+    child_store = ConversationStore(tmp_path / "child", cwd=tmp_path)
+    rules = ["bash(echo probe)", "write(probe.txt)", "mcp__test__probe", "code"]
+    parent = ApprovalPolicy(store=parent_store, default=ApprovalDecision.ALLOW, **{f"always_{tier}": rules})
+    child = ChildApprovalPolicy(parent, child_store, "probe", "probe", parent_cwd=tmp_path, child_cwd=tmp_path)
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty(), approval_policy=parent, code_mode_enabled=True)
+    delegated = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty(), approval_policy=child)
+
+    async def mounted(_arguments):
+        return "mounted probe"
+
+    class UnusedNested:
+        exposed_names = frozenset()
+
+        async def __call__(self, *_args):
+            pytest.fail("the code probe does not call nested tools")
+
+    try:
+        assert registry.register_mcp("mcp__test__probe", mounted, owner=object(), generation=1, requires_approval=False)
+        for owner, call, kwargs in (
+            (registry, ToolCall("shell", "bash", {"command": "echo probe"}), {"_skip_approval": True}),
+            (delegated, ToolCall("path", "write", {"path": "probe.txt", "content": "probe"}), {"_skip_approval": True}),
+            (registry, ToolCall("mcp", "mcp__test__probe", {}), {}),
+            (registry, ToolCall("nested", "code", {"script": "output(1)"}), {"_nested_tool_executor": UnusedNested()}),
+        ):
+            if tier != "ask" or not kwargs.get("_skip_approval"):
+                assert await owner.prepare_approval(call) is None
+            result = await await_or_fail(owner.execute(call, **kwargs), what=f"{tier} at {call.id} exemption")
+            if tier == "deny":
+                assert result["content"][0]["text"] == "tool execution denied", result
+            else:
+                assert not result.get("isError"), result
+        assert (tmp_path / "probe.txt").exists() == (tier != "deny")
+    finally:
+        await registry.close()
+        await delegated.close()
+        await asyncio.to_thread(child_store.close)
+        await asyncio.to_thread(parent_store.close)

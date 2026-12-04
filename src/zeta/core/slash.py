@@ -29,6 +29,7 @@ from .commands.custom_commands import (
     CustomCommand,
     load_custom_commands,
 )
+from .commands.permissions import PermissionsInput, PermissionsResult, run_permissions
 from .commands.slash_registry import (
     ServeSlash,
     SlashCommand,
@@ -623,7 +624,9 @@ class SlashSession(Protocol):
 
     def slash_restart(self, args: str) -> str: ...
 
-    def slash_permissions(self, args: str) -> str: ...
+    def prepare_slash_permissions(self, args: str) -> PermissionsInput: ...
+
+    def publish_slash_permissions(self, result: PermissionsResult) -> str: ...
 
     async def slash_mcp_prompt(self, name: str, arguments: dict[str, str]) -> str: ...
 
@@ -1243,11 +1246,12 @@ def _register_builtins(
         )
     )
     registry.register(
-        safe(
+        SlashCommand.worker(
             "permissions",
-            _delegate("slash_permissions"),
-            "show rules; revoke a session grant: /permissions revoke <grant>; clear all: /permissions clear",
-            reason=loop_owned,
+            lambda session, args: session.prepare_slash_permissions(args),
+            run_permissions,
+            lambda session, result: session.publish_slash_permissions(result),
+            "show rules and home default; /permissions default <mode>; /permissions revoke <grant>; /permissions clear",
         )
     )
 
