@@ -63,6 +63,8 @@ class PendingTurnContexts:
         session_id: str,
         loop: AgentLoop,
         emit: _EventSink,
+        *,
+        inbox_delivery: set[str],
         host_environment: Mapping[str, str] | None = None,
         host_instruction: str = "",
     ) -> tuple[bool, StreamEvent | None]:
@@ -71,7 +73,7 @@ class PendingTurnContexts:
         agent_end = None
         with self.delivery(session_id) as context:
             async with aclosing(loop.run_notification_turn(
-                defer_turn_end=True,
+                inbox_delivery=inbox_delivery,
                 **context,
                 host_environment=host_environment,
                 host_instruction=host_instruction,

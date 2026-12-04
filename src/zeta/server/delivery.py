@@ -419,8 +419,6 @@ class DeliveryRequests:
             )
             return TurnOutcome.FAILED
         finally:
-            # The scanner consults in-flight ids until the durable outcome is installed.
-            state.loop.release_turn_inbox_delivery()
             self._release_turn(state, asyncio.current_task())
 
     def _release_turn(

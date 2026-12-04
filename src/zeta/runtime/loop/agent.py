@@ -247,7 +247,7 @@ class AgentLoop(
         self._children_recovered = False
         self._closed = False
         self._turn_active = False
-        self._turn_inbox_message_ids: set[str] = set()
+        self._inbox_delivery_in_flight: set[str] | None = None
         self._abort_admitted = False
         self._delivery_wake_pending = False
         self.explicit_finish = False
@@ -775,6 +775,7 @@ class AgentLoop(
         user_text: str,
         *,
         origin: MessageOrigin,
+        inbox_delivery: set[str],
         user_message: Message | None = None,
         persist_user_message: bool = True,
         abort_signal: ToolAbortSignal | None = None,
@@ -1219,7 +1220,7 @@ class AgentLoop(
                     provider_retry_usage = dict(retry_usage)
                 if provider_started and has_active_delivery:
                     async for publication in self._accepted_delivery_events(
-                        step_delivery
+                        step_delivery, inbox_delivery,
                     ):
                         yield publication
                 if self._can_recover_provider(owner, provider_retry_budget):
@@ -1269,7 +1270,7 @@ class AgentLoop(
                 return
             redispatch = None
             if provider_started and has_active_delivery:
-                async for publication in self._accepted_delivery_events(step_delivery):
+                async for publication in self._accepted_delivery_events(step_delivery, inbox_delivery):
                     yield publication
             if completion_succeeded and self.on_completion_success is not None:
                 completion_result = self.on_completion_success()

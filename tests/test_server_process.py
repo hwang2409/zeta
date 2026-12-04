@@ -342,6 +342,11 @@ async def test_completed_inbox_wake_does_not_repeat_after_sigterm(
             async with _serve_process(home, socket_path, tmp_path) as (reader, writer):
                 resumed = (await request(reader, writer, "resume", "resume", {"session_id": sid}))[-1]
                 assert resumed["result"]["session"]["session_id"] == sid
+                if origin == "relay" and not torn:
+                    assert await asyncio.to_thread(
+                        inbox.publish_relay_information, envelope,
+                        recipient_project=project_id, recipient_session=sid,
+                    ) == "duplicate"
                 if torn:
                     await event(reader, "agent_end")
                 else:

@@ -187,7 +187,7 @@ class ProjectInboxNotificationMixin:
     ) -> None:
         await ProjectInboxNotificationMixin._record_sent_statuses(self, poll.sent)
         completed = self.store.delivery_fold.completed_inbox_message_ids
-        in_flight = self._turn_inbox_message_ids
+        in_flight = self._inbox_delivery_in_flight or ()
         messages = tuple(
             message for message in poll.messages
             if message["message_id"] not in completed and message["message_id"] not in in_flight
