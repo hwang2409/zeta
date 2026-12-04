@@ -4251,18 +4251,17 @@ async def test_cleanup_failure_keeps_primary_outcome_and_is_diagnostic(
         assert isinstance(close_outcome.failures[0].error, RuntimeError)
     else:
         assert diagnostics_path.exists()
-        record, *remaining = map(json.loads, diagnostics_path.read_text().splitlines())
-        assert record["type"] == "provider_cleanup_failed"
-        assert record["resource"] == scope
-        assert record["primary_outcome"] == ("error" if primary else "success")
+        records = [json.loads(line) for line in diagnostics_path.read_text().splitlines()]
+        assert len(records) == (2 if primary else 1)
+        cleanup, = [record for record in records if record.get("type") == "provider_cleanup_failed"]
+        assert cleanup["resource"] == scope
+        assert cleanup["primary_outcome"] == ("error" if primary else "success")
 
         if primary:
-            failure, = remaining
-            assert failure["cause"] == "provider_stream_failure"
+            failure, = [record for record in records if record.get("cause") == "provider_stream_failure"]
+            assert failure is not cleanup
             assert failure["code"] == "stream_error"
             assert failure["will_retry"] is False
-        else:
-            assert remaining == []
 
 
 @pytest.mark.asyncio
