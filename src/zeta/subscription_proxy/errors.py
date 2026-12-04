@@ -1,4 +1,4 @@
-"""Closed, content-free errors for the local Messages endpoint."""
+"""Closed, content-free errors for the local subscription proxy."""
 
 from enum import Enum
 
