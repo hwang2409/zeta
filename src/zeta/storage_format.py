@@ -26,7 +26,7 @@ from typing import Any, Final, Self
 from ._unix_permissions import make_private_directory
 from .locking import format_lock, open_created, shape_lock
 
-WRITER_EPOCH: Final = 15
+WRITER_EPOCH: Final = 16
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -60,8 +60,8 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.SESSION_RETENTION_ACTIVATION: 11,
     StorageFeature.TRANSCRIPT_TAIL_EVIDENCE: 12,
     StorageFeature.CHILD_RECOVERY: 13,
-    StorageFeature.EXTERNAL_CHILD_PROCESS: 15,
-    # feature-branch epochs 14 and 15 collapse into main's single +1 epoch.
+    StorageFeature.EXTERNAL_CHILD_PROCESS: 16,
+    # feature-branch epochs 14–16 collapse into main's single +1 epoch.
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
     # APPROVAL_RESTART_REASON and INBOX_DURABLE_INTENT must be fixed int literals
@@ -149,7 +149,10 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
         "effective_max_turns", "depth", "cwd", "description", "background",
         "follow_up", "explicit_finish", "account_pins", "selected_accounts",
     }),
-    "external_child_resume": frozenset({"harness", "process", "depth", "cwd", "description"}),
+    "external_child_resume": frozenset({
+        "harness", "process", "depth", "cwd", "description", "session_id", "prompt_seq", "prompt_state",
+        "effective_max_turns",
+    }),
     "child_resume_preset": frozenset({
         "name", "source", "tool_names", "preamble", "prompt_suffix", "allow_delegation",
         "accepts_follow_ups", "explicit_finish", "max_child_depth", "max_turns",
@@ -292,6 +295,7 @@ BROAD_OWNED_SUBTREES: Final[dict[str, frozenset[tuple[str, ...]]]] = {
 }
 
 CLOSED_VARIANTS: Final[dict[str, frozenset[object]]] = {
+    "external_child_resume.prompt_state": frozenset({None, "pending", "complete", "interrupted", "failed"}),
     "child_question_state.state": CHILD_QUESTION_STATES,
     "notification.child_suspended": frozenset({"child_suspended"}),
     "notification.child_recovered": frozenset({"child_recovered"}),

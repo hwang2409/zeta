@@ -181,7 +181,7 @@ async def test_wire_rejection(agent, scenario, kind, reason, rpc_error):
 @pytest.mark.parametrize("failure", [
     "absent", "reused", "wrong_group", "unqueryable", "lost_after_term", "exited_with_members",
 ])
-async def test_stop_requires_leader_proof_at_each_signal(agent, monkeypatch, failure):
+async def test_stop_fails_closed_when_attribution_is_lost(agent, monkeypatch, failure):
     fake = agent("normal")
     pid = 1234
     record = processes.ExternalProcessRecord("run", "agy", pid, pid, pid, (10,))
@@ -206,7 +206,8 @@ async def test_stop_requires_leader_proof_at_each_signal(agent, monkeypatch, fai
 
     def census(_pgid):
         assert failure in {"lost_after_term", "exited_with_members"}, "census requires leader or exit proof"
-        return {grandchild.pid: grandchild} | ({} if identity(pid) is None else {leader.pid: leader})
+        item = grandchild._replace(birth=(99,)) if signals else grandchild
+        return {item.pid: item} | ({} if identity(pid) is None else {leader.pid: leader})
 
     # test-contract: seam force PID reuse and query failures without signaling a real process
     monkeypatch.setattr(platform, "identity", identity)
@@ -218,3 +219,78 @@ async def test_stop_requires_leader_proof_at_each_signal(agent, monkeypatch, fai
         )
     assert signals == ([(pid, "SIGTERM")] if failure == "lost_after_term" else [])
     assert path.exists()
+
+
+async def test_stop_kills_snapshotted_grandchild_after_leader_exits(tmp_path, monkeypatch):
+    import signal
+    import subprocess
+
+    from zeta.tools._shared import _external_launcher as platform
+
+    ready = tmp_path / "ready"
+    fixture = FAKE.with_name("external_process_tree.py")
+    def start():
+        with processes.ExternalLaunch(tmp_path, "run", "agy") as launch:
+            process = subprocess.Popen(
+                launch.command((sys.executable, str(fixture), str(launch.record), str(ready), "group")),
+                pass_fds=launch.pass_fds,
+            )
+            record = launch.verify(process.pid, 5)
+            launch.allow_exec()
+        return process, record
+
+    process, record = await asyncio.to_thread(start)
+    order = []
+    identity, census, killpg, kill = platform.identity, platform.census, os.killpg, os.kill
+    loop_thread = threading.get_ident()
+
+    def leader(pid):
+        if pid == record.pid:
+            assert threading.get_ident() != loop_thread
+            order.append("leader")
+        return identity(pid)
+
+    def snapshot(pgid):
+        result = census(pgid)
+        order.append("census" if any(p.pgid == pgid and not p.zombie for p in result.values()) else "empty")
+        return result
+
+    def term(pgid, sig):
+        assert pgid == record.pgid
+        order.append(sig.name)
+        killpg(pgid, sig)
+        if sig == signal.SIGTERM:
+            assert process.wait(5) == -signal.SIGTERM
+
+    def individual(pid, sig):
+        assert pid == int(ready.read_text()), "KILL must target the exact snapshot survivor"
+        assert sig == signal.SIGKILL
+        order.append("member KILL")
+        kill(pid, sig)
+
+    try:
+        async with asyncio.timeout(5):
+            while not ready.exists() or not ready.stat().st_size:
+                await asyncio.sleep(0.01)  # test-contract: latency poll for fake child readiness
+        # test-contract: seam observe OS queries and signals; guarantee the leader is reaped on TERM
+        monkeypatch.setattr(platform, "identity", leader)
+        monkeypatch.setattr(platform, "census", snapshot)
+        monkeypatch.setattr(os, "killpg", term)
+        monkeypatch.setattr(os, "kill", individual)
+        failure = None
+        try:
+            await asyncio.to_thread(processes.stop_external_process, tmp_path, record)
+        except processes.ExternalTreeUnproven as exc:
+            failure = str(exc)
+        assert failure is None, "initial proof and a living snapshot member must authorize KILL after the leader exits"
+        assert order[0] == "leader"
+        assert order.index("census") < order.index("SIGTERM") < order.index("member KILL") < order.index("empty")
+        assert not (tmp_path / "external-process.lock").exists()
+    finally:
+        if process.returncode is None or (ready.exists() and (item := identity(int(ready.read_text()))) is not None
+                                          and not item.zombie and item.pgid == record.pgid):
+            try:
+                killpg(record.pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        await asyncio.to_thread(process.wait, 5)
