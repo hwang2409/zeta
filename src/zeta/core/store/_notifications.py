@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from ...agent.receipt import valid_killed_task_fields
 from ...project_inbox_sent.notifications import NEUTRAL_INBOX_TEXT
-from ...protocol.types import MessageOrigin, bounded_child_harness
+from ...protocol.types import MessageOrigin
 from ..checkpoints import ConversationEntry
 from ..child_questions import reply_prefix
 from ._async_writes import (
@@ -101,7 +101,7 @@ class NotificationStateMixin:
             "status": status,
             "text": text,
         }
-        if (harness := bounded_child_harness(harness)) is not None:
+        if harness is not None:
             data["harness"] = harness
         if stats is not None:
             data["stats"] = dict(stats)

@@ -1050,6 +1050,21 @@ def test_notification_append_uses_loader_payload_validation(
     assert (store.path.read_bytes() if store.path.exists() else b"") == before
 
 
+@pytest.mark.parametrize(
+    "harness", ["other", "x" * 10_000, 3], ids=["unknown", "oversize", "non-string"]
+)
+def test_agent_notification_rejects_invalid_supplied_harness(harness: object) -> None:
+    with pytest.raises(ValueError, match="invalid agent notification"):
+        ConversationStore._agent_notification_data(
+            "parent:1",
+            child_session_path="/child",
+            description="child",
+            status="completed",
+            text="done",
+            harness=harness,
+        )
+
+
 def test_append_accepts_legacy_notification_without_killed_task_fields(
     tmp_path: Path,
 ) -> None:
