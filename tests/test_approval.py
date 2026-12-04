@@ -2,6 +2,7 @@ import asyncio
 import re
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from random import Random
 from threading import Event
@@ -18,6 +19,7 @@ from zeta.core.approval import (
     ApprovalPolicy,
     ApprovalRequest,
     ApprovalRule,
+    BashApprovalBatch,
     parse_approval_rule,
 )
 from zeta.core.store import ConversationIntegrityError, ConversationStore
@@ -129,6 +131,26 @@ async def test_approval_gate_is_directly_testable(tmp_path: Path) -> None:
 @pytest.fixture(scope="module")
 def approval_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return tmp_path_factory.mktemp("approval")
+
+
+@pytest.mark.parametrize(
+    ("commands", "expected"),
+    [
+        (("printf one", "printf two"), ApprovalDecision.ALLOW),
+        (("printf one", "pwd"), ApprovalDecision.ASK),
+        (("pwd", "false"), ApprovalDecision.DENY),
+    ],
+)
+def test_bash_batch_approval_uses_most_restrictive_span(
+    commands: tuple[str, ...], expected: ApprovalDecision,
+) -> None:
+    policy = ApprovalPolicy(
+        always_allow={"bash(printf *)"}, always_ask={"bash(pwd)"},
+        always_deny={"bash(false)"}, default=ApprovalDecision.ALLOW,
+    )
+    batch = replace(_capability("bash", {}), subject_value=BashApprovalBatch(commands))
+
+    assert policy.decide(batch) == expected
 
 
 def test_policy_rules_and_default_decision() -> None:
