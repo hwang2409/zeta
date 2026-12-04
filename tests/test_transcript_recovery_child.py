@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -110,8 +111,9 @@ async def test_corrupt_child_stays_unavailable_until_tui_repair_then_reopens(
 
 
 @pytest.mark.asyncio
-async def test_child_repair_notice_deduplicates_after_confirmed_repair(
+async def test_child_repair_notice_finishes_off_loop_before_cancellation_returns(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     manager = SessionManager(tmp_path)
     opened = await await_or_fail(
@@ -126,13 +128,41 @@ async def test_child_repair_notice_deduplicates_after_confirmed_repair(
     transcript = child.path
     transcript.write_bytes(transcript.read_bytes() + b"{not json}\n")
 
-    result = await repair_transcript_for_runtime(
-        manager,
-        root.session_id,
-        f"{root.session_id}:1",
-        parent_store=root,
-    )
-    assert result.child_notice is not None
-    _, appended = root.append_agent_notification_if_absent(result.child_notice)
-    assert appended is False
-    assert len(root.agent_notifications()) == 1
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    started = asyncio.Event()
+    release = threading.Event()
+    append = root.append_agent_notification_if_absent
+
+    def gated_append(data):
+        loop.call_soon_threadsafe(started.set)
+        assert threading.get_ident() != loop_thread, "repair notice append ran on the event loop"
+        assert release.wait(10)
+        return append(data)
+
+    monkeypatch.setattr(root, "append_agent_notification_if_absent", gated_append)
+    repair = asyncio.create_task(repair_transcript_for_runtime(
+        manager, root.session_id, f"{root.session_id}:1", parent_store=root,
+    ))
+    try:
+        await await_or_fail(started.wait(), what="repair notice append entered")
+        if repair.done():
+            repair.result()
+        repair.cancel()
+        await asyncio.sleep(0)
+        assert not repair.done()
+        assert root.agent_notifications() == []
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await await_or_fail(repair, what="canceled repair notice append drained")
+        notice, = root.agent_notifications()
+        assert notice.data["status"] == "error"
+        assert "child transcript repaired" in notice.data["text"]
+        duplicate, appended = append({**notice.data, "text": "not the first writer"})
+        assert appended is False
+        assert duplicate == notice
+        assert root.agent_notifications() == [notice]
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(repair, return_exceptions=True), 10)
+        root.close()

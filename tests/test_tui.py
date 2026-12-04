@@ -78,6 +78,7 @@ from tests.support.login import reject_provider_token_exchange
 from tests.support.notification_fixtures import (
     bind_notice_owner,
     notification_payloads,
+    seed_completion,
     seed_completion_once,
 )
 from tests.support.owned import await_or_fail, close_owned_app, owned_app
@@ -719,7 +720,7 @@ async def test_live_notification_presentation_survives_tui_resume(
 ) -> None:
     output = StringIO()
     store = ConversationStore(tmp_path / "session")
-    notification = store.append_agent_notification(
+    notification = seed_completion(store,
         "child-presentation",
         child_session_path="/tmp/child-presentation",
         description="child",
@@ -785,7 +786,7 @@ async def test_canceled_live_notification_marks_presentation_before_resume(
 ) -> None:
     output = StringIO()
     store = ConversationStore(tmp_path / "session")
-    notification = store.append_agent_notification(
+    notification = seed_completion(store,
         "child-canceled-presentation",
         child_session_path="/tmp/child-canceled-presentation",
         description="child",
@@ -961,7 +962,7 @@ def test_shutdown_does_not_surface_task_kill_notification_after_snapshot(
     tmp_path: Path,
 ) -> None:
     store = ConversationStore(tmp_path)
-    entry = store.append_agent_notification(
+    entry = seed_completion(store,
         "macro:late-kill",
         child_session_path="/tmp/macro.log",
         description="/deploy",
@@ -5859,7 +5860,7 @@ async def test_held_input_notice_renders_on_root_transcript(tmp_path: Path) -> N
         agent_type="worker",
         description="stopped worker",
     )
-    child_store.append_agent_notification(
+    seed_completion(child_store,
         "root:notice",
         child_session_path=str(child_store.session_dir),
         description="held input",
@@ -14879,7 +14880,7 @@ async def test_background_wake_and_submission_share_one_provider_consumer(
 
     backend = SerialBackend()
     store = ConversationStore(tmp_path)
-    store.append_agent_notification(
+    seed_completion(store,
         "child-1",
         child_session_path="/tmp/child-1",
         description="child",
@@ -14971,7 +14972,7 @@ async def test_notification_turn_empty_reply_is_silent(tmp_path: Path) -> None:
         )
     )
     store.append_message(Message(MessageRole.ASSISTANT, [TextContent("working")]))
-    store.append_agent_notification(
+    seed_completion(store,
         "child-1",
         child_session_path="/tmp/child-1",
         description="child",

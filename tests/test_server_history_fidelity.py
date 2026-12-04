@@ -12,6 +12,7 @@ import pytest
 
 from tests.support.branch_reads import branch_entries
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
 from tests.support.server_client import approve_and_collect_grant, event, request
@@ -742,7 +743,7 @@ async def test_background_finalizers_persist_served_turn_end(
         assert "served_turn_end" in hello[-1]["result"]["capabilities"]["features"]
         store = server.controllers.attached().runtime.opened.store
         if finalizer == "notification":
-            store.append_agent_notification(
+            seed_completion(store,
                 "child",
                 child_session_path="/tmp/child",
                 description="child",

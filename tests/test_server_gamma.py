@@ -21,6 +21,7 @@ from PIL import Image
 from tests.support.branch_reads import branch_messages, resident_entries
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.live_home import files_containing
+from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
 from tests.support.sockets import short_socket_path as _socket_path
@@ -1778,7 +1779,7 @@ async def test_session_host_commands_wake_during_same_session_resume_uses_one_tu
             )
         )
         await asyncio.wait_for(started.wait(), TIMEOUT)
-        server.controllers.attached().runtime.opened.store.append_agent_notification(
+        seed_completion(server.controllers.attached().runtime.opened.store,
             "wake-a",
             child_session_path="/wake-a",
             description="child",
@@ -1816,7 +1817,7 @@ async def test_session_host_commands_wake_during_same_session_resume_uses_one_tu
             for block in message.content
         )
 
-        server.controllers.attached().runtime.opened.store.append_agent_notification(
+        seed_completion(server.controllers.attached().runtime.opened.store,
             "wake-b",
             child_session_path="/wake-b",
             description="child",
@@ -2070,7 +2071,7 @@ async def test_session_host_commands_notification_after_release_has_no_binding(
             raise AssertionError("controller was not released")
         assert server.controllers.attached().control._active_host_commands is None
 
-        server.controllers.attached().runtime.opened.store.append_agent_notification(
+        seed_completion(server.controllers.attached().runtime.opened.store,
             "released-wake",
             child_session_path="/released-wake",
             description="child",

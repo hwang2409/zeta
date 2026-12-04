@@ -8,14 +8,12 @@ from ...agent.receipt import valid_killed_task_fields
 from ...project_inbox_sent.notifications import NEUTRAL_INBOX_TEXT
 from ...protocol.types import MessageOrigin
 from ..checkpoints import ConversationEntry
-from ..child_questions import reply_prefix
 from ._async_writes import (
     _PresentNotificationsCommand,
     _RecordNotificationDeliveryCommand,
 )
 from ._validation import (
     AGENT_COMPLETION_NOTIFICATION_KIND,
-    CHILD_IDLE_NOTIFICATION_KIND,
     CHILD_QUESTION_NOTIFICATION_KIND,
     CHILD_QUESTION_WITHDRAWN_NOTIFICATION_KIND,
     MAX_AGENT_NOTIFICATION_TEXT,
@@ -23,7 +21,6 @@ from ._validation import (
     TASK_EXITED_NOTIFICATION_KIND,
     valid_agent_stats,
     validate_agent_notification_data,
-    validate_child_idle_notification_data,
 )
 
 if TYPE_CHECKING:
@@ -203,58 +200,6 @@ class NotificationStateMixin:
             appended = self._append_row_unlocked("notification", data)
             return self._snapshot_entry(appended), True
 
-    def append_child_question(
-        self: ConversationStore,
-        *,
-        child_instance_id: str,
-        question_id: str,
-        question: str,
-        options: list[str] | None = None,
-        routed_from_parent: bool = False,
-    ) -> ConversationEntry:
-        """Persist one child question for its direct parent."""
-        if (
-            type(child_instance_id) is not str
-            or not child_instance_id
-            or type(question_id) is not str
-            or not question_id
-            or type(question) is not str
-            or not question.strip()
-            or len(question) > 4_000
-            or options is not None
-            and (
-                type(options) is not list
-                or not options
-                or len(options) > 10
-                or any(
-                    type(option) is not str or not option.strip() or len(option) > 1_000
-                    for option in options
-                )
-            )
-        ):
-            raise ValueError("invalid child question")
-        data: dict[str, Any] = {
-            "origin": MessageOrigin.NOTIFICATION.value,
-            "kind": CHILD_QUESTION_NOTIFICATION_KIND,
-            "child_instance_id": child_instance_id,
-            "question_id": question_id,
-            "question": question,
-            "description": "child question",
-            "status": "pending",
-            "text": (
-                f"child {child_instance_id} asks: {question}\n"
-                f'Answer with agent_send to {child_instance_id}; start the message '
-                f'with "{reply_prefix(question_id)}".'
-            ),
-        }
-        if options is not None:
-            data["options"] = list(options)
-        if routed_from_parent:
-            data["routing_note"] = (
-                "direct parent is no longer alive; routed to the next live ancestor"
-            )
-        return self._append_row("notification", data)
-
     def close_child_questions(
         self: ConversationStore, child_instance_id: str, *, reason: str
     ) -> int:
@@ -293,69 +238,6 @@ class NotificationStateMixin:
                 )
             self._append_many_unlocked(rows)
             return len(questions)
-
-    def append_child_idle_notification(
-        self: ConversationStore,
-        child_instance_id: str,
-        *,
-        child_session_path: str,
-        description: str,
-        text: str,
-        ask_parent_question_id: str | None = None,
-        display_only: bool = False,
-    ) -> ConversationEntry | None:
-        """Persist one nonterminal idle notice unless the child is terminal."""
-        data: dict[str, Any] = {
-            "origin": MessageOrigin.NOTIFICATION.value,
-            "kind": CHILD_IDLE_NOTIFICATION_KIND,
-            "child_instance_id": child_instance_id,
-            "child_session_path": child_session_path,
-            "description": description,
-            "status": CHILD_IDLE_NOTIFICATION_KIND,
-            "text": text[-MAX_AGENT_NOTIFICATION_TEXT:],
-        }
-        if ask_parent_question_id is not None:
-            data["ask_parent_question_id"] = ask_parent_question_id
-        if display_only:
-            data["display_only"] = True
-        validate_child_idle_notification_data(data)
-        with self._append_lock():
-            if child_instance_id in self._delivery_fold.completions_by_child:
-                return None
-            return self._snapshot_entry(self._append_row_unlocked("notification", data))
-
-    def append_agent_notification(
-        self: ConversationStore,
-        child_instance_id: str,
-        *,
-        child_session_path: str,
-        description: str,
-        status: str,
-        text: str,
-        stats: dict[str, Any] | None = None,
-        killed_task_ids: list[str] | None = None,
-        killed_task_count: int | None = None,
-        killed_task_ids_truncated: bool = False,
-        background_metadata: tuple[str, str] | None = None,
-        display_only: bool = False,
-        report: dict[str, object] | None = None,
-    ) -> ConversationEntry:
-        """Persist one agent-completion notification (legacy API)."""
-        data = self._agent_notification_data(
-            child_instance_id,
-            child_session_path=child_session_path,
-            description=description,
-            status=status,
-            text=text,
-            stats=stats,
-            killed_task_ids=killed_task_ids,
-            killed_task_count=killed_task_count,
-            killed_task_ids_truncated=killed_task_ids_truncated,
-            background_metadata=background_metadata,
-            display_only=display_only,
-            report=report,
-        )
-        return self._append_row("notification", data)
 
     def append_child_recovered(self: ConversationStore, data: dict[str, Any]) -> tuple[ConversationEntry, bool]:
         from ._validation import validate_child_recovered

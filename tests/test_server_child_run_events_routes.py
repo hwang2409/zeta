@@ -21,6 +21,7 @@ import pytest
 
 from tests.support.branch_reads import resident_entries
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail
 from tests.support.replay_transport import (
     ReplayClient,
@@ -596,7 +597,7 @@ def _install_receipt(parent: Any, child: Any, route: RecoveredRoute, run_id: str
 
     child.finish_agent_lifecycle("completed", final_result="target done")
     if route.background:
-        parent.append_agent_notification(
+        seed_completion(parent,
             run_id, child_session_path=str(child.session_dir), description="target",
             status="completed", text="target done",
         )
@@ -641,7 +642,7 @@ def _seed_crashed_session(home: Path, route: RecoveredRoute) -> tuple[str, Path]
             _install_receipt(parent, target_store, route, target, call_id)
         elif route.state == "mirrored":
             target_store.finish_agent_lifecycle("completed", final_result="target done")
-            top.append_agent_notification(
+            seed_completion(top,
                 target, child_session_path=str(target_store.session_dir), description="target",
                 status="completed", text="target done", display_only=True,
             )

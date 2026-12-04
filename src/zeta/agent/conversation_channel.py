@@ -541,24 +541,27 @@ class ConversationChannel:
         from .pending_delivery import NotificationInput
 
         owner = self._run_owner(child_instance_id)
+        prompt = f"child {child_instance_id} asks: "
+        reply = (
+            f"\nAnswer with agent_send to {child_instance_id}; start the message "
+            f'with "{reply_prefix(question_id)}".'
+        )
+        base = owner.lifecycle_notice({
+            "origin": "notification",
+            "kind": "child_question",
+            "child_instance_id": child_instance_id,
+            "question_id": question_id,
+            "question": question,
+            "description": "child question",
+            "agent_description": self._owner.description(child_instance_id),
+            "status": "pending",
+            "text": f"{prompt}{question}{reply}",
+            **({"options": list(options)} if options is not None else {}),
+        })
+
         def build(store: ConversationStore) -> NotificationInput:
             parent_id = self._target_for_store(store)
-            data = owner.lifecycle_notice({
-                "origin": "notification",
-                "kind": "child_question",
-                "child_instance_id": child_instance_id,
-                "question_id": question_id,
-                "question": question,
-                "description": "child question",
-                "agent_description": self._owner.description(child_instance_id),
-                "status": "pending",
-                "text": (
-                    f"child {child_instance_id} asks: {question}\n"
-                    f'Answer with agent_send to {child_instance_id}; start the message '
-                    f'with "{reply_prefix(question_id)}".'
-                ),
-                **({"options": list(options)} if options is not None else {}),
-            })
+            data = base.copy()
             if parent_id != self._owner.original_parent_instance_id(child_instance_id):
                 data["routing_note"] = (
                     "direct parent is no longer alive; routed to the next live ancestor"
@@ -581,7 +584,10 @@ class ConversationChannel:
                     return self._live_parent(child_instance_id)[0]
                 else:
                     fact = previous
-                    question, options = fact["question"], fact["options"] or None
+                    base.update(question=fact["question"], text=f"{prompt}{fact['question']}{reply}")
+                    base.pop("options", None)
+                    if fact["options"]:
+                        base["options"] = list(fact["options"])
                 _result, parent_store = await self.produce_to_live_parent(child_instance_id, build)
                 await self._record_question_target(owner, fact, parent_store)
         else:
