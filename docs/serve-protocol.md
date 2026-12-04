@@ -212,8 +212,9 @@ along with `multi_controller` and `session_replay_seq`. The server echoes it
 only when both prerequisites are negotiated. Observer hello replies can echo
 the feature, but omit `session_interaction_join` from `capabilities.requests`;
 an explicit observer invocation returns `-32008` (read-only). Observers cannot
-use any of the interaction methods. A controller that has not negotiated the
-feature gets `-32601` for the join request.
+join as participants; their read methods keep their existing observer rules.
+A controller that has not negotiated the feature gets `-32601` for the join
+request.
 
 Use the existing controller credential and the exact full session ID. No
 per-client authorization or scoped token is added. On a separate admitted
@@ -234,7 +235,8 @@ The result is the usual `session_history_and_subscribe` history, status, and
 replay baseline plus `"interaction":{"session_id":"<exact full id>","role":"participant"}`.
 The join replaces the connection's prior replay selection. While joined, exactly
 `send`, `send_images`, `steer`, `clear_steering`, `abort`, `approve`, `deny`,
-and the approval-mode form of `set_settings` route to the resident session.
+the approval-mode form of `set_settings`, `session_settings`, and `status` route
+to the resident session.
 Each method still requires its usual features and parameters. All controllers
 share one turn and one approval lifecycle.
 Competing deliveries keep the usual busy response. One approval decision wins;
@@ -249,6 +251,13 @@ return `-32602`. When `enforce_approvals` is true, `"ask"` remains available
 and `"allow"` returns `-32602` with `data.code: "approval_mode_enforced"`.
 The same idle-session checks, persistence and response apply as for the owner.
 Explicit tool deny rules still win under `"allow"`.
+
+A joined participant may also call `session_settings` and `status` with the
+joined session's full `session_id`. Both use the owner's authorization and
+return the same result for the same parameters and negotiated features. A
+missing or malformed ID returns `-32602`. An ID other than the joined session,
+or a targeted read after the interaction ends, returns `-32003`
+(`no_active_session`). These reads do not broadcast events.
 
 Lifecycle and all other configuration stay on the resident controller.
 A participant cannot `new_session` or `resume`. An owner cannot park, close, or replace the
@@ -2055,6 +2064,11 @@ Task status is one of `starting`, `running`, `stopping`, `exited`, `failed`, or 
 `background_task_cancel` takes `session_id` and `task_id`. It asks the task registry to stop the task and returns the committed terminal task row as `{"task": row}`. Task lifecycle commits emit `background_task_updated`; todo store commits emit `todo_updated`. Events use the same projections and go only to a controller that negotiated `run_work`. These are live-only events, not replay rows; after reconnect, a replacement controller must call `run_work_list` to recover the current `tasks` and `todo` snapshots.
 
 ### `status`
+
+Controller params: optional `session_id` (the full active session ID), required
+for joined participants. A targeted read without a matching active session
+returns `-32003` (`no_active_session`). The usual sessionless status is still
+available without a target on a controller that is not joined.
 
 Params: optional `include_connection_setup_counts` (boolean). When it is `true`,
 the result includes `connection_setup_counts`, an array of objects with
