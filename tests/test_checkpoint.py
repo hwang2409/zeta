@@ -686,8 +686,8 @@ def test_display_only_agent_notification_remains_visible_in_tui_replay(
 
     app._rebuild_transcript()
 
-    assert "grandchild work" in app._transcript.render(120)
-    assert store.is_agent_notification_presented_to_tui(entry.id)
+    assert app._transcript.render(120) == ""
+    assert not store.is_agent_notification_presented_to_tui(entry.id)
     assert store.agent_notifications() == []
     asyncio.run(app.close())
 

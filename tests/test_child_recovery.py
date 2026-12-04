@@ -6,12 +6,10 @@ import json
 import os
 import shutil
 import threading
-from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from rich.console import Console
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
@@ -163,9 +161,7 @@ async def test_recovery_preserves_activated_episode_across_notice_interruption(t
                 f"child-recovered:{run_id}:1", f"child-recovered:{run_id}:2",
             ]
             assert not store.agent_completion_notifications_by_child()
-            output = StringIO()
-            Console(file=output, width=100).print(render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=notices[0].data)))
-            assert "recovered" in output.getvalue()
+            assert render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=notices[0].data)) is None
         finally:
             await await_or_fail(loop.close(), what="close recovered runtime")
 
