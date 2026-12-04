@@ -94,11 +94,15 @@ _RAW_PUBLICATION = {
 _RAW_DELETION = {
     ("accounts/logout.py", "_remove_directory_files", "unlink"),
     ("accounts/publication.py", "atomic_publish", "unlink"),
+    # Stale unpublished credential temps only; the canonical file is untouched.
+    ("accounts/publication.py", "discard_credential_temps", "unlink"),
     ("accounts/store.py", "_delete_publication_pending", "unlink"),
     ("accounts/store.py", "_unlink_legacy_file", "unlink"),
     ("remote/descriptor.py", "remove", "unlink"),
     ("remote/descriptor.py", "_unlink_if_owned", "unlink"),
     ("subscription_proxy/runtime.py", "_remove_descriptor", "unlink"),
+    # Bounded cleanup of inactive process-status files, not stored session data.
+    ("subscription_proxy/status.py", "_remove", "unlink"),
     # Removes only the unpublished temporary secret.
     ("relay/credential.py", "_publish", "unlink"),
     ("core/checkpoints/workspace.py", "_current_tree_sha", "unlink"),
