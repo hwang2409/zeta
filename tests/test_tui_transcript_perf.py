@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import gc
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import stat
 import sys
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
@@ -1473,14 +1475,12 @@ def test_long_stream_page_up_visits_every_stream_line() -> None:
     assert visible == {f"stream-{index}" for index in range(30)}
 
 
-@pytest.mark.asyncio
-async def test_agent_completion_before_first_refresh_publishes_final_tail(
-    tmp_path: Path,
-) -> None:
+def _finish_agent_with_final_tail(tmp_path: Path) -> TranscriptWidget:
     child = ConversationStore(tmp_path / "agents", session_id="1")
     child.append_message(
         Message(MessageRole.ASSISTANT, [TextContent("final child answer")])
     )
+    child.close()
     transcript = TranscriptWidget()
     call = ToolCall("agent-1", "agent", {"prompt": "inspect", "description": "short"})
     start = StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call)
@@ -1504,8 +1504,103 @@ async def test_agent_completion_before_first_refresh_publishes_final_tail(
         ),
     )
     transcript.finish_tool(call.id, render_module.render_event(end), end)
-    await asyncio.sleep(0.05)
+    return transcript
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["publish", "clear", "close-error"])
+async def test_widget_owns_final_tail_until_source_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str,
+) -> None:
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    gate_ref = None
+    closed = []
+    source = None
+    errors = []
+    previous_handler = loop.get_exception_handler()
+    real_to_thread = asyncio.to_thread
+    close_error = TypeError("test final-tail close failure")
+
+    async def controlled_to_thread(func, /, *args, **kwargs):
+        nonlocal gate_ref, source
+        if getattr(func, "__name__", "") == "refresh" and kwargs.get("recursive"):
+            source = func.__self__
+            gate = loop.create_future()
+            gate_ref = weakref.ref(gate)
+            started.set()
+            def expire() -> None:
+                pending = gate_ref()
+                if pending is not None:
+                    pending.cancel()
+
+            deadline = loop.call_later(10, expire)
+            try:
+                await gate  # test-contract: seam use the weak deadline above so it cannot root the task
+            finally:
+                deadline.cancel()
+            return await real_to_thread(func, *args, **kwargs)
+        result = await real_to_thread(func, *args, **kwargs)
+        if getattr(func, "__name__", "") == "close":
+            closed.append(func.__self__)
+            if outcome == "close-error":
+                raise close_error
+        return result
+
+    monkeypatch.setattr(asyncio, "to_thread", controlled_to_thread)
+    loop.set_exception_handler(lambda _loop, context: errors.append(context))
+    transcript = _finish_agent_with_final_tail(tmp_path)
+    draining = None
+    try:
+        await asyncio.wait_for(started.wait(), 10)
+        gc.collect()
+        assert gate_ref is not None and gate_ref() is not None, (
+            "the live widget lost its suspended final-tail refresh and source close"
+        )
+        assert len(transcript._final_tail_tasks) == 1
+        if outcome == "clear":
+            transcript.clear()
+        revision = transcript._revision
+        drain_started = asyncio.Event()
+
+        async def drain_widget() -> None:
+            drain_started.set()
+            await transcript.drain_final_tails()
+
+        draining = asyncio.create_task(drain_widget())
+        await asyncio.wait_for(drain_started.wait(), 10)
+        assert not draining.done()
+        gate_ref().set_result(None)
+        await asyncio.wait_for(draining, 10)
+        assert not transcript._final_tail_tasks
+        assert len(closed) == 1
+        text = Text.from_ansi(transcript.render(100)).plain
+        assert text.count("final child answer") == (1 if outcome == "publish" else 0)
+        assert transcript._revision == revision + (outcome == "publish")
+        assert [context["exception"] for context in errors] == (
+            [close_error] if outcome == "close-error" else []
+        )
+    finally:
+        gate = gate_ref() if gate_ref is not None else None
+        if gate is not None and not gate.done():
+            gate.set_result(None)
+        try:
+            if draining is not None:
+                await asyncio.wait_for(draining, 10)
+            elif gate is not None:
+                await asyncio.wait_for(transcript.drain_final_tails(), 10)
+        finally:
+            if source is not None and not closed:
+                await real_to_thread(source.close)
+            loop.set_exception_handler(previous_handler)
+
+
+@pytest.mark.asyncio
+async def test_agent_completion_before_first_refresh_publishes_final_tail(
+    tmp_path: Path,
+) -> None:
+    transcript = _finish_agent_with_final_tail(tmp_path)
+    await asyncio.wait_for(transcript.drain_final_tails(), 10)
     assert "final child answer" in Text.from_ansi(transcript.render(100)).plain
     assert "child transcript unavailable" not in Text.from_ansi(
         transcript.render(100)

@@ -1,17 +1,22 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import hashlib
 import inspect
 import json
 import os
+import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from unittest import mock
 
 import pytest
 
+from zeta import storage_format
 from zeta.accounts.store import _read_publication_pending
 from zeta.agent.resume_descriptor import validate_child_resume
 from zeta.attention_forks import read_attention_fork
@@ -68,8 +73,11 @@ from zeta.remote_sync.project_publish import (
 )
 from zeta.storage_format import (
     ACCEPTED_KEY_SETS,
+    StorageFormatError,
+    WriterLease,
     _read_manifest,
     compare_registry_dumps,
+    open_writer,
     reject_unknown_keys,
     validate_retention_arm,
     validate_retention_history,
@@ -79,6 +87,83 @@ from zeta.storage_format import (
     validate_retention_state,
 )
 from zeta.tools._shared.background_output_archive import _BackgroundOutputArchive
+
+
+@pytest.mark.parametrize("race", ["double-close", "retain-vs-close"])
+def test_writer_lease_reference_lifecycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, race: str
+) -> None:
+    barrier = threading.Barrier(2)
+    retain_at_lock = threading.Event()
+    resume_retain = threading.Event()
+    registry_lock = storage_format._REGISTRY_LOCK
+    caller = threading.current_thread()
+    worker = threading.local()
+
+    class ScheduledLock:
+        def __enter__(self) -> None:
+            if threading.current_thread() is not caller and not getattr(worker, "scheduled", False):
+                worker.scheduled = True
+                if race == "double-close":
+                    barrier.wait(timeout=10)
+                else:
+                    retain_at_lock.set()
+                    assert resume_retain.wait(10), "retain was not released"
+            registry_lock.__enter__()
+
+        def __exit__(self, *exc: object) -> None:
+            registry_lock.__exit__(*exc)
+
+    class ScheduledLease(WriterLease):
+        def __setattr__(self, name: str, value: object) -> None:
+            # Lock-entry scheduling alone cannot pause both old closes before either sets the flag.
+            if (
+                name == "_closed"
+                and value is True
+                and threading.current_thread() is not caller
+                and not storage_format._STATE.held
+            ):
+                barrier.wait(timeout=10)
+            super().__setattr__(name, value)
+
+    async def reopen_on_event_loop() -> None:
+        # Reusing a registered writer is allowed here; taking a new file lock is not.
+        with open_writer(tmp_path):
+            pass
+
+    if race == "double-close":
+        monkeypatch.setattr(storage_format, "WriterLease", ScheduledLease)
+    with (
+        open_writer(tmp_path) as lease,
+        monkeypatch.context() as schedule,
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        # test-contract: seam choose which worker reaches the real registry lock first.
+        schedule.setattr(storage_format, "_REGISTRY_LOCK", ScheduledLock())
+        if race == "double-close":
+            with lease.retain():
+                first = pool.submit(lease.close)
+                second = pool.submit(lease.close)
+                first.result(timeout=10)
+                second.result(timeout=10)
+                try:
+                    asyncio.run(reopen_on_event_loop())
+                except StorageFormatError as exc:
+                    pytest.fail(f"double close detached a live lease: {exc}")
+        else:
+            retaining = pool.submit(lease.retain)
+            try:
+                assert retain_at_lock.wait(10), "retain did not reach the registry lock"
+                lease.close()
+            finally:
+                resume_retain.set()
+            with pytest.raises(StorageFormatError, match="lease is closed"):
+                stale = retaining.result(timeout=10)
+                # On the old path the detached descriptor is already invalid.
+                with suppress(ValueError):
+                    stale.close()
+                pytest.fail("retain returned a lease after its entry was detached")
+
 
 Validator = Callable[[dict[str, object]], object]
 

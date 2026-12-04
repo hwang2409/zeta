@@ -985,20 +985,26 @@ class ContextAssembler(ContextMarkerMixin):
             )
         view = eviction_view(records, result)
         pinned_message = None
+        pinned_seq = None
+        pin_projection = None
         if latest_user_item is not None:
-            pinned_message = Message(
-                latest_user_item.message.role,
-                list(latest_user_item.message.content),
-                tool_result=latest_user_item.message.tool_result,
-                metadata={
-                    **latest_user_item.message.metadata,
-                    "source_seq": latest_user_item.entry.seq,
-                },
+            pinned_seq = latest_user_item.message.metadata.get(
+                "source_seq",
+                latest_user_item.pinned_source_seq
+                if latest_user_item.pinned_source_seq is not None
+                else latest_user_item.entry.seq,
+            )
+            pin_metadata = dict(latest_user_item.message.metadata)
+            pin_metadata.pop("source_seq", None)
+            pin_projection = replace(latest_user_item.message, metadata=pin_metadata)
+            pinned_message = replace(
+                pin_projection, metadata={**pin_metadata, "source_seq": pinned_seq}
             )
         view_messages = self._eviction_view_messages(
             view,
-            pinned_message,
+            pin_projection,
             ([] if floor_plan.message is None else [floor_plan.message]),
+            pinned_seq=pinned_seq,
         )
         result_seqs = {
             id(m): int(m.metadata["source_seq"])
@@ -1291,7 +1297,7 @@ class ContextAssembler(ContextMarkerMixin):
         emitted_marker_ids: set[str] = set()
         failed_tool_call_ids: set[str] = set()
         pinned_source_seq = getattr(
-            getattr(self, "store", None), "legacy_pinned_source_seq", None
+            getattr(self, "store", None), "pinned_source_seq", None
         )
         for entry in entries:
             while (
@@ -1305,7 +1311,7 @@ class ContextAssembler(ContextMarkerMixin):
                         active_source_seqs,
                         entries,
                         legacy_pinned_seq=(
-                            pinned_source_seq(marker.id)
+                            pinned_source_seq(marker)
                             if callable(pinned_source_seq)
                             else None
                         ),
@@ -1361,7 +1367,7 @@ class ContextAssembler(ContextMarkerMixin):
                         active_source_seqs,
                         entries,
                         legacy_pinned_seq=(
-                            pinned_source_seq(marker.id)
+                            pinned_source_seq(marker)
                             if callable(pinned_source_seq)
                             else None
                         ),
@@ -1375,23 +1381,19 @@ class ContextAssembler(ContextMarkerMixin):
 
     def _tail_boundary(self, items: Sequence[_ContextItem]) -> int:
         tail_start = max(0, len(items) - self.retained_tail)
-        while tail_start > 0 and self._is_tool_result(items[tail_start]):
-            result = items[tail_start].message.tool_result
-            if result is None:
-                break
-            call_id = result.tool_call_id
-            call_index = self._find_tool_call(items, call_id, tail_start)
-            if call_index is None:
-                break
-            tail_start = call_index
+        while tail_start > 0 and not self._is_valid_tail_boundary(items, tail_start):
+            tail_start = min(
+                (
+                    call_index
+                    for item in items[tail_start:]
+                    if (result := item.message.tool_result) is not None
+                    and (call_index := self._find_tool_call(
+                        items, result.tool_call_id, tail_start
+                    )) is not None
+                ),
+                default=0,
+            )
         return tail_start
-
-    @staticmethod
-    def _is_tool_result(item: _ContextItem) -> bool:
-        return (
-            item.message.role is MessageRole.TOOL_RESULT
-            and item.message.tool_result is not None
-        )
 
     @staticmethod
     def _find_tool_call(

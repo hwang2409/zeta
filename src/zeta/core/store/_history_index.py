@@ -8,7 +8,8 @@ import json
 import os
 import sqlite3
 import threading
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -902,51 +903,56 @@ class HistoryIndex:
                 if connection is not None:
                     connection.close()
 
-    def tui_page(self, request: object, g0: object) -> IndexedHistoryPage:
+    @contextmanager
+    def _tui_read(self, g0: object) -> Iterator[tuple[sqlite3.Connection, dict[str, object]]]:
         with self._lock:
             self._check_open()
-            connection = self._connection(write=False)
             try:
-                page_request = request if isinstance(request, Mapping) else vars(request)
-                stored = history_status.stored_facts(connection)
-                requested = history_status.facts(g0)
-                if stored is None or any(
-                    stored.get(key) != value for key, value in requested.items()
-                ):
-                    raise StaleHistorySnapshot
-                current_total = int(stored.get("tui_groups", 0))
-                total = int(page_request.get("end", current_total))
-                if total < 0 or total > current_total:
-                    raise StaleHistorySnapshot
-                start, stop = self._page_bounds(page_request, total)
-                rows = connection.execute(
-                    "SELECT seq,id,parent_id,lane,type,data FROM entries "
-                    "WHERE tui_group>=? AND tui_group<? ORDER BY tui_group",
-                    (start, stop),
-                ).fetchall()
-                groups = tuple(
-                    (
-                        ConversationEntry(
-                            seq, entry_id, parent_id, lane, entry_type, json.loads(data)
-                        ),
-                    )
-                    for seq, entry_id, parent_id, lane, entry_type, data in rows
+                with closing(self._connection(write=False)) as connection:
+                    stored = history_status.stored_facts(connection)
+                    if stored is None or any(
+                        stored.get(key) != value
+                        for key, value in history_status.facts(g0).items()
+                    ):
+                        raise StaleHistorySnapshot
+                    yield connection, stored
+            except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+                raise HistoryIndexUnavailableError("TUI history index read failed") from exc
+
+    def tui_page(self, request: object, g0: object) -> IndexedHistoryPage:
+        with self._tui_read(g0) as (connection, stored):
+            page_request = request if isinstance(request, Mapping) else vars(request)
+            current_total = int(stored.get("tui_groups", 0))
+            total = int(page_request.get("end", current_total))
+            if total < 0 or total > current_total:
+                raise StaleHistorySnapshot
+            start, stop = self._page_bounds(page_request, total)
+            rows = connection.execute(
+                "SELECT seq,id,parent_id,lane,type,data FROM entries "
+                "WHERE tui_group>=? AND tui_group<? ORDER BY tui_group",
+                (start, stop),
+            ).fetchall()
+            groups = tuple(
+                (
+                    ConversationEntry(
+                        seq, entry_id, parent_id, lane, entry_type, json.loads(data)
+                    ),
                 )
-                endpoint = connection.execute(
-                    "SELECT id FROM entries WHERE tui_group=?", (total - 1,)
-                ).fetchone() if total else None
-                return IndexedHistoryPage(
-                    groups,
-                    start,
-                    total,
-                    {},
-                    endpoint[0] if endpoint else None,
-                    stored.get("repair_generation")
-                    if isinstance(stored.get("repair_generation"), str)
-                    else None,
-                )
-            finally:
-                connection.close()
+                for seq, entry_id, parent_id, lane, entry_type, data in rows
+            )
+            endpoint = connection.execute(
+                "SELECT id FROM entries WHERE tui_group=?", (total - 1,)
+            ).fetchone() if total else None
+            return IndexedHistoryPage(
+                groups,
+                start,
+                total,
+                {},
+                endpoint[0] if endpoint else None,
+                stored.get("repair_generation")
+                if isinstance(stored.get("repair_generation"), str)
+                else None,
+            )
 
     def tui_search(
         self,
@@ -955,91 +961,58 @@ class HistoryIndex:
         g0: object,
         cancel: threading.Event | None = None,
     ) -> tuple[tuple[str, int], ...]:
-        with self._lock:
-            self._check_open()
-            connection = self._connection(write=False)
-            try:
-                stored = history_status.stored_facts(connection)
-                requested = history_status.facts(g0)
-                if stored is None or any(
-                    stored.get(key) != value for key, value in requested.items()
-                ):
-                    raise StaleHistorySnapshot
-                return _row_history.search(connection, query, limit, cancel)
-            finally:
-                connection.close()
+        with self._tui_read(g0) as (connection, _):
+            return _row_history.search(connection, query, limit, cancel)
 
     def user_dependency(
         self, before_seq: int, g0: object
     ) -> ConversationEntry | None:
-        with self._lock:
-            self._check_open()
-            connection = self._connection(write=False)
-            try:
-                stored = history_status.stored_facts(connection)
-                if stored is None or any(
-                    stored.get(key) != value
-                    for key, value in history_status.facts(g0).items()
-                ):
-                    raise StaleHistorySnapshot
-                row = connection.execute(
-                    "SELECT seq,id,parent_id,lane,type,data FROM entries "
-                    "WHERE seq<? AND tui_group IS NOT NULL AND type='message' "
-                    "AND json_extract(data,'$.message.role')='user' "
-                    "AND COALESCE(json_extract(data,"
-                    "'$.message.metadata.\"zeta.origin\"'),'')!='harness_nudge' "
-                    "ORDER BY seq DESC LIMIT 1",
-                    (before_seq,),
-                ).fetchone()
-                if row is None:
-                    return None
-                seq, entry_id, parent_id, lane, entry_type, data = row
-                return ConversationEntry(
-                    seq, entry_id, parent_id, lane, entry_type, json.loads(data)
-                )
-            finally:
-                connection.close()
+        with self._tui_read(g0) as (connection, _):
+            row = connection.execute(
+                "SELECT seq,id,parent_id,lane,type,data FROM entries "
+                "WHERE seq<? AND tui_group IS NOT NULL AND type='message' "
+                "AND json_extract(data,'$.message.role')='user' "
+                "AND COALESCE(json_extract(data,"
+                "'$.message.metadata.\"zeta.origin\"'),'')!='harness_nudge' "
+                "ORDER BY seq DESC LIMIT 1",
+                (before_seq,),
+            ).fetchone()
+            if row is None:
+                return None
+            seq, entry_id, parent_id, lane, entry_type, data = row
+            return ConversationEntry(
+                seq, entry_id, parent_id, lane, entry_type, json.loads(data)
+            )
 
     def tool_call_dependency(
         self, call_id: str, before_seq: int, g0: object
     ) -> ConversationEntry | None:
-        with self._lock:
-            self._check_open()
-            connection = self._connection(write=False)
-            try:
-                stored = history_status.stored_facts(connection)
-                if stored is None or any(
-                    stored.get(key) != value
-                    for key, value in history_status.facts(g0).items()
-                ):
-                    raise StaleHistorySnapshot
-                row = connection.execute(
-                    "SELECT e.seq,e.id,e.parent_id,e.lane,t.call_data "
-                    "FROM message_tool_calls t JOIN entries e ON e.seq=t.entry_seq "
-                    "WHERE t.call_id=? AND t.entry_seq<? AND e.history_group IS NOT NULL "
-                    "ORDER BY t.entry_seq DESC,t.tool_ordinal DESC LIMIT 1",
-                    (call_id, before_seq),
-                ).fetchone()
-                if row is None:
-                    return None
-                seq, entry_id, parent_id, lane, call_data = row
-                return ConversationEntry(
-                    seq,
-                    entry_id,
-                    parent_id,
-                    lane,
-                    "message",
-                    {
-                        "message": {
-                            "role": "assistant",
-                            "content": [
-                                {"type": "tool_use", "tool_call": json.loads(call_data)}
-                            ],
-                        }
-                    },
-                )
-            finally:
-                connection.close()
+        with self._tui_read(g0) as (connection, _):
+            row = connection.execute(
+                "SELECT e.seq,e.id,e.parent_id,e.lane,t.call_data "
+                "FROM message_tool_calls t JOIN entries e ON e.seq=t.entry_seq "
+                "WHERE t.call_id=? AND t.entry_seq<? AND e.history_group IS NOT NULL "
+                "ORDER BY t.entry_seq DESC,t.tool_ordinal DESC LIMIT 1",
+                (call_id, before_seq),
+            ).fetchone()
+            if row is None:
+                return None
+            seq, entry_id, parent_id, lane, call_data = row
+            return ConversationEntry(
+                seq,
+                entry_id,
+                parent_id,
+                lane,
+                "message",
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "tool_use", "tool_call": json.loads(call_data)}
+                        ],
+                    }
+                },
+            )
 
     def _approval_query(
         self,

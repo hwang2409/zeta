@@ -12,6 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from ..core.process_env import subprocess_env
+from ..runtime.cleanup import CloseOnce
 
 MAX_QUEUE = 256
 
@@ -48,10 +49,12 @@ class RemoteTransport:
         from .discovery import validate_host
         validate_host(host)
         self.host, self.ssh, self.port = host, ssh, port
-        self._input: queue.Queue[bytes | None] = queue.Queue(maxsize=max_queue)
-        self._stop = threading.Event()
+        self._input: queue.Queue[bytes] = queue.Queue(maxsize=max_queue)
+        self._wake_lock = threading.Lock()
+        self._wakes: tuple[asyncio.AbstractEventLoop, asyncio.Event, asyncio.Event] | None = None
+        self._stop_requested = False
         self._thread: threading.Thread | None = None
-        self._process: asyncio.subprocess.Process | None = None
+        self._close: CloseOnce | None = None
         self._callback = callback
 
     def start(self, command: str) -> None:
@@ -62,25 +65,52 @@ class RemoteTransport:
 
     def send(self, data: bytes) -> None:
         self._input.put_nowait(data)
+        with self._wake_lock:
+            if self._wakes is not None:
+                loop, input_ready, _ = self._wakes
+                loop.call_soon_threadsafe(input_ready.set)
 
     async def close_async(self) -> None:
         self._callback = None
-        self._stop.set()
-        with contextlib.suppress(Exception):
-            self._input.put_nowait(None)
-        if self._thread is not None:
-            await asyncio.to_thread(self._thread.join, 5)
+        with self._wake_lock:
+            self._stop_requested = True
+            if self._wakes is not None:
+                loop, _, stop = self._wakes
+                loop.call_soon_threadsafe(stop.set)
+        if self._thread is None:
+            return
+        if self._close is None:
+            loop = asyncio.get_running_loop()
+            self._close = CloseOnce(
+                asyncio.to_thread(self._thread.join),
+                lambda error: loop.call_exception_handler({
+                    "message": "remote transport join failed", "exception": error,
+                }),
+            )
+        await self._close.wait(finish_before_cancel=True)
 
     def _publish(self, item: TransportItem) -> None:
-        if self._callback is not None:
-            self._callback(item)
-        else:
-            return
+        if (callback := self._callback) is not None:
+            callback(item)
 
     def _run(self, command: str) -> None:
-        asyncio.run(self._main(command))
+        status = asyncio.run(self._main(command))
+        self._publish(TransportItem("exit", str(status).encode()))
 
-    async def _main(self, command: str) -> None:
+    async def _main(self, command: str) -> int:
+        loop = asyncio.get_running_loop()
+        input_ready, stop = asyncio.Event(), asyncio.Event()
+        with self._wake_lock:
+            if self._stop_requested:
+                return 255
+            self._wakes = loop, input_ready, stop
+        try:
+            return await self._run_ssh(command, input_ready, stop)
+        finally:
+            with self._wake_lock:
+                self._wakes = None
+
+    async def _run_ssh(self, command: str, input_ready: asyncio.Event, stop: asyncio.Event) -> int:
         try:
             # BatchMode: never prompt inside the TUI; ConnectTimeout: a sleeping host fails fast.
             process = await asyncio.create_subprocess_exec(
@@ -88,46 +118,54 @@ class RemoteTransport:
                 *(["-p", str(self.port)] if self.port else []), "--", self.host, command,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                env=await asyncio.to_thread(subprocess_env),
+                env=subprocess_env(),
                 start_new_session=True,
             )
         except OSError as exc:
             self._publish(TransportItem("stderr", str(exc).encode()))
-            self._publish(TransportItem("exit", b"255"))
-            return
-        self._process = process
+            return 255
+        stdin, stdout, stderr = process.stdin, process.stdout, process.stderr
+        assert stdin is not None and stdout is not None and stderr is not None
 
         async def read(name: str, stream: asyncio.StreamReader) -> None:
-            while not self._stop.is_set():
-                chunk = await stream.read(65536)
-                if not chunk:
-                    return
+            while chunk := await stream.read(65536):
                 self._publish(TransportItem(name, chunk))
 
         async def write() -> None:
-            while not self._stop.is_set():
-                data = await asyncio.to_thread(self._input.get)
-                if data is None:
-                    return
-                if process.stdin is not None:
-                    process.stdin.write(data)
-                    await process.stdin.drain()
+            while not stop.is_set():
+                try:
+                    data = self._input.get_nowait()
+                except queue.Empty:
+                    await input_ready.wait()
+                    input_ready.clear()
+                else:
+                    stdin.write(data)
+                    await stdin.drain()
 
-        readers = [asyncio.create_task(read("stdout", process.stdout)),
-                   asyncio.create_task(read("stderr", process.stderr)),
-                   asyncio.create_task(write())]
+        readers = [asyncio.create_task(read("stdout", stdout)), asyncio.create_task(read("stderr", stderr))]
+        writer = asyncio.create_task(write())
         waiter = asyncio.create_task(process.wait())
-        stop_waiter = asyncio.create_task(asyncio.to_thread(self._stop.wait))
-        done, _ = await asyncio.wait({waiter, *readers, stop_waiter}, return_when=asyncio.FIRST_COMPLETED)
-        if process.returncode is None and (self._stop.is_set() or any(task in done for task in readers)):
-            # darwin answers EPERM when ssh already exited but is not reaped yet; wait() below reaps it.
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(process.pid, signal.SIGTERM)
-        await process.wait()
-        stop_waiter.cancel()
-        # process.wait() can return before the pipes close; let the readers drain briefly.
-        await asyncio.wait(readers[:2], timeout=1)
-        for task in readers:
-            task.cancel()
-        await asyncio.gather(*readers, return_exceptions=True)
-        self._publish(TransportItem("exit", str(process.returncode).encode()))
+        stop_waiter = asyncio.create_task(stop.wait())
+        tasks = [*readers, writer, waiter, stop_waiter]
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            writer.cancel()
+            stop_waiter.cancel()
+            try:
+                if process.returncode is None:
+                    # Darwin can answer EPERM for an exited group before the child watcher reaps it.
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(process.pid, signal.SIGTERM)
+                    done, _ = await asyncio.wait((waiter,), timeout=1)
+                    if not done:
+                        with contextlib.suppress(ProcessLookupError, PermissionError):
+                            os.killpg(process.pid, signal.SIGKILL)
+                await asyncio.wait(readers, timeout=1)
+            finally:
+                # An inherited pipe can outlive SSH and keep the process waiter pending.
+                process._transport.close()
+                for task in readers:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+        return waiter.result()

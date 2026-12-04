@@ -189,6 +189,63 @@ async def test_reopened_legacy_marker_matches_delivered_user_source(tmp_path: Pa
         reopened.close()
 
 
+@pytest.mark.asyncio
+async def test_reopened_eviction_repairs_marker_seq_pin(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    try:
+        before = store.append_message(text(MessageRole.ASSISTANT, "before"))
+        request = text(MessageRole.USER, "request")
+        original = store.append_message(request)
+        after = store.append_message(text(MessageRole.ASSISTANT, "after"))
+        view = [{"seq": row.seq, "message": row.data["message"]} for row in (before, after)]
+        pin = Message(request.role, request.content, metadata={**request.metadata, "source_seq": original.seq})
+        first = store.append_compaction_marker(
+            "summary", before.seq, after.seq, kind="evict", view=view, pinned_message=pin,
+        )
+        later = store.append_message(text(MessageRole.ASSISTANT, "later"))
+        wrong_pin = Message(request.role, request.content, metadata={**request.metadata, "source_seq": first.seq})
+        store.append_compaction_marker(
+            "summary", before.seq, later.seq, kind="evict", replaces=[first.id],
+            pinned_message=wrong_pin,
+            view=[*view, {"seq": later.seq, "message": later.data["message"]}],
+        )
+    finally:
+        store.close()
+
+    reopened = ConversationStore(tmp_path, session_id=store.session_id, _must_exist=True)
+    try:
+        context = await ContextAssembler(reopened, token_budget=100_000).assemble_context()
+        assert [message.content[0].text for message in context.messages] == [
+            "before", "request", "after", "later",
+        ]
+    finally:
+        reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_repeated_eviction_keeps_original_pin_seq(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    try:
+        store.append_message(text(MessageRole.USER, "old request"))
+        for message in tool_pair("read", "old-read", "old output\n" * 3000):
+            store.append_message(message)
+        original = store.append_message(text(MessageRole.USER, "latest request"))
+        assembler = ContextAssembler(store, token_budget=1000, retained_tail=8)
+        for cycle in range(2):
+            for message in tool_pair("read", f"read-{cycle}", "output\n" * 3000):
+                store.append_message(message)
+            store.append_message(text(MessageRole.ASSISTANT, "done"))
+            context = await assembler.assemble_context(force=True, bypass_eviction_hysteresis=True)
+            assert context.compacted
+        markers = [entry for entry in branch_entries(store) if entry.type == "compaction"]
+        assert len(markers) == 2
+        assert all(marker.data["kind"] == "evict" for marker in markers)
+        assert markers[0].data["pinned_message"]["metadata"]["source_seq"] == original.seq
+        assert markers[1].data["pinned_message"]["metadata"]["source_seq"] == original.seq
+    finally:
+        store.close()
+
+
 def test_view_seq_is_authoritative_over_metadata_source_seq() -> None:
     message = Message(
         MessageRole.ASSISTANT,
