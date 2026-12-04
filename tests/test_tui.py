@@ -5842,7 +5842,7 @@ def test_child_idle_card_names_a_note_as_note(
 
 
 @pytest.mark.asyncio
-async def test_held_input_notice_renders_on_root_transcript(tmp_path: Path) -> None:
+async def test_held_input_notice_suppressed_from_root_transcript(tmp_path: Path) -> None:
     output = StringIO()
     app = _test_tui_app(ConversationStore(tmp_path / "root"), output)
     child_store = ConversationStore(tmp_path / "child")
@@ -10370,7 +10370,7 @@ def _test_tui_app(store: ConversationStore, output: StringIO) -> TUIApp:
     ],
     ids=["completed", "retry-cap", "failed", "canceled", "restart", "active"],
 )
-async def test_provider_suspension_notice_tracks_lifecycle(
+async def test_provider_suspension_notice_suppressed_across_lifecycle(
     tmp_path: Path, states: tuple[tuple[str, str], ...]
 ) -> None:
     from zeta.core.agent_progress import post_child_progress, publish_child_ended

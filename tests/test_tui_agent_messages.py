@@ -1184,3 +1184,25 @@ def test_non_waking_subagent_notifications_suppress_scrollback_cards(
         lambda: _markers(),
     )
     assert presenter.render_event(event) is None
+
+
+def test_background_macro_completion_not_suppressed_even_when_display_only() -> None:
+    event = StreamEvent(
+        StreamEventType.AGENT_NOTIFICATION,
+        data={
+            "kind": "agent_completion",
+            "background_owner": "background_macro",
+            "description": "macro job",
+            "status": "completed",
+            "display_only": True,
+        },
+    )
+    assert render_event(event) is not None
+    presenter = TranscriptPresenter(
+        TranscriptWidget(),
+        Console(file=StringIO(), width=100, color_system=None),
+        lambda: True,
+        lambda _renderable, _event=None: None,
+        lambda: _markers(),
+    )
+    assert presenter.render_event(event) is not None
