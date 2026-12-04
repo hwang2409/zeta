@@ -143,7 +143,8 @@ def _active(directory: int, pid: int, nonce: str) -> bool:
             if os.read(fd, 128) != wanted:
                 return False
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # Shared probes cannot be mistaken for the exclusive owner lease.
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except OSError as exc:
                 if exc.errno not in {errno.EAGAIN, errno.EWOULDBLOCK}:
                     raise
@@ -228,7 +229,7 @@ def _remove(root: int, name: str, pid: int, nonce: str, end: int) -> None:
             if live is not None and not data.endswith(b" " + nonce.encode("ascii") + b"\n"):
                 return
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except OSError as exc:
                 if exc.errno in {errno.EAGAIN, errno.EWOULDBLOCK}:
                     return

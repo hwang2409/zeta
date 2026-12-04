@@ -357,3 +357,81 @@ def test_child_reaps_fake_probe_and_main_processes(tmp_path, monkeypatch, output
             owner.settle()
         os.close(tty)
         os.close(peer)
+
+
+def test_status_lease_clears_with_daemon_blocked_after_rename(tmp_path, monkeypatch):
+    import os
+    import stat
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from types import SimpleNamespace
+
+    from zeta.subscription_proxy import status
+
+    tmp_path.chmod(0o700)
+    owner = status.CodexProcessStatusOwner(tmp_path)
+    tick = 100 * status.NS
+    monkeypatch.setattr(status, "time", SimpleNamespace(monotonic_ns=lambda: tick))
+    arrived, release, completed = Event(), Event(), Event()
+    sweep_entered, sweep_release, sweep_done = Event(), Event(), Event()
+    folder, = (tmp_path / "run" / "subscription-proxy-status").iterdir()
+    inode = folder.stat().st_ino
+    fsync = os.fsync
+    names, remove = status._names, status._remove
+    publish = owner._publish
+
+    def stall(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            arrived.set()
+            assert release.wait(5)
+        fsync(fd)
+
+    def observe(*args):
+        try:
+            publish(*args)
+        finally:
+            completed.set()
+
+    def pause_sweep(fd, limit):
+        if os.fstat(fd).st_ino == inode:
+            sweep_entered.set()
+            assert sweep_release.wait(5)
+        return names(fd, limit)
+
+    def observe_sweep(*args):
+        try:
+            remove(*args)
+        finally:
+            sweep_done.set()
+
+    # test-contract: seam hold the real cleanup probe while two readers check the lease.
+    monkeypatch.setattr(status, "_names", pause_sweep)
+    # test-contract: seam join the paused cleanup only in test teardown.
+    monkeypatch.setattr(status, "_remove", observe_sweep)
+    # test-contract: seam block only the real status directory fsync after atomic rename.
+    monkeypatch.setattr(status.os, "fsync", stall)
+    # test-contract: seam join the deliberately blocked worker only in test teardown.
+    monkeypatch.setattr(owner, "_publish", observe)
+
+    async def begin():
+        return owner.prepare_saving(visible_after_ns=tick + status.NS, deadline_ns=tick + 2 * status.NS)
+
+    try:
+        receipt = asyncio.run(begin())
+        assert arrived.wait(5)
+        assert owner.snapshot_receipt(receipt) == "pending"
+        tick += status.NS
+        owner.deactivate()
+        assert not completed.is_set()
+        assert sweep_entered.wait(5)
+        with ThreadPoolExecutor(max_workers=2) as readers:
+            reads = [readers.submit(status.read_process_status, tmp_path) for _ in range(2)]
+            assert [lookup.result(timeout=5) for lookup in reads] == [None, None]
+    finally:
+        release.set()
+        sweep_release.set()
+        owner.deactivate()
+        assert completed.wait(5)
+        assert sweep_done.wait(5)
+    assert owner.snapshot_receipt(receipt) == "failed"
+    assert status.read_process_status(tmp_path) is None
