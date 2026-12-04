@@ -424,3 +424,13 @@ async def cleanup_transport[ErrorT: RuntimeError](
     if isinstance(primary_exception, asyncio.CancelledError):
         raise primary_exception
     return primary_exception
+
+
+class CodexResponsesTransport:
+    """Build the one raw Responses exchange shared by Codex callers."""
+
+    @staticmethod
+    def stream(client: httpx.AsyncClient, url: str, headers: Mapping[str, str], session_id: str, payload: bytes):
+        return client.stream(
+            "POST", url, headers={**headers, "session-id": session_id}, content=payload, follow_redirects=False,
+        )

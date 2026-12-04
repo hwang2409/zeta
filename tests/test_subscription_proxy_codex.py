@@ -1,0 +1,136 @@
+"""Fake-only tests for the explicit Codex inbound route and child admission."""
+
+import asyncio
+import base64
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+
+from tests.support.credentials import named_account_credentials
+from tests.support.owned import await_or_fail
+from zeta.codex import JWT_AUTH_CLAIM
+from zeta.oauth import OAuthTokens
+from zeta.subscription_proxy.codex_command import run_codex
+from zeta.subscription_proxy.runtime import ProxyRuntime
+
+_BODY = (Path(__file__).parent / "fixtures/subscription_proxy/codex-ordinary-fixture.json").read_bytes()
+_SSE = b'data: {"type":"response.created"}\n\ndata: {"type":"response.completed"}\n\ndata: [DONE]\n\n'
+
+
+def _token(name):
+    claims = base64.urlsafe_b64encode(json.dumps({JWT_AUTH_CLAIM: {"chatgpt_account_id": name}}).encode())
+    return f"fake.{claims.decode().rstrip('=')}.fake"
+
+
+async def _send(port, bearer, body, *, line=b"POST /v1/responses HTTP/1.1"):
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        headers = f"Host: 127.0.0.1:{port}\r\nAuthorization: Bearer {bearer}\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
+        writer.write(line + b"\r\n" + headers.encode() + body)
+        await writer.drain()
+        return await await_or_fail(reader.read(), what="fake proxy exchange")
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+class _Cleanup:
+    def settle(self):
+        pass
+
+    def cleanup(self):
+        pass
+
+    def deactivate(self):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_codex_raw_wire_is_bound_before_auth_and_never_forwards_inbound_headers(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZETA_ACCOUNT_HOME", str(tmp_path))
+    creds = named_account_credentials(tmp_path, "codex", "fixture")
+    creds.save(OAuthTokens(_token("fixture-id"), "synthetic-refresh", 4_000_000_000))
+    named_account_credentials(tmp_path, "codex", "other").save(OAuthTokens(_token("other-id"), "other-refresh", 4_000_000_000))
+    seen = []
+
+    def upstream(request):
+        seen.append(request)
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=_SSE)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        runtime = ProxyRuntime(tmp_path, _codex_account=creds.account, _codex_client=client)
+        try:
+            port, bearer = await runtime.bind_codex()
+            await runtime.admit_codex()
+            assert not list(tmp_path.glob("run/subscription-proxy.*.json"))
+            assert b'"code":"local_auth"' in await _send(port, "wrong-fake-bearer", _BODY)
+            assert b'"code":"invalid_request"' in await _send(port, bearer, _BODY.replace(b"codex:fixture/", b"codex:other/"))
+            assert b'"code":"invalid_request"' in await _send(port, bearer, _BODY, line=b"POST /v1/responses?x=1 HTTP/1.1")
+            assert seen == []
+            response = await _send(port, bearer, _BODY)
+            assert response == b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n" + _SSE
+            request, = seen
+            assert str(request.url) == "https://chatgpt.com/backend-api/codex/responses"
+            assert request.headers["authorization"] == f"Bearer {_token('fixture-id')}"
+            assert request.headers["chatgpt-account-id"] == "fixture-id"
+            assert bearer.encode() not in request.content
+            assert request.content == _BODY.replace(b'"codex:fixture/gpt-5.6-luna"', b'"gpt-5.6-luna"', 1)
+        finally:
+            cleanup = _Cleanup()
+            await runtime.close_codex(cleanup, cleanup, cleanup)
+
+
+@pytest.mark.asyncio
+async def test_windows_refuses_before_executable_account_or_child(monkeypatch, capsys):
+    def forbidden(*args):
+        pytest.fail("Windows refusal must happen before this seam")
+
+    # test-contract: seam check that unsupported platforms never open the configured home.
+    monkeypatch.setattr("zeta.subscription_proxy.codex_command.env_home", forbidden)
+    assert await run_codex(["--account", "codex:fixture", "--"], _platform=lambda: "win32", _child=forbidden) == 2
+    assert capsys.readouterr().err == "codex_platform_unsupported\n"
+
+
+@pytest.mark.parametrize(("platform", "magic"), [("darwin", b"\xcf\xfa\xed\xfe"), ("linux", b"\x7fELF")])
+def test_option_d_checks_native_format_and_full_digest(platform, magic, tmp_path, monkeypatch):
+    import hashlib
+
+    from zeta.config.settings import CodexProxyConfig
+    from zeta.subscription_proxy import codex_child
+
+    executable = tmp_path.resolve() / "fake-codex"
+    data = magic + b"synthetic binary; must never execute"
+    executable.write_bytes(data)
+    executable.chmod(0o700)
+    # test-contract: seam pytest temp ancestors may be group-writable; retain real leaf checks.
+    monkeypatch.setattr(codex_child, "_trusted", lambda info: info.st_uid in {0, codex_child.os.geteuid()})
+    config = CodexProxyConfig(str(executable), hashlib.sha256(data).hexdigest(), "0.172.0")
+    codex_child.admit_executable(config, platform)
+    executable.write_bytes(data + b"changed")
+    with pytest.raises(codex_child.CodexStartupError) as refused:
+        codex_child.admit_executable(config, platform)
+    assert refused.value.code == "codex_executable_mismatch"
+    executable.unlink()
+    executable.symlink_to(tmp_path)
+    with pytest.raises(codex_child.CodexStartupError) as refused:
+        codex_child.admit_executable(config, platform)
+    assert refused.value.code == "codex_executable_untrusted"
+
+
+def test_child_environment_is_identical_and_scrubbed(monkeypatch, tmp_path):
+    from zeta.subscription_proxy.codex_child import child_environment, parse_arguments
+
+    monkeypatch.setenv("HOME", "/synthetic-parent-home")
+    monkeypatch.setenv("CODEX_HOME", "/synthetic-parent-codex-home")
+    monkeypatch.setenv("HTTPS_PROXY", "http://invalid.test")
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-key")
+    monkeypatch.setenv("LD_PRELOAD", "synthetic-library")
+    env = child_environment(tmp_path)
+    assert env["HOME"] == env["CODEX_HOME"] == str(tmp_path)
+    assert {"HTTPS_PROXY", "OPENAI_API_KEY", "LD_PRELOAD"}.isdisjoint(env)
+    args = parse_arguments(["--no-alt-screen", "-C", "synthetic-directory", "--", "resume"])
+    assert args.argv("/synthetic/fake-codex", tmp_path) == [
+        "/synthetic/fake-codex", "--strict-config", "--no-daemon", "--cd", str(tmp_path), "--no-alt-screen", "--", "resume",
+    ]
