@@ -784,11 +784,14 @@ class AgentTranscriptControl(UIControl):
         self._invalidate = None
         self.on_history_edge = None
         source, self._source = self._source, None
-        if source is not None:
-            if inspect.iscoroutinefunction(source.close):
-                await source.close()
-            else:
-                await asyncio.to_thread(source.close)
+        try:
+            if source is not None:
+                if inspect.iscoroutinefunction(source.close):
+                    await source.close()
+                else:
+                    await asyncio.to_thread(source.close)
+        finally:
+            await self.transcript.drain_final_tails()
 
     def scroll(self, amount: int) -> None:
         self.cancel_finder_return()
