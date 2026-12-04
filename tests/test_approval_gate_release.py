@@ -461,10 +461,18 @@ async def test_a_cancelled_record_builder_ends_its_record(
         await asyncio.sleep(0)
         if reserve == "terminate":
             # the turn abort's settlement drain cancels the held recovered abort
+            drain = approvals.wait_for_approval_settlement
+            # test-contract: seam shorten the terminate drain timeout for the held builder.
+            monkeypatch.setattr(
+                approvals,
+                "wait_for_approval_settlement",
+                lambda timeout=0.01: drain(min(timeout, 0.01)),
+            )
             await await_or_fail(
                 approvals.transition(Terminate(False, True, "turn_canceled")),
                 what="terminate",
             )
+            monkeypatch.setattr(approvals, "wait_for_approval_settlement", drain)
         elif builder == "recovered_abort":
             await approvals.wait_for_approval_settlement(0.01)
         else:

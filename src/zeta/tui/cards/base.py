@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rich import box
-from rich.columns import Columns
 from rich.console import Group, RenderableType
 from rich.panel import Panel
-from rich.syntax import Syntax
 from rich.text import Text
 
-from ...protocol.types import StreamEvent, ToolCall, ToolResult, flatten_tool_content
 from .. import theme
 from .shared import BoundedToolOutput, scan_tool_output
+
+if TYPE_CHECKING:
+    from rich.syntax import Syntax
+
+    from ...protocol.types import StreamEvent, ToolCall, ToolResult
 
 MAX_TOOL_LINES = 15
 OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)")
@@ -59,6 +61,8 @@ def command(arguments: dict[str, Any]) -> str | None:
 
 
 def shell_syntax(value: str) -> Syntax:
+    from rich.syntax import Syntax
+
     return Syntax(
         value,
         "bash",
@@ -79,6 +83,8 @@ def tool_content(event: StreamEvent) -> str:
         if result.structured_content:
             return json.dumps(result.structured_content, sort_keys=True, separators=(",", ":"))
         return ""
+    from ...protocol.types import flatten_tool_content
+
     tool_name = event.tool_call.name if event.tool_call is not None else "tool"
     return flatten_tool_content(blocks, detailed_images=True, tool_name=tool_name)
 
@@ -141,6 +147,8 @@ def safe_text(value: str, *, style: str, wrap: bool = False) -> Text:
 def tool_header(call: ToolCall) -> RenderableType:
     value = command(call.arguments)
     if value is not None:
+        from rich.columns import Columns
+
         return Columns(
             [Text.assemble((call.name, theme.COMMAND)), shell_syntax(value)],
             padding=(0, 1),
@@ -293,11 +301,15 @@ def tool_card(
     running: bool = False,
     scan: BoundedToolOutput | None = None,
 ) -> Panel:
-    call = event.tool_call or ToolCall(
-        event.tool_result.tool_call_id if event.tool_result is not None else "unknown",
-        "tool",
-        {},
-    )
+    call = event.tool_call
+    if call is None:
+        from ...protocol.types import ToolCall
+
+        call = ToolCall(
+            event.tool_result.tool_call_id if event.tool_result is not None else "unknown",
+            "tool",
+            {},
+        )
     marker: Text | None = None
     if running:
         body: RenderableType | None = Text("running…", style=theme.DIM)
@@ -357,6 +369,8 @@ def header_with_status(header: RenderableType, marker: Text) -> RenderableType:
 
     if isinstance(header, Text):
         return Text.assemble(header, " ", marker)
+    from rich.columns import Columns
+
     return Columns([header, marker], padding=(0, 1), expand=False)
 
 

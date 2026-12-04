@@ -10,7 +10,6 @@ from typing import Any, Literal
 from rich.cells import cell_len
 from rich.console import Group, RenderableType
 from rich.panel import Panel
-from rich.syntax import Syntax
 from rich.text import Text
 
 from ..memory.safety import redact_secrets
@@ -216,6 +215,8 @@ def render_error_card(event: StreamEvent) -> Panel:
         content.append(Text(f"account: {event.auth_account['label']}", style=theme.BODY))
         content.append(Text("reason: Account sign-in required.", style=theme.BODY))
     if is_json_payload:
+        from rich.syntax import Syntax
+
         content.extend(
             (
                 Text("payload · json", style=theme.DIM),

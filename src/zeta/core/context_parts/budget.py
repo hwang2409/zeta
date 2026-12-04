@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from ...context_calibration import ContextCalibration
+from ...protocol import _fast_json
 from ...protocol.types import Message, MessageRole, TextContent
 from ..store._rows import ContextCalibrationRecord
 
@@ -65,10 +65,8 @@ class ContextRequestBudget:
             MessageRole.SYSTEM,
             [
                 TextContent(
-                    json.dumps(
+                    _fast_json.dumps_str(
                         {"tools": list(tool_schemas)},
-                        ensure_ascii=False,
-                        separators=(",", ":"),
                         sort_keys=True,
                     )
                 )

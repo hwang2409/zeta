@@ -68,9 +68,21 @@ _LOAD_BEARING = re.compile(
     r"(^\s*#{1,6}\s)|\b(must|never|required|normative|deprecated|todo|incident|contract|guarantee|authoritative|first-seen|root cause)\b|do not",
     re.IGNORECASE,
 )
-_LOAD_BEARING_MULTILINE = re.compile(
-    _LOAD_BEARING.pattern,
-    re.IGNORECASE | re.MULTILINE,
+_LOAD_BEARING_HEADER = re.compile(r"^\s*#{1,6}\s", re.MULTILINE)
+_LOAD_BEARING_KEYWORDS = (
+    "must",
+    "never",
+    "required",
+    "normative",
+    "deprecated",
+    "todo",
+    "incident",
+    "contract",
+    "guarantee",
+    "authoritative",
+    "first-seen",
+    "root cause",
+    "do not",
 )
 _ERROR_LINE = re.compile(r"error|fatal|failed", re.IGNORECASE)
 _BG_TASK_STARTED = re.compile(r"\bstarted background task ([^\s()]+)")
@@ -170,15 +182,19 @@ def _evict_deterministic(
 
     token_counter = cached_token_counter
     messages = [message for _, message in records]
-    before = fixed_tokens + sum(token_counter(message) for message in messages)
+    message_tokens = [token_counter(message) for message in messages]
+    before = fixed_tokens + sum(message_tokens)
+    records_mutated = False
     changed: set[int] = set()
     eligibility = _eviction_eligibility(records, unconsumed_source_seqs)
     if source_messages is not None:
         records, regenerated = _evict_persisted_records(
             records, source_messages, token_counter, eligibility
         )
-        messages = [message for _, message in records]
-        changed.update(regenerated)
+        if regenerated:
+            messages = [message for _, message in records]
+            changed.update(regenerated)
+            records_mutated = True
     from .range_receipts import range_receipt_candidate
 
     range_candidate = range_receipt_candidate(
@@ -194,10 +210,12 @@ def _evict_deterministic(
         messages = [message for _, message in records]
         changed.update(range_candidate.coalesced_source_seqs)
         eligibility = _eviction_eligibility(records, unconsumed_source_seqs)
+        records_mutated = True
 
     calls = _tool_calls(messages)
     call_indexes = _call_indexes(messages)
-    message_tokens = [token_counter(message) for message in messages]
+    if records_mutated:
+        message_tokens = [token_counter(message) for message in messages]
     running_total = fixed_tokens + sum(message_tokens)
 
     def replace_many(replacements: Sequence[tuple[int, Message]]) -> bool:
@@ -206,9 +224,10 @@ def _evict_deterministic(
         candidates = [replacement for _, replacement in replacements]
         replacement_tokens = [token_counter(message) for message in candidates]
         original_tokens = sum(message_tokens[index] for index in indexes)
-        if not _strictly_smaller(original_tokens, sum(replacement_tokens)):
+        replacement_total = sum(replacement_tokens)
+        if not _strictly_smaller(original_tokens, replacement_total):
             return False
-        running_total += sum(replacement_tokens) - original_tokens
+        running_total += replacement_total - original_tokens
         for index, replacement, replacement_count in zip(
             indexes, candidates, replacement_tokens, strict=True
         ):
@@ -218,7 +237,16 @@ def _evict_deterministic(
         return True
 
     def replace(index: int, replacement: Message) -> bool:
-        return replace_many(((index, replacement),))
+        nonlocal running_total
+        replacement_count = token_counter(replacement)
+        original_count = message_tokens[index]
+        if not _strictly_smaller(original_count, replacement_count):
+            return False
+        running_total += replacement_count - original_count
+        message_tokens[index] = replacement_count
+        messages[index] = replacement
+        changed.add(records[index][0])
+        return True
 
     def target_reached() -> bool:
         return running_total <= target_tokens
@@ -263,8 +291,18 @@ def _evict_deterministic(
             ):
                 continue
             path = _read_path(call)
-            count = read_counts.get((path, _content_digest(result.content)), 1)
-            replace(index, _digest_result(message, call, seq, read_count=count))
+            content_digest = _content_digest(result.content)
+            count = read_counts.get((path, content_digest), 1) if read_counts else 1
+            replace(
+                index,
+                _digest_result(
+                    message,
+                    call,
+                    seq,
+                    read_count=count,
+                    content_digest=content_digest,
+                ),
+            )
             if target_reached():
                 return finish(True)
         return None
@@ -807,7 +845,12 @@ def _collapse_repeated_reads(
 
 
 def _digest_result(
-    message: Message, call: ToolCall, seq: int, *, read_count: int
+    message: Message,
+    call: ToolCall,
+    seq: int,
+    *,
+    read_count: int,
+    content_digest: str | None = None,
 ) -> Message:
     result = message.tool_result
     if result is None:
@@ -824,7 +867,11 @@ def _digest_result(
         tool_call_id=result.tool_call_id,
         seq=seq,
         digest=digest,
-        content_digest=_content_digest(result.content),
+        content_digest=(
+            content_digest
+            if content_digest is not None
+            else _content_digest(result.content)
+        ),
         is_error=result.is_error,
         is_canceled=result.is_canceled,
         metadata=message.metadata,
@@ -1083,16 +1130,17 @@ def _notification_receipt(message: Message, seq: int) -> Message:
             summary["description"] = compact_description
         summaries.append(summary)
     encoded = json.dumps(message.to_dict(), sort_keys=True, separators=(",", ":"))
+    content_digest = _content_digest(encoded)
     payload = {
         "notifications": summaries,
         "original_chars": len(encoded),
-        "sha256": _content_digest(encoded)[:16],
+        "sha256": content_digest[:16],
     }
     return _notification_receipt_from_fields(
         role=message.role,
         seq=seq,
         payload=payload,
-        content_digest=_content_digest(encoded),
+        content_digest=content_digest,
     )
 
 
@@ -1109,15 +1157,20 @@ def _bash_digest(call: ToolCall, result: ToolResult) -> str:
     command = str(call.arguments.get("command", call.arguments.get("cmd", "")))
     content = result.content
     lines = content.splitlines()
+    lower = content.lower()
     errors: list[str] = []
-    if _ERROR_LINE.search(content):
+    if "error" in lower or "fatal" in lower or "failed" in lower:
         for line in lines:
             if _ERROR_LINE.search(line):
                 errors.append(line)
                 if len(errors) >= 3:
                     break
     excerpt = (
-        " | ".join(_unique([*errors, *_selected_lines(lines, content=content), *lines[-4:]]))
+        " | ".join(
+            _unique(
+                [*errors, *_selected_lines(lines, content=content, lower=lower), *lines[-4:]]
+            )
+        )
         or "(no output)"
     )
     status = "error" if result.is_error or result.is_canceled else "success"
@@ -1135,8 +1188,17 @@ def _search_digest(call: ToolCall, content: str) -> str:
     return f"{subject or 'result'}; {len(lines)} lines; {excerpt}"
 
 
-def _selected_lines(lines: Sequence[str], *, content: str | None = None) -> list[str]:
-    if content is not None and not _LOAD_BEARING_MULTILINE.search(content):
+def _has_load_bearing_candidate(content: str, lower: str | None = None) -> bool:
+    if "#" in content and _LOAD_BEARING_HEADER.search(content):
+        return True
+    low = content.lower() if lower is None else lower
+    return any(keyword in low for keyword in _LOAD_BEARING_KEYWORDS)
+
+
+def _selected_lines(
+    lines: Sequence[str], *, content: str | None = None, lower: str | None = None
+) -> list[str]:
+    if content is not None and not _has_load_bearing_candidate(content, lower):
         important: list[str] = []
     else:
         important = [line.strip() for line in lines if _LOAD_BEARING.search(line)]

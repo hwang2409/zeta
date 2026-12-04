@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import math
 import os
 import re
@@ -14,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from ..protocol import _fast_json
 from ..storage_format import reject_unknown_keys
 from .process_env import subprocess_env
 
@@ -443,7 +443,7 @@ def _bound_event(event: Mapping[str, Any]) -> dict[str, Any]:
 
 def _event_payload(event: Mapping[str, Any]) -> bytes:
     bounded_event = _bound_event(event)
-    output = json.dumps(bounded_event, separators=(",", ":")).encode() + b"\n"
+    output = _fast_json.dumps_bytes(bounded_event) + b"\n"
     if len(output) <= HOOK_EVENT_PAYLOAD_LIMIT:
         return output
 
@@ -460,7 +460,7 @@ def _event_payload(event: Mapping[str, Any]) -> bytes:
             }
         ],
     }
-    return json.dumps(minimal_event, separators=(",", ":")).encode() + b"\n"
+    return _fast_json.dumps_bytes(minimal_event) + b"\n"
 
 
 def _sanitize_text(text: str, *, truncated: bool = False) -> str:

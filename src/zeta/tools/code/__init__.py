@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from typing import TYPE_CHECKING
 
+from ...protocol import _fast_json
 from ...protocol.types import ToolCall, ToolResult
 from ...runtime.execution import NestedToolParent, ToolExecutionContext
 from .._results import text_block
@@ -24,7 +24,7 @@ def _bounded_output(data: bytes) -> str:
         head = data[:size].decode(errors="ignore")
         tail = data[-size:].decode(errors="ignore")
         omitted = len(data) - len(head.encode()) - len(tail.encode())
-        text = json.dumps({"head": head, "omitted_bytes": omitted, "tail": tail}, ensure_ascii=False)
+        text = _fast_json.dumps_str({"head": head, "omitted_bytes": omitted, "tail": tail})
         if len(text.encode()) <= FRAME:
             return text
         size //= 2
@@ -82,7 +82,7 @@ async def _code(arguments, abort_signal, *, execution_context: ToolExecutionCont
         "source_sha256": hashlib.sha256(source.encode(errors="surrogatepass")).hexdigest(),
         "calls": summaries, "output_bytes": len(emitted), "omitted_calls": 0,
     }
-    while summaries and len(json.dumps(projection).encode()) > FRAME:
+    while summaries and len(_fast_json.dumps_bytes(projection)) > FRAME:
         summaries.pop()
         projection["omitted_calls"] += 1
     return {"content": [text_block(content)], "isError": error,

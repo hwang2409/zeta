@@ -18,15 +18,12 @@ module (``from . import theme; theme.BODY``).
 
 from __future__ import annotations
 
-import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from pygments.styles import get_style_by_name
-from pygments.util import ClassNotFound
 from rich.color import Color, ColorParseError
 from rich.errors import StyleSyntaxError
 from rich.style import Style
@@ -380,6 +377,8 @@ def list_available(home: str | Path | None = None) -> tuple[str, ...]:
 
 
 def _read_theme_file(path: Path) -> dict[str, Any]:
+    import tomllib
+
     try:
         raw = path.read_bytes()
     except OSError as exc:
@@ -441,10 +440,16 @@ def _palette_from_dict(
             if key == "error":
                 Style.parse(value)
             elif key == "code_theme":
-                get_style_by_name(value)
+                from pygments.styles import get_style_by_name
+                from pygments.util import ClassNotFound
+
+                try:
+                    get_style_by_name(value)
+                except ClassNotFound:
+                    return None, f"invalid {key} value '{value}'"
             elif value:
                 Color.parse(value)
-        except (ColorParseError, StyleSyntaxError, ClassNotFound):
+        except (ColorParseError, StyleSyntaxError):
             return None, f"invalid {key} value '{value}'"
     base = BUILT_IN_PALETTES.get(name, DARK)
     return (

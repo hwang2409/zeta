@@ -11,6 +11,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
 
+import orjson
+
 from ..protocol.types import (
     StreamEvent,
     StreamEventType,
@@ -197,7 +199,10 @@ async def execute_owned_tool(
 
 
 def _json_bytes(value: object) -> int:
-    return len(json.dumps(value, ensure_ascii=False, default=str).encode())
+    try:
+        return len(orjson.dumps(value, default=str))
+    except TypeError:
+        return len(json.dumps(value, ensure_ascii=False, default=str).encode())
 
 
 async def dispatch_tool_calls(

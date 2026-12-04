@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
-import json
 import os
 import shutil
 import signal
@@ -27,6 +26,7 @@ from typing import TYPE_CHECKING, Literal
 from ...core.process_env import subprocess_env
 from ...core.session import env_home
 from ...core.session_files import SessionError
+from ...protocol import _fast_json
 
 if TYPE_CHECKING:
     from ...core.store import ConversationStore
@@ -49,7 +49,7 @@ def _record_path(session_dir: Path, call_id: str) -> Path:
 
 
 def _write(fd: int, value: dict[str, object]) -> None:
-    data = json.dumps(value).encode()
+    data = _fast_json.dumps_bytes(value)
     os.ftruncate(fd, 0)
     os.pwrite(fd, data, 0)
 
@@ -199,7 +199,7 @@ def _stop_orphan(session_dir: Path, call_id: str) -> Outcome:
         return Outcome("none")
     try:
         try:
-            saved = json.loads(os.pread(fd, 4096, 0))
+            saved = _fast_json.loads(os.pread(fd, 4096, 0))
             pgid = saved["pgid"] if isinstance(saved["pgid"], int) else None
             stopping = saved["stopping"] is True
         except (OSError, ValueError, TypeError, KeyError):

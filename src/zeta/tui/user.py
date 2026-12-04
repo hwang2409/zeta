@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Sequence
+from typing import TYPE_CHECKING
 
 from rich.console import RenderableType
 from rich.padding import Padding
 from rich.text import Text
 
-from ..protocol.types import Message, TextContent
 from . import theme
+
+if TYPE_CHECKING:
+    from ..protocol.types import Message
 
 USER_DISPLAY_TEXT_METADATA = "zeta.user_display_text"
 # Marks full-screen rows of a sent-message band; only these bleed into margins.
@@ -41,6 +44,8 @@ def displayed_user_text(message: Message) -> str:
     display_text = message.metadata.get(USER_DISPLAY_TEXT_METADATA)
     if isinstance(display_text, str):
         return display_text
+    from ..protocol.types import TextContent
+
     return next(
         (
             block.text

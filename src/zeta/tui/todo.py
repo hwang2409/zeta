@@ -13,11 +13,11 @@ from prompt_toolkit.layout.controls import (
     UIControl,
 )
 
-from ..core.todo import TodoItem, todo_items_for_display
 from . import theme
 
 if TYPE_CHECKING:
     from ..core.store import ConversationStore
+    from ..core.todo import TodoItem
 
 VISIBLE_ROWS = 6
 TODO_PAD_LEFT = 2
@@ -87,6 +87,8 @@ class TodoWidget(UIControl):
         if self._is_terminal(items):
             lines = [[(f"fg:{theme.DIM}", f"todos done ({len(items)})")]]
         else:
+            from ..core.todo import todo_items_for_display
+
             content_width = max(1, width - TODO_PAD_LEFT)
             display_items = todo_items_for_display(items)
             visible_rows = min(VISIBLE_ROWS, len(display_items))

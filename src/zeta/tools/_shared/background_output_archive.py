@@ -11,6 +11,7 @@ import threading
 import weakref
 
 from ...core.session_files import open_session_file
+from ...protocol import _fast_json
 from ...storage_format import reject_unknown_keys
 
 _ARCHIVE_NAME = "background-output.archive"
@@ -233,7 +234,7 @@ class _BackgroundOutputArchive:
                     break
                 raise OSError("background output journal checksum is invalid")
             try:
-                value = json.loads(payload)
+                value = _fast_json.loads(payload)
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 if frame_end == size:
                     position = frame_start
@@ -277,11 +278,10 @@ class _BackgroundOutputArchive:
         return task_id, offset, length
 
     def _append_commit(self, task_id: str, offset: int, length: int) -> None:
-        payload = json.dumps(
+        payload = _fast_json.dumps_bytes(
             {"task_id": task_id, "offset": offset, "length": length},
-            separators=(",", ":"),
             sort_keys=True,
-        ).encode()
+        )
         frame = _FRAME_HEADER.pack(
             _FRAME_MAGIC, len(payload), binascii.crc32(payload)
         ) + payload

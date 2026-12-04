@@ -4,24 +4,20 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rich.console import Group, RenderableType
 from rich.panel import Panel
 from rich.text import Text
 
-from ...agent.receipt import (
-    finish_report_truncation_note,
-    has_agent_receipt_suffix,
-    split_killed_task_notice,
-    terminal_state,
-)
 from ...core.child_questions import answer_question_id, reply_prefix
-from ...protocol.types import StreamEvent, ToolCall
 from .. import theme
 from .agent import AGENT_TOOL_NAME
 from .base import render_tool_output, safe_text, tool_panel
 from .shared import MAX_CARD_LINES, MAX_TOOL_SCAN_BYTES, scan_tool_output
+
+if TYPE_CHECKING:
+    from ...protocol.types import StreamEvent
 
 
 @dataclass(frozen=True, slots=True)
@@ -670,7 +666,12 @@ def _completion_state(data: Mapping[str, Any]) -> tuple[str, bool]:
     status = data.get("status")
     if not isinstance(status, str):
         raise TypeError
-    state = "turn_limit" if status == "turn_limit" else terminal_state(status=status)
+    if status == "turn_limit":
+        state = "turn_limit"
+    else:
+        from ...agent.receipt import terminal_state
+
+        state = terminal_state(status=status)
     stats = data.get("stats")
     if not isinstance(stats, Mapping) or not ({"error", "canceled"} & stats.keys()):
         return state, False
@@ -700,6 +701,12 @@ def _render_child_completion(
     header = agent_header("complete", "←", identity, state=state)
     for stat in _notification_stats(event.data):
         header.append(f" · {stat}", style=theme.NOTICE)
+    from ...agent.receipt import (
+        finish_report_truncation_note,
+        has_agent_receipt_suffix,
+        split_killed_task_notice,
+    )
+
     text = event.data.get("text")
     if isinstance(text, str) and has_agent_receipt_suffix(text):
         text = text.rsplit(" · ", 5)[0]
@@ -752,6 +759,8 @@ def render_agent_message(
     if result is not None:
         style = theme.ERROR if state == "error" else theme.NOTICE
         content.append(safe_text(result, style=style, wrap=True))
+    from ...protocol.types import ToolCall
+
     # Group keeps wrapping enabled for bodies; tool_panel's Text fast path is no-wrap.
     return tool_panel(
         ToolCall("agent-message", "agent_message", {}),

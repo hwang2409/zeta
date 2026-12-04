@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import os
 import re
@@ -13,6 +12,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
+from ...protocol import _fast_json
 from ...storage_format import (
     CLOSED_VARIANTS,
     RECOVERY_STATE_MEMORY_PAIRS,
@@ -1018,7 +1018,7 @@ def _safe_component(value: Any) -> bool:
 
 
 def _encoded_line(value: object) -> bytes:
-    return (json.dumps(value, separators=(",", ":"), sort_keys=True) + "\n").encode()
+    return _fast_json.dumps_bytes(value, sort_keys=True) + b"\n"
 
 
 def _payload_name(quarantine_id: str) -> str:
