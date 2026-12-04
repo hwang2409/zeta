@@ -54,13 +54,28 @@ def registered_child_markers(path: Path) -> dict[Path, dict[str, Any]]:
     if not isinstance(children, dict):
         return {}
     markers = {}
-    for run_id, marker in children.items():
+    for marker in children.values():
         if not isinstance(marker, dict):
             continue
-        try:
-            child_path = child_run_path(path, run_id)
-        except ValueError:
-            continue
+        if "child_instance_id" in marker:
+            try:
+                child_path = child_run_path(path, marker["child_instance_id"])
+            except ValueError:
+                continue
+        else:
+            recorded = marker.get("child_session_path")
+            if not isinstance(recorded, str):
+                continue
+            recorded_path = Path(recorded)
+            segment = recorded_path.name
+            if (
+                not recorded_path.is_absolute() or ".." in recorded_path.parts
+                or not recorded.endswith(f"/agents/{segment}")
+                or not segment.isascii() or not segment.isdecimal() or segment.startswith("0")
+            ):
+                continue
+            # Without a run ID, the registration supplies only the direct child index.
+            child_path = path / "agents" / segment
         if child_path.parent.parent == path:
             markers[child_path] = marker
     return markers
