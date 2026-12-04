@@ -9665,6 +9665,18 @@ async def test_exit_during_committed_recovery_persists_child_completion_once(
         "zeta.tui.runtime.prompt.start_tui_stall_watchdog", lambda *args, **kwargs: None
     )
 
+    watcher_started = asyncio.Event()
+    watcher = None
+    watch_proxy_status = app._watch_proxy_status
+
+    async def observe_proxy_status():
+        nonlocal watcher
+        watcher = asyncio.current_task()
+        watcher_started.set()
+        await watch_proxy_status()
+
+    # test-contract: seam capture the real watcher's lifetime with the watchdog disabled.
+    monkeypatch.setattr(app, "_watch_proxy_status", observe_proxy_status)
     with create_pipe_input() as pipe:
         session = FullScreenPromptSession(input=pipe, output=DummyOutput())
         run_task = asyncio.create_task(app.run(session))
@@ -9673,11 +9685,16 @@ async def test_exit_during_committed_recovery_persists_child_completion_once(
             "TUI input did not start during activation recovery"
         )
         try:
+            await await_or_fail(watcher_started.wait(), what="proxy status watcher started")
             app.request_exit()
             await asyncio.wait_for(activation_cancelled.wait(), 10)
             recovery_release.set()
             await asyncio.wait_for(run_task, 10)
+            assert watcher is not None and watcher.done(), "proxy status watcher outlived TUI run"
         finally:
+            if watcher is not None and not watcher.done():
+                watcher.cancel()
+                await await_or_fail(asyncio.gather(watcher, return_exceptions=True), what="join proxy status watcher")
             recovery_release.set()
             if not run_task.done():
                 run_task.cancel()

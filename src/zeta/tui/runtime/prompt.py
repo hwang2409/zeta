@@ -260,9 +260,9 @@ class PromptRuntimeMixin:
             # Covers failures before the inner cleanup (a prompt crash during
             # activation); a no-op once the inner cleanup restored the queue.
             self._restore_startup_submissions()
+            proxy_status.cancel()
+            await asyncio.gather(proxy_status, return_exceptions=True)
             if watchdog is not None:
-                proxy_status.cancel()
-                await asyncio.gather(proxy_status, return_exceptions=True)
                 await watchdog.close()
             if not self._suspending_for_fork:
                 await self.close()
