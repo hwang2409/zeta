@@ -767,7 +767,7 @@ async def test_recovery_that_loses_the_receipt_race_publishes_nothing(
     def racing(self: Any, child_instance_id: str, **kwargs: Any) -> Any:
         if child_instance_id == target and not kwargs.get("display_only") and not raced:
             # the other process's receipt commits first
-            self.append_agent_notification(child_instance_id, **kwargs)
+            original(self, child_instance_id, **kwargs)
             entry, created = original(self, child_instance_id, **kwargs)
             raced.append(created)
             return entry, created
