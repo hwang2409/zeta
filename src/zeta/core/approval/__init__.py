@@ -45,6 +45,7 @@ __all__ = [
     "ApprovedExecution",
     "ApprovedPathExecution",
     "Authorization",
+    "BashApprovalBatch",
     "PermissionSnapshot",
     "SessionGrantChange",
     "SessionGrantNotFound",
@@ -219,6 +220,13 @@ class ApprovalRequest:
                 f"cannot resolve persisted tool call: {self.tool_call.name}"
             )
         return ApprovalRule(self.tool_call.name, action=self.action)
+
+@dataclass(frozen=True, slots=True)
+class BashApprovalBatch:
+    """Separate shell inputs that share one approval request."""
+
+    commands: tuple[str | None, ...]
+
 
 class ApprovalCapability(Protocol):
     """Resolved authorization facts supplied by the tool registry."""
@@ -714,10 +722,37 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 () if deny_only else self.always_allow,
             )
         )
+        value = capability.subject_value
+        if isinstance(value, BashApprovalBatch):
+            decision, scoped = ApprovalDecision.ALLOW, False
+            for command in value.commands:
+                span_decision, span_scoped = self._decide_bash_command(
+                    command or None, deny, ask, allow, allow_scoped=allow_scoped, fallback=fallback,
+                )
+                if span_decision is ApprovalDecision.DENY:
+                    return ApprovalDecision.DENY, False
+                if span_decision is ApprovalDecision.ASK:
+                    decision = ApprovalDecision.ASK
+                scoped |= span_scoped
+            return decision, scoped
+        # Legacy cmd alone has no canonical approval subject.
+        command = value if isinstance(value, str) and value else None
+        return self._decide_bash_command(
+            command, deny, ask, allow, allow_scoped=allow_scoped, fallback=fallback,
+        )
+
+    def _decide_bash_command(
+        self,
+        command: str | None,
+        deny: set[str | None],
+        ask: set[str | None],
+        allow: set[str | None],
+        *,
+        allow_scoped: bool,
+        fallback: ApprovalDecision,
+    ) -> tuple[ApprovalDecision, bool]:
         if not (deny or ask or allow):
             return fallback, False
-        value = capability.subject_value  # Legacy cmd alone has no canonical approval subject.
-        command = value if isinstance(value, str) and value else None
         subjects, allow_subjects = (
             _bash_subjects(command, restrictive=bool(deny or ask))
             if command is not None else (set(), [])

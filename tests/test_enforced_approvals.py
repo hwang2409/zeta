@@ -54,14 +54,23 @@ _EXEMPT_CALLS = [
 ]
 
 
+_OPERATIONAL_BASH_DENIES = {
+    "bash(launchctl *)": "launchctl list",
+    "bash(tailscale *)": "tailscale status",
+    "bash(gh pr merge *)": "gh pr merge 1",
+    "bash(git push * main*)": "git push origin main",
+}
+
+
 @asynccontextmanager
 async def _serve(home, *, enabled=True, backend=None, audit=False):
-    policy = '[approval]\nallow = ["todo"]\ndeny = ["list_attention"]\n'
+    denies = ["list_attention", *_OPERATIONAL_BASH_DENIES]
+    policy = f'[approval]\nallow = ["todo"]\ndeny = {denies!r}\n'
     if audit:
         names = sorted({name for name, _ in _EXEMPT_CALLS})
         policy = f"[approval]\ndeny = {names!r}\n[code_mode]\nenabled = true\n"
     (home / "settings.toml").write_text(
-        ("enforce_approvals = true\n" if enabled else "") + policy
+        ("enforce_approvals = true\n" if enabled else "yolo = true\n") + policy
     )
     server = ZetaServer(
         home=home, cwd=home, port=0, provider="codex",
@@ -106,6 +115,20 @@ async def test_home_setting_controls_registry_decisions(tmp_path, enabled):
         if not enabled:
             assert hello.get("enforce_approvals") is False
             assert hello.get("persistent_approval_grants_allowed") is True
+            assert hello["default_approval_mode"] == "allow"
+
+            def forbid_execution(tool, arguments):
+                pytest.fail(f"home deny let {tool} reach execution: {arguments}")
+
+            registry.set_pre_execute_hook(forbid_execution)
+            for index, command in enumerate(_OPERATIONAL_BASH_DENIES.values()):
+                result = await await_or_fail(
+                    registry.execute(
+                        ToolCall(f"shell-{index}", "bash", {"command": command}), _skip_approval=True,
+                    ),
+                    what=f"deny {command} under permissive home default",
+                )
+                assert result["structuredContent"]["error"]["kind"] == "denied", result
             return
         allowed = await await_or_fail(
             registry.execute(ToolCall("todo-call", "todo", {})),

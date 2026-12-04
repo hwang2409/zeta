@@ -1,17 +1,21 @@
 import asyncio
 import base64
 import binascii
+import hashlib
 import io
 import json
 import os
+import pickle
 import resource
 import struct
 import subprocess
 import sys
 import zlib
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Self
+from unittest.mock import Mock
 
 import pytest
 from PIL import Image
@@ -912,6 +916,184 @@ async def test_read_huge_dimension_image_bounded_memory(tmp_path: Path) -> None:
         result["structuredContent"]["sent"]["width"],
         result["structuredContent"]["sent"]["height"],
     ) <= ANTHROPIC_IMAGE_POLICY.max_dimension
+
+
+@pytest.mark.asyncio
+async def test_prepare_image_rejects_invalid_worker_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "input"
+    path.write_bytes(b"input")
+
+    async def communicate() -> tuple[bytes, bytes]:
+        return b"", b""
+
+    async def create_process(
+        *args: object, pass_fds: tuple[int, int], **kwargs: object
+    ) -> SimpleNamespace:
+        os.write(pass_fds[1], b"invalid worker response\n")
+        return SimpleNamespace(returncode=0, communicate=communicate)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_process)
+    # Detect a call to the unsafe decoder without running it or using a payload.
+    monkeypatch.setattr(pickle, "load", lambda _file: {"kind": "text"})
+
+    result = await image_normalization.prepare_image(
+        os.open(path, os.O_RDONLY), file_size=5, policy=ANTHROPIC_IMAGE_POLICY
+    )
+
+    assert not result.utf8_text, "invalid worker output must not be accepted as text"
+    assert result.error is not None
+
+
+@pytest.fixture
+def worker_reply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    path = tmp_path / "input"
+    path.write_bytes(b"input")
+
+    async def reply(payload, body=b"", *, policy=ANTHROPIC_IMAGE_POLICY):
+        async def communicate():
+            return b"", b""
+
+        async def create_process(*args, pass_fds, **kwargs):
+            os.write(pass_fds[1], json.dumps(payload).encode() + b"\n" + body)
+            return SimpleNamespace(returncode=0, communicate=communicate)
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", create_process)
+        return await image_normalization.prepare_image(
+            os.open(path, os.O_RDONLY), file_size=path.stat().st_size, policy=policy
+        )
+
+    return reply
+
+
+def _worker_image_metadata() -> dict[str, object]:
+    return {
+        "data_size": len(PNG),
+        "media_type": "image/png",
+        "original_bytes": 5,
+        "original_width": 1,
+        "original_height": 1,
+        "original_format": "png",
+        "sent_width": 1,
+        "sent_height": 1,
+        "sent_format": "png",
+        "original_sha256": hashlib.sha256(b"input").hexdigest(),
+        "note": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_prepare_image_checks_worker_limit_before_reading(
+    worker_reply, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    image = _worker_image_metadata()
+    image["data_size"] = 32 * 1024 * 1024 + 1
+    payload = {"kind": "image", "image": image}
+    # Model the file size without allocating or writing any oversized data.
+    output = image_normalization.tempfile.TemporaryFile()
+    read = Mock(return_value=b"")
+    real_fstat = os.fstat
+
+    def fstat(fd):
+        if fd == output_fd:
+            return SimpleNamespace(st_size=real_fstat(fd).st_size + image["data_size"])
+        return real_fstat(fd)
+
+    with output:
+        output_fd = output.fileno()
+        monkeypatch.setattr(output, "read", read)
+        monkeypatch.setattr(
+            image_normalization.tempfile, "TemporaryFile", lambda: output
+        )
+        monkeypatch.setattr(os, "fstat", fstat)
+        result = await worker_reply(payload, policy=OLLAMA_IMAGE_POLICY)
+
+    assert not read.called, "the parent must reject an oversized frame before reading its body"
+    assert result.error == "invalid image worker response"
+
+
+@pytest.mark.parametrize(
+    ("fields", "body"),
+    [
+        ({"data_size": 0}, b""),
+        ({}, b"not image data"),
+        ({"media_type": False}, PNG),
+        ({"original_format": "bmp"}, PNG),
+        ({"sent_format": "gif"}, PNG),
+        ({"sent_width": 2}, PNG),
+        ({"sent_height": True}, PNG),
+        ({"original_width": -1}, PNG),
+        ({"original_bytes": 6}, PNG),
+        ({"original_sha256": "not a sha256"}, PNG),
+        pytest.param({"original_sha256": "0" * 64}, PNG, id="wrong-original-sha256"),
+        ({"note": []}, PNG),
+        ({"extra": "unexpected"}, PNG),
+        ({"data_size": len(PNG) + 1}, PNG),
+        ({"data_size": None}, PNG),
+    ],
+)
+@pytest.mark.asyncio
+async def test_prepare_image_rejects_malformed_worker_image(worker_reply, fields, body):
+    image = _worker_image_metadata() | {"data_size": len(body)} | fields
+    result = await worker_reply({"kind": "image", "image": image}, body)
+
+    assert result.image is None, "a malformed worker image must not cross into the parent result"
+    assert result.error == "invalid image worker response"
+
+
+@pytest.mark.asyncio
+async def test_prepare_image_enforces_worker_provider_budget(worker_reply):
+    policy = replace(ANTHROPIC_IMAGE_POLICY, max_wire_size=4)
+    payload = {"kind": "image", "image": _worker_image_metadata()}
+    result = await worker_reply(payload, PNG, policy=policy)
+
+    assert result.image is None
+    assert result.error == "invalid image worker response"
+
+
+@pytest.mark.asyncio
+async def test_prepare_image_requires_closed_worker_reply(worker_reply):
+    image = _worker_image_metadata()
+    del image["note"]
+    for payload, body in (
+        ({"kind": "image", "image": image}, PNG),
+        ({"kind": "text", "extra": None}, b""),
+        ({"kind": "error", "error": "codec error"}, b"extra body"),
+    ):
+        assert (await worker_reply(payload, body)).error == "invalid image worker response"
+
+
+@pytest.mark.asyncio
+async def test_prepare_image_accepts_valid_worker_replies(worker_reply):
+    image = _worker_image_metadata()
+    result = await worker_reply({"kind": "image", "image": image}, PNG)
+    assert result.image == image_normalization.PreparedImage(
+        data=PNG,
+        media_type="image/png",
+        original_bytes=5,
+        original_width=1,
+        original_height=1,
+        original_format="png",
+        sent_width=1,
+        sent_height=1,
+        sent_format="png",
+        original_sha256=hashlib.sha256(b"input").hexdigest(),
+    )
+    omitted = image | {
+        "data_size": None,
+        "original_width": 40_000,
+        "original_height": 30_000,
+        "sent_width": None,
+        "sent_height": None,
+        "sent_format": None,
+        "note": "pixels omitted",
+    }
+    result = await worker_reply({"kind": "image", "image": omitted})
+    assert result.image is not None and result.image.data is None
+    assert result.image.note == "pixels omitted"
+    assert (await worker_reply({"kind": "text"})).utf8_text
+    assert (await worker_reply({"kind": "error", "error": "codec error"})).error == "codec error"
 
 
 @pytest.mark.asyncio
