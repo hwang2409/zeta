@@ -6,7 +6,7 @@ import os
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ...core.approval import (
     ApprovalAbortPolicy,
@@ -20,6 +20,9 @@ from ...core.store import ConversationStore
 from ...protocol.types import ToolCall
 from .._shared.sandbox import resolve_shell_cwd
 from ..registry import AbortSignal
+
+if TYPE_CHECKING:
+    from ...agent.child_run_owner import ChildRunTransitionOwner
 
 
 class ChildApprovalPolicy(ApprovalAbortPolicy):
@@ -152,13 +155,15 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
     async def _request_external_approval(
         self, operation: dict[str, Any], abort_signal: AbortSignal,
         publish: Callable[[str, ToolCall], None],
+        owner: ChildRunTransitionOwner,
     ) -> ApprovalDecision | None:
+        identity = owner.lifecycle_notice({"child_instance_id": self.child_instance_id})
         request_id = uuid.uuid4().hex
         request = ApprovalRequest(
             request_id, ToolCall(request_id, "external_operation", operation),
             label=f"{self.description}: {operation['title']}",
             child_instance_id=self.child_instance_id, capability_resolved=False,
-            harness=self.child_store.child_harness(),
+            harness=identity.get("harness"),
         )
 
         async def settle_abort() -> ApprovalDecision | None:

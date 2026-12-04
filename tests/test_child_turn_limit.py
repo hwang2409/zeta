@@ -13,6 +13,7 @@ from rich.text import Text
 import zeta.agent.runner as agent_runner_module
 from tests.support.agent_lifecycle import wait_background_owner
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail, owned_app
 from zeta.agent import pending_delivery as pending_delivery_module
 from zeta.agent.background_lifecycle import (
@@ -801,6 +802,9 @@ async def test_turn_limit_finalization_defers_cancel_at_each_await(
         child_instance_id="child-1:1",
     )
     owner = BackgroundAgentOwner(parent_store)
+    run_owner = ChildRunTransitionOwner(child_store, call.id)
+    run_owner.run_id = "child-1"
+    owner._runs[run_owner.run_id] = run_owner
     owner.conversation_channel.register_delivery_flow(
         None, pending_delivery_module.StepDeliveryFlow(parent_store)
     )
@@ -871,7 +875,7 @@ async def test_turn_limit_finalization_defers_cancel_at_each_await(
 
     watcher = asyncio.create_task(
         finish_background_child(
-            run_owner=ChildRunTransitionOwner(child_store, call.id),
+            run_owner=run_owner,
             child_task=asyncio.create_task(
                 asyncio.sleep(
                     0,
@@ -1160,7 +1164,7 @@ def test_nested_turn_limit_recovery_matches_existing_mid_publication_behavior(
         canonical_receipt=True,
     )
     if legacy_mirror:
-        root.append_agent_notification(
+        seed_completion(root,
             "root:1:1",
             child_session_path=str(child.session_dir),
             description="limited",

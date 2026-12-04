@@ -24,48 +24,8 @@ from ..runtime.offload import await_joined_offload
 if TYPE_CHECKING:
     from ..runtime.loop import AgentLoop
     from .background_owner import BackgroundAgentOwner
+    from .child_run_owner import ChildRunTransitionOwner
     from .pending_delivery import DeliveryInput, ProducerResult, StepDeliveryFlow
-
-
-def _append_recovery_notification(
-    store: ConversationStore,
-    data: dict[str, object],
-    *,
-    display_only: bool,
-    harness: object,
-) -> tuple[ConversationEntry, bool]:
-    report = (
-        {"status": data["report_status"]}
-        | {
-            key: data[key]
-            for key in ("summary", "head_sha", "verdict")
-            if key in data
-        }
-        if "report_status" in data
-        else None
-    )
-    return store.append_agent_notification_if_absent(
-        str(data["child_instance_id"]),
-        child_session_path=str(data["child_session_path"]),
-        description=str(data["description"]),
-        status=str(data["status"]),
-        text=str(data["text"]),
-        stats=data.get("stats") if isinstance(data.get("stats"), dict) else None,
-        killed_task_ids=(
-            data.get("killed_task_ids")
-            if isinstance(data.get("killed_task_ids"), list)
-            else None
-        ),
-        killed_task_count=(
-            data.get("killed_task_count")
-            if isinstance(data.get("killed_task_count"), int)
-            else None
-        ),
-        killed_task_ids_truncated=data.get("killed_task_ids_truncated") is True,
-        display_only=display_only,
-        report=report,
-        harness=harness,
-    )
 
 
 def recover_completion_mirrors(
@@ -94,24 +54,15 @@ def recover_completion_mirrors(
         return None
     data = dict(source.data) if source is not None else fallback_data
     assert data is not None
-    # A mirror copies its receipt; only a new completion reads the lifecycle.
-    harness = (data if source is not None else child_lifecycle or {}).get("harness")
+    receipt = {key: value for key, value in data.items() if key != "display_only"}
     if root_notification is None:
-        root_notification, created = _append_recovery_notification(
-            root_store,
-            data,
-            display_only=parent_store is not root_store,
-            harness=harness,
+        root_notification, created = root_store.append_agent_notification_if_absent(
+            {**receipt, "display_only": True} if parent_store is not root_store else receipt,
         )
         if created and parent_store is root_store:
             publish_child_ended(child_instance_id, root_notification.seq, child_lifecycle)
     if parent_notification is None:
-        parent_notification, created = _append_recovery_notification(
-            parent_store,
-            data,
-            display_only=False,
-            harness=harness,
-        )
+        parent_notification, created = parent_store.append_agent_notification_if_absent(receipt)
         if created:
             publish_child_ended(
                 child_instance_id, parent_notification.seq, child_lifecycle
@@ -374,6 +325,12 @@ class ConversationChannel:
             return bool(owner.pending_questions())
         return bool(self._legacy_pending_questions.get(child_instance_id))
 
+    def _run_owner(self, child_id: str) -> ChildRunTransitionOwner:
+        owner = self._owner.run_transition(child_id)
+        if owner is None:
+            raise LookupError(f"no transition owner for {child_id!r}")
+        return owner
+
     async def publish_idle(
         self,
         *,
@@ -386,7 +343,7 @@ class ConversationChannel:
 
         from .pending_delivery import NotificationInput
 
-        data: dict[str, Any] = {
+        data = self._run_owner(child_instance_id).lifecycle_notice({
             "origin": "notification",
             "kind": "child_idle",
             "child_instance_id": child_instance_id,
@@ -394,7 +351,7 @@ class ConversationChannel:
             "description": description,
             "status": "child_idle",
             "text": text[-MAX_AGENT_NOTIFICATION_TEXT:],
-        }
+        })
         result, _store = await self.produce_to_live_parent(
             child_instance_id, lambda _s: NotificationInput("child_idle", data)
         )
@@ -430,7 +387,7 @@ class ConversationChannel:
         until = datetime.fromtimestamp(hold["until"], UTC).isoformat()
         cause = "subscription limit" if subscription else "provider rate limit"
         observed_at = datetime.now(UTC).isoformat()
-        data: dict[str, Any] = {
+        data = self._run_owner(child_instance_id).lifecycle_notice({
             "origin": "notification",
             "kind": "child_hold",
             "child_instance_id": child_instance_id,
@@ -453,7 +410,7 @@ class ConversationChannel:
                 )
                 + "A hold on one child does not mean the provider is exhausted."
             ),
-        }
+        })
         await self.produce_to_live_parent(
             child_instance_id, lambda _s: NotificationInput("child_hold", data)
         )
@@ -466,7 +423,7 @@ class ConversationChannel:
         store = child_loop.store
         child_instance_id = child_loop.agent_instance_id or ""
         lifecycle = store.agent_lifecycle() or {}
-        data: dict[str, Any] = {
+        data = self._run_owner(child_instance_id).lifecycle_notice({
             "origin": "notification",
             "kind": "child_idle",
             "child_instance_id": child_instance_id,
@@ -476,7 +433,7 @@ class ConversationChannel:
             "text": text[-MAX_AGENT_NOTIFICATION_TEXT:],
             # display-only: a waking notice would re-trigger the stop it reports.
             "display_only": True,
-        }
+        })
         result = await self.produce_to(None, NotificationInput("child_idle", data))
         for entry in result.entries:
             child_loop._publish_background_event(
@@ -500,7 +457,6 @@ class ConversationChannel:
         killed_task_count: int | None,
         killed_task_ids_truncated: bool,
         report: dict[str, object] | None = None,
-        child_lifecycle: Mapping[str, object] | None = None,
     ) -> ConversationEntry:
         """Persist a child completion through each resident recipient flow.
 
@@ -512,21 +468,19 @@ class ConversationChannel:
 
         parent_store, _parent_id = self._live_parent(child_instance_id)
 
-        def data_for(store: ConversationStore, *, display_only: bool) -> dict[str, Any]:
-            return store._agent_notification_data(
-                child_instance_id,
-                child_session_path=child_session_path,
-                description=description,
-                status=status,
-                text=text,
-                stats=stats,
-                killed_task_ids=killed_task_ids,
-                killed_task_count=killed_task_count,
-                killed_task_ids_truncated=killed_task_ids_truncated,
-                display_only=display_only,
-                report=report,
-                harness=(child_lifecycle or {}).get("harness"),
-            )
+        owner = self._run_owner(child_instance_id)
+        data = owner.lifecycle_notice(ConversationStore._agent_notification_data(
+            child_instance_id,
+            child_session_path=child_session_path,
+            description=description,
+            status=status,
+            text=text,
+            stats=stats,
+            killed_task_ids=killed_task_ids,
+            killed_task_count=killed_task_count,
+            killed_task_ids_truncated=killed_task_ids_truncated,
+            report=report,
+        ))
 
         def build(store: ConversationStore) -> NotificationInput:
             def finish_parent_marker() -> bool:
@@ -535,7 +489,7 @@ class ConversationChannel:
 
             return NotificationInput(
                 "child_completion",
-                data_for(store, display_only=False),
+                data,
                 dedupe_key=child_instance_id,
                 after_commit=finish_parent_marker,
             )
@@ -550,7 +504,7 @@ class ConversationChannel:
                 None,
                 NotificationInput(
                     "child_completion",
-                    data_for(self._root_store, display_only=True),
+                    {**data, "display_only": True},
                     dedupe_key=child_instance_id,
                 ),
             )
@@ -564,7 +518,7 @@ class ConversationChannel:
         # never for the root display-only mirror.
         if result.changed:
             publish_child_ended(
-                child_instance_id, result.entries[0].seq, child_lifecycle
+                child_instance_id, result.entries[0].seq, owner.lifecycle()
             )
         notification = (
             result.entries[0] if self._root_store is final_store else root_mirror
@@ -586,48 +540,54 @@ class ConversationChannel:
     ) -> ConversationStore:
         from .pending_delivery import NotificationInput
 
-        owner = self._owner.run_transition(child_instance_id)
-        harness = owner.harness if owner is not None else None
+        owner = self._run_owner(child_instance_id)
+        prompt = f"child {child_instance_id} asks: "
+        reply = (
+            f"\nAnswer with agent_send to {child_instance_id}; start the message "
+            f'with "{reply_prefix(question_id)}".'
+        )
+        base = owner.lifecycle_notice({
+            "origin": "notification",
+            "kind": "child_question",
+            "child_instance_id": child_instance_id,
+            "question_id": question_id,
+            "question": question,
+            "description": "child question",
+            "agent_description": self._owner.description(child_instance_id),
+            "status": "pending",
+            "text": f"{prompt}{question}{reply}",
+            **({"options": list(options)} if options is not None else {}),
+        })
 
         def build(store: ConversationStore) -> NotificationInput:
             parent_id = self._target_for_store(store)
-            routed = parent_id != self._owner.original_parent_instance_id(
-                child_instance_id
-            )
-            data: dict[str, Any] = {
-                "origin": "notification",
-                "kind": "child_question",
-                **({"harness": harness} if harness else {}),
-                "child_instance_id": child_instance_id,
-                "question_id": question_id,
-                "question": question,
-                "description": "child question",
-                "agent_description": self._owner.description(child_instance_id),
-                "status": "pending",
-                "text": (
-                    f"child {child_instance_id} asks: {question}\n"
-                    f'Answer with agent_send to {child_instance_id}; start the message '
-                    f'with "{reply_prefix(question_id)}".'
-                ),
-            }
-            if options is not None:
-                data["options"] = list(options)
-            if routed:
+            data = base.copy()
+            if parent_id != self._owner.original_parent_instance_id(child_instance_id):
                 data["routing_note"] = (
                     "direct parent is no longer alive; routed to the next live ancestor"
                 )
             return NotificationInput("child_question", data, dedupe_key=question_id)
 
-        if owner is not None and owner.durable_questions and existing is not None:
+        if owner.durable_questions and existing is not None:
             _result, parent_store = await self.produce_to_live_parent(child_instance_id, build)
             await self._record_question_target(owner, existing, parent_store)
-        elif owner is not None and owner.durable_questions:
+        elif owner.durable_questions:
             fact = {
                 "question_id": question_id, "question": question, "options": options or [],
                 "state": "pending", "held_at_turn_limit": False, "ancestor_target_ids": [],
             }
             async with owner._lock:
-                await owner.write_questions(fact)
+                previous = next((q for q in owner.questions() if q["question_id"] == question_id), None)
+                if previous is None:
+                    await owner.write_questions(fact)
+                elif previous["state"] != "pending":
+                    return self._live_parent(child_instance_id)[0]
+                else:
+                    fact = previous
+                    base.update(question=fact["question"], text=f"{prompt}{fact['question']}{reply}")
+                    base.pop("options", None)
+                    if fact["options"]:
+                        base["options"] = list(fact["options"])
                 _result, parent_store = await self.produce_to_live_parent(child_instance_id, build)
                 await self._record_question_target(owner, fact, parent_store)
         else:

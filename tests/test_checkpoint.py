@@ -10,6 +10,7 @@ from rich.text import Text
 
 from tests.support.branch_reads import branch_entries, branch_messages, resident_entries
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail, close_owned_app
 from zeta.core.checkpoints import CheckpointForkMixin
 from zeta.core.context import ContextAssembler
@@ -592,7 +593,7 @@ def test_live_and_replay_agent_notification_bytes_match(
     tmp_path: Path, notification: dict[str, object]
 ) -> None:
     store = ConversationStore(tmp_path)
-    entry = store.append_agent_notification(
+    entry = seed_completion(store,
         "child-1",
         child_session_path="/tmp/child-session",
         description=notification["description"],
@@ -668,7 +669,7 @@ def test_display_only_agent_notification_remains_visible_in_tui_replay(
     tmp_path: Path,
 ) -> None:
     store = ConversationStore(tmp_path)
-    entry = store.append_agent_notification(
+    entry = seed_completion(store,
         "root:1:1",
         child_session_path="/tmp/grandchild-session",
         description="grandchild work",
@@ -697,7 +698,7 @@ def test_padded_agent_notification_keeps_live_and_replay_bytes_equal(
 ) -> None:
     store = ConversationStore(tmp_path)
     store.append_message(message(MessageRole.ASSISTANT, "pr link"))
-    entry = store.append_agent_notification(
+    entry = seed_completion(store,
         "child-1",
         child_session_path="/tmp/child-session",
         description="inspect repository",

@@ -26,7 +26,7 @@ from typing import Any, Final, Self
 from ._unix_permissions import make_private_directory
 from .locking import format_lock, open_created, shape_lock
 
-WRITER_EPOCH: Final = 16
+WRITER_EPOCH: Final = 17
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -139,10 +139,10 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
         "ancestor_target_ids", "settlement_turn",
     }),
     "child_suspended_notification": frozenset({
-        "kind", "origin", "logical_id", "child_instance_id", "child_session_path", "description", "episode", "text", "display_only", "code", "next_retry_at",
+        "kind", "origin", "logical_id", "child_instance_id", "child_session_path", "description", "episode", "text", "display_only", "harness", "code", "next_retry_at",
     }),
     "child_recovered_notification": frozenset({
-        "kind", "origin", "logical_id", "child_instance_id", "child_session_path", "description", "episode", "text", "display_only",
+        "kind", "origin", "logical_id", "child_instance_id", "child_session_path", "description", "episode", "text", "display_only", "harness",
     }),
     "child_resume": frozenset({
         "preset", "requested_model", "model", "provider", "requested_max_turns",
@@ -197,7 +197,7 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     'response_action': frozenset({'action'}),
     'response_action_report': frozenset({'action', 'report'}),
     'response_report': frozenset({'head_sha', 'status', 'summary', 'verdict'}),
-    'child_idle_notification': frozenset({'ask_parent_question_id', 'child_instance_id', 'child_session_path', 'description', 'display_only', 'kind', 'origin', 'status', 'text'}),
+    'child_idle_notification': frozenset({'ask_parent_question_id', 'child_instance_id', 'child_session_path', 'description', 'display_only', 'kind', 'origin', 'status', 'text', "harness"}),
     'project_registry_record': frozenset({'canonical_integration_root', 'created_at', 'lanes', 'name', 'project_id', 'repo_agents', 'schema_version', 'scope', 'updated_at'}),
     'memory_state_root': frozenset({'compacted_through_version', 'entries', 'format', 'generation', 'project_id', 'schema'}),
     'memory_schema': frozenset({'kinds', 'profile', 'version'}),

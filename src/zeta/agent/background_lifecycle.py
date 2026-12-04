@@ -31,7 +31,6 @@ from .background_owner import BackgroundAgentOwner
 from .child_run_owner import ChildRunTransitionOwner
 from .conversation_channel import recover_orphaned_questions
 from .finish_gate import FinishGateState
-from .pending_delivery import NotificationInput
 from .receipt import (
     MAX_AGENT_RESULT_BYTES,
     TerminalState,
@@ -204,43 +203,6 @@ def _background_terminal(
         ),
     )
 
-def _recovered_completion_input(
-    child_instance_id: str,
-    *,
-    child_session_path: str,
-    description: str,
-    status: str,
-    text: str,
-    stats: dict[str, object] | None = None,
-    killed_task_ids: list[str] | None = None,
-    killed_task_count: int | None = None,
-    killed_task_ids_truncated: bool = False,
-    report: dict[str, object] | None = None,
-) -> NotificationInput:
-    data: dict[str, object] = {
-        "child_instance_id": child_instance_id,
-        "child_session_path": child_session_path,
-        "description": description,
-        "status": status,
-        "text": text,
-    }
-    if stats is not None:
-        data["stats"] = stats
-    if killed_task_ids is not None:
-        data["killed_task_ids"] = killed_task_ids
-    if killed_task_count is not None:
-        data["killed_task_count"] = killed_task_count
-    if killed_task_ids_truncated:
-        data["killed_task_ids_truncated"] = True
-    if report is not None:
-        data["report_status"] = report["status"]
-        for key in ("summary", "head_sha", "verdict"):
-            if key in report:
-                data[key] = report[key]
-    return NotificationInput(
-        "child_completion", data, dedupe_key=child_instance_id
-    )
-
 def _settle_recovered_child_from_receipt(
     owner: ChildRunTransitionOwner, result: ToolResult
 ) -> None:
@@ -357,22 +319,24 @@ def _recover_nested_children(
                     )
                     if run_owner is not None:
                         run_owner.repair_terminal(terminal.status, terminal.text)
+                    data = ConversationStore._agent_notification_data(
+                        child_instance_id,
+                        child_session_path=str(child_path),
+                        description=marker["description"],
+                        status=terminal.status,
+                        text=terminal.text,
+                        stats=terminal.stats,
+                        report=terminal.report,
+                    )
+                    if run_owner is not None:
+                        run_owner.run_id = child_instance_id
+                        data = run_owner.lifecycle_notice(data)
                     _recover_completion_notification(
                         store,
                         notification_store,
                         child_instance_id,
-                        _recovered_completion_input(
-                            child_instance_id,
-                            child_session_path=str(child_path),
-                            description=marker["description"],
-                            status=terminal.status,
-                            text=terminal.text,
-                            stats=terminal.stats,
-                            report=terminal.report,
-                        ),
-                        child_lifecycle=(
-                            child_store.agent_lifecycle() if child_store is not None else None
-                        ),
+                        data,
+                        child_lifecycle=run_owner.lifecycle() if run_owner is not None else None,
                     )
                 elif run_owner is not None:
                     run_owner.repair_terminal(
@@ -409,7 +373,7 @@ def _recover_completion_notification(
     owner_store: ConversationStore,
     notification_store: ConversationStore,
     child_instance_id: str,
-    fallback: NotificationInput | None = None,
+    fallback: dict[str, Any] | None = None,
     *,
     child_lifecycle: dict[str, object] | None = None,
 ) -> ConversationEntry | None:
@@ -417,7 +381,7 @@ def _recover_completion_notification(
         notification_store,
         owner_store,
         child_instance_id,
-        dict(fallback.data) if fallback is not None else None,
+        fallback,
         child_lifecycle,
     )
 
@@ -527,25 +491,27 @@ def _recover_agent_children(
                     )
                     if run_owner is not None:
                         run_owner.repair_terminal(terminal.status, terminal.text)
+                    data = ConversationStore._agent_notification_data(
+                        child_instance_id,
+                        child_session_path=marker["child_session_path"],
+                        description=marker["description"],
+                        status=terminal.status,
+                        text=terminal.text,
+                        stats=terminal.stats,
+                        killed_task_ids=terminal.killed_task_ids,
+                        killed_task_count=terminal.killed_task_count,
+                        killed_task_ids_truncated=terminal.killed_task_ids_truncated,
+                        report=terminal.report,
+                    )
+                    if run_owner is not None:
+                        run_owner.run_id = child_instance_id
+                        data = run_owner.lifecycle_notice(data)
                     _recover_completion_notification(
                         loop.store,
                         notification_store,
                         child_instance_id,
-                        _recovered_completion_input(
-                            child_instance_id,
-                            child_session_path=marker["child_session_path"],
-                            description=marker["description"],
-                            status=terminal.status,
-                            text=terminal.text,
-                            stats=terminal.stats,
-                            killed_task_ids=terminal.killed_task_ids,
-                            killed_task_count=terminal.killed_task_count,
-                            killed_task_ids_truncated=terminal.killed_task_ids_truncated,
-                            report=terminal.report,
-                        ),
-                        child_lifecycle=(
-                            child_store.agent_lifecycle() if child_store is not None else None
-                        ),
+                        data,
+                        child_lifecycle=run_owner.lifecycle() if run_owner is not None else None,
                     )
                 elif run_owner is not None:
                     run_owner.repair_terminal(
@@ -828,7 +794,6 @@ async def finish_background_child(
                 killed_task_count=killed_task_count or None,
                 killed_task_ids_truncated=killed_task_ids_truncated,
                 report=notification_report,
-                child_lifecycle=child_store.agent_lifecycle(),
             )
 
         transition = asyncio.create_task(run_owner.publish_background(lifecycle_state, commit_adopt_publish))

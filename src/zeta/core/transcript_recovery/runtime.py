@@ -6,11 +6,10 @@ import asyncio
 import hashlib
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ...storage_format import FEATURE_EPOCHS, StorageFeature, feature_enabled
 from ..store import ConversationStore
-from ..store._child_runs import child_run_segments
 from . import RepairResult, RepairTarget
 
 if TYPE_CHECKING:
@@ -107,26 +106,24 @@ def _notification_id(target: RepairTarget, quarantine_id: str) -> str:
     return f"transcript-unavailable:{digest}"
 
 
-def append_child_repair_notification(
-    parent_store: ConversationStore,
-    result: RepairResult,
-    *,
-    child_session_path: Path,
-) -> tuple[object, bool]:
-    """Publish one parent notice after a confirmed child repair commits."""
-    if result.target.child_run_id is None:
-        raise ValueError("child target required")
-    return parent_store.append_agent_notification_if_absent(
-        _notification_id(result.target, result.quarantine_id),
-        child_session_path=str(child_session_path),
-        description="transcript recovery",
-        status="error",
-        harness=result.child_harness,
-        text=(
-            f"child transcript repaired; quarantine {result.quarantine_id}; "
-            "reopen the child to continue"
-        ),
+def child_repair_notice(child_store: ConversationStore, result: RepairResult) -> dict[str, Any]:
+    """Snapshot the repaired child's identity while its store is still open."""
+    from ...agent.child_run_owner import ChildRunTransitionOwner
+
+    run_id = result.target.child_run_id
+    assert run_id is not None
+    owner = ChildRunTransitionOwner(child_store, "")
+    owner.run_id = run_id
+    data = child_store._agent_notification_data(
+        run_id, child_session_path=str(child_store.session_dir),
+        description="transcript recovery", status="error",
+        text=(f"child transcript repaired; quarantine {result.quarantine_id}; "
+              "reopen the child to continue"),
     )
+    if child_store.agent_handle() == run_id:
+        data = owner.lifecycle_notice(data)
+    # A repair receipt does not settle the child run itself.
+    return {**data, "child_instance_id": _notification_id(result.target, result.quarantine_id)}
 
 
 async def repair_transcript_for_runtime(
@@ -153,10 +150,7 @@ async def repair_transcript_for_runtime(
         and parent_store is not None
         and parent_store.session_id == session_id
     ):
-        child_path = manager.sessions_dir / session_id
-        for segment in child_run_segments(session_id, child_run_id):
-            child_path = child_path / "agents" / str(segment)
-        append_child_repair_notification(
-            parent_store, result, child_session_path=child_path
-        )
+        notice = result.child_notice
+        assert notice is not None
+        await parent_store.append_agent_notification_if_absent_async(notice)
     return result

@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from tests.support.branch_reads import branch_entries
+from tests.support.notification_fixtures import seed_completion_once
 from zeta.agent._delivery_notifications import _notification_message
 from zeta.context_accounting import message_token_count
 from zeta.context_eviction import valid_eviction_view
@@ -108,7 +109,7 @@ def test_non_runtime_notification_metadata_does_not_create_facts(
 
 def test_real_agent_completion_notification_creates_facts(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path / "session")
-    entry = store.append_agent_notification_if_absent(
+    entry = seed_completion_once(store,
         "root:8",
         child_session_path="/sessions/child",
         description="review",

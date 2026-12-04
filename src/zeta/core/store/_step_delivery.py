@@ -303,10 +303,11 @@ def _existing_notification(
         task_id = data.get("task_id")
         if type(task_id) is str:
             return store.task_exit_notification(task_id)
+    if kind == "child_question":
+        return store._delivery_fold.question_cards.get((data["child_instance_id"], dedupe_key))
     key_field = {
         "task_exit": "task_id",
         "inbox": "project_id",
-        "child_question": "question_id",
     }.get(kind)
     if key_field is None:
         return None
@@ -384,11 +385,7 @@ def _child_question_mutation_rows(
                         "child_instance_id": child_id,
                         "question_id": entry.data["question_id"],
                         "description": "child question withdrawn",
-                        **(
-                            {"agent_description": entry.data["agent_description"]}
-                            if "agent_description" in entry.data
-                            else {}
-                        ),
+                        **{key: entry.data[key] for key in ("agent_description", "harness") if key in entry.data},
                         "status": "withdrawn",
                         "text": (
                             "question withdrawn: child "

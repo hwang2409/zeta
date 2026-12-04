@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import seed_completion
 from tests.support.server_client import open_serve_tcp
 from tests.test_server import TIMEOUT, _connect, _event, _request
 from tests.test_server_mcp_bindings import (
@@ -380,7 +381,7 @@ async def test_reload_resume_attaches_to_wake_in_setup_before_turn_start(
 
         # test-contract: seam MCP startup is the slow step a wake runs before turn_start
         monkeypatch.setattr(loop, "_ensure_mcp_servers", held_ensure)
-        server.controllers.attached().runtime.opened.store.append_agent_notification(
+        seed_completion(server.controllers.attached().runtime.opened.store,
             "child", child_session_path="/tmp/child", description="child",
             status="completed", text="child done",
         )

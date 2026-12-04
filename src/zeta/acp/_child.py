@@ -92,7 +92,7 @@ class _ExternalChild:
             await checkpoint(process=asdict(record))
 
         request_approval = (
-            partial(approval_policy._request_external_approval, publish=publish)
+            partial(approval_policy._request_external_approval, owner=owner, publish=publish)
             if approval_policy is not None else None
         )
         session = ACPSession(child_store.session_dir, request_approval)

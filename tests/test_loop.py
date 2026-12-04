@@ -21,6 +21,7 @@ import zeta.providers.completion as completion_module
 from tests.support.branch_reads import branch_messages, resident_entries
 from tests.support.completion import completion_control
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail
 from zeta.accounts import AccountCredentialLockTimeoutError
 from zeta.agent.finish_gate import finish_gate_message
@@ -741,7 +742,7 @@ async def test_user_request_includes_one_child_completion_batch_with_instruction
     store = ConversationStore(tmp_path)
     loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty())
     try:
-        completion = store.append_agent_notification(
+        completion = seed_completion(store,
             "child-1",
             child_session_path="/tmp/child-1",
             description="background work",

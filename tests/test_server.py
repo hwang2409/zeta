@@ -41,7 +41,12 @@ from tests.support.branch_reads import branch_entries, branch_messages, resident
 from tests.support.completion import completion_control
 from tests.support.credentials import named_account_credentials
 from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
-from tests.support.notification_fixtures import notification_payloads
+from tests.support.notification_fixtures import (
+    notification_payloads,
+    seed_child_idle,
+    seed_completion,
+    seed_completion_once,
+)
 from tests.support.owned import await_or_fail
 from tests.support.processes import wait_for_path_command
 from tests.support.serve_close import close_serve
@@ -6273,7 +6278,7 @@ async def test_reconnect_streams_pending_notification_turn(tmp_path: Path) -> No
     )
     reader, writer, session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child-1",
         child_session_path="/tmp/child-1",
         description="child",
@@ -6343,7 +6348,7 @@ async def test_notification_receipt_is_not_republished_after_canceled_turn(
         return written
 
     monkeypatch.setattr(client.codec, "write", gate_after_receipt_bytes)
-    notification = server.controllers.attached().runtime.opened.store.append_agent_notification(
+    notification = seed_completion(server.controllers.attached().runtime.opened.store,
         "child-retry",
         child_session_path="/tmp/child-retry",
         description="child",
@@ -6421,7 +6426,7 @@ async def test_session_history_handles_task_legacy_and_unknown_kinds(
             "text": "legacy done",
         },
     )
-    unknown = store.append_child_idle_notification(
+    unknown = seed_child_idle(store,
         "future-child",
         child_session_path="agents/future",
         description="future notification",
@@ -6485,7 +6490,7 @@ async def test_close_kill_cause_reaches_live_serve_event(
             reader, writer, 4, "hello", {"protocol_version": "1.2"}
         )
         store = server.controllers.attached().runtime.opened.store
-        store.append_agent_notification(
+        seed_completion(store,
             "child-1",
             child_session_path="/tmp/child-1",
             description="child",
@@ -6980,7 +6985,7 @@ async def test_serve_model_transition_recomputes_every_budget_and_admission(
         assert assembler.delivery_notification_budget == (
             512 if target_budget == 8_192 else 8_192
         )
-        runtime.loop.store.append_agent_notification_if_absent(
+        seed_completion_once(runtime.loop.store,
             "pending-child",
             child_session_path="/tmp/child",
             description="pending",
@@ -11573,7 +11578,7 @@ async def test_failed_wake_turn_keeps_durable_notification_input(
     )
     reader, writer, _session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -11617,7 +11622,7 @@ async def test_foreground_abort_retries_interrupted_notification_turn(
     )
     reader, writer, _session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -11679,7 +11684,7 @@ async def test_session_abort_does_not_retry_notification_turn(
     )
     reader, writer, _session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -11730,7 +11735,7 @@ async def test_repeated_foreground_notification_aborts_schedule_one_retry_each(
     )
     reader, writer, _session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -11794,7 +11799,7 @@ async def test_foreground_aborts_after_notification_retry_report_idle(
     )
     reader, writer, _session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -11854,7 +11859,7 @@ async def test_disconnected_wake_turn_reuses_durable_notification_input(
     )
     reader, writer, _session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -11909,7 +11914,7 @@ async def test_send_immediately_after_reconnect_does_not_steal_wake_turn(
         backend_factory=lambda provider, model, home: (backend, model or "offline"),
     )
     reader, writer, _session_id = await _ready_extensions(server)
-    server.controllers.attached().runtime.opened.store.append_agent_notification(
+    seed_completion(server.controllers.attached().runtime.opened.store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -11981,7 +11986,7 @@ async def test_reconnect_runs_pending_notification_turn_once(tmp_path: Path) -> 
     )
     reader, writer, _session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -12021,7 +12026,7 @@ async def test_repeated_resume_does_not_duplicate_notification_turn(
     )
     reader, writer, session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",

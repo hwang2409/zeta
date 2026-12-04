@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from tests.support.fake_backend import FakeBackend
+from tests.support.notification_fixtures import bind_notice_owner
 from tests.support.owned import await_or_fail
 from tests.support.replay_transport import connect_replay, negotiate, replay_server
 from tests.support.serve_close import close_serve
@@ -903,6 +904,7 @@ async def _route_adopt(root, child, grandchild, child_id, grandchild_id) -> None
     await _finalize_child(root, child)
     owner.adopt(grandchild_id, root, None)
     grandchild.finish_agent_lifecycle("completed", final_result="grandchild done")
+    bind_notice_owner(owner, grandchild, grandchild_id)
     await await_or_fail(
         channel.publish_completion(**_completion_kwargs(grandchild, grandchild_id)),
         what="adopted grandchild completion to root",
@@ -932,6 +934,8 @@ async def _route_sealed(root, child, grandchild, child_id, grandchild_id) -> Non
         return await original_commit(item, return_committed_on_cancel=return_committed_on_cancel)
 
     child.commit_delivery_input = gated_commit
+    bind_notice_owner(owner, grandchild, grandchild_id)
+
     publish = asyncio.ensure_future(
         channel.publish_completion(**_completion_kwargs(grandchild, grandchild_id))
     )

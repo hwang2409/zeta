@@ -23,6 +23,7 @@ from ..checkpoints.mutation import (
     execute_mutation,
 )
 from ._pending_prompts import PendingPromptWriterReloadedError
+from ._validation import _ValidatedAgentNotification
 
 if TYPE_CHECKING:
     from ..checkpoints import ConversationEntry
@@ -505,16 +506,19 @@ class _CloseChildApprovalHistoryCommand(_StoreMutationCommand):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class _AppendChildRecoveredCommand(_StoreMutationCommand):
-    run_id: str
-    episode: int
-    path: str
-    description: str
+class _AppendAgentNotificationIfAbsentCommand(_StoreMutationCommand):
+    data: _ValidatedAgentNotification
 
-    suspension: dict | None = None
+    def apply(self, store: ConversationStore) -> tuple[ConversationEntry, bool]:
+        return store._append_validated_agent_notification_if_absent(self.data)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _AppendChildRecoveredCommand(_StoreMutationCommand):
+    data: dict[str, Any]
 
     def apply(self, store: Any) -> Any:
-        return store.append_child_recovered(self.run_id, self.episode, path=self.path, description=self.description, suspension=self.suspension)
+        return store.append_child_recovered(self.data)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

@@ -472,7 +472,7 @@ def render_agent_notification_message(
         identity = _notification_identity(event, identities)
         if identity is None:
             return _unavailable_notification()
-        return render_agent_message(agent_header("recovered", "←", identity, state="running"), state="running")
+        return render_agent_message(_notice_header(event, "recovered", identity, "running"), state="running")
     if kind == "child_idle":
         return _render_child_idle(event, identities)
     if kind == "child_hold":
@@ -511,7 +511,7 @@ def render_child_suspension_message(
         return _unavailable_notification()
     verb, state, text = presentation
     return render_agent_message(
-        agent_header(verb, "←", identity, state=state), result=text, state=state
+        _notice_header(event, verb, identity, state), result=text, state=state
     )
 
 
@@ -553,6 +553,10 @@ def _unavailable_notification() -> Text:
     return Text("background agent notification unavailable", style=theme.ERROR)
 
 
+def _notice_header(event: StreamEvent, verb: str, identity: AgentIdentity, state: str) -> Text:
+    return agent_header(verb, "←", identity, state=state, harness=bounded_child_harness(event.data.get("harness")))
+
+
 def _render_child_question(
     event: StreamEvent,
     identities: AgentIdentityIndex,
@@ -570,7 +574,7 @@ def _render_child_question(
     ):
         return _unavailable_notification()
     return render_agent_message(
-        agent_header("ask", "←", identity, state="pending", harness=bounded_child_harness(event.data.get("harness"))),
+        _notice_header(event, "ask", identity, "pending"),
         body=question,
         options=options,
         result=f'Start the agent_send message with "{reply_prefix(question_id)}".',
@@ -587,7 +591,7 @@ def _render_child_question_withdrawn(
     if identity is None or not isinstance(question_id, str):
         return _unavailable_notification()
     return render_agent_message(
-        agent_header("withdraw", "←", identity, state="withdrawn"),
+        _notice_header(event, "withdraw", identity, "withdrawn"),
         result=f"question {question_id}",
         state="withdrawn",
     )
@@ -605,12 +609,12 @@ def _render_child_idle(
     if report.startswith(prefix):
         # a note travels as child_idle (no stored-format change); the child keeps running
         return render_agent_message(
-            agent_header("note", "←", identity, state="running"),
+            _notice_header(event, "note", identity, "running"),
             body=report.removeprefix(prefix),
             state="running",
         )
     return render_agent_message(
-        agent_header("idle", "←", identity, state="idle"),
+        _notice_header(event, "idle", identity, "idle"),
         body=report,
         state="idle",
     )
@@ -629,7 +633,7 @@ def _render_child_hold(
     ):
         return _unavailable_notification()
     return render_agent_message(
-        agent_header("hold", "←", identity, state="held"),
+        _notice_header(event, "hold", identity, "held"),
         body=report,
         result=f"{reason.replace('_', ' ')} until {until}",
         state="held",
@@ -689,10 +693,7 @@ def _render_child_completion(
         state, state_conflict = _completion_state(event.data)
     except (TypeError, ValueError):
         return _unavailable_notification()
-    header = agent_header(
-        "complete", "←", identity, state=state,
-        harness=bounded_child_harness(event.data.get("harness")),
-    )
+    header = _notice_header(event, "complete", identity, state)
     for stat in _notification_stats(event.data):
         header.append(f" · {stat}", style=theme.NOTICE)
     text = event.data.get("text")
