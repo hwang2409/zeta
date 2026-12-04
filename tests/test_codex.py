@@ -55,14 +55,14 @@ def test_tool_argument_deltas_parse_only_at_item_completion(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     loads = 0
-    original_loads = codex_module.json.loads
+    original_loads = json.loads
 
     def counting_loads(value, *args, **kwargs):
         nonlocal loads
         loads += 1
         return original_loads(value, *args, **kwargs)
 
-    monkeypatch.setattr(codex_module.json, "loads", counting_loads)
+    monkeypatch.setattr(json, "loads", counting_loads)
     items: dict[int, codex_module._ItemState] = {}
     blocks: dict[codex_module.BlockKey, codex_module._BlockState] = {}
     usage: dict[str, object] = {}
