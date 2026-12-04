@@ -160,7 +160,7 @@ async def test_participant_settings_ended_mid_request_do_not_commit(tmp_path, mo
 
     async def held_switch(context, loop, *args, **kwargs):
         entered.set()
-        await release.wait()
+        await await_or_fail(release.wait(), what="test releases the held settings request")
         return await switch_model(context, loop, *args, **kwargs)
 
     # test-contract: seam hold an admitted settings request so its interaction can end before commit.
