@@ -7,13 +7,14 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import Enum, auto
 from itertools import count
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from rich.panel import Panel
 
-from ..core.approval import ApprovalDecision, ApprovalPolicy, ApprovalRequest
-from ..tools._shared.shell import trusted_macro_display
 from .render import render_approval_card
+
+if TYPE_CHECKING:
+    from ..core.approval import ApprovalDecision, ApprovalPolicy, ApprovalRequest
 
 
 class RuntimeResult(Enum):
@@ -175,6 +176,8 @@ class ForkRuntimeMixin:
 
 def _approval_card(item: OwnedApproval, shortcut: bool, label: str | None) -> Panel:
     request = item.request
+    from ..tools._shared.shell import trusted_macro_display
+
     return render_approval_card(
         request.tool_call.name,
         request.tool_call.arguments,

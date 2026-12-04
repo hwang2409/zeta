@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import gc
-import json
 import logging
 import os
 import sys
@@ -18,6 +17,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Any
 
+from .._fast_json import dumps_bytes
 from ..core.fsio import write_all
 
 logger = logging.getLogger(__name__)
@@ -126,8 +126,9 @@ class TUIStallWatchdog:
         loop = self._loop
         if loop is None:
             return
+        answered = threading.Event()
         while not self._stop.is_set():
-            answered = threading.Event()
+            answered.clear()
             self._gc_probe_start = (self._gc_totals, self._gc_started, time.perf_counter())
             gc_probe_start = self._gc_probe_start
             started_monotonic = self._clock()
@@ -135,11 +136,11 @@ class TUIStallWatchdog:
             if self._before_probe is not None:
                 self._before_probe()
             loop.call_soon_threadsafe(answered.set)
-            stacks: dict[tuple[tuple[str, int, str], ...], list[int]] = {}
+            stacks: dict[tuple[tuple[str, int, str], ...], list[int]] | None = None
             other_threads: dict[
                 tuple[int, str],
                 dict[tuple[tuple[str, int, str], ...], list[int]],
-            ] = {}
+            ] | None = None
             observed_thread_count = 0
             next_sample = started_monotonic + self.stall_threshold
             while not answered.wait(self.probe_interval):
@@ -148,16 +149,19 @@ class TUIStallWatchdog:
                 now = self._clock()
                 if now < next_sample:
                     continue
+                if stacks is None:
+                    stacks = {}
+                    other_threads = {}
                 observed_thread_count = max(
                     observed_thread_count,
-                    self._sample_stacks(stacks, other_threads),
+                    self._sample_stacks(stacks, other_threads),  # type: ignore[arg-type]
                 )
                 next_sample = now + self.sample_interval
             self._finish_probe(
                 started_monotonic,
                 started_utc,
-                stacks,
-                other_threads,
+                stacks if stacks is not None else {},
+                other_threads if other_threads is not None else {},
                 observed_thread_count,
                 gc_probe_start,
             )
@@ -452,9 +456,7 @@ def _encode_bounded_record(record: dict[str, Any], max_bytes: int) -> bytes:
             frame_limit=frame_limit,
             thread_limit=thread_limit,
         )
-        encoded = (
-            json.dumps(reduced, separators=(",", ":"), ensure_ascii=False) + "\n"
-        ).encode("utf-8")
+        encoded = dumps_bytes(reduced) + b"\n"
         if len(encoded) <= max_bytes:
             return encoded
     raise ValueError("TUI stall diagnostic metadata exceeds the log size limit")

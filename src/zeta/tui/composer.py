@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from prompt_toolkit.application import get_app
 from prompt_toolkit.buffer import Buffer
@@ -36,7 +36,6 @@ from ..protocol.types import (
     TextContent,
     with_message_origin,
 )
-from ..submission.notification_retry import NotificationFailure, NotificationOutcome
 from . import theme
 from ._attachments import (
     ATTACHMENT_MAX_TEXT_BYTES,  # noqa: F401 - preserve the composer import
@@ -64,6 +63,9 @@ from .key_bindings import (
 from .paste_runtime import StagedImage
 from .render import is_retryable_error, render_event
 from .user import displayed_user_text, user_message
+
+if TYPE_CHECKING:
+    from ..submission.notification_retry import NotificationFailure, NotificationOutcome
 
 SPINNER_INTERVAL = 0.2
 AGENT_TRANSCRIPT_REFRESH_INTERVAL = 1.0
@@ -246,6 +248,8 @@ class TurnConsumerMixin:
             ) as event_stream:
                 async for event in event_stream:
                     if notification and event.type is StreamEventType.ERROR:
+                        from ..submission.notification_retry import NotificationFailure
+
                         notification_failure = NotificationFailure(
                             event.error or ErrorInfo("backend_error", "notification turn failed"),
                             event.data,
@@ -255,6 +259,8 @@ class TurnConsumerMixin:
                         and event.type is StreamEventType.MESSAGE_END
                         and event.data.get("stop_reason") == "refusal"
                     ):
+                        from ..submission.notification_retry import NotificationFailure
+
                         notification_failure = NotificationFailure(
                             ErrorInfo("refusal", "provider refused the notification turn")
                         )
@@ -334,6 +340,8 @@ class TurnConsumerMixin:
             raise
         except Exception as exc:
             if notification:
+                from ..submission.notification_retry import NotificationFailure
+
                 notification_failure = NotificationFailure(exc)
             self._flush_stream_kind(preserve_inline=True)
             self._presenter.reset_assistant_unit()

@@ -118,26 +118,37 @@ class SubmissionPipeline(ApprovalPipelineMixin):
 
     @property
     def active(self) -> bool:
-        try:
-            current = asyncio.current_task()
-        except RuntimeError:
-            current = None
-        if self._slash_tasks and current not in self._slash_tasks.values():
-            # A running slash command is work; only the command itself ignores it.
+        if self._durable_tasks:
             return True
-        return any(
-            (
-                entry.state in self._NONTERMINAL or entry is self._provider_entry
-            )
-            and entry.submission.id not in self._slash_tasks
-            for entry in self._entries.values()
-        ) or (
-            not self._slash_tasks
-            and any(
-                isinstance(message, (_Submit, _Retry))
-                for message in (*self._deferred, *self._messages._queue)
-            )
-        ) or bool(self._durable_tasks)
+        slash_tasks = self._slash_tasks
+        if slash_tasks:
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                current = None
+            if current not in slash_tasks.values():
+                # A running slash command is work; only the command itself ignores it.
+                return True
+        entries = self._entries
+        if entries:
+            nonterminal = self._NONTERMINAL
+            provider_entry = self._provider_entry
+            for entry in entries.values():
+                if (
+                    entry.state in nonterminal or entry is provider_entry
+                ) and entry.submission.id not in slash_tasks:
+                    return True
+        if not slash_tasks:
+            if self._deferred:
+                for message in self._deferred:
+                    if isinstance(message, (_Submit, _Retry)):
+                        return True
+            queue = self._messages._queue
+            if queue:
+                for message in queue:
+                    if isinstance(message, (_Submit, _Retry)):
+                        return True
+        return False
 
     @property
     def has_pending(self) -> bool:

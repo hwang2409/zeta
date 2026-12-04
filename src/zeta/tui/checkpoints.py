@@ -14,7 +14,6 @@ from typing import Any
 from rich.console import RenderableType
 from rich.text import Text
 
-from ..agent.turn_limit import project_notification_data
 from ..core.checkpoints import BranchInfo, ConversationIntegrityError, load_session_json
 from ..core.checkpoints.workspace import (
     SIZE_NOTICE_THRESHOLD_BYTES,
@@ -24,7 +23,6 @@ from ..core.checkpoints.workspace import (
     WorkspaceSnapshotStore,
     git_repo_root,
 )
-from ..core.context_parts.code_audit import code_projection, nested_call_data
 from ..core.gc_policy import freeze_long_lived_heap
 from ..protocol.types import (
     ASSISTANT_RESPONSE_ABORTED,
@@ -808,6 +806,8 @@ class CheckpointTranscriptMixin:
                             rendered_notifications.append(entry.id)
                             yield
                             continue
+                        from ..agent.turn_limit import project_notification_data
+
                         data = {
                             "notification_id": entry.id,
                             **project_notification_data(entry.data),
@@ -931,6 +931,8 @@ def render_replayed_message(
             tool_call=tool_calls.get(message.tool_result.tool_call_id),
             tool_result=message.tool_result,
         )
+        from ..core.context_parts.code_audit import code_projection, nested_call_data
+
         result = message.tool_result
         projection = code_projection(result.structured_content)
         replay = getattr(presenter, "replay_tool_result", None)

@@ -5,25 +5,55 @@ from __future__ import annotations
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from markdown_it import MarkdownIt
-from mdit_py_plugins.tasklists import tasklists_plugin
 from rich import box
 from rich.cells import cell_len
 from rich.console import Console, Group, RenderableType
-from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
 from .. import theme
 from .base import strip_terminal_controls as _strip_terminal_controls
 
-_MARKDOWN = (
-    MarkdownIt("commonmark").enable(("table", "strikethrough")).use(tasklists_plugin)
-)
+if TYPE_CHECKING:
+    from markdown_it import MarkdownIt
+    from rich.syntax import Syntax
+
+class _LazyMarkdown:
+    """Defer importing markdown_it until the first parse or attribute access."""
+
+    def __init__(self) -> None:
+        object.__setattr__(self, "_instance", None)
+
+    def _load(self) -> MarkdownIt:
+        instance: MarkdownIt | None = object.__getattribute__(self, "_instance")
+        if instance is None:
+            from markdown_it import MarkdownIt
+            from mdit_py_plugins.tasklists import tasklists_plugin
+
+            instance = (
+                MarkdownIt("commonmark")
+                .enable(("table", "strikethrough"))
+                .use(tasklists_plugin)
+            )
+            object.__setattr__(self, "_instance", instance)
+        return instance
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._load(), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(self._load(), name, value)
+
+
+_MARKDOWN: Any = _LazyMarkdown()
 _MAX_MARKDOWN_SECONDS = 1.0
 _MAX_MARKDOWN_TABLE_ROWS = 1_000
+
+
+def _get_markdown() -> Any:
+    return _MARKDOWN
 
 
 @dataclass(slots=True)
@@ -130,12 +160,14 @@ def _inline_child(node: _MarkdownNode) -> Text:
 def render_line(value: str) -> Text:
     """Render one inline markdown value through markdown-it."""
 
-    token = _MARKDOWN.parseInline(value)[0]
+    token = _get_markdown().parseInline(value)[0]
     return _render_inline_tokens(token.children or [])
 
 
 def render_code(value: str, language: str = "text") -> Syntax:
     """Render a complete code block with syntax highlighting."""
+
+    from rich.syntax import Syntax
 
     return Syntax(
         value,
@@ -398,7 +430,7 @@ class MarkdownDocument:
         self._parsed = True
         started = time.monotonic()
         try:
-            tokens = _MARKDOWN.parse(self.source)
+            tokens = _get_markdown().parse(self.source)
             if time.monotonic() - started > _MAX_MARKDOWN_SECONDS:
                 raise TimeoutError("markdown rendering exceeded its time budget")
             self.nodes = _token_tree(tokens)

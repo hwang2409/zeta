@@ -31,7 +31,6 @@ from rich.cells import cell_len
 import zeta
 
 from ..runtime.update_notice import process_update_monitor
-from ..core.session import _preview_text
 from . import theme
 from .agent_card import AgentNavigation
 from .cards.picker_card import PickerCardControl
@@ -268,6 +267,8 @@ def queued_lines(panel: QueuedPanel, terminal_width: int) -> StyleAndTextTuples:
         fragments.append(
             (f"fg:{theme.CHROME}", f"{indent}queued · {panel.label} · {len(messages)}")
         )
+    from ..core.session import _preview_text
+
     width = max(1, content_width(terminal_width) - 2)
     for message in messages[:QUEUED_VISIBLE_ROWS]:
         fragments += [
@@ -331,6 +332,8 @@ def composer_content_width(terminal_width: int) -> int:
 
 
 def resume_picker_line(value: str, width: int) -> str:
+    from ..core.session import _preview_text
+
     return " " * CONTENT_MARGIN + _preview_text(value, limit=width)
 
 

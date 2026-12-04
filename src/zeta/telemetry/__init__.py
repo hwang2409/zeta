@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Self
@@ -40,6 +40,8 @@ class TelemetryError(RuntimeError):
 
 class SpanHandle:
     """A fixed, metadata-only span interface."""
+
+    __slots__ = ("_implementation",)
 
     def __init__(self, implementation: object | None = None) -> None:
         self._implementation = implementation
@@ -123,12 +125,80 @@ class SpanHandle:
             self._implementation.fail(error, code=code)
 
 
-# the disabled facade hands out this one handle, so a disabled span allocates nothing.
-_NOOP = SpanHandle()
+class _NoopSpanHandle(SpanHandle):
+    """Zero-branch no-op span handle for disabled telemetry."""
+
+    __slots__ = ()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, traceback: object) -> bool:
+        return False
+
+    def set_usage(
+        self, *, input_tokens: int, output_tokens: int, total_tokens: int,
+        cache_read_tokens: int | None = None, cache_write_tokens: int | None = None,
+    ) -> None:
+        return None
+
+    def retry(self, *, attempt: int, reason: str, delay: int, after: bool) -> None:
+        return None
+
+    def approval_requested(self, *, decision: str, scope: str | None = None) -> None:
+        return None
+
+    def approval_resolved(self, *, decision: str | None, duration: int, scope: str | None = None) -> None:
+        return None
+
+    def set_response(
+        self, *, finish_reason: str | None = None, model: str | None = None,
+        ttft_ns: int | None = None, retry_count: int | None = None,
+    ) -> None:
+        return None
+
+    def set_outcome(self, outcome: str) -> None:
+        return None
+
+    def set_tool_count(self, *, tool_count: int) -> None:
+        return None
+
+    def set_sizes(self, *, argument_bytes: int, result_bytes: int) -> None:
+        return None
+
+    def set_compaction(self, *, tokens_after: int) -> None:
+        return None
+
+    def invalid_propagation(self) -> None:
+        return None
+
+    def set_mcp_request(self, *, request_id: int, protocol_version: str | None) -> None:
+        return None
+
+    def fail(self, error: object | None, *, code: str | None = None) -> None:
+        return None
+
+
+class _NullContext(AbstractContextManager[None]):
+    __slots__ = ()
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, exc_type: object, exc: object, traceback: object) -> bool:
+        return False
+
+
+# the disabled facade hands out these singletons, so disabled telemetry allocates nothing.
+_NOOP: SpanHandle = _NoopSpanHandle()
+_NULL_CONTEXT = _NullContext()
+_DISABLED_STATUS = TelemetryStatus(False, "off")
 
 
 class Telemetry:
     """A process-owned, optional telemetry provider."""
+
+    __slots__ = ("_implementation", "_receiver")
 
     def __init__(self, implementation: object | None = None, receiver: object | None = None) -> None:
         self._implementation = implementation
@@ -161,7 +231,7 @@ class Telemetry:
 
     def status(self) -> TelemetryStatus:
         if self._implementation is None:
-            return TelemetryStatus(False, "off")
+            return _DISABLED_STATUS
         return self._implementation.status()
 
     def receiver(self) -> ReceiverState | None:
@@ -179,13 +249,10 @@ class Telemetry:
             return {}
         return self._implementation.current_trace_context()
 
-    @contextmanager
-    def use_trace_context(self, carrier: Mapping[str, str]) -> Iterator[None]:
+    def use_trace_context(self, carrier: Mapping[str, str]) -> AbstractContextManager[None]:
         if self._implementation is None:
-            yield
-            return
-        with self._implementation.use_trace_context(carrier):
-            yield
+            return _NULL_CONTEXT
+        return self._implementation.use_trace_context(carrier)
 
     def extract(self, carrier: Mapping[str, str]) -> dict[str, str]:
         if self._implementation is None:

@@ -9,7 +9,6 @@ from prompt_toolkit.filters import to_filter
 from prompt_toolkit.layout.controls import BufferControl
 from rich.text import Text
 
-from ...core.session import env_home
 from ...diagnostics.tui_stalls import start_tui_stall_watchdog
 from .. import theme
 from ..cards.picker_card import PickerCardControl
@@ -136,6 +135,8 @@ class PromptRuntimeMixin:
         self._exit_requested = False
         self._run_result = RuntimeResult.EXIT
         self._decisions_switching = False
+        from ...core.session import env_home
+
         watchdog = start_tui_stall_watchdog(
             asyncio.get_running_loop(),
             zeta_home=self._zeta_home or env_home(),

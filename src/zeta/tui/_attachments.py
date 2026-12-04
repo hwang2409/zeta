@@ -14,6 +14,7 @@ from collections.abc import Callable, Mapping
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from ..core.process_env import subprocess_env
@@ -23,7 +24,6 @@ from ..core.session_files import (
     session_root,
     write_session_file,
 )
-from ..core.store import ConversationStore
 from ..media.image_normalization import normalize_image_bytes
 from ..media.image_policy import ImagePolicy
 from ..media.images import image_signature_matches
@@ -35,6 +35,9 @@ from ..protocol.types import (
     TextContent,
     with_message_origin,
 )
+
+if TYPE_CHECKING:
+    from ..core.store import ConversationStore
 
 ATTACHMENT_MAX_TEXT_BYTES = 200 * 1024
 ATTACHMENT_TOKEN_RE = re.compile(r'(?<!\S)@(?:"([^"\n]+)"|([^\s]+))')

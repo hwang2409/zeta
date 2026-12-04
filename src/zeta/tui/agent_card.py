@@ -78,10 +78,12 @@ from .cards.shared import (
 from .cards.shared import (
     scan_tool_output as _scan_tool_output,
 )
-from .cards.tool import TOOL_CARD_REGISTRY, register_tool_card
 from .checkpoints import render_replayed_message
 from .todo import TodoSnapshot
 from .user import displayed_user_text, user_message
+
+if TYPE_CHECKING:
+    from .cards.tool import TOOL_CARD_REGISTRY, register_tool_card
 
 __all__ = [
     "MAX_AGENT_SCAN_BYTES",
@@ -108,6 +110,18 @@ __all__ = [
 
 _AGENT_REFRESH_INTERVAL_SECONDS = 1.0
 _AGENT_IDLE_REFRESH_INTERVAL_SECONDS = 4.0
+
+_LAZY_TOOL_CARD_EXPORTS = frozenset({"TOOL_CARD_REGISTRY", "register_tool_card"})
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_TOOL_CARD_EXPORTS:
+        from .cards import tool as _tool_cards
+
+        value = getattr(_tool_cards, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 async def _anchored_pages(source: Any, anchor: tuple[Any, ...] | None) -> tuple[Any, ...]:

@@ -6,16 +6,10 @@ import asyncio
 from pathlib import Path
 from uuid import uuid4
 
-from ...agent.pending_delivery import NotificationInput
 from ...core.abort import AbortSignal
 from ...core.commands.custom_commands import CustomCommand
 from ...protocol.types import StreamEvent, StreamEventType, ToolCall, ToolResult
 from ...submission.model import Submission
-from ...tools._shared.shell import (
-    forget_macro_display,
-    register_macro_display,
-    run_shell_macro,
-)
 
 # Default timeout for ad-hoc ``!cmd`` passthrough commands from the composer.
 PASSTHROUGH_TIMEOUT = 30.0
@@ -32,6 +26,8 @@ class CommandRuntimeMixin:
         abort_signal: AbortSignal,
     ) -> str:
         """Run a macro child owned by the submission pipeline."""
+
+        from ...tools._shared.shell import forget_macro_display, register_macro_display
 
         call = ToolCall(
             f"macro-{uuid4().hex}",
@@ -65,6 +61,8 @@ class CommandRuntimeMixin:
                 "timeout": command.timeout,
             },
         )
+        from ...tools._shared.shell import register_macro_display
+
         register_macro_display(
             call.id,
             command=command.render(args),
@@ -112,6 +110,8 @@ class CommandRuntimeMixin:
             event.data["submission_id"] = submission_id
             self._handle_tool_event(event)
             self._invalidate_prompt()
+
+        from ...tools._shared.shell import forget_macro_display, run_shell_macro
 
         try:
             result = await run_shell_macro(
@@ -196,6 +196,12 @@ class CommandRuntimeMixin:
             "bash",
             {"command": target, "timeout": PASSTHROUGH_TIMEOUT},
         )
+        from ...tools._shared.shell import (
+            forget_macro_display,
+            register_macro_display,
+            run_shell_macro,
+        )
+
         register_macro_display(call.id, command=target, argv=())
         abort_signal = self.loop.tool_registry.abort_signal.registry.new_generation()
         previous_abort_signal = getattr(self, "_standalone_abort_signal", None)
@@ -311,6 +317,8 @@ class CommandRuntimeMixin:
                     text = f"background macro /{command.name} failed with exit {exit_code}"
                 if isinstance(note, str) and note:
                     text += f": {note}"
+                from ...agent.pending_delivery import NotificationInput
+
                 await self.loop.step_delivery.produce(
                     NotificationInput(
                         "macro_completion",

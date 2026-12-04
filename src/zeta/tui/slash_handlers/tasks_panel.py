@@ -14,7 +14,6 @@ import time
 
 from prompt_toolkit.document import Document
 
-from ...tools._shared.run_work import task_elapsed_seconds, task_status
 from ..cards.tasks_panel import (
     OUTPUT_TAIL_BYTES,
     BackgroundTasksPanel,
@@ -203,6 +202,8 @@ class BackgroundTasksMixin:
         tasks = registry.snapshot()
         if not tasks:
             return "no background tasks in this session"
+        from ...tools._shared.run_work import task_elapsed_seconds, task_status
+
         now = time.monotonic()
         lines = ["background tasks:"]
         for task in tasks:

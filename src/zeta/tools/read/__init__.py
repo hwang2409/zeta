@@ -58,26 +58,60 @@ async def _read_handle(
         line_has_data = False
         line_started = False
 
-    def append_character(character: str) -> None:
-        nonlocal line_has_data, line_started, pending_carriage_return
+    def append_chunk(text: str) -> None:
+        nonlocal line_has_data, line_index, line_started, pending_carriage_return, selected_count
+        if not text:
+            return
         if pending_carriage_return:
             pending_carriage_return = False
             append_newline()
-            if character == "\n":
-                return
-        if character == "\r":
+            if text[0] == "\n":
+                text = text[1:]
+                if not text:
+                    return
+        if text[-1] == "\r":
             pending_carriage_return = True
+            text = text[:-1]
+            if not text:
+                return
+        if limit is not None and selected_count >= limit:
             return
-        if character == "\n":
+        if "\r" in text:
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
+        if "\n" not in text:
+            line_has_data = True
+            if line_index >= offset:
+                if not line_started:
+                    output.begin_line()
+                    line_started = True
+                output.append(text)
+            return
+        parts = text.split("\n")
+        newline_count = len(parts) - 1
+        if line_index + newline_count < offset:
+            line_index += newline_count
+            line_has_data = bool(parts[-1])
+            line_started = False
+            return
+        for part in parts[:-1]:
+            if part:
+                line_has_data = True
+                if line_index >= offset and (limit is None or selected_count < limit):
+                    if not line_started:
+                        output.begin_line()
+                        line_started = True
+                    output.append(part)
             append_newline()
-            return
-        line_has_data = True
-        if line_index < offset or (limit is not None and selected_count >= limit):
-            return
-        if not line_started:
-            output.begin_line()
-            line_started = True
-        output.append(character)
+            if limit is not None and selected_count >= limit:
+                return
+        tail = parts[-1]
+        if tail:
+            line_has_data = True
+            if line_index >= offset and (limit is None or selected_count < limit):
+                if not line_started:
+                    output.begin_line()
+                    line_started = True
+                output.append(tail)
 
     await _yield_for_abort(abort_signal)
     while True:
@@ -88,11 +122,9 @@ async def _read_handle(
         digest.update(chunk)
         line_count += chunk.count(b"\n")
         last_byte = chunk[-1]
-        for character in decoder.decode(chunk, final=False):
-            append_character(character)
+        append_chunk(decoder.decode(chunk, final=False))
         await _yield_for_abort(abort_signal)
-    for character in decoder.decode(b"", final=True):
-        append_character(character)
+    append_chunk(decoder.decode(b"", final=True))
     if pending_carriage_return:
         pending_carriage_return = False
         append_newline()

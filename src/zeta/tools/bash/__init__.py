@@ -143,9 +143,12 @@ def _result_hint(
             words = words[1:]
         if words and words[0] in _GREP_TOOLS:
             return "exit 1 from grep means no match"
-    if exit_code == 8 and re.search(r"\bgh\s+pr\s+checks\b", command):
+    if exit_code == 8 and _GH_PR_CHECKS.search(command):
         return "exit 8 from gh pr checks means checks are pending"
     return None
+
+
+_GH_PR_CHECKS = re.compile(r"\bgh\s+pr\s+checks\b")
 
 
 _DURATION = re.compile(r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)([smhd]?)")

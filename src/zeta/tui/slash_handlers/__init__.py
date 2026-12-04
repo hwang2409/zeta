@@ -18,31 +18,16 @@ from prompt_toolkit.enums import EditingMode
 from rich.console import RenderableType
 from rich.text import Text
 
-from ...accounts import (
-    AccountError,
-    AccountId,
-    AccountListSnapshot,
-    AccountUsage,
-    account_provider,
-)
-from ...accounts.store import rename_account_command
-from ...core.commands.plan_commands import run_implement_command, run_plan_command
-from ...core.commands.slash_registry import SlashLock, waiting_message
-from ...memory.user_authorization import MemoryMutationAuthorization
 from ...model_input import ModelInputEnvelope
-from ...project_registry import ProjectRegistryError
 from ...protocol.types import StreamEvent, StreamEventType
-from ...telemetry.receiver.process import OTLP_URL
-from ...tools._shared.user_discovery import trust_project_tools
 from .. import theme as _theme
 from ..models import known_models, match_models, validate_model_name
 from ..render import render_event
-from .accounts_picker import AccountsPicker
-from .model_picker import ModelPicker
-from .permissions import format_permissions, revoke_permissions
 
 if TYPE_CHECKING:
+    from ...accounts import AccountId, AccountListSnapshot
     from ...core.approval import ApprovalDecision
+    from ...core.commands.slash_registry import SlashLock
     from ...core.slash import SlashStatus, SlashStatusSnapshot
 
 
@@ -56,6 +41,7 @@ class SlashHandlerMixin:
     @functools.cached_property
     def slash_lock(self) -> SlashLock:
         """The TUI waits visibly behind the running command."""
+        from ...core.commands.slash_registry import SlashLock, waiting_message
 
         return SlashLock(
             contended=lambda holder: self._print_system(waiting_message(holder)),
@@ -84,6 +70,7 @@ class SlashHandlerMixin:
     def slash_permissions(self, args: str) -> str:
         """Inspect the active policy or explicitly revoke session grants."""
         from ...core.session import env_home
+        from .permissions import format_permissions, revoke_permissions
 
         registry = self.loop.tool_registry
         if args.strip():
@@ -175,6 +162,8 @@ class SlashHandlerMixin:
             return None
         state = receiver.state if receiver.error is None else f"{receiver.state} ({receiver.error})"
         exported = self.telemetry.status()
+        from ...telemetry.receiver.process import OTLP_URL
+
         if exported.last_export_ns is None:
             return f"{OTLP_URL} {state}, no export yet"
         age = max(0, (time.time_ns() - exported.last_export_ns) // 1_000_000_000)
@@ -293,6 +282,8 @@ class SlashHandlerMixin:
     def _show_accounts_picker(self, snapshot: AccountListSnapshot) -> str:
         displays = snapshot.displays
         self._dismiss_accounts_picker()
+        from .accounts_picker import AccountsPicker
+
         picker = AccountsPicker(
             tuple(item.account for item in displays),
             snapshot.selected,
@@ -369,6 +360,8 @@ class SlashHandlerMixin:
                 return f"account unchanged: {unavailable}"
             if context is None:
                 return "accounts unavailable for this session"
+            from ...accounts.store import rename_account_command
+
             return await asyncio.to_thread(rename_account_command, context.store, args)
         if context is None:
             return "accounts unavailable for this session"
@@ -388,6 +381,8 @@ class SlashHandlerMixin:
             snapshot = await context.list_snapshot()
             alternative = event.data.get("alternative")
             if event.data.get("action") == "switch" and isinstance(alternative, str):
+                from ...accounts import AccountListSnapshot
+
                 snapshot = AccountListSnapshot(
                     tuple(
                         item
@@ -428,6 +423,8 @@ class SlashHandlerMixin:
         self._repaint_accounts_picker()
 
         async def refresh() -> None:
+            from ...accounts import AccountError, AccountUsage
+
             try:
                 refreshed = await asyncio.to_thread(
                     lambda: asyncio.run(
@@ -463,6 +460,8 @@ class SlashHandlerMixin:
         account = picker.highlighted
 
         async def set_default() -> None:
+            from ...accounts import AccountError
+
             if self._block_account_mutation():
                 return
             try:
@@ -503,6 +502,8 @@ class SlashHandlerMixin:
             return None
 
         async def logout() -> None:
+            from ...accounts import AccountError
+
             if self._block_account_mutation():
                 return
             try:
@@ -548,6 +549,8 @@ class SlashHandlerMixin:
             return None
         account = picker.highlighted
         context = self.loop.account_context
+
+        from ...accounts import account_provider
 
         current_provider = account_provider(self.provider)
 
@@ -601,6 +604,8 @@ class SlashHandlerMixin:
             picker.switching_unavailable = unavailable
             self._repaint_accounts_picker()
             return
+        from ...accounts import AccountError
+
         try:
             await context.switch_active(
                 self.loop,
@@ -732,6 +737,8 @@ class SlashHandlerMixin:
         """Draw the picker card; its keys take over while the composer is empty."""
 
         self._dismiss_model_picker()
+        from .model_picker import ModelPicker
+
         picker = ModelPicker(self.provider, choices, self.model, query)
         self._model_picker = picker
         self._invalidate_prompt()
@@ -836,9 +843,13 @@ class SlashHandlerMixin:
         return self._plan_mode_background_blocker()
 
     async def slash_plan(self, args: str) -> str | ModelInputEnvelope:
+        from ...core.commands.plan_commands import run_plan_command
+
         return await run_plan_command(self, args)
 
     async def slash_implement(self, args: str) -> str | ModelInputEnvelope:
+        from ...core.commands.plan_commands import run_implement_command
+
         return await run_implement_command(self, args)
 
     def _plan_mode_background_blocker(self) -> str | None:
@@ -891,6 +902,8 @@ class SlashHandlerMixin:
             )
         if discovery is None or not pending:
             return "tools: no project tools waiting for trust"
+        from ...tools._shared.user_discovery import trust_project_tools
+
         notices, trusted = trust_project_tools(self.loop.tool_registry, discovery)
         self.loop.tool_schemas = tuple(self.loop.tool_registry.schemas)
         for notice in notices:
@@ -983,6 +996,7 @@ class SlashHandlerMixin:
             return "project registry unavailable"
         from ...core.project_context import project_command_view
         from ...core.session import SessionError
+        from ...project_registry import ProjectRegistryError
 
         initialize = args.strip() == "init"
         try:
@@ -1021,6 +1035,8 @@ class SlashHandlerMixin:
         memory_cmd = globals().get("run_memory_command")
         if memory_cmd is None:
             from ...project_memory_commands import run_memory_command as memory_cmd
+        from ...memory.user_authorization import MemoryMutationAuthorization
+
         result = await asyncio.to_thread(
             memory_cmd,
             registry,
