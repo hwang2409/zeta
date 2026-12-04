@@ -337,6 +337,8 @@ def format_thought(duration: float | None = None) -> Text:
 def _strip_thought_emphasis(value: str) -> str:
     """Remove paired emphasis markers while preserving backticked spans."""
 
+    if "**" not in value and "__" not in value:
+        return value
     marker_positions: dict[str, list[tuple[int, int]]] = {"**": [], "__": []}
     index = 0
     while index < len(value):
@@ -403,6 +405,8 @@ def render_thought_live(value: str, *, provider: str | None = None) -> Text:
 def _incomplete_control_start(value: str) -> int | None:
     """Find a trailing terminal control that needs more streamed input."""
 
+    if "\x1b" not in value:
+        return None
     index = 0
     while index < len(value):
         if value[index] != "\x1b":
@@ -437,6 +441,8 @@ def _incomplete_control_start(value: str) -> int | None:
 def _incomplete_emphasis_start(value: str) -> int | None:
     """Find markup whose eventual pair would change Codex thought rendering."""
 
+    if "*" not in value and "_" not in value and "`" not in value:
+        return None
     positions: dict[str, list[int]] = {"**": [], "__": []}
     candidates: list[int] = []
     index = 0
