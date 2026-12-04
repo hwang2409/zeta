@@ -494,6 +494,7 @@ class ContextAssembler(ContextMarkerMixin):
                 bypass_eviction_hysteresis=bypass_eviction_hysteresis,
                 emergency=emergency,
                 reserved_estimator_tokens=reserved_estimator_tokens,
+                system_append=system_append,
             )
             # telemetry only records values the code already has: no store reads here
             span.set_compaction(tokens_after=context.token_count)
@@ -518,6 +519,7 @@ class ContextAssembler(ContextMarkerMixin):
         bypass_eviction_hysteresis: bool,
         emergency: bool,
         reserved_estimator_tokens: int,
+        system_append: str,
     ) -> AssembledContext:
         branch_id = self._branch_id(branch)
         items = preparation.items
@@ -563,6 +565,7 @@ class ContextAssembler(ContextMarkerMixin):
             target_ratio=EMERGENCY_TARGET_RATIO if emergency else TARGET_RATIO,
             assembly_budget=assembly_budget,
             reserved_estimator_tokens=reserved_estimator_tokens,
+            system_append=system_append,
         )
         if evicted is not None:
             return evicted
@@ -771,6 +774,7 @@ class ContextAssembler(ContextMarkerMixin):
         *,
         backend: CompletionBackend | None,
         force: bool,
+        system_append: str,
         **kwargs: Any,
     ) -> AssembledContext | None:
         """Plan eviction off-loop, then commit only a still-current plan."""
@@ -851,6 +855,7 @@ class ContextAssembler(ContextMarkerMixin):
                     bypass_eviction_hysteresis=kwargs["bypass_hysteresis"],
                     emergency=kwargs["target_ratio"] == EMERGENCY_TARGET_RATIO,
                     reserved_estimator_tokens=kwargs["reserved_estimator_tokens"],
+                    system_append=system_append,
                 )
             return None
 
