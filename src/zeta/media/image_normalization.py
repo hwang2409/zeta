@@ -10,12 +10,12 @@ import asyncio
 import hashlib
 import json
 import os
-import pickle
 import subprocess
 import sys
 import tempfile
 import time
 from dataclasses import asdict, dataclass
+from typing import BinaryIO
 
 from ..core.process_env import subprocess_env
 from .image_policy import ImagePolicy
@@ -246,6 +246,38 @@ async def _watch_worker(process: asyncio.subprocess.Process) -> str | None:
     return None
 
 
+def _read_worker_result(output: BinaryIO) -> NormalizationResult:
+    try:
+        metadata = output.readline(64 * 1024)
+        if not metadata.endswith(b"\n"):
+            raise ValueError
+        payload = json.loads(metadata)
+        kind = payload["kind"]
+        body_size = os.fstat(output.fileno()).st_size - output.tell()
+        if kind == "image":
+            image = payload["image"]
+            if not isinstance(image, dict):
+                raise ValueError
+            data_size = image.pop("data_size")
+            if data_size is None and body_size == 0:
+                data = None
+            elif type(data_size) is int and data_size == body_size >= 0:
+                data = output.read(data_size)
+                if len(data) != data_size:
+                    raise ValueError
+            else:
+                raise ValueError
+            return NormalizationResult(image=PreparedImage(data=data, **image))
+        if body_size == 0:
+            if kind == "text":
+                return NormalizationResult(utf8_text=True)
+            if kind == "error" and isinstance(payload["error"], str):
+                return NormalizationResult(error=payload["error"])
+    except (KeyError, RecursionError, TypeError, ValueError):
+        pass
+    return NormalizationResult(error="invalid image worker response")
+
+
 async def normalize_image_bytes(data: bytes, policy: ImagePolicy) -> PreparedImage:
     """Normalize an in-memory image through the isolated worker."""
 
@@ -342,11 +374,6 @@ async def prepare_image(
                 return NormalizationResult(
                     error=f"image worker failed: {detail or process.returncode}"
                 )
-            payload = pickle.load(output)
-            if payload["kind"] == "image":
-                return NormalizationResult(image=PreparedImage(**payload["image"]))
-            if payload["kind"] == "text":
-                return NormalizationResult(utf8_text=True)
-            return NormalizationResult(error=payload["error"])
+            return _read_worker_result(output)
     finally:
         os.close(file_descriptor)

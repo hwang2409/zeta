@@ -4,6 +4,7 @@ import binascii
 import io
 import json
 import os
+import pickle
 import resource
 import struct
 import subprocess
@@ -912,6 +913,34 @@ async def test_read_huge_dimension_image_bounded_memory(tmp_path: Path) -> None:
         result["structuredContent"]["sent"]["width"],
         result["structuredContent"]["sent"]["height"],
     ) <= ANTHROPIC_IMAGE_POLICY.max_dimension
+
+
+@pytest.mark.asyncio
+async def test_prepare_image_rejects_invalid_worker_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "input"
+    path.write_bytes(b"input")
+
+    async def communicate() -> tuple[bytes, bytes]:
+        return b"", b""
+
+    async def create_process(
+        *args: object, pass_fds: tuple[int, int], **kwargs: object
+    ) -> SimpleNamespace:
+        os.write(pass_fds[1], b"invalid worker response\n")
+        return SimpleNamespace(returncode=0, communicate=communicate)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_process)
+    # Detect a call to the unsafe decoder without running it or using a payload.
+    monkeypatch.setattr(pickle, "load", lambda _file: {"kind": "text"})
+
+    result = await image_normalization.prepare_image(
+        os.open(path, os.O_RDONLY), file_size=5, policy=ANTHROPIC_IMAGE_POLICY
+    )
+
+    assert not result.utf8_text, "invalid worker output must not be accepted as text"
+    assert result.error is not None
 
 
 @pytest.mark.asyncio

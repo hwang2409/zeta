@@ -7,7 +7,6 @@ import hashlib
 import json
 import math
 import os
-import pickle
 import sys
 from io import BytesIO
 from typing import Any, BinaryIO
@@ -437,8 +436,15 @@ def main() -> None:
     policy = _policy(raw_policy)
     with os.fdopen(int(input_fd), "rb") as handle:
         result = _run(handle, int(file_size), policy)
+    data = None
+    if isinstance(image := result.get("image"), dict):
+        data = image.pop("data")
+        image["data_size"] = len(data) if data is not None else None
     with os.fdopen(int(output_fd), "wb") as output:
-        pickle.dump(result, output, protocol=pickle.HIGHEST_PROTOCOL)
+        # One JSON metadata line, then the original binary payload without encoding.
+        output.write((json.dumps(result) + "\n").encode("ascii"))
+        if data is not None:
+            output.write(data)
 
 
 if __name__ == "__main__":
