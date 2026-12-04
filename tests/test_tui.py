@@ -15617,7 +15617,7 @@ async def test_account_switch_serializes_real_prompt_submission(
     loop.tool_registry.account_context = context
     app = TUIApp(loop, provider="codex", model="offline", zeta_home=home)
     app._active_session = app._make_session()
-    app._presenter.print_unit = lambda _renderable: None
+    app._presenter.print_unit = lambda _renderable, **_kwargs: None
     entered = asyncio.Event()
     release = asyncio.Event()
     original_switch = SessionAccountContext.switch_active
@@ -15649,14 +15649,10 @@ async def test_account_switch_serializes_real_prompt_submission(
         await asyncio.sleep(0)
         assert not app.account_switch_pending
         assert loop.backend is switched_backend
-        await wait_until(
-            lambda: any(
-                entry.state.value == "dispatched"
-                for entry in app._submissions._entries.values()
-            )
-        )
+        await wait_until(lambda: bool(switched_backend.calls))
         await wait_until(lambda: not app._submissions.active)
         assert await asyncio.to_thread(context.resolve, "codex") == second
+        assert len(switched_backend.calls) == 1
         assert initial_backend.calls == []
     finally:
         release.set()
