@@ -11,7 +11,10 @@ from pathlib import Path
 SCENARIO, = sys.argv[1:]
 LEDGER = Path("wire.jsonl")
 SECRET = "untrusted-wire-marker"
-SID = "fake-recovery" if SCENARIO.startswith("recover-") or SCENARIO == "fixture-cycle" else f"fake-session-{os.getpid()}"
+SID = (
+    "fake-recovery" if SCENARIO.startswith("recover-") or SCENARIO in {"fixture-cycle", "controls-restart"}
+    else f"fake-session-{os.getpid()}"
+)
 
 
 def record(**data):
@@ -158,6 +161,9 @@ def run():
             options[2]["kind"] = "future_kind"
         permission(options, call={"toolCallId": "one", "title": "Inspect workspace", "kind": "execute",
                                   "locations": [{"path": "sample.txt"}], "rawInput": {"command": "fake-op"}})
+        if scenario == "restart":
+            # Keep the old leader attributable after serve loses its ACP pipes.
+            signal.pause()
         if scenario == "overflow":
             overflow_after_release()
         if scenario == "cancel":

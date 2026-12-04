@@ -20,7 +20,7 @@ from ..core.store._async_writes import (
     _SelectChildAccountsCommand,
 )
 from ..protocol.types import ToolCall
-from ..runtime.approval_recovery import _end_payload, repair_delegated_child
+from ..runtime.approval_recovery import delegated_approval_ends, recover_store_approvals
 from ..runtime.offload import await_joined_offload
 from ..tools._shared import tool_process_record
 from ..tools._shared.tool_process_record import OrphanedToolProcessError
@@ -51,12 +51,14 @@ async def repair_interrupted_child(root: ConversationStore, store: ConversationS
     notes = await asyncio.to_thread(tool_process_record.stop_orphaned_tool_processes, store)
     await store._commit_storage_command(_RepairChildInterruptionCommand(notes=notes))
     await asyncio.to_thread(tool_process_record.sweep, store.session_dir)
-    for wire_id, tool_call in root.delegated_unmatched_requests(run_id):
-        request_id = tool_call.get("id")
-        if isinstance(request_id, str) and (resolution := store.approval_resolution_now(request_id)) is not None:
-            await root._commit_storage_command(_CloseChildApprovalHistoryCommand(
-                payload=_end_payload(wire_id, tool_call, resolution),
-            ))
+    await _close_child_approval_history(root, store, run_id)
+
+
+async def _close_child_approval_history(
+    root: ConversationStore, store: ConversationStore, run_id: str,
+) -> None:
+    for payload in delegated_approval_ends(root, store, run_id):
+        await root._commit_storage_command(_CloseChildApprovalHistoryCommand(payload=payload))
 
 
 async def resume_agent_children(loop: AgentLoop) -> None:
@@ -272,9 +274,9 @@ async def _resume_external_child(
         if state is None:
             return
         await owner._withdraw_external_questions()
-        await await_joined_offload(
-            repair_delegated_child, owner.history_store, store, run_id, store.observed_storage_epoch,
-        )
+        # The leased child store is not bound yet; the resident root stays on its owner.
+        await await_joined_offload(recover_store_approvals, store, store.observed_storage_epoch)
+        await _close_child_approval_history(owner.history_store, store, run_id)
         try:
             record = None
             if saved["process"] is not None:
