@@ -11,13 +11,18 @@ import sys
 from io import BytesIO
 from typing import Any, BinaryIO
 
-from .image_policy import AnimationPolicy, ImagePolicy, WireLimitUnit
+from .image_policy import (
+    MAX_NORMALIZABLE_PIXELS,
+    MAX_WORKER_IMAGE_BYTES,
+    AnimationPolicy,
+    ImagePolicy,
+    WireLimitUnit,
+)
 from .images import detect_image_media_type, image_dimensions, jpeg_dimensions
 
 _FORMAT_NAMES = {"GIF": "gif", "JPEG": "jpeg", "PNG": "png", "WEBP": "webp"}
 _MEDIA_TYPES = {name: f"image/{name}" for name in ("gif", "jpeg", "png", "webp")}
 _QUALITY_STEPS = (90, 80, 70, 60, 50, 40, 30, 20)
-_MAX_NORMALIZABLE_PIXELS = 1_000_000_000
 
 
 def _policy(raw: str) -> ImagePolicy:
@@ -57,9 +62,9 @@ def _fits(
     media_type: str,
     policy: ImagePolicy,
 ) -> bool:
-    raw_limit = policy.max_raw_bytes(media_type)
+    raw_limit = policy.max_worker_raw_bytes(media_type)
     return (
-        (raw_limit is None or size <= raw_limit)
+        size <= raw_limit
         and (policy.max_dimension is None or max(dimensions) <= policy.max_dimension)
     )
 
@@ -73,8 +78,8 @@ def _target(
     scale = 1.0
     if policy.max_dimension is not None:
         scale = min(scale, policy.max_dimension / max(dimensions))
-    raw_limit = policy.max_raw_bytes(media_type)
-    if raw_limit is not None and size > raw_limit:
+    raw_limit = policy.max_worker_raw_bytes(media_type)
+    if size > raw_limit:
         scale = min(scale, math.sqrt(raw_limit / size) * 0.9)
     return tuple(max(1, round(value * scale)) for value in dimensions)
 
@@ -101,7 +106,7 @@ def _encode_to_limit(
     original_format: str,
     policy: ImagePolicy,
     icc_profile: bytes | None,
-) -> tuple[bytes, str]:
+) -> tuple[bytes, str, tuple[int, int]]:
     has_transparency = "A" in image.getbands() or "transparency" in image.info
     if has_transparency:
         working = image.convert("RGBA")
@@ -115,12 +120,12 @@ def _encode_to_limit(
             qualities = (None,) if format_name == "png" else _QUALITY_STEPS
             for quality in qualities:
                 data = _encode(working, format_name, quality, icc_profile)
-                raw_limit = policy.max_raw_bytes(_MEDIA_TYPES[format_name])
-                if raw_limit is None or len(data) <= raw_limit:
-                    return data, format_name
+                raw_limit = policy.max_worker_raw_bytes(_MEDIA_TYPES[format_name])
+                if len(data) <= raw_limit:
+                    return data, format_name, working.size
         next_size = tuple(max(1, round(value * 0.8)) for value in working.size)
         if next_size == working.size:
-            return data, format_name
+            raise ValueError("could not encode image within worker and provider limits")
         from PIL import Image
 
         working.thumbnail(next_size, Image.Resampling.LANCZOS, reducing_gap=3.0)
@@ -201,8 +206,8 @@ def _normalize_vips(
             suffix = ".jpg" if format_name == "jpeg" else ".webp"
             options = {"Q": 90, "strip": True}
         data = image.write_to_buffer(suffix, **options)
-        raw_limit = policy.max_raw_bytes(_MEDIA_TYPES[format_name])
-        if raw_limit is None or len(data) <= raw_limit:
+        raw_limit = policy.max_worker_raw_bytes(_MEDIA_TYPES[format_name])
+        if len(data) <= raw_limit:
             return _image_payload(
                 handle,
                 data=data,
@@ -315,7 +320,7 @@ def _normalize_pillow(
                 notes.append("No embedded color profile was present; CMYK color may shift.")
         target = _target(displayed.size, file_size, media_type, policy)
         displayed.thumbnail(target, Image.Resampling.LANCZOS, reducing_gap=3.0)
-        data, sent_format = _encode_to_limit(
+        data, sent_format, sent_dimensions = _encode_to_limit(
             displayed, detected_format, policy, icc_profile
         )
         return _image_payload(
@@ -325,7 +330,7 @@ def _normalize_pillow(
             file_size=file_size,
             original_dimensions=original_dimensions,
             original_format=detected_format,
-            sent_dimensions=displayed.size,
+            sent_dimensions=sent_dimensions,
             sent_format=sent_format,
             note=" ".join(notes) or None,
         )
@@ -347,7 +352,7 @@ def _run(handle: BinaryIO, file_size: int, policy: ImagePolicy) -> dict[str, obj
     if (
         media_type == "image/jpeg"
         and dimensions is not None
-        and dimensions[0] * dimensions[1] > _MAX_NORMALIZABLE_PIXELS
+        and dimensions[0] * dimensions[1] > MAX_NORMALIZABLE_PIXELS
     ):
         return {
             "kind": "image",
@@ -405,7 +410,7 @@ def _run(handle: BinaryIO, file_size: int, policy: ImagePolicy) -> dict[str, obj
         if not isinstance(exc, (OSError, RuntimeError, SyntaxError, ValueError)):
             raise
         handle.seek(0)
-        data = handle.read() if file_size <= 32 * 1024 * 1024 else b""
+        data = handle.read() if file_size <= MAX_WORKER_IMAGE_BYTES else b""
         complete_type = detect_image_media_type(data, complete=True)
         if complete_type is not None:
             fallback_dimensions = image_dimensions(
