@@ -10,11 +10,13 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, TypeAlias
 
+from ..protocol.terminal_error import safe_provider_code
+
 
 STREAM_DIAGNOSTICS_MAX_BYTES = 1024 * 1024
 _TEXT_MAX_BYTES = 300
 Cause: TypeAlias = str | type[BaseException]
-_CAUSE_SENTINELS = frozenset({"clean-eof", "message_stop"})
+_CAUSE_SENTINELS = frozenset({"clean-eof", "message_stop", "provider_stream_failure"})
 
 
 def fd_diagnostics() -> dict[str, int]:
@@ -107,6 +109,7 @@ class StreamDiagnostics:
         if not isinstance(diagnostic, tuple) or len(diagnostic) != 4:
             return
         path, model, context, attempt = diagnostic
+        status = getattr(error, "status_code", None)
         if getattr(error, "stream_diagnostic_recorded", False):
             return
         error.stream_diagnostic_recorded = True
@@ -117,8 +120,8 @@ class StreamDiagnostics:
                 "cause": "provider_stream_failure",
                 "model": model,
                 "provider": provider,
-                "code": getattr(error, "code", None),
-                "status": getattr(error, "status_code", None),
+                "code": safe_provider_code(getattr(error, "code", None)),
+                "status": status if type(status) is int and 100 <= status <= 599 else None,
                 "response_id": context.get("response_id"),
                 "terminal_event_type": context.get("terminal_event_type"),
                 "last_event_type": context.get("last_event_type"),
@@ -128,6 +131,7 @@ class StreamDiagnostics:
                 "attempt": attempt,
                 "retryable": getattr(error, "retryable", False),
                 "will_retry": will_retry,
+                **fd_diagnostics(),
             },
         )
 

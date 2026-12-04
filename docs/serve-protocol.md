@@ -1884,7 +1884,9 @@ from 1 to 100. The result is `runs` and, when more rows remain, `next_offset`.
 Each row contains `run_id`, the top-level `session_id`, nullable
 `parent_run_id`, `description`, `agent_type`, `status`, `accepts_follow_ups`,
 `accepts_send`, `turns_used`, `tool_count`, `current_step`, `started_at`,
-optional or null `finished_at`, and `elapsed_seconds`. `tool_count` is the total for the whole
+optional or null `finished_at`, and `elapsed_seconds`. A failed child can also
+have `terminal_error: TerminalError` (see below), including on `child_ended`.
+`tool_count` is the total for the whole
 child run, cumulative across its follow-up segments, and never decreases. The
 public `run_id` is the existing child
 instance id. Child-local store ids and the agent tool's `handle` name are not
@@ -2314,6 +2316,19 @@ the project inbox poller state; its data has `kind` (`project_inbox_health`),
 `state` (`healthy` or `degraded`), `session_id`, and an optional `reason`
 (at most 200 characters, present only when degraded). It is live only: it is
 not persisted and is never replayed. Below 1.2 it rides `sub_agent_receipt`.
+
+Failed provider child completions can include `data.terminal_error` on
+`sub_agent_receipt`, live and on replay. `TerminalError` is an object with
+`kind: "provider"`, `code: string`, `retryable: boolean`, and `message: string`.
+The code is a recognized provider code or `"unknown"`. The message is bounded,
+locally generated text; the provider's message and request are not included.
+`retryable` is the error's classification, not a promise that another attempt
+will be made. The receipt `text` leads with the terminal cause.
+
+The same optional object is written alongside `final_result` in the child's
+`agent_lifecycle.json` at finalization. It does not replace `final_result`.
+Completed and canceled children omit it; older lifecycle files and completion
+rows may omit it even when failed.
 
 Relay status changes use the existing `sub_agent_receipt` event. Their `data`
 has `kind: "harness_notice"`, `notification_id` (the transcript entry ID),
@@ -3351,7 +3366,7 @@ Event fields are:
 | `child_started` | `event`, `run_id: string`, `sequence: integer`, `child: ChildRun` | `session_id`, `stream_id`, `seq` |
 | `child_progress` | `event`, `run_id: string`, `sequence: integer`, `revision: integer`, `child: ChildRun` | `session_id`, `stream_id`, `seq` |
 | `child_ended` | `event`, `run_id: string`, `sequence: integer`, `child: ChildRun` | `session_id`, `stream_id`, `seq` |
-| `sub_agent_receipt` | `event`, `data: object` | `session_id` |
+| `sub_agent_receipt` | `event`, `data: object` (optional `data.terminal_error: TerminalError` on failed agent completion) | `session_id` |
 | `task_exit_notification` | `event`, `data: object` | `session_id` |
 | `project_inbox_notification` | `event`, `data: object` | `session_id` |
 | `project_inbox_health` (protocol 1.2 only) | `event`, `data: object` | `session_id` |

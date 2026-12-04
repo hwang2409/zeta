@@ -33,6 +33,7 @@ from zeta.protocol.types import (
     ToolResult,
     ToolUseContent,
 )
+from zeta.providers import stream_diagnostics
 from zeta.providers.anthropic import OAuthTokens
 from zeta.providers.codex import (
     DEFAULT_CODEX_MODEL,
@@ -4250,10 +4251,17 @@ async def test_cleanup_failure_keeps_primary_outcome_and_is_diagnostic(
         assert isinstance(close_outcome.failures[0].error, RuntimeError)
     else:
         assert diagnostics_path.exists()
-        record = json.loads(diagnostics_path.read_text())
-        assert record["type"] == "provider_cleanup_failed"
-        assert record["resource"] == scope
-        assert record["primary_outcome"] == ("error" if primary else "success")
+        records = [json.loads(line) for line in diagnostics_path.read_text().splitlines()]
+        assert len(records) == (2 if primary else 1)
+        cleanup, = [record for record in records if record.get("type") == "provider_cleanup_failed"]
+        assert cleanup["resource"] == scope
+        assert cleanup["primary_outcome"] == ("error" if primary else "success")
+
+        if primary:
+            failure, = [record for record in records if record.get("cause") == "provider_stream_failure"]
+            assert failure is not cleanup
+            assert failure["code"] == "stream_error"
+            assert failure["will_retry"] is False
 
 
 @pytest.mark.asyncio
@@ -4538,7 +4546,24 @@ async def test_response_failed_server_error_is_retryable() -> None:
 
 
 @pytest.mark.asyncio
-async def test_response_failed_diagnostic_records_structured_context(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("code", "safe_code"), [
+    ("server_error", "server_error"), ("cyber_policy", "cyber_policy"),
+    pytest.param("sk-provider-supplied-secret" * 400, "unknown", id="unsafe-code"),
+])
+async def test_response_failed_diagnostic_records_structured_context(
+    tmp_path: Path, code: str, safe_code: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop_thread = threading.get_ident()
+    write_threads: list[int] = []
+    write = stream_diagnostics.write_stream_diagnostic
+
+    def record_write_thread(path, record):
+        write_threads.append(threading.get_ident())
+        return write(path, record)
+
+    # test-contract: seam observe the actual diagnostic write thread without replacing the write.
+    monkeypatch.setattr(stream_diagnostics, "write_stream_diagnostic", record_write_thread)
+
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
@@ -4550,7 +4575,7 @@ async def test_response_failed_diagnostic_records_structured_context(tmp_path: P
                         "response.failed",
                         response={
                             "error": {
-                                "code": "server_error",
+                                "code": code,
                                 "status_code": 400,
                                 "message": "raw provider message must not be logged",
                             }
@@ -4574,7 +4599,7 @@ async def test_response_failed_diagnostic_records_structured_context(tmp_path: P
     record = records[0]
     assert record["model"] == DEFAULT_CODEX_MODEL
     assert record["provider"] == "codex"
-    assert record["code"] == "server_error"
+    assert record["code"] == safe_code
     assert record["status"] == 400
     assert record["response_id"] == "resp-diag"
     assert record["terminal_event_type"] == "response.failed"
@@ -4585,8 +4610,9 @@ async def test_response_failed_diagnostic_records_structured_context(tmp_path: P
     assert record["will_retry"] is False
     serialized = (tmp_path / "diagnostics.jsonl").read_text()
     assert "raw provider message" not in serialized
-    assert "secret provider text" not in serialized
+    assert "sk-provider-supplied-secret" not in serialized
     await client.aclose()
+    assert len(write_threads) == 1 and write_threads[0] != loop_thread
 
 
 @pytest.mark.asyncio
