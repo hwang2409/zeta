@@ -1081,13 +1081,16 @@ class SessionControllers:
         self, connection: Any, use: SessionUse, session_id: str | None
     ) -> None:
         """Fail unless the use's record is still resident, still at the use's
-        generation, and still holds ``session_id``."""
+        generation, and still holds ``session_id``. A view or interaction
+        must also still have its original authority."""
         record = use.record
         runtime = record.runtime
         if self._frozen or record.closing or record not in self._records.values() or record.generation != use.generation or (
             session_id is not None
             and (runtime.opened is None or runtime.session_id != session_id)
-        ) or (use.is_view and not use.is_current_binding(connection)):
+        ) or (use.is_view and not use.is_current_binding(connection)) or (
+            use.interaction_is_current is not None and not use.interaction_is_current()
+        ):
             raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "session is not active")
 
     def is_attached(self, control: ServeControl) -> bool:

@@ -327,7 +327,8 @@ async def test_shared_relay_wakes_keep_the_runtime_and_exact_session_authority(t
             [row] = [row for row in joined["messages"] if row.get("event") == "turn_start"]
             assert row["data"] == first["data"]
             assert set(vars(peer)) == connection_fields, "join copied session state onto the physical connection"
-            assert (await participant.request(3, "session_settings", params))["error"]["code"] == -32003
+            owner_settings = (await owner.request(5, "session_settings", params))["result"]
+            assert (await participant.request(3, "session_settings", params))["result"] == owner_settings
             unchanged()
 
             inbox = ProjectInbox(server.manager.project_registry, sessions_root=home / "sessions")
