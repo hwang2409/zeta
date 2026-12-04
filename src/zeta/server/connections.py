@@ -40,6 +40,7 @@ from .session_replay import (
     DeferredFrame,
     ReplayScopeId,
     SessionReplay,
+    _ReceiptLedger,
     history_features,
     image_echo_handles,
 )
@@ -214,7 +215,7 @@ class ConnectionRegistry(ReplayOutput):
     ) -> None:
         self.loop = loop
         self._connections: dict[Any, _Connection] = {}
-        self._receipts: set[tuple[str, str]] = set()
+        self._receipts = _ReceiptLedger()
         # Writers of unregistered clients, held until they finish so shutdown can join them.
         self._retired_writers: set[asyncio.Task[None]] = set()
         # Rate-limit state for the contended-slot refusal log: the holder a
@@ -743,8 +744,7 @@ class ConnectionRegistry(ReplayOutput):
         self, output: _OutputState, frame: _OutputFrame, *, wake: bool = True
     ) -> None:
         output.drained.clear()
-        if frame.receipt is not None:
-            self._receipts.add(frame.receipt)
+        self._receipts.hold(frame.receipt)
         output.queue.append(frame)
         self._charge(output, frame)
         if wake:
@@ -977,8 +977,7 @@ class ConnectionRegistry(ReplayOutput):
     def _finish_frame_accounting(
         self, output: _OutputState, item: _OutputFrame, *, written: bool = False,
     ) -> None:
-        if not written and item.receipt is not None:
-            self._receipts.discard(item.receipt)
+        self._receipts.settle(item.receipt, written=written)
         output.retained_bytes -= len(item.payload)
         output.retained_frames -= 1
         assert output.retained_bytes >= 0
