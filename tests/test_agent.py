@@ -17849,6 +17849,8 @@ async def test_owned_idle_is_displayed_without_notifying_parent(
     parent, child, registry, loop, _parent_flow, wakes = await _idle_notice_fixture(
         tmp_path
     )
+    # test-contract: seam give the simulated nested child's owner the same stable id as the event.
+    loop._child_run_owner.run_id = child_instance_id
     monkeypatch.setattr(
         registry.background_tasks,
         "snapshot",
