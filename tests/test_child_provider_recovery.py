@@ -101,9 +101,6 @@ class _RecoveryBackend(_AttemptBackend):
 @pytest.mark.parametrize("scenario", ["false-positive", "send", "restart", "shutdown-suspension", "activation-crash"])
 async def test_retained_provider_episode_controls_replay(tmp_path, monkeypatch, scenario):
     from datetime import UTC, datetime, timedelta
-    from io import StringIO
-
-    from rich.console import Console
 
     from zeta.agent.pending_delivery import send_to_run
     from zeta.agent.recovery_lease import activate_agent_children
@@ -216,10 +213,7 @@ async def test_retained_provider_episode_controls_replay(tmp_path, monkeypatch, 
                     assert state["turns_used"] == 0
                     assert state["next_retry_at"] == (epoch + timedelta(seconds=5)).isoformat()
                     deadline = state["retry_deadline_at"]
-                    output = StringIO()
-                    Console(file=output, width=120).print(render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=notice)))
-                    assert "suspended: provider unavailable, retrying" in output.getvalue()
-                    assert state["next_retry_at"] in output.getvalue()
+                    assert render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=notice)) is None
                     if scenario == "activation-crash":
                         with pytest.raises(OSError, match="injected loss before notice append"):
                             await await_or_fail(send_to_run(store, run_id, "queued", owner=tree, channel=tree.conversation_channel), what="interrupt after activation commit")

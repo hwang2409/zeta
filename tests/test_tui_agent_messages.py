@@ -227,7 +227,6 @@ def test_ask_parent_round_trip_is_readable_in_parent_and_child_views(
     parent_output = _render(parent_question, width, markers=_markers())
     answer_output = _render(answer, width, markers=_markers())
     delivered_output = _render(delivered, width)
-    withdrawn_output = _render(withdrawn, width, markers=_markers())
 
     assert question in child_output
     assert all(option in child_output for option in options)
@@ -242,8 +241,7 @@ def test_ask_parent_round_trip_is_readable_in_parent_and_child_views(
     assert QUESTION_ID in answer_output
     assert "answer to" in delivered_output
     assert QUESTION_ID in delivered_output
-    assert DESCRIPTION in withdrawn_output
-    assert QUESTION_ID in withdrawn_output
+    assert render_event(withdrawn) is None
 
 
 @pytest.mark.parametrize("message", [
@@ -1064,3 +1062,147 @@ async def test_subtree_status_and_output_render_through_transcript_presenter(
             with ExitStack() as closes:
                 for store in (grandchild, child, root):
                     closes.callback(store.close)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        pytest.param(
+            {
+                "kind": "agent_completion",
+                "child_instance_id": HANDLE,
+                "description": DESCRIPTION,
+                "status": "completed",
+                "text": "done",
+            },
+            id="agent_completion",
+        ),
+        pytest.param(
+            {
+                "kind": "child_question",
+                "child_instance_id": HANDLE,
+                "question_id": QUESTION_ID,
+                "question": "proceed?",
+                "options": ["yes", "no"],
+            },
+            id="child_question",
+        ),
+        pytest.param(
+            {
+                "kind": "child_idle",
+                "child_instance_id": HANDLE,
+                "description": DESCRIPTION,
+                "status": "child_idle",
+                "text": "waiting for review",
+            },
+            id="child_idle",
+        ),
+        pytest.param(
+            {
+                "kind": "child_hold",
+                "child_instance_id": HANDLE,
+                "description": DESCRIPTION,
+                "reason": "rate_limit",
+                "until": "2026-11-27T08:12:18+00:00",
+                "text": "child is held by a provider rate limit",
+            },
+            id="child_hold",
+        ),
+    ],
+)
+def test_waking_subagent_notifications_render_scrollback_cards(
+    data: dict[str, object],
+) -> None:
+    rendered = render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=data))
+    assert rendered is not None
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        pytest.param(
+            {
+                "kind": "child_suspended",
+                "child_instance_id": HANDLE,
+                "description": DESCRIPTION,
+                "display_only": True,
+                "next_retry_at": "2026-11-27T08:11:48+00:00",
+            },
+            id="child_suspended",
+        ),
+        pytest.param(
+            {
+                "kind": "child_recovered",
+                "child_instance_id": HANDLE,
+                "description": DESCRIPTION,
+                "display_only": True,
+            },
+            id="child_recovered",
+        ),
+        pytest.param(
+            {
+                "kind": "child_question_withdrawn",
+                "child_instance_id": HANDLE,
+                "question_id": QUESTION_ID,
+            },
+            id="child_question_withdrawn",
+        ),
+        pytest.param(
+            {
+                "kind": "child_idle",
+                "child_instance_id": HANDLE,
+                "description": DESCRIPTION,
+                "status": "child_idle",
+                "text": "waiting for review",
+                "display_only": True,
+            },
+            id="child_idle_display_only",
+        ),
+        pytest.param(
+            {
+                "kind": "agent_completion",
+                "child_instance_id": HANDLE,
+                "description": DESCRIPTION,
+                "status": "completed",
+                "text": "done",
+                "display_only": True,
+            },
+            id="agent_completion_display_only",
+        ),
+    ],
+)
+def test_non_waking_subagent_notifications_suppress_scrollback_cards(
+    data: dict[str, object],
+) -> None:
+    event = StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=data)
+    assert render_event(event) is None
+    presenter = TranscriptPresenter(
+        TranscriptWidget(),
+        Console(file=StringIO(), width=100, color_system=None),
+        lambda: True,
+        lambda _renderable, _event=None: None,
+        lambda: _markers(),
+    )
+    assert presenter.render_event(event) is None
+
+
+def test_background_macro_completion_not_suppressed_even_when_display_only() -> None:
+    event = StreamEvent(
+        StreamEventType.AGENT_NOTIFICATION,
+        data={
+            "kind": "agent_completion",
+            "background_owner": "background_macro",
+            "description": "macro job",
+            "status": "completed",
+            "display_only": True,
+        },
+    )
+    assert render_event(event) is not None
+    presenter = TranscriptPresenter(
+        TranscriptWidget(),
+        Console(file=StringIO(), width=100, color_system=None),
+        lambda: True,
+        lambda _renderable, _event=None: None,
+        lambda: _markers(),
+    )
+    assert presenter.render_event(event) is not None

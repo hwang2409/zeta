@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-from io import StringIO
 from pathlib import Path
 
 import pytest
-from rich.console import Console
 
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail
@@ -227,17 +225,10 @@ async def test_child_finish_and_cancel_withdraw_pending_questions(
             "child_question_withdrawn",
             "child_question_withdrawn",
         ]
-        rendered = []
-        for entry in pending:
-            output = StringIO()
-            Console(file=output, width=80, color_system=None).print(
-                render_event(
-                    StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=entry.data)
-                )
-            )
-            rendered.append(output.getvalue())
-        assert all("worker :1" in output for output in rendered)
-        assert all("child :1" not in output for output in rendered)
+        assert all(
+            render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=entry.data)) is None
+            for entry in pending
+        )
         assert [entry.data["text"] for entry in pending] == [
             "question withdrawn: child finished",
             "question withdrawn: child canceled",

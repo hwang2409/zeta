@@ -1707,7 +1707,11 @@ def test_task_safety_kill_renders_cause() -> None:
 
 @pytest.mark.parametrize("kind", NOTIFICATION_KINDS)
 def test_every_durable_notification_kind_renders_without_payload_dump(kind: str) -> None:
-    _assert_readable_notification(_notification_payloads()[kind])
+    payload = _notification_payloads()[kind]
+    if kind in {"child_suspended", "child_recovered", "child_question_withdrawn"}:
+        assert render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=payload)) is None
+        return
+    _assert_readable_notification(payload)
 
 
 _COMPLETION = _notification_payloads()["agent_completion"]
@@ -1723,7 +1727,7 @@ _QUESTION = {**_notification_payloads()["child_question"], "agent_description": 
     [
         pytest.param({**_COMPLETION, "stats": _COMPLETION_STATS}, "50 turns", id="normal"),
         pytest.param({
-            **_COMPLETION, "stats": _COMPLETION_STATS, "display_only": True,
+            **_COMPLETION, "stats": _COMPLETION_STATS,
             "report_status": "done", "summary": "checks passed", "verdict": "pass",
             "head_sha": "a" * 40, "killed_task_ids": ["task-1"], "killed_task_count": 1,
         }, "summary: checks passed", id="explicit-finish"),
@@ -5838,7 +5842,7 @@ def test_child_idle_card_names_a_note_as_note(
 
 
 @pytest.mark.asyncio
-async def test_held_input_notice_renders_on_root_transcript(tmp_path: Path) -> None:
+async def test_held_input_notice_suppressed_from_root_transcript(tmp_path: Path) -> None:
     output = StringIO()
     app = _test_tui_app(ConversationStore(tmp_path / "root"), output)
     child_store = ConversationStore(tmp_path / "child")
@@ -5887,8 +5891,13 @@ async def test_held_input_notice_renders_on_root_transcript(tmp_path: Path) -> N
         [event async for event in child_loop.run_notification_turn()]
 
         rendered = output.getvalue()
-        assert "stopped worker" in rendered
-        assert "Input not delivered" in rendered
+        assert rendered == ""
+        assert any(
+            row.data.get("kind") == "child_idle"
+            and row.data.get("display_only") is True
+            and "Input not delivered" in str(row.data.get("text", ""))
+            for row in app.loop.store.agent_notifications(pending_only=False)
+        )
         assert backend.calls == 2
     finally:
         await await_or_fail(child_loop.close(), what="child loop close")
@@ -10415,7 +10424,7 @@ def _test_tui_app(store: ConversationStore, output: StringIO) -> TUIApp:
     ],
     ids=["completed", "retry-cap", "failed", "canceled", "restart", "active"],
 )
-async def test_provider_suspension_notice_tracks_lifecycle(
+async def test_provider_suspension_notice_suppressed_across_lifecycle(
     tmp_path: Path, states: tuple[tuple[str, str], ...]
 ) -> None:
     from zeta.core.agent_progress import post_child_progress, publish_child_ended
@@ -10425,7 +10434,6 @@ async def test_provider_suspension_notice_tracks_lifecycle(
     run_id = f"{store.session_id}:1"
     first = "2026-11-27T08:11:48+00:00"
     later = "2026-11-27T08:12:18+00:00"
-    retrying = "suspended: provider unavailable, retrying (next retry: {})"
     lifecycle = {
         "handle": run_id, "description": "worker", "agent_type": "general",
         "turns_used": 0, "tool_calls": 0, "current_step": "thinking",
@@ -10444,19 +10452,16 @@ async def test_provider_suspension_notice_tracks_lifecycle(
                 "kind": "child_suspended", "child_instance_id": run_id,
                 "description": "worker", "next_retry_at": first,
             }))
-            assert retrying.format(first) in app._transcript.render(120)
+            assert app._transcript.render(120) == ""
 
             post_child_progress(store, {
                 **lifecycle, "state": "suspended", "suspension_reason": "provider_unavailable",
                 "retry_state": "retrying", "next_retry_at": later,
             })
             await asyncio.sleep(0)
-            display = Text.from_ansi(app._transcript.render(120)).plain
-            assert retrying.format(later) in display
-            assert first not in display
+            assert app._transcript.render(120) == ""
 
-            mismatches = []
-            for state, expected in states:
+            for state, _expected in states:
                 row = {**lifecycle, "state": state}
                 if state in {"completed", "failed", "canceled"}:
                     publish_child_ended(run_id, 1, {**row, "finished_at": later})
@@ -10467,11 +10472,7 @@ async def test_provider_suspension_notice_tracks_lifecycle(
                         row.update(state="suspended", suspension_reason="normal_exit")
                     post_child_progress(store, row)
                 await asyncio.sleep(0)
-                display = Text.from_ansi(app._transcript.render(120)).plain
-                if expected not in display or "retrying" in display or later in display:
-                    lines = [line.strip(" │") for line in display.splitlines() if "│" in line]
-                    mismatches.append((state, expected, lines))
-            assert not mismatches, "the same card must replace the retry text at each lifecycle transition"
+                assert app._transcript.render(120) == ""
         finally:
             pipe.send_text("\x04")
             try:
