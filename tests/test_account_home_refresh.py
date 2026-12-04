@@ -485,3 +485,72 @@ def test_publication_deadline_does_not_join_daemon_or_accept_late_token(tmp_path
                 await credentials.access_existing_token(client)
 
     asyncio.run(refuse_late_token())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("stage", "replaced"), [
+    ("create", False), ("file-fsync", False), ("rename", False),
+    ("directory-fsync", True), ("verify", True), ("notify", True),
+])
+async def test_credential_fault_never_returns_unverified_attempt(tmp_path, monkeypatch, stage, replaced):
+    import os
+    import stat
+
+    from zeta.accounts import publication, store
+
+    path = tmp_path / "home"
+    initialize_storage_home(path)
+    original = OAuthTokens("expired", "old-refresh", 1)
+    rotated = OAuthTokens("not-returned", "new-refresh", 4_000_000_000)
+    hits = []
+    homes = AccountHomes()
+
+    def fail(callback, trigger=lambda *a, **kw: True):
+        def call(*args, **kwargs):
+            if threading.current_thread().name == "credential-publication" and trigger(*args, **kwargs):
+                hits.append(stage)
+                raise OSError("synthetic persistence failure")
+            return callback(*args, **kwargs)
+        return call
+
+    async def refresh(self, token, client):
+        assert token == original.refresh_token
+        return rotated
+
+    try:
+        home = await asyncio.to_thread(homes.open, path)
+        credentials = home.credentials("codex", ACCOUNT)
+        await asyncio.to_thread(credentials.save, original)
+        with monkeypatch.context() as faults:
+            # test-contract: seam inject specific filesystem and publication completion failures.
+            faults.setattr(AccountCredentials, "refresh", refresh)
+            if stage == "create":
+                faults.setattr(publication, "open_session_file", fail(publication.open_session_file, lambda fd, name, flags: flags & os.O_EXCL))
+            elif stage == "file-fsync":
+                faults.setattr(os, "fsync", fail(os.fsync, lambda fd: stat.S_ISREG(os.fstat(fd).st_mode)))
+            elif stage == "rename":
+                faults.setattr(os, "replace", fail(os.replace, lambda src, dest, **kw: dest == "oauth.json"))
+            elif stage == "directory-fsync":
+                # test-contract: seam fail the canonical file directory sync.
+                faults.setattr(store, "_fsync_directory", fail(store._fsync_directory))
+            elif stage == "verify":
+                # test-contract: seam fail the post-rename verification.
+                faults.setattr(store, "_verify_tokens", fail(store._verify_tokens))
+            else:
+                # test-contract: seam fail cache notification after durability.
+                faults.setattr(type(credentials.store), "_credentials_changed", fail(type(credentials.store)._credentials_changed))
+
+            async with _REAL_CLIENT(transport=httpx.MockTransport(lambda _: pytest.fail("network"))) as client:
+                @asynccontextmanager
+                async def borrow():
+                    yield client
+
+                with pytest.raises((AccountError, OSError)):
+                    await await_or_fail(credentials.access_existing_attempt(client, borrow()), what="publication fault")
+                with pytest.raises(credentials.auth_error_type, match="log in first"):
+                    await await_or_fail(credentials.access_existing_attempt(client, borrow()), what="quarantine")
+        assert hits == [stage], "no publication retry or second owner may write"
+        assert await await_or_fail(asyncio.to_thread(credentials.read), what="read canonical credentials") == (rotated if replaced else original)
+        assert not list(path.rglob(".oauth.json.*.tmp"))
+    finally:
+        await homes.close()
