@@ -291,6 +291,16 @@ class HTTPClientLease:
             return await get_token(self.client)
 
 
+def http_error_detail(body: bytes) -> Mapping[str, Any] | None:
+    """Return structured HTTP error detail, never lossy display text."""
+    try:
+        payload = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    detail = payload.get("error") if isinstance(payload, Mapping) else None
+    return detail if isinstance(detail, Mapping) else None
+
+
 async def build_response_error[ErrorT: RuntimeError](
     response: httpx.Response,
     build: Callable[[int, bytes, Mapping[str, str]], ErrorT],
