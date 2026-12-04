@@ -43,6 +43,10 @@ async def test_corrupt_child_stays_unavailable_until_tui_repair_then_reopens(
     child = ConversationStore(
         root.session_dir / "agents", session_id="1", cwd=tmp_path
     )
+    child.start_agent_lifecycle(
+        handle=f"{root.session_id}:1", started_at="2026-01-01T00:00:00+00:00",
+        depth=1, agent_type="worker", description="worker", harness="agy",
+    )
     child.append_message(
         with_message_origin(
             Message(MessageRole.USER, [TextContent("retained")]),
@@ -65,40 +69,45 @@ async def test_corrupt_child_stays_unavailable_until_tui_repair_then_reopens(
         accepts_follow_ups=True,
     )
     restarted = AgentLoop(FakeBackend([]), root, skill_catalog=SkillCatalog.empty())
-    recover_agent_children(restarted, WRITER_EPOCH)
-    assert root.agent_notifications() == []
-    assert transcript.read_bytes() == damaged
-    assert len(root.agent_children()) == 1
-    assert root.agent_notifications() == []
-
-    tui = SimpleNamespace(loop=SimpleNamespace(manager=manager, store=root))
-    output = await SlashHandlerMixin.slash_repair_transcript(
-        tui, f"{root.session_id} {root.session_id}:1 confirm"
-    )
-    assert "repaired transcript" in output
-
-    reopened = ConversationStore(
-        root.session_dir / "agents", session_id="1", cwd=tmp_path
-    )
     try:
-        reopened.append_message(
-            with_message_origin(
-                Message(MessageRole.USER, [TextContent("usable")]),
-                MessageOrigin.USER,
-            )
-        )
-        assert [message.content[0].text for message in branch_messages(reopened)] == [
-            "retained",
-            "usable",
-        ]
-    finally:
-        reopened.close()
+        recover_agent_children(restarted, WRITER_EPOCH)
+        assert root.agent_notifications() == []
+        assert transcript.read_bytes() == damaged
+        assert len(root.agent_children()) == 1
+        assert root.agent_notifications() == []
 
-    notices = root.agent_notifications()
-    assert len(notices) == 1
-    recovery = root.agent_notifications()[0]
-    assert recovery.data["status"] == "error"
-    assert "child transcript repaired" in recovery.data["text"]
+        tui = SimpleNamespace(loop=SimpleNamespace(manager=manager, store=root))
+        output = await SlashHandlerMixin.slash_repair_transcript(
+            tui, f"{root.session_id} {root.session_id}:1 confirm"
+        )
+        assert "repaired transcript" in output
+
+        reopened = ConversationStore(
+            root.session_dir / "agents", session_id="1", cwd=tmp_path
+        )
+        try:
+            reopened.append_message(
+                with_message_origin(
+                    Message(MessageRole.USER, [TextContent("usable")]),
+                    MessageOrigin.USER,
+                )
+            )
+            assert [message.content[0].text for message in branch_messages(reopened)] == [
+                "retained",
+                "usable",
+            ]
+        finally:
+            reopened.close()
+
+        notices = root.agent_notifications()
+        assert len(notices) == 1
+        recovery = root.agent_notifications()[0]
+        assert recovery.data["status"] == "error"
+        assert "child transcript repaired" in recovery.data["text"]
+        assert recovery.data.get("harness") == "agy"
+    finally:
+        await restarted.close()
+        root.close()
 
 
 @pytest.mark.asyncio

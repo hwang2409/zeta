@@ -411,7 +411,7 @@ def _recover_completion_notification(
     child_instance_id: str,
     fallback: NotificationInput | None = None,
     *,
-    child_lifecycle: object = None,
+    child_lifecycle: dict[str, object] | None = None,
 ) -> ConversationEntry | None:
     return conversation_channel.recover_completion_mirrors(
         notification_store,

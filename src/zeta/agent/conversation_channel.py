@@ -32,6 +32,7 @@ def _append_recovery_notification(
     data: dict[str, object],
     *,
     display_only: bool,
+    harness: object,
 ) -> tuple[ConversationEntry, bool]:
     report = (
         {"status": data["report_status"]}
@@ -63,6 +64,7 @@ def _append_recovery_notification(
         killed_task_ids_truncated=data.get("killed_task_ids_truncated") is True,
         display_only=display_only,
         report=report,
+        harness=harness,
     )
 
 
@@ -71,7 +73,7 @@ def recover_completion_mirrors(
     parent_store: ConversationStore,
     child_instance_id: str,
     fallback_data: dict[str, object] | None = None,
-    child_lifecycle: object = None,
+    child_lifecycle: Mapping[str, object] | None = None,
 ) -> ConversationEntry | None:
     """Durably restore each intended completion recipient before cleanup.
 
@@ -92,11 +94,14 @@ def recover_completion_mirrors(
         return None
     data = dict(source.data) if source is not None else fallback_data
     assert data is not None
+    # A mirror copies its receipt; only a new completion reads the lifecycle.
+    harness = (data if source is not None else child_lifecycle or {}).get("harness")
     if root_notification is None:
         root_notification, created = _append_recovery_notification(
             root_store,
             data,
             display_only=parent_store is not root_store,
+            harness=harness,
         )
         if created and parent_store is root_store:
             publish_child_ended(child_instance_id, root_notification.seq, child_lifecycle)
@@ -105,6 +110,7 @@ def recover_completion_mirrors(
             parent_store,
             data,
             display_only=False,
+            harness=harness,
         )
         if created:
             publish_child_ended(
@@ -494,7 +500,7 @@ class ConversationChannel:
         killed_task_count: int | None,
         killed_task_ids_truncated: bool,
         report: dict[str, object] | None = None,
-        child_lifecycle: object = None,
+        child_lifecycle: Mapping[str, object] | None = None,
     ) -> ConversationEntry:
         """Persist a child completion through each resident recipient flow.
 
@@ -519,6 +525,7 @@ class ConversationChannel:
                 killed_task_ids_truncated=killed_task_ids_truncated,
                 display_only=display_only,
                 report=report,
+                harness=(child_lifecycle or {}).get("harness"),
             )
 
         def build(store: ConversationStore) -> NotificationInput:

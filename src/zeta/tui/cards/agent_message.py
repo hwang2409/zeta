@@ -689,7 +689,10 @@ def _render_child_completion(
         state, state_conflict = _completion_state(event.data)
     except (TypeError, ValueError):
         return _unavailable_notification()
-    header = agent_header("complete", "←", identity, state=state)
+    header = agent_header(
+        "complete", "←", identity, state=state,
+        harness=bounded_child_harness(event.data.get("harness")),
+    )
     for stat in _notification_stats(event.data):
         header.append(f" · {stat}", style=theme.NOTICE)
     text = event.data.get("text")

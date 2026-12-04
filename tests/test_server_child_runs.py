@@ -825,6 +825,7 @@ async def test_external_restart_reports_unproven_once_without_launch(tmp_path, m
                    if row.get("notification", {}).get("child_instance_id") == run_id]
         notice, = notices
         assert notice["text"].startswith("state_unavailable: external_tree_unproven:")
+        assert notice.get("harness") == "agy"
         assert record.read_bytes() == raw
         assert not (tmp_path / "wire.jsonl").exists()
         assert signals == (["SIGTERM"] if case in {"forbidden_term", "deadline"} else [])
