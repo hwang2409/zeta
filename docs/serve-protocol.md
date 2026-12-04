@@ -797,14 +797,17 @@ that its stored cwd resolves into, with the same resolver that new sessions
 use (real path: symlinks followed, `..` removed; a cwd that no longer exists is
 matched by its path). A session is visible when that project equals the scope
 (no project equals no project). If startup cannot resolve the scope, or the
-registry cannot be read, these methods return `-32005 state_unavailable`.
+registry cannot be read, otherwise valid requests return `-32005 state_unavailable`.
+`rename_session`, `repair_transcript`, and the by-id state reads validate their
+parameters before checking visibility, so bad inputs return `-32602` even when
+the scope is unavailable.
 The read scope guards against opening or writing the wrong session by mistake;
 it is not a privacy boundary, so the session lists (`list_sessions`,
 `state_sessions`) still show every session and, with the `session_in_scope`
 feature, flag each row's `in_scope` by this rule.
 
 The check fails closed. While the project registry (`projects/` under the
-zeta home) cannot be read, every covered method returns `-32005
+zeta home) cannot be read, valid requests to covered methods return `-32005
 state_unavailable` for every session, including sessions of the launch
 project; `list_sessions` and `state_sessions` are not covered and keep working,
 with `in_scope: null` on every row.
