@@ -274,9 +274,11 @@ async def test_cli_stop_only_extends_for_durably_visible_saving(tmp_path, monkey
     (b"codex-cli 0.172.0\n", b"", None),
     (b"codex-cli 0.172.0\n", b"warning\n", "codex_version_mismatch"),
     (b"x" * 4097, b"", "codex_version_probe_failed"),
-], ids=["exact", "stderr", "overflow"])
-def test_version_probe_checks_real_fake_pipes_and_reaps(tmp_path, monkeypatch, output, error, code):
+    (None, b"", None),
+], ids=["exact", "stderr", "overflow", "main-sigterm"])
+def test_child_reaps_fake_probe_and_main_processes(tmp_path, monkeypatch, output, error, code):
     import os
+    import signal
     import subprocess
     import sys
     import termios
@@ -285,6 +287,7 @@ def test_version_probe_checks_real_fake_pipes_and_reaps(tmp_path, monkeypatch, o
     from zeta.subscription_proxy import codex_child
 
     processes = []
+    terminal = []
     fake_path = "/synthetic/never-executable"
     env = {"HOME": str(tmp_path), "CODEX_HOME": str(tmp_path)}
     tty, peer = os.pipe()
@@ -294,21 +297,26 @@ def test_version_probe_checks_real_fake_pipes_and_reaps(tmp_path, monkeypatch, o
         return os.dup(tty) if path == "/dev/tty" else open_file(path, flags, *args, **kwargs)
 
     def popen(argv, **kwargs):
-        assert argv == [fake_path, "--version"]
+        if output is None:
+            assert argv == [fake_path, "--strict-config", "--no-daemon"]
+            assert kwargs["cwd"] == tmp_path
+        else:
+            assert argv == [fake_path, "--version"]
         assert kwargs["env"] == env
-        process = subprocess.Popen([
-            sys.executable, "-I", "-S", "-c", f"import os; os.write(1, {output!r}); os.write(2, {error!r})",
-        ], **kwargs)
+        script = "import signal; signal.pause()" if output is None else (
+            f"import os; os.write(1, {output!r}); os.write(2, {error!r})"
+        )
+        process = subprocess.Popen([sys.executable, "-I", "-S", "-c", script], **kwargs)
         processes.append(process)
         return process
 
     # test-contract: seam fake only tty syscalls; retain real pipe, process group, and reap.
     monkeypatch.setattr(os, "open", open_tty)
     monkeypatch.setattr(os, "tcgetpgrp", lambda fd: os.getpgrp())
-    monkeypatch.setattr(os, "tcsetpgrp", lambda fd, group: None)
+    monkeypatch.setattr(os, "tcsetpgrp", lambda fd, group: terminal.append(("foreground", group)))
     monkeypatch.setattr(os, "isatty", lambda fd: True)
     monkeypatch.setattr(termios, "tcgetattr", lambda fd: [])
-    monkeypatch.setattr(termios, "tcsetattr", lambda fd, mode, attrs: None)
+    monkeypatch.setattr(termios, "tcsetattr", lambda fd, mode, attrs: terminal.append(("restore", attrs)))
     # test-contract: seam substitute only the checked executable; static checks have separate behavior tests.
     monkeypatch.setattr(codex_child, "admit_executable", lambda config, platform: None)
     owner = None
@@ -316,7 +324,13 @@ def test_version_probe_checks_real_fake_pipes_and_reaps(tmp_path, monkeypatch, o
         owner = codex_child.CodexChildOwner(
             CodexProxyConfig(fake_path, "0" * 64, "0.172.0"), sys.platform, _popen=popen,
         )
-        if code is None:
+        if output is None:
+            owner.start(codex_child.parse_arguments([]), tmp_path, env)
+            process, = processes
+            owner.settle()
+            assert process.returncode == -signal.SIGTERM
+            assert terminal == [("foreground", process.pid), ("foreground", os.getpgrp()), ("restore", [])]
+        elif code is None:
             owner.probe(tmp_path, env)
         else:
             with pytest.raises(codex_child.CodexStartupError) as refused:
