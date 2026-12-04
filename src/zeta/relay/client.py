@@ -10,7 +10,8 @@ from typing import Any, Self
 
 import httpx
 
-from .._fast_json import dumps_bytes, loads
+from zeta.protocol._fast_json import dumps_bytes, loads
+
 from .credential import BEARER, ID, SLUG, Credential, validate_origin
 
 KINDS = frozenset({"bug_report", "change_request", "question", "info", "reply"})

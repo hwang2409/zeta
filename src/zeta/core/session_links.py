@@ -27,7 +27,8 @@ from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
-from .. import _fast_json
+from zeta.protocol import _fast_json
+
 from ..project_registry import ProjectRegistry, ProjectRegistryError
 from ..storage_format import WriterLease, mapping_mutations
 from .session_files import (

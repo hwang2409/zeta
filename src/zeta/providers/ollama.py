@@ -9,7 +9,8 @@ from typing import Any
 
 import httpx
 
-from .._fast_json import loads as fast_json_loads
+from zeta.protocol._fast_json import loads as fast_json_loads
+
 from ..core.slash import DEFAULT_OLLAMA_TOKEN_BUDGET, context_window
 from ..protocol.tool_batches import complete_tool_batches
 from ..protocol.types import (

@@ -12,7 +12,8 @@ from typing import Any
 
 import orjson
 
-from .. import _fast_json as fast_json
+from zeta.protocol import _fast_json as fast_json
+
 from .resource_protocol import Access, ResourceDescriptor, collect_families
 
 logger = logging.getLogger(__name__)

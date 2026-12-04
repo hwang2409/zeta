@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from zeta.protocol import _fast_json
+
 from .attention_records import (
     AttentionRecord,
     AttentionStore,
@@ -282,12 +284,7 @@ def _create_fork_session(
             log_path.write_bytes(
                 header
                 + b"".join(
-                    (
-                        json.dumps(
-                            entry.to_dict(), sort_keys=True, separators=(",", ":")
-                        )
-                        + "\n"
-                    ).encode()
+                    _fast_json.dumps_bytes(entry.to_dict(), sort_keys=True) + b"\n"
                     for entry in branch[:cut]
                 )
             )
@@ -327,18 +324,15 @@ def _create_fork_session(
             write_session_file(
                 fork_fd,
                 "attention_fork.json",
-                (
-                    json.dumps(
-                        {
-                            "forked_from_session": record.session_id,
-                            "forked_at_entry": record.entry_id,
-                            "attention_id": record.id,
-                        },
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    )
-                    + "\n"
-                ).encode(),
+                _fast_json.dumps_bytes(
+                    {
+                        "forked_from_session": record.session_id,
+                        "forked_at_entry": record.entry_id,
+                        "attention_id": record.id,
+                    },
+                    sort_keys=True,
+                )
+                + b"\n",
             )
     except BaseException:
         if fork is not None:

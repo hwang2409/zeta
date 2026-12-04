@@ -14,7 +14,8 @@ from typing import Any, ClassVar, TypeVar
 
 import httpx
 
-from .._fast_json import loads as fast_json_loads
+from zeta.protocol._fast_json import loads as fast_json_loads
+
 from ..accounts.store import refresh_client_borrow
 from ..runtime._async_close import (
     CloseFailureReporter,

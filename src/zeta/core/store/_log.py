@@ -22,7 +22,8 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
-from ..._fast_json import dumps_bytes as _json_dumps_bytes
+from zeta.protocol._fast_json import dumps_bytes as _json_dumps_bytes
+
 from ...agent.receipt import encode_json
 from ...protocol.types import Message
 from ...storage_format import StorageFeature, feature_enabled

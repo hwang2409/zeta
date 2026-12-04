@@ -174,6 +174,23 @@ def iter_card_lines(value: str, *, reverse: bool = False):
 
 
 def common_line_prefix(old: str, new: str, limit: int) -> int:
+    if limit <= 0 or not old or not new:
+        return 0
+    if "\r" not in old and "\r" not in new:
+        lo = 0
+        hi = min(len(old), len(new))
+        while lo < hi:
+            mid = (lo + hi + 1) >> 1
+            if old[:mid] == new[:mid]:
+                lo = mid
+            else:
+                hi = mid - 1
+        count = old.count("\n", 0, lo)
+        if (lo == len(old) and lo < len(new) and new[lo] == "\n") or (
+            lo == len(new) and lo < len(old) and old[lo] == "\n"
+        ):
+            count += 1
+        return min(count, limit)
     count = 0
     for old_line, new_line in zip(iter_card_lines(old), iter_card_lines(new), strict=False):
         if old_line != new_line:
@@ -202,14 +219,28 @@ def common_line_suffix(old: str, new: str, limit: int) -> int:
 
 
 def card_line_window(value: str, start: int, end: int) -> list[str]:
+    if end <= start or not value:
+        return []
+    pos = 0
+    length = len(value)
+    skipped = 0
+    while skipped < start and pos < length:
+        nl = value.find("\n", pos)
+        if nl < 0:
+            return []
+        pos = nl + 1
+        skipped += 1
     lines: list[str] = []
-    for index, line in enumerate(iter_card_lines(value)):
-        if index >= end:
-            break
-        if index >= start:
-            lines.append(line[:MAX_CARD_COLUMNS])
-            if len(lines) >= MAX_CARD_LINES:
-                break
+    max_lines = min(end - start, MAX_CARD_LINES)
+    while pos < length and len(lines) < max_lines:
+        nl = value.find("\n", pos)
+        if nl < 0:
+            line = value[pos:]
+            pos = length
+        else:
+            line = value[pos:nl]
+            pos = nl + 1
+        lines.append(line.removesuffix("\r")[:MAX_CARD_COLUMNS])
     return lines
 
 
@@ -429,7 +460,7 @@ def code_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     result = event.tool_result
     projection = code_projection(result.structured_content if result else None)
     calls = projection.get("calls")
-    label = f"{len(script.splitlines())} lines"
+    label = f"{card_line_count(script)} lines"
     if isinstance(calls, list) and result is not None:
         omitted = projection.get("omitted_calls", 0)
         count = len(calls) + (omitted if type(omitted) is int else 0)

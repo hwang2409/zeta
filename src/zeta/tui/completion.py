@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -15,6 +16,8 @@ from .models import match_models
 
 if TYPE_CHECKING:
     from ..core.slash import SlashCommandRegistry
+
+_WHITESPACE_RE = re.compile(r"\s")
 
 
 class SlashCompleter(Completer):
@@ -38,19 +41,18 @@ class SlashCompleter(Completer):
         before_cursor = document.text_before_cursor
         if not before_cursor.startswith("/"):
             return
-        if any(character.isspace() for character in before_cursor):
+        if _WHITESPACE_RE.search(before_cursor) is not None:
             yield from self._model_completions(before_cursor)
             return
         prefix = before_cursor[1:]
+        start_pos = -len(prefix)
         for name, description, source in self.registry.completion_entries:
             if not name.startswith(prefix):
                 continue
-            meta = description
-            if source:
-                meta = f"[{source}] {description}".strip()
+            meta = f"[{source}] {description}".strip() if source else description
             yield Completion(
                 name,
-                start_position=-len(prefix),
+                start_position=start_pos,
                 display=f"/{name}",
                 display_meta=meta,
             )
@@ -62,13 +64,14 @@ class SlashCompleter(Completer):
             return
         parts = before_cursor[1:].split(maxsplit=1)
         argument = parts[1] if len(parts) == 2 else ""
-        if parts[0] != "model" or any(character.isspace() for character in argument):
+        if parts[0] != "model" or _WHITESPACE_RE.search(argument) is not None:
             return
         current = self._current_model() if self._current_model is not None else None
+        start_pos = -len(argument)
         for name in match_models(argument, self._model_choices()):
             yield Completion(
                 name,
-                start_position=-len(argument),
+                start_position=start_pos,
                 display=name,
                 display_meta="current" if name == current else "",
             )
@@ -84,18 +87,24 @@ class DollarSkillCompleter(Completer):
         self, document: Document, complete_event: CompleteEvent
     ) -> Iterator[Completion]:
         del complete_event
-        prefix = dollar_completion_prefix(document.text_before_cursor)
+        before_cursor = document.text_before_cursor
+        if "$" not in before_cursor:
+            return
+        prefix = dollar_completion_prefix(before_cursor)
         if prefix is None:
             return
+        start_pos = -len(prefix)
         for skill in self.registry.skill_entries:
             if not skill.name.startswith(prefix):
                 continue
-            meta = skill.description
-            if skill.source:
-                meta = f"[{skill.source}] {skill.description}".strip()
+            meta = (
+                f"[{skill.source}] {skill.description}".strip()
+                if skill.source
+                else skill.description
+            )
             yield Completion(
                 f"{skill.name} ",
-                start_position=-len(prefix),
+                start_position=start_pos,
                 display=f"${skill.name}",
                 display_meta=meta,
             )
@@ -111,9 +120,10 @@ class PathCompleter(Completer):
         self, document: Document, complete_event: CompleteEvent
     ) -> Iterator[Completion]:
         del complete_event
-        rows, _truncated = complete_paths(
-            document.text_before_cursor, self.base_dir
-        )
+        before_cursor = document.text_before_cursor
+        if "@" not in before_cursor:
+            return
+        rows, _truncated = complete_paths(before_cursor, self.base_dir)
         for row in rows:
             yield Completion(
                 row.text,
@@ -146,8 +156,10 @@ class ComposerCompleter(Completer):
         before_cursor = document.text_before_cursor
         if before_cursor.startswith("/"):
             yield from self.slash.get_completions(document, complete_event)
-        yield from self.dollar_skill.get_completions(document, complete_event)
-        yield from self.path.get_completions(document, complete_event)
+        if "$" in before_cursor:
+            yield from self.dollar_skill.get_completions(document, complete_event)
+        if "@" in before_cursor:
+            yield from self.path.get_completions(document, complete_event)
 
 
 __all__ = [

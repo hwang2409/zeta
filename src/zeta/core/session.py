@@ -19,7 +19,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Mapping
 
-from .. import _fast_json
+from zeta.protocol import _fast_json
 from ..skills import SkillCatalog
 from ..storage_format import advance, mapping_mutations, open_writer, release_later
 from ..skills.agent_catalog import AgentCatalog
@@ -99,7 +99,7 @@ class SessionPreview:
     owner_pid: int | None = None
 
 
-from .home_paths import account_home, env_home, login_home  # noqa: F401
+from ..config.home_paths import account_home, env_home, login_home  # noqa: F401
 
 
 def _now() -> str:

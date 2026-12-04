@@ -6,7 +6,8 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from .._fast_json import loads as fast_json_loads
+from zeta.protocol._fast_json import loads as fast_json_loads
+
 from ..accounts.exhaustion import classify_subscription_limit
 from ..oauth import error_body_excerpt
 from .transport import retry_after_seconds

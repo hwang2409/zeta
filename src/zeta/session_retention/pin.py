@@ -6,7 +6,8 @@ import os
 import stat
 from pathlib import Path
 
-from .._fast_json import loads as fast_json_loads
+from zeta.protocol._fast_json import loads as fast_json_loads
+
 from ..core.session_files import (
     SessionError,
     atomic_publish_file,

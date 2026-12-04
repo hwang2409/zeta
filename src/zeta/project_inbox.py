@@ -20,12 +20,13 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Literal
 
-from ._fast_json import (
+from zeta.protocol._fast_json import (
     dumps_bytes as _fast_json_dumps_bytes,
 )
-from ._fast_json import (
+from zeta.protocol._fast_json import (
     loads as _fast_json_loads,
 )
+
 from .core.session_files import (
     SessionError,
     atomic_publish_file,

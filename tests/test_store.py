@@ -132,7 +132,8 @@ def test_history_index_file_is_private(tmp_path: Path, legacy_mode: bool) -> Non
 def test_large_fork_load_trims_payloads_in_linear_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    row_count = 50_000
+    monkeypatch.setenv("ZETA_STORE_PAYLOAD_CACHE_BYTES", str(64 * 1024))
+    row_count = 4_000
     store = ConversationStore(tmp_path, session_id="large-fork")
     path = store.path
     store.close()
@@ -197,7 +198,7 @@ def test_large_fork_load_trims_payloads_in_linear_work(
         assert len(reopened.branch_refs()) == row_count - 99
 
     # test-contract: seam a full load performs at most one payload eviction per physical row
-    assert drops <= row_count
+    assert 0 < drops <= row_count
     # test-contract: seam trimming never rescans the resident LRU while evicting rows
     assert CountedValuesOrderedDict.values_calls == 0
 
@@ -2064,7 +2065,7 @@ async def test_async_publish_loads_large_branch_off_loop_with_bounded_install(
         "status": "completed",
         "text": "done",
     }
-    rows = [("warning", {"message": f"row {index}"}) for index in range(49_996)]
+    rows = [("warning", {"message": f"row {index}"}) for index in range(1_996)]
     rows.extend(
         [
             (

@@ -18,7 +18,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
 
-from .._fast_json import loads as fast_json_loads
+from zeta.protocol._fast_json import loads as fast_json_loads
+
 from ..attention_forks import remove_attention_source_links
 from ..attention_records import remove_fork_session_links
 from ..core.session_files import (

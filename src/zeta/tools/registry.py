@@ -114,15 +114,21 @@ ToolHandlerFactory = Callable[["ToolRegistry"], ToolHandler]
 HandlerBinding = Literal["loop", "shared"]
 def _bind_handler(handler: ToolHandler, registry: ToolRegistry) -> ToolHandler:
     return partial(handler, registry)
-@lru_cache(maxsize=1)
-def _discover_tool_modules() -> tuple[str, ...]:
-    package = importlib.import_module(__package__)  # import-boundary: load the package being scanned  # fmt: skip
+@lru_cache(maxsize=8)
+def _discover_tool_modules_for_path(
+    package_name: str, package_path: tuple[str, ...]
+) -> tuple[str, ...]:
     modules = (
-        f"{package.__name__}.{module_info.name}"
-        for module_info in pkgutil.iter_modules(package.__path__)
+        f"{package_name}.{module_info.name}"
+        for module_info in pkgutil.iter_modules(package_path)
         if not module_info.name.startswith("_")
     )
     return tuple(sorted(modules, key=lambda name: (name.endswith(".agent"), name)))
+
+
+def _discover_tool_modules() -> tuple[str, ...]:
+    package = importlib.import_module(__package__)  # import-boundary: load the package being scanned  # fmt: skip
+    return _discover_tool_modules_for_path(package.__name__, tuple(package.__path__))
 
 
 def _copy_json_value(value: Any) -> Any:

@@ -18,12 +18,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, Protocol
 
-from .._fast_json import (
+from zeta.protocol._fast_json import (
     dumps_bytes as _fast_json_dumps_bytes,
 )
-from .._fast_json import (
+from zeta.protocol._fast_json import (
     loads as _fast_json_loads,
 )
+
 from ..memory.entry_store import state_digest
 from ..memory.entry_sync import (
     EntryMemoryExport,

@@ -8,7 +8,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from ... import _fast_json
+from zeta.protocol import _fast_json
+
 from ...protocol.types import (
     Message,
     MessageRole,

@@ -70,6 +70,23 @@ if TYPE_CHECKING:
 SPINNER_INTERVAL = 0.2
 AGENT_TRANSCRIPT_REFRESH_INTERVAL = 1.0
 _LOGGER = logging.getLogger(__name__)
+_TOOL_EVENT_TYPES = frozenset(
+    {
+        StreamEventType.TOOL_APPROVAL_START,
+        StreamEventType.TOOL_APPROVAL_END,
+        StreamEventType.TOOL_EXECUTION_UPDATE,
+        StreamEventType.TOOL_EXECUTION_END,
+        StreamEventType.TOOL_EXECUTION_START,
+    }
+)
+_SPECIAL_EVENT_TYPES = frozenset(
+    {
+        StreamEventType.AGENT_END,
+        StreamEventType.ERROR,
+        StreamEventType.AGENT_NOTIFICATION,
+    }
+)
+_UNDOABLE_LOOP_STATES = frozenset({"streaming", "compacting", "tool-running", "approval"})
 
 __all__ = [
     "ComposerCompleter",
@@ -299,24 +316,14 @@ class TurnConsumerMixin:
                         if not self._turn_had_visible_output and not notification:
                             self._print_unit(Text("no response", style=theme.CHROME))
                             self._turn_had_visible_output = True
-                    if event.type not in {
-                        StreamEventType.TOOL_APPROVAL_START,
-                        StreamEventType.TOOL_APPROVAL_END,
-                        StreamEventType.TOOL_EXECUTION_UPDATE,
-                        StreamEventType.TOOL_EXECUTION_END,
-                        StreamEventType.TOOL_EXECUTION_START,
-                    }:
+                    if event.type not in _TOOL_EVENT_TYPES:
                         rendered = render_event(event)
                         if rendered is not None:
                             self._turn_had_visible_output |= (
                                 event.type is StreamEventType.MESSAGE_END
                                 and bool(event.data.get("truncated"))
                             )
-                            if event.type in {
-                                StreamEventType.AGENT_END,
-                                StreamEventType.ERROR,
-                                StreamEventType.AGENT_NOTIFICATION,
-                            }:
+                            if event.type in _SPECIAL_EVENT_TYPES:
                                 turn_failed |= await self._print_special_event(
                                     event,
                                     rendered,
@@ -725,8 +732,7 @@ class ComposerAttachmentMixin:
                 candidate is None
                 or self._active_task is None
                 or self._active_task.done()
-                or self._loop_state
-                not in {"streaming", "compacting", "tool-running", "approval"}
+                or self._loop_state not in _UNDOABLE_LOOP_STATES
             ):
                 self._print_unit(
                     Text("undo unavailable: turn already completed", style=theme.DIM)
@@ -968,21 +974,29 @@ def vim_state_label(vim_mode: bool) -> str | None:
 def status_formatted_text(status: Text) -> FormattedText:
     """Convert Rich status spans into prompt-toolkit fragments."""
 
-    fragments: list[tuple[str, str]] = []
-    boundaries = {0, len(status.plain)}
-    for span in status.spans:
-        boundaries.update((span.start, span.end))
+    plain = status.plain
+    base_style = f"class:status-bar {status.style}" if status.style else "class:status-bar"
+    raw_spans = status.spans
+    if not raw_spans:
+        return FormattedText([(base_style, plain)])
+    boundaries = {0, len(plain)}
+    spans: list[tuple[int, int, str]] = []
+    for span in raw_spans:
+        boundaries.add(span.start)
+        boundaries.add(span.end)
+        spans.append((span.start, span.end, str(span.style)))
     ordered_boundaries = sorted(boundaries)
-    for start, end in zip(ordered_boundaries, ordered_boundaries[1:]):
-        styles = ["class:status-bar"]
-        if status.style:
-            styles.append(str(status.style))
-        styles.extend(
-            str(span.style)
-            for span in status.spans
-            if span.start <= start and end <= span.end
-        )
-        fragments.append((" ".join(styles), status.plain[start:end]))
+    fragments: list[tuple[str, str]] = []
+    for idx in range(len(ordered_boundaries) - 1):
+        start = ordered_boundaries[idx]
+        end = ordered_boundaries[idx + 1]
+        extra = [
+            style
+            for span_start, span_end, style in spans
+            if span_start <= start and end <= span_end
+        ]
+        style_str = f"{base_style} {' '.join(extra)}" if extra else base_style
+        fragments.append((style_str, plain[start:end]))
     return FormattedText(fragments)
 
 

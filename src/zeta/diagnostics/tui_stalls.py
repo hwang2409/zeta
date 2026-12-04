@@ -17,7 +17,8 @@ from pathlib import Path
 from types import FrameType
 from typing import Any
 
-from .._fast_json import dumps_bytes
+from zeta.protocol._fast_json import dumps_bytes
+
 from ..core.fsio import write_all
 
 logger = logging.getLogger(__name__)

@@ -23,12 +23,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
-from .._fast_json import (
+from zeta.protocol._fast_json import (
     dumps_bytes as _fast_json_dumps_bytes,
 )
-from .._fast_json import (
+from zeta.protocol._fast_json import (
     loads as _fast_json_loads,
 )
+
 from ..core.process_env import subprocess_env
 from ..core.session import SessionManager
 from ..core.session_execution import RUNTIME_LEASE_NAME

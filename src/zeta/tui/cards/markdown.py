@@ -50,6 +50,15 @@ class _LazyMarkdown:
 _MARKDOWN: Any = _LazyMarkdown()
 _MAX_MARKDOWN_SECONDS = 1.0
 _MAX_MARKDOWN_TABLE_ROWS = 1_000
+_HEADING_PREFIXES = (
+    "",
+    "bold underline ",
+    "bold ",
+    "bold ",
+    "underline ",
+    "",
+    "italic ",
+)
 
 
 def _get_markdown() -> Any:
@@ -93,59 +102,73 @@ def _inline_style(active: set[str], *, link: bool = False) -> str:
 
 def _render_inline_tokens(tokens: Iterable[Any]) -> Text:
     rendered = Text()
+    rendered_append = rendered.append
+    body_style = theme.BODY
     active: set[str] = set()
     link_href: list[str] = []
     strike_seen = False
-
-    def append(value: str, *, style: str | None = None) -> None:
-        if value:
-            rendered.append(
-                value,
-                style=style or _inline_style(active, link=bool(link_href)),
-            )
+    current_style = body_style
 
     for token in tokens:
         token_type = token.type
         if token_type == "text":
-            append(token.content)
+            content = token.content
+            if content:
+                rendered_append(content, style=current_style)
         elif token_type == "code_inline":
-            append(token.content, style=theme.BODY)
+            content = token.content
+            if content:
+                rendered_append(content, style=body_style)
         elif token_type == "softbreak":
-            append(" ")
+            rendered_append(" ", style=current_style)
         elif token_type == "hardbreak":
-            append("\n")
+            rendered_append("\n", style=current_style)
         elif token_type == "strong_open":
             active.add("bold")
+            current_style = _inline_style(active, link=bool(link_href))
         elif token_type == "strong_close":
             active.discard("bold")
+            current_style = _inline_style(active, link=bool(link_href))
         elif token_type == "em_open":
             active.add("italic")
+            current_style = _inline_style(active, link=bool(link_href))
         elif token_type == "em_close":
             active.discard("italic")
+            current_style = _inline_style(active, link=bool(link_href))
         elif token_type == "s_open":
             strike_seen = True
             active.add("strike")
+            current_style = _inline_style(active, link=bool(link_href))
         elif token_type == "s_close":
             active.discard("strike")
+            current_style = _inline_style(active, link=bool(link_href))
         elif token_type == "link_open":
             href = token.attrGet("href") or ""
             link_href.append(href)
+            current_style = _inline_style(active, link=True)
         elif token_type == "link_close":
             href = link_href.pop() if link_href else ""
+            current_style = _inline_style(active, link=bool(link_href))
             if href:
-                append(f" ({href})", style=theme.CHROME)
+                rendered_append(f" ({href})", style=theme.CHROME)
         elif token_type == "image":
             src = token.attrGet("src") or ""
-            append(f"![{token.content}]({src})")
+            rendered_append(f"![{token.content}]({src})", style=current_style)
         elif token_type == "html_inline":
-            if token.content.startswith('<input class="task-list-item-checkbox"'):
-                append("[x]" if 'checked="checked"' in token.content else "[ ]")
-            else:
-                append(token.content)
+            content = token.content
+            if content.startswith('<input class="task-list-item-checkbox"'):
+                rendered_append(
+                    "[x]" if 'checked="checked"' in content else "[ ]",
+                    style=current_style,
+                )
+            elif content:
+                rendered_append(content, style=current_style)
         else:
-            append(token.content)
+            content = token.content
+            if content:
+                rendered_append(content, style=current_style)
     if not strike_seen:
-        rendered.style = theme.BODY
+        rendered.style = body_style
     return rendered
 
 
@@ -378,16 +401,8 @@ def _render_blocks(
         elif token_type == "heading_open":
             heading = _inline_child(node)
             level = int(node.token.tag.removeprefix("h") or 1)
-            heading.stylize(
-                {
-                    1: f"bold underline {theme.BODY}",
-                    2: f"bold {theme.BODY}",
-                    3: f"bold {theme.BODY}",
-                    4: f"underline {theme.BODY}",
-                    5: theme.BODY,
-                    6: f"italic {theme.BODY}",
-                }.get(level, theme.BODY)
-            )
+            prefix = _HEADING_PREFIXES[level] if 1 <= level <= 6 else ""
+            heading.stylize(f"{prefix}{theme.BODY}" if prefix else theme.BODY)
             rendered.append(heading)
         elif token_type in {"bullet_list_open", "ordered_list_open"}:
             rendered.append(_render_list(node, console, width, deadline=deadline))

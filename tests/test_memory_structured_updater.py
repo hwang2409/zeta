@@ -244,45 +244,52 @@ def _prepare_request_oracle(transcript: Transcript, state, *, as_of: date):
     cached = entry_request._cached_entries(
         state, snapshot_digest=state_digest(state)
     )
+    layout_cache: dict[tuple[str, ...], tuple[list, list, Counter, frozenset[str]]] = {}
 
     def prompt_with_entries(candidate: Transcript):
         active = entry_request._active_entries_for_request(
             state, candidate, cached=cached
         )
-        indexes = [entry_request._entry_index(entry) for entry in active]
-        entry_limit = 28 * 1024 - 12 * 1024
-        visible = []
-        for entry in active:
-            proposed = [*visible, entry]
-            omitted = Counter(item.kind for item in active[len(proposed) :])
-            prompt = entry_request._prompt(
-                _transcript(),
-                state,
-                as_of=as_of,
-                entry_index=indexes[: len(proposed)],
-                omitted_entries=omitted,
-            )
-            if len(prompt.encode()) > entry_limit:
-                break
-            visible = proposed
-        omitted = Counter(item.kind for item in active[len(visible) :])
-        full = []
-        indexed = indexes[: len(visible)]
-        for position, entry in enumerate(visible):
-            proposed = [*full, entry_request._entry_projection(entry)]
-            proposed_index = indexes[position + 1 : len(visible)]
-            prompt = entry_request._prompt(
-                _transcript(),
-                state,
-                as_of=as_of,
-                entries=proposed,
-                entry_index=proposed_index,
-                omitted_entries=omitted,
-            )
-            if len(prompt.encode()) > entry_limit:
-                break
-            full = proposed
-            indexed = proposed_index
+        active_key = tuple(entry.id for entry in active)
+        layout = layout_cache.get(active_key)
+        if layout is None:
+            indexes = [entry_request._entry_index(entry) for entry in active]
+            entry_limit = 28 * 1024 - 12 * 1024
+            visible = []
+            for entry in active:
+                proposed = [*visible, entry]
+                omitted = Counter(item.kind for item in active[len(proposed) :])
+                prompt = entry_request._prompt(
+                    _transcript(),
+                    state,
+                    as_of=as_of,
+                    entry_index=indexes[: len(proposed)],
+                    omitted_entries=omitted,
+                )
+                if len(prompt.encode()) > entry_limit:
+                    break
+                visible = proposed
+            omitted = Counter(item.kind for item in active[len(visible) :])
+            full = []
+            indexed = indexes[: len(visible)]
+            for position, entry in enumerate(visible):
+                proposed = [*full, entry_request._entry_projection(entry)]
+                proposed_index = indexes[position + 1 : len(visible)]
+                prompt = entry_request._prompt(
+                    _transcript(),
+                    state,
+                    as_of=as_of,
+                    entries=proposed,
+                    entry_index=proposed_index,
+                    omitted_entries=omitted,
+                )
+                if len(prompt.encode()) > entry_limit:
+                    break
+                full = proposed
+                indexed = proposed_index
+            layout = (full, indexed, omitted, frozenset(entry.id for entry in visible))
+            layout_cache[active_key] = layout
+        full, indexed, omitted, visible_ids = layout
         prompt = entry_request._prompt(
             candidate,
             state,
@@ -293,7 +300,7 @@ def _prepare_request_oracle(transcript: Transcript, state, *, as_of: date):
         )
         if len(prompt.encode()) > 28 * 1024:
             raise ReconciliationError("format-2 transcript exceeds the request limit")
-        return prompt, frozenset(entry.id for entry in visible)
+        return prompt, visible_ids
 
     safe_rows = []
     prompt_with_entries(_transcript())

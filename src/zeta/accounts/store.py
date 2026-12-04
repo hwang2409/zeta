@@ -29,8 +29,9 @@ from typing import Any, Protocol
 
 import httpx
 
-from .._fast_json import dumps_bytes as fast_json_dumps_bytes
-from .._fast_json import loads as fast_json_loads
+from zeta.protocol._fast_json import dumps_bytes as fast_json_dumps_bytes
+from zeta.protocol._fast_json import loads as fast_json_loads
+
 from ..core.session_files import (
     child_directory,
     open_session_file,

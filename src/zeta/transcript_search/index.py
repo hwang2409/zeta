@@ -17,9 +17,9 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 
-from zeta._fast_json import dumps_bytes as _json_dumps_bytes
-from zeta._fast_json import dumps_str as _json_dumps_str
-from zeta._fast_json import loads as _json_loads
+from zeta.protocol._fast_json import dumps_bytes as _json_dumps_bytes
+from zeta.protocol._fast_json import dumps_str as _json_dumps_str
+from zeta.protocol._fast_json import loads as _json_loads
 
 if TYPE_CHECKING:
     from zeta.project_registry import ProjectRegistry

@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .._fast_json import dumps_str as fast_json_dumps_str
+from zeta.protocol._fast_json import dumps_str as fast_json_dumps_str
+
 from ..codex import CodexHTTPError
 from ..media.images import (
     SUPPORTED_IMAGE_MEDIA_TYPES,

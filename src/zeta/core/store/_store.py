@@ -27,7 +27,8 @@ from contextlib import (  # noqa: F401 - re-exported by the store facade
 from pathlib import Path
 from typing import Any, Self  # noqa: F401 - re-exported by the store facade
 
-from ..._fast_json import dumps_bytes as _json_dumps_bytes
+from zeta.protocol._fast_json import dumps_bytes as _json_dumps_bytes
+
 from ...agent.receipt import encode_json
 from ...locking import shape_lock
 from ...protocol.types import (

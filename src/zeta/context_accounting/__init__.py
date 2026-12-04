@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -15,6 +16,7 @@ IMAGE_TOKEN_ESTIMATE = 1024
 _JSON_STRING_CHUNK = 65_536
 _TOKEN_YIELD_INTERVAL = 8
 _token_count_state = threading.local()
+_NEEDS_JSON_ESCAPE_ASCII = re.compile(r'[\x00-\x1f"\\]')
 
 
 def cooperative_pause() -> None:
@@ -37,10 +39,16 @@ def cooperative_call(function: Callable[..., Any], /, *args: Any, **kwargs: Any)
 
 def _json_string_length(value: str) -> int:
     if len(value) <= _JSON_STRING_CHUNK:
+        if value.isascii() and _NEEDS_JSON_ESCAPE_ASCII.search(value) is None:
+            return len(value) + 2
         return len(json.dumps(value))
     length = 2
     for start in range(0, len(value), _JSON_STRING_CHUNK):
-        length += len(json.dumps(value[start : start + _JSON_STRING_CHUNK])) - 2
+        chunk = value[start : start + _JSON_STRING_CHUNK]
+        if chunk.isascii() and _NEEDS_JSON_ESCAPE_ASCII.search(chunk) is None:
+            length += len(chunk)
+        else:
+            length += len(json.dumps(chunk)) - 2
         cooperative_pause()
     return length
 
@@ -48,6 +56,36 @@ def _json_string_length(value: str) -> int:
 def compact_json_length(value: Any) -> int:
     """Return canonical JSON character length without one long GIL hold."""
 
+    value_type = type(value)
+    if value_type is str:
+        return _json_string_length(value)
+    if value_type is dict:
+        n = len(value)
+        if not n:
+            return 2
+        total = 2 + (n - 1)
+        for key, item in value.items():
+            key_len = (
+                _json_string_length(key)
+                if type(key) is str
+                else compact_json_length(key)
+            )
+            total += key_len + 1 + compact_json_length(item)
+        return total
+    if value_type is list:
+        n = len(value)
+        if not n:
+            return 2
+        total = 2 + (n - 1)
+        for item in value:
+            total += compact_json_length(item)
+        return total
+    if value is None or value is True:
+        return 4
+    if value is False:
+        return 5
+    if value_type is int:
+        return len(str(value))
     if isinstance(value, str):
         return _json_string_length(value)
     if isinstance(value, list):
@@ -55,13 +93,12 @@ def compact_json_length(value: Any) -> int:
             compact_json_length(item) for item in value
         )
     if isinstance(value, dict):
-        keys = sorted(value)
         return (
             2
-            + max(0, len(keys) - 1)
+            + max(0, len(value) - 1)
             + sum(
-                compact_json_length(key) + 1 + compact_json_length(value[key])
-                for key in keys
+                compact_json_length(key) + 1 + compact_json_length(item)
+                for key, item in value.items()
             )
         )
     return len(json.dumps(value, separators=(",", ":")))

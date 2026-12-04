@@ -10,7 +10,8 @@ from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .._fast_json import loads as fast_json_loads
+from zeta.protocol._fast_json import loads as fast_json_loads
+
 from ..attention_forks import read_attention_fork
 from ..attention_records import AttentionRecord
 from ..core.agent_state import _parse_agent_state

@@ -10,10 +10,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from zeta._fast_json import loads as _json_loads
 from zeta.core.checkpoints import ConversationEntry
 from zeta.core.store import PersistedAppend, TranscriptLoadError
 from zeta.memory.safety import redact_secrets
+from zeta.protocol._fast_json import loads as _json_loads
 from zeta.protocol.types import MESSAGE_ORIGIN_METADATA
 
 MAX_DIAGNOSTIC_CHARS = 240

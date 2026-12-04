@@ -10,8 +10,9 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..._fast_json import dumps_bytes as _json_dumps_bytes
-from ..._fast_json import loads as _json_loads
+from zeta.protocol._fast_json import dumps_bytes as _json_dumps_bytes
+from zeta.protocol._fast_json import loads as _json_loads
+
 from ...agent.receipt import encode_json
 from ...protocol.types import Message, is_passive_harness_message
 from ..checkpoints import (

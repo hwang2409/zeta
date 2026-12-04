@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from .._fast_json import dumps_bytes as fast_json_dumps_bytes
+from zeta.protocol._fast_json import dumps_bytes as fast_json_dumps_bytes
 import os
 import time
 from collections.abc import Mapping

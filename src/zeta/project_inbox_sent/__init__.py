@@ -11,7 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .._fast_json import loads as _fast_json_loads
+from zeta.protocol._fast_json import loads as _fast_json_loads
+
 from ..core.session_files import (
     SessionError,
     atomic_publish_file,

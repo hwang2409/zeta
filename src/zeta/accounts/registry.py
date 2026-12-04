@@ -12,7 +12,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, cast
 
-from .._fast_json import loads as fast_json_loads
+from zeta.protocol._fast_json import loads as fast_json_loads
+
 from ..core.session_files import SessionFileReplaced, child_directory
 from ..oauth import raise_if_out_of_files
 from ..storage_format import (

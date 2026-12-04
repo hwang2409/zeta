@@ -22,8 +22,9 @@ from importlib.metadata import version as package_version
 from pathlib import Path
 from typing import Literal, Self
 
-from .._fast_json import dumps_bytes as fast_json_dumps_bytes
-from .._fast_json import loads as fast_json_loads
+from zeta.protocol._fast_json import dumps_bytes as fast_json_dumps_bytes
+from zeta.protocol._fast_json import loads as fast_json_loads
+
 from ..core.session_files import (
     SessionError,
     SessionNotFoundError,

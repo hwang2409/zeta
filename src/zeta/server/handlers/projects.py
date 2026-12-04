@@ -8,7 +8,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ... import _fast_json as fast_json
+from zeta.protocol import _fast_json as fast_json
+
 from ...memory.entry_store import MemoryEntry
 from ...memory.entry_views import entry_value, kind_views, render_all_kinds
 from ...project_errors import (

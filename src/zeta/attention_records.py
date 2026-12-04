@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import stat
 import uuid
 from collections.abc import Callable, Iterator
@@ -14,6 +15,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from zeta.protocol import _fast_json
+
+from .state_snapshot import timestamp_ns
 from .storage_format import (
     FEATURE_EPOCHS,
     StorageFeature,
@@ -42,6 +46,9 @@ from .storage_format import reject_unknown_keys, verify
 
 _MAX_RECORD_BYTES = 256 * 1024
 _MAX_BROKEN_ID_CHARS = 160
+_HEX32_RE = re.compile(r"\A[0-9a-f]{32}\Z")
+_ACTION_KINDS = frozenset({"decision", "deferred"})
+_VALID_STATUSES = frozenset({"open", "resolved"})
 
 
 def observed_epoch_for_session(session_dir: Path) -> int:
@@ -111,13 +118,12 @@ class AttentionRecord:
 
     @property
     def requires_action(self) -> bool:
-        return self.kind in {"decision", "deferred"}
+        return self.kind in _ACTION_KINDS
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> AttentionRecord:
         reject_unknown_keys(value, "attention_record")
-        allowed = set(cls.__dataclass_fields__)
-        if not set(value).issubset(allowed):
+        if not _ATTENTION_RECORD_FIELDS.issuperset(value):
             raise ValueError("unknown attention record fields")
         normalized = dict(value)
         normalized["kind"] = value.get("kind", "decision")
@@ -132,9 +138,8 @@ class AttentionRecord:
             created_at is None
             or created_at.tzinfo is None
             or not isinstance(record.id, str)
-            or len(record.id) != 32
-            or any(ch not in "0123456789abcdef" for ch in record.id)
-            or record.status not in {"open", "resolved"}
+            or _HEX32_RE.match(record.id) is None
+            or record.status not in _VALID_STATUSES
             or not isinstance(record.title, str)
             or not record.title
             or not isinstance(record.why, str)
@@ -147,14 +152,18 @@ class AttentionRecord:
         return record
 
     def state_row(self) -> dict[str, Any]:
-        from .state_snapshot import timestamp_ns
-
+        created_ns = timestamp_ns(self.created_at)
+        updated_ns = (
+            timestamp_ns(self.resolved_at)
+            if self.resolved_at is not None
+            else created_ns
+        )
         return {
             "attention_id": self.id, "project_id": self.project_id, "session_id": self.session_id,
             "kind": self.kind, "requires_action": self.requires_action,
             "status": "open" if self.status == "open" else "done",
-            "title": self.title, "created_ns": timestamp_ns(self.created_at),
-            "updated_ns": timestamp_ns(self.resolved_at or self.created_at),
+            "title": self.title, "created_ns": created_ns,
+            "updated_ns": updated_ns,
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -178,6 +187,9 @@ class AttentionRecord:
         if self.kind != "decision":
             result["kind"] = self.kind
         return result
+
+
+_ATTENTION_RECORD_FIELDS = frozenset(AttentionRecord.__dataclass_fields__)
 
 
 class AttentionStore:
@@ -273,9 +285,7 @@ class AttentionStore:
         )
 
     def record_state(self, attention_id: str) -> RecordState:
-        if len(attention_id) != 32 or any(
-            character not in "0123456789abcdef" for character in attention_id
-        ):
+        if _HEX32_RE.match(attention_id) is None:
             raise ValueError("invalid attention id")
         path = self.directory / f"{attention_id}.json"
         try:
@@ -296,7 +306,7 @@ class AttentionStore:
         try:
             if len(raw) > _MAX_RECORD_BYTES:
                 raise ValueError("too large")
-            value = json.loads(raw)
+            value = _fast_json.loads(raw)
             if not isinstance(value, dict):
                 raise TypeError("not an object")
             record = AttentionRecord.from_dict(value)
@@ -366,9 +376,7 @@ class AttentionStore:
         for path in paths:
             if path.suffix != ".json":
                 continue
-            if len(path.stem) != 32 or any(
-                character not in "0123456789abcdef" for character in path.stem
-            ):
+            if _HEX32_RE.match(path.stem) is None:
                 records.append(
                     self._broken(
                         path,
@@ -418,10 +426,7 @@ class AttentionStore:
         write_session_file(
             attention_fd,
             f"{record.id}.json",
-            (
-                json.dumps(record.to_dict(), sort_keys=True, separators=(",", ":"))
-                + "\n"
-            ).encode(),
+            _fast_json.dumps_bytes(record.to_dict(), sort_keys=True) + b"\n",
         )
 
 
@@ -481,7 +486,7 @@ def _attention_sessions(sessions_dir: Path) -> tuple[Path, ...]:
 
 
 def _is_attention_id(value: str) -> bool:
-    return len(value) == 32 and all(character in "0123456789abcdef" for character in value)
+    return _HEX32_RE.match(value) is not None
 
 
 def state_attention_home_generation(sessions_dir: Path, *, include_owner: bool = False) -> object:
@@ -553,7 +558,7 @@ def _read_bounded_json_fd(fd: int) -> dict[str, Any] | list[Any]:
         data = stream.read(_MAX_RECORD_BYTES + 1)
     if len(data) > _MAX_RECORD_BYTES:
         raise ValueError("attention record is too large")
-    value = json.loads(data)
+    value = _fast_json.loads(data)
     if not isinstance(value, (dict, list)):
         raise TypeError("attention record must be a JSON object or array")
     return value
