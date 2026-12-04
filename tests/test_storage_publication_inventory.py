@@ -83,7 +83,7 @@ _RAW_PUBLICATION = {
     ("remote_sync/project_publish.py", "atomic_publish_file", "os.replace"),
     ("accounts/publication.py", "atomic_publish", "os.replace"),
     ("diagnostics/tui_stalls.py", "_append_bounded_record", "os.replace"),
-    ("transcript_search/index.py", "_publish", "os.replace"),
+    ("transcript_search/index.py", "_replacement_database", "os.replace"),
     ("attention_replies.py", "stage", "os.replace"),
     ("attention_replies.py", "_finish_journal_locked", "os.replace"),
     ("attention_replies.py", "_prepare_locked", "os.replace"),
