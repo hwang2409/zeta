@@ -64,22 +64,30 @@ def _is_mapping(value: Any) -> bool:
     return type(value) is dict or isinstance(value, Mapping)
 
 
-def _project_entry(entry: ConversationEntry) -> dict[str, Any]:
+def _project_entry_fields(
+    seq: int,
+    entry_id: str,
+    parent_id: str | None,
+    lane: str,
+    entry_type: str,
+    entry_data: dict[str, Any],
+) -> dict[str, Any]:
     """Retain only sanitized evidence and branch fields needed for later rendering."""
 
     data: dict[str, Any] = {}
-    entry_data = entry.data
-    for key in ("created_at", "timestamp"):
-        value = entry_data.get(key)
-        if type(value) is str or isinstance(value, str):
-            data[key] = redact_secrets(value)
-    if entry.type == "message":
+    created_at = entry_data.get("created_at")
+    if type(created_at) is str or isinstance(created_at, str):
+        data["created_at"] = redact_secrets(created_at)
+    timestamp = entry_data.get("timestamp")
+    if type(timestamp) is str or isinstance(timestamp, str):
+        data["timestamp"] = redact_secrets(timestamp)
+    if entry_type == "message":
         message = entry_data.get("message")
-        if _is_mapping(message):
+        if type(message) is dict or isinstance(message, Mapping):
             projected = _project_message(message)
             if projected is not None:
                 data["message"] = projected
-    elif entry.type == "notification" and entry_data.get("kind") == "agent_completion":
+    elif entry_type == "notification" and entry_data.get("kind") == "agent_completion":
         data.update(
             {
                 "kind": "agent_completion",
@@ -91,42 +99,58 @@ def _project_entry(entry: ConversationEntry) -> dict[str, Any]:
             }
         )
     return {
-        "seq": entry.seq,
-        "id": entry.id,
-        "parent_id": entry.parent_id,
-        "lane": entry.lane,
-        "type": entry.type,
+        "seq": seq,
+        "id": entry_id,
+        "parent_id": parent_id,
+        "lane": lane,
+        "type": entry_type,
         "data": data,
     }
 
 
+def _project_entry(entry: ConversationEntry) -> dict[str, Any]:
+    """Retain only sanitized evidence and branch fields needed for later rendering."""
+
+    return _project_entry_fields(
+        entry.seq,
+        entry.id,
+        entry.parent_id,
+        entry.lane,
+        entry.type,
+        entry.data,
+    )
+
+
 def _project_message(message: Mapping[str, Any]) -> dict[str, Any] | None:
     role = message.get("role")
-    if not isinstance(role, str):
+    if type(role) is not str and not isinstance(role, str):
         return None
     metadata = message.get("metadata")
-    if _is_mapping(metadata):
-        projected_metadata = {
-            key: value
-            for key in (MESSAGE_ORIGIN_METADATA, "response_state", "turn_failed")
-            if isinstance((value := metadata.get(key)), (str, bool))
-        }
-    else:
-        projected_metadata = {}
+    projected_metadata: dict[str, str | bool] = {}
+    if type(metadata) is dict or isinstance(metadata, Mapping):
+        val = metadata.get(MESSAGE_ORIGIN_METADATA)
+        if type(val) is str or type(val) is bool or isinstance(val, (str, bool)):
+            projected_metadata[MESSAGE_ORIGIN_METADATA] = val
+        val = metadata.get("response_state")
+        if type(val) is str or type(val) is bool or isinstance(val, (str, bool)):
+            projected_metadata["response_state"] = val
+        val = metadata.get("turn_failed")
+        if type(val) is str or type(val) is bool or isinstance(val, (str, bool)):
+            projected_metadata["turn_failed"] = val
     content: list[dict[str, Any]] = []
     blocks = message.get("content")
     if type(blocks) is list or isinstance(blocks, list):
         for block in blocks:
-            if not _is_mapping(block):
+            if type(block) is not dict and not isinstance(block, Mapping):
                 continue
             block_type = block.get("type")
             if block_type == "text":
                 text_val = block.get("text")
-                if isinstance(text_val, str):
+                if type(text_val) is str or isinstance(text_val, str):
                     content.append({"type": "text", "text": redact_secrets(text_val)})
             elif block_type == "tool_use":
                 call = block.get("tool_call")
-                if _is_mapping(call):
+                if type(call) is dict or isinstance(call, Mapping):
                     content.append(
                         {"type": "tool_use", "tool_call": _project_tool_call(call)}
                     )
@@ -136,7 +160,7 @@ def _project_message(message: Mapping[str, Any]) -> dict[str, Any] | None:
         "metadata": projected_metadata,
     }
     result = message.get("tool_result")
-    if _is_mapping(result):
+    if result is not None and (type(result) is dict or isinstance(result, Mapping)):
         raw = result.get("content")
         text = raw if isinstance(raw, str) else ""
         lines = [line.strip() for line in text.splitlines() if line.strip()]
@@ -278,7 +302,8 @@ def _read_transcript(
                     raise corrupt("invalid_json") from exc
                 if not isinstance(value, dict):
                     raise corrupt("invalid_payload")
-                if value.get("type") == "header":
+                entry_type = value.get("type")
+                if entry_type == "header":
                     if not full or rows:
                         if not full:
                             return _read_transcript(path, None, session_id=session_id)
@@ -286,6 +311,37 @@ def _read_transcript(
                             "unrecoverable_header", kind="unrecoverable_header"
                         )
                     continue
+                if entry_type == "message":
+                    seq = value.get("seq")
+                    entry_id = value.get("id")
+                    parent_id = value.get("parent_id")
+                    lane = value.get("lane")
+                    entry_data = value.get("data")
+                    if (
+                        type(seq) is int
+                        and type(entry_id) is str
+                        and entry_id
+                        and (
+                            parent_id is None
+                            or (type(parent_id) is str and parent_id)
+                        )
+                        and lane == "main"
+                        and type(entry_data) is dict
+                    ):
+                        if seq != last_seq + 1:
+                            if not full:
+                                return _read_transcript(
+                                    path, None, session_id=session_id
+                                )
+                            raise corrupt("invalid_sequence")
+                        rows.append(
+                            _project_entry_fields(
+                                seq, entry_id, parent_id, lane, entry_type, entry_data
+                            )
+                        )
+                        last_seq = seq
+                        last_entry_id = entry_id
+                        continue
                 try:
                     entry = ConversationEntry.from_dict(value)
                 except (ValueError, TypeError) as exc:

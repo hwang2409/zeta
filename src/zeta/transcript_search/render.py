@@ -81,25 +81,64 @@ def _render_ordered_rows(
     project_id: str,
     session_id: str,
     ordered: Sequence[Mapping[str, Any]],
+    *,
+    already_redacted: bool = False,
 ) -> tuple[TranscriptUnit, ...]:
+    units, _ = _render_ordered_rows_with_tail(
+        project_id, session_id, ordered, already_redacted=already_redacted
+    )
+    return units
+
+
+def _render_ordered_rows_with_tail(
+    project_id: str,
+    session_id: str,
+    ordered: Sequence[Mapping[str, Any]],
+    *,
+    already_redacted: bool = False,
+) -> tuple[tuple[TranscriptUnit, ...], tuple[Mapping[str, Any], ...]]:
     units: list[TranscriptUnit] = []
     turn: _Turn | None = None
+    turn_start: int | None = None
     call_names: dict[str, str] = {}
-    for row in ordered:
-        report = _child_report(row)
-        if report is not None:
-            units.extend(_report_units(project_id, session_id, row, report))
+    for index, row in enumerate(ordered):
+        row_type = row.get("type")
+        if row_type == "notification":
+            report = _child_report(row)
+            if report is not None:
+                units.extend(
+                    _report_units(
+                        project_id,
+                        session_id,
+                        row,
+                        report,
+                        already_redacted=already_redacted,
+                    )
+                )
             continue
-        message = _message(row)
-        if message is None:
+        if row_type != "message":
+            continue
+        data = row.get("data")
+        if type(data) is not dict and not isinstance(data, Mapping):
+            continue
+        message = data.get("message")
+        if type(message) is not dict and not isinstance(message, Mapping):
             continue
         role = message.get("role")
         if role == "user":
             if turn is not None and turn.completed:
-                units.extend(_turn_units(project_id, session_id, turn))
+                units.extend(
+                    _turn_units(
+                        project_id,
+                        session_id,
+                        turn,
+                        already_redacted=already_redacted,
+                    )
+                )
                 turn = None
             if turn is None:
                 turn = _Turn([], [], [], [], [])
+                turn_start = index
             turn.rows.append(row)
             text = _message_text(message)
             if text:
@@ -113,11 +152,13 @@ def _render_ordered_rows(
         turn.rows.append(row)
         if role == "assistant":
             text = _message_text(message)
-            if (
-                text
-                and message.get("metadata", {}).get("response_state") != "synthetic"
-            ):
-                turn.assistant.append(text)
+            if text:
+                metadata = message.get("metadata")
+                if not (
+                    (type(metadata) is dict or isinstance(metadata, Mapping))
+                    and metadata.get("response_state") == "synthetic"
+                ):
+                    turn.assistant.append(text)
             for call in _tool_calls(message):
                 call_id = call.get("id")
                 name = call.get("name")
@@ -127,12 +168,26 @@ def _render_ordered_rows(
             turn.completed = _completed_assistant(message)
         elif role == "tool_result":
             result = message.get("tool_result")
-            if _is_mapping(result):
+            if type(result) is dict or isinstance(result, Mapping):
                 turn.tools.append(_tool_result_digest(result, call_names))
-    if turn is not None and turn.completed:
-        units.extend(_turn_units(project_id, session_id, turn))
-    return tuple(
-        sorted(units, key=lambda unit: (unit.seq_start, unit.kind, unit.chunk_index))
+    active_tail: tuple[Mapping[str, Any], ...] = ()
+    if turn is not None:
+        if turn.completed:
+            units.extend(
+                _turn_units(
+                    project_id,
+                    session_id,
+                    turn,
+                    already_redacted=already_redacted,
+                )
+            )
+        elif turn_start is not None:
+            active_tail = tuple(ordered[turn_start:])
+    return (
+        tuple(
+            sorted(units, key=lambda unit: (unit.seq_start, unit.kind, unit.chunk_index))
+        ),
+        active_tail,
     )
 
 
@@ -146,16 +201,26 @@ def _message(row: Mapping[str, Any]) -> Mapping[str, Any] | None:
 
 def _message_text(message: Mapping[str, Any]) -> str:
     content = message.get("content")
-    if not isinstance(content, list):
+    if type(content) is not list and not isinstance(content, list):
+        return ""
+    if len(content) == 1:
+        block = content[0]
+        if (type(block) is dict or isinstance(block, Mapping)) and block.get(
+            "type"
+        ) == "text":
+            text = block.get("text")
+            if type(text) is str or isinstance(text, str):
+                return text.strip()
         return ""
     values = [
-        block["text"]
+        stripped
         for block in content
-        if _is_mapping(block)
+        if (type(block) is dict or isinstance(block, Mapping))
         and block.get("type") == "text"
-        and isinstance(block.get("text"), str)
+        and isinstance((text := block.get("text")), str)
+        and (stripped := text.strip())
     ]
-    return "\n".join(value.strip() for value in values if value.strip())
+    return "\n".join(values)
 
 
 def _is_human(message: Mapping[str, Any], row: Mapping[str, Any]) -> bool:
@@ -242,17 +307,32 @@ def _child_report(row: Mapping[str, Any]) -> tuple[str, str, str] | None:
     )
 
 
-def _turn_units(project_id: str, session_id: str, turn: _Turn) -> list[TranscriptUnit]:
+def _turn_units(
+    project_id: str,
+    session_id: str,
+    turn: _Turn,
+    *,
+    already_redacted: bool = False,
+) -> list[TranscriptUnit]:
     sections: list[str] = []
-    sections.extend(f"Human: {text}" for text in turn.human)
-    sections.extend(f"Input: {text}" for text in turn.inputs)
-    sections.extend(f"Agent: {text}" for text in turn.assistant)
+    if turn.human:
+        sections.extend(f"Human: {text}" for text in turn.human)
+    if turn.inputs:
+        sections.extend(f"Input: {text}" for text in turn.inputs)
+    if turn.assistant:
+        sections.extend(f"Agent: {text}" for text in turn.assistant)
     if turn.tools:
         digest = _bounded_utf8("\n".join(turn.tools), MAX_TOOL_DIGEST_BYTES)
         sections.append("Tool activity:\n" + digest)
     origin = "human" if turn.human else "unverified_input"
     return _make_units(
-        project_id, session_id, turn.rows, origin, "turn", "\n\n".join(sections)
+        project_id,
+        session_id,
+        turn.rows,
+        origin,
+        "turn",
+        "\n\n".join(sections),
+        already_redacted=already_redacted,
     )
 
 
@@ -261,11 +341,19 @@ def _report_units(
     session_id: str,
     row: Mapping[str, Any],
     report: tuple[str, str, str],
+    *,
+    already_redacted: bool = False,
 ) -> list[TranscriptUnit]:
     description, status, text = report
     rendered = f"Child report ({description}, {status}):\n{text}"
     return _make_units(
-        project_id, session_id, [row], "parent_visible_child", "child_report", rendered
+        project_id,
+        session_id,
+        [row],
+        "parent_visible_child",
+        "child_report",
+        rendered,
+        already_redacted=already_redacted,
     )
 
 
@@ -276,22 +364,51 @@ def _make_units(
     origin: str,
     kind: Literal["turn", "child_report"],
     text: str,
+    *,
+    already_redacted: bool = False,
 ) -> list[TranscriptUnit]:
-    text = redact_secrets(text)
+    if not already_redacted:
+        text = redact_secrets(text)
     if not text.strip():
         return []
     seq_start = int(rows[0]["seq"])
     seq_end = int(rows[-1]["seq"])
-    turn_id = _stable_id(session_id, kind, seq_start, seq_end)
+    turn_id = hashlib.sha256(
+        f"{session_id}\0{kind}\0{seq_start}\0{seq_end}".encode()
+    ).hexdigest()[:32]
     chunks = _split_utf8(text, MAX_UNIT_BYTES)
-    timestamps = [t for row in rows if (t := _timestamp(row)) is not None]
-    started_at = timestamps[0] if timestamps else None
-    ended_at = timestamps[-1] if timestamps else None
+    started_at: str | None = None
+    ended_at: str | None = None
+    for row in rows:
+        ts = _timestamp(row)
+        if ts is not None:
+            if started_at is None:
+                started_at = ts
+            ended_at = ts
     chunk_count = len(chunks)
+    if chunk_count == 1:
+        return [
+            TranscriptUnit(
+                schema_version=_UNIT_SCHEMA_VERSION,
+                unit_id=hashlib.sha256(f"{turn_id}\00".encode()).hexdigest()[:32],
+                turn_id=turn_id,
+                project_id=project_id,
+                session_id=session_id,
+                seq_start=seq_start,
+                seq_end=seq_end,
+                started_at=started_at,
+                ended_at=ended_at,
+                origin=origin,
+                kind=kind,
+                chunk_index=0,
+                chunk_count=1,
+                text=chunks[0],
+            )
+        ]
     return [
         TranscriptUnit(
             schema_version=_UNIT_SCHEMA_VERSION,
-            unit_id=_stable_id(turn_id, str(index)),
+            unit_id=hashlib.sha256(f"{turn_id}\0{index}".encode()).hexdigest()[:32],
             turn_id=turn_id,
             project_id=project_id,
             session_id=session_id,
@@ -311,10 +428,10 @@ def _make_units(
 
 def _timestamp(row: Mapping[str, Any]) -> str | None:
     data = row.get("data")
-    if not _is_mapping(data):
+    if type(data) is not dict and not isinstance(data, Mapping):
         return None
     value = data.get("created_at") or data.get("timestamp")
-    return value if isinstance(value, str) else None
+    return value if type(value) is str or isinstance(value, str) else None
 
 
 def _stable_id(*parts: str | int) -> str:
@@ -336,6 +453,8 @@ def _bounded_utf8(value: str, max_bytes: int) -> str:
 
 def _split_utf8(value: str, max_bytes: int) -> list[str]:
     remaining = value.strip()
+    if len(remaining) * 4 <= max_bytes:
+        return [remaining] if remaining else [""]
     chunks: list[str] = []
     while True:
         encoded = remaining.encode("utf-8")

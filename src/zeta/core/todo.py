@@ -21,6 +21,7 @@ TODO_STATUSES: tuple[TodoStatus, ...] = (
     "completed",
     "canceled",
 )
+_TODO_STATUS_SET: frozenset[str] = frozenset(TODO_STATUSES)
 # Display-only order: active work first, terminal work last. ``sorted`` is
 # stable, so each status group retains the order supplied by the tool/store.
 TODO_DISPLAY_STATUS_ORDER: tuple[TodoStatus, ...] = (
@@ -29,8 +30,15 @@ TODO_DISPLAY_STATUS_ORDER: tuple[TodoStatus, ...] = (
     "completed",
     "canceled",
 )
+_TODO_DISPLAY_ORDER: dict[TodoStatus, int] = {
+    status: index for index, status in enumerate(TODO_DISPLAY_STATUS_ORDER)
+}
 MAX_TODO_ITEMS = 50
 MAX_TODO_CONTENT_LENGTH = 500
+
+
+def _display_sort_key(item: TodoItem) -> int:
+    return _TODO_DISPLAY_ORDER[item["status"]]
 
 
 def parse_todo_items(value: object) -> list[TodoItem]:
@@ -45,13 +53,13 @@ def parse_todo_items(value: object) -> list[TodoItem]:
     for index, item in enumerate(value):
         if type(item) is not dict:
             raise ValueError(f"todo item {index} must be an object")
-        try:
-            reject_unknown_keys(item, "todo_item")
-        except ValueError:
-            raise ValueError(f"todo item {index} must contain only content and status") from None
-        if set(item) != {"content", "status"}:
+        if len(item) != 2 or "content" not in item or "status" not in item:
+            try:
+                reject_unknown_keys(item, "todo_item")
+            except ValueError:
+                raise ValueError(f"todo item {index} must contain only content and status") from None
             raise ValueError(f"todo item {index} must contain only content and status")
-        content = item.get("content")
+        content = item["content"]
         if type(content) is not str or not content.strip():
             raise ValueError(f"todo item {index} content must be nonempty")
         if len(content) > MAX_TODO_CONTENT_LENGTH:
@@ -59,10 +67,10 @@ def parse_todo_items(value: object) -> list[TodoItem]:
                 f"todo item {index} content cannot exceed "
                 f"{MAX_TODO_CONTENT_LENGTH} characters"
             )
-        status = item.get("status")
+        status = item["status"]
         if type(status) is not str:
             raise ValueError(f"todo item {index} status must be a string")
-        if status not in TODO_STATUSES:
+        if status not in _TODO_STATUS_SET:
             raise ValueError(
                 f"todo item {index} status must be one of: {', '.join(TODO_STATUSES)}"
             )
@@ -80,8 +88,7 @@ def todo_items_for_display(items: Sequence[TodoItem]) -> list[TodoItem]:
     changes the persisted/tool order.
     """
 
-    order = {status: index for index, status in enumerate(TODO_DISPLAY_STATUS_ORDER)}
-    return sorted(items, key=lambda item: order[item["status"]])
+    return sorted(items, key=_display_sort_key)
 
 
 def todo_counts(items: Sequence[TodoItem]) -> dict[TodoStatus, int]:
@@ -97,5 +104,17 @@ def todo_counts(items: Sequence[TodoItem]) -> dict[TodoStatus, int]:
 
 
 def todo_count_tuple(items: Sequence[TodoItem]) -> tuple[int, int, int, int]:
-    counts = todo_counts(items)
-    return tuple(counts[status] for status in TODO_STATUSES)
+    pending = in_progress = completed = canceled = 0
+    for item in items:
+        status = item["status"]
+        if status == "pending":
+            pending += 1
+        elif status == "in_progress":
+            in_progress += 1
+        elif status == "completed":
+            completed += 1
+        elif status == "canceled":
+            canceled += 1
+        else:
+            raise KeyError(status)
+    return (pending, in_progress, completed, canceled)

@@ -88,11 +88,56 @@ MAX_AGENT_NOTIFICATION_NAME = 64
 MAX_AGENT_NOTIFICATION_REASON = 80
 MAX_AGENT_NOTIFICATION_LINE = 78
 _NOTIFICATION_SGR_RE = re.compile(r"\x1b\[[0-?]*[ -/]*m")
+_MATCHES_RE = re.compile(r"(\d+)\s+matches?", re.IGNORECASE)
 SPINNER_FRAMES = ("·", "•", "●", "•")
 RECEIPT_TOOLS = frozenset(
     {"read", "glob", "grep", "search", "find", "list", "websearch"}
 )
 SUMMARY_TOOLS = frozenset({"glob", "grep", "search", "find", "websearch"})
+_RETRYABLE_ERROR_CODES = frozenset(
+    {
+        "account_lock_timeout",
+        "project_registry_busy",
+        "auth_error",
+        "backend_error",
+        "http_error",
+        "stream_error",
+        "timeout",
+        "transport_error",
+    }
+)
+_INBOX_HEALTH_STATES = frozenset({"healthy", "degraded"})
+_FAILED_OR_CANCELED_STATES = frozenset({"failed", "canceled"})
+_STREAM_LABELS = frozenset({"stdout", "stderr"})
+_IGNORED_EVENTS = frozenset(
+    {
+        StreamEventType.AGENT_END,
+        StreamEventType.COMPACTION_START,
+        StreamEventType.COMPACTION_END,
+        StreamEventType.TURN_START,
+    }
+)
+_VALID_LOOP_STATES = frozenset(
+    {
+        "streaming",
+        "tool-running",
+        "approval",
+        "idle",
+        "interrupted",
+        "compacting",
+    }
+)
+_NO_SPINNER_STATES = frozenset({"interrupted", "compacting"})
+_STATUS_CANDIDATES = (
+    (True, True, True, True),
+    (True, True, False, True),
+    (True, False, False, True),
+    (False, False, False, True),
+    (False, False, False, False),
+)
+_BULLET_WIDTH = cell_len("⏺ ")
+_SEP_WIDTH = cell_len(" · ")
+_REASON_PREFIX_WIDTH = cell_len(" · reason: ")
 ToolRenderMode = Literal["card", "receipt"]
 
 
@@ -164,7 +209,7 @@ def _receipt_arguments(
                 items = payload.get("sources", payload.get("results", []))
                 count = len(items) if isinstance(items, list) else 0
                 return f'"{pattern}" · {payload["backend"]} · {count} results'
-        matches = re.search(r"(\d+)\s+matches?", content, re.IGNORECASE)
+        matches = _MATCHES_RE.search(content)
         count = (
             matches.group(1)
             if matches
@@ -245,16 +290,7 @@ def render_error_card(event: StreamEvent) -> Panel:
 def is_retryable_error(error: ErrorInfo | None) -> bool:
     """Return whether an error can succeed when the provider is retried."""
 
-    return error is not None and error.code in {
-        "account_lock_timeout",
-        "project_registry_busy",
-        "auth_error",
-        "backend_error",
-        "http_error",
-        "stream_error",
-        "timeout",
-        "transport_error",
-    }
+    return error is not None and error.code in _RETRYABLE_ERROR_CODES
 
 
 
@@ -575,7 +611,7 @@ def render_agent_notification(
     if kind == "project_inbox_health":
         state = event.data.get("state")
         reason = event.data.get("reason")
-        if state not in {"healthy", "degraded"}:
+        if state not in _INBOX_HEALTH_STATES:
             return Text("project inbox health unavailable", style=theme.ERROR)
         suffix = f": {reason[:200]}" if isinstance(reason, str) else ""
         style = theme.RECEIPT if state == "healthy" else theme.WARNING
@@ -615,15 +651,15 @@ def render_agent_notification(
     name_limit = min(
         MAX_AGENT_NOTIFICATION_NAME,
         MAX_AGENT_NOTIFICATION_LINE
-        - cell_len("⏺ ")
-        - cell_len(" · ")
+        - _BULLET_WIDTH
+        - _SEP_WIDTH
         - cell_len(fixed_suffix),
     )
     parts = [
         f"⏺ {_compact_notification_text(description, name_limit)}",
         *status_parts,
     ]
-    if state in {"failed", "canceled"}:
+    if state in _FAILED_OR_CANCELED_STATES:
         text = (
             "conflicting completion state" if state_conflict else event.data.get("text")
         )
@@ -632,7 +668,7 @@ def render_agent_notification(
                 MAX_AGENT_NOTIFICATION_REASON,
                 MAX_AGENT_NOTIFICATION_LINE
                 - cell_len(" · ".join(parts))
-                - cell_len(" · reason: "),
+                - _REASON_PREFIX_WIDTH,
             )
             if reason_limit > 0:
                 reason = _compact_notification_text(text, reason_limit)
@@ -654,7 +690,18 @@ def render_event(
     Text deltas return None. The app owns their newline buffer and status bar.
     """
 
-    if event.type is StreamEventType.MESSAGE_END and event.data.get("truncated"):
+    event_type = event.type
+    if event_type is StreamEventType.MESSAGE_UPDATE:
+        if isinstance(event.content, ThinkingContent):
+            return render_thought(event.content.text, _duration(event.data))
+        if isinstance(event.content, RedactedThinkingContent):
+            return render_thought("redacted", _duration(event.data))
+        if isinstance(event.content, ToolUseContent):
+            return None
+        if isinstance(event.content, TextContent) or event.delta is not None:
+            return None
+        return None
+    if event_type is StreamEventType.MESSAGE_END and event.data.get("truncated"):
         dropped = event.data.get("dropped_tool_calls")
         if type(dropped) is int and dropped:
             noun = "tool call" if dropped == 1 else "tool calls"
@@ -739,7 +786,7 @@ def render_event(
         stream = event.data.get("stream")
         if isinstance(event.data.get("step"), str):
             return _safe_text(f"  ↳ {event.delta}", style=theme.NOTICE)
-        label = f"[{stream}] " if stream in {"stdout", "stderr"} else ""
+        label = f"[{stream}] " if stream in _STREAM_LABELS else ""
         return _safe_text(f"  ↳ {label}{event.delta}", style=theme.DIM)
     if event.type is StreamEventType.TOOL_EXECUTION_END and event.tool_result:
         message_render = render_agent_tool_message(event, False, identity_index)
@@ -761,25 +808,10 @@ def render_event(
         if tool_render_mode(event, scan=scan) == "receipt":
             return _tool_receipt(event, scan)
         return _tool_card(event, scan=scan)
-    if event.type is StreamEventType.ERROR:
+    if event_type is StreamEventType.ERROR:
         return render_error_card(event)
-    if event.type in {
-        StreamEventType.AGENT_END,
-        StreamEventType.COMPACTION_START,
-        StreamEventType.COMPACTION_END,
-    }:
+    if event_type in _IGNORED_EVENTS:
         return None
-    if event.type is StreamEventType.TURN_START:
-        return None
-    if event.type is StreamEventType.MESSAGE_UPDATE:
-        if isinstance(event.content, ThinkingContent):
-            return render_thought(event.content.text, _duration(event.data))
-        if isinstance(event.content, RedactedThinkingContent):
-            return render_thought("redacted", _duration(event.data))
-        if isinstance(event.content, ToolUseContent):
-            return None
-        if isinstance(event.content, TextContent) or event.delta is not None:
-            return None
     return None
 
 
@@ -836,20 +868,8 @@ def format_status(
         noun = "attention item" if decisions_count == 1 else "attention items"
         decisions_marker = f"● {decisions_count} {noun}"
 
-    state = (
-        loop_state
-        if loop_state
-        in {
-            "streaming",
-            "tool-running",
-            "approval",
-            "idle",
-            "interrupted",
-            "compacting",
-        }
-        else "streaming"
-    )
-    if show_spinner and state not in {"interrupted", "compacting"}:
+    state = loop_state if loop_state in _VALID_LOOP_STATES else "streaming"
+    if show_spinner and state not in _NO_SPINNER_STATES:
         state_text = f"{SPINNER_FRAMES[spinner_frame % len(SPINNER_FRAMES)]} {state}"
     else:
         state_text = state
@@ -964,13 +984,6 @@ def format_status(
                     value = candidate
                     break
         if transcript_search is None:
-            candidates = (
-                (True, True, True, True),
-                (True, True, False, True),
-                (True, False, False, True),
-                (False, False, False, True),
-                (False, False, False, False),
-            )
             context_present = any((model_segment, approval_segment, cwd_segment))
             selected: str | None = None
             for candidate_index, (
@@ -978,7 +991,7 @@ def format_status(
                 include_approval,
                 include_cwd,
                 include_vim,
-            ) in enumerate(candidates):
+            ) in enumerate(_STATUS_CANDIDATES):
                 starts = (
                     range(len(right_segments) + 1)
                     if candidate_index == 0

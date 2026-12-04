@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -203,6 +204,7 @@ def active_palette() -> Palette:
     return _ACTIVE
 
 
+@lru_cache(maxsize=256)
 def prompt_toolkit_style(style: str) -> str:
     """Convert a shared Rich style to prompt-toolkit inline syntax.
 
@@ -281,8 +283,6 @@ def set_active_palette(palette: Palette) -> None:
 
 
 def _refresh_rich_theme() -> None:
-    from rich.style import Style
-
     styles = {
         "markdown.paragraph": BODY,
         "markdown.h1": f"bold {BODY}",
