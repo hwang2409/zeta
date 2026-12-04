@@ -18,6 +18,7 @@ import httpx
 
 from ..accounts.store import AccountCredentials, refresh_client_borrow
 from ..codex import CODEX_API_URL
+from ..core.http_privacy import UpstreamResponse
 from ..runtime._async_close import (
     CloseFailureReporter,
     CloseOutcome,  # noqa: F401 - preserve the provider transport import
@@ -497,13 +498,12 @@ class CodexResponsesTransport:
             for retried in (False, True):
                 if closing():
                     return None
-                received_headers = False
+                status = None
                 try:
                     async with CodexResponsesTransport.stream(
                         client, CODEX_API_URL, credentials.auth_headers(attempt.token), session, payload,
                         header_timeout=30,
                     ) as response:
-                        received_headers = True
                         status = response.status_code
                         if not _codex_response_headers_valid(response):
                             raise CodexResponseRejected
@@ -515,10 +515,12 @@ class CodexResponsesTransport:
                                 async for _ in response.aiter_raw(chunk_size=65_536):
                                     break
                             return status
-                except httpx.ConnectError:
-                    if received_headers or retried or closing():
-                        raise
-                    continue
+                except Exception as exc:
+                    if status is not None:
+                        exc.upstream_response = UpstreamResponse(status)
+                    elif isinstance(exc, httpx.ConnectError) and not (retried or closing()):
+                        continue
+                    raise
                 if status in _CODEX_AUTH and not closing():
                     attempt = await credentials.refresh_existing_attempt(client, borrow, attempt.generation)
         return None

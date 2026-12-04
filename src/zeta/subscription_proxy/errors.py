@@ -1,10 +1,16 @@
 """Closed, content-free errors for the local subscription proxy."""
 
+import json
+import sys
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from enum import Enum
 
 import httpx
 
 from ..accounts.store import AccountCredentialLockTimeoutError
+from ..core.http_privacy import UpstreamResponse
 from ..oauth import ProviderLoginRequiredError
 from ..providers.anthropic_errors import AnthropicAuthError, AnthropicBackendError
 from ..providers.completion import (
@@ -37,9 +43,10 @@ class Fault(Enum):
 
 
 class Rejected(Exception):
-    def __init__(self, fault: Fault = Fault.INVALID) -> None:
+    def __init__(self, fault: Fault = Fault.INVALID, *, upstream_response: UpstreamResponse | None = None) -> None:
         super().__init__(fault.value[2])
         self.fault = fault
+        self.upstream_response = upstream_response
 
 
 def classify(error: object) -> Fault:
@@ -61,3 +68,37 @@ def classify(error: object) -> Fault:
     )) or status is not None or getattr(error, "provider_error", False):
         return Fault.UPSTREAM
     return Fault.INTERNAL
+
+
+def status(text: str) -> None:
+    with suppress(OSError):
+        print(text, file=sys.stderr, flush=True)
+
+
+_recorded = ContextVar[list[bool] | None]("proxy_failure_recorded", default=None)
+
+
+@contextmanager
+def request_diagnostics() -> Iterator[None]:
+    # The admitted completion and provider attempts run in descendant tasks.
+    token = _recorded.set([False])
+    try:
+        yield
+    finally:
+        _recorded.reset(token)
+
+
+def record_failure(response: UpstreamResponse | None = None, *, upstream: bool | None = None) -> None:
+    recorded = _recorded.get()
+    if recorded is None or recorded[0]:
+        return
+    recorded[0] = True
+    upstream_status = response.status if response is not None and 100 <= response.status <= 599 else None
+    if upstream is None:
+        upstream = upstream_status is not None
+    fields: dict[str, str | int] = {"stage": "upstream" if upstream else "local"}
+    if upstream_status is not None:
+        fields["upstream_status"] = upstream_status
+    if response is not None and response.anthropic_error_type is not None:
+        fields["anthropic_error_type"] = response.anthropic_error_type
+    status("subscription proxy failure: " + json.dumps(fields, separators=(",", ":")))

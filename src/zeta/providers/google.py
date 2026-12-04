@@ -8,12 +8,13 @@ import json
 import time
 from collections import OrderedDict
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import httpx
 
+from ..core.http_privacy import UpstreamResponse
 from ..core.login_flow import LoginProvider
 from ..protocol.tool_batches import validate_tool_batches
 from ..protocol.types import MessageRole, TextContent, ToolUseContent
@@ -324,6 +325,7 @@ class GoogleCompletionError(RuntimeError):
             403 if error.kind == "denied" else 429 if error.kind == "transient" and error.http_status == 429 else None
         )
         self.retryable = error.kind == "transient"
+        self.upstream_response = error.upstream_response
 
 
 def _part(block):
@@ -483,6 +485,7 @@ class _GoogleCompletion:
         wire = backend._driver._wire
         operation = "stream_generate_content" if self._stream else "generate_content"
         send = wire.stream_generate_content if self._stream else wire.generate_content
+        response = None
         try:
             async with AsyncExitStack() as stack:
                 async with backend._driver.attempt_context(backend._credentials, backend.model) as context:
@@ -491,19 +494,23 @@ class _GoogleCompletion:
                     stack.push_async_callback(_close_generation, pending)
                 async with asyncio.timeout_at(deadline):
                     response = await pending
+                facts = UpstreamResponse(response.status_code)
                 async with aclosing(generation_events(response, stream=self._stream)) as events:
                     while True:
                         async with asyncio.timeout_at(deadline):
                             event = await anext(events, None)
                         if event is None:
                             break
-                        yield event
+                        yield replace(event, upstream_response=facts)
                 return
         except (TimeoutError, OSError, httpx.HTTPError):
             kind = "transient"
         except (ValueError, RecursionError):
             kind = "protocol"
-        raise GoogleWireError(operation, kind)
+        error = GoogleWireError(operation, kind)
+        if response is not None:
+            error.upstream_response = UpstreamResponse(response.status_code)
+        raise error
 
 
 async def _close_generation(pending):

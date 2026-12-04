@@ -17,6 +17,7 @@ from typing import Any, Protocol, runtime_checkable
 import httpx
 
 from ..core.abort import AbortSignal
+from ..core.http_privacy import response_from_error
 from ..protocol.types import (
     Message,
     StreamEvent,
@@ -1050,12 +1051,12 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 data["text"] = f"{limit.account} {rate_limit_hold_text(data)}"
                 if limit.detail:
                     data["text"] += f" ({limit.detail})"
-                return StreamEvent(StreamEventType.RETRY, data=data)
+                return StreamEvent(StreamEventType.RETRY, data=data, upstream_response=response_from_error(error))
             data["text"] = (
                 f"{self._adapter.provider} {rate_limit_hold_text(data)} "
                 "(log in again or switch account to resume sooner)"
             )
-            return StreamEvent(StreamEventType.RETRY, data=data)
+            return StreamEvent(StreamEventType.RETRY, data=data, upstream_response=response_from_error(error))
         if plan.is_account_lock:
             return StreamEvent(
                 StreamEventType.RETRY,
