@@ -508,3 +508,67 @@ async def test_codex_transport_spends_one_retry_for_connect_or_http_status(tmp_p
         finally:
             cleanup = _Cleanup()
             await runtime.close_codex(cleanup, cleanup, cleanup)
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_child_restores_terminal_before_parent_suspend_and_rehands_it_after_continue(tmp_path, monkeypatch, platform):
+    import os
+    import signal
+    import termios
+    from types import SimpleNamespace
+
+    from zeta.config.settings import CodexProxyConfig
+    from zeta.subscription_proxy import codex_child
+
+    parent_group, child_group = 201, 202
+    events = []
+    attributes = ["original terminal state"]
+    tty, peer = os.openpty()
+    words = iter(((signal.SIGTSTP << 8) | 0x7f, 7 << 8))
+    child = SimpleNamespace(pid=child_group, returncode=None)
+
+    def foreground(fd, group):
+        assert signal.SIGTTOU in signal.pthread_sigmask(signal.SIG_BLOCK, set())
+        events.append(("foreground", group))
+
+    def restore(fd, when, attrs):
+        assert when == termios.TCSANOW and attrs is attributes
+        assert signal.SIGTTOU in signal.pthread_sigmask(signal.SIG_BLOCK, set())
+        events.append(("restore", parent_group))
+
+    def wait(pid, flags):
+        assert pid == child_group and flags == os.WNOHANG | os.WUNTRACED
+        return pid, next(words)
+
+    # test-contract: seam record job-control syscalls without suspending the test runner.
+    with monkeypatch.context() as calls:
+        opens = os.open
+        calls.setattr(os, "open", lambda path, flags: os.dup(peer) if path == "/dev/tty" else opens(path, flags))
+        calls.setattr(os, "isatty", lambda fd: True)
+        calls.setattr(os, "getpgrp", lambda: parent_group)
+        calls.setattr(os, "tcgetpgrp", lambda fd: parent_group)
+        calls.setattr(os, "tcsetpgrp", foreground)
+        calls.setattr(os, "waitpid", wait)
+        calls.setattr(os, "kill", lambda pid, sig: events.append(("suspend", pid, sig)))
+        calls.setattr(os, "killpg", lambda pid, sig: events.append(("continue", pid, sig)))
+        calls.setattr(termios, "tcgetattr", lambda fd: attributes)
+        calls.setattr(termios, "tcsetattr", restore)
+        calls.setattr(codex_child, "admit_executable", lambda config, platform: None)
+        config = CodexProxyConfig("/synthetic/never-executable", "0" * 64, "0.172.0")
+        owner = codex_child.CodexChildOwner(config, platform, _popen=lambda *args, **kwargs: child)
+        try:
+            before = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+            owner.start(codex_child.parse_arguments([]), tmp_path, {})
+            assert owner.status() is None
+            assert owner.status() == owner.status() == 7
+            assert signal.pthread_sigmask(signal.SIG_BLOCK, set()) == before
+        finally:
+            owner.settle()
+            os.close(peer)
+            os.close(tty)
+    assert child.returncode == 7
+    assert events == [
+        ("foreground", child_group), ("foreground", parent_group), ("restore", parent_group),
+        ("suspend", os.getpid(), signal.SIGTSTP), ("continue", child_group, signal.SIGCONT),
+        ("foreground", child_group), ("foreground", parent_group), ("restore", parent_group),
+    ]
