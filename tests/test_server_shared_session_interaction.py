@@ -61,6 +61,74 @@ async def shared(home, *, transport="unix", backend=None, owner_extra=("approval
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", ["unix", "websocket"])
+async def test_participant_changes_only_approval_mode_and_explicit_deny_wins(tmp_path, transport):
+    (tmp_path / "settings.toml").write_text('[approval]\ndeny = ["write"]\n')
+    destination = tmp_path / "denied.txt"
+    call = ToolCall("denied-write", "write", {"path": str(destination), "content": "no"})
+    backend = FakeBackend([ScriptedTurn(tool_calls=[call]), ScriptedTurn(content=[TextContent("done")])])
+    async with shared(tmp_path, transport=transport, backend=backend) as (_, owner, _, client, _, sid, connect):
+        target = {"session_id": sid}
+        initial = (await owner.request(3, "session_settings", target))["result"]
+        allow = {**target, "approval_mode": "allow"}
+        assert (await client.request(2, "set_settings", allow))["error"]["code"] == -32003
+        assert "result" in await client.request(3, JOIN, target)
+        other, _, _ = await connect(extra=FEATURES)
+        assert "result" in await other.request(2, JOIN, target)
+
+        changed = await client.request(4, "set_settings", allow)
+        expected = {"model": initial["model"], "approval_mode": "allow"}
+        assert changed.get("result") == expected, "joined participant must be able to set allow"
+        for receiver in (owner, client, other):
+            assert (await receiver.event("session_settings_changed", target))["data"] == expected
+
+        for extra in ({"model": initial["model"]}, {"plan_mode": True}):
+            assert (await client.request(5, "set_settings", {**allow, **extra}))["error"]["code"] == -32602
+        for invalid in (None, "", True, "invalid"):
+            from_owner = (await owner.request(4, "set_settings", {
+                **target, "model": initial["model"], "approval_mode": invalid,
+            }))["error"]
+            assert (await client.request(5, "set_settings", {**target, "approval_mode": invalid}))["error"] == from_owner
+        assert (await client.request(5, "set_settings", {**target, "approval_mode": "deny"}))["error"]["code"] == -32602
+        assert (await client.request(5, "set_settings", {**allow, "session_id": "another"}))["error"]["code"] == -32003
+
+        assert (await client.request(6, "send", {**target, "text": "try writing"}))["result"]["accepted"]
+        tool_end = await client.event("tool_end", {"tool_call.id": call.id})
+        assert tool_end["tool_result"]["is_error"] is True
+        assert "tool execution denied" in tool_end["tool_result"]["content"]
+        assert not destination.exists()
+        await client.event("agent_end")
+
+        ask = {"model": initial["model"], "approval_mode": "ask"}
+        assert (await client.request(7, "set_settings", {**target, "approval_mode": "ask"}))["result"] == ask
+        for receiver in (owner, client, other):
+            assert (await receiver.event("session_settings_changed", target))["data"] == ask
+        deny = {"model": initial["model"], "approval_mode": "deny"}
+        assert (await owner.request(5, "set_settings", {**target, **deny}))["result"] == deny
+        for receiver in (owner, client, other):
+            assert (await receiver.event("session_settings_changed", target))["data"] == deny
+
+        assert "result" in await client.request(8, "session_history_and_subscribe", target)
+        assert (await client.request(9, "set_settings", allow))["error"]["code"] == -32003
+
+
+@pytest.mark.asyncio
+async def test_participant_cannot_set_allow_under_enforcement(tmp_path):
+    (tmp_path / "settings.toml").write_text("enforce_approvals = true\n")
+    async with shared(tmp_path) as (_, owner, _, client, _, sid, _):
+        target = {"session_id": sid}
+        initial = (await owner.request(3, "session_settings", target))["result"]
+        assert "result" in await client.request(2, JOIN, target)
+        reply = await client.request(3, "set_settings", {**target, "approval_mode": "allow"})
+        assert reply.get("error", {}).get("data", {}).get("code") == "approval_mode_enforced"
+        assert reply["error"]["code"] == -32602
+        assert (await client.request(4, "set_settings", {**target, "approval_mode": "ask"}))["result"] == {
+            "model": initial["model"], "approval_mode": "ask",
+        }
+        assert (await owner.request(4, "session_settings", target))["result"] == initial
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["unix", "websocket"])
 async def test_exact_join_and_read_only_negotiation(tmp_path, transport):
     async with shared(tmp_path, transport=transport) as (server, owner, _, client, peer, sid, connect):
         minimum = ("session_replay_seq", FEATURE, "multi_controller")
@@ -116,7 +184,7 @@ async def test_exact_join_and_read_only_negotiation(tmp_path, transport):
             assert (await client.request(6, method, params))["error"] == busy
         settings = {"session_id": sid, "model": "offline", "approval_mode": "deny"}
         refused = await client.request(7, "set_settings", settings)
-        assert refused["error"]["code"] == -32003, "a participant cannot configure its resident session"
+        assert refused["error"]["code"] == -32602, "a participant cannot configure the resident model"
         branch = await client.request(10, "switch_branch", {"session_id": sid, "head_id": "bogus"})
         assert branch.get("error", {}).get("code") == -32003, branch
         replacement = (await client.request(8, "session_history_and_subscribe", {"session_id": sid}))["result"]

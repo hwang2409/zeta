@@ -268,6 +268,22 @@ def _remote_app(tmp_path: Path, transport) -> RemoteViewMixin:
     return app
 
 
+@pytest.mark.asyncio
+async def test_remote_transcript_renders_session_settings_change(tmp_path: Path) -> None:
+    frame = (
+        b'{"jsonrpc":"2.0","method":"event","params":{"event":"session_settings_changed",'
+        b'"session_id":"abc123","data":{"model":"gpt-5.6-luna","approval_mode":"allow"}}}\n'
+    )
+    app = _remote_app(tmp_path, _scripted_transport([frame]))
+    try:
+        assert await app.slash_remote("home:abc123") == ""
+        state = app._remote_view
+        await asyncio.wait_for(app._remote_event_task, 10)
+        assert "session settings changed · approval mode: allow" in state.transcript.render(120)
+    finally:
+        await app.slash_detach("")
+
+
 def _fake_ssh(tmp_path: Path) -> str:
     """An ssh that lists one session on host "good" and fails like a missing key on any other host."""
     fake = tmp_path / "ssh"

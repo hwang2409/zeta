@@ -843,6 +843,7 @@ class StreamEventType(StrEnum):
     TOOL_EXECUTION_END = "tool_execution_end"
     AGENT_NOTIFICATION = "agent_notification"
     CONFIG_CHANGED = "config_changed"
+    SESSION_SETTINGS_CHANGED = "session_settings_changed"
     CHILD_MESSAGE_DELIVERED = "child_message_delivered"
     ACCOUNT_LIMIT = "account_limit"
     ACCOUNT_STATE_UNKNOWN = "account_state_unknown"

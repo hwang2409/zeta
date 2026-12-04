@@ -15,6 +15,7 @@ from ..protocol import (
     Access,
     ApprovalDecision,
     ErrorDescriptor,
+    EventDescriptor,
     MethodDescriptor,
     ProtocolError,
     feature_error,
@@ -84,7 +85,7 @@ _O, _S, _N, _F = Resolve.OWNED, Resolve.SELECTED, Resolve.NONE, Resolve.OWNED_FI
 _V = Resolve.OBSERVER_VIEW
 _M = MethodDescriptor
 INTERACTION_METHODS = frozenset({
-    _M.SEND, _M.SEND_IMAGES, _M.STEER, _M.CLEAR_STEERING, _M.ABORT, _M.APPROVE, _M.DENY,
+    _M.SEND, _M.SEND_IMAGES, _M.STEER, _M.CLEAR_STEERING, _M.ABORT, _M.APPROVE, _M.DENY, _M.SET_SETTINGS,
 })
 RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     _M.LIST_SESSIONS: _N,
@@ -418,11 +419,31 @@ async def session_settings(client, request_id, params, controller):
 
 async def set_settings(client, request_id, params, controller):
     runtime, _store = await _mutable_store(controller, params)
-    model = validation.required_string(params, "model")
-    mode = validation.approval_mode(runtime, params, required=True)
+    participant = not controller.is_current_binding(client)
+    if participant:
+        if params.keys() - {"session_id", "approval_mode"}:
+            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "participants can only set approval_mode")
+        model = None
+        mode = validation.required_string(params, "approval_mode")
+    else:
+        model = validation.required_string(params, "model")
+        mode = validation.approval_mode(runtime, params, required=True)
     model_selection.validate(model, mode)
-    await model_selection.apply_rpc(runtime, model, mode)
-    return settings.settings(runtime, include_relay_authority=False, telemetry=settings.telemetry(client))
+    if participant:
+        if mode == "deny":
+            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "participants can only set ask or allow")
+        if mode == "allow" and runtime.enforce_approvals:
+            error = ErrorDescriptor.APPROVAL_MODE_ENFORCED
+            raise ProtocolError(error, error.meaning)
+    changed = await model_selection.apply_rpc(runtime, model, mode)
+    applied = settings.settings(runtime, include_relay_authority=False)
+    if changed:
+        client.server.publish_session_event(
+            controller.control.event_source(runtime.session_id),
+            EventDescriptor.SESSION_SETTINGS_CHANGED, data=applied,
+        )
+    telemetry = settings.telemetry(client)
+    return applied if telemetry is None else {**applied, "telemetry": telemetry}
 
 
 async def set_compaction(client, request_id, params, controller):

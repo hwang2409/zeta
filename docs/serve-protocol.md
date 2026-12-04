@@ -233,16 +233,25 @@ acquiring a session gets `-32004`.
 The result is the usual `session_history_and_subscribe` history, status, and
 replay baseline plus `"interaction":{"session_id":"<exact full id>","role":"participant"}`.
 The join replaces the connection's prior replay selection. While joined, exactly
-`send`, `send_images`, `steer`, `clear_steering`, `abort`, `approve`, and `deny`
-route to the resident session. Each method still requires its usual features
-and parameters. Both connections share one turn and one approval lifecycle.
+`send`, `send_images`, `steer`, `clear_steering`, `abort`, `approve`, `deny`,
+and the approval-mode form of `set_settings` route to the resident session.
+Each method still requires its usual features and parameters. All controllers
+share one turn and one approval lifecycle.
 Competing deliveries keep the usual busy response. One approval decision wins;
 a competing decision gets `-32006`. Concurrent aborts for the same turn share
 one result and emit one event.
 Ordinary history subscriptions do not grant interaction authority.
 
-Lifecycle and configuration stay on the resident controller. A participant
-cannot `new_session` or `resume`. An owner cannot park, close, or replace the
+A joined participant may send `set_settings` with exactly `session_id` (the
+joined session's full ID) and `approval_mode` (`"ask"` or `"allow"`). No
+other fields are accepted, including `model`; invalid modes and extra fields
+return `-32602`. When `enforce_approvals` is true, `"ask"` remains available
+and `"allow"` returns `-32602` with `data.code: "approval_mode_enforced"`.
+The same idle-session checks, persistence and response apply as for the owner.
+Explicit tool deny rules still win under `"allow"`.
+
+Lifecycle and all other configuration stay on the resident controller.
+A participant cannot `new_session` or `resume`. An owner cannot park, close, or replace the
 shared session while a participant or an acquisition is present. These
 operations return `-32004` with `data.reason: "session_interaction_active"`.
 Closing the participant connection or ending or replacing its replay selection
@@ -3191,6 +3200,7 @@ Error descriptors are:
 | `no_active_session` | `-32003` | none | no active session, or the active session requires a host binding |
 | `operation_busy` | `-32004` | none | operation is blocked by active turn, tool, or background-agent work |
 | `state_unavailable` | `-32005` | none | requested turn or account state is unavailable |
+| `approval_mode_enforced` | `-32602` | `approval_mode_enforced` | approval_mode is fixed by enforce_approvals |
 | `approval_unavailable` | `-32006` | none | approval request is missing, resolved, or reserved |
 | `frame_too_large` | `-32007` | none | outbound frame exceeds the size limit |
 | `history_snapshot_stale` | `-32009` | `stale_history_snapshot` | session history snapshot is stale |
@@ -3383,6 +3393,7 @@ Event fields are:
 | `user_message` (feature `user_message_event`) | `event`, `text: string`, `mode: string`, `attachments: array[Attachment]` | `session_id`, `delivery_id: string` (features `user_message_delivery_id` and `delivery_id`) |
 | `session_grants_changed` (feature `session_grants`) | `event`, `data: {change: "grant"|"revoke"|"clear"|"reset", changed: array[string], grants: object}` | `session_id` |
 | `replay_stream_ended` (feature `session_replay_seq`) | `event`, `session_id: string`, `stream_id: string`, `reason: "session_replaced"|"evicted"|"rejoined"` | none; never carries `seq` |
+| `session_settings_changed` | `event`, `data: {model: string, approval_mode: string}` | `session_id` |
 | `config_changed` (feature `live_config_changed`) | `event`, `data: object` | `session_id` |
 | `background_task_updated` (feature `run_work`) | `event`, `session_id: string`, `task: BackgroundTaskRow` | none |
 | `todo_updated` (feature `run_work`) | `event`, `session_id: string`, `todo: array[TodoItem]` | none |
@@ -3816,8 +3827,12 @@ error code and message. Provider status and origin remain internal.
   return `-32000` with a login message. Account lock timeouts return `-32008`
   with `data.code = "account_lock_timeout"` and `data.retryable = true`. Failed
   swaps retain the previous settings.
-  The response contains the applied settings. When enforcement is on, omit
-  `approval_mode` to change only the model. Supplying `approval_mode` returns
+  The response contains the applied settings. A successful change by the owner
+  or a joined participant emits the same live `session_settings_changed` event
+  to the owner and session subscribers, including all joined participants. Its
+  `data` contains `model` and `approval_mode` (`ask`, `allow`, or `deny`).
+  When enforcement is on, the owner must omit `approval_mode` to change only
+  the model. Supplying `approval_mode` returns
   `-32602`; the home policy remains in force.
 - `set_compaction` is retained only to give old clients a clear migration
   error. All modes, including `summary`, return `-32602` with
