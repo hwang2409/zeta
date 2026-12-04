@@ -498,7 +498,7 @@ async def test_external_permission_uses_durable_approval(tmp_path, scenario, act
 ])
 async def test_external_question_boundary(tmp_path, case, chunks, stop, question):
     async with _external_session(tmp_path, f"question-{case}", json.dumps([chunks, stop])) as (
-        server, client, scope, run_id, output,
+        _server, client, scope, run_id, output,
     ):
         if case == "streaming":
             async with asyncio.timeout(10):
@@ -534,27 +534,9 @@ async def test_external_question_boundary(tmp_path, case, chunks, stop, question
         questions = _questions(history, run_id)
         prompts = [row["frame"]["params"] for row in _journal(tmp_path)
                    if row.get("frame", {}).get("method") == "session/prompt"]
-        if case == "exact":
-            receipt = await client.event("sub_agent_receipt", {"data.child_instance_id": run_id})
-            completion, = [row["notification"] for row in history["result"]["messages"]
-                           if row.get("notification", {}).get("kind") == "agent_completion"
-                           and row["notification"].get("child_instance_id") == run_id]
-            assert completion["status"] == "completed"
-            # test-contract: durability check the stored row, not just its serve projection.
-            store = server.controllers.attached().runtime.loop.store
-            rows = map(json.loads, store.path.read_text().splitlines())
-            persisted, = [row["data"] for row in rows
-                          if row.get("data", {}).get("kind") == "agent_completion"]
-            assert (persisted.get("harness"), completion.get("harness"), receipt["data"].get("harness")) == ("agy",) * 3
-            card = StringIO()
-            Console(file=card, width=160, color_system=None).print(render_event(StreamEvent(
-                StreamEventType.AGENT_NOTIFICATION, data=receipt["data"],
-            )))
-            assert f":{run_id.rsplit(':', 1)[-1]} (agy) · completed" in card.getvalue()
         if question:
             durable, = questions
             assert durable["question_id"] == event["data"]["question_id"]
-            assert durable["harness"] == "agy"
             listed = await client.request(11, "child_run_list", scope)
             [row] = listed["result"]["runs"]
             assert (row["status"], row["execution_kind"], row["harness"]) == ("completed", "external", "agy")

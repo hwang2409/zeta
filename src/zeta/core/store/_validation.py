@@ -92,25 +92,19 @@ def validate_terminal_transition_data(data: Mapping[str, Any]) -> None:
         raise ValueError("invalid explicit finish report")
 
 
+def _validate_notice_harness(data: Mapping[str, Any]) -> None:
+    if "harness" in data and bounded_child_harness(data["harness"]) is None:
+        raise ValueError("invalid child notification harness")
+
+
 def validate_child_idle_notification_data(data: Mapping[str, Any]) -> None:
     """Apply the bounded schema for a nonterminal child-idle notice."""
 
     reject_unknown_keys(data, "child_idle_notification")
-    allowed = {
-        "origin",
-        "kind",
-        "child_instance_id",
-        "child_session_path",
-        "description",
-        "status",
-        "text",
-        "ask_parent_question_id",
-        "display_only",
-    }
+    _validate_notice_harness(data)
     question_id = data.get("ask_parent_question_id")
     if (
-        set(data) - allowed
-        or data.get("origin") != "notification"
+        data.get("origin") != "notification"
         or data.get("kind") != CHILD_IDLE_NOTIFICATION_KIND
         or data.get("status") != CHILD_IDLE_NOTIFICATION_KIND
         or type(data.get("child_instance_id")) is not str
@@ -134,6 +128,7 @@ def validate_child_idle_notification_data(data: Mapping[str, Any]) -> None:
 
 def validate_child_hold_notification_data(data: Mapping[str, Any]) -> None:
     """Check a child's long provider hold; the shape stays open like child_question."""
+    _validate_notice_harness(data)
 
     if (
         data.get("origin") != "notification"
@@ -175,6 +170,7 @@ def validate_project_inbox_notification_data(data: Mapping[str, Any]) -> None:
 
 
 def validate_child_question_notification_data(data: Mapping[str, Any]) -> None:
+    _validate_notice_harness(data)
     if (
         data.get("origin") != "notification"
         or data.get("kind")
@@ -215,6 +211,7 @@ def validate_task_exited_notification_data(data: Mapping[str, Any]) -> None:
 
 def validate_agent_notification_data(data: Mapping[str, Any]) -> None:
     """Apply the shared append/load contract for an agent notification."""
+    _validate_notice_harness(data)
 
     if (
         data.get("kind", AGENT_COMPLETION_NOTIFICATION_KIND)
@@ -233,7 +230,6 @@ def validate_agent_notification_data(data: Mapping[str, Any]) -> None:
         or ("display_only" in data and data["display_only"] is not True)
         or not valid_killed_task_fields(data)
         or not _valid_explicit_finish_fields(data)
-        or ("harness" in data and bounded_child_harness(data["harness"]) is None)
     ):
         raise ValueError("invalid agent notification")
 
@@ -241,6 +237,7 @@ def validate_agent_notification_data(data: Mapping[str, Any]) -> None:
 def validate_child_recovered(data: Mapping[str, Any]) -> None:
     from ...storage_format import reject_unknown_keys
 
+    _validate_notice_harness(data)
     kind = data.get("kind")
     suspended = kind == "child_suspended"
     if suspended:

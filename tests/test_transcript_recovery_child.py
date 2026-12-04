@@ -11,7 +11,6 @@ from zeta.agent.background_lifecycle import recover_agent_children
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
 from zeta.core.transcript_recovery.runtime import (
-    append_child_repair_notification,
     repair_transcript_for_runtime,
 )
 from zeta.protocol.types import (
@@ -133,8 +132,7 @@ async def test_child_repair_notice_deduplicates_after_confirmed_repair(
         f"{root.session_id}:1",
         parent_store=root,
     )
-    _, appended = append_child_repair_notification(
-        root, result, child_session_path=child.session_dir
-    )
+    assert result.child_notice is not None
+    _, appended = root.append_agent_notification_if_absent(result.child_notice)
     assert appended is False
     assert len(root.agent_notifications()) == 1

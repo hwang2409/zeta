@@ -41,7 +41,10 @@ from tests.support.branch_reads import branch_entries, branch_messages, resident
 from tests.support.completion import completion_control
 from tests.support.credentials import named_account_credentials
 from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
-from tests.support.notification_fixtures import notification_payloads
+from tests.support.notification_fixtures import (
+    notification_payloads,
+    seed_completion_once,
+)
 from tests.support.owned import await_or_fail
 from tests.support.processes import wait_for_path_command
 from tests.support.serve_close import close_serve
@@ -6980,7 +6983,7 @@ async def test_serve_model_transition_recomputes_every_budget_and_admission(
         assert assembler.delivery_notification_budget == (
             512 if target_budget == 8_192 else 8_192
         )
-        runtime.loop.store.append_agent_notification_if_absent(
+        seed_completion_once(runtime.loop.store,
             "pending-child",
             child_session_path="/tmp/child",
             description="pending",

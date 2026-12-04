@@ -22,6 +22,7 @@ import zeta.agent.pending_delivery as pending_delivery_module
 import zeta.providers.completion as completion_module
 from tests.support.branch_reads import branch_messages, resident_entries
 from tests.support.fake_backend import FakeBackend
+from tests.support.notification_fixtures import seed_completion_once
 from tests.support.owned import await_or_fail
 from zeta.core.approval import ApprovalDecision, ApprovalPolicy
 from zeta.core.context import BudgetExceeded, ContextAssembler
@@ -1722,7 +1723,7 @@ async def test_notification_agent_send_and_steering_share_one_ordered_snapshot(
     tmp_path: Path,
 ) -> None:
     store = ConversationStore(tmp_path)
-    store.append_agent_notification_if_absent(
+    seed_completion_once(store,
         "root:1:1",
         child_session_path="/child/one/conversation.jsonl",
         description="first",
@@ -1759,7 +1760,7 @@ async def test_notification_agent_send_and_steering_share_one_ordered_snapshot(
         assembler.estimate_messages(retry.messages) <= assembler.estimator_token_budget
     )
 
-    store.append_agent_notification_if_absent(
+    seed_completion_once(store,
         "root:2:1",
         child_session_path="/child/two/conversation.jsonl",
         description="second",

@@ -221,12 +221,12 @@ async def consume_run(
         def show_idle() -> None:
             child_loop._publish_background_event(StreamEvent(
                 StreamEventType.AGENT_NOTIFICATION,
-                data={
+                data=owner.lifecycle_notice({
                     "origin": "notification", "kind": "child_idle", "status": "child_idle",
                     "child_instance_id": owner.run_id, "child_session_path": str(child_store.session_dir),
                     "description": child_loop._background_owner.description(owner.run_id),
                     "text": text, "display_only": True,
-                },
+                }),
             ))
 
         flow = await child_loop._ensure_step_delivery()
@@ -376,10 +376,11 @@ async def consume_run(
                         publish_stalled,
                     )
                     if stalled_result == "suppressed" and not ordinary_idle_presented:
+                        assert owner is not None
                         child_loop._publish_background_event(
                             StreamEvent(
                                 StreamEventType.AGENT_NOTIFICATION,
-                                data={
+                                data=owner.lifecycle_notice({
                                     "origin": "notification",
                                     "kind": "child_idle",
                                     "child_instance_id": str(
@@ -390,7 +391,7 @@ async def consume_run(
                                     "status": "child_idle",
                                     "text": text[-MAX_AGENT_NOTIFICATION_TEXT:],
                                     "display_only": True,
-                                },
+                                }),
                             )
                         )
                         ordinary_idle_presented = True

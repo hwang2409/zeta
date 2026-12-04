@@ -75,7 +75,10 @@ from tests.support.credentials import (
 )
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.login import reject_provider_token_exchange
-from tests.support.notification_fixtures import notification_payloads
+from tests.support.notification_fixtures import (
+    notification_payloads,
+    seed_completion_once,
+)
 from tests.support.owned import await_or_fail, close_owned_app, owned_app
 from tests.support.processes import open_pty, read_pty_until, reap_process
 from tests.support.tui_render import render_full_screen as _render_full_screen
@@ -15126,7 +15129,7 @@ async def test_tui_ollama_model_switch_keeps_budget_equal_everywhere(
         expected_allowance = 512 if expected_budget == 8_192 else 8_192
         assert loop.context_assembler.delivery_notification_budget == expected_allowance
         assert payloads[0]["options"]["num_ctx"] == expected_budget
-        loop.store.append_agent_notification_if_absent(
+        seed_completion_once(loop.store,
             "pending-child",
             child_session_path="/tmp/child",
             description="pending",
@@ -15743,7 +15746,7 @@ async def test_account_switch_applies_prepared_compaction_budget(
         assert loop.context_assembler.trigger_token_budget == 900_000
         assert loop.context_assembler.delivery_notification_budget == 8_192
         assert loop.backend.token_budget == 1_000_000
-        loop.store.append_agent_notification_if_absent(
+        seed_completion_once(loop.store,
             "pending-child",
             child_session_path="/tmp/child",
             description="pending",
@@ -16507,7 +16510,7 @@ async def test_low_capacity_notice_real_render_path(tmp_path: Path) -> None:
     )
     assert loop.step_delivery is not None
     await loop.step_delivery.initialize()
-    store.append_agent_notification_if_absent(
+    seed_completion_once(store,
         "c" * 80,
         child_session_path="p" * 200,
         description="d" * 120,

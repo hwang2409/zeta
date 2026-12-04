@@ -506,15 +506,10 @@ class _CloseChildApprovalHistoryCommand(_StoreMutationCommand):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _AppendChildRecoveredCommand(_StoreMutationCommand):
-    run_id: str
-    episode: int
-    path: str
-    description: str
-
-    suspension: dict | None = None
+    data: dict[str, Any]
 
     def apply(self, store: Any) -> Any:
-        return store.append_child_recovered(self.run_id, self.episode, path=self.path, description=self.description, suspension=self.suspension)
+        return store.append_child_recovered(self.data)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

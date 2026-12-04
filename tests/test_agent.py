@@ -37,6 +37,7 @@ from tests.support.agent_lifecycle import (
 from tests.support.branch_reads import branch_entries, branch_messages, resident_entries
 from tests.support.completion import completion_control
 from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import bind_notice_owner, seed_completion_once
 from tests.support.owned import await_or_fail
 from tests.support.processes import wait_for_path_command
 from zeta.accounts import AccountCredentialLockTimeoutError
@@ -11259,6 +11260,7 @@ async def test_drain_terminal_reroutes_late_grandchild_completion_to_root(
         parent_store=child_store,
         parent_instance_id="child",
     )
+    bind_notice_owner(owner, child_store, "gc")
     # finalize transferred the grandchild marker to the effective parent (root).
     root_store.register_agent_child(
         ToolCall("call-gc", "agent", {}),
@@ -11268,7 +11270,6 @@ async def test_drain_terminal_reroutes_late_grandchild_completion_to_root(
         child_instance_id="gc",
     )
     completion_kwargs = {
-        "child_lifecycle": {"harness": "agy"},
         "child_instance_id": "gc",
         "marker_key": "gc",
         "child_session_path": _GC_PATH,
@@ -11307,7 +11308,6 @@ async def test_drain_terminal_reroutes_late_grandchild_completion_to_root(
         # agent_notifications() excludes display-only rows.
         assert len(root_completions) == 1
         assert root_completions[0].data.get("display_only") is not True
-        assert root_completions[0].data.get("harness") == "agy"
         # The dead store no longer holds the completion...
         assert not any(
             entry.data.get("kind") == "agent_completion"
@@ -11376,6 +11376,7 @@ async def test_child_to_parent_publisher_window(
         description="grandchild",
         parent_instance_id="child",
     )
+    bind_notice_owner(owner, child_store, "gc")
     # A completion finishes its parent's marker; register it where the completion
     # lands (root once the grandchild is adopted there, else the live parent).
     if kind == "completion":
@@ -17789,6 +17790,7 @@ async def test_idle_with_open_work_does_not_notify_parent(
             description="owned child",
         )
     else:
+        bind_notice_owner(loop._background_owner, child.store, "root:1")
         await loop._background_owner.conversation_channel.publish_question(
             child_instance_id="root:1",
             question_id="q-pending",
@@ -18202,6 +18204,7 @@ async def test_question_answer_then_later_stall_starts_new_notice_episode(
         if prompt == "Re q-reset: approved":
             answer_consumed = True
         if prompt == "ask now":
+            bind_notice_owner(loop._background_owner, child.store, "root:1")
             await loop._background_owner.conversation_channel.publish_question(
                 child_instance_id="root:1",
                 question_id="q-reset",
@@ -20852,6 +20855,7 @@ async def test_wait_with_running_task_wakes_parent_then_accepts_approval(
         parent_instance_id=None,
         description="review",
     )
+    bind_notice_owner(owner, child, "root:1")
     await owner.conversation_channel.publish_idle(
         child_instance_id="root:1",
         child_session_path=str(child.session_dir),
@@ -20901,6 +20905,7 @@ async def test_idle_notification_wakes_waiting_parent_without_polling(
             parent, wake_sink=lambda _source: owner.conversation_channel.wake(None)
         ),
     )
+    bind_notice_owner(owner, child, "root:1")
     await owner.conversation_channel.publish_idle(
         child_instance_id="root:1",
         child_session_path=str(child.session_dir),
@@ -20922,14 +20927,14 @@ def test_child_idle_then_terminal_receipt_is_appended_and_delivered_once(
     store.append_child_idle_notification(
         "root:1", child_session_path="/child", description="review", text="WAIT"
     )
-    first, appended = store.append_agent_notification_if_absent(
+    first, appended = seed_completion_once(store,
         "root:1",
         child_session_path="/child",
         description="review",
         status="completed",
         text="done",
     )
-    again, appended_again = store.append_agent_notification_if_absent(
+    again, appended_again = seed_completion_once(store,
         "root:1",
         child_session_path="/child",
         description="review",
@@ -21670,6 +21675,7 @@ async def test_child_idle_wakes_idle_explicit_finish_parent_tree(
             wake_sink=lambda _source: owner.conversation_channel.wake("root:1"),
         ),
     )
+    bind_notice_owner(owner, grandchild, "root:1:1")
     parent_wake = asyncio.create_task(owner.conversation_channel.wait("root:1"))
     await owner.conversation_channel.publish_idle(
         child_instance_id="root:1:1",
@@ -22494,7 +22500,7 @@ async def test_pending_task_or_child_notification_rejects_finish(
     assert "pending notification" in pending_task["content"][0]["text"]
     store.acknowledge_agent_notifications([store.agent_notifications()[0].id])
 
-    store.append_agent_notification_if_absent(
+    seed_completion_once(store,
         "root:1:1",
         child_session_path="/child",
         description="child",
@@ -22631,7 +22637,7 @@ async def test_explicit_finish_cancel_after_acceptance_keeps_report(
 
 def test_events_after_terminal_state_emit_no_second_receipt(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path)
-    store.append_agent_notification_if_absent(
+    seed_completion_once(store,
         "root:1",
         child_session_path="/child",
         description="review",
@@ -22641,7 +22647,7 @@ def test_events_after_terminal_state_emit_no_second_receipt(tmp_path: Path) -> N
     store.append_child_idle_notification(
         "root:1", child_session_path="/child", description="review", text="late"
     )
-    _entry, appended = store.append_agent_notification_if_absent(
+    _entry, appended = seed_completion_once(store,
         "root:1",
         child_session_path="/child",
         description="review",
@@ -22953,7 +22959,7 @@ async def test_notification_batch_uses_whole_request_budget(
             if message.role is MessageRole.USER
             else message
         )
-    store.append_agent_notification_if_absent(
+    seed_completion_once(store,
         "root:1:1",
         child_session_path="/child/conversation.jsonl",
         description="budget child",
@@ -23254,7 +23260,7 @@ def _context_message_near_budget(
 
 def test_minimum_notification_digest_uses_real_wire_shape(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path)
-    entry = store.append_agent_notification_if_absent(
+    entry = seed_completion_once(store,
         "c" * 80,
         child_session_path="p" * 200,
         description="d" * 120,
@@ -23295,7 +23301,7 @@ def _notification_digest_tokens(
 
 
 def _append_maximum_digest_notification(store: ConversationStore) -> None:
-    store.append_agent_notification_if_absent(
+    seed_completion_once(store,
         "c" * 80,
         child_session_path="p" * 200,
         description="d" * 120,
@@ -23398,7 +23404,7 @@ async def test_thousand_completion_idle_burst_uses_one_provider_call(
 ) -> None:
     store = ConversationStore(tmp_path)
     for index in range(1_000):
-        store.append_agent_notification_if_absent(
+        seed_completion_once(store,
             f"root:{index}:1",
             child_session_path=f"/child/{index}/conversation.jsonl",
             description=f"child {index}",

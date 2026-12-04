@@ -568,9 +568,9 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                     result,
                     resident_memory_commit=resident_memory_commit,
                 )
-            if store.agent_handle() == child_run_id:
-                return replace(result, child_harness=store.child_harness())
-            return result
+            from .transcript_recovery.runtime import child_repair_notice
+
+            return replace(result, child_notice=child_repair_notice(store, result))
         finally:
             store.close()
 

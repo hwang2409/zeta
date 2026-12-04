@@ -19,6 +19,7 @@ import pytest
 
 from tests.support.branch_reads import resident_entries
 from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import notification_payloads
 from tests.support.owned import await_or_fail
 from tests.support.replay_transport import (
     ReplayClient,
@@ -478,11 +479,10 @@ def _notification(event: EventDescriptor) -> Callable[[Serve, Any], Awaitable[No
         if event in {EventDescriptor.CHILD_RECOVERED, EventDescriptor.CHILD_SUSPENDED}:
             # Recovery publishes immediately, not as part of the next model turn.
             store = serve.store
-            notice, _ = store.append_child_recovered(
-                f"{store.session_id}:1", 1, path="/tmp/child", description="child",
-                suspension={"code": "server_error", "text": "suspended: provider unavailable"}
-                if event is EventDescriptor.CHILD_SUSPENDED else None
-            )
+            kind = "child_suspended" if event is EventDescriptor.CHILD_SUSPENDED else "child_recovered"
+            data = {**notification_payloads()[kind], "child_instance_id": f"{store.session_id}:1",
+                    "logical_id": f"{kind.replace('_', '-')}:{store.session_id}:1:1"}
+            notice, _ = store.append_child_recovered(data)
             await serve.server.controllers.attached().control._event(
                 StreamEvent(StreamEventType.AGENT_NOTIFICATION,
                             data={"notification_id": notice.id, **notice.data}, row_seq=notice.seq),

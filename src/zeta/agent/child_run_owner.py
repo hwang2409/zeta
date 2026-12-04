@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from ..core.agent_state import LoadedAgentLifecycle, MissingAgentLifecycle
 from ..core.child_runs import TERMINAL_AGENT_STATES, read_child_lifecycle
@@ -148,9 +148,15 @@ class ChildRunTransitionOwner:
     def recoverable(self) -> bool:
         return self._background and self._store.child_recovery_enabled
 
-    @property
-    def harness(self) -> str | None:
-        return self._store.child_harness()
+    def lifecycle_notice(self, data: Mapping[str, Any]) -> dict[str, Any]:
+        """Snapshot execution identity before publishing a notice for this run."""
+        if not self.run_id or data.get("child_instance_id") != self.run_id or {"harness", "execution_kind"} & data.keys():
+            raise ValueError("invalid child lifecycle notice identity")
+        harness = self._store.child_harness()
+        return {**data, **({"harness": harness} if harness else {})}
+
+    def lifecycle(self) -> dict[str, Any] | None:
+        return self._store.agent_lifecycle()
 
     @property
     def durable_questions(self) -> bool:
@@ -229,10 +235,15 @@ class ChildRunTransitionOwner:
     async def publish_suspension_notice(self, parent: AgentLoop, description: str, episode: int, suspension=None) -> None:
         from ..core.store._async_writes import _AppendChildRecoveredCommand
 
-        notice, created = await parent.store._commit_storage_command(_AppendChildRecoveredCommand(
-            run_id=self.run_id, episode=episode, path=str(self._store.session_dir),
-            description=description, suspension=suspension,
-        ))
+        kind = "child_suspended" if suspension is not None else "child_recovered"
+        data = self.lifecycle_notice({
+            "kind": kind, "origin": "notification",
+            "logical_id": f"{kind.replace('_', '-')}:{self.run_id}:{episode}",
+            "child_instance_id": self.run_id, "episode": episode,
+            "child_session_path": str(self._store.session_dir), "description": description[:4096],
+            "text": "child recovered", "display_only": True, **(suspension or {}),
+        })
+        notice, created = await parent.store._commit_storage_command(_AppendChildRecoveredCommand(data=data))
         if created:
             parent._publish_background_event(StreamEvent(
                 StreamEventType.AGENT_NOTIFICATION, data={"notification_id": notice.id, **notice.data}, row_seq=notice.seq,

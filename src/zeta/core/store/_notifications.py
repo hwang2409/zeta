@@ -70,7 +70,6 @@ class NotificationStateMixin:
         background_metadata: tuple[str, str] | None = None,
         display_only: bool = False,
         report: dict[str, object] | None = None,
-        harness: object = None,
     ) -> dict[str, Any]:
         if (
             not child_instance_id
@@ -101,8 +100,6 @@ class NotificationStateMixin:
             "status": status,
             "text": text,
         }
-        if harness is not None:
-            data["harness"] = harness
         if stats is not None:
             data["stats"] = dict(stats)
         if killed_task_ids:
@@ -287,15 +284,7 @@ class NotificationStateMixin:
                                 "child_instance_id": child_instance_id,
                                 "question_id": question.data["question_id"],
                                 "description": "child question withdrawn",
-                                **(
-                                    {
-                                        "agent_description": question.data[
-                                            "agent_description"
-                                        ]
-                                    }
-                                    if "agent_description" in question.data
-                                    else {}
-                                ),
+                                **{key: question.data[key] for key in ("agent_description", "harness") if key in question.data},
                                 "status": "withdrawn",
                                 "text": f"question withdrawn: child {reason}",
                             },
@@ -368,65 +357,26 @@ class NotificationStateMixin:
         )
         return self._append_row("notification", data)
 
-    def append_child_recovered(
-        self: ConversationStore, run_id: str, episode: int, *, path: str, description: str,
-        suspension: dict | None = None,
-    ) -> tuple[ConversationEntry, bool]:
+    def append_child_recovered(self: ConversationStore, data: dict[str, Any]) -> tuple[ConversationEntry, bool]:
         from ._validation import validate_child_recovered
 
         if not self.child_recovery_enabled:
             raise ValueError("child recovery is unavailable at this epoch")
-        if suspension is not None and not self.provider_recovery_enabled:
+        if data.get("kind") == "child_suspended" and not self.provider_recovery_enabled:
             raise ValueError("provider recovery is unavailable at this epoch")
-        kind = "child_suspended" if suspension is not None else "child_recovered"
-        logical_id = f"{kind.replace('_', '-')}:{run_id}:{episode}"
-        data = {
-            "kind": kind, "origin": MessageOrigin.NOTIFICATION.value, "logical_id": logical_id,
-            "child_instance_id": run_id, "episode": episode, "child_session_path": path,
-            "description": description[:4096], "text": "child recovered", "display_only": True,
-        }
-        if suspension is not None:
-            data.update(suspension)
         validate_child_recovered(data)
         with self._append_lock():
             self._load()
-            if existing := self._delivery_fold.recoveries_by_id.get(logical_id):
+            if existing := self._delivery_fold.recoveries_by_id.get(data["logical_id"]):
                 return self._snapshot_entry(existing), False
             return self._snapshot_entry(self._append_row_unlocked("notification", data)), True
 
     def append_agent_notification_if_absent(
-        self: ConversationStore,
-        child_instance_id: str,
-        *,
-        child_session_path: str,
-        description: str,
-        status: str,
-        text: str,
-        stats: dict[str, Any] | None = None,
-        killed_task_ids: list[str] | None = None,
-        killed_task_count: int | None = None,
-        killed_task_ids_truncated: bool = False,
-        background_metadata: tuple[str, str] | None = None,
-        display_only: bool = False,
-        report: dict[str, object] | None = None,
-        harness: object = None,
+        self: ConversationStore, data: dict[str, Any],
     ) -> tuple[ConversationEntry, bool]:
         """Atomically return the first completion notification or append one."""
-        data = self._agent_notification_data(
-            child_instance_id,
-            child_session_path=child_session_path,
-            description=description,
-            status=status,
-            text=text,
-            stats=stats,
-            killed_task_ids=killed_task_ids,
-            killed_task_count=killed_task_count,
-            killed_task_ids_truncated=killed_task_ids_truncated,
-            background_metadata=background_metadata,
-            display_only=display_only,
-            report=report,
-            harness=harness,
-        )
+        validate_agent_notification_data(data)
+        child_instance_id = data["child_instance_id"]
         with self._append_lock():
             existing = self._delivery_fold.completions_by_child.get(child_instance_id)
             if existing is not None:

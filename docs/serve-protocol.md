@@ -2296,15 +2296,21 @@ and below it a reasonless `abort` that older readers accept.
 
 `usage` carries the provider usage object. `compaction_start` and
 `compaction_end` carry loop `data`; the latter can include `token_count`.
-On protocol 1.0 and 1.1, `sub_agent_receipt` carries every durable notification
-kind. An `agent_completion` notification includes `harness` for external children
-(currently `"agy"`), from the child lifecycle. The same optional field appears
-in `session_history` under `notification`. Native and earlier unlabeled
-completions omit it. On protocol 1.2, `sub_agent_receipt` carries agent
-completion notifications and unknown future kinds; `task_exit_notification`,
-`project_inbox_notification`, `child_question`, `child_question_withdrawn`,
-`child_idle`, and `child_hold` carry their durable notification `data` object
-with the matching known kind. On protocol 1.2, `project_inbox_health` carries
+Child lifecycle notifications snapshot the bounded external `harness`
+(currently `"agy"`) when written. Completion (including cancel, crash repair,
+and turn limit), question and withdrawal, idle and note, hold, suspension, and
+recovery all carry that same stored value in live `data` and in the
+`session_history` `notification` object. Native and historical notifications
+without a stored harness omit the field; it is never inferred during replay.
+Approval requests carry the same child identity in the separate approval flow.
+
+On protocol 1.0 and 1.1, `sub_agent_receipt` carries notifications except
+`child_suspended`, which has its own event for clients with `child_recovery`.
+On protocol 1.2, `sub_agent_receipt` carries completions and unknown future
+kinds. `task_exit_notification`, `project_inbox_notification`, `child_question`,
+`child_question_withdrawn`, `child_idle`, `child_hold`, `child_suspended`, and
+`child_recovered` have dedicated event names. Suspension and recovery events
+require `child_recovery`. On protocol 1.2, `project_inbox_health` carries
 the project inbox poller state; its data has `kind` (`project_inbox_health`),
 `state` (`healthy` or `degraded`), `session_id`, and an optional `reason`
 (at most 200 characters, present only when degraded). It is live only: it is
@@ -3321,7 +3327,7 @@ Event fields are:
 | `task_exit_notification` | `event`, `data: object` | `session_id` |
 | `project_inbox_notification` | `event`, `data: object` | `session_id` |
 | `project_inbox_health` (protocol 1.2 only) | `event`, `data: object` | `session_id` |
-| `child_question` | `event`, `data: object` | `session_id`; `data.harness: string` (external child only, currently `"agy"`) |
+| `child_question` | `event`, `data: object` | `session_id`; `data.harness: string` (when stored; see lifecycle notifications above) |
 | `child_question_withdrawn` | `event`, `data: object` | `session_id` |
 | `child_suspended` | `event`, `data: object` | `session_id` |
 | `child_recovered` | `event`, `data: object` | `session_id` |

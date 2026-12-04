@@ -764,14 +764,14 @@ async def test_recovery_that_loses_the_receipt_race_publishes_nothing(
     raced: list[bool] = []
     original = ConversationStore.append_agent_notification_if_absent
 
-    def racing(self: Any, child_instance_id: str, **kwargs: Any) -> Any:
-        if child_instance_id == target and not kwargs.get("display_only") and not raced:
+    def racing(self: Any, data: dict[str, Any]) -> Any:
+        if data["child_instance_id"] == target and not data.get("display_only") and not raced:
             # the other process's receipt commits first
-            original(self, child_instance_id, **kwargs)
-            entry, created = original(self, child_instance_id, **kwargs)
+            original(self, data)
+            entry, created = original(self, data)
             raced.append(created)
             return entry, created
-        return original(self, child_instance_id, **kwargs)
+        return original(self, data)
 
     # test-contract: seam force the other writer's commit inside the check-then-append window
     monkeypatch.setattr(ConversationStore, "append_agent_notification_if_absent", racing)
@@ -1166,9 +1166,9 @@ async def test_parent_receipt_installs_only_after_the_canceled_lifecycle_is_fina
 
     append_if_absent = ConversationStore.append_agent_notification_if_absent
 
-    def receipt_notification(self: Any, child_instance_id: str, **kwargs: Any) -> Any:
-        entry, created = append_if_absent(self, child_instance_id, **kwargs)
-        if created and child_instance_id == state.get("target") and not kwargs.get("display_only"):
+    def receipt_notification(self: Any, data: dict[str, Any]) -> Any:
+        entry, created = append_if_absent(self, data)
+        if created and data["child_instance_id"] == state.get("target") and not data.get("display_only"):
             observe(self)
         return entry, created
 
