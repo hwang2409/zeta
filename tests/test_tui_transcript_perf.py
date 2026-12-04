@@ -1398,6 +1398,9 @@ def test_streaming_text_restyles_cached_lines_after_palette_switch() -> None:
         (["\x1b[", "31mred"], ["", "red"]),
         (["\x1b]0;", "secret", "\x07visible"], ["", "", "visible"]),
         (["*", "*bold", "**"], ["", "", "bold"]),
+        (["inspect 京都", " and report"], ["inspect 京都", "inspect 京都 and report"]),
+        (["_", "_bold", "__"], ["", "", "bold"]),
+        (["`", "literal **", "`"], ["", "", "`literal **`"]),
     ],
 )
 def test_streaming_thinking_holds_incomplete_constructs(
