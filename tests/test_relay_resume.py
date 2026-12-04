@@ -11,13 +11,13 @@ from functools import partial
 import httpx
 import pytest
 
-from tests.support.fake_backend import FakeBackend
+from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.fake_relay import ORIGIN, FakeRelay
 from tests.support.server_client import event, open_serve_tcp, request
 from zeta.core.slash import UsageTracker, build_slash_status
 from zeta.project_inbox import ProjectInbox
 from zeta.project_registry import ProjectRegistry
-from zeta.protocol.types import ToolCall
+from zeta.protocol.types import TextContent, ToolCall
 from zeta.relay.bridge import RelayBridge
 from zeta.relay.client import RelayClient, exchange_enrollment
 from zeta.relay.credential import save_credential
@@ -81,7 +81,7 @@ async def test_headless_serve_resume_restores_one_relay_owner(tmp_path, monkeypa
     ack = asyncio.Event()
     wake_claimed = asyncio.Event()
     event_loop = asyncio.get_running_loop()
-    backend = FakeBackend([])
+    backend = FakeBackend([] if revoked else [ScriptedTurn(content=[TextContent("checked the inbox")])])
     receiver = await exchange_enrollment(ORIGIN, "receiver", relay.issue_token(), transport=relay.transport)
     sender = await exchange_enrollment(ORIGIN, "sender", relay.issue_token(), transport=relay.transport)
     await asyncio.to_thread(save_credential, home, receiver)
@@ -127,7 +127,7 @@ async def test_headless_serve_resume_restores_one_relay_owner(tmp_path, monkeypa
     session_dir = home / "sessions" / session_id
     metadata = session_dir / "meta.json"
 
-    async with _serve(home, cwd, backend) as (restarted, rpc, _):
+    async with _serve(home, cwd, backend) as (restarted, rpc, next_event):
         await rpc("resume", {"session_id": session_id})
         assert calls["join"] == 2, "headless resume must rejoin without a model turn"
         assert not backend.calls
@@ -142,6 +142,7 @@ async def test_headless_serve_resume_restores_one_relay_owner(tmp_path, monkeypa
             assert (await rpc("status"))["relay"] == status
             assert calls["stream"] == 1
             assert not relay._active_streams(address)
+            assert not backend.calls
         else:
             assert status == {"state": "live", "address": address, "last_error": None}
             assert calls["stream"] == 2
@@ -157,9 +158,10 @@ async def test_headless_serve_resume_restores_one_relay_owner(tmp_path, monkeypa
             assert all(ids == ("a" * 32,) for ids, _ in wakes)
             assert sum(outcome is True for _, outcome in wakes) == 1
             assert len(relay._active_streams(address)) == 1
+            await asyncio.wait_for(next_event("turn_end"), 10)
+            assert len(backend.calls) == 1
         assert f"relay: {status['state']} {address}" in _render_status(loop, session_id)
         assert "relay:" not in _render_status(loop, "viewed-child")
-        assert not backend.calls
         stored = [file.read_bytes() for file in session_dir.rglob("*") if file.is_file()]
         assert all(secret.encode() not in data for secret in secrets for data in stored)
         assert not {"bearer", "join_id", "lease", "lease_expires_at"} & json.loads(metadata.read_text()).keys()
