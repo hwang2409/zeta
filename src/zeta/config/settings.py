@@ -236,6 +236,7 @@ class ResolvedConfig:
     mcp_max_wire_bytes: int = 64 * 1024 * 1024
     mcp_spill_after_bytes: int = 256 * 1024
     otel_endpoint: str | None = None
+    codex_proxy_configured: bool = False
     voice_engine: str = DEFAULT_VOICE_ENGINE
     voice_model: str = DEFAULT_VOICE_MODEL
     configured_model: str | None = None
@@ -456,6 +457,7 @@ def resolve(
         mcp_max_wire_bytes=settings.mcp_max_wire_bytes,
         mcp_spill_after_bytes=settings.mcp_spill_after_bytes,
         otel_endpoint=settings.otel_endpoint,
+        codex_proxy_configured=settings.codex_proxy is not None,
         voice_engine=settings.voice_engine,
         voice_model=settings.voice_model,
         configured_model=settings.model,

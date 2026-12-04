@@ -555,6 +555,8 @@ class SlashStatus:
     unavailable_accounts: tuple[str, ...] = ()
     otel_status: str = "off"
     otel_receiver: str | None = None
+    codex_proxy_configured: bool | None = None
+    parent_status: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -735,7 +737,11 @@ def _format_status(status: SlashStatus) -> str:
         and status.model_window is not None
         else "unknown"
     )
+    proxy = status.codex_proxy_configured
+    proxy_label = "parent codex_proxy" if status.parent_status else "codex_proxy"
+    proxy_text = "configured; absolute path, SHA-256, exact version, explicit account; restart required" if proxy else "not configured"
     lines = [
+        *(() if proxy is None else (f"{proxy_label}: {proxy_text}",)),
         f"session_id: {status.session_id}",
         f"provider: {status.provider}",
         f"model: {status.model}",
