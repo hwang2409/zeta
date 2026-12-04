@@ -21,7 +21,7 @@ from ...core.checkpoints import (
     ConversationIntegrityError,
     load_session_json,
 )
-from ...core.child_runs import read_child_lifecycle
+from ...core.child_runs import child_run_path, read_child_lifecycle
 from ...core.session_files import (
     SessionError,
     SessionFileReplaced,
@@ -53,12 +53,17 @@ def registered_child_markers(path: Path) -> dict[Path, dict[str, Any]]:
     children = state.get("agent_children")
     if not isinstance(children, dict):
         return {}
-    return {
-        Path(child_path): marker
-        for marker in children.values()
-        if isinstance(marker, dict)
-        and isinstance(child_path := marker.get("child_session_path"), str)
-    }
+    markers = {}
+    for run_id, marker in children.items():
+        if not isinstance(marker, dict):
+            continue
+        try:
+            child_path = child_run_path(path, run_id)
+        except ValueError:
+            continue
+        if child_path.parent.parent == path:
+            markers[child_path] = marker
+    return markers
 
 
 def candidate_paths(
