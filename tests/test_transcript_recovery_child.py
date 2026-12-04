@@ -221,3 +221,35 @@ async def test_child_repair_notice_finishes_off_loop_before_cancellation_returns
         release.set()
         await asyncio.wait_for(asyncio.gather(repair, return_exceptions=True), 10)
         root.close()
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [(), float("nan"), float("inf"), float("-inf"), {1: "not a string key"}],
+    ids=["tuple", "nan", "positive-infinity", "negative-infinity", "non-string-key"],
+)
+@pytest.mark.asyncio
+async def test_repair_notice_rejects_non_json_before_submission(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    invalid: object,
+) -> None:
+    store = ConversationStore(tmp_path, session_id="invalid-repair-notice")
+
+    async def unexpected_submission(_command):
+        pytest.fail("non-JSON notice reached mutation submission")
+
+    try:
+        # test-contract: seam reject before submitting to the durable writer.
+        monkeypatch.setattr(store, "_commit_storage_command", unexpected_submission)
+        with pytest.raises(ValueError):
+            await store.append_agent_notification_if_absent_async({
+                "child_instance_id": "child",
+                "child_session_path": "agents/1",
+                "description": "worker",
+                "status": "error",
+                "text": "child transcript repaired",
+                "extra": [{"nested": invalid}],
+            })
+    finally:
+        store.close()

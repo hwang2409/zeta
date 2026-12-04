@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import copy
+import json
 import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from ...agent.receipt import encode_json, valid_killed_task_fields
-from ...protocol.types import Message, MessageRole, bounded_child_harness
+from ...agent.receipt import valid_killed_task_fields
+from ...protocol.types import (
+    Message,
+    MessageRole,
+    _validate_json_value,
+    bounded_child_harness,
+)
 from ...storage_format import reject_unknown_keys
 
 MAX_AGENT_NOTIFICATION_TEXT = 10_000
@@ -245,10 +251,14 @@ class _ValidatedAgentNotification:
 
     def __init__(self, data: dict[str, Any]) -> None:
         snapshot = copy.deepcopy(data)
-        # Validate before JSON can coerce types (e.g. a tuple into a task ID list).
+        if type(snapshot) is not dict:
+            raise ValueError("agent notification must be a JSON object")
+        _validate_json_value(snapshot)
         validate_agent_notification_data(snapshot)
         object.__setattr__(self, "child_instance_id", snapshot["child_instance_id"])
-        object.__setattr__(self, "payload", encode_json(snapshot))
+        object.__setattr__(self, "payload", json.dumps(
+            snapshot, allow_nan=False, ensure_ascii=True, separators=(",", ":"), sort_keys=True,
+        ).encode("utf-8"))
 
 
 def validate_child_recovered(data: Mapping[str, Any]) -> None:
