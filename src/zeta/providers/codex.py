@@ -352,8 +352,11 @@ class CodexBackend(CompletionBackend):
             if (
                 primary_exception is not None
                 and self.diagnostics_path is not None
-                and getattr(primary_exception, "code", None)
-                in {"server_error", "invalid_request_error"}
+                and (
+                    isinstance(primary_exception, CodexStreamError)
+                    or getattr(primary_exception, "code", None)
+                    in {"server_error", "invalid_request_error"}
+                )
             ):
                 primary_exception.stream_diagnostic = (
                     self.diagnostics_path,

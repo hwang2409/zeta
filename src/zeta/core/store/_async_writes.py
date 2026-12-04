@@ -11,6 +11,7 @@ from dataclasses import field as dataclass_field
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from ...agent.receipt import encode_json
+from ...protocol.terminal_error import TerminalError
 from ..checkpoints import ConversationIntegrityError
 from ..checkpoints.mutation import (
     CommittedDelta,
@@ -550,6 +551,7 @@ class _FinishAgentLifecycleCommand(_StoreMutationCommand):
     killed_task_ids_truncated: bool | None
     canonical_receipt: bool
     current_step: str | None = None
+    terminal_error: TerminalError | None = None
 
     def apply(self, store: Any) -> None:
         store.finish_agent_lifecycle(
@@ -561,6 +563,7 @@ class _FinishAgentLifecycleCommand(_StoreMutationCommand):
             killed_task_ids_truncated=self.killed_task_ids_truncated,
             canonical_receipt=self.canonical_receipt,
             current_step=self.current_step,
+            terminal_error=self.terminal_error,
         )
 
 
