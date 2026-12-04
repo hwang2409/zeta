@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import secrets
+from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from ...core.store import RECENT_ROW_WINDOW
 from ..protocol import ErrorDescriptor, ProtocolError
 from .rows import Covers, OldRow, RecentRowKey
 
@@ -205,11 +207,39 @@ class _Scope:
     charges: list[int] = field(default_factory=list)
 
 
+class _ReceiptLedger:
+    """Deduplicate admitted notifications on the serve loop until settled."""
+
+    def __init__(self) -> None:
+        self._pending: set[tuple[str, str]] = set()
+        self._written: OrderedDict[tuple[str, str], None] = OrderedDict()
+
+    def __contains__(self, key: tuple[str, str]) -> bool:
+        return key in self._pending or key in self._written
+
+    def __len__(self) -> int:
+        return len(self._pending) + len(self._written)
+
+    def hold(self, key: tuple[str, str] | None) -> None:
+        if key is not None:
+            self._pending.add(key)
+
+    def settle(self, key: tuple[str, str] | None, *, written: bool = False) -> None:
+        if key is None:
+            return
+        self._pending.discard(key)
+        if written:
+            self._written[key] = None
+            # Match replay's recent-row budget; pending keys are bounded by the queues.
+            if len(self._written) > RECENT_ROW_WINDOW:
+                self._written.popitem(last=False)
+
+
 class SessionReplay:
     """Own replay stream state and its bounded charge ledger."""
 
-    def __init__(self, receipts: set[tuple[str, str]] | None = None) -> None:
-        self._receipts = set() if receipts is None else receipts
+    def __init__(self, receipts: _ReceiptLedger) -> None:
+        self._receipts = receipts
         self._subscriptions: dict[Any, _Subscription] = {}
         self._pending: dict[Any, PendingReplayJoin] = {}
         self._next_sequences: dict[Any, int] = {}
@@ -274,7 +304,7 @@ class SessionReplay:
             if pending.scope == scope:
                 self._pending.pop(connection)
                 for held in pending.frames:
-                    self._discard_receipt(held)
+                    self._receipts.settle(held.receipt)
                 self._next_sequences.pop(connection)
                 ended.append(ReplayEnd(connection, pending.interaction_generation))
         for connection, subscription in tuple(self._subscriptions.items()):
@@ -317,8 +347,8 @@ class SessionReplay:
 
     def defer(self, scope: ReplayScopeId, frame: DeferredFrame | DeferredOutput) -> None:
         self._deferred.setdefault(scope, {})[frame] = None
-        if isinstance(frame, DeferredOutput) and frame.receipt is not None:
-            self._receipts.add(frame.receipt)
+        if isinstance(frame, DeferredOutput):
+            self._receipts.hold(frame.receipt)
 
     def deferred(self, scope: ReplayScopeId) -> tuple[DeferredFrame | DeferredOutput, ...]:
         return tuple(self._deferred.get(scope, ()))
@@ -332,7 +362,7 @@ class SessionReplay:
         if not records:
             del self._deferred[scope]
         if isinstance(frame, DeferredOutput):
-            self._discard_receipt(frame)
+            self._receipts.settle(frame.receipt)
         if isinstance(frame, DeferredOutput) or frame.charged:
             self.release(scope, frame.size)
 
@@ -386,7 +416,7 @@ class SessionReplay:
             )
         for held, decision in zip(pending.frames, decisions, strict=True):
             if decision is DROP:
-                self._discard_receipt(held)
+                self._receipts.settle(held.receipt)
                 self.release(pending.scope, held.size)
                 continue
             held.seq = self._next_sequences[connection]
@@ -497,8 +527,7 @@ class SessionReplay:
             pending.frames.append(
                 HeldFrame(event, session_id, fields, covers, frame_size, published.seq, receipt)
             )
-            if receipt is not None:
-                self._receipts.add(receipt)
+            self._receipts.hold(receipt)
         return PublishedSessionEvent(
             published.stream_id, published.seq, published.scope, frame_size
         )
@@ -518,10 +547,6 @@ class SessionReplay:
         if owner.records <= 0:
             self._scopes.pop(scope, None)
 
-    def _discard_receipt(self, held: HeldFrame | DeferredOutput) -> None:
-        if held.receipt is not None:
-            self._receipts.discard(held.receipt)
-
     def connection_closed(self, connection: Any) -> ReplayEnd | None:
         """End a connection's one pending or active selection."""
         pending = self._pending.pop(connection, None)
@@ -529,7 +554,7 @@ class SessionReplay:
         self._next_sequences.pop(connection, None)
         if pending is not None:
             for held in pending.frames:
-                self._discard_receipt(held)
+                self._receipts.settle(held.receipt)
                 self.release(pending.scope, held.size)
         selection = pending or ended
         if selection is None:
