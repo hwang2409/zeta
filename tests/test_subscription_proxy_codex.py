@@ -162,3 +162,66 @@ async def test_auth_retry_uses_new_durable_generation_without_refresh(tmp_path, 
         finally:
             cleanup = _Cleanup()
             await runtime.close_codex(cleanup, cleanup, cleanup)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("published", [False, True])
+async def test_cli_stop_only_extends_for_durably_visible_saving(tmp_path, monkeypatch, capsys, published):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from zeta.accounts.home import RefreshAttemptSnapshot, RefreshStopSnapshot
+    from zeta.subscription_proxy import runtime as module
+
+    clock = SimpleNamespace(now=100.0)
+    times = SimpleNamespace(monotonic=lambda: clock.now, monotonic_ns=lambda: int(clock.now * module.NS))
+    monkeypatch.setattr(module, "time", times)
+    attempt = RefreshAttemptSnapshot(7, "saving", 100.0, 147.0)
+    basis = RefreshStopSnapshot(100.0, (attempt,), 1)
+    current = basis
+    waits = []
+    receipt = object()
+
+    class Homes:
+        def begin_stop(self, *, close_request_admission):
+            close_request_admission()
+            return basis
+
+        def refresh_publication_state(self, snapshot):
+            assert snapshot is basis
+            return current
+
+        async def close_until(self, snapshot, deadline):
+            nonlocal current
+            assert snapshot is basis
+            waits.append(deadline)
+            current = replace(basis, attempts=(replace(attempt, phase="published"),), pending_count=0)
+            return current
+
+    class Status(_Cleanup):
+        def prepare_saving(self, *, visible_after_ns, deadline_ns):
+            assert visible_after_ns == 110 * module.NS
+            assert deadline_ns == 147 * module.NS
+            clock.now = 110.0
+            return receipt
+
+        def snapshot_receipt(self, value):
+            assert value is receipt
+            return "published" if published else "pending"
+
+    runtime = ProxyRuntime(tmp_path)
+    # test-contract: seam supply the exact owner snapshot and observe what the foreground stop consumes.
+    monkeypatch.setattr(runtime, "_homes", Homes())
+    cleanup = _Cleanup()
+    async def settled_before_election(*args):
+        return True
+
+    # test-contract: seam keep real child/filesystem cleanup out of the injected clock.
+    monkeypatch.setattr(runtime, "_close_codex_runtime", settled_before_election)
+    result = await runtime.close_codex(cleanup, Status(), cleanup)
+    assert result is published
+    assert waits == ([111.0] if published else [])
+    assert capsys.readouterr().err.splitlines()[0] == (
+        "subscription proxy: saving Codex token, up to 37s"
+        if published else "Codex token save failed or result unknown; re-login required"
+    )
