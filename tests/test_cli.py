@@ -109,6 +109,38 @@ def test_cli_import_does_not_import_tui_app() -> None:
     assert result.stdout.strip() == "False"
 
 
+def test_mcp_add_requires_a_name_after_empty_inline_option(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        build_parser().parse_args(["--model=", "mcp", "add", "--", "echo", "x"])
+
+    assert exc.value.code == 2
+    assert "the following arguments are required: name" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("option_args", "dest", "value"),
+    [
+        (["--model="], "model", ""),
+        (["--print="], "prompt", ""),
+        (["--model", "m"], "model", "m"),
+    ],
+)
+def test_mcp_add_preserves_command_tail_after_global_option(
+    option_args: list[str], dest: str, value: str
+) -> None:
+    args = build_parser().parse_args(
+        [*option_args, "mcp", "add", "local", "placeholder", "--", "echo", "x"]
+    )
+
+    assert getattr(args, dest) == value
+    assert args.command == "mcp"
+    assert args.mcp_action == "add"
+    assert args.name == "local"
+    assert args.server_command == ["echo", "x"]
+
+
 def test_removed_fake_provider_has_clear_cli_error(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
