@@ -456,7 +456,10 @@ async def _stop_process(
         pass
     # Detached descendants can keep pipes open after the whole group is gone.
     assert process.stdin is not None
-    process.stdin.transport.abort()
+    if process.stdin.transport.get_write_buffer_size():
+        process.stdin.transport.abort()
+    else:
+        process.stdin.close()
     if pipe := process._transport.get_pipe_transport(2):
         pipe.close()
     if stderr_task is not None:
