@@ -49,6 +49,7 @@ from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 from zeta.tools import ToolRegistry
 from zeta.tools import bash as bash_module
+from zeta.tools import registry as registry_module
 from zeta.tools._shared.shell import (
     INLINE_SHELL_BATCH_TIMEOUT_MESSAGE,
     INLINE_SHELL_OUTPUT_LIMIT_MESSAGE,
@@ -1712,6 +1713,35 @@ async def test_inline_shell_denial_prevents_later_commands(tmp_path: Path) -> No
         assert output == ("[inline shell failed: denied]", "[inline shell failed: denied]")
         assert not marker.exists()
         assert lifecycle_calls
+
+
+async def test_inline_shell_policy_denies_batch_before_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executed: list[str] = []
+
+    async def record_execution(_handler: Any, arguments: dict[str, Any], *_: Any) -> dict:
+        executed.append(arguments["command"])
+        return {"content": [], "structuredContent": {"stdout": ""}}
+
+    monkeypatch.setattr(registry_module, "run_handler_with_abort", record_execution)
+    with ConversationStore(tmp_path / "sessions", cwd=tmp_path) as store:
+        policy = ApprovalPolicy(
+            store=store, always_allow={"bash(echo ok)"}, always_deny={"bash(echo later)"},
+        )
+        registry = ToolRegistry(tmp_path, approval_policy=policy, skill_catalog=SkillCatalog.empty())
+        try:
+            outputs = await await_or_fail(
+                run_inline_shell_batch(
+                    registry, ("echo ok", "echo later"), lifecycle_sink=lambda _kind, _call: None,
+                ),
+                what="inline shell batch policy denial",
+            )
+        finally:
+            await registry.close()
+
+    assert executed == []
+    assert outputs == ("[inline shell failed: denied]",) * 2
 
 
 async def test_capture_output_does_not_create_file_named_none(tmp_path: Path) -> None:
