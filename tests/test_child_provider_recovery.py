@@ -138,15 +138,15 @@ async def test_retained_provider_episode_controls_replay(tmp_path, monkeypatch, 
 
     async def publish_commit(store, command):
         nonlocal crash_before_notice
-        if crash_before_notice and isinstance(command, _AppendChildRecoveredCommand) and command.suspension is None:
+        if crash_before_notice and isinstance(command, _AppendChildRecoveredCommand) and command.data["kind"] == "child_recovered":
             crash_before_notice = False
-            assert lifecycle(store, command.run_id)["state"] == "running", "crash gap starts after activation commits"
+            assert lifecycle(store, command.data["child_instance_id"])["state"] == "running", "crash gap starts after activation commits"
             raise OSError("injected loss before notice append")
         if scenario == "shutdown-suspension" and isinstance(command, _ChildSuspensionCommand) and command.provider_retry is not None:
             notices.put_nowait(("suspending", None))
             await await_or_fail(commit_release.wait(), what="release the child lifecycle write")
         result = await commit(store, command)
-        if isinstance(command, _AppendChildRecoveredCommand) and getattr(command, "suspension", None) is not None:
+        if isinstance(command, _AppendChildRecoveredCommand) and command.data["kind"] == "child_suspended":
             notices.put_nowait(("suspended", result[0].data))
         return result
 
@@ -298,7 +298,6 @@ async def test_provider_owner_transition_table(tmp_path, monkeypatch, phase, wri
     from datetime import UTC, datetime
 
     from zeta.agent.background_lifecycle import finish_background_child
-    from zeta.agent.child_run_owner import ChildRunTransitionOwner
     from zeta.agent.pending_delivery import StepDeliveryFlow
     from zeta.core.store._async_writes import (
         _AppendChildRecoveredCommand,
@@ -348,10 +347,12 @@ async def test_provider_owner_transition_table(tmp_path, monkeypatch, phase, wri
             run_id = f"{parent.session_id}:1"
             flow = StepDeliveryFlow(child)
             tree.conversation_channel.register_delivery_flow(run_id, flow)
-            owner = ChildRunTransitionOwner(child, "tool", background=True)
-            owner.run_id = run_id
+            owner = tree.begin_run(
+                run_id, child, "tool", start(noop()), noop,
+                parent_store=parent, parent_instance_id=None, description="work",
+                explicit_finish=False, background=True,
+            )
             owner.bind_provider_recovery(loop, backend, "work")
-            owner.attach_setup(tree, start(noop()), noop)
             execution = start(execute())
             owner.attach_runtime(execution, execution.cancel, noop)
             commit = ConversationStore._commit_storage_command
@@ -359,7 +360,7 @@ async def test_provider_owner_transition_table(tmp_path, monkeypatch, phase, wri
             async def gate(store, command):
                 edge = None
                 if isinstance(command, _AppendChildRecoveredCommand):
-                    edge = "suspend-notice" if command.suspension is not None else "activate-notice"
+                    edge = "suspend-notice" if command.data["kind"] == "child_suspended" else "activate-notice"
                 elif isinstance(command, _ChildSuspensionCommand):
                     if command.activate is not None:
                         edge = "activate-state"
@@ -488,6 +489,7 @@ async def test_provider_owner_transition_table(tmp_path, monkeypatch, phase, wri
                         task.cancel()
                 await await_or_fail(asyncio.gather(*tasks, return_exceptions=True), what="join matrix tasks")
                 await tree.conversation_channel.unregister_delivery_flow(run_id)
+                tree.unregister(run_id)
                 await await_or_fail(loop.close(), what="close parent")
 
 

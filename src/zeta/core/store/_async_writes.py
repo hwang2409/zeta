@@ -505,6 +505,14 @@ class _CloseChildApprovalHistoryCommand(_StoreMutationCommand):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class _AppendAgentNotificationIfAbsentCommand(_StoreMutationCommand):
+    data: dict[str, Any]
+
+    def apply(self, store: ConversationStore) -> tuple[ConversationEntry, bool]:
+        return store.append_agent_notification_if_absent(self.data)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class _AppendChildRecoveredCommand(_StoreMutationCommand):
     data: dict[str, Any]
 

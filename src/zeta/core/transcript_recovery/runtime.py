@@ -152,7 +152,5 @@ async def repair_transcript_for_runtime(
     ):
         notice = result.child_notice
         assert notice is not None
-        await parent_store._to_thread_store(
-            lambda: parent_store.append_agent_notification_if_absent(notice)
-        )
+        await parent_store.append_agent_notification_if_absent_async(notice)
     return result

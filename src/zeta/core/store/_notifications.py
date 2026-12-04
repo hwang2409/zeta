@@ -9,6 +9,7 @@ from ...project_inbox_sent.notifications import NEUTRAL_INBOX_TEXT
 from ...protocol.types import MessageOrigin
 from ..checkpoints import ConversationEntry
 from ._async_writes import (
+    _AppendAgentNotificationIfAbsentCommand,
     _PresentNotificationsCommand,
     _RecordNotificationDeliveryCommand,
 )
@@ -265,6 +266,14 @@ class NotificationStateMixin:
                 return self._snapshot_entry(existing), False
             appended = self._append_row_unlocked("notification", data)
             return self._snapshot_entry(appended), True
+
+    async def append_agent_notification_if_absent_async(
+        self: ConversationStore, data: dict[str, Any],
+    ) -> tuple[ConversationEntry, bool]:
+        """Return the first completion, draining a submitted write before cancellation."""
+        return await self._commit_storage_command(
+            _AppendAgentNotificationIfAbsentCommand(data=data)
+        )
 
     def agent_completion_notifications_by_child(
         self: ConversationStore,
