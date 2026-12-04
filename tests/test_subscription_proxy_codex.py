@@ -225,3 +225,69 @@ async def test_cli_stop_only_extends_for_durably_visible_saving(tmp_path, monkey
         "subscription proxy: saving Codex token, up to 37s"
         if published else "Codex token save failed or result unknown; re-login required"
     )
+
+
+@pytest.mark.parametrize(("output", "error", "code"), [
+    (b"codex-cli 0.172.0\n", b"", None),
+    (b"codex-cli 0.172.0\n", b"warning\n", "codex_version_mismatch"),
+    (b"x" * 4097, b"", "codex_version_probe_failed"),
+], ids=["exact", "stderr", "overflow"])
+def test_version_probe_checks_real_fake_pipes_and_reaps(tmp_path, monkeypatch, output, error, code):
+    import os
+    import subprocess
+    import sys
+    import termios
+
+    from zeta.config.settings import CodexProxyConfig
+    from zeta.subscription_proxy import codex_child
+
+    processes = []
+    fake_path = "/synthetic/never-executable"
+    env = {"HOME": str(tmp_path), "CODEX_HOME": str(tmp_path)}
+    tty, peer = os.pipe()
+    open_file = os.open
+
+    def open_tty(path, flags, *args, **kwargs):
+        return os.dup(tty) if path == "/dev/tty" else open_file(path, flags, *args, **kwargs)
+
+    def popen(argv, **kwargs):
+        assert argv == [fake_path, "--version"]
+        assert kwargs["env"] == env
+        process = subprocess.Popen([
+            sys.executable, "-I", "-S", "-c", f"import os; os.write(1, {output!r}); os.write(2, {error!r})",
+        ], **kwargs)
+        processes.append(process)
+        return process
+
+    # test-contract: seam fake only tty syscalls; retain real pipe, process group, and reap.
+    monkeypatch.setattr(os, "open", open_tty)
+    monkeypatch.setattr(os, "tcgetpgrp", lambda fd: os.getpgrp())
+    monkeypatch.setattr(os, "tcsetpgrp", lambda fd, group: None)
+    monkeypatch.setattr(os, "isatty", lambda fd: True)
+    monkeypatch.setattr(termios, "tcgetattr", lambda fd: [])
+    monkeypatch.setattr(termios, "tcsetattr", lambda fd, mode, attrs: None)
+    # test-contract: seam substitute only the checked executable; static checks have separate behavior tests.
+    monkeypatch.setattr(codex_child, "admit_executable", lambda config, platform: None)
+    owner = None
+    try:
+        owner = codex_child.CodexChildOwner(
+            CodexProxyConfig(fake_path, "0" * 64, "0.172.0"), sys.platform, _popen=popen,
+        )
+        if code is None:
+            owner.probe(tmp_path, env)
+        else:
+            with pytest.raises(codex_child.CodexStartupError) as refused:
+                owner.probe(tmp_path, env)
+            assert refused.value.code == code
+        assert len(processes) == 1
+        with pytest.raises(ChildProcessError):
+            os.waitpid(processes[0].pid, os.WNOHANG)
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+        if owner is not None:
+            owner.settle()
+        os.close(tty)
+        os.close(peer)
