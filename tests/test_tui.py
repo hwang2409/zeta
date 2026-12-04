@@ -76,6 +76,7 @@ from tests.support.credentials import (
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.login import reject_provider_token_exchange
 from tests.support.notification_fixtures import (
+    bind_notice_owner,
     notification_payloads,
     seed_completion_once,
 )
@@ -5874,6 +5875,7 @@ async def test_held_input_notice_renders_on_root_transcript(tmp_path: Path) -> N
         agent_instance_id="root:1",
         agent_depth=1,
     )
+    bind_notice_owner(app.loop._background_owner, child_store, "root:1")
     child_loop.set_background_event_sink(app.loop._publish_background_event)
     try:
         flow = await await_or_fail(
@@ -11717,7 +11719,9 @@ def test_full_screen_transcript_reflows_logical_text_at_narrow_widths(
     assert "abcdefghijk" in plain
 
 
-def test_app_status_prefers_latest_provider_usage(tmp_path: Path) -> None:
+def test_app_status_prefers_latest_provider_usage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    output = SimpleNamespace(get_size=lambda: Size(rows=24, columns=160))
+    monkeypatch.setattr("zeta.tui.app.get_app", lambda: SimpleNamespace(output=output))
     app = TUIApp(
         AgentLoop(
             GateBackend(),
