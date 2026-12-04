@@ -167,6 +167,8 @@ async def activate_agent_children(loop: AgentLoopForRecovery) -> None:
 async def recover_agent_children_off_loop(loop: AgentLoopForRecovery) -> None:
     """Repair orphaned child trees without lease or close work on the loop."""
 
+    from .background_lifecycle import _complete_despite_cancellation, _recover_agent_children
+
     root = loop.store
     notification = loop._background_owner.notification_store
     # The whole recovered tree shares the root writer lease, so one observed
@@ -179,8 +181,6 @@ async def recover_agent_children_off_loop(loop: AgentLoopForRecovery) -> None:
     stop_recovery = threading.Event()
 
     def recover() -> None:
-        from .background_lifecycle import _recover_agent_children
-
         with ConversationStore(
             root.root_dir,
             session_id=root.session_id,
@@ -218,5 +218,5 @@ async def recover_agent_children_off_loop(loop: AgentLoopForRecovery) -> None:
         await asyncio.shield(recovery)
     except asyncio.CancelledError:
         stop_recovery.set()
-        await recovery
+        await _complete_despite_cancellation(recovery)
         raise
