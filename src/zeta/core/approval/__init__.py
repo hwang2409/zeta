@@ -591,6 +591,30 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             return ApprovalDecision.ALLOW
         return self.default
 
+    async def matches_explicit_deny(
+        self, capability: ApprovalCapability, *,
+        delegated_cwd: tuple[str, Callable[[], str]] | None = None,
+    ) -> bool:
+        if not self._always_deny:
+            return False
+        if capability.tool == "bash":
+            decision, _ = await asyncio.to_thread(self._decide_bash, capability, deny_only=True)
+            return decision is ApprovalDecision.DENY
+        if str(capability.binding) == "path":
+            def match_path() -> bool:
+                rule_cwd, target_cwd = (
+                    (capability.path_cwd, capability.path_cwd) if delegated_cwd is None
+                    else (delegated_cwd[0], delegated_cwd[1]())
+                )
+                decision, _, _ = self._decide_path(
+                    capability, rule_cwd=rule_cwd, target_cwd=target_cwd,
+                    preserve_raw_restrictions=delegated_cwd is None, deny_only=True,
+                )
+                return decision is ApprovalDecision.DENY
+
+            return await asyncio.to_thread(match_path)
+        return self._matches(self._always_deny, capability, unreadable=True)
+
     def _evaluate_capability(
         self,
         capability: ApprovalCapability,
@@ -680,10 +704,11 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         return entry[1].result()
 
     def _decide_bash(
-        self, capability: ApprovalCapability, *, allow_scoped: bool = True
+        self, capability: ApprovalCapability, *, allow_scoped: bool = True, deny_only: bool = False
     ) -> tuple[ApprovalDecision, bool]:
         """Decide once for both callers; report whether the allow needs cwd binding."""
 
+        fallback = ApprovalDecision.ASK if deny_only else self.default
         deny, ask, allow = (
             {
                 rule.pattern
@@ -691,14 +716,18 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 if rule.tool == capability.tool
                 and (rule.action is None or rule.action == capability.action)
             }
-            for rules in (self._always_deny, self._always_ask, self.always_allow)
+            for rules in (
+                self._always_deny,
+                () if deny_only else self._always_ask,
+                () if deny_only else self.always_allow,
+            )
         )
         value = capability.subject_value
         if isinstance(value, BashApprovalBatch):
             decision, scoped = ApprovalDecision.ALLOW, False
             for command in value.commands:
                 span_decision, span_scoped = self._decide_bash_command(
-                    command or None, deny, ask, allow, allow_scoped=allow_scoped
+                    command or None, deny, ask, allow, allow_scoped=allow_scoped, fallback=fallback,
                 )
                 if span_decision is ApprovalDecision.DENY:
                     return ApprovalDecision.DENY, False
@@ -708,7 +737,9 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             return decision, scoped
         # Legacy cmd alone has no canonical approval subject.
         command = value if isinstance(value, str) and value else None
-        return self._decide_bash_command(command, deny, ask, allow, allow_scoped=allow_scoped)
+        return self._decide_bash_command(
+            command, deny, ask, allow, allow_scoped=allow_scoped, fallback=fallback,
+        )
 
     def _decide_bash_command(
         self,
@@ -718,9 +749,10 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         allow: set[str | None],
         *,
         allow_scoped: bool,
+        fallback: ApprovalDecision,
     ) -> tuple[ApprovalDecision, bool]:
         if not (deny or ask or allow):
-            return self.default, False
+            return fallback, False
         subjects, allow_subjects = (
             _bash_subjects(command, restrictive=bool(deny or ask))
             if command is not None else (set(), [])
@@ -745,7 +777,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             for subject in allow_subjects
         ):
             return ApprovalDecision.ALLOW, True
-        return self.default, False
+        return fallback, False
 
     def _decide_path(
         self,
@@ -754,6 +786,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         rule_cwd: str | None,
         target_cwd: str | None,
         preserve_raw_restrictions: bool = False,
+        deny_only: bool = False,
     ) -> tuple[ApprovalDecision, str | None, bool]:
         """Keep the canonical target for both scoped and manual approval."""
 
@@ -762,11 +795,12 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             target = _canonical_path(value, target_cwd) if isinstance(value, str) else None
         except (OSError, ValueError, RecursionError):
             target = None
-        for rules, decision in (
+        tiers = (
             (self._always_deny, ApprovalDecision.DENY),
             (self._always_ask, ApprovalDecision.ASK),
             (self.always_allow, ApprovalDecision.ALLOW),
-        ):
+        )
+        for rules, decision in tiers[:1] if deny_only else tiers:
             result = self._match_path_tier(
                 rules,
                 capability,
@@ -777,7 +811,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             )
             if result is not None:
                 return result[0], target, result[1]
-        return (self.default if target is not None else ApprovalDecision.ASK), target, False
+        return (self.default if target is not None and not deny_only else ApprovalDecision.ASK), target, False
 
     @staticmethod
     def _match_path_tier(
