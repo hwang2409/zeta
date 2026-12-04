@@ -102,15 +102,22 @@ class _ChargedScan:
 
     def __init__(self, directory_fd: int, charge: Callable[[int], None]):
         try:
-            self._fd = os.open(
+            fd = os.open(
                 ".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
                 dir_fd=directory_fd,
             )
-            self._entries = os.scandir(self._fd)
+            try:
+                entries = os.scandir(fd)
+            except BaseException:
+                os.close(fd)
+                raise
         except OSError as exc:
             raise TransactionError("unsafe retention directory") from exc
+        self._fd = fd
+        self._entries = entries
         self._charge = charge
         self._pending = None
+        self._closed = False
 
     def __iter__(self) -> Iterator[os.DirEntry[str]]:
         return self
@@ -131,6 +138,9 @@ class _ChargedScan:
         return entry
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         self._entries.close()
         os.close(self._fd)
 
