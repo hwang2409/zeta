@@ -1009,7 +1009,7 @@ async def test_external_restart_restores_context_without_replay(tmp_path, scenar
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("scenario", "harness", "boundary", "failure"), [
     *((kind, "agy", None, None) for kind in (
-        "suspended", "recovered", "idle", "note", "hold", "withdrawn", "completed", "canceled", "failed", "turn_limit",
+        "suspended", "recovered", "idle", "note", "hold", "withdrawn", "completed", "canceled", "error", "turn_limit",
     )),
     ("completed", None, None, None), ("historical", None, None, None),
     ("restart", "agy", None, None),
@@ -1214,7 +1214,7 @@ async def test_child_lifecycle_notice_identity(tmp_path, monkeypatch, scenario, 
                 receipt = build_agent_receipt("completed", text, {"turns_used": 1, "elapsed": 0.1, "tool_calls": 0})
                 text = build_turn_limit_result(receipt["content"][0]["text"], path)
             facts = dict(
-                **args, marker_key="agent-call", status=scenario if scenario in {"canceled", "failed"} else "completed",
+                **args, marker_key="agent-call", status=scenario if scenario in {"canceled", "error"} else "completed",
                 stats=None, killed_task_ids=None, killed_task_count=None, killed_task_ids_truncated=False,
             )
             await publish(lambda: channel.publish_completion(**facts, text=text))
