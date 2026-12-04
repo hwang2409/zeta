@@ -512,7 +512,7 @@ async def test_external_question_boundary(tmp_path, case, chunks, stop, question
             })
             assert "result" in reply, reply
         ended = await client.event("child_ended", {"run_id": run_id})
-        assert ended["child"]["status"] == "completed", ended
+        assert ended["child"]["status"] == ("failed" if case == "truncated" else "completed"), ended
         history = await client.request(7, "session_history", scope)
         questions = _questions(history, run_id)
         prompts = [row["frame"]["params"] for row in _journal(tmp_path)
@@ -537,12 +537,14 @@ def _questions(history, run_id):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stop", ["cancel", "close"])
+@pytest.mark.parametrize("stop", ["cancel", "close", "overflow"])
 @pytest.mark.parametrize("pending", ["permission", "question"])
 async def test_external_pending_controls_settle(tmp_path, stop, pending):
     scenario = "controls-reordered" if pending == "permission" else "question-exact"
+    if stop == "overflow":
+        scenario = "controls-overflow" if pending == "permission" else "question-overflow"
     task = "offline probe" if pending == "permission" else json.dumps([["QUESTION: Pick?"], "end_turn"])
-    async with _external_session(tmp_path, scenario, task) as (server, client, scope, run_id, _):
+    async with _external_session(tmp_path, scenario, task) as (server, client, scope, run_id, output):
         parent = server.controllers.attached().runtime.loop.store
         child_dir = parent.session_dir / "agents" / run_id.rsplit(":", 1)[-1]
         if pending == "permission":
@@ -554,6 +556,26 @@ async def test_external_pending_controls_settle(tmp_path, stop, pending):
             assert "result" in reply, reply
             ended = await client.event("child_ended", {"run_id": run_id})
             assert ended["child"]["status"] == "canceled"
+        elif stop == "overflow":
+            (tmp_path / "release-overflow").touch()
+            ended = None
+            try:
+                async with asyncio.timeout(3):
+                    ended = await client.event("child_ended", {"run_id": run_id})
+            except TimeoutError:
+                pass
+            assert ended is not None, "stderr overflow must end the child without parent input"
+            assert ended["child"]["status"] == "failed", ended
+            history = await client.request(10, "session_history", scope)
+            completion, = [notice for row in history["result"]["messages"]
+                           if (notice := row.get("notification", {})).get("kind") == "agent_completion"
+                           and notice.get("child_instance_id") == run_id]
+            assert "acp_limit: aggregate stderr" in completion["text"]
+            Console(file=output, width=160).print(render_event(StreamEvent(
+                StreamEventType.AGENT_NOTIFICATION, data=completion,
+            )))
+            assert "acp_limit: aggregate stderr" in output.getvalue()
+            assert not (child_dir / "external-process.lock").exists()
         else:
             await server.close()
         rows = [json.loads(line) for line in (child_dir / "conversation.jsonl").read_text().splitlines()]
@@ -566,3 +588,78 @@ async def test_external_pending_controls_settle(tmp_path, stop, pending):
             states = [row["data"]["state"] for row in rows if row["type"] == "child_question_state"
                       and row["data"]["question_id"] == event["data"]["question_id"]]
             assert states == ["pending", "pending", "withdrawn"]
+
+
+@pytest.mark.asyncio
+async def test_external_repeated_resume(tmp_path, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail('native backend selected for external recovery')
+
+    monkeypatch.setattr(runner, 'resolve_child_backend', forbidden)
+    profiles = tmp_path / 'agents'
+    profiles.mkdir()
+    (profiles / 'agy-fixture.md').write_text(
+        '---\nname: agy-fixture\ndescription: offline external profile\nharness: agy\n'
+        'accepts_follow_ups: true\n---\nOffline fixture.\n'
+    )
+    fixture = Path(__file__).parent / 'fixtures' / 'acp_agent.py'
+    def config(scenario):
+        (tmp_path / 'acp.json').write_text(json.dumps({'agents': {
+            'agy': {'command': sys.executable, 'args': [str(fixture), scenario]},
+        }}))
+    config('fixture-cycle')
+    fake = FakeBackend([])
+    async with _session(tmp_path, fake) as (server, client, sid):
+        scope = {'session_id': sid}
+        spawned = await client.request(3, 'child_run_spawn', {
+            **scope, 'agent_type': 'agy-fixture', 'task': 'offline start', 'cwd': str(tmp_path),
+        })
+        run_id = spawned['result']['data']['run_id']
+        folder = server.controllers.attached().runtime.loop.store.session_dir / 'agents' / run_id.split(':')[-1]
+        log = folder / 'conversation.jsonl'
+        async with asyncio.timeout(10):
+            while not log.exists() or len(log.read_bytes().splitlines()) < 3:
+                await asyncio.sleep(0.01)  # test-contract: latency poll the durable fake response
+    source = log.read_bytes()
+    assert not (folder / 'external-process.lock').exists()
+    config('recover-load')
+    journal = tmp_path / 'wire.jsonl'
+    for _ in range(3):
+        journal.unlink(missing_ok=True)
+        server = replay_server(tmp_path, 'unix', lambda *_: (fake, 'offline'))
+        await server.start()
+        client = await connect_replay(server, 'unix')
+        try:
+            await negotiate(client, extra=_FEATURES, protocol_version='1.2')
+            result = await client.request(2, 'resume', scope)
+            assert 'result' in result
+            listed = await client.request(3, 'child_run_list', scope)
+            row, = listed['result']['runs']
+            assert row['run_id'] == run_id and row['accepts_send']
+            loop = server.controllers.attached().runtime.loop
+            app = await asyncio.to_thread(
+                TUIApp, loop, provider='codex', model='offline', resumed=True,
+                zeta_home=tmp_path, console=Console(file=StringIO(), width=120),
+            )
+            nav = app._agent_navigation
+            try:
+                task = nav.transcript_control.activate(folder)
+                if task:
+                    await asyncio.wait_for(task, 10)
+                assert nav.current_path == folder
+                assert await asyncio.to_thread(nav.child_instance_id) == run_id
+                assert (await asyncio.to_thread(nav._cached_agent_metadata, folder)).get('state') in {'running', 'idle'}
+                frames = [line['frame'] for line in map(json.loads, journal.read_text().splitlines()) if 'frame' in line]
+                records = sum(1 for _ in folder.rglob('external-process.lock'))
+                pager = nav.transcript_control.history_pager
+                units = len(app._viewed_transcript().units)
+                assert [x['method'] for x in frames] == ['initialize', 'session/load']
+                assert log.read_bytes() == source
+                assert records == 1 and fake.calls == []
+                assert 0 < units <= pager.max_segment_rows and len(pager.pages) == 1
+            finally:
+                await close_owned_app(app)
+        finally:
+            await client.close()
+            await server.close()
+        assert not (folder / 'external-process.lock').exists()

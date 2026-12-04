@@ -11,7 +11,7 @@ from pathlib import Path
 SCENARIO, = sys.argv[1:]
 LEDGER = Path("wire.jsonl")
 SECRET = "untrusted-wire-marker"
-SID = "fake-recovery" if SCENARIO.startswith("recover-") else f"fake-session-{os.getpid()}"
+SID = "fake-recovery" if SCENARIO.startswith("recover-") or SCENARIO == "fixture-cycle" else f"fake-session-{os.getpid()}"
 
 
 def record(**data):
@@ -60,6 +60,15 @@ def permission(options, *, sid=SID, call=None, call_id="one"):
 
 
 
+def overflow_after_release():
+    until = time.monotonic() + 10
+    while not Path("release-overflow").exists() and time.monotonic() < until:
+        time.sleep(0.01)  # test-contract: latency wait for the pending control assertion
+    assert Path("release-overflow").exists()
+    sys.stderr.buffer.write(b"x" * ((256 << 10) + 1))
+    sys.stderr.buffer.flush()
+
+
 def run():
     signal.alarm(25)
     if SCENARIO in {"utf8", "json", "batch", "envelope", "id", "permission_schema"}:
@@ -69,6 +78,9 @@ def run():
     assert init["params"]["protocolVersion"] == 1
     assert init["params"]["clientCapabilities"] == {}
     assert init["params"]["clientInfo"]["name"] == "zeta"
+    if SCENARIO.startswith("stderr-"):
+        sys.stderr.buffer.write(b"x" * ((256 << 10) + int(SCENARIO.split("-")[1])))
+        sys.stderr.buffer.flush()
     version = {"version": 2, "version_type": "1"}.get(SCENARIO, 1)
     hello = {"protocolVersion": version}
     if SCENARIO.startswith("recover-"):
@@ -92,6 +104,13 @@ def run():
             update("tool_call", content=[], toolCallId="replay-tool", title="Replay operation")
             update("tool_call_update", content=[], toolCallId="replay-tool", status="completed")
             update("user_message_chunk", "interrupted prompt")
+            if SCENARIO == "recover-count":
+                for _ in range(256):
+                    update(text="x")
+            if SCENARIO == "recover-bytes":
+                update(text="x" * (256 << 10))
+            if SCENARIO == "recover-stall":
+                signal.pause()
             if SCENARIO == "recover-invalid":
                 update(content={"type": "text", "badField": SECRET})
         send(id=new["id"], result={})
@@ -139,6 +158,8 @@ def run():
             options[2]["kind"] = "future_kind"
         permission(options, call={"toolCallId": "one", "title": "Inspect workspace", "kind": "execute",
                                   "locations": [{"path": "sample.txt"}], "rawInput": {"command": "fake-op"}})
+        if scenario == "overflow":
+            overflow_after_release()
         if scenario == "cancel":
             until = time.monotonic() + 10
             while not Path("release-control").exists() and time.monotonic() < until:
@@ -173,12 +194,20 @@ def run():
         if case == "tool-after":
             update(tag="tool_call", content=[], toolCallId="after", title="unexpected tool")
         send(id=prompt["id"], result={"stopReason": stop})
+        if case == "overflow":
+            overflow_after_release()
         while (frame := receive()) is not None:
             if frame.get("method") == "session/prompt":
                 update(text="answer received")
                 send(id=frame["id"], result={"stopReason": "end_turn"})
         return
 
+    if SCENARIO.startswith("output-"):
+        update(text="é" * (5000 + int(SCENARIO.split("-")[1])))
+        send(id=prompt["id"], result={"stopReason": "end_turn"})
+        while receive() is not None:
+            pass
+        return
     match SCENARIO:
         case "utf8":
             raw(b"\xff" + SECRET.encode() + b"\n")

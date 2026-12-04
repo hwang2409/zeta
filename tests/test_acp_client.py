@@ -35,15 +35,15 @@ class Agent:
     def methods(self):
         return [frame["method"] for frame in self.frames() if "method" in frame]
 
-    async def start(self, commit):
-        await self.session.start(self.config, str(self.cwd), "run", "agy", commit)
+    async def start(self, commit, **kwargs):
+        await self.session.start(self.config, str(self.cwd), "run", "agy", commit, **kwargs)
 
-    async def run(self):
+    async def run(self, **kwargs):
         async def commit(record):
             assert record.pid == record.pgid == record.sid
 
         try:
-            await self.start(commit)
+            await self.start(commit, **kwargs)
             return await self.session.prompt("world")
         finally:
             await self.session.close()
@@ -294,3 +294,37 @@ async def test_stop_kills_snapshotted_grandchild_after_leader_exits(tmp_path, mo
             except ProcessLookupError:
                 pass
         await asyncio.to_thread(process.wait, 5)
+
+
+@pytest.mark.parametrize(("scenario", "reason"), [
+    ("stderr-0", None), ("stderr-1", "aggregate stderr"),
+    ("output-0", None), ("output-1", "normalized output"),
+    ("recover-load", None), ("recover-count", "replay frames"), ("recover-bytes", "replay bytes"),
+])
+async def test_child_buffer_limits(agent, scenario, reason):
+    fake = agent(scenario)
+    restoring = scenario.startswith("recover-")
+    params = {"session_id": "fake-recovery"} if restoring else {}
+    if reason is not None:
+        with pytest.raises(ACPError, match=f"^acp_limit: {reason}$"):
+            await fake.run(**params)
+        assert not fake.session.text
+    else:
+        result, _ = await fake.run(**params)
+        expected = {"output-0": "é" * 5000, "recover-load": "first live answer"}
+        assert result == expected.get(scenario, "hello world")
+    assert not (fake.cwd / "external-process.lock").exists()
+    assert fake.session.process.poll() is not None
+
+
+async def test_child_replay_has_its_own_deadline(agent, monkeypatch):
+    from zeta.acp import client
+
+    fake = agent("recover-stall")
+    # test-contract: latency shrink the production deadlines; startup is not the replay owner
+    monkeypatch.setattr(client, "STARTUP_SECONDS", 5)
+    monkeypatch.setattr(client, "REPLAY_SECONDS", 0.2, raising=False)
+    with pytest.raises(ACPError, match="^acp_timeout: session restoration$"):
+        await fake.run(session_id="fake-recovery")
+    assert fake.methods() == ["initialize", "session/load"]
+    assert not (fake.cwd / "external-process.lock").exists()

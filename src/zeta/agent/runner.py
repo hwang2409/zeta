@@ -1297,7 +1297,7 @@ async def _run_installed_child(
 
     turn_context = (
         external_child.open_turns(loop.store, child_store, run_owner, child_policy, publish_lifecycle)
-        if external_child is not None else nullcontext()
+        if external_child is not None else nullcontext((None, {}))
     )
     initial_prompt = f"{preset.body}\n\n{prompt}" if external_child is not None and preset.body else prompt
 
@@ -1313,14 +1313,14 @@ async def _run_installed_child(
         # Joined before this task returns, so no save lands after the suspend or finish write.
         progress_saver = loop._create_task(save_progress_while_running()) if run_owner.recoverable else None
         try:
-            async with turn_context as external_turn:
+            async with turn_context as (external_turn, idle_wait):
                 if restoring and activation is not None:
                     await activation.wait()
                 result = await consume(
                     child_loop,
                     initial_prompt,
                     _external_turn=external_turn,
-                    **run_kwargs,
+                    **run_kwargs, **idle_wait,
                     child_path=child_path,
                     publish=publish,
                     hold_wake=hold_wake,

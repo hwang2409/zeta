@@ -275,14 +275,15 @@ async def _resume_external_child(
         await await_joined_offload(
             repair_delegated_child, owner.history_store, store, run_id, store.observed_storage_epoch,
         )
-        try:
-            record = tool_process_record.ExternalProcessRecord.parse(saved["process"])
-            if (record.run_id, record.harness) != (run_id, saved["harness"]):
-                raise tool_process_record.ExternalTreeUnproven()
-            await await_joined_offload(tool_process_record.stop_external_process, store.session_dir, record)
-        except tool_process_record.ExternalTreeUnproven as exc:
-            await fail(str(exc))
-            return
+        if saved["process"] is not None:
+            try:
+                record = tool_process_record.ExternalProcessRecord.parse(saved["process"])
+                if (record.run_id, record.harness) != (run_id, saved["harness"]):
+                    raise tool_process_record.ExternalTreeUnproven()
+                await await_joined_offload(tool_process_record.stop_external_process, store.session_dir, record)
+            except tool_process_record.ExternalTreeUnproven as exc:
+                await fail(str(exc))
+                return
 
         await parent.store._commit_storage_command(_CheckpointExternalChildCommand(
             run_id=run_id, checkpoint={"process": None, "prompt_state": (
