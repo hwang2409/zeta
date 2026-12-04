@@ -875,25 +875,17 @@ class ServeControl:
         agent_end: ServeEvent | None = None
         with loop.inbox_turn_delivery() as inbox_delivery:
             try:
-                async with aclosing(
-                    self.foreground_event_publisher.serve_events(
-                        source,
-                        loop.run_turn(
-                            text,
-                            origin=origin,
-                            user_message=user_message,
-                            persist_user_message=persist_user_message,
-                            host_environment=None
-                            if host_commands is None
-                            else host_commands.environment,
-                            host_instruction=""
-                            if host_commands is None
-                            else host_commands.instruction,
-                            allow_assistant_reset=allow_assistant_reset,
-                            inbox_delivery=inbox_delivery,
-                        )
-                    )
-                ) as event_stream:
+                events = loop.run_turn(
+                    text,
+                    origin=origin,
+                    user_message=user_message,
+                    persist_user_message=persist_user_message,
+                    host_environment=host_commands.environment if host_commands is not None else None,
+                    host_instruction=host_commands.instruction if host_commands is not None else "",
+                    allow_assistant_reset=allow_assistant_reset,
+                    inbox_delivery=inbox_delivery,
+                )
+                async with aclosing(self.foreground_event_publisher.serve_events(source, events)) as event_stream:
                     async for envelope in event_stream:
                         event = envelope.event
                         if pending_turn_end is not None:

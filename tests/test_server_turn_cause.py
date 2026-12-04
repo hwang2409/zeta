@@ -8,7 +8,12 @@ import pytest
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
-from tests.support.server_client import frames_until_event, open_serve_tcp, request, send
+from tests.support.server_client import (
+    frames_until_event,
+    open_serve_tcp,
+    request,
+    send,
+)
 from zeta.core.session import SessionManager
 from zeta.project_inbox import ProjectInbox
 from zeta.project_registry import ProjectRegistry
