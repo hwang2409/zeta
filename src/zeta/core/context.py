@@ -81,17 +81,18 @@ def _with_interrupted_results(
     A call whose durable approval request never got ``allow`` did not run; any
     other call with no result may have run.
     """
-    allowed = {
-        entry.data.get("request_id")
-        for entry in entries
-        if entry.type == "approval_resolution" and entry.data.get("decision") == "allow"
-    }
-    requested = {
-        request["request_id"]
-        for entry in entries
-        if entry.type == "message"
-        for request in entry.data.get("approval_requests", ())
-    }
+    allowed: set[Any] = set()
+    requested: set[Any] = set()
+    for entry in entries:
+        entry_type = entry.type
+        if entry_type == "approval_resolution":
+            if entry.data.get("decision") == "allow":
+                allowed.add(entry.data.get("request_id"))
+        elif entry_type == "message":
+            reqs = entry.data.get("approval_requests")
+            if reqs:
+                for request in reqs:
+                    requested.add(request["request_id"])
     nested = nested_approval_anchors(entries)
     if nested:
         anchors = set(nested.values())
@@ -1097,8 +1098,11 @@ class ContextAssembler(ContextMarkerMixin):
         latest_user: int | None,
     ) -> int:
         minimum = self._minimum_tail_boundary(items)
+        call_indexes = self._tool_call_indexes(items)
         for candidate in range(boundary + 1, minimum + 1):
-            if not self._is_valid_tail_boundary(items, candidate):
+            if not self._is_valid_tail_boundary(
+                items, candidate, call_indexes=call_indexes
+            ):
                 continue
             messages = self._committed_messages(
                 items, candidate, system_messages, latest_user
@@ -1120,12 +1124,23 @@ class ContextAssembler(ContextMarkerMixin):
         return last if call_index is None else call_index
 
     @staticmethod
-    def _is_valid_tail_boundary(items: Sequence[_ContextItem], boundary: int) -> bool:
+    def _tool_call_indexes(items: Sequence[_ContextItem]) -> dict[str, int]:
         call_indexes: dict[str, int] = {}
         for index, item in enumerate(items):
             for block in item.message.content:
                 if isinstance(block, ToolUseContent):
                     call_indexes[block.tool_call.id] = index
+        return call_indexes
+
+    @staticmethod
+    def _is_valid_tail_boundary(
+        items: Sequence[_ContextItem],
+        boundary: int,
+        *,
+        call_indexes: dict[str, int] | None = None,
+    ) -> bool:
+        if call_indexes is None:
+            call_indexes = ContextAssembler._tool_call_indexes(items)
         return all(
             item.message.tool_result is None
             or call_indexes.get(item.message.tool_result.tool_call_id, -1) >= boundary
@@ -1293,12 +1308,15 @@ class ContextAssembler(ContextMarkerMixin):
         pinned_source_seq = getattr(
             getattr(self, "store", None), "legacy_pinned_source_seq", None
         )
+        pending_idx = 0
+        pending_len = len(pending_markers)
         for entry in entries:
             while (
-                pending_markers
-                and pending_markers[0].data["source_seq_start"] <= entry.seq
+                pending_idx < pending_len
+                and pending_markers[pending_idx].data["source_seq_start"] <= entry.seq
             ):
-                marker = pending_markers.pop(0)
+                marker = pending_markers[pending_idx]
+                pending_idx += 1
                 items.extend(
                     self._marker_items(
                         marker,
@@ -1312,15 +1330,11 @@ class ContextAssembler(ContextMarkerMixin):
                     )
                 )
                 emitted_marker_ids.add(marker.id)
-            if entry.type == "compaction":
-                continue
-            if entry.type in {"warning", "checkpoint", "fork"}:
-                continue
             if entry.type != "message":
                 continue
             raw_message = entry.data["message"]
             raw_metadata = raw_message.get("metadata", {})
-            covered = any(
+            covered = bool(compacted_ranges) and any(
                 start <= entry.seq <= end for start, end in compacted_ranges
             )
             if (

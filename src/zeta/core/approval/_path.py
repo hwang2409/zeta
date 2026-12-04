@@ -5,8 +5,11 @@ from __future__ import annotations
 import fnmatch
 import glob
 import os
+import re
 import stat
 from dataclasses import dataclass
+
+_GLOB_MAGIC_RE = re.compile(r"[*?[]")
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,12 +68,10 @@ def _resolve_existing_ancestor(candidate: str) -> str:
 def _canonical_path_pattern(pattern: str, cwd: str | None) -> str:
     """Resolve literal directory components, not a partial glob component."""
 
-    magic = min(
-        (pattern.find(character) for character in "*?[" if character in pattern),
-        default=len(pattern),
-    )
-    if magic == len(pattern):
+    match = _GLOB_MAGIC_RE.search(pattern)
+    if match is None:
         return glob.escape(_canonical_path(pattern, cwd))
+    magic = match.start()
     split = pattern.rfind(os.sep, 0, magic) + 1
     prefix, suffix = pattern[:split], pattern[split:]
     if ".." in suffix.split(os.sep) or "\0" in suffix:

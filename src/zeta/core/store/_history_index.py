@@ -114,6 +114,43 @@ class HistoryIndex:
         self._available = False
         self._status_projection: tuple[int, int, tuple[object, ...]] | None = None
         self._warm_active_ids: tuple[str, ...] | None = None
+        self._write_conn: sqlite3.Connection | None = None
+        self._write_conn_identity: tuple[int, int] | None = None
+        self._cached_seq_groups: tuple[int, int, int] | None = None
+
+    def _close_write_conn(self) -> None:
+        conn = self._write_conn
+        self._write_conn = None
+        self._write_conn_identity = None
+        self._cached_seq_groups = None
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    def _get_write_connection(self) -> sqlite3.Connection:
+        if self._write_conn is not None:
+            try:
+                st = os.stat(
+                    self._NAME, dir_fd=self._directory_fd, follow_symlinks=False
+                )
+            except OSError:
+                self._close_write_conn()
+            else:
+                if (st.st_dev, st.st_ino) == self._write_conn_identity:
+                    return self._write_conn
+                self._close_write_conn()
+        conn = self._connection(write=True)
+        try:
+            st = os.stat(self._NAME, dir_fd=self._directory_fd, follow_symlinks=False)
+        except OSError:
+            conn.close()
+            raise
+        self._write_conn = conn
+        self._write_conn_identity = (st.st_dev, st.st_ino)
+        self._cached_seq_groups = None
+        return conn
 
     @property
     def available(self) -> bool:
@@ -391,6 +428,7 @@ class HistoryIndex:
             raise HistoryIndexClosedError("history index is closed")
 
     def _remove_file(self) -> None:
+        self._close_write_conn()
         try:
             os.unlink(self._NAME, dir_fd=self._directory_fd)
         except FileNotFoundError:
@@ -427,7 +465,7 @@ class HistoryIndex:
                     data = (
                         entry["data"]
                         if isinstance(entry, Mapping)
-                        else json.loads(encoded)
+                        else getattr(entry, "data", None)
                     )
                     active = entry_id in active_ids
                     history_group = (
@@ -628,16 +666,23 @@ class HistoryIndex:
     ) -> None:
         if not entries:
             return
-        expected_seq = int(
-            connection.execute("SELECT COALESCE(MAX(seq),0) + 1 FROM entries").fetchone()[0]
-        )
+        if self._cached_seq_groups is not None and connection is self._write_conn:
+            expected_seq, history_groups, tui_groups = self._cached_seq_groups
+        else:
+            expected_seq = int(
+                connection.execute(
+                    "SELECT COALESCE(MAX(seq),0) + 1 FROM entries"
+                ).fetchone()[0]
+            )
+            stored = history_status.stored_facts(connection) or {}
+            history_groups = int(stored.get("history_groups", 0))
+            tui_groups = int(stored.get("tui_groups", 0))
         if expected_seq != self._row(entries[0])[0]:
             raise HistoryIndexUnavailableError("history index delta is not contiguous")
-        stored = history_status.stored_facts(connection) or {}
         projected, total, tui_total = self._project_entries(
             entries,
-            int(stored.get("history_groups", 0)),
-            int(stored.get("tui_groups", 0)),
+            history_groups,
+            tui_groups,
         )
         with connection:
             connection.executemany(
@@ -675,6 +720,13 @@ class HistoryIndex:
             self._status_projection = history_status.update(
                 connection, self._status_projection, entries
             )
+        if connection is self._write_conn:
+            last_seq = (
+                entries[-1]["seq"]
+                if isinstance(entries[-1], Mapping)
+                else entries[-1].seq
+            )
+            self._cached_seq_groups = (last_seq + 1, total, tui_total)
 
     def catch_up_validated(
         self, source_facts: object, validated_rows: Sequence[object]
@@ -783,18 +835,16 @@ class HistoryIndex:
             self._check_open()
             if self._observer:
                 raise HistoryIndexUnavailableError("observer index is read-only")
-            connection: sqlite3.Connection | None = None
             try:
-                connection = self._connection(write=True)
+                connection = self._get_write_connection()
                 self._append_entries(connection, facts, entries)
                 self._available = True
             except HistoryIndexError:
+                self._close_write_conn()
                 raise
             except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+                self._close_write_conn()
                 raise HistoryIndexUnavailableError("history index commit failed") from exc
-            finally:
-                if connection is not None:
-                    connection.close()
 
     def _page_bounds(
         self, request: Mapping[str, object], total: int
@@ -1148,6 +1198,7 @@ class HistoryIndex:
     def close(self) -> None:
         with self._lock:
             self._closed = True
+            self._close_write_conn()
 
 
 def _rebuild_history_index(store: ConversationStore) -> dict[str, object]:

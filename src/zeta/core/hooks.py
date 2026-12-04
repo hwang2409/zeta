@@ -45,6 +45,10 @@ _ANSI_ESCAPE_RE = re.compile(
     r"|\x9d[^\x07]*(?:\x07|\x1b\\))",
     re.DOTALL,
 )
+_CONTROL_CHAR_TABLE: dict[int, None] = {
+    code: None
+    for code in (*range(0x0A), *range(0x0B, 0x20), *range(0x7F, 0xA0))
+}
 
 
 class HookConfigError(ValueError):
@@ -174,6 +178,13 @@ class HookManager:
         self.notice_sink = notice_sink
         self._tasks: set[asyncio.Task[None]] = set()
         self._stop_emitted = False
+        by_event: dict[str, list[Hook]] = {}
+        for hook in hooks:
+            by_event.setdefault(hook.event, []).append(hook)
+        self._hooks_by_event: dict[str, tuple[Hook, ...]] = {
+            event: tuple(event_hooks) for event, event_hooks in by_event.items()
+        }
+        self._match_cache: dict[tuple[str, str | None], tuple[Hook, ...]] = {}
 
     @property
     def status_entries(self) -> tuple[str, ...]:
@@ -230,8 +241,27 @@ class HookManager:
             self._tasks.difference_update(tasks)
 
     def _matching(self, event: str, tool: object = None) -> tuple[Hook, ...]:
+        if not self.hooks:
+            return ()
         tool_name = tool if isinstance(tool, str) else None
-        return tuple(hook for hook in self.hooks if hook.matches(event, tool_name))
+        key = (event, tool_name)
+        cached = self._match_cache.get(key)
+        if cached is not None:
+            return cached
+        event_hooks = self._hooks_by_event.get(event)
+        if not event_hooks:
+            result: tuple[Hook, ...] = ()
+        elif tool_name is None:
+            result = event_hooks
+        else:
+            result = tuple(
+                hook
+                for hook in event_hooks
+                if not hook.tools or tool_name in hook.tools
+            )
+        if len(self._match_cache) < 256:
+            self._match_cache[key] = result
+        return result
 
     async def _run_nonblocking(
         self, hook: Hook, payload: Mapping[str, Any]
@@ -434,12 +464,9 @@ def _event_payload(event: Mapping[str, Any]) -> bytes:
 
 
 def _sanitize_text(text: str, *, truncated: bool = False) -> str:
-    text = _ANSI_ESCAPE_RE.sub("", text)
-    text = "".join(
-        char
-        for char in text
-        if char == "\n" or not (ord(char) < 0x20 or 0x7F <= ord(char) <= 0x9F)
-    )
+    if "\x1b" in text or "\x9b" in text or "\x9d" in text:
+        text = _ANSI_ESCAPE_RE.sub("", text)
+    text = text.translate(_CONTROL_CHAR_TABLE)
     if truncated or len(text) > HOOK_OUTPUT_LIMIT:
         return text[: HOOK_OUTPUT_LIMIT - len(HOOK_TRUNCATION_MARKER)] + HOOK_TRUNCATION_MARKER
     return text

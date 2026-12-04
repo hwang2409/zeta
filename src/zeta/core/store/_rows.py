@@ -238,7 +238,10 @@ def row_facts(entry: ConversationEntry) -> object | None:
 
 
 def decode_row_facts(raw: str | bytes) -> object:
-    stored = load_session_json(raw.encode() if isinstance(raw, str) else raw)
+    try:
+        stored = json.loads(raw)
+    except (ValueError, TypeError) as exc:
+        raise ConversationIntegrityError("warm row facts are malformed") from exc
     if isinstance(stored, list):
         return tuple(
             tuple(value) if isinstance(value, list) else value for value in stored
@@ -336,11 +339,18 @@ class ResidentRows:
         generation: int = 0,
         generation_reader: Callable[[], int] | None = None,
     ) -> None:
+        new_identity = None if identity is None else identity[:2]
+        unchanged = (
+            self._source_dir_fd == directory_fd
+            and self._source_identity == new_identity
+            and self._source_generation == generation
+        )
         self._source_dir_fd = directory_fd
-        self._source_identity = None if identity is None else identity[:2]
+        self._source_identity = new_identity
         self._source_generation = generation
         self._generation_reader = generation_reader
-        self._rebalance_resident()
+        if not unchanged:
+            self._rebalance_resident()
 
     def append(
         self,

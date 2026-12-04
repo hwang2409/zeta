@@ -638,7 +638,45 @@ class TranscriptVirtualMixin:
             offset = 0
         return self._clamp_virtual_start((index, offset), width)
 
+    def _get_render_console(self, output: StringIO, width: int) -> Console:
+        console = getattr(self, "_reusable_console", None)
+        if console is None:
+            console = Console(
+                file=output,
+                force_terminal=True,
+                color_system="truecolor",
+                no_color=False,
+                width=width,
+                theme=RICH_THEME,
+            )
+            self._reusable_console = console
+        else:
+            console.file = output
+            console._width = width
+        return console
+
     def _virtual_content(self, width: int, height: int) -> UIContent:
+        cache_key = (
+            width,
+            height,
+            self._revision,
+            self._follow_tail,
+            self._virtual_start,
+            self._pending_virtual_scroll,
+            self._search_active,
+            self._search_query,
+            self._search_index,
+            self._virtual_search_key,
+            len(self._virtual_search_occurrences),
+        )
+        cached_content = getattr(self, "_virtual_content_cache", None)
+        if (
+            self._lazy_viewport
+            and not self._virtual_start_needs_clamp
+            and cached_content is not None
+            and cached_content[0] == cache_key
+        ):
+            return cached_content[1]
         wanted = max(height, height * _VIRTUAL_MARGIN_SCREENS)
         geometry_changed = self._virtual_width != width or self._virtual_height != height
         content_may_have_shrunk = (
@@ -736,26 +774,43 @@ class TranscriptVirtualMixin:
         def get_line(line: int) -> list[tuple[str, str]]:
             return lines[line] if 0 <= line < len(lines) else []
 
-        return UIContent(
+        content = UIContent(
             get_line=get_line,
             line_count=len(lines),
             cursor_position=Point(x=0, y=0),
             show_cursor=False,
         )
+        self._virtual_content_cache = (
+            (
+                width,
+                height,
+                self._revision,
+                self._follow_tail,
+                self._virtual_start,
+                self._pending_virtual_scroll,
+                self._search_active,
+                self._search_query,
+                self._search_index,
+                self._virtual_search_key,
+                len(self._virtual_search_occurrences),
+            ),
+            content,
+        )
+        return content
 
     def _streaming_tail_lines(
         self, value: StreamingText, width: int, height: int
     ) -> tuple[int, list[list[tuple[str, str]]]]:
         output = StringIO()
-        console = Console(
-            file=output,
-            force_terminal=True,
-            color_system="truecolor",
-            no_color=False,
-            width=width,
-            theme=RICH_THEME,
-        )
+        console = self._get_render_console(output, width)
         base_offset, wrapped = value.tail_with_offset(console, width, height)
+        if not any(line.spans or "\x1b" in line.plain for line in wrapped):
+            pt_style = theme.prompt_toolkit_style(value.style)
+            lines = [
+                [(pt_style, text)] if (text := line.plain) else []
+                for line in wrapped
+            ]
+            return base_offset, lines or [[]]
         rendered = Text("", style=value.style)
         for index, line in enumerate(wrapped):
             if index:

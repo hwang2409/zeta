@@ -326,6 +326,13 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         self._rule_sources: dict[str, tuple[str | ApprovalRule, ...]] = {}
         self._notices: list[str] = []
         self._session_allow: frozenset[ApprovalRule] = frozenset()
+        self._always_allow: frozenset[ApprovalRule] = frozenset()
+        self._always_deny: frozenset[ApprovalRule] = frozenset()
+        self._always_ask: frozenset[ApprovalRule] = frozenset()
+        self._effective_always_allow: frozenset[ApprovalRule] = frozenset()
+        self._allow_by_tool: dict[str, tuple[ApprovalRule, ...]] = {}
+        self._deny_by_tool: dict[str, tuple[ApprovalRule, ...]] = {}
+        self._ask_by_tool: dict[str, tuple[ApprovalRule, ...]] = {}
         self.always_allow = always_allow
         self.always_deny = always_deny
         self.always_ask = always_ask
@@ -427,6 +434,29 @@ class ApprovalPolicy(ApprovalAbortPolicy):
 
         self._capability_resolver = resolver
 
+    @staticmethod
+    def _index_rules(
+        rules: frozenset[ApprovalRule],
+    ) -> dict[str, tuple[ApprovalRule, ...]]:
+        grouped: dict[str, list[ApprovalRule]] = {}
+        for rule in rules:
+            grouped.setdefault(rule.tool, []).append(rule)
+        return {
+            tool: tuple(
+                sorted(tool_rules, key=lambda candidate: candidate.pattern is not None)
+            )
+            for tool, tool_rules in grouped.items()
+        }
+
+    def _rebuild_allow_index(self) -> None:
+        effective = (
+            self._always_allow | self._session_allow
+            if self._session_allow
+            else self._always_allow
+        )
+        self._effective_always_allow = effective
+        self._allow_by_tool = self._index_rules(effective)
+
     def remember_allow(self, request: ApprovalRequest) -> ApprovalRule:
         """Remember and return a tool/action grant for this running session."""
 
@@ -434,6 +464,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         if self._rule_resolver is not None:
             rule = self._rule_resolver(rule)
         self._session_allow = self._session_allow | {rule}
+        self._rebuild_allow_index()
         return rule
 
     @property
@@ -448,6 +479,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         if rule not in self._session_allow:
             return False
         self._session_allow = self._session_allow - {rule}
+        self._rebuild_allow_index()
         return True
 
     def clear_session_allow(self) -> frozenset[ApprovalRule]:
@@ -455,6 +487,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
 
         removed = self._session_allow
         self._session_allow = frozenset()
+        self._rebuild_allow_index()
         return removed
 
     # The three rule sets accept rule text or parsed rules and always hold
@@ -468,6 +501,12 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         resolved = self._resolve_rules(source)
         self._rule_sources[tier] = source
         setattr(self, f"_{tier}", resolved)
+        if tier == "always_allow":
+            self._rebuild_allow_index()
+        elif tier == "always_deny":
+            self._deny_by_tool = self._index_rules(resolved)
+        elif tier == "always_ask":
+            self._ask_by_tool = self._index_rules(resolved)
 
     def _resolve_rules(
         self, source: Iterable[str | ApprovalRule]
@@ -509,10 +548,16 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                     notice = f"approval · dropped rule {item!r}: {exc}"
                     if notice not in self._notices:
                         self._notices.append(notice)
-            setattr(self, f"_{tier}", frozenset(resolved))
+            resolved_set = frozenset(resolved)
+            setattr(self, f"_{tier}", resolved_set)
+            if tier == "always_deny":
+                self._deny_by_tool = self._index_rules(resolved_set)
+            elif tier == "always_ask":
+                self._ask_by_tool = self._index_rules(resolved_set)
         self._session_allow = frozenset(
             [await resolver(rule) for rule in self._session_allow]
         )
+        self._rebuild_allow_index()
 
     def bind_rule_resolver(
         self, resolver: Callable[[str | ApprovalRule], ApprovalRule]
@@ -523,19 +568,20 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         for tier in ("always_deny", "always_ask", "always_allow"):
             self._set_rules(tier, self._rule_sources.get(tier, ()))
         self._session_allow = self._resolve_rules(self._session_allow)
+        self._rebuild_allow_index()
 
     @property
     def always_allow(self) -> frozenset[ApprovalRule]:
         """Effective allow rules from configuration and session grants."""
 
-        return self._always_allow | self._session_allow
+        return self._effective_always_allow
 
     @always_allow.setter
     def always_allow(self, rules: Iterable[str | ApprovalRule]) -> None:
         """Replace the complete allow set, discarding previous session grants."""
 
-        self._set_rules("always_allow", rules)
         self._session_allow = frozenset()
+        self._set_rules("always_allow", rules)
 
     @property
     def always_deny(self) -> frozenset[ApprovalRule]:
@@ -571,11 +617,11 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 capability, rule_cwd=cwd, target_cwd=cwd, preserve_raw_restrictions=True
             )
             return decision
-        if self._matches(self._always_deny, capability, unreadable=True):
+        if self._matches(self._deny_by_tool.get(capability.tool, ()), capability, unreadable=True):
             return ApprovalDecision.DENY
-        if self._matches(self._always_ask, capability, unreadable=True):
+        if self._matches(self._ask_by_tool.get(capability.tool, ()), capability, unreadable=True):
             return ApprovalDecision.ASK
-        if self._matches(self.always_allow, capability, unreadable=False):
+        if self._matches(self._allow_by_tool.get(capability.tool, ()), capability, unreadable=False):
             return ApprovalDecision.ALLOW
         return self.default
 
@@ -672,15 +718,28 @@ class ApprovalPolicy(ApprovalAbortPolicy):
     ) -> tuple[ApprovalDecision, bool]:
         """Decide once for both callers; report whether the allow needs cwd binding."""
 
-        deny, ask, allow = (
-            {
-                rule.pattern
-                for rule in rules
-                if rule.tool == capability.tool
-                and (rule.action is None or rule.action == capability.action)
-            }
-            for rules in (self._always_deny, self._always_ask, self.always_allow)
-        )
+        tool = capability.tool
+        action = capability.action
+        deny_rules = self._deny_by_tool.get(tool, ())
+        ask_rules = self._ask_by_tool.get(tool, ())
+        allow_rules = self._allow_by_tool.get(tool, ())
+        if not (deny_rules or ask_rules or allow_rules):
+            return self.default, False
+        deny = {
+            rule.pattern
+            for rule in deny_rules
+            if rule.action is None or rule.action == action
+        }
+        ask = {
+            rule.pattern
+            for rule in ask_rules
+            if rule.action is None or rule.action == action
+        }
+        allow = {
+            rule.pattern
+            for rule in allow_rules
+            if rule.action is None or rule.action == action
+        }
         if not (deny or ask or allow):
             return self.default, False
         value = capability.subject_value  # Legacy cmd alone has no canonical approval subject.
@@ -726,11 +785,14 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             target = _canonical_path(value, target_cwd) if isinstance(value, str) else None
         except (OSError, ValueError, RecursionError):
             target = None
+        tool = capability.tool
         for rules, decision in (
-            (self._always_deny, ApprovalDecision.DENY),
-            (self._always_ask, ApprovalDecision.ASK),
-            (self.always_allow, ApprovalDecision.ALLOW),
+            (self._deny_by_tool.get(tool, ()), ApprovalDecision.DENY),
+            (self._ask_by_tool.get(tool, ()), ApprovalDecision.ASK),
+            (self._allow_by_tool.get(tool, ()), ApprovalDecision.ALLOW),
         ):
+            if not rules:
+                continue
             result = self._match_path_tier(
                 rules,
                 capability,
@@ -745,7 +807,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
 
     @staticmethod
     def _match_path_tier(
-        rules: frozenset[ApprovalRule],
+        rules: frozenset[ApprovalRule] | tuple[ApprovalRule, ...],
         capability: ApprovalCapability,
         decision: ApprovalDecision,
         *,
@@ -755,7 +817,12 @@ class ApprovalPolicy(ApprovalAbortPolicy):
     ) -> tuple[ApprovalDecision, bool] | None:
         restrictive = decision is not ApprovalDecision.ALLOW
         unsafe = False
-        for rule in sorted(rules, key=lambda candidate: candidate.pattern is not None):
+        ordered = (
+            rules
+            if isinstance(rules, tuple)
+            else sorted(rules, key=lambda candidate: candidate.pattern is not None)
+        )
+        for rule in ordered:
             if rule.tool != capability.tool or (
                 rule.action is not None and rule.action != capability.action
             ):
@@ -771,7 +838,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
 
     @staticmethod
     def _matches(
-        rules: frozenset[ApprovalRule],
+        rules: frozenset[ApprovalRule] | tuple[ApprovalRule, ...],
         capability: ApprovalCapability,
         *,
         unreadable: bool,

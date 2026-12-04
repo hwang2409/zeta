@@ -16,6 +16,7 @@ from .blocking_io import mcp_blocking_io
 
 _SPILL_WRITE_SIZE = 64 * 1024
 _MEBIBYTE = 1024 * 1024
+_INLINE_JSON_PARSE_LIMIT = 16 * 1024
 
 
 def _format_wire_limit(size: int) -> str:
@@ -53,6 +54,18 @@ class MCPTransientQuotaError(RuntimeError):
 
 class MCPCallEnvelope:
     """Charge and retain one decoded response, keeping blocking work off-loop."""
+
+    __slots__ = (
+        "_handle",
+        "_join_spill",
+        "_parts",
+        "_reserved",
+        "_spill_buffer",
+        "_temporary",
+        "limits",
+        "spill_store",
+        "total",
+    )
 
     def __init__(
         self, limits: MCPCallLimits, spill_store: SpillStore, *, join_spill: bool = False
@@ -138,7 +151,10 @@ class MCPCallEnvelope:
         The caller still owns close(), so it can publish the value before disposal.
         """
         if self._handle is None:
-            return await run_blocking(partial(json.loads, b"".join(self._parts)))
+            payload = self._parts[0] if len(self._parts) == 1 else b"".join(self._parts)
+            if run_blocking is asyncio.to_thread and len(payload) <= _INLINE_JSON_PARSE_LIMIT:
+                return json.loads(payload)
+            return await run_blocking(partial(json.loads, payload))
         handle = self._handle
         tail = bytes(self._spill_buffer)
         self._spill_buffer.clear()

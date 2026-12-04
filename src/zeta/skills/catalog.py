@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from html import escape
@@ -62,21 +63,40 @@ class SkillCatalog:
         ]
         if not entries:
             return "\n".join(prefix + ["- none"] + suffix)
-        selected = entries[:]
-        while True:
-            omitted = len(entries) - len(selected)
-            lines = prefix + selected
-            if omitted:
-                lines.append(f"- ...{omitted} more skills omitted")
-            lines.extend(suffix)
-            rendered = "\n".join(lines)
-            if len(rendered.encode("utf-8")) <= SKILL_INDEX_BYTE_LIMIT:
-                return rendered
-            if not selected:
-                return "\n".join(
-                    prefix + [f"- ...{len(entries)} more skills omitted"] + suffix
-                )
-            selected.pop()
+
+        entry_bytes = [len(entry.encode("utf-8")) for entry in entries]
+        base_bytes = (
+            len("\n".join(prefix).encode("utf-8"))
+            + 1
+            + len("\n".join(suffix).encode("utf-8"))
+        )
+        total_all = base_bytes + sum(entry_bytes) + len(entries)
+        if total_all <= SKILL_INDEX_BYTE_LIMIT:
+            return "\n".join(prefix + entries + suffix)
+
+        total_entries = len(entries)
+        # Accumulate entries while reserving space for the omission footer.
+        used = base_bytes
+        count = 0
+        for size in entry_bytes:
+            next_used = used + size + 1
+            omitted = total_entries - (count + 1)
+            footer_bytes = (
+                len(f"- ...{omitted} more skills omitted".encode()) + 1
+                if omitted
+                else 0
+            )
+            if next_used + footer_bytes > SKILL_INDEX_BYTE_LIMIT:
+                break
+            used = next_used
+            count += 1
+
+        omitted = total_entries - count
+        lines = prefix + entries[:count]
+        if omitted:
+            lines.append(f"- ...{omitted} more skills omitted")
+        lines.extend(suffix)
+        return "\n".join(lines)
 
     def find(self, name: str) -> SkillMeta:
         for skill in self.skills:
@@ -184,12 +204,14 @@ def skill_roots_signature(
     )
     signature: list[tuple[str, tuple[int, int, int, int] | None]] = []
     for root in roots:
+        root_str = str(root)
         try:
-            entries = sorted(root.iterdir(), key=lambda path: path.name)
+            with os.scandir(root) as scanner:
+                entries = sorted(scanner, key=lambda entry: entry.name)
             root_stat = root.stat()
             signature.append(
                 (
-                    str(root),
+                    root_str,
                     (
                         root_stat.st_mtime_ns,
                         root_stat.st_size,
@@ -199,18 +221,28 @@ def skill_roots_signature(
                 )
             )
         except OSError:
-            signature.append((str(root), None))
+            signature.append((root_str, None))
             continue
         for entry in entries:
-            document = entry / "SKILL.md" if entry.is_dir() else entry
-            if not (entry.is_dir() or entry.suffix.casefold() == ".md"):
-                continue
-            try:
-                stat = document.stat()
-                value = (stat.st_mtime_ns, stat.st_size, stat.st_ino, stat.st_mode)
-            except OSError:
-                value = None
-            signature.append((str(document), value))
+            is_dir = entry.is_dir()
+            if is_dir:
+                doc_path = os.path.join(entry.path, "SKILL.md")
+                try:
+                    stat = os.stat(doc_path)
+                    value = (stat.st_mtime_ns, stat.st_size, stat.st_ino, stat.st_mode)
+                except OSError:
+                    value = None
+                signature.append((doc_path, value))
+            else:
+                name = entry.name
+                if len(name) < 3 or name[-3:].casefold() != ".md":
+                    continue
+                try:
+                    stat = entry.stat()
+                    value = (stat.st_mtime_ns, stat.st_size, stat.st_ino, stat.st_mode)
+                except OSError:
+                    value = None
+                signature.append((entry.path, value))
     return tuple(signature)
 
 

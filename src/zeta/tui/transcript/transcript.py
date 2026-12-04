@@ -30,7 +30,7 @@ from .. import theme
 from ..agent_card import AgentCard
 from ..cards.agent_sync import refresh_agent_cards
 from ..render import render_tool_progress
-from ..theme import RICH_THEME
+from ..theme import RICH_THEME  # noqa: F401
 from ..user import mark_band, mark_bands
 from .streaming_text import StreamingText
 from .transcript_finder import TranscriptFinderMixin
@@ -267,6 +267,8 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         self._virtual_search_cursor = 0
         self._virtual_search_complete = True
         self._virtual_search_scheduled = False
+        self._virtual_content_cache: tuple[tuple[object, ...], UIContent] | None = None
+        self._reusable_console: Console | None = None
         # Fuzzy message finder overlay. Built once when opened; the saved view
         # restores the pre-open scroll when the overlay is cancelled.
         self._finder: MessageFinder | None = None
@@ -298,6 +300,7 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         self._locations_cache.clear()
         self._search_cache.clear()
         self._highlight_cache = None
+        self._virtual_content_cache = None
 
     def _append_unit(self, value: RenderableType | _ToolUnit | None) -> _TranscriptUnit:
         history_identity = None
@@ -427,6 +430,7 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         self._user_unit_set.clear()
         self._search_cache.clear()
         self._highlight_cache = None
+        self._virtual_content_cache = None
         self._scroll_offset = 0
         self._follow_tail = True
         self.end_history_entry()
@@ -769,6 +773,7 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         self._parsed_cache.clear()
         self._search_cache.clear()
         self._highlight_cache = None
+        self._virtual_content_cache = None
 
     def begin_search(self) -> None:
         self._transition_search(active=True, query="", anchor_key=None)
@@ -1009,14 +1014,7 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         if cached is not None and cached[0] == width and cached[1] == revision:
             return cached[2]
         output = StringIO()
-        console = Console(
-            file=output,
-            force_terminal=True,
-            color_system="truecolor",
-            no_color=False,
-            width=max(1, width),
-            theme=RICH_THEME,
-        )
+        console = self._get_render_console(output, max(1, width))
         if isinstance(value, _ToolUnit):
             renderable = (
                 value.search_renderable if self._search_active else value.renderable
@@ -1197,6 +1195,7 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
             self._unit_locations_cache.clear()
             self._locations_cache.clear()
             self._locations_revision = -1
+            self._virtual_content_cache = None
         width = max(1, width)
         height = max(1, height or 1)
         self._content_width = max(1, width)

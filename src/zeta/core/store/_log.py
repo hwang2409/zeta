@@ -160,6 +160,8 @@ class _FullLoadValidator:
         )
         self._warm_approvals = _ApprovalValidationOverlay()
         self._warm_semantic_error: tuple[_PhysicalRow, ConversationIntegrityError] | None = None
+        self._linear_ok: bool = active_branch_ids is None
+        self._linear_tail_id: str | None = None
 
     def _error(
         self,
@@ -272,6 +274,20 @@ class _FullLoadValidator:
                 )
             except ConversationIntegrityError as exc:
                 self._warm_semantic_error = (row, exc)
+        elif self._linear_ok:
+            if entry.parent_id == self._linear_tail_id:
+                self._linear_tail_id = entry.id
+                if self._warm_semantic_error is None:
+                    try:
+                        self.state._apply_to_working_fold(
+                            entry,
+                            self._warm_approvals,
+                            validated_payload if isinstance(validated_payload, Message) else None,
+                        )
+                    except ConversationIntegrityError as exc:
+                        self._warm_semantic_error = (row, exc)
+            else:
+                self._linear_ok = False
         self.state._resident_rows.append_loaded(
             entry, offset=row.byte_offset, length=row.length
         )
@@ -342,6 +358,16 @@ class _FullLoadValidator:
         while current is not None:
             branch.append(current)
             current = self.by_id.get(current.parent_id) if current.parent_id else None
+        if self._linear_ok and head.id == self._linear_tail_id:
+            if self._warm_semantic_error is not None:
+                row, error = self._warm_semantic_error
+                raise self._error(
+                    row,
+                    kind="broken_links",
+                    reason_code=self._semantic_reason(error),
+                ) from error
+            self.state._entry_ids = entry_ids
+            return
         selected_ids = tuple(ref.id for ref in reversed(branch))
         if self._warm_branch_ids == selected_ids:
             if self._warm_semantic_error is not None:
@@ -1247,7 +1273,7 @@ class ConversationLogMixin:
             open_session_file(
                 self.directory_fd,
                 "conversation.jsonl",
-                os.O_WRONLY | os.O_APPEND | os.O_CREAT,
+                os.O_RDWR | os.O_APPEND | os.O_CREAT,
             ),
             "ab",
         ) as handle:
@@ -1258,7 +1284,8 @@ class ConversationLogMixin:
             handle.flush()
             os.fsync(handle.fileno())
             after = os.fstat(handle.fileno())
-            self._set_log_stat(after)
+            fingerprint = self._prefix_fingerprint(handle.fileno(), after.st_size)
+            self._set_log_stat(after, fingerprint=fingerprint)
             if before is not None:
                 self._record_persisted_append(
                     PersistedAppend(
