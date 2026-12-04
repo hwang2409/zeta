@@ -40,6 +40,9 @@ Offload = Callable[[Callable[[], object]], Awaitable[object]]
 logger = logging.getLogger(__name__)
 
 APPROVAL_SETTLEMENT_CLOSE_TIMEOUT = FRAME_CANCEL_GRACE
+_DISCONNECT_DISPOSITIONS = frozenset({"abort", "grace", "reclaiming"})
+_PENDING_DISPOSITIONS = frozenset({"active", "grace", "reclaiming"})
+_ACTIVE_APPROVAL_PHASES = frozenset({"starting", "pending", "settling"})
 
 
 def _abort_reason(disposition: str) -> str:
@@ -50,7 +53,7 @@ def _abort_reason(disposition: str) -> str:
     """
     if disposition in APPROVAL_RESOLUTION_REASONS:
         return disposition
-    if disposition in {"abort", "grace", "reclaiming"}:
+    if disposition in _DISCONNECT_DISPOSITIONS:
         return "controller_disconnected"
     return "turn_canceled"
 
@@ -294,11 +297,7 @@ class ApprovalLifecycle:
         return self._change(record, phase="settling", disposition=disposition)
 
     def _mark_pending(self, record: ApprovalRecord) -> ApprovalRecord:
-        if record.phase != "starting" or record.disposition not in {
-            "active",
-            "grace",
-            "reclaiming",
-        }:
+        if record.phase != "starting" or record.disposition not in _PENDING_DISPOSITIONS:
             raise ValueError(f"cannot mark approval {record.phase} as pending")
         return self._change(record, phase="pending")
 
@@ -535,7 +534,7 @@ class ApprovalLifecycle:
 
     def has_pending_approvals(self) -> bool:
         return any(
-            record.phase in {"starting", "pending", "settling"}
+            record.phase in _ACTIVE_APPROVAL_PHASES
             for record in self._state.records.values()
         )
 

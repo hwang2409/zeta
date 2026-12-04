@@ -11,7 +11,6 @@ from prompt_toolkit.completion import CompleteEvent, Completer, Completion
 from prompt_toolkit.document import Document
 
 from ..core.commands.path_completion import complete_paths
-from ..skills.invocation import dollar_completion_prefix
 from .models import match_models
 
 if TYPE_CHECKING:
@@ -90,6 +89,8 @@ class DollarSkillCompleter(Completer):
         before_cursor = document.text_before_cursor
         if "$" not in before_cursor:
             return
+        from ..skills.invocation import dollar_completion_prefix
+
         prefix = dollar_completion_prefix(before_cursor)
         if prefix is None:
             return

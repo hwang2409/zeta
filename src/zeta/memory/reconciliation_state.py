@@ -19,6 +19,8 @@ from pathlib import Path
 from typing import Any
 
 from ..core.fsio import write_all
+from ..protocol._fast_json import dumps_bytes as _fast_json_dumps_bytes
+from ..protocol._fast_json import loads as _fast_json_loads
 from ..providers.stream_diagnostics import write_stream_diagnostic
 from ..storage_format import PatchRecords, SetValue, WriterLease
 
@@ -29,7 +31,7 @@ _MAX_RECEIPT_ARCHIVE_BYTES = 4 * 1024 * 1024
 
 def _reconciliation_record_id(name: str, item: dict[str, Any]) -> str:
     if name == "completed_ranges":
-        return json.dumps((item["seq_start"], item["seq_end"]), separators=(",", ":"))
+        return f"[{item['seq_start']},{item['seq_end']}]"
     return str(item["key"])
 
 
@@ -740,7 +742,7 @@ class ReconciliationState:
         offset = 0
         for line in payload.splitlines(keepends=True):
             try:
-                value = json.loads(line)
+                value = _fast_json_loads(line)
             except (json.JSONDecodeError, UnicodeDecodeError) as exc:
                 return Broken(
                     path,
@@ -782,7 +784,7 @@ class ReconciliationState:
         self._require_writable()
         self.receipts_path.parent.mkdir(parents=True, exist_ok=True)
         payload = b"".join(
-            json.dumps(item, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+            _fast_json_dumps_bytes(item, sort_keys=True) + b"\n"
             for item in records
         )
         archive_existed = self.receipts_path.exists()
@@ -815,20 +817,22 @@ class ReconciliationState:
     def _write_receipt_archive(self, records: tuple[Mapping[str, Any], ...]) -> None:
         self._require_writable()
         deduplicated = {str(item["key"]): dict(item) for item in records}
-        lines = [
-            json.dumps(item, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+        encoded_items = [
+            (_fast_json_dumps_bytes(item, sort_keys=True) + b"\n", item)
             for item in deduplicated.values()
         ]
         total = 0
-        retained: list[bytes] = []
-        for line in reversed(lines):
-            if retained and total + len(line) > _MAX_RECEIPT_ARCHIVE_BYTES:
+        retained_lines: list[bytes] = []
+        retained_items: list[dict[str, Any]] = []
+        for line, item in reversed(encoded_items):
+            if retained_lines and total + len(line) > _MAX_RECEIPT_ARCHIVE_BYTES:
                 break
             if len(line) > _MAX_RECEIPT_ARCHIVE_BYTES:
                 continue
-            retained.append(line)
+            retained_lines.append(line)
+            retained_items.append(item)
             total += len(line)
-        payload = b"".join(reversed(retained))
+        payload = b"".join(reversed(retained_lines))
         if not payload:
             try:
                 self.receipts_path.unlink()
@@ -861,9 +865,7 @@ class ReconciliationState:
                 os.unlink(temporary)
             except FileNotFoundError:
                 pass
-        self._archived_receipts = tuple(
-            json.loads(line) for line in reversed(retained)
-        )
+        self._archived_receipts = tuple(reversed(retained_items))
 
     def _publish(self, reason: str) -> None:
         self._require_writable()
@@ -988,7 +990,7 @@ class ReconciliationState:
         if payload is None:
             return Missing()
         try:
-            value = json.loads(payload)
+            value = _fast_json_loads(payload)
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             return Broken(
                 path,

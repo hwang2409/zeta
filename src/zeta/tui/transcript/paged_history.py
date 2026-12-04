@@ -10,9 +10,13 @@ from dataclasses import dataclass
 from itertools import pairwise
 from typing import Any, Literal, Protocol
 
-from ...core.store._history_index import StaleHistorySnapshot
-
 logger = logging.getLogger(__name__)
+
+
+def _stale_history_snapshot_type() -> type[Exception]:
+    from ...core.store._history_index import StaleHistorySnapshot
+
+    return StaleHistorySnapshot
 
 
 @dataclass(frozen=True, slots=True)
@@ -316,7 +320,7 @@ class PagedTranscriptHistory:
                     page = await task
                 finally:
                     self._loads.pop(key, None)
-            except StaleHistorySnapshot:
+            except _stale_history_snapshot_type():
                 if generation != self.generation or source is not self.source:
                     return TUIHistoryPage(())
                 anchor = self._anchor

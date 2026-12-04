@@ -11,10 +11,6 @@ from typing import Any
 
 from prompt_toolkit.document import Document
 
-from ..core.agent_progress import live_agent_lifecycle, overlay_agent_progress
-from ..core.checkpoints import ConversationIntegrityError, load_session_json
-from ..core.session_files import SessionError, open_session_file, session_directory
-from ..protocol.types import is_passive_harness_message
 from . import theme
 
 
@@ -112,6 +108,8 @@ def agent_navigation_style_rules() -> dict[str, str]:
 
 
 def _read_json(path: Path) -> dict[str, Any]:
+    from ..core.checkpoints import ConversationIntegrityError, load_session_json
+
     try:
         value = load_session_json(path)
     except (ConversationIntegrityError, OSError):
@@ -120,6 +118,8 @@ def _read_json(path: Path) -> dict[str, Any]:
 
 
 def _agent_metadata(path: Path, fallback: dict[str, Any] | None = None) -> dict[str, Any]:
+    from ..core.agent_progress import live_agent_lifecycle, overlay_agent_progress
+
     live = live_agent_lifecycle(path / "agent_lifecycle.json")
     return overlay_agent_progress(_durable_agent_metadata(path, fallback), live)
 
@@ -274,6 +274,8 @@ def _oversized_message(raw_tail: bytes) -> dict[str, Any] | None:
         backslashes = 0
     if closing_quote is None:
         return None
+    from ..core.checkpoints import ConversationIntegrityError, load_session_json
+
     encoded_tail = raw_tail[:closing_quote]
     for offset in range(min(8, len(encoded_tail))):
         try:
@@ -436,6 +438,10 @@ def _read_bounded_messages(
             messages.popleft()
             retained_lines -= dropped
             overflow_count += dropped
+
+    from ..core.checkpoints import ConversationIntegrityError, load_session_json
+    from ..core.session_files import SessionError, open_session_file, session_directory
+    from ..protocol.types import is_passive_harness_message
 
     try:
         with session_directory(path.parent, path.name) as (_, directory_fd), os.fdopen(

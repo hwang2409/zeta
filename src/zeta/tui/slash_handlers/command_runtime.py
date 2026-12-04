@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from ...core.abort import AbortSignal
-from ...core.commands.custom_commands import CustomCommand
 from ...protocol.types import StreamEvent, StreamEventType, ToolCall, ToolResult
-from ...submission.model import Submission
+
+if TYPE_CHECKING:
+    from ...core.commands.custom_commands import CustomCommand
+    from ...submission.model import Submission
 
 # Default timeout for ad-hoc ``!cmd`` passthrough commands from the composer.
 PASSTHROUGH_TIMEOUT = 30.0

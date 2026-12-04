@@ -31,6 +31,8 @@ from .project_errors import (
     require_memory_digest,
 )
 from .project_schema import MAX_MEMORY_FILE_SIZE
+from .protocol._fast_json import dumps_bytes as _fast_json_dumps_bytes
+from .protocol._fast_json import loads as _fast_json_loads
 from .storage_format import reject_unknown_keys
 
 MAX_RETAINED_VERSIONS = 128
@@ -292,7 +294,7 @@ class ProjectMemoryHistoryMixin(EntryMemoryHistoryMixin):
             if not stat.S_ISREG(info.st_mode) or info.st_size > 1024 * 1024:
                 raise ProjectRegistryError("project memory metadata is unsafe")
             payload = os.read(fd, info.st_size + 1)
-            value = json.loads(payload)
+            value = _fast_json_loads(payload)
         except (OSError, json.JSONDecodeError) as exc:
             raise ProjectRegistryError("project memory metadata is malformed") from exc
         finally:
@@ -845,7 +847,7 @@ class ProjectMemoryHistoryMixin(EntryMemoryHistoryMixin):
         ):
             raise ProjectRegistryError("invalid memory export")
         try:
-            history_payload = json.dumps(exported.versions, sort_keys=True).encode()
+            history_payload = _fast_json_dumps_bytes(exported.versions, sort_keys=True)
         except (TypeError, ValueError) as exc:
             raise ProjectRegistryError("invalid memory export") from exc
         if len(history_payload) > 512 * 1024 or any(

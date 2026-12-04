@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import os
 from pathlib import Path
@@ -11,6 +10,7 @@ from pathlib import Path
 from ....agent.presets import AgentPreset
 from ....memory.safety import REDACTED_SECRET, redact_secrets
 from ....project_schema import MAX_MEMORY_FILE_SIZE
+from ....protocol import _fast_json as fast_json
 from ....read_page import TooLarge, offset_page
 from ....skills import agent_catalog, catalog
 from ....skills.discovery import is_slash_safe_name
@@ -22,7 +22,7 @@ _BODY_BYTES = MAX_MEMORY_FILE_SIZE  # same 128 KiB cap as project memory text
 
 
 def _digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return hashlib.sha256(fast_json.dumps_bytes(value, sort_keys=True)).hexdigest()
 
 
 def _items(home, project, scope, *, profiles, capture=None):

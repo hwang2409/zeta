@@ -9,7 +9,11 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
-from ...core.store._rows import MessageFacts
+
+def _message_facts_type() -> type[Any]:
+    from ...core.store._rows import MessageFacts
+
+    return MessageFacts
 from ...protocol.types import (
     FAILED_TURN_MARKER,
     MESSAGE_ORIGIN_METADATA,
@@ -229,7 +233,7 @@ class RootTUIHistorySource:
         return [
             ref for ref in self._store.branch_refs()
             if ref.type == "message"
-            and isinstance(ref.facts, MessageFacts)
+            and isinstance(ref.facts, _message_facts_type())
             and ref.facts.is_user
         ]
 
@@ -328,7 +332,7 @@ class RootTUIHistorySource:
                     ref.id
                     for ref in scan
                     if ref.type == "message"
-                    and isinstance(ref.facts, MessageFacts)
+                    and isinstance(ref.facts, _message_facts_type())
                     and ref.facts.is_user_forkpoint
                 ),
                 None,

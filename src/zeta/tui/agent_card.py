@@ -21,14 +21,9 @@ from prompt_toolkit.mouse_events import MouseEvent, MouseEventType
 from rich.console import Console
 from rich.text import Text
 
-from ..agent.child_stream import live_child_text
-from ..core.agent_progress import live_agent_lifecycle, overlay_agent_progress
-from ..core.checkpoints import ConversationIntegrityError
-from ..core.session_files import SessionError
-from ..protocol.types import Message, ToolCall
-
 if TYPE_CHECKING:
     from ..core.store import ConversationStore
+    from ..protocol.types import Message, ToolCall
 from . import theme
 from .agent_view_state import (
     _TERMINAL_AGENT_STATES,
@@ -66,7 +61,6 @@ from .cards.agent_sync import (
     candidate_paths,
     registered_child_markers,
 )
-from .cards.base import strip_terminal_controls
 from .cards.shared import (
     MAX_CARD_COLUMNS,
     MAX_CARD_LINES,
@@ -78,7 +72,6 @@ from .cards.shared import (
 from .cards.shared import (
     scan_tool_output as _scan_tool_output,
 )
-from .checkpoints import render_replayed_message
 from .todo import TodoSnapshot
 from .user import displayed_user_text, user_message
 
@@ -661,19 +654,22 @@ class AgentTranscriptControl(UIControl):
             if prepared_source not in {None, self._root_source, self._source}:
                 await prepared_source.close()
             raise
-        except (ConversationIntegrityError, OSError, SessionError, ValueError):
+        except Exception as exc:
+            from ..core.checkpoints import ConversationIntegrityError
+            from ..core.session_files import SessionError
+
+            if not isinstance(exc, (ConversationIntegrityError, OSError, SessionError, ValueError)):
+                if self._rollback_path is not None:
+                    self._rollback_path(generation)
+                if prepared_source not in {None, self._root_source, self._source}:
+                    await prepared_source.close()
+                raise
             if self._rollback_path is not None:
                 self._rollback_path(generation)
             if prepared_source not in {None, self._root_source, self._source}:
                 await prepared_source.close()
             if self._invalidate is not None:
                 self._invalidate()
-        except Exception:
-            if self._rollback_path is not None:
-                self._rollback_path(generation)
-            if prepared_source not in {None, self._root_source, self._source}:
-                await prepared_source.close()
-            raise
         finally:
             if generation == self._activation_generation and path == self._pending_path:
                 self._pending_path = None
@@ -711,6 +707,8 @@ class AgentTranscriptControl(UIControl):
         self._live_unit = None
         provider = self._source.replay_provider if self._source is not None else None
         for page in pages:
+            from .checkpoints import render_replayed_message
+
             for unit in page.units:
                 entry = unit.value
                 if getattr(entry, "type", None) != "message" or entry.message is None:
@@ -737,16 +735,18 @@ class AgentTranscriptControl(UIControl):
     def render_live_text(self) -> None:
         """Update the transient tail without rebuilding the durable pages."""
         path = self._path
-        text = (
-            live_child_text(path)
-            if path is not None and path != self._root_path
-            and not self._history_pager.can_load_newer
-            else ""
-        )
+        if path is not None and path != self._root_path and not self._history_pager.can_load_newer:
+            from ..agent.child_stream import live_child_text
+
+            text = live_child_text(path)
+        else:
+            text = ""
         if text == self._live_text:
             return
         self._live_text = text
         if text:
+            from .cards.base import strip_terminal_controls
+
             rendered = Text(strip_terminal_controls(text), style=theme.BODY)
             if self._live_unit is None:
                 self._live_unit = self.transcript.append(rendered)
@@ -1214,6 +1214,8 @@ class AgentNavigation:
         if cached is None or cached[0] != key:
             cached = (key, _durable_agent_metadata(path, fallback))
             self._metadata_cache[path] = cached
+        from ..core.agent_progress import live_agent_lifecycle, overlay_agent_progress
+
         return overlay_agent_progress(cached[1], live_agent_lifecycle(lifecycle_path))
 
     def _root_entry(self) -> AgentEntry:

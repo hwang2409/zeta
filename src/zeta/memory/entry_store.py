@@ -6,7 +6,6 @@ complete snapshots, and applies grouped operations without storage side effects.
 
 from __future__ import annotations
 
-import dataclasses
 import datetime as dt
 import hashlib
 import json
@@ -20,6 +19,8 @@ from typing import Any, Literal
 from zeta.memory.safety import contains_secret
 from zeta.project_errors import MemorySecretError, ProjectRegistryError
 from zeta.project_schema import KIND_KEY_PATTERN, MAX_MEMORY_FILE_SIZE
+from zeta.protocol._fast_json import dumps_bytes as _fast_json_dumps_bytes
+from zeta.protocol._fast_json import loads as _fast_json_loads
 from zeta.protocol.types import MessageOrigin
 from zeta.storage_format import reject_unknown_keys
 
@@ -478,7 +479,14 @@ def _entry_dict(entry: MemoryEntry | MissingEntry) -> dict[str, object]:
         "section": entry.section,
         "migration_order": entry.migration_order,
         "migration_source": (
-            None if entry.migration_source is None else dataclasses.asdict(entry.migration_source)
+            None
+            if entry.migration_source is None
+            else {
+                "filename": entry.migration_source.filename,
+                "section": entry.migration_source.section,
+                "line_start": entry.migration_source.line_start,
+                "line_end": entry.migration_source.line_end,
+            }
         ),
     }
     if entry.expiry_is_default is None:
@@ -494,7 +502,18 @@ def state_to_dict(state: MemoryState) -> dict[str, object]:
         "schema": {
             "version": state.schema.version,
             "profile": state.schema.profile,
-            "kinds": [dataclasses.asdict(kind) for kind in state.schema.kinds],
+            "kinds": [
+                {
+                    "key": kind.key,
+                    "name": kind.name,
+                    "description": kind.description,
+                    "prompt_mode": kind.prompt_mode,
+                    "prompt_priority": kind.prompt_priority,
+                    "prompt_max_entries": kind.prompt_max_entries,
+                    "default_expiry_days": kind.default_expiry_days,
+                }
+                for kind in state.schema.kinds
+            ],
         },
         "entries": {
             entry_id: _entry_dict(state.entries[entry_id])
@@ -506,9 +525,7 @@ def state_to_dict(state: MemoryState) -> dict[str, object]:
 
 def canonical_state_bytes(state: MemoryState) -> bytes:
     validate_state(state)
-    payload = json.dumps(
-        state_to_dict(state), ensure_ascii=False, sort_keys=True, separators=(",", ":")
-    ).encode("utf-8")
+    payload = _fast_json_dumps_bytes(state_to_dict(state), sort_keys=True)
     if len(payload) > MAX_STATE_BYTES:
         _fail("format-2 memory state is too large")
     return payload
@@ -518,7 +535,56 @@ def state_digest(state: MemoryState) -> str:
     return hashlib.sha256(canonical_state_bytes(state)).hexdigest()
 
 
-def _exact_dict(value: object, fields: set[str], label: str) -> dict[str, Any]:
+_ROOT_FIELDS = frozenset(
+    {"format", "project_id", "generation", "schema", "entries", "compacted_through_version"}
+)
+_SCHEMA_FIELDS = frozenset({"version", "profile", "kinds"})
+_KIND_FIELDS = frozenset(
+    {
+        "key",
+        "name",
+        "description",
+        "prompt_mode",
+        "prompt_priority",
+        "prompt_max_entries",
+        "default_expiry_days",
+    }
+)
+_ENTRY_FIELDS = frozenset(
+    {
+        "id",
+        "project_id",
+        "kind",
+        "text",
+        "representation",
+        "status",
+        "created_at",
+        "updated_at",
+        "seen_at",
+        "expires_at",
+        "expiry_is_default",
+        "valid_from",
+        "valid_until",
+        "supersedes",
+        "superseded_by",
+        "sources",
+        "automatic",
+        "accepted_at",
+        "accepted_by",
+        "last_operation_id",
+        "section",
+        "migration_order",
+        "migration_source",
+    }
+)
+_ENTRY_FIELDS_NO_EXPIRY_DEFAULT = _ENTRY_FIELDS - {"expiry_is_default"}
+_SOURCE_FIELDS = frozenset(
+    {"session_id", "seq_start", "seq_end", "origins", "observed_at", "evidence_rank"}
+)
+_MISSING_FIELDS = frozenset({"id", "missing"})
+
+
+def _exact_dict(value: object, fields: set[str] | frozenset[str], label: str) -> dict[str, Any]:
     if isinstance(value, dict):
         if label == "format-2 memory state":
             reject_unknown_keys(value, "memory_state_root")
@@ -536,7 +602,7 @@ def _exact_dict(value: object, fields: set[str], label: str) -> dict[str, Any]:
             reject_unknown_keys(value, "memory_migration_source")
         elif label == "memory operation receipt":
             reject_unknown_keys(value, "memory_operation_receipt")
-    if not isinstance(value, dict) or set(value) != fields:
+    if not isinstance(value, dict) or value.keys() != fields:
         _fail(f"invalid {label}")
     return value
 
@@ -545,51 +611,36 @@ def state_from_bytes(payload: bytes) -> MemoryState:
     if len(payload) > MAX_STATE_BYTES:
         _fail("format-2 memory state is too large")
     try:
-        raw = json.loads(payload)
+        raw = _fast_json_loads(payload)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ProjectRegistryError("format-2 memory state is malformed") from exc
-    root = _exact_dict(
-        raw,
-        {"format", "project_id", "generation", "schema", "entries", "compacted_through_version"},
-        "format-2 memory state",
-    )
-    schema_raw = _exact_dict(root["schema"], {"version", "profile", "kinds"}, "memory schema")
+    root = _exact_dict(raw, _ROOT_FIELDS, "format-2 memory state")
+    schema_raw = _exact_dict(root["schema"], _SCHEMA_FIELDS, "memory schema")
     if not isinstance(schema_raw["kinds"], list):
         _fail("invalid memory schema")
-    kind_fields = {
-        "key", "name", "description", "prompt_mode", "prompt_priority",
-        "prompt_max_entries", "default_expiry_days",
-    }
-    kinds = tuple(MemoryKind(**_exact_dict(item, kind_fields, "memory kind")) for item in schema_raw["kinds"])
+    kinds = tuple(
+        MemoryKind(**_exact_dict(item, _KIND_FIELDS, "memory kind"))
+        for item in schema_raw["kinds"]
+    )
     schema = MemorySchema(
         version=schema_raw["version"], profile=schema_raw["profile"], kinds=kinds
     )
     if not isinstance(root["entries"], dict):
         _fail("invalid memory entries")
     entries: dict[str, MemoryEntry | MissingEntry] = {}
-    entry_fields = {
-        "id", "project_id", "kind", "text", "representation", "status",
-        "created_at", "updated_at", "seen_at", "expires_at", "expiry_is_default",
-        "valid_from", "valid_until", "supersedes", "superseded_by", "sources", "automatic",
-        "accepted_at", "accepted_by", "last_operation_id", "section",
-        "migration_order", "migration_source",
-    }
-    source_fields = {
-        "session_id", "seq_start", "seq_end", "origins", "observed_at",
-        "evidence_rank",
-    }
+    source_fields = _SOURCE_FIELDS
     for entry_id, item in root["entries"].items():
         if isinstance(item, dict) and item.get("missing") is True:
-            marker = _exact_dict(item, {"id", "missing"}, "missing memory entry")
+            marker = _exact_dict(item, _MISSING_FIELDS, "missing memory entry")
             entries[entry_id] = MissingEntry(str(marker["id"]))
             continue
         if isinstance(item, dict):
             reject_unknown_keys(item, "memory_entry")
-        if isinstance(item, dict) and set(item) == entry_fields - {"expiry_is_default"}:
+        if isinstance(item, dict) and item.keys() == _ENTRY_FIELDS_NO_EXPIRY_DEFAULT:
             value = dict(item)
             value["expiry_is_default"] = None
         else:
-            value = _exact_dict(item, entry_fields, "memory entry")
+            value = _exact_dict(item, _ENTRY_FIELDS, "memory entry")
         sources_raw = value["sources"]
         if (
             not isinstance(sources_raw, list)

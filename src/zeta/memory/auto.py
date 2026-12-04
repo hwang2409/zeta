@@ -26,6 +26,8 @@ from ..core.transcript_recovery import resume_memory_review
 from ..oauth import ProviderLoginRequiredError
 from ..project_errors import UnsupportedMemoryFormatError
 from ..project_registry import ProjectRegistry, ProjectRegistryError
+from ..protocol._fast_json import dumps_bytes as _fast_json_dumps_bytes
+from ..protocol._fast_json import loads as _fast_json_loads
 from ..protocol.types import (
     ASSISTANT_RESPONSE_COMPLETED,
     MESSAGE_ORIGIN_METADATA,
@@ -977,17 +979,20 @@ class AutoMemoryReconciler:
 
     def _append_diagnostic_record(self, record: dict[str, object]) -> None:
         self.session_dir.mkdir(parents=True, exist_ok=True)
-        line = json.dumps(record, sort_keys=True).encode() + b"\n"
+        line = _fast_json_dumps_bytes(record, sort_keys=True) + b"\n"
         try:
             previous = self.failure_log_path.read_bytes()
         except FileNotFoundError:
             previous = b""
         records = (previous + line).splitlines(keepends=True)
-        payload = b""
+        retained: list[bytes] = []
+        total = 0
         for line_record in reversed(records):
-            if payload and len(line_record) + len(payload) > _MAX_FAILURE_LOG_BYTES:
+            if retained and len(line_record) + total > _MAX_FAILURE_LOG_BYTES:
                 break
-            payload = line_record + payload
+            retained.append(line_record)
+            total += len(line_record)
+        payload = b"".join(reversed(retained))
         fd, temporary = tempfile.mkstemp(
             prefix=".memory-reconcile-errors-", dir=self.session_dir
         )
@@ -1035,7 +1040,7 @@ class AutoMemoryReconciler:
                 if start:
                     handle.readline()
                 lines = handle.readlines()
-            rows = [json.loads(line) for line in lines if line.strip()]
+            rows = [_fast_json_loads(line) for line in lines if line.strip()]
         except (OSError, json.JSONDecodeError):
             return None
         direct_user_pending = False
@@ -1107,7 +1112,7 @@ class AutoMemoryReconciler:
     @staticmethod
     def _row_seq(raw: bytes) -> int | None:
         try:
-            value = json.loads(raw)
+            value = _fast_json_loads(raw)
         except (json.JSONDecodeError, UnicodeDecodeError):
             return None
         seq = value.get("seq") if isinstance(value, dict) else None
@@ -1244,9 +1249,7 @@ class AutoMemoryReconciler:
                         end_tokens = tokens
                         scanned_end = seq
                         continue
-                    projected_size = len(
-                        json.dumps(projected, ensure_ascii=False).encode("utf-8")
-                    )
+                    projected_size = len(_fast_json_dumps_bytes(projected))
                     if rows and size + projected_size > _MAX_TRANSCRIPT_CHUNK_BYTES:
                         break
                     rows.append(projected)

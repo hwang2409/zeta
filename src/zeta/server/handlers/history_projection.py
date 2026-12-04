@@ -26,7 +26,14 @@ from . import child_run_lifecycle
 if TYPE_CHECKING:
     from ...core.store import ConversationStore
 
-ENTITLEMENT_ERROR_CODES = {"auth_error", "model_not_found", "permission_denied"}
+ENTITLEMENT_ERROR_CODES = frozenset({"auth_error", "model_not_found", "permission_denied"})
+_ENTITLEMENT_STATUS_CODES = frozenset({400, 401, 403, 404})
+_DELIVERY_TERMINAL_STATUSES = frozenset({"delivered", "dropped"})
+_GROUP_BREAK_ENTRY_TYPES = frozenset({"message", "notification"})
+_GROUP_APPEND_ENTRY_TYPES = frozenset(
+    {"client_delivery", "approval_resolution", "approval_history"}
+)
+_HISTORY_ENDPOINT_TYPES = frozenset({"message", "notification", "warning"})
 
 
 def _failed_turn_history(message: Mapping[str, object]) -> dict[str, object] | None:
@@ -45,7 +52,7 @@ def _failed_turn_history(message: Mapping[str, object]) -> dict[str, object] | N
     entitlement_failure = (
         code != "auth_error"
         and provider_error
-        and (code in ENTITLEMENT_ERROR_CODES or status_code in {400, 401, 403, 404})
+        and (code in ENTITLEMENT_ERROR_CODES or status_code in _ENTITLEMENT_STATUS_CODES)
     )
     return {
         "code": "model_access_error" if entitlement_failure else bounded(code, 100),
@@ -347,30 +354,23 @@ def history_projection(
             accepted_messages[entry.data["delivery_id"]] = entry.data[
                 "accepted_message"
             ]
-        elif entry.type == "client_delivery" and entry.data.get("status") in {
-            "delivered",
-            "dropped",
-        }:
+        elif entry.type == "client_delivery" and entry.data.get("status") in _DELIVERY_TERMINAL_STATUSES:
             accepted = accepted_messages.get(entry.data["delivery_id"])
             if accepted is not None:
                 entry = replace(
                     entry, data={**entry.data, "_accepted_message": accepted}
                 )
-        if entry.type == "message":
-            approval_calls.update(
-                {
-                    request["request_id"]: request["tool_call"]
-                    for request in entry.data.get("approval_requests", [])
-                }
-            )
-        if (
-            entry.type == "message"
-            and is_passive_harness_message(entry.data["message"])
-            and not is_visible_harness_notice(entry.data["message"])
-        ):
-            continue
-        if entry.type in {"message", "notification"} or (
-            entry.type == "warning" and entry.data.get("kind") == "transcript_recovery"
+        entry_type = entry.type
+        if entry_type == "message":
+            requests = entry.data.get("approval_requests")
+            if requests:
+                for request in requests:
+                    approval_calls[request["request_id"]] = request["tool_call"]
+            message = entry.data["message"]
+            if is_passive_harness_message(message) and not is_visible_harness_notice(message):
+                continue
+        if entry_type in _GROUP_BREAK_ENTRY_TYPES or (
+            entry_type == "warning" and entry.data.get("kind") == "transcript_recovery"
         ):
             entries[-1].append(entry)
             if child_runs and (
@@ -379,11 +379,9 @@ def history_projection(
                 entries[-1].append(ended)
                 ended_run_ids.add(ended.data["run_id"])
             entries.append([])
-        elif entry.type in {
-            "client_delivery",
-            "approval_resolution",
-            "approval_history",
-        } or (entry.type == "turn_end" and served_turn_end):
+        elif entry_type in _GROUP_APPEND_ENTRY_TYPES or (
+            entry_type == "turn_end" and served_turn_end
+        ):
             entries[-1].append(entry)
 
     skip_cache = (
@@ -685,7 +683,7 @@ def _history_endpoint(projection: HistoryProjection, end: int) -> str | None:
     if end == 0:
         return None
     for entry in reversed(projection.entry_groups[end - 1]):
-        if entry.type in {"message", "notification", "warning"}:
+        if entry.type in _HISTORY_ENDPOINT_TYPES:
             return entry.id
     return None
 
@@ -703,6 +701,8 @@ def forward_next_offset(projection: HistoryProjection, cursor: int) -> int | Non
 
 
 def _annotate_nested_history(row: dict[str, object], projection: HistoryProjection) -> dict[str, object]:
+    if not projection.nested_anchors:
+        return row
     result = row.get("tool_result")
     call_id = result.get("tool_call_id") if isinstance(result, dict) else row.get("request_id")
     if isinstance(call_id, str) and call_id in projection.nested_anchors:

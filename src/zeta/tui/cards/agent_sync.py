@@ -14,25 +14,25 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ...core.agent_progress import live_agent_lifecycle, read_agent_lifecycle
-from ...core.agent_state import LoadedAgentLifecycle
-from ...core.checkpoints import (
-    ConversationEntry,
-    ConversationIntegrityError,
-    load_session_json,
-)
-from ...core.session_files import (
-    SessionError,
-    SessionFileReplaced,
-    open_session_file,
-    session_directory,
-)
-from ...protocol.types import is_passive_harness_message
 from ..todo import TodoSnapshot
 from .agent_shutdown import SHUTDOWN_BUDGET_SECONDS, finish_cleanup_or_handoff
 
 if TYPE_CHECKING:
+    from ...core.checkpoints import ConversationEntry
     from ...core.store import ConversationStore
+
+
+def _session_file_replaced_type() -> type[Exception]:
+    from ...core.session_files import SessionFileReplaced
+
+    return SessionFileReplaced
+
+
+def _todo_refresh_error_types() -> tuple[type[Exception], ...]:
+    from ...core.checkpoints import ConversationIntegrityError
+    from ...core.session_files import SessionError
+
+    return (SessionError, ConversationIntegrityError, OSError)
 
 _REFRESH_LOCK = threading.Lock()
 _REVERSE_READ_BYTES = 64 * 1024
@@ -117,6 +117,8 @@ def agent_tree_signature(
 ) -> tuple[object, ...]:
     state = path_signature(path / "session_state.json")
     registration = state, path_signature(path / "agents")
+    from ...core.agent_progress import live_agent_lifecycle
+
     lifecycles = []
     for child in running:
         marker = child / "agent_lifecycle.json"
@@ -126,6 +128,10 @@ def agent_tree_signature(
 
 
 def _read_agent_lifecycle(path: Path) -> dict[str, object] | None:
+    from ...core.agent_progress import read_agent_lifecycle
+    from ...core.agent_state import LoadedAgentLifecycle
+    from ...core.checkpoints import ConversationIntegrityError
+
     try:
         lifecycle = read_agent_lifecycle(path / "agent_lifecycle.json")
         if not isinstance(lifecycle, dict):
@@ -176,7 +182,7 @@ class AgentTodoSource:
             previous = self._snapshot
             try:
                 return self._refresh_locked()
-            except SessionFileReplaced:
+            except _session_file_replaced_type():
                 if previous is None:
                     raise
                 return previous
@@ -200,13 +206,13 @@ class AgentTodoSource:
             after = self._state_signature(self.path)
             if after != before:
                 store.close()
-                raise SessionFileReplaced("session state changed while opening")
+                raise _session_file_replaced_type()("session state changed while opening")
             self._store = store
         elif before != self._signature:
             self._store.refresh_todo_state()
             after = self._state_signature(self.path)
             if after != before:
-                raise SessionFileReplaced("session state changed while refreshing")
+                raise _session_file_replaced_type()("session state changed while refreshing")
         snapshot = TodoSnapshot(
             tuple(self._store.todo_items()),
             self._store.todo_dismissed,
@@ -273,7 +279,7 @@ class AgentTodoControl:
                 snapshot = TodoSnapshot((), False, unavailable=True)
             else:
                 snapshot = TodoSnapshot((), False)
-        except (SessionError, ConversationIntegrityError, OSError) as error:
+        except _todo_refresh_error_types() as error:
             if not self._refresh_error_logged:
                 _LOGGER.warning("agent todo refresh failed for %s: %s", path, error)
                 self._refresh_error_logged = True
@@ -412,7 +418,7 @@ class AgentTranscriptSource:
             previous = self._snapshots.copy()
             try:
                 snapshot = self._refresh_locked(recursive=recursive)
-            except SessionFileReplaced as error:
+            except _session_file_replaced_type() as error:
                 if not previous:
                     raise
                 self._snapshots = previous
@@ -477,6 +483,8 @@ class AgentTranscriptSource:
         message_entries = message_entries[-self._message_limit :]
         entry_ids = tuple(entry.id for entry in message_entries)
         previous = self._snapshots.get(path)
+        from ...protocol.types import is_passive_harness_message
+
         previous_by_id = dict(previous.messages) if previous is not None else {}
         messages: list[tuple[str, dict[str, Any]]] = []
         for entry in message_entries:
@@ -575,6 +583,13 @@ class AgentTranscriptSource:
 def _read_active_message_tail(path: Path, limit: int) -> tuple[ConversationEntry, ...]:
     """Read a bounded active-branch message tail without retaining a store."""
 
+    from ...core.checkpoints import ConversationIntegrityError
+    from ...core.session_files import (
+        SessionFileReplaced,
+        open_session_file,
+        session_directory,
+    )
+
     if limit < 1:
         return ()
     conversation_path = path / "conversation.jsonl"
@@ -617,6 +632,12 @@ def _read_active_message_tail(path: Path, limit: int) -> tuple[ConversationEntry
 def _reverse_scan_message_tail(
     fd: int, size: int, limit: int
 ) -> tuple[ConversationEntry, ...]:
+    from ...core.checkpoints import (
+        ConversationEntry,
+        ConversationIntegrityError,
+        load_session_json,
+    )
+
     expected_id: str | None = None
     messages: list[ConversationEntry] = []
     saw_entry = False
@@ -659,6 +680,8 @@ def _reverse_lines(fd: int, size: int, max_bytes: int) -> Iterator[bytes]:
         position -= read_size
         chunk = os.pread(fd, read_size, position)
         if len(chunk) != read_size:
+            from ...core.checkpoints import ConversationIntegrityError
+
             raise ConversationIntegrityError("conversation file changed while reading")
         scanned += len(chunk)
         if scanned > max_bytes:
