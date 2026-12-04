@@ -389,35 +389,40 @@ class _FullLoadValidator:
         ):
             self._apply_semantic_entry(entry, self.rows_by_id[entry.id], approvals)
 
-    @staticmethod
-    def _semantic_reason(error: ConversationIntegrityError) -> str:
+    _SEMANTIC_REASON_PREFIXES = (
+        ("standalone approval requests", "standalone_approval_request"),
+        ("approval resolution is not linked", "unlinked_approval_resolution"),
+        ("duplicate approval request", "duplicate_approval_request"),
+        ("duplicate approval resolution", "duplicate_approval_resolution"),
+        ("notification acknowledgement is not linked", "unlinked_notification_ack"),
+        ("duplicate notification acknowledgement", "duplicate_notification_ack"),
+        (
+            "notification TUI presentation is not linked",
+            "unlinked_notification_presentation",
+        ),
+        (
+            "duplicate notification TUI presentation",
+            "duplicate_notification_presentation",
+        ),
+        (
+            "pending prompt acknowledgement is not linked",
+            "unlinked_pending_prompt_ack",
+        ),
+        (
+            "duplicate pending prompt acknowledgement",
+            "duplicate_pending_prompt_ack",
+        ),
+    )
+
+    @classmethod
+    def _semantic_reason(cls, error: ConversationIntegrityError) -> str:
         message = str(error)
-        prefixes = (
-            ("standalone approval requests", "standalone_approval_request"),
-            ("approval resolution is not linked", "unlinked_approval_resolution"),
-            ("duplicate approval request", "duplicate_approval_request"),
-            ("duplicate approval resolution", "duplicate_approval_resolution"),
-            ("notification acknowledgement is not linked", "unlinked_notification_ack"),
-            ("duplicate notification acknowledgement", "duplicate_notification_ack"),
-            (
-                "notification TUI presentation is not linked",
-                "unlinked_notification_presentation",
-            ),
-            (
-                "duplicate notification TUI presentation",
-                "duplicate_notification_presentation",
-            ),
-            (
-                "pending prompt acknowledgement is not linked",
-                "unlinked_pending_prompt_ack",
-            ),
-            (
-                "duplicate pending prompt acknowledgement",
-                "duplicate_pending_prompt_ack",
-            ),
-        )
         return next(
-            (code for prefix, code in prefixes if message.startswith(prefix)),
+            (
+                code
+                for prefix, code in cls._SEMANTIC_REASON_PREFIXES
+                if message.startswith(prefix)
+            ),
             "invalid_active_branch_links",
         )
 
@@ -1171,9 +1176,11 @@ class ConversationLogMixin:
         ends: list[int] = []
         offset = 0
         index = 0
-        while offset < len(raw):
-            newline = raw.find(b"\n", offset)
-            line_end = len(raw) if newline < 0 else newline + 1
+        raw_len = len(raw)
+        raw_find = raw.find
+        while offset < raw_len:
+            newline = raw_find(b"\n", offset)
+            line_end = raw_len if newline < 0 else newline + 1
             line = raw[offset:line_end]
             # Parsing runs in worker threads for live views. A short sleep
             # releases the GIL long enough for the owner event loop to paint.
@@ -1183,7 +1190,7 @@ class ConversationLogMixin:
                 row = load_session_json(line)
             except ConversationIntegrityError as exc:
                 if (
-                    line_end != len(raw)
+                    line_end != raw_len
                     or line.endswith(b"\n")
                     or not isinstance(
                         exc.__cause__, (json.JSONDecodeError, UnicodeError)
@@ -1213,8 +1220,13 @@ class ConversationLogMixin:
 
     @staticmethod
     def _read_fd(fd: int, length: int) -> bytes:
-        chunks: list[bytes] = []
-        remaining = length
+        if length <= 0:
+            return b""
+        first = os.read(fd, min(length, 1024 * 1024))
+        if len(first) == length or not first:
+            return first
+        chunks = [first]
+        remaining = length - len(first)
         while remaining:
             chunk = os.read(fd, min(remaining, 1024 * 1024))
             if not chunk:

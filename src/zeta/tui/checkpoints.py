@@ -14,6 +14,7 @@ from typing import Any
 from rich.console import RenderableType
 from rich.text import Text
 
+from ..agent.turn_limit import project_notification_data
 from ..core.checkpoints import BranchInfo, ConversationIntegrityError, load_session_json
 from ..core.checkpoints.workspace import (
     SIZE_NOTICE_THRESHOLD_BYTES,
@@ -23,6 +24,7 @@ from ..core.checkpoints.workspace import (
     WorkspaceSnapshotStore,
     git_repo_root,
 )
+from ..core.context_parts.code_audit import code_projection, nested_call_data
 from ..core.gc_policy import freeze_long_lived_heap
 from ..protocol.types import (
     ASSISTANT_RESPONSE_ABORTED,
@@ -54,6 +56,27 @@ from .render import (
 )
 
 FORCE_FLAGS = frozenset({"--force", "-f", "!"})
+_THOUGHT_PROVIDERS = frozenset({"claude", "codex"})
+_DEFERRED_AGENT_EVENT_TYPES = frozenset(
+    {
+        StreamEventType.TOOL_APPROVAL_START,
+        StreamEventType.TOOL_APPROVAL_END,
+    }
+)
+_DEFERRED_RUNTIME_EVENT_TYPES = frozenset(
+    {
+        StreamEventType.TOOL_APPROVAL_START,
+        StreamEventType.TOOL_APPROVAL_END,
+        StreamEventType.TOOL_EXECUTION_START,
+        StreamEventType.TOOL_EXECUTION_UPDATE,
+        StreamEventType.TOOL_EXECUTION_END,
+    }
+)
+_TURN_END_MESSAGES: dict[str, str] = {
+    "user_stop": "turn stopped by the user",
+    "error": "turn ended with an error",
+    "disconnect": "turn ended when the controller disconnected",
+}
 _MAX_DEFERRED_TOOL_UPDATES = 64
 _PROCESS_HEAP_FROZEN = False
 _PROCESS_HEAP_FREEZE_LOCK = Lock()
@@ -130,7 +153,7 @@ def session_replay_provider(path: Path) -> str | None:
     if not isinstance(metadata, dict):
         return None
     provider = metadata.get("provider")
-    if provider not in {"claude", "codex"}:
+    if provider not in _THOUGHT_PROVIDERS:
         return None
     audit = metadata.get("override_audit")
     if isinstance(audit, list):
@@ -140,8 +163,8 @@ def session_replay_provider(path: Path) -> str | None:
             change = item.get("provider")
             if (
                 isinstance(change, dict)
-                and change.get("from") in {"claude", "codex"}
-                and change.get("to") in {"claude", "codex"}
+                and change.get("from") in _THOUGHT_PROVIDERS
+                and change.get("to") in _THOUGHT_PROVIDERS
                 and change["from"] != change["to"]
             ):
                 return None
@@ -153,7 +176,7 @@ def replay_provider(message: Message, *, provider: str | None = None) -> str | N
 
     if "codex_output_items" in message.metadata:
         return "codex"
-    return provider if provider in {"claude", "codex"} else None
+    return provider if provider in _THOUGHT_PROVIDERS else None
 
 
 class CheckpointTranscriptMixin:
@@ -499,18 +522,12 @@ class CheckpointTranscriptMixin:
     def _defer_startup_runtime_event(self, event: StreamEvent) -> bool:
         if not self._startup_replay_active:
             return False
-        if event.data.get("agent_instance_id") is not None and event.type not in {
-            StreamEventType.TOOL_APPROVAL_START,
-            StreamEventType.TOOL_APPROVAL_END,
-        }:
+        if (
+            event.data.get("agent_instance_id") is not None
+            and event.type not in _DEFERRED_AGENT_EVENT_TYPES
+        ):
             return True
-        if event.type not in {
-            StreamEventType.TOOL_APPROVAL_START,
-            StreamEventType.TOOL_APPROVAL_END,
-            StreamEventType.TOOL_EXECUTION_START,
-            StreamEventType.TOOL_EXECUTION_UPDATE,
-            StreamEventType.TOOL_EXECUTION_END,
-        }:
+        if event.type not in _DEFERRED_RUNTIME_EVENT_TYPES:
             return True
         if event.type is StreamEventType.TOOL_EXECUTION_UPDATE:
             call_id = event.tool_call.id if event.tool_call is not None else None
@@ -699,18 +716,17 @@ class CheckpointTranscriptMixin:
         self._presenter.clear()
         self._failed_turn = None
         pages = self._agent_navigation.transcript_control.history_pager.pages
-        entries = tuple(
-            unit.value
-            for page in pages
-            for unit in page.units
-            if hasattr(unit.value, "type")
-        )
-        live_values = tuple(
-            unit.value
-            for page in pages
-            for unit in page.units
-            if not hasattr(unit.value, "type")
-        )
+        entries_list: list[Any] = []
+        live_values_list: list[Any] = []
+        for page in pages:
+            for unit in page.units:
+                value = unit.value
+                if hasattr(value, "type"):
+                    entries_list.append(value)
+                else:
+                    live_values_list.append(value)
+        entries = tuple(entries_list)
+        live_values = tuple(live_values_list)
         held_receipts = self._root_notices.pending_receipt_ids()
         self._rendering_history = True
         try:
@@ -743,16 +759,14 @@ class CheckpointTranscriptMixin:
         tool_calls: dict[str, ToolCall] = {}
         last_user: Message | None = None
         rendered_users: set[str] = set()
-        acknowledged_notifications = {
-            entry.data["notification_id"]
-            for entry in branch
-            if entry.type == "notification_ack"
-        }
-        presented_notifications = {
-            entry.data["notification_id"]
-            for entry in branch
-            if entry.type == "notification_tui_presented"
-        }
+        acknowledged_notifications: set[str] = set()
+        presented_notifications: set[str] = set()
+        for entry in branch:
+            entry_type = entry.type
+            if entry_type == "notification_ack":
+                acknowledged_notifications.add(entry.data["notification_id"])
+            elif entry_type == "notification_tui_presented":
+                presented_notifications.add(entry.data["notification_id"])
         source = getattr(self, "_history_source", None)
         provider = source.replay_provider if source is not None else None
         transcript = getattr(self, "_transcript", None)
@@ -778,11 +792,7 @@ class CheckpointTranscriptMixin:
                     yield
                     continue
                 if entry.type == "turn_end":
-                    text = {
-                        "user_stop": "turn stopped by the user",
-                        "error": "turn ended with an error",
-                        "disconnect": "turn ended when the controller disconnected",
-                    }.get(entry.data["reason"])
+                    text = _TURN_END_MESSAGES.get(entry.data["reason"])
                     if text is not None:
                         self._print_system(text)
                     yield
@@ -806,8 +816,6 @@ class CheckpointTranscriptMixin:
                             rendered_notifications.append(entry.id)
                             yield
                             continue
-                        from ..agent.turn_limit import project_notification_data
-
                         data = {
                             "notification_id": entry.id,
                             **project_notification_data(entry.data),
@@ -926,45 +934,61 @@ def render_replayed_message(
                         )
         return
     if message.role is MessageRole.TOOL_RESULT and message.tool_result is not None:
+        result = message.tool_result
+        tool_call = tool_calls.get(result.tool_call_id)
         event = StreamEvent(
             StreamEventType.TOOL_EXECUTION_END,
-            tool_call=tool_calls.get(message.tool_result.tool_call_id),
-            tool_result=message.tool_result,
+            tool_call=tool_call,
+            tool_result=result,
         )
-        from ..core.context_parts.code_audit import code_projection, nested_call_data
-
-        result = message.tool_result
-        projection = code_projection(result.structured_content)
         replay = getattr(presenter, "replay_tool_result", None)
-        is_code = event.tool_call is not None and event.tool_call.name == "code"
+        is_code = tool_call is not None and tool_call.name == "code"
+        projection = code_projection(result.structured_content) if is_code else None
         if is_code and projection:
             summaries = projection.get("calls")
             for summary in summaries if isinstance(summaries, list) else ():
                 if not isinstance(summary, dict):
                     continue
-                call_id, name, content = (summary.get(key) for key in ("id", "name", "summary"))
-                if not all(isinstance(value, str) for value in (call_id, name, content)):
+                call_id, name, content = (
+                    summary.get("id"),
+                    summary.get("name"),
+                    summary.get("summary"),
+                )
+                if not (
+                    isinstance(call_id, str)
+                    and isinstance(name, str)
+                    and isinstance(content, str)
+                ):
                     continue
-                data = nested_call_data(call_id, event.tool_call.id)
+                data = nested_call_data(call_id, tool_call.id)
                 if not data or call_id in tool_calls:
                     continue
+                state = summary.get("state")
                 inner = StreamEvent(
                     StreamEventType.TOOL_EXECUTION_END,
                     tool_call=ToolCall(call_id, name, {}),
-                    tool_result=ToolResult(call_id, content, is_error=summary.get("state") == "error",
-                                           is_canceled=summary.get("state") == "canceled"),
+                    tool_result=ToolResult(
+                        call_id,
+                        content,
+                        is_error=state == "error",
+                        is_canceled=state == "canceled",
+                    ),
                     data=data,
                 )
                 if callable(replay):
                     replay(inner)
                 else:
                     print_unit(render_event(inner))
-        if event.tool_call is not None:
-            parent, _, _ = result.tool_call_id.rpartition(":code:")
-            if parent in tool_calls and tool_calls[parent].name == "code":
-                event = replace(event, data=nested_call_data(result.tool_call_id, parent))
+        if tool_call is not None:
+            parent, sep, _ = result.tool_call_id.rpartition(":code:")
+            if sep and parent in tool_calls and tool_calls[parent].name == "code":
+                event = replace(
+                    event, data=nested_call_data(result.tool_call_id, parent)
+                )
         # Code cells need disclosure controls even in normal history replay.
-        if callable(replay) and (replay_tool_results or is_code or event.data.get("code_parent_id")):
+        if callable(replay) and (
+            replay_tool_results or is_code or event.data.get("code_parent_id")
+        ):
             replay(event)
         else:
             print_unit(render_event(event))
@@ -973,16 +997,26 @@ def render_replayed_message(
 def _sanitize_replayed_message(message: Message) -> Message:
     """Remove terminal controls before rendering persisted message text."""
 
-    content = [
-        replace(block, text=strip_terminal_controls(block.text))
-        if isinstance(block, (TextContent, ThinkingContent))
-        else block
-        for block in message.content
-    ]
+    blocks = message.content
+    if not blocks:
+        return message
+    new_content: list[Any] | None = None
+    for index, block in enumerate(blocks):
+        if isinstance(block, (TextContent, ThinkingContent)):
+            cleaned = strip_terminal_controls(block.text)
+            if cleaned is not block.text:
+                if new_content is None:
+                    new_content = list(blocks[:index])
+                new_content.append(replace(block, text=cleaned))
+                continue
+        if new_content is not None:
+            new_content.append(block)
+    if new_content is None:
+        return message
     # Completed tool cards scan a bounded prefix and sanitize each displayed
     # line.  Keep the persisted result intact here so replay does not walk a
     # multi-megabyte payload that will never be shown.
-    return replace(message, content=content)
+    return replace(message, content=new_content)
 
 
 def _fork_banner(entry: object) -> str:

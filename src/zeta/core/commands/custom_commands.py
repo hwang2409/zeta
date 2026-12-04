@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 import shlex
 from collections.abc import Awaitable, Callable, Mapping
@@ -16,6 +17,9 @@ from ...protocol.types import MessageOrigin
 
 COMMAND_FILE_SIZE_LIMIT = 64 * 1024
 INLINE_SHELL_RE = re.compile(r"!`([^`\n]+)`")
+_ARGUMENT_RE = re.compile(r"\$(ARGUMENTS|[1-9])(?!\d)")
+_WHITESPACE_RE = re.compile(r"\s")
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 @dataclass(frozen=True, slots=True)
 class InlineShellResult:
@@ -46,6 +50,8 @@ class CustomCommand:
     def render(self, arguments: str) -> str:
         """Substitute the raw argument tail and positional arguments."""
 
+        if "$" not in self.body:
+            return self.body
         values = arguments.split()
 
         def replace(match: re.Match[str]) -> str:
@@ -55,7 +61,7 @@ class CustomCommand:
             index = int(token)
             return values[index - 1] if index <= len(values) else ""
 
-        return re.sub(r"\$(ARGUMENTS|[1-9])(?!\d)", replace, self.body)
+        return _ARGUMENT_RE.sub(replace, self.body)
 
     def render_exec(self, arguments: str) -> str:
         """Build a shell invocation with arguments kept outside the script."""
@@ -118,9 +124,9 @@ def needs_inline_shell_resolution(
 ) -> bool:
     """Return whether model resolution can wait for shell approval."""
 
-    command = _prompt_command(value, commands)
-    return command is not None and bool(
-        INLINE_SHELL_RE.search(render_custom_input(value, commands).text)
+    envelope = render_custom_input(value, commands)
+    return envelope.origin is MessageOrigin.SLASH_EXPANSION and bool(
+        INLINE_SHELL_RE.search(envelope.text)
     )
 
 
@@ -132,7 +138,7 @@ async def resolve_custom_input(
     """Expand a prompt command and resolve its inline shell spans."""
 
     envelope = render_custom_input(value, commands)
-    if _prompt_command(value, commands) is None:
+    if envelope.origin is not MessageOrigin.SLASH_EXPANSION:
         return envelope
     matches = tuple(INLINE_SHELL_RE.finditer(envelope.text))
     if not matches:
@@ -181,9 +187,16 @@ def load_custom_commands(
 
 def _markdown_files(directory: Path, notices: list[str]) -> list[Path]:
     try:
-        if not directory.is_dir():
-            return []
-        return sorted(directory.glob("*.md"))
+        with os.scandir(directory) as entries:
+            paths = [
+                Path(entry.path)
+                for entry in entries
+                if entry.name.endswith(".md")
+            ]
+        paths.sort()
+        return paths
+    except (FileNotFoundError, NotADirectoryError):
+        return []
     except OSError as exc:
         notices.append(f"could not scan custom command directory {directory}: {exc}")
         return []
@@ -196,7 +209,7 @@ def _read_command(path: Path, source: str) -> tuple[CustomCommand | None, str | 
         text = path.read_text(encoding="utf-8")
         metadata, body = _split_document(text, path)
         name = path.stem
-        if not name or any(character.isspace() for character in name):
+        if not name or _WHITESPACE_RE.search(name) is not None:
             raise ValueError("filename stem must be one nonempty word")
         description = metadata.get("description", "")
         if type(description) is not str:
@@ -246,8 +259,10 @@ def _read_command(path: Path, source: str) -> tuple[CustomCommand | None, str | 
 
 
 def _split_document(text: str, path: Path) -> tuple[dict[str, object], str]:
-    lines = text.splitlines()
-    if lines and lines[0].strip() == "---":
+    nl = text.find("\n")
+    first_line = text if nl < 0 else text[:nl]
+    if first_line.strip() == "---":
+        lines = text.splitlines()
         try:
             end = next(
                 index
@@ -256,7 +271,7 @@ def _split_document(text: str, path: Path) -> tuple[dict[str, object], str]:
             )
         except StopIteration as exc:
             raise ValueError("frontmatter is unterminated") from exc
-        metadata = yaml.safe_load("\n".join(lines[1:end]))
+        metadata = yaml.load("\n".join(lines[1:end]), Loader=_YAML_LOADER)
         if not isinstance(metadata, dict):
             raise ValueError(f"frontmatter in {path} must be a mapping")
         body = "\n".join(lines[end + 1 :]).strip()

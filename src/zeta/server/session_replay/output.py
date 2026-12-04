@@ -63,6 +63,11 @@ class ReplayOutput:
         legacy_observers: bool = False,
         feature_fields: event_contract.FeatureFields | None = None,
     ) -> None:
+        if len(self._connections) <= (1 if exclude is not None else 0):
+            return
+        replay = self.replay
+        if not replay._subscriptions and not replay._pending and not (legacy_observers and self._observers):
+            return
         replay_allowed = EVENT_ACCESS.get(event, Access.READ) is Access.READ
         if not replay_allowed and not legacy_observers:
             return
@@ -97,9 +102,12 @@ class ReplayOutput:
         """
         if session_id is None:
             return None
-        self.release_deferred_replay(session_id)
+        if self.replay._deferred:
+            self.release_deferred_replay(session_id)
         if rows.ROUTES.get((event, "")) is rows.LIVE:
             return None
+        if not self.replay._deferred:
+            return
         scope = ReplayScopeId.top(session_id)
         store = self._replay_store(scope)
         # a publish-first record is kept with no stream: a join can start before its row
@@ -165,6 +173,8 @@ class ReplayOutput:
         its row will never install, so it is provisional across a stream end.
         With only, consider just those records.
         """
+        if not self.replay._deferred:
+            return
         scope = ReplayScopeId.top(session_id)
         records = self.replay.deferred(scope)
         if only is not None:

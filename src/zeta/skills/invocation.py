@@ -28,16 +28,26 @@ def dollar_skill_mentions(
     their shell meaning. Backtick spans, including fenced blocks, are ignored.
     """
 
-    if _is_shell_mode(value):
+    if "$" not in value or not registered_names or _is_shell_mode(value):
         return ()
-    registered = set(registered_names)
-    code_ranges = _backtick_ranges(value)
+    registered = (
+        registered_names
+        if isinstance(registered_names, (set, frozenset, dict))
+        else set(registered_names)
+    )
+    code_ranges: tuple[tuple[int, int], ...] | None = None
+    has_backticks = "`" in value
     seen: set[str] = set()
     mentions: list[DollarSkillMention] = []
     for match in _SKILL_TOKEN_RE.finditer(value):
         name = match.group(1)
-        if name not in registered or name in seen or _in_ranges(match.start(), code_ranges):
+        if name not in registered or name in seen:
             continue
+        if has_backticks:
+            if code_ranges is None:
+                code_ranges = _backtick_ranges(value)
+            if _in_ranges(match.start(), code_ranges):
+                continue
         seen.add(name)
         mentions.append(DollarSkillMention(name, match.start(), match.end()))
     return tuple(mentions)
@@ -46,10 +56,14 @@ def dollar_skill_mentions(
 def dollar_completion_prefix(value_before_cursor: str) -> str | None:
     """Return the active dollar-skill prefix, or ``None`` outside that mode."""
 
-    if _is_shell_mode(value_before_cursor):
+    if "$" not in value_before_cursor or _is_shell_mode(value_before_cursor):
         return None
     match = _COMPLETION_TOKEN_RE.search(value_before_cursor)
-    if match is None or _in_ranges(match.start(), _backtick_ranges(value_before_cursor)):
+    if match is None:
+        return None
+    if "`" in value_before_cursor and _in_ranges(
+        match.start(), _backtick_ranges(value_before_cursor)
+    ):
         return None
     return match.group(1)
 

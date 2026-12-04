@@ -32,9 +32,13 @@ class RootNoticeRows:
 
     def pending_receipt_ids(self) -> set[str]:
         """History must leave these copies for live replay in arrival order."""
+        if not self._pending:
+            return set()
         return {receipt_id for _, receipt_id, _ in self._pending if receipt_id is not None}
 
     def replay(self) -> None:
+        if not self._pending:
+            return
         rows, self._pending = self._pending, []
         seen: set[str] = set()
         for row, receipt_id, blank_before in rows:
