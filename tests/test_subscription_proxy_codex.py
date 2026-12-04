@@ -435,3 +435,43 @@ def test_status_lease_clears_with_daemon_blocked_after_rename(tmp_path, monkeypa
         assert sweep_done.wait(5)
     assert owner.snapshot_receipt(receipt) == "failed"
     assert status.read_process_status(tmp_path) is None
+
+
+def test_status_restart_sweep_bounds_dead_entries_and_ignores_fifo(tmp_path, monkeypatch):
+    import os
+
+    from zeta.subscription_proxy import status
+
+    tmp_path.chmod(0o700)
+    root = tmp_path / "run" / "subscription-proxy-status"
+    root.parent.mkdir(mode=0o700)
+    root.mkdir(mode=0o700)
+    nonce = "a" * 32
+    fifo_dir = root / f"800000000-{nonce}"
+    fifo_dir.mkdir(mode=0o700)
+    fifo = fifo_dir / "active.lock"
+    os.mkfifo(fifo, 0o600)
+    entries = [root / f"{pid}-{nonce}" for pid in range(800000001, 800000041)]
+    for entry in entries:
+        entry.mkdir(mode=0o700)
+        for name in ("active.lock", "status.json", f".status.{nonce}.tmp"):
+            path = entry / name
+            path.write_bytes(b"synthetic stale junk")
+            path.chmod(0o600)
+
+    identity = status._identity
+
+    def fake_identity(pid, start_nonce):
+        if 800000000 <= pid <= 800000040:
+            raise ProcessLookupError
+        return identity(pid, start_nonce)
+
+    # test-contract: seam the synthetic PIDs are dead; use the real owner identity and directory operations.
+    monkeypatch.setattr(status, "_identity", fake_identity)
+    owner = status.CodexProcessStatusOwner(tmp_path)
+    try:
+        assert fifo.exists()
+        assert 1 <= sum(not entry.exists() for entry in entries) <= 32
+        assert status.read_process_status(tmp_path) is None
+    finally:
+        owner.deactivate()
