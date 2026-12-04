@@ -1297,7 +1297,7 @@ class ContextAssembler(ContextMarkerMixin):
         emitted_marker_ids: set[str] = set()
         failed_tool_call_ids: set[str] = set()
         pinned_source_seq = getattr(
-            getattr(self, "store", None), "legacy_pinned_source_seq", None
+            getattr(self, "store", None), "pinned_source_seq", None
         )
         for entry in entries:
             while (
@@ -1311,7 +1311,7 @@ class ContextAssembler(ContextMarkerMixin):
                         active_source_seqs,
                         entries,
                         legacy_pinned_seq=(
-                            pinned_source_seq(marker.id)
+                            pinned_source_seq(marker)
                             if callable(pinned_source_seq)
                             else None
                         ),
@@ -1367,7 +1367,7 @@ class ContextAssembler(ContextMarkerMixin):
                         active_source_seqs,
                         entries,
                         legacy_pinned_seq=(
-                            pinned_source_seq(marker.id)
+                            pinned_source_seq(marker)
                             if callable(pinned_source_seq)
                             else None
                         ),
