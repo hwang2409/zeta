@@ -356,7 +356,7 @@ async def test_external_profile_uses_normal_child_controls_and_terminal_card(tmp
             ended = await client.event("child_ended", {"run_id": run_id})
             assert ended["child"]["status"] == "canceled", ended
             assert (ended["child"]["execution_kind"], ended["child"]["harness"]) == ("external", "agy")
-            history = await client.request(8, "session_history", scope)
+            history = await client.request(8, "session_history_and_subscribe", scope)
             [replayed] = [msg["child"] for msg in history["result"]["messages"] if msg.get("event") == "child_started"]
             assert (replayed["execution_kind"], replayed["harness"]) == ("external", "agy")
             assert "initial probe" in output.getvalue()
