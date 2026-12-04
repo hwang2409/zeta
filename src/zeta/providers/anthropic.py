@@ -641,9 +641,9 @@ class AnthropicBackend(CompletionBackend):
                 model=self.model,
                 max_tokens=self.max_tokens,
                 thinking_budget=self.thinking_budget,
-                session_shaping=not self._registered_account_only,
+                normalize_history=not self._registered_account_only,
             )
-            oauth_compat = not self._registered_account_only and _oauth_compat_enabled(
+            oauth_compat = _oauth_compat_enabled(
                 self.token_store, setting_enabled=self.oauth_compat_setting
             )
             if oauth_compat:
@@ -1274,7 +1274,7 @@ def build_messages_payload(
     model: str,
     max_tokens: int,
     thinking_budget: int = DEFAULT_THINKING_BUDGET,
-    session_shaping: bool = True,
+    normalize_history: bool = True,
 ) -> dict[str, Any]:
     try:
         return _build_messages_payload(
@@ -1283,7 +1283,7 @@ def build_messages_payload(
             model=model,
             max_tokens=max_tokens,
             thinking_budget=thinking_budget,
-            session_shaping=session_shaping,
+            normalize_history=normalize_history,
         )
     except ValueError as exc:
         raise AnthropicHTTPError(str(exc)) from exc
@@ -1296,7 +1296,7 @@ def build_request_payload(
     model: str,
     max_tokens: int,
     thinking_budget: int = DEFAULT_THINKING_BUDGET,
-    session_shaping: bool = True,
+    normalize_history: bool = True,
 ) -> dict[str, Any]:
     payload = build_messages_payload(
         messages,
@@ -1304,10 +1304,8 @@ def build_request_payload(
         model=model,
         max_tokens=max_tokens,
         thinking_budget=thinking_budget,
-        session_shaping=session_shaping,
+        normalize_history=normalize_history,
     )
-    if not session_shaping:
-        return payload
     # ponytail: four cache slots are reserved for tools, system, and two turn boundaries.
     identity = {
         "type": "text",

@@ -10,11 +10,13 @@ from urllib.parse import urlsplit
 import httpx
 import pytest
 
+from tests.support.completion import completion_control
 from tests.support.credentials import named_account_credentials
 from tests.support.owned import await_or_fail
 from zeta.accounts import AccountCredentials
 from zeta.accounts import store as account_store
 from zeta.oauth import OAuthTokens
+from zeta.protocol.types import Message, MessageRole, StreamEventType, TextContent
 from zeta.providers import factory as provider_factory
 from zeta.providers.anthropic import AnthropicBackend, AnthropicCredentialDriver
 from zeta.subscription_proxy import request, routing, runtime
@@ -309,6 +311,56 @@ def sse(content, reason, *, usage=USAGE, sequence=None, truncated=False):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("with_tools", [False, True], ids=["minimal", "system-tools-compat"])
+async def test_claude_outbound_request_parity(fake_home, monkeypatch, with_tools):
+    credential = named_account_credentials(fake_home, "anthropic", "one")
+    credential.save(OAuthTokens("synthetic-access", "synthetic-refresh", 4_000_000_000))
+    monkeypatch.delenv("ZETA_ALLOW_API_KEY", raising=False)
+    monkeypatch.delenv("ZETA_ANTHROPIC_OAUTH_COMPAT", raising=False)
+    body = {**BASIC, "stream": False}
+    messages = [Message(MessageRole.USER, [TextContent(BASIC["messages"][0]["content"])])]
+    tools = []
+    model = "claude-sonnet-4-6"
+    if with_tools:
+        (fake_home / "settings.toml").write_text("[anthropic]\noauth_compat = true\n")
+        model = "claude-haiku-4-5"
+        tools = [{"name": "tool", "input_schema": {"type": "object"}}]
+        body.update(model=f"claude:one/{model}", max_tokens=64, system="Synthetic instruction", tools=tools)
+        messages.insert(0, Message(MessageRole.SYSTEM, [TextContent(body["system"])]))
+    captures = []
+    output = [{"type": "text", "text": "Synthetic reply"}]
+
+    def upstream(req):
+        # This transport cannot contact the URL. Keep the real endpoint in the capture.
+        assert req.headers.get("authorization") == "Bearer synthetic-access"
+        headers = dict(req.headers)
+        headers["authorization"] = "Bearer [redacted]"
+        captures.append((req.method, str(req.url), headers, json.loads(req.content)))
+        return httpx.Response(200, text=sse(output, "end_turn"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream), trust_env=False) as client:
+        class FakeBackend(AnthropicBackend):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs, client=client)
+
+        monkeypatch.setattr(provider_factory, "AnthropicBackend", FakeBackend)
+        backend, _ = provider_factory.build_backend(
+            "claude", model, home=fake_home, account=credential.account,
+            max_output_tokens=body["max_tokens"], thinking_budget=0,
+        )
+        try:
+            events = [event async for event in backend.complete(messages, tools, control=completion_control())]
+            assert events[-1].type is StreamEventType.MESSAGE_END
+        finally:
+            await backend.aclose()
+        async with launched(fake_home, factory=None) as (_, descriptor):
+            status, _, response = await exchange(descriptor, wire(descriptor, body))
+    assert (status, response["model"], response["content"]) == (200, body["model"], output)
+    native, proxy = captures
+    assert proxy == native, "subscription proxy request differs from native Anthropic request"
+
+
+@pytest.mark.asyncio
 async def test_two_account_real_backend_round_trip_and_no_leak(fake_home, monkeypatch, caplog, capsys):
     caplog.set_level(logging.DEBUG)
     one = named_account_credentials(fake_home, "anthropic", "one")
@@ -363,8 +415,18 @@ async def test_two_account_real_backend_round_trip_and_no_leak(fake_home, monkey
                 expected_messages = [{"role": "user", "content": [{"type": "text", "text": "prompt-canary"}]}]
                 if index:
                     expected_messages.extend(item["messages"][1:])
-                assert payload == {"model": "claude-sonnet-4-6", "max_tokens": item["max_tokens"],
-                                   "system": system, "tools": [tool], "stream": True, "messages": expected_messages}
+                # The parity test covers provider-added prefixes and cache markers. Check that
+                # stripping them still leaves the caller's exact text and tool-result blocks.
+                for block in payload["system"] + payload["tools"]:
+                    block.pop("cache_control", None)
+                for message in payload["messages"]:
+                    for block in message["content"]:
+                        block.pop("cache_control", None)
+                assert payload["system"][-len(system):] == system
+                assert {**payload, "system": system} == {
+                    "model": "claude-sonnet-4-6", "max_tokens": item["max_tokens"],
+                    "system": system, "tools": [tool], "stream": True, "messages": expected_messages,
+                }
                 if stop == "error":
                     assert status == 429 and data["error"] == {"type": "rate_limit_error", "message": "Provider request limit reached."}
                     continue
