@@ -108,7 +108,7 @@ class StoreWriteMixin:
         if registry is None or project_id is None:
             return None
         return transcript_index_refresh_failure(
-            registry.root,
+            registry,
             project_id,
             session_id or self.store.session_id,
         )
