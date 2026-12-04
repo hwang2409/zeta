@@ -60,6 +60,7 @@ from .tool_policy import parse_tool_patterns, validate_tool_patterns
 SETTINGS_FILENAME = "settings.toml"
 DEFAULT_VOICE_ENGINE = "whisper.cpp"
 DEFAULT_VOICE_MODEL = "small.en"
+CODEX_PROXY_VERSION = "0.172.0"
 
 
 class SettingsError(ValueError):
@@ -99,6 +100,7 @@ _TOP_KEYS = frozenset(
         "retention",
         "otel",
         "voice",
+        "subscription_proxy",
     }
 )
 _PROJECT_SAFE_KEYS = frozenset(
@@ -124,9 +126,40 @@ _EMPTY_MAPPING: Mapping[str, Any] = MappingProxyType({})
 
 
 @dataclass(frozen=True, slots=True)
+class CodexProxyConfig:
+    executable: str = field(repr=False)
+    sha256: str = field(repr=False)
+    version: str
+
+
+def _validated_codex_proxy(data: Mapping[str, Any]) -> CodexProxyConfig | None:
+    if "subscription_proxy" not in data:
+        return None
+    proxy = data["subscription_proxy"]
+    if not isinstance(proxy, dict) or proxy.keys() != {"codex"}:
+        raise SettingsError("invalid [subscription_proxy] settings")
+    codex = proxy["codex"]
+    if not isinstance(codex, dict) or codex.keys() != {"executable", "sha256", "version"}:
+        raise SettingsError("invalid [subscription_proxy.codex] settings")
+    executable, digest, version = (codex[key] for key in ("executable", "sha256", "version"))
+    if (
+        not isinstance(executable, str)
+        or not executable.startswith("/")
+        or "\x00" in executable
+        or any(part in {"", ".", ".."} for part in executable[1:].split("/"))
+        or not isinstance(digest, str)
+        or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+        or version != CODEX_PROXY_VERSION
+    ):
+        raise SettingsError("invalid [subscription_proxy.codex] settings")
+    return CodexProxyConfig(executable, digest, version)
+
+
+@dataclass(frozen=True, slots=True)
 class Settings:
     """Validated settings from the merged global+project files."""
 
+    codex_proxy: CodexProxyConfig | None = None
     provider: str | None = None
     model: str | None = None
     yolo: bool | None = None
@@ -279,6 +312,8 @@ def _load_layers(
         # [otel] picks a local collector for the whole process; a repository must not.
         where = _display_path(project_path) if project_path is not None else "project settings"
         raise SettingsError(f"[otel] is global-only; remove it from {where}")
+    if "subscription_proxy" in project_data:
+        raise SettingsError("[subscription_proxy] is global-only")
     project_data = _strip_unsafe_project_keys(project_data, project_path, warnings)
     global_allow, global_deny = _validate_policy_layer(global_data, global_path)
     project_allow, project_deny = _validate_policy_layer(project_data, project_path)
@@ -718,6 +753,7 @@ def _validate(
     allow, deny, ask = _validated_approval(data, notices, warnings)
     keybindings = _validated_keybindings(data, notices)
     return Settings(
+        codex_proxy=_validated_codex_proxy(data),
         provider=provider,
         model=model,
         yolo=yolo,

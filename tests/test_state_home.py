@@ -38,6 +38,8 @@ def _seed_secrets(home):
         f'model = "gpt-5.6-luna"\nprovider = "codex"\nyolo = false\n'
         f'api_key = "{settings}"\nollama_base_url = "http://{settings}.invalid"\n'
         '[agents]\nmax_depth = 2\n[retention]\ndays = 42\n'
+        f'[subscription_proxy.codex]\nexecutable = "/fake/{settings}"\n'
+        f'sha256 = "{"a" * 64}"\nversion = "0.172.0"\n'
     )
     home_config_path(home).write_text(json.dumps({"servers": {
         "alpha": {"transport": "stdio", "command": "not-run", "args": [arg], "env": {"TOKEN": env}},
@@ -108,6 +110,11 @@ async def test_state_home_websocket_secrets(tmp_path, monkeypatch, caplog):
                         results[method, params.get("collection")] = reply["result"]
                 assert results["state_settings", "mcp"] == {
                     "model": "gpt-5.6-luna", "provider": "codex", "approval_mode": "ask", "max_depth": 2,
+                    "codex_proxy": {
+                        "configured": True, "executable_policy": "absolute_path", "integrity_policy": "sha256",
+                        "version_policy": "exact:0.172.0", "account_policy": "explicit_per_command",
+                        "restart_required": True,
+                    },
                     "otel": {"enabled": False, "endpoint": None}, "collection": "mcp", "next_cursor": None,
                     "items": [{"name": "alpha", "transport": "stdio", "configured": True},
                               {"name": "beta", "transport": "streamable-http", "configured": True}],
