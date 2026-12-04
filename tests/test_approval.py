@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from random import Random
-from threading import Event
+from threading import Event, get_ident
 from typing import Any
 
 import pytest
@@ -12,6 +12,7 @@ import pytest
 from tests.support.branch_reads import branch_messages, resident_entries
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
+from zeta.core import approval
 from zeta.core.abort import AbortGenerationRegistry
 from zeta.core.approval import (
     ApprovalDecision,
@@ -124,6 +125,37 @@ async def test_approval_gate_is_directly_testable(tmp_path: Path) -> None:
     assert result == ToolResult(call.id, "tool execution denied", True)
     assert execution_signal is signal
     assert not called
+
+
+@pytest.mark.parametrize("tier", ["deny", "ask", "allow"])
+async def test_exempt_bash_deny_matching_runs_off_loop(tier, monkeypatch):
+    loop_thread = get_ident()
+    match_threads = []
+    bash_subjects = approval._bash_subjects
+
+    def record_thread(command, *, restrictive):
+        match_threads.append(get_ident())
+        return bash_subjects(command, restrictive=restrictive)
+
+    # test-contract: seam observe the thread without replacing shell matching
+    monkeypatch.setattr(approval, "_bash_subjects", record_thread)
+    policy = ApprovalPolicy(
+        default=ApprovalDecision.ASK,
+        always_deny={"bash(echo deny)"},
+        always_ask={"bash(echo ask)"},
+        always_allow={"bash(echo allow)"},
+    )
+    arguments = {"command": f"echo {tier}"}
+    call = ToolCall("exempt-bash", "bash", arguments)
+    gate = ApprovalGate(policy, hook=None)
+
+    result = await gate.run(
+        call, arguments, AbortGenerationRegistry().new_generation(), lambda current: current,
+        skip_approval=True, capability=_capability("bash", arguments),
+    )
+
+    assert match_threads and loop_thread not in match_threads, "bash matching ran on the event loop or did not run"
+    assert result.result == (ToolResult(call.id, "tool execution denied", True) if tier == "deny" else None)
 
 
 @pytest.fixture(scope="module")

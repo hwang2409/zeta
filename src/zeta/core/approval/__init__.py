@@ -590,7 +590,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         if not self._always_deny:
             return False
         if capability.tool == "bash":
-            decision, _ = self._decide_bash(capability, deny_only=True)
+            decision, _ = await asyncio.to_thread(self._decide_bash, capability, deny_only=True)
             return decision is ApprovalDecision.DENY
         if str(capability.binding) == "path":
             def match_path() -> bool:
