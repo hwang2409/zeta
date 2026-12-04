@@ -17,6 +17,7 @@ from tests.test_server_approval_reservation import (
 )
 from tests.test_server_delivery_session_guard import PNG
 from tests.test_server_in_flight_replay import HOLD, GatedBackend
+from zeta.accounts.session import SessionAccountContext
 from zeta.protocol.types import (
     Message,
     MessageRole,
@@ -109,6 +110,47 @@ async def test_participant_changes_only_approval_mode_and_explicit_deny_wins(tmp
 
         assert "result" in await client.request(8, "session_history_and_subscribe", target)
         assert (await client.request(9, "set_settings", allow))["error"]["code"] == -32003
+
+
+@pytest.mark.asyncio
+async def test_shared_settings_refuses_commit_without_authority(tmp_path, monkeypatch):
+    switch_model = SessionAccountContext.switch_model
+    refused = Mock(return_value=False)
+
+    async def switch_with_refused_authority(context, loop, *, authorize_commit, **kwargs):
+        if authorize_commit is not None:
+            assert authorize_commit()
+            authorize_commit = refused
+        return await switch_model(context, loop, authorize_commit=authorize_commit, **kwargs)
+
+    # test-contract: seam inject a refused commit decision without changing serve admission
+    monkeypatch.setattr(SessionAccountContext, "switch_model", switch_with_refused_authority)
+    async with shared(tmp_path) as (server, owner, owner_peer, client, _, sid, _):
+        target = {"session_id": sid}
+        assert "result" in await client.request(2, JOIN, target)
+        runtime = server.controllers.session_of(owner_peer).runtime
+        initial = await asyncio.to_thread(runtime.manager.read_metadata, sid)
+        policy = runtime.policy.default
+
+        reply = await client.request(3, "set_settings", {**target, "approval_mode": "allow"})
+        assert reply["error"]["code"] == -32003
+        # test-contract: seam distinguish commit refusal from an admission error.
+        refused.assert_called_once_with()
+        persisted = await asyncio.to_thread(runtime.manager.read_metadata, sid)
+        assert persisted.to_storage_dict() == initial.to_storage_dict()
+        assert runtime.policy.default == policy
+        # The owner's next response drains any change event already sent to it.
+        assert "result" in await owner.request(3, "session_settings", target)
+        for receiver in (owner, client):
+            assert not any(
+                frame.get("params", {}).get("event") == "session_settings_changed"
+                for frame in receiver.wire_received
+            )
+
+        # A rejected write must not poison the shared transaction for the owner.
+        expected = {"model": initial.model, "approval_mode": "allow"}
+        assert (await owner.request(4, "set_settings", {**target, **expected}))["result"] == expected
+        assert (await client.event("session_settings_changed", target))["data"] == expected
 
 
 @pytest.mark.asyncio
@@ -456,9 +498,12 @@ async def test_join_failure_only_completes_its_own_generation(tmp_path, monkeypa
         try:
             await await_or_fail(entered.wait(), what="join A installs pending replay before history I/O")
             if replacement:
-                newer = (await client.request(3, JOIN, {"session_id": sid}))["result"]
-                controllers.complete_interaction_generation(peer, old_generation)
-                stream = newer["replay"]["stream_id"]
+                with controllers.interaction_use(peer) as old_use:
+                    assert old_use.interaction_is_current()
+                    newer = (await client.request(3, JOIN, {"session_id": sid}))["result"]
+                    controllers.complete_interaction_generation(peer, old_generation)
+                    assert not old_use.interaction_is_current()
+                    stream = newer["replay"]["stream_id"]
             else:
                 await owner_peer.close()
                 # test-contract: seam a pending replay still keeps the control attached.
@@ -471,6 +516,7 @@ async def test_join_failure_only_completes_its_own_generation(tmp_path, monkeypa
             if replacement:
                 assert connections.replay.stream_id(peer) == stream
                 with controllers.interaction_use(peer) as use:
+                    assert use.interaction_is_current()
                     assert use.runtime.session_id == sid
             else:
                 assert connections.replay.scope_for(peer) is None

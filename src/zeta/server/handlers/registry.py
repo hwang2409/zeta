@@ -419,7 +419,8 @@ async def session_settings(client, request_id, params, controller):
 
 async def set_settings(client, request_id, params, controller):
     runtime, _store = await _mutable_store(controller, params)
-    participant = not controller.is_current_binding(client)
+    authorize_commit = controller.interaction_is_current
+    participant = authorize_commit is not None
     if participant:
         if params.keys() - {"session_id", "approval_mode"}:
             raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "participants can only set approval_mode")
@@ -435,7 +436,7 @@ async def set_settings(client, request_id, params, controller):
         if mode == "allow" and runtime.enforce_approvals:
             error = ErrorDescriptor.APPROVAL_MODE_ENFORCED
             raise ProtocolError(error, error.meaning)
-    changed = await model_selection.apply_rpc(runtime, model, mode)
+    changed = await model_selection.apply_rpc(runtime, model, mode, authorize_commit=authorize_commit)
     applied = settings.settings(runtime, include_relay_authority=False)
     if changed:
         client.server.publish_session_event(

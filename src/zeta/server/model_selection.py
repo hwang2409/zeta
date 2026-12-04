@@ -5,12 +5,15 @@ Keep a durable fallback until the selected model completes its first response.
 This uses the existing protocol 1.1 settings RPC and ordinary error events.
 """
 
+from collections.abc import Callable
+
 from ..accounts import (
     AccountCredentialLockTimeoutError,
     AccountId,
     account_provider,
     api_key_mode,
 )
+from ..accounts.session import ModelSwitchUnauthorized
 from ..core.approval import ApprovalDecision
 from ..core.session import SessionMetadata, persist_metadata_change
 from ..core.slash import resolve_session_budget
@@ -28,7 +31,12 @@ def validate(model: str | None, mode: str) -> None:
 
 
 async def apply(
-    runtime: ServerRuntime, model: str | None, mode: str, *, reverting: bool = False
+    runtime: ServerRuntime,
+    model: str | None,
+    mode: str,
+    *,
+    reverting: bool = False,
+    authorize_commit: Callable[[], bool] | None = None,
 ) -> bool:
     loop = runtime.loop
     context = loop.account_context
@@ -114,7 +122,7 @@ async def apply(
         )
 
     authoritative = await context.switch_model(
-        loop, prepare=prepare, build_backend=build_backend
+        loop, prepare=prepare, build_backend=build_backend, authorize_commit=authorize_commit,
     )
     if reverting and runtime.metadata.model_fallback is not None:
         expected_provider, expected_model = runtime.metadata.model_fallback[:2]
@@ -133,9 +141,16 @@ async def apply(
     return previous != (authoritative.provider, authoritative.model, approval_mode)
 
 
-async def apply_rpc(runtime: ServerRuntime, model: str | None, mode: str) -> bool:
+async def apply_rpc(
+    runtime: ServerRuntime, model: str | None, mode: str, *,
+    authorize_commit: Callable[[], bool] | None = None,
+) -> bool:
     try:
-        return await apply(runtime, model, mode)
+        return await apply(runtime, model, mode, authorize_commit=authorize_commit)
+    except ModelSwitchUnauthorized as exc:
+        raise ProtocolError(
+            ErrorDescriptor.NO_ACTIVE_SESSION, "session settings authority is no longer current"
+        ) from exc
     except AccountCredentialLockTimeoutError as exc:
         raise ProtocolError(
             ErrorDescriptor.ACCOUNT_LOCK_TIMEOUT,
