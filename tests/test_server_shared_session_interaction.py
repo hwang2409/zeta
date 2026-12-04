@@ -154,6 +154,44 @@ async def test_shared_settings_refuses_commit_without_authority(tmp_path, monkey
 
 
 @pytest.mark.asyncio
+async def test_participant_settings_ended_mid_request_do_not_commit(tmp_path, monkeypatch):
+    switch_model = SessionAccountContext.switch_model
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def held_switch(context, loop, *args, **kwargs):
+        entered.set()
+        await release.wait()
+        return await switch_model(context, loop, *args, **kwargs)
+
+    # test-contract: seam hold an admitted settings request so its interaction can end before commit.
+    monkeypatch.setattr(SessionAccountContext, "switch_model", held_switch)
+    async with shared(tmp_path) as (server, owner, owner_peer, client, _, sid, _):
+        target = {"session_id": sid}
+        assert "result" in await client.request(2, JOIN, target)
+        runtime = server.controllers.session_of(owner_peer).runtime
+        initial = await asyncio.to_thread(runtime.manager.read_metadata, sid)
+        policy = runtime.policy.default
+        assert initial.approval_mode != "allow"
+
+        pending = asyncio.create_task(client.request(3, "set_settings", {**target, "approval_mode": "allow"}))
+        await await_or_fail(entered.wait(), what="participant settings request enters the transaction")
+        server.connections.invalidate_replay_scope(ReplayScopeId.top(sid), "evicted")
+        release.set()
+        reply = await await_or_fail(pending, what="participant settings reply")
+
+        persisted = await asyncio.to_thread(runtime.manager.read_metadata, sid)
+        assert persisted.to_storage_dict() == initial.to_storage_dict()
+        assert runtime.policy.default == policy
+        assert "error" in reply, reply
+        # The owner's next response drains any change event already sent to it.
+        assert "result" in await owner.request(3, "session_settings", target)
+        assert not any(
+            frame.get("params", {}).get("event") == "session_settings_changed"
+            for frame in owner.wire_received
+        )
+
+
+@pytest.mark.asyncio
 async def test_participant_cannot_set_allow_under_enforcement(tmp_path):
     (tmp_path / "settings.toml").write_text("enforce_approvals = true\n")
     async with shared(tmp_path) as (_, owner, _, client, _, sid, _):
