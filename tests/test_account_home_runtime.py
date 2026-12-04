@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from tests.support.storage_homes import initialize_storage_home
-from zeta.accounts import AccountError, AccountId
+from zeta.accounts import AccountCredentialLockTimeoutError, AccountError, AccountId
 from zeta.oauth import OAuthTokens, ProviderLoginRequiredError
 from zeta.providers.codex import CodexBackend
 from zeta.server.runtime import ServerRuntime
@@ -157,6 +157,15 @@ async def test_account_home_rejects_unverified_directory(tmp_path: Path):
         other.rename(home)
         with pytest.raises(AccountError, match="account home directory was replaced"):
             await asyncio.to_thread(bound.store.list_display)
+
+        def enter_timed_guard():
+            with bound.store.lifecycle_guard(AccountId("codex", "work"), timeout=0.1):
+                pytest.fail("timed guard admitted a replaced account home")
+
+        with pytest.raises(AccountError) as error:
+            await asyncio.to_thread(enter_timed_guard)
+        assert not isinstance(error.value, AccountCredentialLockTimeoutError), str(error.value)
+        assert str(error.value) == "account home directory was replaced"
         assert await asyncio.to_thread(homes.open, home) is not bound
     finally:
         await homes.close()
