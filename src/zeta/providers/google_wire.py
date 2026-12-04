@@ -19,6 +19,7 @@ from uuid import uuid4
 
 import httpx
 
+from ..core.upstream_response import UpstreamResponse
 from ..oauth import (
     _GOOGLE_API_ORIGIN,
     _GOOGLE_IDENTIFIER,
@@ -92,6 +93,7 @@ class GoogleWireError(RuntimeError):
         self.operation = operation
         self.kind = kind
         self.http_status = http_status
+        self.upstream_response = UpstreamResponse(http_status) if http_status is not None else None
         self.wire_code = wire_code
         super().__init__(operation, kind, http_status, wire_code)
 

@@ -672,3 +672,45 @@ assert termios.tcgetattr(0) == original
     finally:
         os.close(tty)
         os.close(primary)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("failure", "status", "diagnostic"), [
+    ("invalid-header", 502, '{"stage":"upstream","upstream_status":500}'),
+    ("exception", 500, '{"stage":"local"}'),
+    ("close-exception", 500, '{"stage":"upstream","upstream_status":500}'),
+    ("upstream-500", 503, '{"stage":"upstream","upstream_status":500}'),
+])
+async def test_codex_failure_diagnostics(tmp_path, monkeypatch, capsys, failure, status, diagnostic):
+    monkeypatch.setenv("ZETA_ACCOUNT_HOME", str(tmp_path))
+    creds = named_account_credentials(tmp_path, "codex", "fixture")
+    creds.save(OAuthTokens(_token("fixture-id"), "synthetic-refresh", 4_000_000_000))
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"body-canary"
+
+        async def aclose(self):
+            raise RuntimeError("close-canary")
+
+    def upstream(request):
+        if failure == "exception":
+            raise RuntimeError("exception-canary")
+        if failure == "close-exception":
+            return httpx.Response(500, headers={"Content-Length": "11"}, stream=Body())
+        return httpx.Response(500, headers={"Content-Encoding": "bad"} if failure == "invalid-header" else {},
+                              content=b"body-canary")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        proxy = ProxyRuntime(tmp_path, _codex_account=creds.account, _codex_client=client)
+        try:
+            port, bearer = await proxy.bind_codex()
+            await proxy.admit_codex()
+            reply = await _send(port, bearer, _BODY)
+        finally:
+            cleanup = _Cleanup()
+            await proxy.close_codex(cleanup, cleanup, cleanup)
+    assert reply.startswith(f"HTTP/1.1 {status} ".encode())
+    stderr = capsys.readouterr().err
+    assert "canary" not in stderr + reply.decode()
+    assert f"subscription proxy failure: {diagnostic}\n" in stderr

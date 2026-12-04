@@ -299,7 +299,9 @@ async def test_registered_account_catalog_and_fixed_provider_error(fake, caplog,
             assert_error(await exchange(desc, gemini_wire(desc, start=b"POST " + path + b" HTTP/1.1")), 404)
         assert_error(await exchange(desc, gemini_wire(desc)), 502)
     assert len(transport.requests) == 1
-    logs = caplog.text + capsys.readouterr().err
+    stderr = capsys.readouterr().err
+    assert 'subscription proxy failure: {"stage":"upstream","upstream_status":403}\n' in stderr
+    logs = caplog.text + stderr
     for value in (desc["bearer"], "account-canary", "model-canary", "provider-canary", "prompt-canary"):
         assert value not in logs
 
@@ -368,6 +370,7 @@ raise SystemExit(main(['subscription-proxy', '--port', '0']))
         proc.terminate()
         stdout, stderr = await asyncio.wait_for(proc.communicate(), 10)
         assert proc.returncode == 0 and not stdout and not path.exists()
+        assert b'subscription proxy failure: {"stage":"local"}\n' in stderr
         assert b"unexpected Google side effect" not in stderr
         assert desc["bearer"].encode() not in stderr and b"prompt-canary" not in stderr
     finally:
@@ -381,7 +384,7 @@ raise SystemExit(main(['subscription-proxy', '--port', '0']))
     (ProviderLoginRequiredError("provider-canary"), 401, ("UNAUTHENTICATED", "Provider authentication failed.")),
     (RuntimeError("provider-canary"), 500, None),
 ])
-async def test_fixed_exception_at_completion_seam(tmp_path, monkeypatch, error, status, fault):
+async def test_fixed_exception_at_completion_seam(tmp_path, monkeypatch, capsys, error, status, fault):
     async def failure(*args):
         raise error
 
@@ -389,3 +392,4 @@ async def test_fixed_exception_at_completion_seam(tmp_path, monkeypatch, error, 
     monkeypatch.setattr(runtime.ProxyRuntime, "_backend", failure)
     async with listener(tmp_path) as (_, desc):
         assert_error(await exchange(desc, gemini_wire(desc)), status, fault=fault)
+    assert 'subscription proxy failure: {"stage":"local"}\n' in capsys.readouterr().err

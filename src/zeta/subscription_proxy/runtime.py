@@ -6,11 +6,9 @@ import os
 import secrets
 import signal
 import stat
-import sys
 import time
 from collections import deque
 from concurrent.futures import Future
-from contextlib import suppress
 from http import HTTPStatus
 from ipaddress import ip_address
 from pathlib import Path
@@ -23,6 +21,7 @@ from ..accounts.publication import atomic_publish
 from ..accounts.registry import AccountId
 from ..core.http_privacy import private_http_io
 from ..core.session import account_home, env_home
+from ..core.upstream_response import response_from_error
 from ..protocol.types import (
     OwnedCompletionBackend,
     StreamEventType,
@@ -36,7 +35,8 @@ from ..runtime.offload import await_joined_offload
 from . import anthropic, chat, gemini, request, routing
 from .codex_child import CodexStartupError
 from .codex_wire import CodexWire, send_error
-from .errors import Fault, Rejected, classify
+from .errors import Fault, Rejected, classify, record_failure, request_diagnostics
+from .errors import status as _status
 from .responses import MODEL, InvalidResponses, ResponsesLimit, rewrite_request
 from .status import NS, ProcessStatusSnapshot
 
@@ -46,11 +46,6 @@ COMPLETION_SECONDS = 30 * 60
 DRAIN_SECONDS = 2
 SETTLE_SECONDS = 5
 SHUTDOWN_SECONDS = 10
-
-
-def _status(text: str) -> None:
-    with suppress(OSError):
-        print(text, file=sys.stderr, flush=True)
 
 
 def _cancel(task: asyncio.Task) -> None:
@@ -116,12 +111,13 @@ async def _terminal(run, output):
         if event.type is StreamEventType.ASSISTANT_RESET:
             terminal = None
         elif event.type is StreamEventType.ERROR:
-            raise Rejected(classify(event.error) if event.error else Fault.UPSTREAM)
+            raise Rejected(classify(event.error) if event.error else Fault.UPSTREAM,
+                           upstream_response=event.upstream_response)
         elif event.type is StreamEventType.RETRY and event.data.get("kind") == "provider_rate_limit_hold":
             limited = event.data.get("limit") == "subscription" or event.data.get("status_code") == 429
-            raise Rejected(Fault.LIMITED if limited else Fault.UPSTREAM)
+            raise Rejected(Fault.LIMITED if limited else Fault.UPSTREAM, upstream_response=event.upstream_response)
         elif terminal is not None:
-            raise Rejected(Fault.UPSTREAM)
+            raise Rejected(Fault.UPSTREAM, upstream_response=terminal.upstream_response)
         elif event.type is StreamEventType.MESSAGE_END:
             terminal = event
         elif output is not None:
@@ -240,6 +236,7 @@ class ProxyRuntime:
             try:
                 writer.transport.set_write_buffer_limits(high=128 * 1024, low=64 * 1024)
                 if not await asyncio.to_thread(self._account.store.is_registered, account):
+                    record_failure()
                     await send_error(writer, "account_not_found")
                     return
                 if self._closing or connection.gone:
@@ -250,6 +247,7 @@ class ProxyRuntime:
                 self._admitted.discard(active)
                 connection.active = None
             return
+        record_failure()
         if not connection.gone and not self._closing:
             await send_error(writer, code)
 
@@ -309,71 +307,84 @@ class ProxyRuntime:
         reader = connection.reader
         try:
             if self._codex_account is not None:
-                await self._serve_codex(connection, writer)
+                with request_diagnostics():
+                    try:
+                        await self._serve_codex(connection, writer)
+                    except Exception:  # noqa: BLE001 - no exception text at the proxy boundary
+                        record_failure(upstream=False)
                 return
             while not (self._closing or connection.gone):
                 async with asyncio.timeout(request.IDLE_SECONDS):
                     first = await reader.read(1)
                 if not first:
                     return
-                request_id = f"req_{uuid4().hex}"
-                close = False
-                retry = False
-                kind = None
-                try:
-                    async with asyncio.timeout(request.HEADER_SECONDS):
-                        target = await request.target(reader, first)
-                        kind = target.kind
-                        if kind is request.Kind.GEMINI and target.model is None:
-                            raise Rejected()
-                        length, close = await request.envelope(
-                            reader, kind, self._host, self._bearer, self._invalid_auth,
-                        )
-                    if self._closing or connection.gone:
+                with request_diagnostics():
+                    try:
+                        if await self._serve_request(connection, writer, first):
+                            return
+                    except Exception:  # noqa: BLE001 - no exception text at the proxy boundary
+                        record_failure(upstream=False)
                         return
-                    if len(self._admitted) >= ACTIVE:
-                        raise Rejected(Fault.BUSY)
-                    body = await request.body(reader, length)
-                    if target.model is not None:
-                        item = gemini.parse(body, target.model)
-                    else:
-                        parser = chat.parse if kind is request.Kind.CHAT else anthropic.parse
-                        item = parser(body)
-                    if self._closing or connection.gone:
-                        return
-                    if len(self._admitted) >= ACTIVE:
-                        raise Rejected(Fault.BUSY)
-                    result = await self._admit(connection, writer, item)
-                    if result is None:
-                        return
-                    status, data = self._project_result(kind, request_id, result)
-                except Rejected as exc:
-                    status, data = self._project_result(kind, request_id, exc.fault)
-                    close = True
-                    retry = exc.fault is Fault.BUSY
-                except TimeoutError:
-                    status, data = self._project_result(kind, request_id, Fault.INVALID)
-                    close = True
-                if connection.gone or writer.is_closing():
-                    return
-                close = close or self._closing
-                content = json.dumps(data, allow_nan=False, separators=(",", ":")).encode("ascii")
-                writer.write(
-                    f"HTTP/1.1 {status} {HTTPStatus(status).phrase}\r\n"
-                    f"Content-Type: application/json\r\nContent-Length: {len(content)}\r\n"
-                    f"Connection: {'close' if close else 'keep-alive'}\r\n".encode("ascii")
-                    + (b"Retry-After: 1\r\n" if retry else b"") + b"\r\n" + content
-                )
-                async with asyncio.timeout(request.IDLE_SECONDS):
-                    await writer.drain()
-                if close:
-                    return
         except (OSError, TimeoutError, asyncio.CancelledError):
             return
-        except Exception:  # noqa: BLE001 - never expose an exception at the proxy boundary
-            _status("subscription proxy connection failed")
         finally:
             writer.close()
+
+    async def _serve_request(self, connection: _Connection, writer: asyncio.StreamWriter, first: bytes) -> bool:
+        reader = connection.reader
+        request_id = f"req_{uuid4().hex}"
+        close = False
+        retry = False
+        kind = None
+        try:
+            async with asyncio.timeout(request.HEADER_SECONDS):
+                target = await request.target(reader, first)
+                kind = target.kind
+                if kind is request.Kind.GEMINI and target.model is None:
+                    raise Rejected()
+                length, close = await request.envelope(
+                    reader, kind, self._host, self._bearer, self._invalid_auth,
+                )
+            if self._closing or connection.gone:
+                return True
+            if len(self._admitted) >= ACTIVE:
+                raise Rejected(Fault.BUSY)
+            body = await request.body(reader, length)
+            if target.model is not None:
+                item = gemini.parse(body, target.model)
+            else:
+                parser = chat.parse if kind is request.Kind.CHAT else anthropic.parse
+                item = parser(body)
+            if self._closing or connection.gone:
+                return True
+            if len(self._admitted) >= ACTIVE:
+                raise Rejected(Fault.BUSY)
+            result = await self._admit(connection, writer, item)
+            if result is None:
+                return True
+            status, data = self._project_result(kind, request_id, result)
+        except Rejected as exc:
+            record_failure()
+            status, data = self._project_result(kind, request_id, exc.fault)
+            close = True
+            retry = exc.fault is Fault.BUSY
+        except TimeoutError:
+            record_failure()
+            status, data = self._project_result(kind, request_id, Fault.INVALID)
+            close = True
+        if connection.gone or writer.is_closing():
+            return True
+        close = close or self._closing
+        content = json.dumps(data, allow_nan=False, separators=(",", ":")).encode("ascii")
+        writer.write(
+            f"HTTP/1.1 {status} {HTTPStatus(status).phrase}\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {len(content)}\r\n"
+            f"Connection: {'close' if close else 'keep-alive'}\r\n".encode("ascii")
+            + (b"Retry-After: 1\r\n" if retry else b"") + b"\r\n" + content
+        )
+        async with asyncio.timeout(request.IDLE_SECONDS):
+            await writer.drain()
+        return close
 
     @staticmethod
     def _project_result(kind, request_id, result):
@@ -420,6 +431,7 @@ class ProxyRuntime:
     async def _complete(self, item, writer):
         backend: OwnedCompletionBackend | None = None
         run = None
+        terminal = None
         stream = isinstance(item, chat.ChatRequest) and item.stream
         projection = chat.Response(item.model) if isinstance(item, chat.ChatRequest) else None
         output = _ChatStream(writer, projection) if stream else None
@@ -446,10 +458,14 @@ class ProxyRuntime:
                             payload = projection.project(terminal) if projection else anthropic.project(terminal, item.model)
                         json.dumps(payload, allow_nan=False)
                     except (ValueError, TypeError, AttributeError, RecursionError):
-                        raise Rejected(Fault.UPSTREAM) from None
+                        raise Rejected(Fault.UPSTREAM, upstream_response=terminal.upstream_response) from None
                     return payload
             except Exception as exc:  # noqa: BLE001 - project errors without exception text
-                return None if output is not None and output.started else classify(exc)
+                fault = classify(exc)
+                upstream = True if run is not None and fault in (Fault.UPSTREAM, Fault.LIMITED) else None
+                response = response_from_error(exc) or (terminal.upstream_response if terminal is not None else None)
+                record_failure(response, upstream=upstream)
+                return None if output is not None and output.started else fault
             finally:
                 try:
                     if run is not None:

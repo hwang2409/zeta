@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 from collections.abc import AsyncIterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlencode
@@ -18,6 +18,7 @@ from urllib.parse import urlencode
 import httpx
 
 from ..accounts.store import AccountCredentials
+from ..core.upstream_response import UpstreamResponse, response_from_error
 from ..oauth import OAuthTokens, _display_metadata, error_body_excerpt
 from .anthropic_payload import (
     ANTHROPIC_MAX_BASE64_CHARACTERS,
@@ -41,6 +42,8 @@ from .anthropic_errors import (
     AnthropicHTTPError,
     AnthropicStreamError,
     http_error as _http_error,
+    error_body_type,
+    public_error_type,
 )
 from .completion import (
     MAX_STALL_RETRIES,
@@ -336,21 +339,20 @@ class AnthropicCredentialDriver:
                 f"{self.provider_label} OAuth token refresh failed with HTTP "
                 f"{response.status_code}"
             )
-            if outcome is OAuthRefreshFailure.LOGIN_REQUIRED:
-                raise AnthropicLoginRequiredError(
-                    message, status_code=response.status_code
-                )
-            raise self.http_error_type(
-                message,
-                status_code=response.status_code,
-                retryable=outcome is OAuthRefreshFailure.TRANSIENT,
+            error = (
+                AnthropicLoginRequiredError(message, status_code=response.status_code)
+                if outcome is OAuthRefreshFailure.LOGIN_REQUIRED else
+                self.http_error_type(message, status_code=response.status_code,
+                                     retryable=outcome is OAuthRefreshFailure.TRANSIENT)
             )
+            error.upstream_response = UpstreamResponse(response.status_code, error_body_type(response_body))
+            raise error
         try:
             return _tokens_from_response(response.json(), refresh_token)
         except (TypeError, ValueError, json.JSONDecodeError) as exc:
-            raise self.auth_error_type(
-                f"{self.provider_label} OAuth token response is invalid"
-            ) from exc
+            error = self.auth_error_type(f"{self.provider_label} OAuth token response is invalid")
+            error.upstream_response = UpstreamResponse(response.status_code)
+            raise error from exc
 
     def auth_headers(self, token: str) -> dict[str, str]:
         return {"authorization": f"Bearer {token}"}
@@ -619,6 +621,7 @@ class AnthropicBackend(CompletionBackend):
         stream_context = None
         entered = False
         completed = False
+        status = None
         primary_exception: BaseException | None = None
         try:
             if token is None:
@@ -672,6 +675,7 @@ class AnthropicBackend(CompletionBackend):
             )
             response = await stream_context.__aenter__()
             entered = True
+            status = response.status_code
             try:
                 if response.status_code >= 400:
                     account = getattr(self.token_store, "account", None)
@@ -688,6 +692,8 @@ class AnthropicBackend(CompletionBackend):
                     stream_started_at=stream_started_at,
                 ):
                     completed = is_completion_sentinel(event)
+                    if self._registered_account_only and event.type is StreamEventType.MESSAGE_END:
+                        event = replace(event, upstream_response=UpstreamResponse(status))
                     yield event
             except AnthropicBackendError as exc:
                 primary_exception = exc
@@ -718,6 +724,11 @@ class AnthropicBackend(CompletionBackend):
                 provider="claude",
             )
             if primary_exception is not None:
+                if status is not None and isinstance(primary_exception, Exception):
+                    facts = response_from_error(primary_exception)
+                    if facts is None:
+                        kind = getattr(primary_exception, "anthropic_error_type", None)
+                        primary_exception.upstream_response = UpstreamResponse(status, kind)
                 raise primary_exception
 
     def _record_retry_exhausted(self, error: RuntimeError, retries: int) -> None:
@@ -941,13 +952,15 @@ def _translate_event(
         if not isinstance(detail, Mapping):
             raise AnthropicStreamError("Anthropic stream error payload is invalid")
         error = decode_stream_error(detail, include_message=True)
-        raise AnthropicStreamError(
+        failure = AnthropicStreamError(
             error.message,
             code=error.code,
             status_code=error.status_code,
             retryable=error.retry_reason is not None,
             retry_reason=error.retry_reason,
         )
+        failure.anthropic_error_type = public_error_type(detail)
+        raise failure
     if event_type == "message_start":
         message = payload.get("message", {})
         if isinstance(message, Mapping):

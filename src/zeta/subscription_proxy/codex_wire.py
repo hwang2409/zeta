@@ -10,11 +10,13 @@ import httpx
 from ..accounts import AccountError
 from ..accounts.store import AccountCredentialLockTimeoutError, AccountCredentials
 from ..codex import CodexAuthError
+from ..core.upstream_response import UpstreamResponse, response_from_error
 from ..providers.transport import (
     CodexResponseRejected,
     CodexResponsesTransport,
     HTTPClientLease,
 )
+from .errors import record_failure
 from .responses import InvalidResponses, validated_sse
 
 _ERRORS = {
@@ -78,17 +80,21 @@ class CodexWire:
             if status is None:
                 return
             code = _UPSTREAM[status]
-        except AccountCredentialLockTimeoutError:
-            code = "busy"
-        except (AccountError, CodexAuthError):
-            code = "account_auth"
-        except (TimeoutError, httpx.TimeoutException):
-            code = "upstream_timeout"
-        except httpx.ConnectError:
-            code = "upstream_unavailable"
-        except (httpx.HTTPError, InvalidResponses, CodexResponseRejected):
-            code = "bad_upstream"
-        except Exception:  # noqa: BLE001 - no secret-bearing errors cross the wire.
-            code = "local_failure"
+            response_facts = UpstreamResponse(status)
+        except Exception as exc:  # noqa: BLE001 - no secret-bearing errors cross the wire.
+            response_facts = response_from_error(exc)
+            if isinstance(exc, AccountCredentialLockTimeoutError):
+                code = "busy"
+            elif isinstance(exc, (AccountError, CodexAuthError)):
+                code = "account_auth"
+            elif isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+                code = "upstream_timeout"
+            elif isinstance(exc, httpx.ConnectError):
+                code = "upstream_unavailable"
+            elif isinstance(exc, (httpx.HTTPError, InvalidResponses, CodexResponseRejected)):
+                code = "bad_upstream"
+            else:
+                code = "local_failure"
+        record_failure(response_facts, upstream=True if code in {"bad_upstream", "upstream_timeout", "upstream_unavailable"} else None)
         if not committed and not closing() and not writer.is_closing():
             await send_error(writer, code)

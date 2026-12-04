@@ -342,7 +342,7 @@ async def test_stream_grammar_failure_before_commit(fake, body):
     (record(native(finish="FUNCTION_CALL")) + _DONE, 5),
     (delta({"text": "x"}) * 8192, 30),
 ], ids=["missing-terminal", "early-done", "missing-done", "trailing", "extra-terminal", "bad-finish", "count"])
-async def test_stream_grammar_failure_after_commit_closes_without_retry(fake, tail, timeout):
+async def test_stream_grammar_failure_after_commit_closes_without_retry(fake, capsys, tail, timeout):
     _, transport, _, _ = fake
     transport.ready()
     transport.stream(delta({"text": "partial"}) + tail)
@@ -351,6 +351,7 @@ async def test_stream_grammar_failure_after_commit_closes_without_retry(fake, ta
         frames = await read_stream(reader)
     assert frames and all(isinstance(frame, dict) and frame["choices"][0]["finish_reason"] is None for frame in frames)
     assert len(transport.requests) == 1
+    assert 'subscription proxy failure: {"stage":"upstream","upstream_status":200}\n' in capsys.readouterr().err
 
 
 @pytest.mark.asyncio

@@ -546,3 +546,141 @@ async def test_stop_rejects_refresh_prepared_by_an_admitted_request(fake_home, m
                 if stopping is not None:
                     await await_or_fail(stopping, what="proxy settles the prepared request")
     assert attempts == [], "stop must close refresh admission before a prepared request can refresh"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("upstream_status", "content", "proxy_status", "error_type"), [
+    (500, b'{"type":"error","error":{"type":"api_error","message":"message-canary"}}', 502, "api_error"),
+    (403, b'{"type":"error","error":{"type":"permission_error","message":"message-canary"}}', 401, "permission_error"),
+    (429, b'{"type":"error","error":{"type":"rate_limit_error","message":"message-canary"}}', 429, "rate_limit_error"),
+    (500, b'{"type":"error","error":{"type":"personal-canary","message":"message-canary"}}', 502, None),
+    (500, b'{"type":"error","error":{"type":"api_error","message":[]}}', 502, None),
+    (500, b'{"error":{"type":"api_error","message":"message-canary"}}', 502, None),
+    (500, b'<html>body-canary</html>', 502, None),
+    (500, b'\xffbody-canary', 500, None),
+    (500, b'[' * 1200 + b']' * 1200, 500, None),
+    (200, b'data: {"type":"error","error":{"type":"invalid_request_error","status_code":400,"message":"message-canary"}}\n\n',
+     502, "invalid_request_error"),
+    (200, b'data: {"bad":' + b'[' * 1200 + b']' * 1200 + b'}\n\n', 502, None),
+    (200, b'not an SSE event', 502, None),
+], ids=["http-500", "auth", "hold", "unknown-type", "wrong-message-type", "missing-envelope-type", "html",
+        "invalid-encoding-500", "nested-http-500", "sse-error", "nested-sse", "invalid-sse"])
+async def test_claude_failure_diagnostics(fake_home, monkeypatch, capsys,
+                                         upstream_status, content, proxy_status, error_type):
+    named_account_credentials(fake_home, "anthropic", "one").save(OAuthTokens("access-canary", "refresh-canary", 4_000_000_000))
+    attempts = []
+
+    def upstream(request):
+        assert str(request.url) == "http://127.0.0.1/fake-messages"
+        attempts.append(request.url.path)
+        return httpx.Response(upstream_status, content=content, headers={
+            "Set-Cookie": "cookie-canary", "Retry-After": "3600",
+        })
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        class FakeBackend(AnthropicBackend):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs, client=client, base_url="http://127.0.0.1/fake-messages")
+
+        monkeypatch.setattr(provider_factory, "AnthropicBackend", FakeBackend)
+        async with launched(fake_home, factory=provider_factory.build_backend) as (_, descriptor):
+            status, headers, data = await exchange(descriptor, wire(descriptor))
+            # Reuse the listener to prove a later local failure cannot pick up response metadata.
+            assert (await exchange(descriptor, wire(descriptor, b"{}")))[0] == 400
+
+    assert attempts == ["/fake-messages"]
+    assert status == proxy_status
+    assert "set-cookie" not in headers
+    stderr = capsys.readouterr().err
+    assert "canary" not in stderr + json.dumps(data)
+    expected = {"stage": "upstream", "upstream_status": upstream_status}
+    if error_type is not None:
+        expected["anthropic_error_type"] = error_type
+    lines = [json.loads(line.removeprefix("subscription proxy failure: ")) for line in stderr.splitlines()
+             if line.startswith("subscription proxy failure: ")]
+    assert lines == [expected, {"stage": "local"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail", ["build", "not-owned", "run", "error-event"])
+async def test_claude_local_500_diagnostics(fake_home, capsys, fail):
+    from zeta.protocol.types import ErrorInfo, StreamEvent, StreamEventType
+
+    named_account_credentials(fake_home, "anthropic", "one").save(OAuthTokens("access-canary", "refresh-canary", 4_000_000_000))
+
+    class Backend:
+        provider = "claude"
+        model = "claude-sonnet-4-6"
+        connection_setup_count = 0
+        retire = forbidden
+
+        async def aclose(self, **kwargs):
+            pass
+
+        def complete(self, *args, **kwargs):
+            return self.events()
+
+        async def events(self):
+            if fail == "run":
+                raise RuntimeError("local-exception-canary")
+            yield StreamEvent(StreamEventType.ERROR, error=ErrorInfo("unexpected", "local-exception-canary"))
+
+    def factory(*args, **kwargs):
+        if fail == "build":
+            raise RuntimeError("local-exception-canary")
+        return (object() if fail == "not-owned" else Backend()), None
+
+    async with launched(fake_home, factory=factory) as (_, descriptor):
+        status, _, data = await exchange(descriptor, wire(descriptor))
+    assert status == 500
+    assert data["error"] == {"type": "api_error", "message": "Local proxy failed."}
+    stderr = capsys.readouterr().err
+    assert "canary" not in stderr
+    assert 'subscription proxy failure: {"stage":"local"}\n' in stderr
+
+
+@pytest.mark.asyncio
+async def test_claude_shared_refresh_failure_diagnostics(fake_home, monkeypatch, capsys):
+    from zeta.accounts.home import _RefreshTasks
+
+    named_account_credentials(fake_home, "anthropic", "one").save(OAuthTokens("expired-canary", "refresh-canary", 1))
+    waiting = asyncio.Event()
+    observed = []
+    calls = []
+    observe = _RefreshTasks.observe
+
+    async def observe_waiter(task, *, join):
+        observed.append(task)
+        if len(observed) == 2:
+            waiting.set()
+        return await observe(task, join=join)
+
+    async def upstream(request):
+        assert str(request.url) == "http://127.0.0.1/fake-refresh"
+        calls.append(request.url.path)
+        await await_or_fail(waiting.wait(), what="both requests await the same refresh")
+        return httpx.Response(400, json={"type": "error", "error": {
+            "type": "authentication_error", "code": "invalid_grant", "message": "body-canary",
+        }})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        class FakeBackend(AnthropicBackend):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs, client=client, base_url="http://127.0.0.1/fake-messages")
+                self.token_store._driver.token_url = "http://127.0.0.1/fake-refresh"
+
+        # test-contract: seam ensure the fake refresh fails only after both real proxy requests join it.
+        monkeypatch.setattr(_RefreshTasks, "observe", staticmethod(observe_waiter))
+        monkeypatch.setattr(provider_factory, "AnthropicBackend", FakeBackend)
+        async with (
+            launched(fake_home, factory=provider_factory.build_backend) as (_, descriptor),
+            asyncio.TaskGroup() as group,
+        ):
+            replies = [group.create_task(exchange(descriptor, wire(descriptor))) for _ in range(2)]
+    assert len(observed) == 2 and observed[0] is observed[1]
+    assert calls == ["/fake-refresh"]
+    assert [reply.result()[0] for reply in replies] == [401, 401]
+    stderr = capsys.readouterr().err
+    assert "canary" not in stderr
+    assert stderr.count('subscription proxy failure: {"stage":"upstream","upstream_status":400,'
+                        '"anthropic_error_type":"authentication_error"}\n') == 2
