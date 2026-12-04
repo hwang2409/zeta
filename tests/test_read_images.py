@@ -1097,37 +1097,62 @@ async def test_prepare_image_accepts_valid_worker_replies(worker_reply):
 
 
 @pytest.mark.asyncio
-async def test_canceling_image_normalization_kills_worker(
+async def test_canceling_image_normalization_reaps_worker_and_joins_helpers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = tmp_path / "image.png"
     _write_compressed_png(path, 9_000, 1)
-    started = asyncio.Event()
-    killed = asyncio.Event()
+    communication_started = asyncio.Event()
+    watcher_started = asyncio.Event()
+    communication_finalized = asyncio.Event()
+    watcher_finalized = asyncio.Event()
+    block = asyncio.Event()
+    helpers: set[asyncio.Task[object]] = set()
+    reaped = False
 
     class HangingProcess:
         returncode: int | None = None
 
         async def communicate(self) -> tuple[bytes, bytes]:
-            started.set()
-            await asyncio.Event().wait()
+            helper = asyncio.current_task()
+            assert helper is not None
+            helpers.add(helper)
+            communication_started.set()
+            try:
+                await asyncio.wait_for(block.wait(), 10)
+            finally:
+                communication_finalized.set()
             raise AssertionError("unreachable")
 
         def kill(self) -> None:
             self.returncode = -9
-            killed.set()
 
         async def wait(self) -> int:
-            return self.returncode or 0
+            nonlocal reaped
+            assert self.returncode == -9
+            reaped = True
+            return self.returncode
+
+    async def watch_worker(_process: HangingProcess) -> None:
+        helper = asyncio.current_task()
+        assert helper is not None
+        helpers.add(helper)
+        watcher_started.set()
+        try:
+            await asyncio.wait_for(block.wait(), 10)
+        finally:
+            # Model async cleanup that cannot finish in the first cancellation step.
+            release = asyncio.Event()
+            asyncio.get_running_loop().call_soon(release.set)
+            await asyncio.wait_for(release.wait(), 10)
+            watcher_finalized.set()
 
     async def create_process(*args: object, **kwargs: object) -> HangingProcess:
         return HangingProcess()
 
-    monkeypatch.setattr(
-        image_normalization.asyncio,
-        "create_subprocess_exec",
-        create_process,
-    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_process)
+    # test-contract: seam control watcher cleanup independently of the child process.
+    monkeypatch.setattr(image_normalization, "_watch_worker", watch_worker)
     task = asyncio.create_task(
         image_normalization.prepare_image(
             os.open(path, os.O_RDONLY),
@@ -1135,12 +1160,27 @@ async def test_canceling_image_normalization_kills_worker(
             policy=ANTHROPIC_IMAGE_POLICY,
         )
     )
-    await started.wait()
-    task.cancel()
+    try:
+        await asyncio.wait_for(communication_started.wait(), 10)
+        await asyncio.wait_for(watcher_started.wait(), 10)
+        task.cancel()
 
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert killed.is_set()
+        with pytest.raises(asyncio.CancelledError):
+            async with asyncio.timeout(10):
+                await task
+        assert reaped
+        assert communication_finalized.is_set(), (
+            "communication cleanup outlived prepare_image"
+        )
+        assert watcher_finalized.is_set(), "watcher cleanup outlived prepare_image"
+        assert helpers.isdisjoint(asyncio.all_tasks())
+    finally:
+        if not task.done():
+            task.cancel()
+        block.set()
+        await asyncio.wait_for(
+            asyncio.gather(task, *helpers, return_exceptions=True), 10
+        )
 
 
 @pytest.mark.asyncio
