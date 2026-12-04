@@ -558,23 +558,24 @@ class ResidentRows:
                 type(start) is not int
                 or type(end) is not int
                 or not isinstance(pinned, dict)
-                or type(pinned.get("source_seq")) is int
             ):
                 continue
             try:
                 projection = without_client_delivery_marker(Message.from_dict(pinned))
             except (KeyError, TypeError, ValueError):
                 continue
+            stored_seq = projection.metadata.pop("source_seq", None)
             digest = _message_projection_digest(projection.to_dict())
-            match = next(
+            match = max(
                 (
                     ref.seq
-                    for ref in reversed(self._branch_refs)
+                    for ref in self._branch_refs
                     if start <= ref.seq <= end
                     and isinstance(ref.facts, MessageFacts)
                     and ref.facts.projection_digest == digest
                 ),
-                None,
+                key=lambda seq: (seq == stored_seq, seq),
+                default=None,
             )
             if match is not None:
                 self._legacy_pinned_source_seqs[marker.id] = match

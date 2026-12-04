@@ -992,7 +992,9 @@ class ContextAssembler(ContextMarkerMixin):
                 tool_result=latest_user_item.message.tool_result,
                 metadata={
                     **latest_user_item.message.metadata,
-                    "source_seq": latest_user_item.entry.seq,
+                    "source_seq": latest_user_item.message.metadata.get(
+                        "source_seq", latest_user_item.entry.seq
+                    ),
                 },
             )
         view_messages = self._eviction_view_messages(
@@ -1375,23 +1377,19 @@ class ContextAssembler(ContextMarkerMixin):
 
     def _tail_boundary(self, items: Sequence[_ContextItem]) -> int:
         tail_start = max(0, len(items) - self.retained_tail)
-        while tail_start > 0 and self._is_tool_result(items[tail_start]):
-            result = items[tail_start].message.tool_result
-            if result is None:
-                break
-            call_id = result.tool_call_id
-            call_index = self._find_tool_call(items, call_id, tail_start)
-            if call_index is None:
-                break
-            tail_start = call_index
+        while tail_start > 0 and not self._is_valid_tail_boundary(items, tail_start):
+            tail_start = min(
+                (
+                    call_index
+                    for item in items[tail_start:]
+                    if (result := item.message.tool_result) is not None
+                    and (call_index := self._find_tool_call(
+                        items, result.tool_call_id, tail_start
+                    )) is not None
+                ),
+                default=0,
+            )
         return tail_start
-
-    @staticmethod
-    def _is_tool_result(item: _ContextItem) -> bool:
-        return (
-            item.message.role is MessageRole.TOOL_RESULT
-            and item.message.tool_result is not None
-        )
 
     @staticmethod
     def _find_tool_call(
