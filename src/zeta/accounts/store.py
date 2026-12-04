@@ -13,7 +13,7 @@ import os
 import stat
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import (
     AbstractAsyncContextManager,
     AbstractContextManager,
@@ -23,9 +23,10 @@ from contextlib import (
     contextmanager,
 )
 from contextvars import ContextVar
+from dataclasses import replace
 from enum import Enum
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import httpx
 
@@ -47,10 +48,16 @@ from ..oauth import (
     raise_if_unreadable,
 )
 from ..storage_format import (
+    FEATURE_EPOCHS,
     DeleteValue,
     SetValue,
+    StorageFeature,
     open_writer,
 )
+
+if TYPE_CHECKING:
+    from ..providers.google import GoogleCredentialDriver
+
 from . import availability
 from .files import (
     exists as _exists,
@@ -137,6 +144,7 @@ class AccountStore(_AccountRegistry):
         self._expected_identity: tuple[int, int] | None = None
         # Only a root's AccountHomes owns refresh tasks; a bare store refreshes in its caller.
         self._refreshes = refreshes
+        self._google_driver: GoogleCredentialDriver | None = None
 
     @contextmanager
     def _home(self) -> Iterator[int]:
@@ -229,10 +237,23 @@ class AccountStore(_AccountRegistry):
             )
             _fsync_directory(account_fd)
 
+    def _require_account_format(self, provider: str) -> None:
+        if provider != "google":
+            return
+        target = FEATURE_EPOCHS[StorageFeature.GOOGLE_ACCOUNT]
+        with open_writer(self.home) as lease:
+            current = lease.observed_epoch
+            if current < target:
+                raise AccountError(
+                    "Google account storage requires an idle home advance: "
+                    f"zeta storage-format advance --expected-epoch {current} --target-epoch {target}"
+                )
+
     @contextmanager
     def provider_login_lock(self, provider: str) -> Iterator[None]:
         if provider not in _PROVIDERS:
             raise ValueError("invalid account provider")
+        self._require_account_format(provider)
         with self._home() as home_fd:
             locks_fd = _mkdir_child_durable(home_fd, "account-locks")
             try:
@@ -425,8 +446,13 @@ class AccountStore(_AccountRegistry):
                     allowed={"oauth.json", "usage.json", "publish-pending.json"},
                 )
                 remove_account_lock_directory(home_fd, account, remove=True)
+        self._credentials_changed(account)
         suffix = f"; cleared {account.provider} default" if cleared_default else ""
         return f"logged out {account}{suffix}"
+
+    def _credentials_changed(self, account: AccountId) -> None:
+        if account.provider == "google" and self._google_driver is not None:
+            self._google_driver.credentials_changed(account)
 
     def resolve_qualified_reference(self, value: str) -> AccountId:
         try:
@@ -453,6 +479,13 @@ class AccountStore(_AccountRegistry):
         owner = _registry_reference_index(value).get((account.provider, label))
         if owner is not None and owner != account:
             raise AccountError(f"account {account.provider}:{label} already exists")
+
+    def read_credentials(
+        self, account: AccountId, *, lock_timeout: float | None = None
+    ) -> OAuthTokens | None:
+        timeout = credential_wait_timeout_seconds() if lock_timeout is None else lock_timeout
+        with self.lifecycle_guard(account, timeout=timeout) as home_fd:
+            return _read_account_tokens(home_fd, account)
 
     def credential_path(self, account: AccountId) -> Path:
         return self.accounts / account.provider / account.name / "oauth.json"
@@ -551,7 +584,7 @@ class AccountStore(_AccountRegistry):
             with _open_account_directory(home_fd, account) as account_fd:
                 pending = _read_publication_pending(account_fd)
                 if registered:
-                    tokens = _read_optional_tokens(account_fd)
+                    tokens = _read_optional_tokens(account_fd, account)
                     if pending is not None:
                         _delete_publication_pending(account_fd)
                     return tokens
@@ -563,7 +596,8 @@ class AccountStore(_AccountRegistry):
                 ):
                     _delete_publication_pending(account_fd)
                     return None
-                tokens = _tokens_from_bytes(credential)
+                tokens = _account_tokens(account, _tokens_from_bytes(credential))
+                self._require_account_format(account.provider)
                 self._register_account(home_fd, account, value)
                 _delete_publication_pending(account_fd)
                 return tokens
@@ -701,10 +735,8 @@ class AccountStore(_AccountRegistry):
     def _stage_account_tokens(
         self, account_fd: int, account: AccountId, tokens: OAuthTokens
     ) -> None:
-        tokens = _effective_tokens(account_fd, tokens)
-        publish_mapping(
-            self.home, account_fd, "oauth.json", tokens.to_dict(), atomic_publish
-        )
+        tokens = _effective_tokens(account_fd, account, tokens)
+        _publish_tokens(self.home, account_fd, tokens)
         credential = _read_optional_bytes(account_fd, "oauth.json")
         if credential is None:
             raise AccountError("OAuth credentials are invalid; login required")
@@ -806,13 +838,16 @@ class AccountCredentials:
         self._async_lock = asyncio.Lock()
 
     def read(self, *, lock_timeout: float | None = None) -> OAuthTokens | None:
-        with self.store.lifecycle_guard(
-            self.account,
-            timeout=credential_wait_timeout_seconds()
-            if lock_timeout is None
-            else lock_timeout,
+        return self.store.read_credentials(self.account, lock_timeout=lock_timeout)
+
+    @asynccontextmanager
+    async def credential_snapshot(self) -> AsyncIterator[OAuthTokens | None]:
+        async with self._async_guard(
+            registry=False, timeout=credential_wait_timeout_seconds()
         ) as home_fd:
-            return _read_account_tokens(home_fd, self.account)
+            yield await run_must_complete_thread_call(
+                lambda: _read_account_tokens(home_fd, self.account)
+            )
 
     def save(
         self,
@@ -824,7 +859,16 @@ class AccountCredentials:
         with self.store.credential_guard(self.account, timeout=lock_timeout) as home_fd:
             if cancel_event is not None and cancel_event.is_set():
                 return
-            self._publish(home_fd, tokens)
+            try:
+                self._publish(home_fd, tokens)
+            except RuntimeError as exc:
+                if self._google_login_required(exc):
+                    self._note_google_login_required()
+                raise
+            self.store._credentials_changed(self.account)
+            if self.account.provider == "google":
+                self._clear_google_auth_error()
+                return
         from .usage import clear_auth_error
 
         # after the credential locks: a usage refresh takes usage.lock, then them
@@ -832,6 +876,30 @@ class AccountCredentials:
             clear_auth_error(self.store, self.account)
         except OSError:
             pass  # the login is saved; the next usage refresh rewrites the label
+
+    def _google_login_required(self, exc: RuntimeError) -> bool:
+        return self.account.provider == "google" and getattr(exc, "kind", None) == "login_required"
+
+    def _clear_google_auth_error(self) -> None:
+        from .usage import _clear_auth_error_locked
+
+        try:
+            _clear_auth_error_locked(self.store, self.account)
+        except OSError:
+            pass  # The new credential is already durable.
+
+    def _note_google_login_required(self) -> None:
+        from .usage import _note_google_login_required
+
+        try:
+            _note_google_login_required(self.store, self.account)
+        except OSError:
+            pass  # Keep the original typed refusal if status storage is unavailable.
+
+    async def note_google_login_required(self, expected: OAuthTokens) -> None:
+        async with self.credential_snapshot() as current:
+            if current == expected:
+                await run_must_complete_thread_call(self._note_google_login_required)
 
     def bootstrap(self) -> OAuthTokens | None:
         with self.store.credential_guard(
@@ -982,34 +1050,47 @@ class AccountCredentials:
                 timeout=OAUTH_REFRESH_TIMEOUT_SECONDS,
             )
         except TimeoutError as exc:
+            if self.account.provider == "google":
+                from ..providers.google_wire import GoogleWireError
+
+                raise GoogleWireError("token_refresh", "transient") from None
             outcome = classify_oauth_refresh_failure(exception=exc)
             raise self.http_error_type(
                 f"{self.provider_label} OAuth token refresh stalled",
                 retryable=outcome is OAuthRefreshFailure.TRANSIENT,
             ) from exc
+        except RuntimeError as exc:
+            if self._google_login_required(exc):
+                await run_must_complete_thread_call(self._note_google_login_required)
+            raise
+        if tokens.provider_state is not None:
+            refreshed = replace(
+                refreshed, email=tokens.email, workspace=tokens.workspace,
+                provider_state=tokens.provider_state,
+            )
         await run_must_complete_thread_call(lambda: self._write(home_fd, refreshed))
+        self.store._credentials_changed(self.account)
+        if tokens.provider_state is not None:
+            await run_must_complete_thread_call(self._clear_google_auth_error)
         return refreshed.access_token
 
     def _write(self, home_fd: int, tokens: OAuthTokens) -> None:
+        self.store._require_account_format(self.account.provider)
         with _account_directory(home_fd, self.account) as account_fd:
-            tokens = _effective_tokens(account_fd, tokens)
-            publish_mapping(
-                self.store.home,
-                account_fd,
-                "oauth.json",
-                tokens.to_dict(),
-                atomic_publish,
-            )
+            tokens = _effective_tokens(account_fd, self.account, tokens)
+            _publish_tokens(self.store.home, account_fd, tokens)
             _fsync_directory(account_fd)
             _verify_tokens(account_fd, tokens)
 
     def _publish(self, home_fd: int, tokens: OAuthTokens) -> None:
+        self.store._require_account_format(self.account.provider)
         value = self.store._read_registry(home_fd)
         self.store._check_reference_available(value, self.account, self.account.name)
         registered = str(self.account) in value["accounts"]
         if registered:
             self._write(home_fd, tokens)
             return
+        _account_tokens(self.account, tokens)
         self.store._refuse_orphaning_registration(home_fd, self.account)
         with _account_directory(home_fd, self.account) as account_fd:
             self.store._stage_account_tokens(account_fd, self.account, tokens)
@@ -1207,17 +1288,46 @@ def _delete_publication_pending(directory_fd: int) -> None:
     _fsync_directory(directory_fd)
 
 
-def _effective_tokens(directory_fd: int, tokens: OAuthTokens) -> OAuthTokens:
-    current = _read_optional_bytes(directory_fd, "oauth.json")
-    if current is None or (tokens.email is not None and tokens.workspace is not None):
-        return tokens
-    previous = _tokens_from_bytes(current)
-    return OAuthTokens(
-        tokens.access_token,
-        tokens.refresh_token,
-        tokens.expires_at,
-        tokens.email or previous.email,
-        tokens.workspace or previous.workspace,
+def _account_tokens(account: AccountId, tokens: OAuthTokens) -> OAuthTokens:
+    if (account.provider == "google") != (tokens.provider_state is not None):
+        raise AccountError("OAuth provider state does not match the account; login required")
+    return tokens
+
+
+def _effective_tokens(directory_fd: int, account: AccountId, tokens: OAuthTokens) -> OAuthTokens:
+    # A complete provider state comes from the credential owner. Do not borrow
+    # identity metadata from a previous account when publishing a new login.
+    if tokens.provider_state is not None:
+        current = _read_optional_bytes(directory_fd, "oauth.json")
+        if current is not None:
+            previous_state = _account_tokens(account, _tokens_from_bytes(current)).provider_state
+            if previous_state is None or previous_state.account_binding != tokens.provider_state.account_binding:
+                from ..providers.google_wire import GoogleWireError
+
+                raise GoogleWireError("identity", "login_required")
+    else:
+        current = _read_optional_bytes(directory_fd, "oauth.json")
+        if current is not None and (
+            tokens.email is None or tokens.workspace is None or account.provider == "google"
+        ):
+            previous = _account_tokens(account, _tokens_from_bytes(current))
+            tokens = replace(
+                tokens,
+                email=tokens.email or previous.email,
+                workspace=tokens.workspace or previous.workspace,
+                provider_state=previous.provider_state,
+            )
+    return _account_tokens(account, tokens)
+
+
+def _publish_tokens(home: Path, directory_fd: int, tokens: OAuthTokens) -> None:
+    payload = tokens.to_dict()
+    if tokens.provider_state is None:
+        publish_mapping(home, directory_fd, "oauth.json", payload, atomic_publish)
+        return
+    publish_mapping(
+        home, directory_fd, "oauth.json", payload, atomic_publish,
+        delete={"email", "workspace"} - payload.keys(), broad=("provider_state",),
     )
 
 
@@ -1231,7 +1341,7 @@ def _read_account_tokens(home_fd: int, account: AccountId) -> OAuthTokens | None
         with _open_account_directory(home_fd, account) as account_fd:
             if not _exists(account_fd, "oauth.json"):
                 return None
-            return _read_tokens(account_fd, "oauth.json")
+            return _account_tokens(account, _read_tokens(account_fd, "oauth.json"))
     except FileNotFoundError:
         return None
     except AccountError:
@@ -1316,7 +1426,7 @@ def _keep_token(
     return _Keep.BOTH
 
 
-def _read_optional_tokens(directory_fd: int) -> OAuthTokens | None:
+def _read_optional_tokens(directory_fd: int, account: AccountId) -> OAuthTokens | None:
     try:
         credential = _read_optional_bytes(directory_fd, "oauth.json")
     except OSError as exc:
@@ -1324,7 +1434,7 @@ def _read_optional_tokens(directory_fd: int) -> OAuthTokens | None:
         if exc.errno == errno.ELOOP:  # a symlinked login is a bad login, as in _read_tokens
             raise AccountError("OAuth credentials are invalid; login required") from exc
         raise
-    return None if credential is None else _tokens_from_bytes(credential)
+    return None if credential is None else _account_tokens(account, _tokens_from_bytes(credential))
 
 
 def _children(directory: Path) -> list[Path]:
@@ -1353,16 +1463,21 @@ def _failed_path(home: Path, name: str) -> Path:
     )
 
 
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError("duplicate OAuth credential field")
+    return value
+
+
 def _tokens_from_bytes(credential: bytes) -> OAuthTokens:
     try:
-        value = json.loads(credential)
+        value = json.loads(credential, object_pairs_hook=_unique_object)
         if not isinstance(value, Mapping):
             raise TypeError
         return OAuthTokens.from_mapping(value, error_type=AccountError)
-    except AccountError:
+    except (AccountError, ValueError, TypeError, RecursionError, OverflowError):
         raise AccountError("OAuth credentials are invalid; login required") from None
-    except (ValueError, TypeError, json.JSONDecodeError) as exc:
-        raise AccountError("OAuth credentials are invalid; login required") from exc
 
 
 def _exists_regular(directory_fd: int, name: str) -> bool:

@@ -47,6 +47,7 @@ def publish_mapping(
     publish: Callable[[int, str, bytes], None],
     *,
     delete: Iterable[str] = (),
+    broad: Iterable[str] = (),
 ) -> None:
     """Patch owned fields while retaining fields written by newer releases."""
 
@@ -54,6 +55,6 @@ def publish_mapping(
         lease.publish_json(
             directory_fd,
             name,
-            mapping_mutations(value, delete=delete),
+            mapping_mutations(value, delete=delete, broad=broad),
             publish,
         )

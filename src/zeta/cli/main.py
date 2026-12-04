@@ -10,14 +10,22 @@ import json
 import os
 import sys
 from collections.abc import Callable
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING
 
 from ..config.tool_policy import parse_tool_patterns
 from ..core.commands.completion import completion_script
 from ..core.session import SessionError, account_home, env_home
 from ..models.catalog import PROVIDERS, REMOVED_PROVIDER_ERROR
+from ..providers.google_unavailable import (
+    GOOGLE_LOGIN_HELP,
+    GOOGLE_LOGIN_LABEL,
+    GoogleIntegrationUnavailable,
+    require_login_available,
+)
 from ..remote.update import add_remote_parser, run_remote_update
 from ..storage_format import (
     StorageFeature,
@@ -32,7 +40,7 @@ from .retention import create_tui_app
 if TYPE_CHECKING:
     import httpx
 
-    from ..accounts import AccountCredentials, AccountId, AccountStore
+    from ..accounts import AccountId, AccountStore
     from ..oauth import OAuthTokens
 
 
@@ -314,17 +322,21 @@ def build_parser() -> argparse.ArgumentParser:
     proxy = commands.add_parser("subscription-proxy", help="run the local Claude Messages proxy")
     proxy.add_argument("--port", type=int, default=0, metavar="PORT")
 
-    login_parser = commands.add_parser("login", help="log in to an OAuth provider")
+    login_parser = commands.add_parser(
+        "login", help="log in to an OAuth provider",
+        epilog=f"{GOOGLE_LOGIN_LABEL}. {GOOGLE_LOGIN_HELP}",
+    )
     login_parser.add_argument(
         "provider",
-        choices=("anthropic", "codex"),
+        choices=("anthropic", "codex", "google"),
         nargs="?",
         default="anthropic",
     )
     login_parser.add_argument("--account")
     login_parser.add_argument("--replace", action="store_true")
     accounts_parser = commands.add_parser(
-        "accounts", help="manage subscription accounts"
+        "accounts", help="manage subscription accounts",
+        epilog=f"{GOOGLE_LOGIN_LABEL}. {GOOGLE_LOGIN_HELP}",
     )
     accounts_parser.add_argument(
         "action",
@@ -530,12 +542,16 @@ def _handle_login(args: argparse.Namespace) -> int:
     from ..accounts.login import login_failure_message
 
     try:
+        require_login_available(args.provider)
         handle = _run_login(args.provider, _login_label(args), args.replace)
     except KeyboardInterrupt:
         print("login cancelled", file=sys.stderr)
         return 1
     except StorageFormatError:
         raise
+    except GoogleIntegrationUnavailable as exc:
+        print(GOOGLE_LOGIN_LABEL, str(exc), sep="\n", file=sys.stderr)
+        return 1
     except Exception as exc:
         print(login_failure_message(exc), file=sys.stderr)
         return 1
@@ -609,7 +625,7 @@ def _refresh_failure(exc: RuntimeError) -> dict[str, object]:
 
 
 async def _read_safe_account_status(
-    credentials: AccountCredentials,
+    read: Callable[..., OAuthTokens | None],
 ) -> tuple[OAuthTokens | None, dict[str, object]]:
     from ..accounts import AccountCredentialLockTimeoutError, AccountError
     from ..oauth import OAUTH_REFRESH_TIMEOUT_SECONDS as default_refresh_timeout
@@ -619,7 +635,7 @@ async def _read_safe_account_status(
     )
     try:
         tokens = await asyncio.to_thread(
-            credentials.read, lock_timeout=refresh_timeout
+            read, lock_timeout=refresh_timeout
         )
     except AccountCredentialLockTimeoutError:
         return None, {
@@ -664,9 +680,23 @@ async def _account_status(
     default: AccountId | None,
     *,
     refresh: bool,
-    client: httpx.AsyncClient,
+    client: httpx.AsyncClient | None,
 ) -> tuple[dict[str, object], bool]:
     from ..providers.factory import credential_store as default_credential_store
+
+    if account.provider == "google":
+        status = {"provider": "google", "account": label, "is_default": default == account}
+        try:
+            if refresh:
+                require_login_available(account.provider)
+        except GoogleIntegrationUnavailable as exc:
+            return {
+                **status, "logged_in": None, "access_token_expires_at": None,
+                "error": str(exc), "retryable": False,
+                "refresh": {"ok": False, "code": "google_integration_unavailable", "retryable": False},
+            }, False
+        tokens, safe = await _read_safe_account_status(partial(store.read_credentials, account))
+        return {**status, **safe}, tokens is not None
 
     credentials = (globals().get("credential_store") or default_credential_store)(
         "claude" if account.provider == "anthropic" else account.provider,
@@ -674,7 +704,7 @@ async def _account_status(
         account=account,
     )
     assert credentials is not None
-    tokens, safe_status = await _read_safe_account_status(credentials)
+    tokens, safe_status = await _read_safe_account_status(credentials.read)
     status: dict[str, object] = {
         "provider": account.provider,
         "account": label,
@@ -703,12 +733,13 @@ async def _account_status(
         }
     else:
         try:
+            assert client is not None
             await credentials.refresh_existing_token(client)
         except RuntimeError as exc:
             result = _refresh_failure(exc)
         else:
             result = {"ok": True, "code": None, "retryable": None}
-            _, refreshed_status = await _read_safe_account_status(credentials)
+            _, refreshed_status = await _read_safe_account_status(credentials.read)
             status.update(refreshed_status)
             if refreshed_status["logged_in"] is not True:
                 status["refresh"] = result
@@ -767,7 +798,12 @@ async def _account_statuses(
     all_ok = bool(accounts) and not pending_providers
     import httpx as httpx_module
 
-    async with (globals().get("httpx") or httpx_module).AsyncClient() as client:
+    async with AsyncExitStack() as stack:
+        client = None
+        if refresh and any(item.account.provider != "google" for item in accounts):
+            client = await stack.enter_async_context(
+                (globals().get("httpx") or httpx_module).AsyncClient()
+            )
         for item in accounts:
             status, ok = await _account_status(
                 store,
@@ -842,8 +878,8 @@ def _run_accounts_action(store: AccountStore, args: argparse.Namespace) -> int:
         return 0
     if args.action == "status":
         provider = args.account
-        if provider not in {None, "anthropic", "codex"}:
-            raise AccountError("status provider must be anthropic or codex")
+        if provider not in {None, "anthropic", "codex", "google"}:
+            raise AccountError("status provider must be anthropic, codex, or google")
         statuses, all_ok = asyncio.run(
             _account_statuses(store, provider, refresh=args.status_refresh)
         )
@@ -857,8 +893,8 @@ def _handle_accounts(args: argparse.Namespace) -> int:
     from ..accounts import AccountError, AccountStore
 
     if args.action == "login":
-        if args.account not in {"anthropic", "codex"}:
-            print("login requires anthropic or codex", file=sys.stderr)
+        if args.account not in {"anthropic", "codex", "google"}:
+            print("login requires anthropic, codex, or google", file=sys.stderr)
             return 1
         return _handle_login(
             argparse.Namespace(
@@ -868,11 +904,13 @@ def _handle_accounts(args: argparse.Namespace) -> int:
             )
         )
     try:
+        if args.action == "status" and args.status_refresh:
+            require_login_available(args.account)
         store = AccountStore(account_home(env_home()))
         if args.action != "status":
             store.migrate()
         return _run_accounts_action(store, args)
-    except (AccountError, ValueError) as exc:
+    except (AccountError, GoogleIntegrationUnavailable, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
 

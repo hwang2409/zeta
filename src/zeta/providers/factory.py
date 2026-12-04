@@ -57,6 +57,9 @@ def credential_store(
 ) -> AccountCredentials | None:
     """Return the account credential adapter, or None for credential-free providers."""
 
+    from .google_unavailable import require_login_available
+
+    require_login_available(provider)
     if provider not in {"claude", "codex"}:
         return None
     if account_runtime is None:

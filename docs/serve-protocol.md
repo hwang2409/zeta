@@ -2753,6 +2753,16 @@ with `data.code: "invalid_params"`. This read remains controller-only; observers
 receive `-32008` with `data.code` and `data.reason` set to `observer_read_only`
 and `data.method: "account_list"`.
 
+For protocol 1.1 or later, `login_providers` also includes an informational
+row for `google`, with `credentials_present: false`, `label` set to
+`Google Antigravity (unsupported; account suspension risk)`, and `help` set to
+`Google Antigravity integration is unavailable until separately provisioned and authorized.`
+Selecting `google` in `login_start` (with or without the named-account feature)
+returns `state: "failed"`, `error.code: "google_integration_unavailable"`, and
+that same `help` text as `error.message`. No account lookup, callback, browser,
+network call, or login task is started. `login_status` and `login_cancel` do not
+accept `google`, since there can be no Google login task.
+
 The same feature extends the controller-only `login_start` request to
 `{provider, account?}`. `provider` is `claude` or `codex`. `account` is a named
 account's short name, label, or qualified ID (for example `anthropic:work` for
