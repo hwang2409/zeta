@@ -9,29 +9,27 @@ from rich.console import Console
 
 from tests.support.branch_reads import branch_entries
 from tests.support.fake_backend import FakeBackend
-from zeta.config.settings import load_settings, resolve
+from zeta.cli.main import build_parser
+from zeta.config.settings import load_settings
 from zeta.core.approval import (
     ApprovalDecision,
     ApprovalPolicy,
     ApprovalRequest,
     ApprovalRule,
 )
-from zeta.core.project_context import ProjectContext
-from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import Message, MessageRole, ToolCall, ToolUseContent
-from zeta.runtime.composition import compose_runtime
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
-from zeta.skills.agent_catalog import AgentCatalog
 from zeta.tools.registry import ToolRegistry
-from zeta.tui.app import TUIApp
+from zeta.tui.app import TUIApp, create_app
 
 
 @pytest.mark.parametrize("cli_yolo", [True, False], ids=["yolo", "no-yolo"])
 async def test_permissions_shows_effective_policy_without_changing_it(
     tmp_path: Path,
     cli_yolo: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
@@ -55,39 +53,17 @@ async def test_permissions_shows_effective_policy_without_changing_it(
         "---\nkind: exec\n---\necho should-not-run\n",
         encoding="utf-8",
     )
-    config = resolve(
-        load_settings(home=home, project_dir=project / ".zeta").settings,
-        cli_provider="codex",
-        cli_model=None,
-        cli_yolo=cli_yolo,
-        cli_token_budget=None,
-        cli_auto_memory=False,
-    )
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("ZETA_HOME", str(home))
     backend = FakeBackend([])
-    composition = await asyncio.to_thread(
-        compose_runtime,
-        home=home,
-        cwd=project,
-        manager=SessionManager(home),
-        config=config,
-        provider="codex",
-        model="offline",
-        project_context=ProjectContext("system", ()),
-        backend_builder=lambda *_args, **_kwargs: (backend, "offline"),
-        skill_catalog=SkillCatalog.empty(),
-        agent_catalog=AgentCatalog.empty(),
-        auto_project=False,
-    )
+    monkeypatch.setattr("zeta.tui.app.build_backend", lambda *_args, **_kwargs: (backend, "offline"))
+    args = build_parser().parse_args([
+        "--provider", "codex", "--no-auto-memory", "--yolo" if cli_yolo else "--no-yolo",
+    ])
+    app = await asyncio.to_thread(create_app, args)
     output = StringIO()
-    app = TUIApp(
-        composition.loop,
-        provider="codex",
-        model="offline",
-        zeta_home=home,
-        approval_policy=composition.policy,
-        console=Console(file=output, width=160, force_terminal=False),
-    )
-    policy = composition.policy
+    app.console = Console(file=output, width=80, force_terminal=False)
+    policy = app.loop.tool_registry.approval_policy
     registry = app.loop.tool_registry
     try:
         settings_before = settings_path.read_bytes()
@@ -103,7 +79,7 @@ async def test_permissions_shows_effective_policy_without_changing_it(
         await app._handle_prompt_value("/permissions")
         assert "Permissions · current session" in output.getvalue()
         view = await app._slash_commands.dispatch(app, "/permissions")
-        assert f"Default: {expected[-1]}" in view
+        assert f"Current session default: {expected[-1]}" in view
         assert "deny > ask > allow > default" in view
         assert "Deny rules:\n  bash(rm *)" in view
         assert "Ask rules:\n  bash(git push*)" in view
@@ -145,9 +121,27 @@ async def test_permissions_shows_effective_policy_without_changing_it(
         )
         assert any(name == "permissions" for name, _, _ in commands.completion_entries)
         assert "usage:" in await commands.dispatch(app, "/permissions allow bash")
+        durable = "ask" if cli_yolo else "allow"
+        assert f"Home default for new processes/sessions: {durable}" in view
+        assert f"Effective default for new sessions in this process: {expected[-1]}" in view
+        output.truncate(0)
+        output.seek(0)
+        await app._handle_prompt_value("/permissions default allow" if cli_yolo else "/permissions default ask")
+        if cli_yolo:
+            # First persist allow, then prove the explicit --yolo survives a change back to ask.
+            output.truncate(0)
+            output.seek(0)
+            await app._handle_prompt_value("/permissions default ask")
+            assert "Home approval default changed to ask." in output.getvalue()
+            assert "Effective default for new sessions in this process: allow" in output.getvalue()
+            assert settings_path.read_bytes() == settings_before
+        else:
+            assert "Home approval default changed to ask." in output.getvalue()
+        assert "Current session unchanged." in output.getvalue()
+        assert policy.default.value == expected[-1]
         # The next view uses the live policy, not cached settings or constructor state.
         policy.default = ApprovalDecision.DENY
-        assert "Default: deny" in await commands.dispatch(app, "/permissions")
+        assert "Current session default: deny" in await commands.dispatch(app, "/permissions")
     finally:
         await app.close()
 
@@ -155,6 +149,7 @@ async def test_permissions_shows_effective_policy_without_changing_it(
 async def test_permissions_tracks_always_scope_and_session_lifetime(
     tmp_path: Path,
 ) -> None:
+    (tmp_path / "home").mkdir()
     store = ConversationStore(tmp_path / "sessions", cwd=tmp_path)
     policy = ApprovalPolicy(store=store, always_ask={"bash(git push*)"})
     backend = FakeBackend([])

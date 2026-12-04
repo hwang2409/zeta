@@ -977,16 +977,18 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         except (KeyError, UnknownToolAction, InvalidActionArguments, TypeError, ValueError):
             await self.abort_approval(tool_call)
             return None
-        if not self.enforce_approvals and (
-            not capability.requires_approval or self.is_code_mode_call(tool_call.name)
-        ):
-            return None
         if definition.validate_arguments:
             try:
                 _validate_arguments(tool_call.arguments, definition.parameters)
             except (AttributeError, KeyError, TypeError, ValueError):
                 await self.abort_approval(tool_call)
                 return None
+        if not self.enforce_approvals and (
+            not capability.requires_approval or self.is_code_mode_call(tool_call.name)
+        ):
+            if await self.approval_policy.matches_explicit_deny(capability):
+                self.discard_prepared_approval(tool_call.id)
+            return None
         return await self.approval_policy.prepare(
             tool_call,
             capability=capability,

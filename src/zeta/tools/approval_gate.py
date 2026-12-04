@@ -66,6 +66,8 @@ class ApprovalGate:
             return ApprovalGateResult(
                 result, execution_signal if signal is None else signal, approval_origin
             )
+        if self.policy is not None and skip_approval and await self.policy.matches_explicit_deny(capability):
+            return done(ToolResult(tool_call.id, "tool execution denied", True))
         if self.policy is not None and not skip_approval:
             decision: ApprovalDecision | None = None
             asked_at: float | None = None

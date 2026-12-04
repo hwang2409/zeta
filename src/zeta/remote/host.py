@@ -35,6 +35,7 @@ class ObserverHost:
         project_dir: Path | None = None,
         repo_root: Path | None = None,
         runtime: ServerRuntime | None = None,
+        cli_yolo: bool | None = None,
         publisher: ForegroundEventPublisher,
         name: str = "",
         cwd: str = "",
@@ -46,6 +47,7 @@ class ObserverHost:
         self.telemetry = telemetry
         self.session_id = session_id
         self.runtime = runtime
+        self._cli_yolo = cli_yolo
         self._runtime_args = (opened, loop, policy, project_dir, repo_root)
         self.publisher = publisher
         self.name, self.provider, self.model = name, provider, model
@@ -69,6 +71,7 @@ class ObserverHost:
                 policy=policy,
                 project_dir=project_dir,
                 repo_root=repo_root,
+                cli_yolo=self._cli_yolo,
             )
         return create_observer_socket(self.socket)
 

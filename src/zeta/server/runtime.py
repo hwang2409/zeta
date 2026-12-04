@@ -9,13 +9,13 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ..accounts import AccountId, account_provider, api_key_mode
 from ..accounts.home import AccountHome, AccountHomes
 from ..config.settings import load_settings
 from ..config.settings import resolve as resolve_settings
-from ..core.approval import ApprovalDecision, ApprovalPolicy
+from ..core.approval import ApprovalPolicy
 from ..core.project_context import (
     associate_project_discovery,
     discover_project,
@@ -238,13 +238,12 @@ class ServerRuntime:
         self._require_tools = require_tools
         self._allow_hooks = allow_hooks
         self._auto_memory = auto_memory
-        self._cli_yolo = cli_yolo
+        self.cli_yolo = cli_yolo
         self._max_turns = max_turns
         # Keep the hello guarantee true for sessions created after an on-disk edit.
         self.enforce_approvals = load_settings(home=self.home).settings.enforce_approvals
         config = self._config(None, None)
         self._server_provider = config.provider
-        self.default_approval_mode = ApprovalDecision.ALLOW if config.yolo else ApprovalDecision.ASK
         self._test_scripted_provider = os.environ.get(TEST_SCRIPTED_PROVIDER_ENV) == "1"
         self.backend_factory = backend_factory
         self.manager = SessionManager(self.home, owner_surface="serve")
@@ -319,6 +318,7 @@ class ServerRuntime:
         policy: ApprovalPolicy,
         project_dir: Path,
         repo_root: Path,
+        cli_yolo: bool | None = None,
     ) -> ServerRuntime:
         runtime = cls.__new__(cls)
         runtime.home = Path(home).expanduser().resolve()
@@ -331,9 +331,8 @@ class ServerRuntime:
         runtime._require_tools = False
         runtime._allow_hooks = None
         runtime._auto_memory = None
-        runtime._cli_yolo = None
+        runtime.cli_yolo = cli_yolo
         runtime.enforce_approvals = loop.tool_registry.enforce_approvals
-        runtime.default_approval_mode = policy.default
         runtime._max_turns = None
         runtime._test_scripted_provider = False
         runtime.backend_factory = None
@@ -358,8 +357,8 @@ class ServerRuntime:
         for name in (
             "home", "cwd", "account_homes", "_server_provider", "_server_model", "_server_tools",
             "_server_disallowed_tools", "_require_tools", "_allow_hooks",
-            "_auto_memory", "_cli_yolo", "_max_turns", "_test_scripted_provider",
-            "enforce_approvals", "default_approval_mode",
+            "_auto_memory", "cli_yolo", "_max_turns", "_test_scripted_provider",
+            "enforce_approvals",
             "backend_factory", "manager", "retention_event_sink", "retention_wake", "_launch_scope",
         ):
             if hasattr(self, name):
@@ -486,6 +485,7 @@ class ServerRuntime:
         provider: str | None = None,
         model: str | None = None,
         cwd: Path | None = None,
+        home_yolo: bool | None | Literal["reload"] = "reload",
     ) -> SessionMetadata:
         """Create a session in ``cwd``, or in the server launch directory.
 
@@ -499,6 +499,7 @@ class ServerRuntime:
             session_cwd,
             provider=provider,
             model=model,
+            home_yolo=home_yolo,
         )
         await self._replace(composition)
         return self.metadata
@@ -532,11 +533,12 @@ class ServerRuntime:
         return scope
 
     def _new_session_project(
-        self, session_cwd: Path, provider: str | None, model: str | None
+        self, session_cwd: Path, provider: str | None, model: str | None,
+        home_yolo: bool | None | Literal["reload"],
     ):
         discovery = discover_project(session_cwd, user_home=login_home())
         repo_root = discovery.primary_root or discovery.cwd
-        config = self._config(provider, model, project_root=repo_root)
+        config = self._config(provider, model, project_root=repo_root, home_yolo=home_yolo)
         registry = self.manager.project_registry
         if registry is not None and config.auto_project:
             try:
@@ -559,10 +561,11 @@ class ServerRuntime:
         return discovery, repo_root, config, projection, session_project or cwd_project, cwd_project
 
     def _prepare_new_session(
-        self, session_cwd: Path, provider: str | None, model: str | None
+        self, session_cwd: Path, provider: str | None, model: str | None,
+        home_yolo: bool | None | Literal["reload"],
     ) -> tuple[object, object, object, object, object, object]:
         discovery, repo_root, config, projection, session_project, cwd_project = (
-            self._new_session_project(session_cwd, provider, model)
+            self._new_session_project(session_cwd, provider, model, home_yolo)
         )
         skill_catalog = discover_session_skills(home=self.home, project_dir=repo_root)
         agent_catalog = discover_session_agents(home=self.home, project_dir=repo_root)
@@ -676,6 +679,7 @@ class ServerRuntime:
         session_id: str | None = None,
         provider: str | None = None,
         model: str | None = None,
+        home_yolo: bool | None | Literal["reload"] = "reload",
     ) -> RuntimeComposition:
         async def setup() -> RuntimeComposition:
             opened = None
@@ -699,7 +703,7 @@ class ServerRuntime:
                     }
                 else:
                     prepared = await asyncio.to_thread(
-                        self._prepare_new_session, session_cwd, provider, model
+                        self._prepare_new_session, session_cwd, provider, model, home_yolo
                     )
                     (
                         config,
@@ -992,14 +996,18 @@ class ServerRuntime:
         model: str | None,
         *,
         project_root: Path | None = None,
+        home_yolo: bool | None | Literal["reload"] = "reload",
     ):
         project_dir = (project_root if project_root is not None else self.cwd) / ".zeta"
         settings = load_settings(home=self.home, project_dir=project_dir)
         return resolve_settings(
-            replace(settings.settings, enforce_approvals=self.enforce_approvals),
+            replace(
+                settings.settings, enforce_approvals=self.enforce_approvals,
+                yolo=settings.settings.yolo if home_yolo == "reload" else home_yolo,
+            ),
             cli_provider=provider if provider is not None else self._server_provider,
             cli_model=model if model is not None else self._server_model,
-            cli_yolo=self._cli_yolo,
+            cli_yolo=self.cli_yolo,
             cli_token_budget=None,
             cli_tools=self._server_tools,
             cli_disallowed_tools=self._server_disallowed_tools,

@@ -9,7 +9,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from ..mcp.prompt_commands import SlashPromptError
 from ..model_input import ModelInputEnvelope
@@ -593,6 +593,10 @@ def build_slash_status(snapshot: SlashStatusSnapshot) -> SlashStatus:
 type _SlashOutcome = str | ModelInputEnvelope | SlashPromptError
 
 
+if TYPE_CHECKING:
+    from ..tui.slash_handlers.permissions import PermissionsInput, PermissionsResult
+
+
 class SlashSession(Protocol):
     plan_mode: bool
     active: bool
@@ -623,7 +627,9 @@ class SlashSession(Protocol):
 
     def slash_restart(self, args: str) -> str: ...
 
-    def slash_permissions(self, args: str) -> str: ...
+    def prepare_slash_permissions(self, args: str) -> PermissionsInput: ...
+
+    def publish_slash_permissions(self, result: PermissionsResult) -> str: ...
 
     async def slash_mcp_prompt(self, name: str, arguments: dict[str, str]) -> str: ...
 
@@ -1242,12 +1248,15 @@ def _register_builtins(
             reason=loop_owned,
         )
     )
+    from ..tui.slash_handlers.permissions import run_permissions
+
     registry.register(
-        safe(
+        SlashCommand.worker(
             "permissions",
-            _delegate("slash_permissions"),
-            "show rules; revoke a session grant: /permissions revoke <grant>; clear all: /permissions clear",
-            reason=loop_owned,
+            lambda session, args: session.prepare_slash_permissions(args),
+            run_permissions,
+            lambda session, result: session.publish_slash_permissions(result),
+            "show rules and home default; /permissions default <mode>; /permissions revoke <grant>; /permissions clear",
         )
     )
 
