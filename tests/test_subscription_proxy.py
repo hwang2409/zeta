@@ -503,13 +503,14 @@ async def test_stop_rejects_refresh_prepared_by_an_admitted_request(fake_home, m
     listener_closed = asyncio.Event()
     attempts = []
     loop = asyncio.get_running_loop()
-    read_tokens = account_store._read_account_credential
+    read_tokens = account_store._read_optional_bytes
     close_listener = asyncio.Server.close
 
-    def gated_read(*args):
-        loop.call_soon_threadsafe(reading.set)
-        assert release.wait(timeout=5), "test did not release credential preparation"
-        return read_tokens(*args)
+    def gated_read(fd, name):
+        if name == "oauth.json":
+            loop.call_soon_threadsafe(reading.set)
+            assert release.wait(timeout=5), "test did not release credential preparation"
+        return read_tokens(fd, name)
 
     def observe_listener_close(self):
         close_listener(self)
@@ -526,7 +527,7 @@ async def test_stop_rejects_refresh_prepared_by_an_admitted_request(fake_home, m
             self.token_store._driver.token_url = "http://127.0.0.1/fake-refresh"
 
     # test-contract: seam pause credential preparation before refresh admission.
-    monkeypatch.setattr(account_store, "_read_account_credential", gated_read)
+    monkeypatch.setattr(account_store, "_read_optional_bytes", gated_read)
     monkeypatch.setattr(asyncio.Server, "close", observe_listener_close)
     # test-contract: seam route all provider requests to the fake transport.
     monkeypatch.setattr(provider_factory, "AnthropicBackend", FakeBackend)
