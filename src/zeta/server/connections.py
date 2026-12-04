@@ -130,6 +130,7 @@ EVENT_FEATURES = {
     EventDescriptor.USER_MESSAGE: _EventRoute(frozenset({"user_message_event"})),
     EventDescriptor.SESSION_GRANTS_CHANGED: _EventRoute(frozenset({"session_grants"}), legacy_observers=True),
     EventDescriptor.REPLAY_STREAM_ENDED: _EventRoute(destination="connection"),
+    EventDescriptor.SESSION_SETTINGS_CHANGED: _EventRoute(legacy_observers=True),
     EventDescriptor.CONFIG_CHANGED: _EventRoute(frozenset({"live_config_changed"})),
     EventDescriptor.BACKGROUND_TASK_UPDATED: _EventRoute(frozenset({"run_work"})),
     EventDescriptor.SESSION_RETENTION: _EventRoute(frozenset({"session_retention"}), legacy_observers=True),

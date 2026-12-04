@@ -527,6 +527,7 @@ BACKGROUND_EVENTS_RENDERED_IMMEDIATELY = frozenset({
     StreamEventType.CHILD_MESSAGE_DELIVERED,
 })
 STREAM_EVENTS_RENDERED = frozenset({
+    StreamEventType.SESSION_SETTINGS_CHANGED,
     StreamEventType.MESSAGE_END,
     StreamEventType.RETRY,
     StreamEventType.AGENT_NOTIFICATION,
@@ -676,6 +677,11 @@ def render_event(
         return None
     if event.type is StreamEventType.AGENT_NOTIFICATION:
         return render_agent_notification(event, identity_index)
+    if event.type is StreamEventType.SESSION_SETTINGS_CHANGED:
+        mode = event.data.get("approval_mode")
+        if mode in ("ask", "allow", "deny"):
+            return Text(f"session settings changed · approval mode: {mode}", style=theme.NOTICE)
+        return None
     if event.type is StreamEventType.CONFIG_CHANGED:
         message = event.data.get("message")
         if not isinstance(message, str) or not message:

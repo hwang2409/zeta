@@ -444,6 +444,7 @@ async def prepare_image(
                 await process.wait()
                 communication.cancel()
                 watcher.cancel()
+                await asyncio.gather(communication, watcher, return_exceptions=True)
                 raise
             finally:
                 if not watcher.done():

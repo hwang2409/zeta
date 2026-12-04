@@ -8,6 +8,7 @@ import logging
 from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from threading import Event
 from typing import TYPE_CHECKING, Any, Literal, Self
 
 from ..runtime.foreground_events import SessionEventSource
@@ -50,6 +51,7 @@ class _Presence:
     connection: object
     generation: int
     kind: Literal["owner", "acquisition", "interaction"]
+    revoked: Event | None = None  # interaction only; read by the settings commit worker
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,7 +122,7 @@ class SessionUse:
     or the completion it was handed to settles. A close of the record waits
     until it holds no use."""
 
-    __slots__ = ("_owner", "_state", "acquisition", "generation", "is_view", "record", "setup")
+    __slots__ = ("_owner", "_state", "acquisition", "generation", "interaction_is_current", "is_view", "record", "setup")
 
     def __init__(
         self,
@@ -133,6 +135,7 @@ class SessionUse:
         self._state: Literal["held", "transferred", "released"] = "held"
         self.record = record
         self.acquisition = acquisition
+        self.interaction_is_current: Callable[[], bool] | None = None
         self.setup = setup
         self.is_view = is_view
         self.generation = record.generation
@@ -534,7 +537,7 @@ class SessionControllers:
         except BaseException:
             use.release()
             raise
-        claim = _Presence(record, connection, generation, "interaction")
+        claim = _Presence(record, connection, generation, "interaction", revoked=Event())
         record.presence[generation] = claim
         self._interactions[connection] = claim
         return use, pending
@@ -550,7 +553,11 @@ class SessionControllers:
         record = claim.record
         if record.closing:
             raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "session is not active")
-        return self._use(record)
+        revoked = claim.revoked
+        assert revoked is not None
+        use = self._use(record)
+        use.interaction_is_current = lambda: not revoked.is_set()
+        return use
 
     def complete_interaction_generation(self, connection: object, generation: int) -> None:
         claim = self._interactions.get(connection)
@@ -568,6 +575,8 @@ class SessionControllers:
             return None
         del record.presence[claim.generation]
         if claim.kind == "interaction":
+            assert claim.revoked is not None
+            claim.revoked.set()
             del self._interactions[claim.connection]
         if replacement is not None:
             record.presence[replacement.generation] = replacement
