@@ -1404,6 +1404,65 @@ def test_rebuild_publishes_over_existing_wal_sidecars(tmp_path: Path) -> None:
         reader.close()
 
 
+@pytest.mark.parametrize("fault", ["sqlite-error", "process-exit"])
+def test_rebuild_commit_failure_keeps_published_generation(tmp_path: Path, fault: str) -> None:
+    answer = _row(2, "assistant", "answer", state="completed")
+    old = _source(tmp_path, "old", [_row(1, "user", "original canary"), answer])
+    new = _source(tmp_path, "new", [_row(1, "user", "replacement canary"), answer])
+    index = TranscriptIndex(tmp_path / "project", PROJECT_A)
+    before = index.rebuild((old,))
+    script = """
+import os
+import sqlite3
+import sys
+from pathlib import Path
+
+from zeta.transcript_search.index import TranscriptIndex, TranscriptIndexError, TranscriptSource
+
+project_dir, source_dir = map(Path, sys.argv[1:3])
+fault = sys.argv[3]
+index = TranscriptIndex(project_dir, sys.argv[4])
+replace_units = TranscriptIndex._replace_units
+
+def abort_commit(action, operation, *_):
+    if action == sqlite3.SQLITE_TRANSACTION and operation == "COMMIT":
+        if fault == "process-exit":
+            os._exit(23)
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
+
+def stage_units(connection, *args):
+    replace_units(connection, *args)
+    connection.set_authorizer(abort_commit)
+
+TranscriptIndex._replace_units = staticmethod(stage_units)
+try:
+    index.rebuild((TranscriptSource("new", source_dir),))
+except TranscriptIndexError as error:
+    assert fault == "sqlite-error" and "not authorized" in str(error), error
+else:
+    raise AssertionError("rebuild unexpectedly published")
+"""
+    result = subprocess.run(
+        [
+            sys.executable, "-c", script, str(index.project_dir), str(new.session_dir),
+            fault, PROJECT_A,
+        ],
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == (23 if fault == "process-exit" else 0), result.stderr
+    assert index.status() == before
+    assert index.search("original")
+    assert not index.search("replacement")
+    if fault == "sqlite-error":
+        assert not list(index.project_dir.glob(".transcript-index.*.sqlite3*"))
+    assert index.rebuild((new,)).generation == before.generation + 1
+    assert index.search("replacement")
+
+
 def test_index_uses_wal(tmp_path: Path) -> None:
     index = TranscriptIndex(tmp_path / "project", PROJECT_A)
     with sqlite3.connect(index.path) as connection:
