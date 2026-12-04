@@ -17,7 +17,6 @@ from rich.segment import Segment
 from rich.text import Text
 
 from ...agent.child_stream import live_child_text
-from ...agent.conversation_channel import has_follow_up_loop
 from ...agent.explicit_finish import format_idle_resource_usage, idle_resource_usage
 from ...agent.receipt import (
     finish_report_truncation_note,
@@ -27,9 +26,7 @@ from ...agent.receipt import (
 )
 from ...core.agent_progress import live_agent_lifecycle
 from ...core.checkpoints import ConversationIntegrityError
-from ...core.child_runs import NONTERMINAL_AGENT_STATES, child_run_rows
 from ...protocol.types import MessageOrigin, StreamEvent, StreamEventType, ToolCall
-from ...tools.agent import send_to_run
 from .. import theme
 from .agent_sync import (
     AgentTranscriptSource,
@@ -980,6 +977,8 @@ class AgentRunCommandMixin:
         child_id = self._agent_navigation.child_instance_id()
         target = self._child_prompt_target(child_id) if child_id else None
         marker = target[0] if target is not None else None
+        from ...agent.conversation_channel import has_follow_up_loop
+
         eligible = marker is not None and has_follow_up_loop(
             accepts_follow_ups=marker.get("accepts_follow_ups") is True,
             background=marker.get("background") is True,
@@ -1000,8 +999,10 @@ class AgentRunCommandMixin:
         session = self._active_session
         buffer = session.default_buffer if session is not None else None
         ui_generation = getattr(self, "_ui_generation", 0)
+        send_fn = _resolve_send_to_run()
+
         task = asyncio.create_task(
-            send_to_run(
+            send_fn(
                 self.loop.store,
                 child_id,
                 value,
@@ -1068,6 +1069,8 @@ class AgentRunCommandMixin:
 
     async def slash_runs(self, args: str) -> str:
         del args
+        from ...core.child_runs import NONTERMINAL_AGENT_STATES, child_run_rows
+
         owner = self.loop._background_owner
         rows = await asyncio.to_thread(
             child_run_rows,
@@ -1095,7 +1098,9 @@ class AgentRunCommandMixin:
         run_id, message = parts
         target = self._child_prompt_target(run_id)
         history_path = target[1] if target is not None else None
-        error = await send_to_run(
+        send_fn = _resolve_send_to_run()
+
+        error = await send_fn(
             self.loop.store,
             run_id,
             message,
@@ -1112,3 +1117,20 @@ class AgentRunCommandMixin:
             "tool call, before its next model call; an idle child receives it at "
             "its next turn"
         )
+
+
+def _resolve_send_to_run() -> Any:
+    patched = globals().get("send_to_run")
+    if patched is not None:
+        return patched
+    from ...tools.agent import send_to_run
+
+    return send_to_run
+
+
+def __getattr__(name: str) -> object:
+    if name == "send_to_run":
+        from ...tools.agent import send_to_run
+
+        return send_to_run
+    raise AttributeError(name)

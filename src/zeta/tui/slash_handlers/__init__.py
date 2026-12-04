@@ -11,7 +11,7 @@ import functools
 import inspect
 import time
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from prompt_toolkit.enums import EditingMode
@@ -25,42 +25,13 @@ from ...accounts import (
     AccountUsage,
     account_provider,
 )
-from ...accounts.login import (
-    login_failure_message,
-    login_named_account,
-    no_accounts_message,
-)
 from ...accounts.store import rename_account_command
-from ...config.settings import load_settings
-from ...core.approval import ApprovalDecision
 from ...core.commands.plan_commands import run_implement_command, run_plan_command
 from ...core.commands.slash_registry import SlashLock, waiting_message
-from ...core.project_context import project_command_view
-from ...core.session import (
-    SessionError,
-    env_home,
-    normalize_session_name,
-    persist_metadata_change,
-)
-from ...core.slash import SlashStatus, SlashStatusSnapshot, build_slash_status
-from ...core.transcript_recovery.runtime import (
-    TranscriptRepairRequiresUpgrade,
-    repair_transcript_for_runtime,
-)
 from ...memory.user_authorization import MemoryMutationAuthorization
 from ...model_input import ModelInputEnvelope
-from ...project_inbox import InboxError, ProjectInbox
-from ...project_memory_commands import run_memory_command
 from ...project_registry import ProjectRegistryError
 from ...protocol.types import StreamEvent, StreamEventType
-from ...providers.factory import build_backend
-from ...runtime.status import capture_slash_status
-from ...session_retention import (
-    disarm_retention,
-    retention_authority,
-    retention_status,
-)
-from ...session_retention.pin import set_retention_pin
 from ...telemetry.receiver.process import OTLP_URL
 from ...tools._shared.user_discovery import trust_project_tools
 from .. import theme as _theme
@@ -69,6 +40,10 @@ from ..render import render_event
 from .accounts_picker import AccountsPicker
 from .model_picker import ModelPicker
 from .permissions import format_permissions, revoke_permissions
+
+if TYPE_CHECKING:
+    from ...core.approval import ApprovalDecision
+    from ...core.slash import SlashStatus, SlashStatusSnapshot
 
 
 def _validate_model_name(provider: str, model: str) -> None:
@@ -92,12 +67,14 @@ class SlashHandlerMixin:
 
     async def slash_approve(self, args: str) -> str:
         """Approve the first pending request, or the request with this key."""
+        from ...core.approval import ApprovalDecision
 
         await self._resolve_approval(ApprovalDecision.ALLOW, args.strip() or None)
         return ""
 
     async def slash_always(self, args: str) -> str:
         """Allow this tool/action, with any arguments, for the running session."""
+        from ...core.approval import ApprovalDecision
 
         await self._resolve_approval(
             ApprovalDecision.ALLOW, args.strip() or None, always=True
@@ -106,6 +83,7 @@ class SlashHandlerMixin:
 
     def slash_permissions(self, args: str) -> str:
         """Inspect the active policy or explicitly revoke session grants."""
+        from ...core.session import env_home
 
         registry = self.loop.tool_registry
         if args.strip():
@@ -119,6 +97,7 @@ class SlashHandlerMixin:
 
     async def slash_deny(self, args: str) -> str:
         """Deny the first pending request, or the request with this key."""
+        from ...core.approval import ApprovalDecision
 
         await self._resolve_approval(ApprovalDecision.DENY, args.strip() or None)
         return ""
@@ -143,6 +122,8 @@ class SlashHandlerMixin:
         return card, self._status_snapshot()
 
     def slash_status(self) -> SlashStatus:
+        from ...core.slash import build_slash_status
+
         return build_slash_status(self._status_snapshot())
 
     def _status_snapshot(self) -> SlashStatusSnapshot:
@@ -160,6 +141,8 @@ class SlashHandlerMixin:
             viewed_health = (
                 viewed_loop.project_context_health if viewed_loop is not None else None
             )
+        from ...runtime.status import capture_slash_status
+
         return capture_slash_status(
             self.loop,
             session_id=self.loop.store.session_id,
@@ -334,6 +317,8 @@ class SlashHandlerMixin:
             return "accounts unavailable for this session"
         if len(requested) != 3 or requested[1] not in {"anthropic", "codex"}:
             return "usage: /accounts login <anthropic|codex> <label>"
+        from ...accounts.login import login_failure_message, login_named_account
+
         try:
             await asyncio.to_thread(
                 login_named_account, context.home, requested[1], requested[2]
@@ -389,6 +374,8 @@ class SlashHandlerMixin:
             return "accounts unavailable for this session"
         snapshot = await context.list_snapshot()
         if not snapshot.displays:
+            from ...accounts.login import no_accounts_message
+
             unavailable = self._accounts_switching_unavailable()
             return unavailable or no_accounts_message()
         self._show_accounts_picker(snapshot)
@@ -567,7 +554,10 @@ class SlashHandlerMixin:
         def prepare_backend(selected: AccountId) -> Any:
             if selected.provider != current_provider:
                 return None
-            backend, _ = build_backend(
+            backend_builder = globals().get("build_backend")
+            if backend_builder is None:
+                from ...providers.factory import build_backend as backend_builder
+            backend, _ = backend_builder(
                 self.provider,
                 self.model,
                 home=context.home,
@@ -652,6 +642,9 @@ class SlashHandlerMixin:
     async def slash_pin(self, args: str) -> str:
         if args.strip():
             return "usage: /pin"
+        from ...core.session import env_home
+        from ...session_retention.pin import set_retention_pin
+
         return await asyncio.to_thread(
             set_retention_pin,
             self._zeta_home or env_home(),
@@ -663,6 +656,9 @@ class SlashHandlerMixin:
     async def slash_unpin(self, args: str) -> str:
         if args.strip():
             return "usage: /unpin"
+        from ...core.session import env_home
+        from ...session_retention.pin import set_retention_pin
+
         return await asyncio.to_thread(
             set_retention_pin,
             self._zeta_home or env_home(),
@@ -672,6 +668,13 @@ class SlashHandlerMixin:
         )
 
     async def slash_retention(self, args: str) -> str:
+        from ...config.settings import load_settings
+        from ...core.session import env_home
+        from ...session_retention import (
+            disarm_retention,
+            retention_authority,
+            retention_status,
+        )
         from ..cards.retention import render_retention_card
 
         command = args.strip()
@@ -961,6 +964,8 @@ class SlashHandlerMixin:
             return f"session name: {current}" if current else "session name: (unnamed)"
         if self._on_name_change is None:
             return "session name unchanged: names are unavailable for this session"
+        from ...core.session import SessionError, normalize_session_name
+
         try:
             label = normalize_session_name(raw)
         except SessionError as exc:
@@ -976,6 +981,9 @@ class SlashHandlerMixin:
         registry = self.loop.project_registry
         if registry is None:
             return "project registry unavailable"
+        from ...core.project_context import project_command_view
+        from ...core.session import SessionError
+
         initialize = args.strip() == "init"
         try:
             view = await asyncio.to_thread(
@@ -991,7 +999,10 @@ class SlashHandlerMixin:
             raise
         if initialize:
             assert view.project is not None
-            await persist_metadata_change(
+            persist_fn = globals().get("persist_metadata_change")
+            if persist_fn is None:
+                from ...core.session import persist_metadata_change as persist_fn
+            await persist_fn(
                 self.loop.manager,
                 self.loop.session_metadata,
                 lambda candidate: self.loop.manager.associate_project(
@@ -1007,8 +1018,11 @@ class SlashHandlerMixin:
         project_id = self.loop.session_metadata.project_id
         if registry is None or project_id is None:
             return "memory: no associated project"
+        memory_cmd = globals().get("run_memory_command")
+        if memory_cmd is None:
+            from ...project_memory_commands import run_memory_command as memory_cmd
         result = await asyncio.to_thread(
-            run_memory_command,
+            memory_cmd,
             registry,
             project_id,
             args,
@@ -1022,6 +1036,11 @@ class SlashHandlerMixin:
         parts = args.split()
         if len(parts) not in {2, 3} or parts[-1] != "confirm":
             return "usage: /repair-transcript <session-id> [<child-run-id>] confirm"
+        from ...core.transcript_recovery.runtime import (
+            TranscriptRepairRequiresUpgrade,
+            repair_transcript_for_runtime,
+        )
+
         child_run_id = parts[1] if len(parts) == 3 else None
         try:
             result = await repair_transcript_for_runtime(
@@ -1046,9 +1065,14 @@ class SlashHandlerMixin:
         project_id = self.loop.session_metadata.project_id
         if registry is None or project_id is None:
             return "project inbox unavailable: session is not associated with a project"
+        from ...project_inbox import InboxError
+
+        inbox_cls = globals().get("ProjectInbox")
+        if inbox_cls is None:
+            from ...project_inbox import ProjectInbox as inbox_cls
         try:
             state = await asyncio.to_thread(
-                ProjectInbox(
+                inbox_cls(
                     registry,
                     sessions_root=registry.root.parent / "sessions",
                 ).command,
@@ -1114,3 +1138,23 @@ class SlashHandlerMixin:
 
 
 __all__ = ["SlashHandlerMixin"]
+
+
+def __getattr__(name: str) -> object:
+    if name == "build_backend":
+        from ...providers.factory import build_backend
+
+        return build_backend
+    if name == "run_memory_command":
+        from ...project_memory_commands import run_memory_command
+
+        return run_memory_command
+    if name == "persist_metadata_change":
+        from ...core.session import persist_metadata_change
+
+        return persist_metadata_change
+    if name == "ProjectInbox":
+        from ...project_inbox import ProjectInbox
+
+        return ProjectInbox
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

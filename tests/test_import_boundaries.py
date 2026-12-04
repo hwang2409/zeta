@@ -1,11 +1,10 @@
 import ast
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
-
-import pytest
 
 
 ROOT = Path(__file__).parents[1] / "src" / "zeta"
@@ -234,7 +233,13 @@ def _forbidden_target(
     return None
 
 
-def _forbidden_imports(file_path: Path, root: Path = ROOT) -> list[str]:
+def _forbidden_imports(
+    file_path: Path,
+    root: Path = ROOT,
+    *,
+    source: str | None = None,
+    tree: ast.Module | None = None,
+) -> list[str]:
     relative = file_path.relative_to(root)
     bucket = relative.parts[0] if len(relative.parts) > 1 else relative.stem
     forbidden = FORBIDDEN.get(bucket, set())
@@ -244,8 +249,10 @@ def _forbidden_imports(file_path: Path, root: Path = ROOT) -> list[str]:
     if not forbidden:
         return []
 
-    source = file_path.read_text(encoding="utf-8")
-    tree = ast.parse(source, filename=str(file_path))
+    if source is None:
+        source = file_path.read_text(encoding="utf-8")
+    if tree is None:
+        tree = ast.parse(source, filename=str(file_path))
     importlib_names, import_module_names = _import_aliases(tree)
     file_package = ("zeta", *relative.with_suffix("").parts)
     if relative.stem != "__init__":
@@ -270,6 +277,17 @@ def _forbidden_imports(file_path: Path, root: Path = ROOT) -> list[str]:
     return violations
 
 
+@lru_cache(maxsize=1)
+def _production_asts() -> tuple[tuple[Path, str, ast.Module], ...]:
+    parsed: list[tuple[Path, str, ast.Module]] = []
+    for file_path in ROOT.rglob("*.py"):
+        if "tests" in file_path.relative_to(ROOT).parts:
+            continue
+        source = file_path.read_text(encoding="utf-8")
+        parsed.append((file_path, source, ast.parse(source, filename=str(file_path))))
+    return tuple(parsed)
+
+
 def _layer_modules() -> list[str]:
     return sorted(
         _module_name(path)
@@ -282,26 +300,40 @@ def _layer_modules() -> list[str]:
 LAYER_MODULES = _layer_modules()
 
 
-@pytest.mark.parametrize("module", LAYER_MODULES)
-def test_layer_modules_import_in_fresh_processes(module: str) -> None:
+def test_layer_modules_import_in_fresh_processes() -> None:
     source_root = str(ROOT.parent.parent)
     environment = os.environ.copy()
     environment["PYTHONPATH"] = os.pathsep.join(
         part for part in (source_root, environment.get("PYTHONPATH")) if part
     )
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import importlib, sys; importlib.import_module(sys.argv[1])",
-            module,
-        ],
-        cwd=ROOT.parent.parent,
-        env=environment,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, f"{module}:\n{result.stderr}"
+    cwd = ROOT.parent.parent
+
+    def _import_module(module: str) -> tuple[str, int, str]:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import importlib, sys; importlib.import_module(sys.argv[1])",
+                module,
+            ],
+            cwd=cwd,
+            env=environment,
+            capture_output=True,
+            text=True,
+        )
+        return module, result.returncode, result.stderr
+
+    max_workers = min(os.cpu_count() or 4, 8)
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        failures = [
+            f"{module}:\n{stderr}"
+            for module, returncode, stderr in executor.map(
+                _import_module, LAYER_MODULES
+            )
+            if returncode != 0
+        ]
+
+    assert not failures, "\n".join(failures)
 
 
 def test_layer_module_parameters_cover_discovered_modules() -> None:
@@ -310,19 +342,15 @@ def test_layer_module_parameters_cover_discovered_modules() -> None:
 
 def test_absolute_import_boundary_has_teeth(tmp_path: Path) -> None:
     mutated_root = tmp_path / "zeta"
-    shutil.copytree(ROOT, mutated_root)
     core_path = mutated_root / "core" / "session.py"
+    core_path.parent.mkdir(parents=True)
+    source = (ROOT / "core" / "session.py").read_text(encoding="utf-8")
     core_path.write_text(
-        "from zeta.tools import ToolRegistry\n" + core_path.read_text(encoding="utf-8"),
+        "from zeta.tools import ToolRegistry\n" + source,
         encoding="utf-8",
     )
 
-    violations = [
-        violation
-        for file_path in mutated_root.rglob("*.py")
-        if "tests" not in file_path.relative_to(mutated_root).parts
-        for violation in _forbidden_imports(file_path, mutated_root)
-    ]
+    violations = _forbidden_imports(core_path, mutated_root)
 
     assert any(
         "core/session.py" in violation and "zeta.tools" in violation
@@ -421,10 +449,7 @@ def test_websearch_import_does_not_load_providers() -> None:
 
 def test_production_does_not_import_test_backends() -> None:
     violations: list[str] = []
-    for file_path in ROOT.rglob("*.py"):
-        if "tests" in file_path.relative_to(ROOT).parts:
-            continue
-        tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
+    for file_path, _source, tree in _production_asts():
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 names = [alias.name for alias in node.names]
@@ -441,8 +466,7 @@ def test_production_does_not_import_test_backends() -> None:
 def test_import_boundaries() -> None:
     violations = [
         violation
-        for file_path in ROOT.rglob("*.py")
-        if "tests" not in file_path.relative_to(ROOT).parts
-        for violation in _forbidden_imports(file_path)
+        for file_path, source, tree in _production_asts()
+        for violation in _forbidden_imports(file_path, source=source, tree=tree)
     ]
     assert not violations, "\n".join(violations)

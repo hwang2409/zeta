@@ -6,14 +6,12 @@ import json
 import os
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import httpx
-
-from ..accounts import SessionAccountContext
-from ..core.session import env_home
 from ..models.catalog import PROVIDER_MODELS, update_live_catalog
-from ..providers.factory import credential_store
+
+if TYPE_CHECKING:
+    from ..accounts import SessionAccountContext
 
 
 MODEL_CATALOGS: dict[str, frozenset[str]] = {}
@@ -99,6 +97,8 @@ def _load_codex_model_catalog() -> frozenset[str] | None:
 
 
 def _load_ollama_model_catalog() -> frozenset[str] | None:
+    import httpx
+
     try:
         response = httpx.get(
             os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
@@ -116,6 +116,11 @@ def _load_claude_model_catalog(
 ) -> frozenset[str] | None:
     if account_context is not None and account_context.auth_mode == "api-key":
         return None
+    import httpx
+
+    from ..core.session import env_home
+    from ..providers.factory import credential_store
+
     backend_kwargs = (
         {"home": env_home()}
         if account_context is None

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
-from ...mcp.management import ManagedServer, MCPManagementService
-from ...mcp.oauth_store import PublicCredentialStoreError
 from .. import overlay, theme
+
+if TYPE_CHECKING:
+    from ...mcp.management import ManagedServer, MCPManagementService
+    from ...mcp.oauth_store import PublicCredentialStoreError
 
 
 @dataclass(frozen=True, slots=True)

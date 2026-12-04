@@ -10,8 +10,6 @@ from rich.console import Group, RenderableType
 from rich.panel import Panel
 from rich.text import Text
 
-from ...accounts.status import account_status_text, project_account_status
-from ...agent.conversation_channel import child_note_prefix
 from ...agent.receipt import (
     finish_report_truncation_note,
     has_agent_receipt_suffix,
@@ -333,9 +331,13 @@ def _agent_status_row(
         reason = _provider_retry_text(child)
     if isinstance(reason, str) and reason:
         row = f"{row} — {reason}"
-    account = project_account_status(child.get("account_status"))
-    if account is not None and account["held"]:
-        row += "\n  " + account_status_text(account)
+    account_status = child.get("account_status")
+    if account_status is not None:
+        from ...accounts.status import account_status_text, project_account_status
+
+        account = project_account_status(account_status)
+        if account is not None and account["held"]:
+            row += "\n  " + account_status_text(account)
     return row
 
 
@@ -378,11 +380,16 @@ def _render_agent_status(
     if type(finished_omitted) is int and finished_omitted > 0:
         pagination.append(f"{finished_omitted} finished omitted")
     accounts = structured.get("session_account_status")
-    account_rows = [
-        "session account: " + account_status_text(status)
-        for value in accounts
-        if (status := project_account_status(value)) is not None
-    ] if isinstance(accounts, list) else []
+    if isinstance(accounts, list) and accounts:
+        from ...accounts.status import account_status_text, project_account_status
+
+        account_rows = [
+            "session account: " + account_status_text(status)
+            for value in accounts
+            if (status := project_account_status(value)) is not None
+        ]
+    else:
+        account_rows = []
     body_rows = ([" · ".join(pagination)] if pagination else []) + account_rows + rows
     body = "\n".join(body_rows) or "no children"
     return render_agent_message(header, body=body)
@@ -600,6 +607,8 @@ def _render_child_idle(
     report = event.data.get("text")
     if identity is None or not isinstance(report, str):
         return _unavailable_notification()
+    from ...agent.conversation_channel import child_note_prefix
+
     prefix = child_note_prefix(str(event.data.get("child_instance_id")))
     if report.startswith(prefix):
         # a note travels as child_idle (no stored-format change); the child keeps running

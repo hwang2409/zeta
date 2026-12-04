@@ -4,14 +4,17 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from prompt_toolkit.completion import CompleteEvent, Completer, Completion
 from prompt_toolkit.document import Document
 
 from ..core.commands.path_completion import complete_paths
-from ..core.slash import SlashCommandRegistry
 from ..skills.invocation import dollar_completion_prefix
 from .models import match_models
+
+if TYPE_CHECKING:
+    from ..core.slash import SlashCommandRegistry
 
 
 class SlashCompleter(Completer):

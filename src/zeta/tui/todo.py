@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from prompt_toolkit.formatted_text import StyleAndTextTuples
 from prompt_toolkit.layout.controls import (
@@ -12,9 +13,11 @@ from prompt_toolkit.layout.controls import (
     UIControl,
 )
 
-from ..core.store import ConversationStore
 from ..core.todo import TodoItem, todo_items_for_display
 from . import theme
+
+if TYPE_CHECKING:
+    from ..core.store import ConversationStore
 
 VISIBLE_ROWS = 6
 TODO_PAD_LEFT = 2

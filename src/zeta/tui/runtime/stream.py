@@ -14,7 +14,6 @@ from ...protocol.types import (
     assistant_text,
 )
 from .. import render, theme
-from ..bootstrap import background_notice
 from ..render import render_markdown, render_thought, render_thought_live_delta
 from ..transcript import stream_key
 
@@ -91,6 +90,8 @@ class StreamEventMixin:
     def _handle_background_notice(self, notice: object) -> None:
         self._agent_navigation.request_refresh()
         if not self._defer_startup_notice(notice):
+            from ..bootstrap import background_notice
+
             background_notice(self, notice)
 
     def _handle_background_event(self, event: StreamEvent) -> None:

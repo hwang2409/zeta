@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from rich.console import Group, RenderableType
 from rich.panel import Panel
 from rich.text import Text
 
-from ...tools._shared.shell import MacroDisplay
 from .. import theme
 from .base import arguments as _arguments
 from .base import command as _command
+
+if TYPE_CHECKING:
+    from ...tools._shared.shell import MacroDisplay
 
 
 def render_approval_card(

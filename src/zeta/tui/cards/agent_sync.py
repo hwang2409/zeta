@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ...core.agent_progress import live_agent_lifecycle, read_agent_lifecycle
 from ...core.agent_state import LoadedAgentLifecycle
@@ -21,18 +21,18 @@ from ...core.checkpoints import (
     ConversationIntegrityError,
     load_session_json,
 )
-from ...core.child_runs import read_child_lifecycle
 from ...core.session_files import (
     SessionError,
     SessionFileReplaced,
     open_session_file,
     session_directory,
 )
-from ...core.store import ConversationStore, TranscriptLoadError
-from ...core.transcript_recovery.runtime import repair_command_for_child_path
 from ...protocol.types import is_passive_harness_message
 from ..todo import TodoSnapshot
 from .agent_shutdown import SHUTDOWN_BUDGET_SECONDS, finish_cleanup_or_handoff
+
+if TYPE_CHECKING:
+    from ...core.store import ConversationStore
 
 _REFRESH_LOCK = threading.Lock()
 _REVERSE_READ_BYTES = 64 * 1024
@@ -134,7 +134,9 @@ def _read_agent_lifecycle(path: Path) -> dict[str, object] | None:
         while root.parent.name == "agents":
             root = root.parent.parent
         if root != path.absolute() and lifecycle.get("state") in {"running", "idle", "finishing"}:
-            with ConversationStore(root.parent, session_id=root.name, _read_only=True, _must_exist=True) as parent:
+            from ...core.child_runs import read_child_lifecycle
+
+            with _conversation_store_cls()(root.parent, session_id=root.name, _read_only=True, _must_exist=True) as parent:
                 durable, _ = read_child_lifecycle(parent, path.absolute())
                 if isinstance(durable, LoadedAgentLifecycle) and durable.value.get("state") == "suspended":
                     return durable.value
@@ -187,7 +189,7 @@ class AgentTodoSource:
                 raise TodoStateNotWritten() from None
             raise
         if self._store is None:
-            store = ConversationStore(
+            store = _conversation_store_cls()(
                 self.path.parent,
                 session_id=self.path.name,
                 cwd=self._cwd,
@@ -518,6 +520,8 @@ class AgentTranscriptSource:
     def _log_refresh_error(self, error: Exception, *, traceback: bool) -> None:
         if self._refresh_error_logged:
             return
+        from ...core.store import TranscriptLoadError
+
         if isinstance(error, TranscriptLoadError):
             _LOGGER.warning("agent transcript refresh failed: %s", error)
         else:
@@ -532,9 +536,12 @@ class AgentTranscriptSource:
     def _failed_path_snapshot(
         self, path: Path, error: Exception
     ) -> AgentTailSnapshot:
+        from ...core.store import TranscriptLoadError
+        from ...core.transcript_recovery.runtime import repair_command_for_child_path
+
         if not isinstance(error, TranscriptLoadError):
             try:
-                ConversationStore(
+                _conversation_store_cls()(
                     path.parent,
                     session_id=path.name,
                     _read_only=True,
@@ -591,7 +598,7 @@ def _read_active_message_tail(path: Path, limit: int) -> tuple[ConversationEntry
 
     if size > _MAX_FULL_FALLBACK_BYTES:
         raise _BoundedTailUnavailable
-    store = ConversationStore(
+    store = _conversation_store_cls()(
         path.parent,
         session_id=path.name,
         _read_only=True,
@@ -717,3 +724,20 @@ async def refresh_agent_cards(cards: Iterable[Any]) -> list[bool]:
                 await asyncio.to_thread(source._failed_snapshot, error)
             changes[id(card)] = False
     return [changes.get(id(card), False) for card in card_list]
+
+
+def _conversation_store_cls() -> type[ConversationStore]:
+    patched = globals().get("ConversationStore")
+    if patched is not None:
+        return patched
+    from ...core.store import ConversationStore
+
+    return ConversationStore
+
+
+def __getattr__(name: str) -> object:
+    if name == "ConversationStore":
+        from ...core.store import ConversationStore
+
+        return ConversationStore
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

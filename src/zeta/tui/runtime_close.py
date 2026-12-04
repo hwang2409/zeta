@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING
 
-from ..accounts.home import AccountHomes
-from ..runtime.cleanup import CloseOnce, close_session
-from .bootstrap import surface_shutdown_notifications
+if TYPE_CHECKING:
+    from ..accounts.home import AccountHomes
+    from ..runtime.cleanup import CloseOnce
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +35,8 @@ class RuntimeCloseMixin:
         if self._closed:
             return
         if self._close_task is None:
+            from ..runtime.cleanup import CloseOnce
+
             self._close_task = CloseOnce(self._close_runtime(), _report_close_failure)
         await self._close_task.wait(finish_before_cancel=False)
 
@@ -135,6 +138,9 @@ class RuntimeCloseMixin:
                 await attempt_async(observer_host.close)
             if self._on_session_close is not None:
                 await attempt_async(self._on_session_close)
+            from ..runtime.cleanup import close_session
+            from .bootstrap import surface_shutdown_notifications
+
             await attempt_async(
                 lambda: close_session(
                     self.loop,

@@ -49,13 +49,14 @@ from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from ..agent.budget import DEFAULT_MAX_AGENT_DEPTH, HARD_MAX_AGENT_DEPTH
-from ..core.approval import parse_approval_rule
-from ..mcp.envelope import MCPCallLimits
 from ..models.catalog import PROVIDERS, REMOVED_PROVIDER_ERROR, provider_for_model
 from .tool_policy import parse_tool_patterns, validate_tool_patterns
+
+if TYPE_CHECKING:
+    from ..mcp.envelope import MCPCallLimits
 
 SETTINGS_FILENAME = "settings.toml"
 DEFAULT_VOICE_ENGINE = "whisper.cpp"
@@ -595,6 +596,8 @@ def _deep_merge(base: Mapping[str, Any], overlay: Mapping[str, Any]) -> dict[str
 def _validated_mcp_limits(value: object) -> MCPCallLimits:
     if not isinstance(value, Mapping):
         raise SettingsError("mcp settings must be a table")
+    from ..mcp.envelope import MCPCallLimits
+
     try:
         return MCPCallLimits(
             deadline_seconds=float(value.get("call_deadline_seconds", 300.0)),
@@ -937,6 +940,10 @@ def _validated_rules(
     warnings: list[str],
 ) -> tuple[str, ...]:
     """Keep only entries that parse as ``tool`` or ``tool(pattern)``."""
+
+    if not entries:
+        return ()
+    from ..core.approval import parse_approval_rule
 
     kept: list[str] = []
     for entry in entries:

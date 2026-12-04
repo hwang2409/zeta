@@ -32,7 +32,6 @@ import zeta
 
 from ..runtime.update_notice import process_update_monitor
 from ..core.session import _preview_text
-from ..core.slash import context_window
 from . import theme
 from .agent_card import AgentNavigation
 from .cards.picker_card import PickerCardControl
@@ -522,6 +521,8 @@ def status_toolbar(app: Any, terminal_width: int | None = None) -> list[tuple[st
         "cache_creation_input_tokens",
         app.loop.context_assembler.cache_creation_input_tokens_this_session,
     )
+    from ..core.slash import context_window
+
     transcript = app._viewed_transcript()
     status = format_status(
         app.provider,

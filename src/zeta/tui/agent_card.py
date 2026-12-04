@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import replace
 from pathlib import Path
 from time import monotonic as _monotonic
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from prompt_toolkit.application.current import get_app
 from prompt_toolkit.document import Document
@@ -25,8 +25,10 @@ from ..agent.child_stream import live_child_text
 from ..core.agent_progress import live_agent_lifecycle, overlay_agent_progress
 from ..core.checkpoints import ConversationIntegrityError
 from ..core.session_files import SessionError
-from ..core.store import ConversationStore
 from ..protocol.types import Message, ToolCall
+
+if TYPE_CHECKING:
+    from ..core.store import ConversationStore
 from . import theme
 from .agent_view_state import (
     _TERMINAL_AGENT_STATES,

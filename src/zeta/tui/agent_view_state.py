@@ -14,7 +14,6 @@ from prompt_toolkit.document import Document
 from ..core.agent_progress import live_agent_lifecycle, overlay_agent_progress
 from ..core.checkpoints import ConversationIntegrityError, load_session_json
 from ..core.session_files import SessionError, open_session_file, session_directory
-from ..core.transcript_recovery.runtime import repair_command_for_child_path
 from ..protocol.types import is_passive_harness_message
 from . import theme
 
@@ -504,5 +503,7 @@ def read_agent_transcript(path: Path, limit: int = MAX_AGENT_VIEW_LINES) -> list
         result.insert(0, bounded.marker)
     if result:
         return result
+    from ..core.transcript_recovery.runtime import repair_command_for_child_path
+
     command = repair_command_for_child_path(path)
     return [f"transcript corrupt; run {command}" if command else "transcript unavailable"]

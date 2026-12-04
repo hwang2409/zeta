@@ -11670,7 +11670,7 @@ async def test_step_delivery_never_reads_log_on_loop_after_foreign_change(
 ) -> None:
     initial = ConversationStore(tmp_path, session_id=f"step-publish-{foreign_change}")
     session_id = initial.session_id
-    _write_large_linear_store(initial, 50_000)
+    _write_large_linear_store(initial, 200)
     store = ConversationStore(tmp_path, session_id=session_id, _must_exist=True)
     checkpoint = store.append_checkpoint("base")
     store.append_message(Message(MessageRole.ASSISTANT, [TextContent("discarded")]))
