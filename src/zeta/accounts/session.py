@@ -64,6 +64,7 @@ class _PreparedAccountState:
     switch_sequences: dict[str, int]
     active_provider: str | None
     backend_state: Any
+    authorize_commit: Callable[[], bool] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -414,16 +415,15 @@ class SessionAccountContext:
                 if backend is not loop.backend and is_owned_completion_backend(backend):
                     await loop.close_backend(backend, stage="replacement_failure")
                 raise asyncio.CancelledError
-            return await self._commit_and_apply(
-                loop, new, build_backend, authorize_model_commit
-            )
+            if authorize_model_commit is not None:
+                new = replace(new, authorize_commit=authorize_model_commit)
+            return await self._commit_and_apply(loop, new, build_backend)
 
     async def _commit_and_apply(
         self,
         loop: Any,
         new: _PreparedAccountState,
         build_backend: Callable[[SessionMetadata], Any],
-        authorize_commit: Callable[[], bool] | None,
     ) -> SessionMetadata:
         prepared_backend = getattr(new.backend_state, "backend", new.backend_state)
         discard = (
@@ -441,7 +441,7 @@ class SessionAccountContext:
             directory_fd: int,
         ) -> tuple[SessionMetadata | None, Callable[[], Any], Any]:
             try:
-                metadata = self._commit_locked(new, directory_fd, authorize_commit)
+                metadata = self._commit_locked(new, directory_fd)
             except ModelSwitchUnauthorized:
                 return None, lambda: discard, discard
             if metadata is None:
@@ -527,10 +527,7 @@ class SessionAccountContext:
         )
 
     def _commit_locked(
-        self,
-        state: _PreparedAccountState,
-        directory_fd: int,
-        authorize_commit: Callable[[], bool] | None,
+        self, state: _PreparedAccountState, directory_fd: int
     ) -> SessionMetadata | None:
         assert self.manager is not None
         session_id = state.metadata.session_id
@@ -539,7 +536,7 @@ class SessionAccountContext:
         current._execution_lease = execution_lease
         matches = self._metadata_equal(current, state.previous_metadata)
         # Authorize at commit, after waiting for storage and before writing anything.
-        if authorize_commit is not None and not authorize_commit():
+        if state.authorize_commit is not None and not state.authorize_commit():
             raise ModelSwitchUnauthorized
         if not matches:
             return current
