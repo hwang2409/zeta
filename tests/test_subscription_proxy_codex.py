@@ -359,7 +359,8 @@ def test_child_reaps_fake_probe_and_main_processes(tmp_path, monkeypatch, output
         os.close(peer)
 
 
-def test_status_lease_clears_with_daemon_blocked_after_rename(tmp_path, monkeypatch):
+@pytest.mark.parametrize("renamed", [False, True])
+def test_status_lease_clears_with_blocked_daemon(tmp_path, monkeypatch, renamed):
     import os
     import stat
     from concurrent.futures import ThreadPoolExecutor
@@ -381,7 +382,7 @@ def test_status_lease_clears_with_daemon_blocked_after_rename(tmp_path, monkeypa
     publish = owner._publish
 
     def stall(fd):
-        if stat.S_ISDIR(os.fstat(fd).st_mode):
+        if stat.S_ISDIR(os.fstat(fd).st_mode) == renamed and not arrived.is_set():
             arrived.set()
             assert release.wait(5)
         fsync(fd)
@@ -408,7 +409,7 @@ def test_status_lease_clears_with_daemon_blocked_after_rename(tmp_path, monkeypa
     monkeypatch.setattr(status, "_names", pause_sweep)
     # test-contract: seam join the paused cleanup only in test teardown.
     monkeypatch.setattr(status, "_remove", observe_sweep)
-    # test-contract: seam block only the real status directory fsync after atomic rename.
+    # test-contract: seam block file fsync before rename or directory fsync after rename.
     monkeypatch.setattr(status.os, "fsync", stall)
     # test-contract: seam join the deliberately blocked worker only in test teardown.
     monkeypatch.setattr(owner, "_publish", observe)
@@ -420,6 +421,7 @@ def test_status_lease_clears_with_daemon_blocked_after_rename(tmp_path, monkeypa
         receipt = asyncio.run(begin())
         assert arrived.wait(5)
         assert owner.snapshot_receipt(receipt) == "pending"
+        assert (folder / "status.json").exists() is renamed
         tick += status.NS
         owner.deactivate()
         assert not completed.is_set()
@@ -601,3 +603,72 @@ def test_private_home_config_and_cleanup_use_open_directory_identity(tmp_path, m
         with pytest.raises(OSError, match="private home identity changed"):
             private.cleanup()
     assert sentinel.read_text() == "synthetic directory must survive failed cleanup"
+
+
+def test_controlling_pty_returns_to_parent_after_fake_child(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    helper = '''
+import fcntl, os, subprocess, sys, termios, time
+from pathlib import Path
+from zeta.config.settings import CodexProxyConfig
+from zeta.subscription_proxy import codex_child
+
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+original = termios.tcgetattr(0)
+read, write = os.pipe()
+child_code = """
+import os, sys, termios
+fd = int(sys.argv[1])
+assert os.read(fd, 1) == b'!'
+os.close(fd)
+assert os.tcgetpgrp(0) == os.getpgrp()
+current = termios.tcgetattr(0)
+current[3] ^= termios.ECHO
+termios.tcsetattr(0, termios.TCSANOW, current)
+sys.exit(7)
+"""
+
+def fake(_argv, **kwargs):
+    return subprocess.Popen([sys.executable, '-c', child_code, str(read)], pass_fds=(read,), **kwargs)
+
+codex_child.admit_executable = lambda config, platform: None
+config = CodexProxyConfig('/synthetic/never-executable', '0' * 64, '0.172.0')
+owner = codex_child.CodexChildOwner(config, sys.platform, _popen=fake)
+try:
+    owner.start(codex_child.parse_arguments([]), Path.cwd(), {})
+    os.write(write, b'!')
+    end = time.monotonic() + 3
+    result = owner.status()
+    while result is None and time.monotonic() < end:
+        time.sleep(.01)
+        result = owner.status()
+    assert result == 7, result
+    assert termios.tcgetattr(0)[3] != original[3]
+finally:
+    owner.settle()
+    os.close(read)
+    os.close(write)
+assert os.tcgetpgrp(0) == os.getpgrp()
+assert termios.tcgetattr(0) == original
+'''
+    primary, tty = os.openpty()
+    try:
+        with subprocess.Popen(
+            [sys.executable, "-c", helper], cwd=tmp_path, stdin=tty, stdout=tty, stderr=tty,
+            start_new_session=True,
+        ) as process:
+            try:
+                result = process.wait(timeout=6)
+            finally:
+                if process.returncode is None:
+                    process.kill()
+        if result:
+            os.set_blocking(primary, False)
+            diagnostic = os.read(primary, 4096).decode(errors="replace")
+            pytest.fail(diagnostic)
+    finally:
+        os.close(tty)
+        os.close(primary)
