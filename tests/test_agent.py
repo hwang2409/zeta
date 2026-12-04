@@ -845,9 +845,10 @@ async def test_background_owner_waits_for_child_close_before_unregister(
         cleanup_called.set()
         owner.unregister("child-1")
 
+    run_owner = bind_notice_owner(owner, child_store, "child-1")
     watcher = asyncio.create_task(
         finish_background_child(
-            run_owner=ChildRunTransitionOwner(child_store, call.id),
+            run_owner=run_owner,
             child_task=asyncio.create_task(
                 asyncio.sleep(
                     0,
@@ -988,9 +989,10 @@ async def test_finalization_cancel_completes_commit_adopt_publish_once(
     async def close_child(_cause: str) -> tuple[()]:
         return ()
 
+    run_owner = bind_notice_owner(owner, child_store, "child-1")
     watcher = asyncio.create_task(
         finish_background_child(
-            run_owner=ChildRunTransitionOwner(child_store, call.id),
+            run_owner=run_owner,
             child_task=asyncio.create_task(child_result()),
             child_store=child_store,
             parent_store=parent_store,
@@ -1162,6 +1164,8 @@ async def _assert_failed_child_waits_for_owned_descendant(
     }
     if "child_loop" not in finish_background_child.__code__.co_varnames:
         finish_kwargs.pop("child_loop")
+    finish_kwargs["run_owner"].run_id = "child-1"
+    owner._runs["child-1"] = finish_kwargs["run_owner"]
     watcher = asyncio.create_task(finish_background_child(**finish_kwargs))
     owner.register("child-1", watcher.cancel, watcher, parent_store)
 
@@ -1280,8 +1284,9 @@ async def test_background_completion_truncates_long_killed_task_id(
         "child-1", pending_delivery_module.StepDeliveryFlow(child_store)
     )
 
+    run_owner = bind_notice_owner(owner, child_store, "child-1")
     await finish_background_child(
-        run_owner=ChildRunTransitionOwner(child_store, call.id),
+        run_owner=run_owner,
         child_task=asyncio.create_task(
             asyncio.sleep(
                 0,
@@ -17654,6 +17659,8 @@ async def _idle_notice_fixture(
         owned_work=lambda: loop.background_work_descriptions,
         delivering_prompt_id=lambda: getattr(loop, "_delivering_prompt_id", None),
     )
+    loop._child_run_owner.run_id = "root:1"
+    owner._runs["root:1"] = loop._child_run_owner
     owner.conversation_channel.register_loop("root:1")
     wakes: list[str] = []
     parent_flow = pending_delivery_module.StepDeliveryFlow(
@@ -17790,7 +17797,6 @@ async def test_idle_with_open_work_does_not_notify_parent(
             description="owned child",
         )
     else:
-        bind_notice_owner(loop._background_owner, child.store, "root:1")
         await loop._background_owner.conversation_channel.publish_question(
             child_instance_id="root:1",
             question_id="q-pending",
@@ -18204,7 +18210,6 @@ async def test_question_answer_then_later_stall_starts_new_notice_episode(
         if prompt == "Re q-reset: approved":
             answer_consumed = True
         if prompt == "ask now":
-            bind_notice_owner(loop._background_owner, child.store, "root:1")
             await loop._background_owner.conversation_channel.publish_question(
                 child_instance_id="root:1",
                 question_id="q-reset",
@@ -22775,12 +22780,10 @@ async def test_completion_recovery_is_durable_for_every_recipient(
                 )
                 original_append(
                     root,
-                    child_id,
-                    child_session_path=str(child.session_dir),
-                    description="child",
-                    status="completed",
-                    text="done",
-                    display_only=True,
+                    root._agent_notification_data(
+                        child_id, child_session_path=str(child.session_dir), description="child",
+                        status="completed", text="done", display_only=True,
+                    ),
                 )
             finally:
                 live_write_done.set()
