@@ -5,12 +5,15 @@ Keep a durable fallback until the selected model completes its first response.
 This uses the existing protocol 1.1 settings RPC and ordinary error events.
 """
 
+from collections.abc import Callable
+
 from ..accounts import (
     AccountCredentialLockTimeoutError,
     AccountId,
     account_provider,
     api_key_mode,
 )
+from ..accounts.session import ModelSwitchUnauthorized
 from ..core.approval import ApprovalDecision
 from ..core.session import SessionMetadata, persist_metadata_change
 from ..core.slash import resolve_session_budget
@@ -20,24 +23,36 @@ from .protocol import ErrorDescriptor, ProtocolError
 from .runtime import ServerRuntime
 
 
-def validate(model: str, mode: str) -> None:
-    if model not in known_model_names() or mode not in {"ask", "allow", "deny"}:
+def validate(model: str | None, mode: str) -> None:
+    if (model is not None and model not in known_model_names()) or mode not in {"ask", "allow", "deny"}:
         raise ProtocolError(
             ErrorDescriptor.INVALID_PARAMS, "invalid model or approval mode"
         )
 
 
 async def apply(
-    runtime: ServerRuntime, model: str, mode: str, *, reverting: bool = False
-) -> None:
+    runtime: ServerRuntime,
+    model: str | None,
+    mode: str,
+    *,
+    reverting: bool = False,
+    authorize_commit: Callable[[], bool] | None = None,
+) -> bool:
     loop = runtime.loop
     context = loop.account_context
+    previous: tuple[str, str, str | None]
 
     def prepare(metadata: SessionMetadata) -> SessionMetadata:
+        nonlocal previous
+        previous = (metadata.provider, metadata.model, metadata.approval_mode)
         fallback = metadata.model_fallback
         if reverting:
             provider, selected_model, budget = fallback
             selected_fallback = None
+        elif model is None:
+            provider, selected_model = metadata.provider, metadata.model
+            budget = metadata.compaction_budget
+            selected_fallback = fallback
         else:
             provider = provider_for_model(model)
             selected_model = model
@@ -60,7 +75,8 @@ async def apply(
                 loop.context_assembler.token_budget,
             )
         if (
-            selected_fallback is not None
+            model is not None
+            and selected_fallback is not None
             and (
                 provider,
                 selected_model,
@@ -70,7 +86,8 @@ async def apply(
             selected_fallback = None
         account_provider_name = account_provider(provider)
         if (
-            account_provider_name is not None
+            model is not None
+            and account_provider_name is not None
             and not api_key_mode(provider)
             and account_provider_name not in metadata.selected_accounts
         ):
@@ -89,6 +106,8 @@ async def apply(
         )
 
     def build_backend(metadata: SessionMetadata):
+        if model is None and (metadata.provider, metadata.model) == previous[:2]:
+            return None
         account = None
         selected = metadata.selected_accounts.get(
             account_provider(metadata.provider) or ""
@@ -103,13 +122,14 @@ async def apply(
         )
 
     authoritative = await context.switch_model(
-        loop, prepare=prepare, build_backend=build_backend
+        loop, prepare=prepare, build_backend=build_backend, authorize_commit=authorize_commit,
     )
-    expected_provider, expected_model = (
-        runtime.metadata.model_fallback[:2]
-        if reverting and runtime.metadata.model_fallback is not None
-        else (provider_for_model(model), model)
-    )
+    if reverting and runtime.metadata.model_fallback is not None:
+        expected_provider, expected_model = runtime.metadata.model_fallback[:2]
+    elif model is None:
+        expected_provider, expected_model = previous[:2]
+    else:
+        expected_provider, expected_model = provider_for_model(model), model
     if (
         authoritative.provider != expected_provider
         or authoritative.model != expected_model
@@ -118,11 +138,19 @@ async def apply(
         raise OSError("session settings were not persisted")
     approval_mode = authoritative.approval_mode or mode
     runtime.policy.default = ApprovalDecision(approval_mode)
+    return previous != (authoritative.provider, authoritative.model, approval_mode)
 
 
-async def apply_rpc(runtime: ServerRuntime, model: str, mode: str) -> None:
+async def apply_rpc(
+    runtime: ServerRuntime, model: str | None, mode: str, *,
+    authorize_commit: Callable[[], bool] | None = None,
+) -> bool:
     try:
-        await apply(runtime, model, mode)
+        return await apply(runtime, model, mode, authorize_commit=authorize_commit)
+    except ModelSwitchUnauthorized as exc:
+        raise ProtocolError(
+            ErrorDescriptor.NO_ACTIVE_SESSION, "session settings authority is no longer current"
+        ) from exc
     except AccountCredentialLockTimeoutError as exc:
         raise ProtocolError(
             ErrorDescriptor.ACCOUNT_LOCK_TIMEOUT,

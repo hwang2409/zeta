@@ -2038,6 +2038,9 @@ def test_scrollback_stream_events_render() -> None:
             StreamEventType.AGENT_NOTIFICATION,
             data=_notification_payloads()["agent_completion"],
         ),
+        StreamEventType.SESSION_SETTINGS_CHANGED: StreamEvent(
+            StreamEventType.SESSION_SETTINGS_CHANGED, data={"approval_mode": "allow"}
+        ),
         StreamEventType.CONFIG_CHANGED: StreamEvent(
             StreamEventType.CONFIG_CHANGED,
             data={"message": "agent profiles changed: added specialist"},
