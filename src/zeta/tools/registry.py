@@ -977,8 +977,9 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         except (KeyError, UnknownToolAction, InvalidActionArguments, TypeError, ValueError):
             await self.abort_approval(tool_call)
             return None
-        if (not capability.requires_approval and not self.enforce_approvals
-                or self.is_code_mode_call(tool_call.name)):
+        if not self.enforce_approvals and (
+            not capability.requires_approval or self.is_code_mode_call(tool_call.name)
+        ):
             return None
         if definition.validate_arguments:
             try:
@@ -1129,7 +1130,10 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             _nested_tool_executor = None
         store = self._session_store
         identity = self.approval_definition_identity(tool_call.name)
-        remember_definition = store is not None and _persist_approval and not nested_code
+        remember_definition = (
+            store is not None and _persist_approval
+            and (self.enforce_approvals or not nested_code)
+        )
         if remember_definition and store.approval_state_now(tool_call.id) is not None:
             store.remember_pending_approval_execution(tool_call.id, identity)
 
@@ -1152,12 +1156,8 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
                 lambda current: self._next_abort_generation(current, _scope_signal),
                 approval_lifecycle,
                 execution_token=execution_token,
-                skip_approval=(
-                    nested_code
-                    or not self.enforce_approvals and (
-                        _skip_approval
-                        or not capability.requires_approval
-                    )
+                skip_approval=not self.enforce_approvals and (
+                    nested_code or _skip_approval or not capability.requires_approval
                 ),
                 persist_request=_persist_approval,
                 capability=capability,

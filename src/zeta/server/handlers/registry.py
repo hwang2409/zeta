@@ -419,7 +419,7 @@ async def session_settings(client, request_id, params, controller):
 async def set_settings(client, request_id, params, controller):
     runtime, _store = await _mutable_store(controller, params)
     model = validation.required_string(params, "model")
-    mode = validation.required_string(params, "approval_mode")
+    mode = validation.approval_mode(runtime, params, required=True)
     model_selection.validate(model, mode)
     await model_selection.apply_rpc(runtime, model, mode)
     return settings.settings(runtime, include_relay_authority=False, telemetry=settings.telemetry(client))

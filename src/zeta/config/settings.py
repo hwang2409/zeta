@@ -76,6 +76,7 @@ _TOP_KEYS = frozenset(
         "compaction",
         "theme",
         "approval",
+        "enforce_approvals",
         "keybindings",
         "stream_stall_seconds",
         "stream_stall_retries",
@@ -130,6 +131,7 @@ class Settings:
     provider: str | None = None
     model: str | None = None
     yolo: bool | None = None
+    enforce_approvals: bool = False
     token_budget: int | None = None
     theme: str | None = None
     approval_allow: tuple[str, ...] = ()
@@ -186,6 +188,7 @@ class ResolvedConfig:
     auto_project: bool = True
     inbox_enabled: bool = True
     code_mode_enabled: bool = False
+    enforce_approvals: bool = False
     agents_explicit_finish: bool = False
     agents_max_depth: int = DEFAULT_MAX_AGENT_DEPTH
     tool_allow: tuple[str, ...] | None = None
@@ -370,7 +373,11 @@ def resolve(
                 f"cannot derive a provider from configured model {model!r}; "
                 "choose claude, codex or ollama"
             ) from exc
-    yolo = bool(settings.yolo) if cli_yolo is None else cli_yolo
+    if settings.enforce_approvals and cli_yolo is not None:
+        raise SettingsError("--yolo and --no-yolo cannot override enforce_approvals")
+    yolo = not settings.enforce_approvals and (
+        bool(settings.yolo) if cli_yolo is None else cli_yolo
+    )
     token_budget = (
         cli_token_budget if cli_token_budget is not None else settings.token_budget
     )
@@ -394,6 +401,7 @@ def resolve(
         auto_project=settings.auto_project is not False,
         inbox_enabled=settings.inbox_enabled is not False,
         code_mode_enabled=settings.code_mode_enabled,
+        enforce_approvals=settings.enforce_approvals,
         agents_explicit_finish=settings.agents_explicit_finish is True,
         agents_max_depth=settings.agents_max_depth,
         tool_allow=settings.tool_allow if cli_allow is None else cli_allow,
@@ -628,6 +636,9 @@ def _validate(
     model = _validated_string(data, "model", notices)
     theme = _validated_string(data, "theme", notices)
     yolo = _validated_bool(data, "yolo", notices)
+    enforce_approvals = data.get("enforce_approvals", False)
+    if type(enforce_approvals) is not bool:
+        raise SettingsError("enforce_approvals must be a boolean")
     token_budget = _validated_positive_int(data, "token_budget", notices)
     if "compaction" in data:
         notices.append("settings · 'compaction' was removed; using eviction")
@@ -734,6 +745,7 @@ def _validate(
         auto_project=auto_project,
         inbox_enabled=inbox_enabled,
         code_mode_enabled=code_mode_enabled,
+        enforce_approvals=enforce_approvals,
         anthropic_oauth_compat=anthropic_oauth_compat,
         agents_explicit_finish=agents_explicit_finish,
         agents_max_depth=agents_max_depth,
