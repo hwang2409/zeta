@@ -1902,7 +1902,7 @@ def test_identity_incomplete_child_idle_shows_only_bounded_diagnostic() -> None:
     assert rendered.style == theme.ERROR
 
 
-def test_child_question_withdrawn_notification_renders_text() -> None:
+def test_child_question_withdrawn_notification_is_suppressed() -> None:
     from zeta.protocol.types import StreamEventType
     from zeta.tui.render import render_agent_notification
 
@@ -1920,11 +1920,7 @@ def test_child_question_withdrawn_notification_renders_text() -> None:
         )
     )
 
-    assert rendered is not None
-    plain = _renderable_plain(rendered)
-    assert "withdraw ← child :208" in plain
-    assert "b2517c6f0fbb448e86dbb8b34fe0fbc0" in plain
-    assert "question withdrawn: child finished" not in plain
+    assert rendered is None
 
 def test_child_question_notification_strips_terminal_controls() -> None:
     from zeta.protocol.types import StreamEventType
@@ -1969,11 +1965,7 @@ def test_child_question_withdrawn_notification_ignores_legacy_text() -> None:
         )
     )
 
-    assert rendered is not None
-    plain = _renderable_plain(rendered)
-    assert "withdraw ← child :208" in plain
-    assert "question-1" in plain
-    assert "first line" not in plain
+    assert rendered is None
 
 
 def test_tui_renders_task_exit_and_ignores_unknown_kind() -> None:

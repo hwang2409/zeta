@@ -30,6 +30,7 @@ from .cards.agent_message import (
     AgentIdentityIndex,
     _notification_stats,
     _unavailable_notification,
+    is_suppressed_subagent_notification,
     render_agent_message,
     render_agent_notification_message,
     render_agent_tool_message,
@@ -592,6 +593,8 @@ def render_agent_notification(
             message += f" · {note}"
         return Text(message, style=style, overflow="ellipsis", no_wrap=True)
     if kind != "agent_completion" or event.data.get("background_owner") != "background_macro":
+        if is_suppressed_subagent_notification(event):
+            return None
         return render_agent_notification_message(event, identity_index) or _unavailable_notification()
 
     description = event.data.get("description")

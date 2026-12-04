@@ -19,6 +19,7 @@ from ..cards.agent_message import (
     AgentIdentityIndex,
     ChildSuspensionPresentation,
     child_suspension_presentation,
+    is_suppressed_subagent_notification,
     render_child_suspension_message,
 )
 from ..cards.agent_sync import refresh_agent_cards
@@ -408,6 +409,11 @@ class TranscriptPresenter:
 
     def render_event(self, event: StreamEvent) -> RenderableType | None:
         self._agent_identities.observe(event)
+        if (
+            event.type is StreamEventType.AGENT_NOTIFICATION
+            and is_suppressed_subagent_notification(event)
+        ):
+            return None
         run_id = (
             event.data.get("child_instance_id")
             if event.type is StreamEventType.AGENT_NOTIFICATION

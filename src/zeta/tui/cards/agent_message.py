@@ -447,31 +447,50 @@ def _render_agent_cancel(
     )
 
 
+_NON_WAKING_SUBAGENT_NOTIFICATION_KINDS = frozenset({
+    "child_suspended",
+    "child_recovered",
+    "child_question_withdrawn",
+})
+_SUBAGENT_NOTIFICATION_KINDS = frozenset({
+    "agent_completion",
+    "child_question",
+    "child_idle",
+    "child_hold",
+    *_NON_WAKING_SUBAGENT_NOTIFICATION_KINDS,
+})
+
+
+def is_waking_subagent_notification(event: StreamEvent) -> bool:
+    """Return whether a subagent AGENT_NOTIFICATION wakes the parent agent."""
+    kind = event.data.get("kind", "agent_completion")
+    if kind in _NON_WAKING_SUBAGENT_NOTIFICATION_KINDS:
+        return False
+    if event.data.get("display_only") is True:
+        return False
+    return kind in _SUBAGENT_NOTIFICATION_KINDS
+
+
+def is_suppressed_subagent_notification(event: StreamEvent) -> bool:
+    """Return whether a subagent notification is non-waking and suppressed from scrollback."""
+    kind = event.data.get("kind", "agent_completion")
+    if kind not in _SUBAGENT_NOTIFICATION_KINDS:
+        return False
+    return not is_waking_subagent_notification(event)
+
+
 def render_agent_notification_message(
     event: StreamEvent,
     identity_index: AgentIdentityIndex | None,
 ) -> Panel | Text | None:
-    """Render child notification kinds owned by the shared agent card."""
+    """Render waking child notification kinds owned by the shared agent card."""
 
+    if is_suppressed_subagent_notification(event):
+        return None
     kind = event.data.get("kind", "agent_completion")
     identities = identity_index or AgentIdentityIndex()
     if kind == "child_question":
         return _render_child_question(event, identities)
-    if kind == "child_question_withdrawn":
-        return _render_child_question_withdrawn(event, identities)
-    if kind == "child_suspended":
-        presentation = child_suspension_presentation({
-            "status": "suspended",
-            "suspension_reason": "provider_unavailable",
-            "retry_state": "retrying",
-            "next_retry_at": event.data.get("next_retry_at"),
-        })
-        return render_child_suspension_message(event, identities, presentation)
-    if kind == "child_recovered":
-        identity = _notification_identity(event, identities)
-        if identity is None:
-            return _unavailable_notification()
-        return render_agent_message(agent_header("recovered", "←", identity, state="running"), state="running")
     if kind == "child_idle":
         return _render_child_idle(event, identities)
     if kind == "child_hold":
