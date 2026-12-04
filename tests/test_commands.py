@@ -1085,11 +1085,15 @@ async def test_inline_shell_approval_covers_the_complete_batch(
         owner.task(task)
         await asyncio.wait_for(approval_presented.wait(), timeout=10)
         assert len(app.pending_approvals) == 1
+        assert app.pending_approvals[0].tool_call.arguments["command"] == (
+            "printf first\nprintf second"
+        )
+        assert not backend.calls
         assert "printf first" in output.getvalue()
         assert "printf second" in output.getvalue()
         assert policy.approve(app.pending_approvals[0].key)
-        await task
-        await app._active_task
+        await asyncio.wait_for(task, 10)
+        await asyncio.wait_for(app._active_task, 10)
 
         user_message = next(
             message
@@ -1719,6 +1723,23 @@ async def test_capture_output_does_not_create_file_named_none(tmp_path: Path) ->
     )
 
     assert not (tmp_path / "None").exists()
+
+
+async def test_inline_shell_preserves_cwd_and_runs_each_span_hook(tmp_path: Path) -> None:
+    target = tmp_path / "child"
+    target.mkdir()
+    hooked: list[object] = []
+
+    def hook(_tool: str, arguments: dict[str, object]) -> None:
+        hooked.append(arguments["command"])
+
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty(), pre_execute_hook=hook)
+    outputs = await run_inline_shell_batch(
+        registry, ("cd child", "pwd"), lifecycle_sink=lambda _kind, _call: None,
+    )
+
+    assert outputs == ("", f"{target.resolve()}\n")
+    assert hooked == ["cd child", "pwd"]
 
 
 async def test_inline_shell_caps_spans_output_and_batch_time(tmp_path: Path) -> None:

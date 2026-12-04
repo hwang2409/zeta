@@ -9,7 +9,6 @@ from dataclasses import replace
 from itertools import count
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 from ..core.abort import AbortSignal
 from ..core.approval import ApprovalDecision, ApprovalRequest
@@ -23,11 +22,7 @@ from ..protocol.types import (
     StreamEventType,
     ToolCall,
 )
-from ..tools._shared.shell import (
-    forget_macro_display,
-    register_macro_display,
-    run_inline_shell_batch,
-)
+from ..tools._shared.shell import run_inline_shell_batch
 from ..tui.composer import UndoCandidate, parse_input
 from ..tui.user import USER_DISPLAY_TEXT_METADATA
 from ._approval_pipeline import ApprovalPipelineMixin
@@ -618,11 +613,6 @@ class SubmissionPipeline(ApprovalPipelineMixin):
         commands: tuple[str, ...],
         signal: AbortSignal,
     ) -> InlineShellResult:
-        first_call_id = f"inline-{uuid4().hex}"
-        register_macro_display(
-            first_call_id, command="\n".join(commands), argv=()
-        )
-
         def lifecycle(kind: str, call: ToolCall) -> None:
             if kind not in {"approval_start", "approval_end"}:
                 return
@@ -645,16 +635,13 @@ class SubmissionPipeline(ApprovalPipelineMixin):
                 )
             self._host._invalidate_prompt()
 
-        try:
-            outputs = await run_inline_shell_batch(
-                self._host.loop.tool_registry,
-                commands,
-                lifecycle_sink=lifecycle,
-                abort_signal=signal,
-            )
-            return InlineShellResult(outputs, canceled=signal.is_set())
-        finally:
-            forget_macro_display(first_call_id)
+        outputs = await run_inline_shell_batch(
+            self._host.loop.tool_registry,
+            commands,
+            lifecycle_sink=lifecycle,
+            abort_signal=signal,
+        )
+        return InlineShellResult(outputs, canceled=signal.is_set())
 
     def _start_command(self, entry: _Entry, command: CustomCommand) -> None:
         self._command_order.append(entry.submission.id)
