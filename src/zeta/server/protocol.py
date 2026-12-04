@@ -57,6 +57,7 @@ class ErrorDescriptor(Enum):
         "operation is blocked by active turn, tool, or background-agent work",
     )
     STATE_UNAVAILABLE = (-32005, None, "requested turn or account state is unavailable")
+    APPROVAL_MODE_ENFORCED = (-32602, "approval_mode_enforced", "approval_mode is fixed by enforce_approvals")
     APPROVAL_UNAVAILABLE = (
         -32006,
         None,
@@ -266,6 +267,7 @@ class EventDescriptor(StrEnum):
     USAGE = "usage"
     USER_MESSAGE = "user_message"
     SESSION_GRANTS_CHANGED = "session_grants_changed"
+    SESSION_SETTINGS_CHANGED = "session_settings_changed"
     REPLAY_STREAM_ENDED = "replay_stream_ended"
     CONFIG_CHANGED = "config_changed"
     CHILD_STARTED = "child_started"

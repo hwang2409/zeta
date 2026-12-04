@@ -33,6 +33,7 @@ from tests.support.tui_child_view_home import (
     generate_child_view_home,
 )
 from zeta.core.checkpoints.mutation import AppendConversationRows, ConversationRow
+from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
     Message,
@@ -45,6 +46,7 @@ from zeta.protocol.types import (
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 from zeta.tools._shared.background_task_types import BackgroundTaskNotice
+from zeta.tui.agent_card import AgentNavigation
 from zeta.tui.app import TUIApp
 
 
@@ -368,6 +370,41 @@ async def test_running_child_streams_text_in_real_tui(
             finish.set()
             app.request_exit()
             await await_or_fail(task, what="live child TUI shutdown")
+
+
+@pytest.mark.parametrize(
+    ("instance_id", "recorded_tail", "registered"),
+    [
+        (":1", "agents/2", True),
+        (None, "agents/1", True),
+        (None, "agents/../agents/1", False),
+        (None, "other/1", False),
+        ("wrong:1", "agents/1", False),
+    ],
+    ids=("run-id", "marker-only", "escape", "wrong-directory", "wrong-root"),
+)
+def test_tui_renders_relocated_child_registration(
+    tmp_path: Path, instance_id: str | None, recorded_tail: str, registered: bool,
+) -> None:
+    original = tmp_path / "original"
+    opened = SessionManager(original).create(provider="codex", model="offline", cwd=tmp_path)
+    with opened.store as root:
+        session_id = root.session_id
+        call = ToolCall("call", "agent", {"prompt": "work", "description": "registered child"})
+        if instance_id == ":1":
+            instance_id = f"{session_id}:1"
+        with ConversationStore(root.session_dir / "agents", session_id="1"):
+            # Registration is visible in the picker before the first lifecycle write.
+            root.register_agent_child(
+                call, child_session_path=str(root.session_dir / recorded_tail), description="registered child",
+                agent_type="general", background=True, child_instance_id=instance_id,
+            )
+    home = original.rename(tmp_path / "relocated")
+    with SessionManager(home).open(session_id).store as store:
+        content = AgentNavigation(store).list_control.create_content(120, 42)
+        rows = ["".join(fragment[1] for fragment in content.get_line(i)) for i in range(content.line_count)]
+        label = "registered child · general" if registered else "child 1 · child"
+        assert any(f"{label} · running" in row for row in rows), rows
 
 
 @pytest.mark.asyncio

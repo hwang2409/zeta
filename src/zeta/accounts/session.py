@@ -45,6 +45,10 @@ def api_key_mode(provider: str) -> bool:
     )
 
 
+class ModelSwitchUnauthorized(AccountError):
+    """The caller no longer has authority to commit a model/settings change."""
+
+
 @dataclass(frozen=True, slots=True)
 class AccountListSnapshot:
     displays: tuple[AccountDisplay, ...]
@@ -60,6 +64,7 @@ class _PreparedAccountState:
     switch_sequences: dict[str, int]
     active_provider: str | None
     backend_state: Any
+    authorize_commit: Callable[[], bool] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -372,12 +377,15 @@ class SessionAccountContext:
         *,
         prepare: Callable[[SessionMetadata], SessionMetadata],
         build_backend: Callable[[SessionMetadata], Any],
+        authorize_commit: Callable[[], bool] | None = None,
     ) -> SessionMetadata:
+        """Switch settings; authorize_commit, if supplied, runs under the metadata lock off-loop."""
         return await self._switch(
             loop,
             prepare=prepare,
             build_backend=build_backend,
             active_provider=None,
+            authorize_model_commit=authorize_commit,
         )
 
     async def _switch(
@@ -388,6 +396,7 @@ class SessionAccountContext:
         build_backend: Callable[[SessionMetadata], Any],
         active_provider: str | None,
         authorize_commit: Callable[[], bool] | None = None,
+        authorize_model_commit: Callable[[], bool] | None = None,
     ) -> SessionMetadata:
         async with self._switch_lock:
             if self._account_state_unknown:
@@ -406,6 +415,8 @@ class SessionAccountContext:
                 if backend is not loop.backend and is_owned_completion_backend(backend):
                     await loop.close_backend(backend, stage="replacement_failure")
                 raise asyncio.CancelledError
+            if authorize_model_commit is not None:
+                new = replace(new, authorize_commit=authorize_model_commit)
             return await self._commit_and_apply(loop, new, build_backend)
 
     async def _commit_and_apply(
@@ -428,8 +439,11 @@ class SessionAccountContext:
 
         def commit(
             directory_fd: int,
-        ) -> tuple[SessionMetadata, Callable[[], Any], Any]:
-            metadata = self._commit_locked(new, directory_fd)
+        ) -> tuple[SessionMetadata | None, Callable[[], Any], Any]:
+            try:
+                metadata = self._commit_locked(new, directory_fd)
+            except ModelSwitchUnauthorized:
+                return None, lambda: discard, discard
             if metadata is None:
                 return new.previous_metadata, mark_unknown, discard
             if self._metadata_equal(metadata, new.metadata):
@@ -439,13 +453,16 @@ class SessionAccountContext:
                 return metadata, mark_unknown, discard
             return metadata, lambda: discard, discard
 
-        return await self._run_locked_apply(
+        metadata = await self._run_locked_apply(
             loop,
             build_backend,
             commit,
             pins=new.pins,
             discard_backend=discard,
         )
+        if metadata is None:
+            raise ModelSwitchUnauthorized
+        return metadata
 
     def _mark_unknown(self, build_backend: Callable[[SessionMetadata], Any]) -> None:
         self._account_state_unknown = True
@@ -517,7 +534,11 @@ class SessionAccountContext:
         execution_lease = self.metadata._execution_lease
         current = self.manager._read(session_id, directory_fd=directory_fd)
         current._execution_lease = execution_lease
-        if not self._metadata_equal(current, state.previous_metadata):
+        matches = self._metadata_equal(current, state.previous_metadata)
+        # Authorize at commit, after waiting for storage and before writing anything.
+        if state.authorize_commit is not None and not state.authorize_commit():
+            raise ModelSwitchUnauthorized
+        if not matches:
             return current
         # Recency refreshes write ``updated_at`` without touching this copy;
         # keep the newer disk value so the switch never moves recency back.
