@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from ... import _fast_json
 from ...protocol.types import (
     Message,
     MessageRole,
@@ -41,16 +41,18 @@ def load_session_json(source: Path | bytes) -> Any:
                 directory_fd,
             ):
                 source = read_session_file(directory_fd, path.name)
-        value = json.loads(source)
-        pending = [(value, 0)]
-        while pending:
-            item, depth = pending.pop()
-            if isinstance(item, (dict, list)):
-                depth += 1
+        value = _fast_json.loads(source)
+        if type(value) is dict or type(value) is list:
+            pending: list[tuple[Any, int]] = [(value, 1)]
+            while pending:
+                item, depth = pending.pop()
                 if depth > MAX_SESSION_JSON_DEPTH:
                     raise ValueError(f"JSON depth exceeds {MAX_SESSION_JSON_DEPTH}")
-                children = item.values() if isinstance(item, dict) else item
-                pending.extend((child, depth) for child in children)
+                next_depth = depth + 1
+                children = item.values() if type(item) is dict else item
+                for child in children:
+                    if type(child) is dict or type(child) is list:
+                        pending.append((child, next_depth))
         return value
     except (OSError, ValueError, RecursionError) as exc:
         location = str(source) if isinstance(source, Path) else "conversation row"

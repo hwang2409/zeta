@@ -431,15 +431,17 @@ class SpillStore:
                             SPILL_MIN_ARTIFACT_CHARGE, written + len(chunk)
                         )
                         additional_charge = charged_size - reserved[temporary]
-                        self._byte_budget.reserve(
-                            additional_charge,
-                            directory=directory,
-                            directory_fd=directory_fd,
-                        )
+                        if additional_charge:
+                            self._byte_budget.reserve(
+                                additional_charge,
+                                directory=directory,
+                                directory_fd=directory_fd,
+                            )
                         try:
                             destination.write(chunk)
                         except BaseException:
-                            self._byte_budget.release(additional_charge)
+                            if additional_charge:
+                                self._byte_budget.release(additional_charge)
                             raise
                         written += len(chunk)
                         reserved[temporary] = charged_size
@@ -610,20 +612,29 @@ class SpillStore:
         try:
             entries: list[tuple[int, str, int]] = []
             total = 0
-            for name in os.listdir(directory_fd):
-                if name.startswith("."):
-                    continue
-                try:
-                    info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-                except OSError:
-                    continue
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                    continue
-                charged_size = max(info.st_size, SPILL_MIN_ARTIFACT_CHARGE)
-                total += charged_size
-                entries.append((info.st_mtime_ns, name, charged_size))
-            for _mtime, name, size in sorted(entries):
-                if total <= self.max_bytes or name in newest:
+            with os.scandir(directory_fd) as scan:
+                for entry in scan:
+                    name = entry.name
+                    if name.startswith("."):
+                        continue
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        continue
+                    charged_size = max(info.st_size, SPILL_MIN_ARTIFACT_CHARGE)
+                    total += charged_size
+                    entries.append((info.st_mtime_ns, name, charged_size))
+            if total <= self.max_bytes:
+                return
+            entries.sort()
+            for _mtime, name, size in entries:
+                if total <= self.max_bytes:
+                    break
+                if name in newest:
                     continue
                 try:
                     os.unlink(name, dir_fd=directory_fd)

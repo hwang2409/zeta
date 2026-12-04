@@ -24,6 +24,17 @@ logger = logging.getLogger(__name__)
 META_VERSION = 1
 
 _MEMORY_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+_VALID_ACCOUNT_PROVIDERS = frozenset({"anthropic", "codex"})
+_VALID_FALLBACK_PROVIDERS = frozenset({"claude", "codex"})
+_VALID_APPROVAL_MODES = frozenset((None, "ask", "allow", "deny"))
+_REQUIRED_STRINGS = (
+    "session_id",
+    "created_at",
+    "updated_at",
+    "provider",
+    "model",
+    "cwd",
+)
 
 
 def _valid_memory_digest(value: object) -> bool:
@@ -36,11 +47,10 @@ def _account_metadata(
     selected = value.get("selected_accounts", {})
     sequences = value.get("account_switch_sequences", {})
     boundaries = value.get("native_context_boundaries", {})
-    valid_providers = {"anthropic", "codex"}
     if (
         type(selected) is not dict
         or any(
-            provider not in valid_providers
+            provider not in _VALID_ACCOUNT_PROVIDERS
             or type(account) is not str
             or not account.startswith(f"{provider}:")
             for provider, account in selected.items()
@@ -48,7 +58,7 @@ def _account_metadata(
         or any(
             type(items) is not dict
             or any(
-                provider not in valid_providers or type(number) is not int or number < 0
+                provider not in _VALID_ACCOUNT_PROVIDERS or type(number) is not int or number < 0
                 for provider, number in items.items()
             )
             for items in (sequences, boundaries)
@@ -181,17 +191,9 @@ class SessionMetadata:
                 f"unsupported session metadata version {value['version']} at {path}; "
                 f"expected {META_VERSION}"
             )
-        required_strings = (
-            "session_id",
-            "created_at",
-            "updated_at",
-            "provider",
-            "model",
-            "cwd",
-        )
         if any(
             type(value.get(key)) is not str or not value[key]
-            for key in required_strings
+            for key in _REQUIRED_STRINGS
         ):
             raise SessionError(f"session metadata is incomplete: {path}")
         retained_tail = value.get("retained_tail")
@@ -215,7 +217,7 @@ class SessionMetadata:
             type(fallback) is not list
             or len(fallback) != 3
             or type(fallback[0]) is not str
-            or fallback[0] not in {"claude", "codex"}
+            or fallback[0] not in _VALID_FALLBACK_PROVIDERS
             or type(fallback[1]) is not str
             or not fallback[1].strip()
             or type(fallback[2]) is not int
@@ -329,7 +331,7 @@ class SessionMetadata:
             or type(vim_mode) is not bool
             or type(budget_pinned) is not bool
             or type(plan_mode) is not bool
-            or value.get("approval_mode") not in (None, "ask", "allow", "deny")
+            or value.get("approval_mode") not in _VALID_APPROVAL_MODES
             or type(name) is not str
         ):
             raise SessionError(f"session metadata context is invalid: {path}")

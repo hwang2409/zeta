@@ -8,6 +8,7 @@ import fcntl
 import json
 import logging
 import os
+import pwd  # noqa: F401 - patch seam for login_home tests
 import uuid
 import weakref
 from collections.abc import Callable
@@ -18,6 +19,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Mapping
 
+from .. import _fast_json
 from ..skills import SkillCatalog
 from ..storage_format import advance, mapping_mutations, open_writer, release_later
 from ..skills.agent_catalog import AgentCatalog
@@ -153,22 +155,34 @@ def read_session_metadata(
 def list_session_metadata_read_only(sessions_dir: Path) -> list[SessionMetadata]:
     """List valid sessions from metadata without opening conversation stores."""
     sessions: list[SessionMetadata] = []
-    with ExitStack() as root:
-        try:
-            root_fd = root.enter_context(session_root(sessions_dir))
-        except FileNotFoundError:
-            return []
-        for name in os.listdir(root_fd):
-            with ExitStack() as child:
+    try:
+        root_ctx = session_root(sessions_dir)
+        root_fd = root_ctx.__enter__()
+    except FileNotFoundError:
+        return []
+    try:
+        with os.scandir(root_fd) as entries:
+            for entry in entries:
+                name = entry.name
                 try:
-                    fd = child.enter_context(child_directory(root_fd, name))
+                    child_ctx = child_directory(root_fd, name)
+                    fd = child_ctx.__enter__()
                 except (OSError, SessionError):
                     logger.warning("Skipping unreadable session directory")
                     continue
                 try:
-                    sessions.append(read_session_metadata(sessions_dir, name, directory_fd=fd))
-                except (SessionError, ConversationIntegrityError):
-                    logger.warning("Skipping session with unreadable metadata")
+                    try:
+                        sessions.append(
+                            read_session_metadata(
+                                sessions_dir, name, directory_fd=fd
+                            )
+                        )
+                    except (SessionError, ConversationIntegrityError):
+                        logger.warning("Skipping session with unreadable metadata")
+                finally:
+                    child_ctx.__exit__(None, None, None)
+    finally:
+        root_ctx.__exit__(None, None, None)
     return sorted(sessions, key=lambda item: item.updated_at, reverse=True)
 
 
@@ -635,6 +649,8 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         *,
         _reference_authority: SessionReferenceAuthority | None = None,
     ) -> None:
+        if self.project_registry is None:
+            return
         publication = (
             nullcontext(_reference_authority)
             if _reference_authority is not None
@@ -664,7 +680,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                     project_links_lock(directory_fd),
                 ):
                     try:
-                        value = json.loads(
+                        value = _fast_json.loads(
                             read_session_file(
                                 directory_fd, "project_link_pending.json"
                             )
@@ -693,7 +709,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                         write_session_file(
                             directory_fd,
                             "project_link_pending.json",
-                            json.dumps(pending, sort_keys=True).encode("utf-8"),
+                            _fast_json.dumps_bytes(pending, sort_keys=True),
                         )
 
                 authority.validate(
@@ -717,7 +733,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                     self.sessions_dir, session_id
                 ) as (_, directory_fd), project_links_lock(directory_fd):
                     try:
-                        current = json.loads(
+                        current = _fast_json.loads(
                             read_session_file(
                                 directory_fd, "project_link_pending.json"
                             )
@@ -794,7 +810,17 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
 
     def list_sessions(self) -> list[SessionMetadata]:
         sessions = self.list_sessions_read_only()
+        if self.project_registry is None:
+            return sessions
+        sessions_dir = self.sessions_dir
         for metadata in sessions:
+            if (
+                metadata.project_id is None
+                and not (
+                    sessions_dir / metadata.session_id / "project_link_pending.json"
+                ).exists()
+            ):
+                continue
             self._reconcile_project_link(metadata.session_id)
         return sessions
 
@@ -1104,7 +1130,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         full_id = self.resolve_id(session_id)
         metadata = self._read(full_id)
         header = {"type": "session_export", "metadata": metadata.to_dict()}
-        lines = [json.dumps(header, separators=(",", ":"), sort_keys=True)]
+        lines = [_fast_json.dumps_str(header, sort_keys=True)]
         try:
             with (
                 session_directory(self.sessions_dir, full_id) as (_, directory_fd),
@@ -1116,7 +1142,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                 for line in handle:
                     if line.strip():
                         row = load_session_json(line)
-                        lines.append(json.dumps(row, separators=(",", ":")))
+                        lines.append(_fast_json.dumps_str(row))
         except (ConversationIntegrityError, OSError) as exc:
             try:
                 ConversationStore(

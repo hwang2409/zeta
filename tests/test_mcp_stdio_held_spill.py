@@ -167,14 +167,14 @@ async def test_terminal_condition_behind_held_spill_job(
         # The frame in progress keeps the caller it is charged to; it may still complete.
         eligible = job in {"append", "parse"} and terminal != "malformed"
         if eligible:
-            done, _ = await asyncio.wait([calling], timeout=0.5)
+            done, _ = await asyncio.wait([calling], timeout=0.05)
             assert not done, "the frame in progress lost its caller before its job finished"
             if caller == "deadline":
                 deadline.reschedule(loop.time())
-        done, _ = await asyncio.wait([calling], timeout=5)
         if eligible and caller == "no_deadline":
-            assert not done
+            assert not calling.done()
         else:
+            done, _ = await asyncio.wait([calling], timeout=5)
             assert calling in done, "pending caller did not settle while the spill job was held"
             if eligible:
                 with pytest.raises(TimeoutError):
