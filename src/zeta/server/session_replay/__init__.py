@@ -15,17 +15,21 @@ REPLAY_SCOPE_MAX_BYTES = 1 * 1024 * 1024
 REPLAY_IMPLIED_FEATURES = frozenset(
     {"session_history_fidelity", "session_history_backward", "user_message_event"}
 )
+_IMAGE_ECHO_FEATURES = frozenset(
+    {"user_message_event", "session_history_fidelity", "content_read"}
+)
+_JOIN_PARAMS = frozenset({"session_id", "before", "history_validator"})
 
 
 def history_features(features: frozenset[str] | set[str]) -> frozenset[str]:
     """Return the features a connection's history reads and live filters honor."""
     if "session_replay_seq" in features:
         return frozenset(features) | REPLAY_IMPLIED_FEATURES
-    return frozenset(features)
+    return features if type(features) is frozenset else frozenset(features)
 
 
 def image_echo_handles(features: frozenset[str]) -> bool:
-    return {"user_message_event", "session_history_fidelity", "content_read"} <= history_features(features)
+    return _IMAGE_ECHO_FEATURES <= history_features(features)
 
 
 async def join_history_and_subscribe(client: Any, params: dict[str, Any]) -> object:
@@ -34,7 +38,7 @@ async def join_history_and_subscribe(client: Any, params: dict[str, Any]) -> obj
     connections = client.server.connections
     try:
         if (
-            set(params) - {"session_id", "before", "history_validator"}
+            not _JOIN_PARAMS.issuperset(params)
             or not isinstance(params.get("session_id"), str)
             or not params["session_id"]
             or ("before" in params and params["before"] is None)
@@ -184,7 +188,7 @@ class _Scope:
     ordinal: int
     records: int = 0
     bytes: int = 0
-    charges: list[int] = field(default_factory=list)
+    charges: dict[int, int] = field(default_factory=dict)
 
 
 class SessionReplay:
@@ -303,7 +307,7 @@ class SessionReplay:
             return self._largest_scope() or scope
         owner.records += 1
         owner.bytes += size
-        owner.charges.append(size)
+        owner.charges[size] = owner.charges.get(size, 0) + 1
         self._records += 1
         self._bytes += size
         return None
@@ -495,10 +499,13 @@ class SessionReplay:
         owner = self._scopes.get(scope)
         if owner is None:
             return
-        try:
-            owner.charges.remove(size)
-        except ValueError:
+        count = owner.charges.get(size)
+        if not count:
             return
+        if count == 1:
+            del owner.charges[size]
+        else:
+            owner.charges[size] = count - 1
         owner.records -= 1
         owner.bytes -= size
         self._records -= 1

@@ -10,6 +10,8 @@ from ..skills import SkillCatalog
 from ..skills.agent_catalog import AgentCatalog
 from ..tools.registry import ToolHandler, ToolRegistry
 
+_SCHEMA_META_KEYS = frozenset({"name", "description", "cache_control"})
+
 
 def select_tool_registry(
     store: ConversationStore,
@@ -63,17 +65,14 @@ def select_tool_registry(
                 parameters = {
                     key: value
                     for key, value in schema.items()
-                    if key not in {"name", "description", "cache_control"}
+                    if key not in _SCHEMA_META_KEYS
                 }
+            raw_description = schema.get("description", "")
             selected_registry.register(
                 name,
                 handler,
                 binding="shared",
-                description=(
-                    schema.get("description", "")
-                    if isinstance(schema.get("description", ""), str)
-                    else ""
-                ),
+                description=(raw_description if isinstance(raw_description, str) else ""),
                 parameters=parameters,
             )
         return selected_registry

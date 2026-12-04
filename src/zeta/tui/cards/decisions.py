@@ -32,39 +32,46 @@ FragmentLine = list[Fragment]
 
 
 def _cells(text: str) -> int:
+    if text.isascii() and text.isprintable():
+        return len(text)
     return sum(max(0, get_cwidth(character)) for character in text)
 
 
 def _truncate_text(text: str, width: int) -> str:
     if width <= 1:
         return "…"[:width]
-    result = ""
-    for character in text:
-        if _cells(result + character + "…") > width:
-            break
-        result += character
-    return result + "…"
+    if text.isascii() and text.isprintable():
+        return text[: width - 1] + "…"
+    limit = width - 1
+    cells = 0
+    end = 0
+    for index, character in enumerate(text):
+        step = get_cwidth(character)
+        if step > 0:
+            if cells + step > limit:
+                break
+            cells += step
+        end = index + 1
+    return text[:end] + "…"
 
 
 def _labelled_text(label: str, text: str, width: int, style: str) -> list[FragmentLine]:
     lines = wrap_by_cells(text, width - len(label) - 2)
+    pad = overlay.value(" " * (len(label) + 2))
     return [
         [overlay.value(f"{label}: ", style), overlay.value(line)]
         if index == 0
-        else [overlay.value(" " * (len(label) + 2)), overlay.value(line)]
+        else [pad, overlay.value(line)]
         for index, line in enumerate(lines)
     ]
 
 
 def _option_lines(index: int, text: str, width: int) -> list[FragmentLine]:
     prefix = f"{index}. "
+    first = overlay.value(prefix, theme.ACCENT)
+    pad = overlay.value(" " * len(prefix), theme.ACCENT)
     return [
-        [
-            overlay.value(
-                prefix if line_index == 0 else " " * len(prefix), theme.ACCENT
-            ),
-            overlay.value(line),
-        ]
+        [first if line_index == 0 else pad, overlay.value(line)]
         for line_index, line in enumerate(wrap_by_cells(text, width - len(prefix)))
     ]
 
@@ -76,6 +83,7 @@ class DecisionsPanel:
         self._snapshot: tuple[DecisionItem, ...] = ()
         self._fyi = False
         self._items: tuple[DecisionItem, ...] = ()
+        self._by_id: dict[str, DecisionItem] = {}
         self._staged: dict[str, str] = {}
         self._selected_id: str | None = None
         self._mode: str = "list"
@@ -101,9 +109,9 @@ class DecisionsPanel:
 
     def _select_list(self) -> None:
         self._items = tuple(item for item in self._snapshot if item.is_fyi == self._fyi)
-        ids = [item.record.id for item in self._items]
-        if self._selected_id not in ids:
-            self._selected_id = ids[0] if ids else None
+        self._by_id = {item.record.id: item for item in self._items}
+        if self._selected_id not in self._by_id:
+            self._selected_id = self._items[0].record.id if self._items else None
             if self._mode == "answer":
                 self._mode = "list"
                 self.answer_field.reset()
@@ -120,20 +128,22 @@ class DecisionsPanel:
 
     @property
     def selected(self) -> DecisionItem | None:
-        for item in self._items:
-            if item.record.id == self._selected_id:
-                return item
-        return None
+        if self._selected_id is None:
+            return None
+        return self._by_id.get(self._selected_id)
 
     # -- navigation ---------------------------------------------------------
 
     def move(self, delta: int) -> None:
         if self._mode != "list" or not self._items:
             return
-        ids = [item.record.id for item in self._items]
-        index = ids.index(self._selected_id) if self._selected_id in ids else 0
-        index = min(max(0, index + delta), len(ids) - 1)
-        self._selected_id = ids[index]
+        index = 0
+        for i, item in enumerate(self._items):
+            if item.record.id == self._selected_id:
+                index = i
+                break
+        index = min(max(0, index + delta), len(self._items) - 1)
+        self._selected_id = self._items[index].record.id
 
     def pick_option(self, number: int) -> str | None:
         """Return the 1-based offered option for the selection, or ``None``."""

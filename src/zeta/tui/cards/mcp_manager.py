@@ -11,6 +11,17 @@ if TYPE_CHECKING:
     from ...mcp.management import ManagedServer, MCPManagementService
     from ...mcp.oauth_store import PublicCredentialStoreError
 
+_CONNECTED_STATUSES = frozenset({"mounted", "connected"})
+_AUTH_ERROR_STATES = frozenset({"unauthorized", "expired", "refresh-failed"})
+_ERROR_STATUSES = frozenset({"degraded", "failed", "timed-out", "malformed"})
+_GLYPH_STYLES = {
+    "●": theme.SUCCESS,
+    "×": theme.ERROR,
+    "!": theme.ERROR,
+}
+_UP_KEYS = frozenset({"up", "k"})
+_DOWN_KEYS = frozenset({"down", "j"})
+
 
 @dataclass(frozen=True, slots=True)
 class MCPAddDraft:
@@ -67,11 +78,11 @@ class MCPManager:
             return "○"
         if not item.trusted:
             return "◌"
-        if item.status in {"mounted", "connected"}:
+        if item.status in _CONNECTED_STATUSES:
             return "●"
-        if item.auth in {"unauthorized", "expired", "refresh-failed"}:
+        if item.auth in _AUTH_ERROR_STATES:
             return "!"
-        if item.status in {"degraded", "failed", "timed-out", "malformed"}:
+        if item.status in _ERROR_STATUSES:
             return "×"
         return "!"
 
@@ -80,18 +91,14 @@ class MCPManager:
     )
 
     def _glyph_style(self, item: ManagedServer) -> str:
-        glyph = self.glyph(item)
-        if glyph == "●":
-            return theme.SUCCESS
-        if glyph in {"×", "!"}:
-            return theme.ERROR
-        return theme.DIM
+        return _GLYPH_STYLES.get(self.glyph(item), theme.DIM)
 
     def _entry_line(self, index: int, item: ManagedServer) -> overlay.FragmentLine:
+        glyph = self.glyph(item)
         transport = str(item.config.get("transport", "unknown"))
         return overlay.row(
             [
-                (self._glyph_style(item), self.glyph(item)),
+                (_GLYPH_STYLES.get(glyph, theme.DIM), glyph),
                 (
                     theme.BODY,
                     (
@@ -186,10 +193,10 @@ class MCPManager:
         if key == "a":
             self.wizard_active = True
             return None
-        if key in {"up", "k"}:
+        if key in _UP_KEYS:
             self.selected = max(0, self.selected - 1)
             return None
-        if key in {"down", "j"}:
+        if key in _DOWN_KEYS:
             self.selected = min(max(0, len(self.entries) - 1), self.selected + 1)
             return None
         item = self._selected()

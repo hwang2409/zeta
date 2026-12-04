@@ -34,9 +34,14 @@ if TYPE_CHECKING:
     from ..session_controllers import SessionUse
 
 logger = logging.getLogger(__name__)
+_SIZE_CODEC = FrameCodec()
+_JOIN_OUTPUT_PHASES = frozenset({"claimed_buffering", "flushing", "ready"})
+_DELIVERY_ID_FEATURES = frozenset(
+    {"delivery_id", "user_message_event", "user_message_delivery_id"}
+)
 
 
-@dataclass
+@dataclass(slots=True)
 class _OutputFrame:
     payload: _Frame
     future: asyncio.Future[bool] | None = None
@@ -104,7 +109,7 @@ class ReplayOutput:
             return None
         if self.replay._deferred:
             self.release_deferred_replay(session_id)
-        if rows.ROUTES.get((event, "")) is rows.LIVE:
+        if event in rows.LIVE_ONLY_EVENTS:
             return None
         if not self.replay._deferred:
             return
@@ -124,7 +129,7 @@ class ReplayOutput:
             return self._defer_replay(
                 scope, DeferredFrame(
                     event, session_id, dict(fields), required_feature, facts,
-                    source.key(facts), FrameCodec().serialized_size(fields),
+                    source.key(facts), _SIZE_CODEC.serialized_size(fields),
                 )
             )
         if store is None:
@@ -521,7 +526,7 @@ class ReplayOutput:
             self.invalidate_replay_connection(connection)
             return False
         output = state.output
-        if output.phase not in {"claimed_buffering", "flushing", "ready"}:
+        if output.phase not in _JOIN_OUTPUT_PHASES:
             self.invalidate_replay_connection(connection)
             return False
         scope = self.replay.scope_for(connection)
@@ -600,9 +605,7 @@ class ReplayOutput:
         def read() -> tuple[dict[str, object], int, str | None]:
             history, frontier_seq, frontier_row_id = replay_history(
                 pinned,
-                include_delivery_id={
-                    "delivery_id", "user_message_event", "user_message_delivery_id"
-                } <= features,
+                include_delivery_id=_DELIVERY_ID_FEATURES <= features,
                 fidelity="session_history_fidelity" in features,
                 content_read="content_read" in features,
                 served_turn_end="served_turn_end" in features,
@@ -636,14 +639,24 @@ class ReplayOutput:
         shaped = event_contract.shape_approval_history_rows(
             rows, include_restart_reason="approval_restart_reason" in features,
         )
+        child_recovery = "child_recovery" in features
+
         def project_child(envelope: Any) -> Any:
             if not isinstance(envelope, dict) or not isinstance(child := envelope.get("child"), dict):
                 return envelope
-            row = child_run_for_features(child, child_recovery="child_recovery" in features)
+            row = child_run_for_features(child, child_recovery=child_recovery)
             return envelope if row is child else {**envelope, "child": row}
 
-        projected = [project_child(row) for row in shaped]
-        if any(a is not b for a, b in zip(shaped, projected, strict=True)):
+        projected: list[Any] | None = None
+        for idx, row in enumerate(shaped):
+            new_row = project_child(row)
+            if new_row is not row:
+                if projected is None:
+                    projected = list(shaped[:idx])
+                projected.append(new_row)
+            elif projected is not None:
+                projected.append(row)
+        if projected is not None:
             shaped = projected
         projected_history = project_child(history)
         if shaped is rows:

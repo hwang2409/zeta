@@ -15,6 +15,12 @@ from .base import command as _command
 if TYPE_CHECKING:
     from ...tools._shared.shell import MacroDisplay
 
+_SHORTCUT_AFFORDANCE = (
+    "y approve · n deny · /always grants tool/action for this session"
+)
+_NO_KEY_AFFORDANCE = "/approve · /always · /deny"
+_ALWAYS_NOTE = "/always covers any arguments · /permissions shows rules"
+
 
 def render_approval_card(
     tool_name: str,
@@ -63,27 +69,26 @@ def render_approval_card(
             body_parts.append(
                 Text(arg_line, style=theme.DIM, overflow="ellipsis", no_wrap=True)
             )
-    for name, value in zip(
-        ("cwd", "resolved_path"),
-        execution_display or (None, None),
-        strict=True,
-    ):
-        if value is not None:
+    if execution_display is not None:
+        cwd, resolved_path = execution_display
+        if cwd is not None:
+            body_parts.append(Text(f"cwd={cwd}", style=theme.DIM, overflow="fold"))
+        if resolved_path is not None:
             body_parts.append(
-                Text(f"{name}={value}", style=theme.DIM, overflow="fold")
+                Text(
+                    f"resolved_path={resolved_path}", style=theme.DIM, overflow="fold"
+                )
             )
     if shortcut:
-        affordance = "y approve · n deny · /always grants tool/action for this session"
+        affordance = _SHORTCUT_AFFORDANCE
     else:
         affordance = (
             f"/approve {key} · /always {key} · /deny {key}"
             if key
-            else "/approve · /always · /deny"
+            else _NO_KEY_AFFORDANCE
         )
     body_parts.append(Text(affordance, style=theme.AFFORDANCE))
-    body_parts.append(
-        Text("/always covers any arguments · /permissions shows rules", style=theme.DIM)
-    )
+    body_parts.append(Text(_ALWAYS_NOTE, style=theme.DIM))
     return Panel(
         Group(*body_parts),
         border_style=theme.WARNING,
