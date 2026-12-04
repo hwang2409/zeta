@@ -10,7 +10,7 @@ import httpx
 from ..accounts import AccountError
 from ..accounts.store import AccountCredentialLockTimeoutError, AccountCredentials
 from ..codex import CodexAuthError
-from ..core.upstream_response import UpstreamResponse, response_from_error
+from ..core.http_privacy import UpstreamResponse, response_from_error
 from ..providers.transport import (
     CodexResponseRejected,
     CodexResponsesTransport,

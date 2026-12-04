@@ -10,7 +10,7 @@ from enum import Enum
 import httpx
 
 from ..accounts.store import AccountCredentialLockTimeoutError
-from ..core.upstream_response import UpstreamResponse
+from ..core.http_privacy import UpstreamResponse
 from ..oauth import ProviderLoginRequiredError
 from ..providers.anthropic_errors import AnthropicAuthError, AnthropicBackendError
 from ..providers.completion import (

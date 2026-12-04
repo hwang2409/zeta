@@ -19,7 +19,7 @@ from typing import (
     runtime_checkable,
 )
 
-from ..core.upstream_response import UpstreamResponse
+from ..core.http_privacy import UpstreamResponse
 
 if TYPE_CHECKING:
     from ..providers.completion import CompletionControl, CompletionRun

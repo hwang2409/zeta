@@ -18,7 +18,7 @@ from urllib.parse import urlencode
 import httpx
 
 from ..accounts.store import AccountCredentials
-from ..core.upstream_response import UpstreamResponse, response_from_error
+from ..core.http_privacy import UpstreamResponse, response_from_error
 from ..oauth import OAuthTokens, _display_metadata, error_body_excerpt
 from .anthropic_payload import (
     ANTHROPIC_MAX_BASE64_CHARACTERS,

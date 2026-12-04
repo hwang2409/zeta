@@ -19,9 +19,8 @@ from .._unix_permissions import prepare_socket_directory
 from ..accounts.home import AccountHomes, RefreshStopSnapshot
 from ..accounts.publication import atomic_publish
 from ..accounts.registry import AccountId
-from ..core.http_privacy import private_http_io
+from ..core.http_privacy import private_http_io, response_from_error
 from ..core.session import account_home, env_home
-from ..core.upstream_response import response_from_error
 from ..protocol.types import (
     OwnedCompletionBackend,
     StreamEventType,

@@ -19,7 +19,7 @@ from uuid import uuid4
 
 import httpx
 
-from ..core.upstream_response import UpstreamResponse
+from ..core.http_privacy import UpstreamResponse
 from ..oauth import (
     _GOOGLE_API_ORIGIN,
     _GOOGLE_IDENTIFIER,

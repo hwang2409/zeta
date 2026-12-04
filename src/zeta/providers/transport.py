@@ -18,7 +18,7 @@ import httpx
 
 from ..accounts.store import AccountCredentials, refresh_client_borrow
 from ..codex import CODEX_API_URL
-from ..core.upstream_response import UpstreamResponse
+from ..core.http_privacy import UpstreamResponse
 from ..runtime._async_close import (
     CloseFailureReporter,
     CloseOutcome,  # noqa: F401 - preserve the provider transport import

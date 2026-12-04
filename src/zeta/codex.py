@@ -19,7 +19,7 @@ from urllib.parse import urlencode
 
 import httpx
 
-from .core.upstream_response import UpstreamResponse
+from .core.http_privacy import UpstreamResponse
 from .oauth import (
     OAuthRefreshFailure,
     OAuthTokens,

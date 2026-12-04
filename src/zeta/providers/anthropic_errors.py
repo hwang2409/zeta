@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from ..accounts.exhaustion import classify_subscription_limit
-from ..core.upstream_response import UpstreamResponse
+from ..core.http_privacy import UpstreamResponse
 from ..oauth import error_body_excerpt
 from .transport import retry_after_seconds
 

@@ -14,8 +14,8 @@ from uuid import uuid4
 
 import httpx
 
+from ..core.http_privacy import UpstreamResponse
 from ..core.login_flow import LoginProvider
-from ..core.upstream_response import UpstreamResponse
 from ..protocol.tool_batches import validate_tool_batches
 from ..protocol.types import MessageRole, TextContent, ToolUseContent
 from ..runtime._async_close import CloseOutcome

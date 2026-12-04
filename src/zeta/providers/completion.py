@@ -17,7 +17,7 @@ from typing import Any, Protocol, runtime_checkable
 import httpx
 
 from ..core.abort import AbortSignal
-from ..core.upstream_response import response_from_error
+from ..core.http_privacy import response_from_error
 from ..protocol.types import (
     Message,
     StreamEvent,
