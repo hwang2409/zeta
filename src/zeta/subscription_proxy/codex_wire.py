@@ -78,10 +78,14 @@ class CodexWire:
         committed = False
         code = "local_failure"
         try:
+            if closing():
+                return
             async with asyncio.timeout(1800), self._lease.borrow("codex response") as client:
                 attempt = await self._credentials.access_existing_attempt(client, self._lease.borrow("codex refresh"))
                 session = str(uuid4())
                 for retry in range(2):
+                    if closing():
+                        return
                     status = None
                     try:
                         request = CodexResponsesTransport.stream(

@@ -505,6 +505,8 @@ class ProxyRuntime:
                     await self._server.wait_closed()
                 if self._connections:
                     await asyncio.wait(tuple(self._connections))
+                if self._wire is not None:
+                    await self._wire.aclose()
             return True
         except (OSError, RuntimeError, ValueError):
             return False
@@ -549,7 +551,6 @@ class ProxyRuntime:
         if self._wire is not None and time.monotonic() < end:
             try:
                 async with asyncio.timeout(end - time.monotonic()):
-                    await self._wire.aclose()
                     await self._homes.close()
             except (OSError, TimeoutError):
                 return False

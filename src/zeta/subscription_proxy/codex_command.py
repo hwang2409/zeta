@@ -106,6 +106,17 @@ async def _wait(child: CodexChildOwner, stop: asyncio.Event) -> int:
     return 2
 
 
+def _load_configuration(home: Path, directory: str | None):
+    try:
+        cwd = Path(directory or os.getcwd()).resolve(strict=True)
+        config = load_settings(home=home, project_dir=cwd / ".zeta").settings.codex_proxy
+        if config is None or not cwd.is_dir():
+            raise ValueError
+        return cwd, config
+    except (OSError, SettingsError, ValueError) as exc:
+        raise CodexStartupError("codex_config_invalid") from exc
+
+
 async def run_codex(argv: list[str], *, _platform=platform_identity, _child=CodexChildOwner, _client=None) -> int:
     child = owner = runtime = private = None
     status = 2
@@ -117,18 +128,12 @@ async def run_codex(argv: list[str], *, _platform=platform_identity, _child=Code
         platform = _platform()
         require_platform(platform)
         home = env_home()
-        try:
-            cwd = Path(args.directory or os.getcwd()).resolve(strict=True)
-            config = load_settings(home=home, project_dir=cwd / ".zeta").settings.codex_proxy
-            if config is None or not cwd.is_dir():
-                raise ValueError
-        except (OSError, SettingsError, ValueError) as exc:
-            raise CodexStartupError("codex_config_invalid") from exc
+        cwd, config = await await_joined_offload(_load_configuration, home, args.directory)
         child = _child(config, platform)
         await await_joined_offload(admit_executable, config, platform)
         try:
-            private = tempfile.TemporaryDirectory(prefix="zeta-codex-")
-            root = Path(private.name).resolve(strict=True)
+            private = await await_joined_offload(tempfile.TemporaryDirectory, prefix="zeta-codex-")
+            root = await await_joined_offload(Path(private.name).resolve, strict=True)
         except (OSError, ValueError) as exc:
             raise CodexStartupError("codex_private_home_failed") from exc
         env = child_environment(root)

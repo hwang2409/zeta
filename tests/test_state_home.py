@@ -304,3 +304,46 @@ async def test_process_status_is_live_and_session_independent(tmp_path, monkeypa
     finally:
         owner.deactivate()
         await await_or_fail(server.close(), what="serve close")
+
+
+@pytest.mark.asyncio
+async def test_status_deactivation_fences_late_rename(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from zeta.subscription_proxy import status
+
+    tmp_path.chmod(0o700)
+    entered, release, complete = threading.Event(), threading.Event(), threading.Event()
+    write = status._write
+    publish = status.CodexProcessStatusOwner._publish
+
+    def blocked_write(*args):
+        write(*args)
+        entered.set()
+        assert release.wait(10)
+
+    def publish_and_signal(self, *args):
+        try:
+            publish(self, *args)
+        finally:
+            complete.set()
+
+    # test-contract: seam pause the status daemon after fsync and before canonical rename.
+    monkeypatch.setattr(status, "_write", blocked_write)
+    # test-contract: seam synchronize only after the daemon records its outcome.
+    monkeypatch.setattr(status.CodexProcessStatusOwner, "_publish", publish_and_signal)
+    owner = status.CodexProcessStatusOwner(tmp_path)
+    start = time.monotonic_ns() + status.NS
+    receipt = owner.prepare_saving(visible_after_ns=start, deadline_ns=start + status.NS * 30)
+    try:
+        assert await asyncio.to_thread(entered.wait, 10)
+        assert owner.snapshot_receipt(receipt) == "pending"
+        owner.deactivate()
+        assert status.read_process_status(tmp_path) is None
+    finally:
+        release.set()
+        assert await asyncio.to_thread(complete.wait, 10)
+        owner.deactivate()
+    assert owner.snapshot_receipt(receipt) == "failed"
+    assert status.read_process_status(tmp_path) is None

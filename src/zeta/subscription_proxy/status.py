@@ -217,17 +217,29 @@ def read_process_status(home: Path) -> ProcessStatusSnapshot | None:
 
 def _remove(root: int, name: str, pid: int, nonce: str, end: int) -> None:
     with _directory(root, name) as directory:
-        # Do not remove another owner’s directory before it publishes the lease.
-        with _file(directory, "active.lock"):
-            if _active(directory, pid, nonce):
+        # A live owner may have opened the lease but not acquired/written it yet.
+        # Never sweep an incomplete lease for a live PID.
+        with _file(directory, "active.lock") as fd:
+            try:
+                live = _identity(pid, nonce)
+            except (FileNotFoundError, ProcessLookupError):
+                live = None
+            data = os.read(fd, 128)
+            if live is not None and not data.endswith(b" " + nonce.encode("ascii") + b"\n"):
                 return
-        for file in _names(directory, 34):
-            if time.monotonic_ns() >= end:
-                return
-            if file not in {"active.lock", "status.json"} and _TEMP.fullmatch(file) is None:
-                continue
-            with suppress(OSError, ValueError), _file(directory, file):
-                os.unlink(file, dir_fd=directory)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in {errno.EAGAIN, errno.EWOULDBLOCK}:
+                    return
+                raise
+            for file in _names(directory, 34):
+                if time.monotonic_ns() >= end:
+                    return
+                if file not in {"active.lock", "status.json"} and _TEMP.fullmatch(file) is None:
+                    continue
+                with suppress(OSError, ValueError), _file(directory, file):
+                    os.unlink(file, dir_fd=directory)
         os.fsync(directory)
     os.rmdir(name, dir_fd=root)
     os.fsync(root)
@@ -300,7 +312,11 @@ class CodexProcessStatusOwner:
             if self._active_fd < 0:
                 receipt._state = "failed"
                 return receipt
-            root = os.dup(self._root_fd)
+            try:
+                root = os.dup(self._root_fd)
+            except OSError:
+                receipt._state = "failed"
+                return receipt
         end = min(visible_after_ns, time.monotonic_ns() + NS)
         try:
             Thread(target=self._publish, args=(root, receipt, end, visible_after_ns, deadline_ns), daemon=True).start()

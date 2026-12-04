@@ -134,3 +134,31 @@ def test_child_environment_is_identical_and_scrubbed(monkeypatch, tmp_path):
     assert args.argv("/synthetic/fake-codex", tmp_path) == [
         "/synthetic/fake-codex", "--strict-config", "--no-daemon", "--cd", str(tmp_path), "--no-alt-screen", "--", "resume",
     ]
+
+
+@pytest.mark.asyncio
+async def test_auth_retry_uses_new_durable_generation_without_refresh(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZETA_ACCOUNT_HOME", str(tmp_path))
+    creds = named_account_credentials(tmp_path, "codex", "fixture")
+    first, second = _token("fake-initial"), _token("fake-rotated")
+    creds.save(OAuthTokens(first, "fake-refresh", 4_000_000_000))
+    attempts = []
+
+    async def upstream(request):
+        assert request.url.path == "/backend-api/codex/responses"
+        attempts.append(request.headers["authorization"])
+        if len(attempts) == 1:
+            await asyncio.to_thread(creds.save, OAuthTokens(second, "fake-refresh-rotated", 4_000_000_000))
+        return httpx.Response(401, content=b"synthetic upstream body must not escape")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        runtime = ProxyRuntime(tmp_path, _codex_account=creds.account, _codex_client=client)
+        try:
+            port, bearer = await runtime.bind_codex()
+            await runtime.admit_codex()
+            response = await _send(port, bearer, _BODY)
+            assert attempts == [f"Bearer {first}", f"Bearer {second}"]
+            assert response.endswith(b'{"error":{"code":"account_auth","message":"Codex account authentication failed."}}\n')
+        finally:
+            cleanup = _Cleanup()
+            await runtime.close_codex(cleanup, cleanup, cleanup)
