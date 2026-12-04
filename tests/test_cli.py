@@ -270,9 +270,9 @@ def _parser_options(parser: argparse.ArgumentParser) -> set[str]:
     }
 
 
-def _run_zsh_completion(
-    script: str, line: bytes, tmp_path: Path, *, cwd: Path | None = None
-) -> bytes:
+def _run_zsh_completions(
+    script: Path, lines: list[bytes], tmp_path: Path, *, cwd: Path | None = None
+) -> list[bytes]:
     tmp_path.mkdir()
     zshrc = tmp_path / ".zshrc"
     # Emit the completed buffer and a marker after the real ZLE widget returns.
@@ -285,6 +285,7 @@ def _run_zsh_completion(
         "  zle expand-or-complete\n"
         "  zle -R\n"
         "  print -rn -- \"$BUFFER\"$'\\x1eZETA_COMPLETE\\x1f'\n"
+        "  BUFFER=''\n"
         "}\n"
         "zle -N _zeta_test_complete\n"
         "bindkey '^I' _zeta_test_complete\n",
@@ -305,17 +306,20 @@ def _run_zsh_completion(
         slave = -1
         output = bytearray()
         read_pty_until(master, b"ZETA_READY> ", process=process, output=output)
-        start = len(output)
-        os.write(master, line + b"\t")
-        read_pty_until(
-            master,
-            b"\x1eZETA_COMPLETE\x1f",
-            process=process,
-            output=output,
-            start=start,
-        )
+        results: list[bytes] = []
+        for line in lines:
+            start = len(output)
+            os.write(master, line + b"\t")
+            read_pty_until(
+                master,
+                b"\x1eZETA_COMPLETE\x1f",
+                process=process,
+                output=output,
+                start=start,
+            )
+            results.append(bytes(output[start:]))
         reap_process(process, timeout=0)
-        return bytes(output[start:])
+        return results
     finally:
         if process is not None and process.poll() is None:
             reap_process(process, timeout=0)
@@ -386,16 +390,18 @@ def test_zsh_completion_runs_live_for_global_options(tmp_path) -> None:
     script = tmp_path / "_zeta"
     script.write_text(completion_script("zsh"), encoding="utf-8")
 
-    top_level = _run_zsh_completion(script, b"zeta ", tmp_path / "top")
-    session = _run_zsh_completion(
-        script, b"zeta --verbose session ", tmp_path / "session"
+    top_level, session, provider, mcp, mcp_add, mcp_show = _run_zsh_completions(
+        script,
+        [
+            b"zeta ",
+            b"zeta --verbose session ",
+            b"zeta --provider claude ",
+            b"zeta mcp ",
+            b"zeta mcp add --",
+            b"zeta mcp show --",
+        ],
+        tmp_path / "zsh",
     )
-    provider = _run_zsh_completion(
-        script, b"zeta --provider claude ", tmp_path / "provider"
-    )
-    mcp = _run_zsh_completion(script, b"zeta mcp ", tmp_path / "mcp")
-    mcp_add = _run_zsh_completion(script, b"zeta mcp add --", tmp_path / "mcp-add")
-    mcp_show = _run_zsh_completion(script, b"zeta mcp show --", tmp_path / "mcp-show")
 
     assert b"bad substitution" not in (
         top_level + session + provider + mcp + mcp_add + mcp_show

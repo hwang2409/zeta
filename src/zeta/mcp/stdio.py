@@ -13,6 +13,7 @@ from typing import Literal
 
 from ..core.abort import AbortSignal
 from ..core.process_env import subprocess_env
+from ..protocol import _fast_json as fast_json
 from ..protocol.types import StructuredToolResult
 from ..runtime.cleanup import CloseOnce
 from ..tools._shared.background_spawn import _kill_and_reap as _reap_process_group
@@ -531,9 +532,7 @@ class StdioMCPClient(MCPClient):
             async with self._write_lock:
                 if process is not self._process or process.stdin is None:
                     return
-                process.stdin.write(
-                    (json.dumps(request, separators=(",", ":")) + "\n").encode()
-                )
+                process.stdin.write(fast_json.dumps_bytes(request) + b"\n")
                 await process.stdin.drain()
         except (BrokenPipeError, ConnectionResetError):
             if process is self._process:

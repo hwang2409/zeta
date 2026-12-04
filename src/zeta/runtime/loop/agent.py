@@ -133,6 +133,15 @@ from .tool_schema import canonical_tool_schemas
 from .turn_persistence import TurnPersistenceMixin
 
 TaskResult = TypeVar("TaskResult")
+_PROVIDER_STARTED_EVENT_TYPES = frozenset({
+    StreamEventType.MESSAGE_START,
+    StreamEventType.MESSAGE_UPDATE,
+    StreamEventType.MESSAGE_END,
+})
+_PROVIDER_REPLAY_PROGRESS_EVENT_TYPES = frozenset({
+    StreamEventType.MESSAGE_UPDATE,
+    StreamEventType.MESSAGE_END,
+})
 
 
 class AgentLoop(
@@ -1079,45 +1088,21 @@ class AgentLoop(
                         steering,
                     )
                     async for event in provider_stream:
-                        if event.type in {
-                            StreamEventType.MESSAGE_START,
-                            StreamEventType.MESSAGE_UPDATE,
-                            StreamEventType.MESSAGE_END,
-                        }:
+                        event_type = event.type
+                        if event_type in _PROVIDER_STARTED_EVENT_TYPES:
                             provider_started = True
-                        if owner is not None and event.type in {StreamEventType.MESSAGE_UPDATE, StreamEventType.MESSAGE_END}:
+                        if owner is not None and event_type in _PROVIDER_REPLAY_PROGRESS_EVENT_TYPES:
                             await owner.provider_replay_progress()
                         self.context_assembler.observe_event(event)
                         inference.observe(event)
-                        if event.type is StreamEventType.ERROR:
-                            provider_error = (
-                                replace(event.error, provider_error=True)
-                                if isinstance(event.error, ErrorInfo)
-                                else ErrorInfo(
-                                    "backend_error",
-                                    "provider emitted an invalid error event",
-                                )
-                            )
-                            provider_error_source = event.error or provider_error
-                            provider_error_data = dict(event.data)
-                            break
-                        if (
-                            event.type is StreamEventType.ASSISTANT_RESET
-                            and not completion_succeeded
-                        ):
-                            partial_blocks = []
-                            assistant_message = None
-                        if event.type is StreamEventType.MESSAGE_UPDATE:
+                        if event_type is StreamEventType.MESSAGE_UPDATE:
                             if event.content is not None:
                                 partial_blocks.append(event.content)
                             if event.delta is not None:
                                 partial_blocks.append(TextContent(event.delta))
-                        if (
-                            event.message is not None
-                            and event.type is StreamEventType.MESSAGE_END
-                        ):
-                            assistant_message = event.message
-                        if event.type is StreamEventType.MESSAGE_END:
+                        elif event_type is StreamEventType.MESSAGE_END:
+                            if event.message is not None:
+                                assistant_message = event.message
                             usage = event.data.get("usage")
                             if isinstance(usage, Mapping):
                                 provider_retry_usage = dict(usage)
@@ -1129,11 +1114,29 @@ class AgentLoop(
                                 incomplete_tool_name = tool_name
                             if tokens is not None:
                                 self._turn_output_tokens = tokens
-                        if event.type is StreamEventType.MESSAGE_END and (
-                            not event.data.get("truncated")
-                            or self._turn_stop_reason == "max_tokens"
+                            if (
+                                not event.data.get("truncated")
+                                or self._turn_stop_reason == "max_tokens"
+                            ):
+                                completion_succeeded = True
+                        elif event_type is StreamEventType.ERROR:
+                            provider_error = (
+                                replace(event.error, provider_error=True)
+                                if isinstance(event.error, ErrorInfo)
+                                else ErrorInfo(
+                                    "backend_error",
+                                    "provider emitted an invalid error event",
+                                )
+                            )
+                            provider_error_source = event.error or provider_error
+                            provider_error_data = dict(event.data)
+                            break
+                        elif (
+                            event_type is StreamEventType.ASSISTANT_RESET
+                            and not completion_succeeded
                         ):
-                            completion_succeeded = True
+                            partial_blocks = []
+                            assistant_message = None
                         yield event
                     if provider_error is None and not completion_succeeded:
                         provider_error = ErrorInfo(

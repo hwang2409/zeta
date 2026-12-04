@@ -20,6 +20,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit, urlunsplit
 
+from ..protocol import _fast_json as fast_json
 from . import connection as mcp_connection
 from .config import (
     MCPConfig,
@@ -302,7 +303,7 @@ class MCPManagementService:
         if data is None:
             return {}
         try:
-            value = json.loads(data.decode("utf-8"))
+            value = fast_json.loads(data)
         except ValueError as exc:
             raise cls._invalid_json_error(path) from exc
         if type(value) is not dict:

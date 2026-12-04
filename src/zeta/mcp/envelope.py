@@ -11,6 +11,7 @@ from functools import partial
 from typing import BinaryIO
 
 from ..core.thread_call import run_owned_thread_call
+from ..protocol import _fast_json as fast_json
 from ..tools._spill import SpillStore
 from .blocking_io import mcp_blocking_io
 
@@ -153,8 +154,8 @@ class MCPCallEnvelope:
         if self._handle is None:
             payload = self._parts[0] if len(self._parts) == 1 else b"".join(self._parts)
             if run_blocking is asyncio.to_thread and len(payload) <= _INLINE_JSON_PARSE_LIMIT:
-                return json.loads(payload)
-            return await run_blocking(partial(json.loads, payload))
+                return fast_json.loads(payload)
+            return await run_blocking(partial(fast_json.loads, payload))
         handle = self._handle
         tail = bytes(self._spill_buffer)
         self._spill_buffer.clear()
