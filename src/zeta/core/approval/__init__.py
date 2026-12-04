@@ -180,6 +180,7 @@ class ApprovalRequest:
     resolved_path: str | None = None
     action: str | None = None
     capability_resolved: bool = True
+    harness: str | None = None
 
     @property
     def key(self) -> str | tuple[str, str]:

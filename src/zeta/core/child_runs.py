@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from ..accounts.status import project_account_status
-from ..protocol.types import StructuredContentValue, ToolCall
+from ..protocol.types import StructuredContentValue, ToolCall, bounded_child_harness
 from .agent_progress import live_agent_lifecycle
 from .agent_state import (
     BrokenAgentLifecycle,
@@ -295,6 +295,7 @@ def project_agent_status(
     cwd = _status_text(lifecycle.get("cwd", _MISSING), "cwd", "")
     item: dict[str, StructuredContentValue] = {
         "handle": handle,
+        **({"harness": harness} if (harness := bounded_child_harness(lifecycle.get("harness"))) else {}),
         "state": state,
         "started_at": started_at,
         "finished_at": finished_at,
@@ -427,8 +428,11 @@ def project_child_run_row(
         project_account_status(item.get("account_status"))
         if item["state"] in NONTERMINAL_AGENT_STATES else None
     )
+    harness = bounded_child_harness(item.get("harness"))
     return {
         "run_id": str(item["handle"]),
+        "execution_kind": "external" if harness else "native",
+        "harness": harness,
         **({"account_status": dict(account)} if account is not None else {}),
         "session_id": session_id,
         "parent_run_id": parent_run_id,
@@ -466,6 +470,8 @@ def child_run_rows(
         run_id = str(item["handle"])
         session_id, parent_run_id = run_row_identity(run_id)
         marker = markers.get(run_id, {})
+        if not item.get("harness"):
+            item["harness"] = bounded_child_harness(marker.get("resume", {}).get("harness"))
         row = project_child_run_row(
             item,
             session_id=session_id,

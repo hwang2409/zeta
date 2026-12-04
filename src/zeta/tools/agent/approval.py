@@ -158,6 +158,7 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
             request_id, ToolCall(request_id, "external_operation", operation),
             label=f"{self.description}: {operation['title']}",
             child_instance_id=self.child_instance_id, capability_resolved=False,
+            harness=self.child_store.child_harness(),
         )
 
         async def settle_abort() -> ApprovalDecision | None:

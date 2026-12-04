@@ -356,6 +356,7 @@ async def test_child_run_list_and_safe_point_send_over_real_transport(
         assert before["accepts_follow_ups"] is True
         assert before.get("accepts_send") is True, before
         assert "handle" not in before
+        assert (before["execution_kind"], before["harness"]) == ("native", None)
         assert before.get("account_status") == account_status, "child_run_list must expose the held account"
 
         assert sent["result"] == {"accepted": True, "run_id": run_id}
@@ -817,6 +818,7 @@ async def test_external_restart_reports_unproven_once_without_launch(tmp_path, m
         assert "result" in resumed, resumed
         reply = await client.request("list", "child_run_list", {"session_id": session_id})
         row, = reply["result"]["runs"]
+        assert (row["execution_kind"], row["harness"]) == ("external", "agy")
         assert (row["run_id"], row["status"], row["accepts_send"]) == (run_id, "failed", False)
         history = await client.request("history", "session_history", {"session_id": session_id})
         notices = [row["notification"] for row in history["result"]["messages"]
@@ -965,6 +967,7 @@ async def test_external_restart_restores_context_without_replay(tmp_path, scenar
         ], "never resend the pending prompt"
         listed = await client.request("list", "child_run_list", scope)
         row, = listed["result"]["runs"]
+        assert (row["execution_kind"], row["harness"]) == ("external", "agy")
         if scenario == "invalid":
             assert row["status"] == "failed"
             history = await client.request("history", "session_history", scope)

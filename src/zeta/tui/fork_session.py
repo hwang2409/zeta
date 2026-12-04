@@ -175,6 +175,9 @@ class ForkRuntimeMixin:
 
 def _approval_card(item: OwnedApproval, shortcut: bool, label: str | None) -> Panel:
     request = item.request
+    if request.child_instance_id and request.harness:
+        identity = f"{request.child_instance_id} ({request.harness})"
+        label = f"{identity} · {label}" if label else identity
     return render_approval_card(
         request.tool_call.name,
         request.tool_call.arguments,

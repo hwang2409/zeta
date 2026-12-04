@@ -1858,8 +1858,12 @@ optional or null `finished_at`, and `elapsed_seconds`. `tool_count` is the total
 child run, cumulative across its follow-up segments, and never decreases. The
 public `run_id` is the existing child
 instance id. Child-local store ids and the agent tool's `handle` name are not
-exposed. If `child_recovery` is negotiated with `child_runs`, a suspended run
-has `status: "suspended"`; clients without it receive `status: "running"`.
+exposed. Every child row, including lifecycle event rows, has
+`execution_kind` (`"native"` or `"external"`) and `harness` (`null` for native
+runs, `"agy"` for the supported external harness). This identity is display
+metadata, not vendor output or the profile name. With `child_recovery`, a
+suspended run has `status: "suspended"`; clients without it receive
+`status: "running"`.
 The negotiated `child_recovered` event carries a durable display-only notification
 with `child_instance_id`, `episode`, and `logical_id` (`child-recovered:<run_id>:<episode>`).
 A provider-suspended row includes `suspension_reason: "provider_unavailable"`,
@@ -2247,8 +2251,10 @@ This is the only serve protocol currently implemented by zeta; there is no
 separate ACP or app-server mapping. The `max_turns` error code is preserved
 on the wire.
 
-`approval_request` carries `request_id` and `tool_call`. It also carries
-`delegated: true` and `agent_instance_id` for delegated approvals. It may also
+`approval_request` carries `request_id` and `tool_call`. Requests attributed to
+an external child also include `harness` (currently `"agy"`); other requests
+omit it. Delegated approvals carry `delegated: true` and `agent_instance_id`.
+An approval request may also
 carry `label`, an optional display-only string that names the call's target for
 the operator (for example `"beta (p_...)"` for an inbox send to a project); it is
 derived from the call, never stored, and is absent when there is no label or when
@@ -3303,7 +3309,7 @@ Event fields are:
 | `tool_start` | `event`, `tool_call: ToolCall`, `data: object` | `session_id` |
 | `tool_output` | `event`, `tool_call: ToolCall`, `output: string`, `data: object` | `session_id` |
 | `tool_end` | `event`, `tool_call: ToolCall`, `tool_result: ToolResult or null`, `data: object` | `session_id` |
-| `approval_request` | `event`, `request_id: string`, `tool_call: ToolCall`, `delegated: boolean` | `session_id`, `agent_instance_id: string` (delegated only), `label: string` (display-only) |
+| `approval_request` | `event`, `request_id: string`, `tool_call: ToolCall`, `delegated: boolean` | `session_id`, `agent_instance_id: string` (delegated only), `label: string` (display-only), `harness: string` (external child only) |
 | `approval_end` | `event`, `request_id: string`, `tool_call: ToolCall`, `data: object` | `session_id` |
 | `child_started` | `event`, `run_id: string`, `sequence: integer`, `child: ChildRun` | `session_id`, `stream_id`, `seq` |
 | `child_progress` | `event`, `run_id: string`, `sequence: integer`, `revision: integer`, `child: ChildRun` | `session_id`, `stream_id`, `seq` |
@@ -3312,7 +3318,7 @@ Event fields are:
 | `task_exit_notification` | `event`, `data: object` | `session_id` |
 | `project_inbox_notification` | `event`, `data: object` | `session_id` |
 | `project_inbox_health` (protocol 1.2 only) | `event`, `data: object` | `session_id` |
-| `child_question` | `event`, `data: object` | `session_id` |
+| `child_question` | `event`, `data: object` | `session_id`; `data.harness: string` (external child only, currently `"agy"`) |
 | `child_question_withdrawn` | `event`, `data: object` | `session_id` |
 | `child_suspended` | `event`, `data: object` | `session_id` |
 | `child_recovered` | `event`, `data: object` | `session_id` |

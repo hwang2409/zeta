@@ -70,6 +70,7 @@ async def test_observer_catalog_pages_without_attaching_a_session(formatted_home
         assert len(first["revision"]) == 64
         assert first["data"]["items"] == [{
             "run_id": "a:1:2", "session_id": "a", "parent_run_id": "a:1", "description": "test child",
+            "execution_kind": "native", "harness": None,
             "agent_type": "worker", "status": "completed", "accepts_follow_ups": False,
             "turns_used": 2, "tool_count": 1, "current_step": "completed", "elapsed_seconds": 2,
             "started_at": "2026-11-19T00:00:00+00:00", "finished_at": "2026-11-19T00:00:02+00:00",

@@ -9,6 +9,7 @@ from pathlib import Path
 from ..agent.budget import HARD_MAX_AGENT_DEPTH
 from ..agent.presets import AGENT_PRESETS, AgentPreset, valid_max_turns
 from ..models.catalog import provider_for_model
+from ..protocol.types import bounded_child_harness
 from .discovery import (
     MarkdownDocument,
     discover_markdown,
@@ -195,8 +196,8 @@ def _parse_tools(value: object, path: Path) -> frozenset[str] | None:
 def _external_harness(metadata: dict) -> str | None:
     if "harness" not in metadata:
         return None
-    harness = metadata["harness"]
-    if harness != "agy":
+    harness = bounded_child_harness(metadata["harness"])
+    if harness is None:
         raise ValueError("harness must be agy")
     if {"model", "tools", "mcp_servers", "mcpServers"} & metadata.keys() or metadata.get("explicit_finish", False):
         raise ValueError("external profiles cannot declare model, tools, MCP servers, or explicit finish")

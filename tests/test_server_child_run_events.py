@@ -123,6 +123,8 @@ async def test_child_run_events_returns_real_join_over_both_transports(
         # test-contract: latency the public row includes the product-reported elapsed value
         assert result["child"] == {
             "run_id": f"{session_id}:1",
+            "execution_kind": "native",
+            "harness": None,
             "session_id": session_id,
             "parent_run_id": None,
             "description": "child",
