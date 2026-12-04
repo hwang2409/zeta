@@ -11268,6 +11268,7 @@ async def test_drain_terminal_reroutes_late_grandchild_completion_to_root(
         child_instance_id="gc",
     )
     completion_kwargs = {
+        "child_lifecycle": {"harness": "agy"},
         "child_instance_id": "gc",
         "marker_key": "gc",
         "child_session_path": _GC_PATH,
@@ -11306,6 +11307,7 @@ async def test_drain_terminal_reroutes_late_grandchild_completion_to_root(
         # agent_notifications() excludes display-only rows.
         assert len(root_completions) == 1
         assert root_completions[0].data.get("display_only") is not True
+        assert root_completions[0].data.get("harness") == "agy"
         # The dead store no longer holds the completion...
         assert not any(
             entry.data.get("kind") == "agent_completion"

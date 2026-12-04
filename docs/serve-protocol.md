@@ -2297,8 +2297,11 @@ and below it a reasonless `abort` that older readers accept.
 `usage` carries the provider usage object. `compaction_start` and
 `compaction_end` carry loop `data`; the latter can include `token_count`.
 On protocol 1.0 and 1.1, `sub_agent_receipt` carries every durable notification
-kind. On protocol 1.2, `sub_agent_receipt` carries agent completion notifications
-and unknown future kinds; `task_exit_notification`,
+kind. An `agent_completion` notification includes `harness` for external children
+(currently `"agy"`), from the child lifecycle. The same optional field appears
+in `session_history` under `notification`. Native and earlier unlabeled
+completions omit it. On protocol 1.2, `sub_agent_receipt` carries agent
+completion notifications and unknown future kinds; `task_exit_notification`,
 `project_inbox_notification`, `child_question`, `child_question_withdrawn`,
 `child_idle`, and `child_hold` carry their durable notification `data` object
 with the matching known kind. On protocol 1.2, `project_inbox_health` carries

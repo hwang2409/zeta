@@ -333,7 +333,8 @@ def test_agent_notifications_show_identity_verdict_and_summary(width: int) -> No
 
 
 @pytest.mark.parametrize("width", [80, 160])
-def test_completion_summary_is_bounded(width: int) -> None:
+@pytest.mark.parametrize("harness", ["agy", None, "not-a-harness"])
+def test_completion_summary_is_bounded(width: int, harness: str | None) -> None:
     summary = "\n".join(f"summary line {index}" for index in range(200))
     event = StreamEvent(
         StreamEventType.AGENT_NOTIFICATION,
@@ -345,6 +346,7 @@ def test_completion_summary_is_bounded(width: int) -> None:
             "text": "done",
             "summary": summary,
             "verdict": "pass",
+            "harness": harness,
         },
     )
 
@@ -354,6 +356,8 @@ def test_completion_summary_is_bounded(width: int) -> None:
     assert "summary line 13" in output
     assert "summary line 14" not in output
     assert "… +186 lines" in output
+    assert ("(agy)" in output) == (harness == "agy")
+    assert "not-a-harness" not in output
 
 
 @pytest.mark.parametrize(

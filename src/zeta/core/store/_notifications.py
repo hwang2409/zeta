@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from ...agent.receipt import valid_killed_task_fields
 from ...project_inbox_sent.notifications import NEUTRAL_INBOX_TEXT
-from ...protocol.types import MessageOrigin
+from ...protocol.types import MessageOrigin, bounded_child_harness
 from ..checkpoints import ConversationEntry
 from ..child_questions import reply_prefix
 from ._async_writes import (
@@ -70,6 +70,7 @@ class NotificationStateMixin:
         background_metadata: tuple[str, str] | None = None,
         display_only: bool = False,
         report: dict[str, object] | None = None,
+        harness: object = None,
     ) -> dict[str, Any]:
         if (
             not child_instance_id
@@ -100,6 +101,8 @@ class NotificationStateMixin:
             "status": status,
             "text": text,
         }
+        if (harness := bounded_child_harness(harness)) is not None:
+            data["harness"] = harness
         if stats is not None:
             data["stats"] = dict(stats)
         if killed_task_ids:
@@ -406,6 +409,7 @@ class NotificationStateMixin:
         background_metadata: tuple[str, str] | None = None,
         display_only: bool = False,
         report: dict[str, object] | None = None,
+        harness: object = None,
     ) -> tuple[ConversationEntry, bool]:
         """Atomically return the first completion notification or append one."""
         data = self._agent_notification_data(
@@ -421,6 +425,7 @@ class NotificationStateMixin:
             background_metadata=background_metadata,
             display_only=display_only,
             report=report,
+            harness=harness,
         )
         with self._append_lock():
             existing = self._delivery_fold.completions_by_child.get(child_instance_id)

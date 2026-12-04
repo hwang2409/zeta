@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from ...agent.receipt import valid_killed_task_fields
-from ...protocol.types import Message, MessageRole
+from ...protocol.types import Message, MessageRole, bounded_child_harness
 from ...storage_format import reject_unknown_keys
 
 MAX_AGENT_NOTIFICATION_TEXT = 10_000
@@ -233,6 +233,7 @@ def validate_agent_notification_data(data: Mapping[str, Any]) -> None:
         or ("display_only" in data and data["display_only"] is not True)
         or not valid_killed_task_fields(data)
         or not _valid_explicit_finish_fields(data)
+        or ("harness" in data and bounded_child_harness(data["harness"]) is None)
     ):
         raise ValueError("invalid agent notification")
 

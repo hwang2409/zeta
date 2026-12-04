@@ -121,6 +121,7 @@ def append_child_repair_notification(
         child_session_path=str(child_session_path),
         description="transcript recovery",
         status="error",
+        harness=result.child_harness,
         text=(
             f"child transcript repaired; quarantine {result.quarantine_id}; "
             "reopen the child to continue"

@@ -236,6 +236,7 @@ class RepairResult:
     repaired_digest: str
     memory_review_required: bool
     overlapping_memory_versions: tuple[str, ...] = ()
+    child_harness: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

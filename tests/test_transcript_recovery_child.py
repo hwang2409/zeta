@@ -29,8 +29,9 @@ from zeta.tui.slash_handlers import SlashHandlerMixin
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("harness", [None, "agy"])
 async def test_corrupt_child_stays_unavailable_until_tui_repair_then_reopens(
-    tmp_path: Path,
+    tmp_path: Path, harness: str | None,
 ) -> None:
     manager = SessionManager(tmp_path)
     opened = await await_or_fail(
@@ -42,6 +43,10 @@ async def test_corrupt_child_stays_unavailable_until_tui_repair_then_reopens(
     root = opened.store
     child = ConversationStore(
         root.session_dir / "agents", session_id="1", cwd=tmp_path
+    )
+    child.start_agent_lifecycle(
+        handle=f"{root.session_id}:1", started_at="2026-01-01T00:00:00+00:00",
+        depth=1, agent_type="worker", description="worker", harness=harness,
     )
     child.append_message(
         with_message_origin(
@@ -99,6 +104,7 @@ async def test_corrupt_child_stays_unavailable_until_tui_repair_then_reopens(
     recovery = root.agent_notifications()[0]
     assert recovery.data["status"] == "error"
     assert "child transcript repaired" in recovery.data["text"]
+    assert recovery.data.get("harness") == harness
 
 
 @pytest.mark.asyncio
