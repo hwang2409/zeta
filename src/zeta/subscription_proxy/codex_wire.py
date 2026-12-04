@@ -4,15 +4,18 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from http import HTTPStatus
-from uuid import uuid4
 
 import httpx
 
 from ..accounts import AccountError
 from ..accounts.store import AccountCredentialLockTimeoutError, AccountCredentials
-from ..codex import CODEX_API_URL, CodexAuthError
-from ..providers.transport import CodexResponsesTransport, HTTPClientLease
-from .responses import STREAM, InvalidResponses, validated_sse
+from ..codex import CodexAuthError
+from ..providers.transport import (
+    CodexResponseRejected,
+    CodexResponsesTransport,
+    HTTPClientLease,
+)
+from .responses import InvalidResponses, validated_sse
 
 _ERRORS = {
     "invalid_request": (400, "Invalid Responses request."),
@@ -32,7 +35,6 @@ _UPSTREAM = {
     409: "profile_mismatch", 429: "busy", 500: "upstream_unavailable", 502: "upstream_unavailable",
     503: "upstream_unavailable", 504: "upstream_timeout",
 }
-_TRANSIENT = {408, 429, 500, 502, 503, 504}
 
 
 async def send_error(writer: asyncio.StreamWriter, code: str) -> None:
@@ -47,25 +49,6 @@ async def send_error(writer: asyncio.StreamWriter, code: str) -> None:
         await writer.drain()
 
 
-def _valid_headers(response: httpx.Response) -> bool:
-    fields = {key: response.headers.get_list(key) for key in (
-        "Content-Type", "Content-Encoding", "Content-Length", "Transfer-Encoding", "Retry-After",
-    )}
-    if fields["Content-Encoding"] or any(len(values) > 1 for values in fields.values()):
-        return False
-    length, transfer = fields["Content-Length"], fields["Transfer-Encoding"]
-    if length and (not length[0].isascii() or not length[0].isdecimal() or len(length[0]) > 8 or int(length[0]) > STREAM):
-        return False
-    if (length and transfer) or (response.http_version == "HTTP/1.1" and not (length or transfer)):
-        return False
-    if transfer and transfer[0].lower() != "chunked":
-        return False
-    if response.status_code != 200:
-        return response.status_code in _UPSTREAM
-    media = response.headers.get("content-type", "").lower().split(";")
-    return media[0].strip() == "text/event-stream" and [x.strip() for x in media[1:]] in ([], ["charset=utf-8"])
-
-
 class CodexWire:
     def __init__(self, credentials: AccountCredentials, *, _client: httpx.AsyncClient | None = None) -> None:
         self._credentials = credentials
@@ -76,63 +59,34 @@ class CodexWire:
 
     async def exchange(self, payload: bytes, writer: asyncio.StreamWriter, closing: Callable[[], bool]) -> None:
         committed = False
-        code = "local_failure"
+
+        async def consume(response: httpx.Response) -> None:
+            nonlocal committed
+            committed = True
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")
+            async for frame in validated_sse(response.aiter_bytes()):
+                for offset in range(0, len(frame), 128 * 1024):
+                    writer.write(frame[offset : offset + 128 * 1024])
+                    async with asyncio.timeout(5):
+                        await writer.drain()
+
         try:
-            if closing():
+            async with self._lease.borrow("codex response") as client:
+                status = await CodexResponsesTransport.passthrough(
+                    client, self._credentials, self._lease.borrow("codex refresh"), payload, consume, closing,
+                )
+            if status is None:
                 return
-            async with asyncio.timeout(1800), self._lease.borrow("codex response") as client:
-                attempt = await self._credentials.access_existing_attempt(client, self._lease.borrow("codex refresh"))
-                session = str(uuid4())
-                for retry in range(2):
-                    if closing():
-                        return
-                    status = None
-                    try:
-                        request = CodexResponsesTransport.stream(
-                            client, CODEX_API_URL, self._credentials.auth_headers(attempt.token), session, payload,
-                        )
-                        response = await asyncio.wait_for(request.__aenter__(), timeout=30)
-                        try:
-                            status = response.status_code
-                            if not _valid_headers(response):
-                                code = "bad_upstream"
-                                break
-                            if status == 200:
-                                committed = True
-                                writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")
-                                async for frame in validated_sse(response.aiter_bytes()):
-                                    for offset in range(0, len(frame), 128 * 1024):
-                                        writer.write(frame[offset : offset + 128 * 1024])
-                                        async with asyncio.timeout(5):
-                                            await writer.drain()
-                                return
-                            code = _UPSTREAM[status]
-                            if retry or closing() or status not in _TRANSIENT | {401, 403}:
-                                if not response.is_stream_consumed:
-                                    async for _ in response.aiter_raw(chunk_size=65_536):
-                                        break
-                                break
-                        finally:
-                            await request.__aexit__(None, None, None)
-                    except httpx.ConnectError:
-                        if committed:
-                            return
-                        code = "upstream_unavailable"
-                        if retry or closing():
-                            break
-                    if status in {401, 403} and not closing():
-                        attempt = await self._credentials.refresh_existing_attempt(
-                            client, self._lease.borrow("codex refresh"), attempt.generation,
-                        )
-                    if closing():
-                        break
+            code = _UPSTREAM[status]
         except AccountCredentialLockTimeoutError:
             code = "busy"
         except (AccountError, CodexAuthError):
             code = "account_auth"
         except (TimeoutError, httpx.TimeoutException):
             code = "upstream_timeout"
-        except (httpx.HTTPError, InvalidResponses):
+        except httpx.ConnectError:
+            code = "upstream_unavailable"
+        except (httpx.HTTPError, InvalidResponses, CodexResponseRejected):
             code = "bad_upstream"
         except Exception:  # noqa: BLE001 - no secret-bearing errors cross the wire.
             code = "local_failure"

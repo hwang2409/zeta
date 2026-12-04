@@ -475,3 +475,36 @@ def test_status_restart_sweep_bounds_dead_entries_and_ignores_fifo(tmp_path, mon
         assert status.read_process_status(tmp_path) is None
     finally:
         owner.deactivate()
+
+
+@pytest.mark.asyncio
+async def test_codex_transport_spends_one_retry_for_connect_or_http_status(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZETA_ACCOUNT_HOME", str(tmp_path))
+    creds = named_account_credentials(tmp_path, "codex", "fixture")
+    creds.save(OAuthTokens(_token("fake-account"), "fake-refresh", 4_000_000_000))
+    attempts = []
+    reads = []
+
+    class ErrorBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            reads.append(True)
+            yield b"synthetic upstream body must not escape"
+
+    def upstream(request):
+        attempts.append(request.headers["session-id"])
+        if len(attempts) == 1:
+            raise httpx.ConnectError("synthetic connection refused", request=request)
+        return httpx.Response(503, headers={"transfer-encoding": "chunked"}, stream=ErrorBody())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        runtime = ProxyRuntime(tmp_path, _codex_account=creds.account, _codex_client=client)
+        try:
+            port, bearer = await runtime.bind_codex()
+            await runtime.admit_codex()
+            response = await _send(port, bearer, _BODY)
+            assert len(attempts) == 2 and attempts[0] == attempts[1]
+            assert reads == [True]
+            assert response.endswith(b'{"error":{"code":"upstream_unavailable","message":"Codex service is unavailable."}}\n')
+        finally:
+            cleanup = _Cleanup()
+            await runtime.close_codex(cleanup, cleanup, cleanup)

@@ -8,13 +8,16 @@ import json
 import time
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import AbstractAsyncContextManager
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, ClassVar, TypeVar
+from uuid import uuid4
 
 import httpx
 
-from ..accounts.store import refresh_client_borrow
+from ..accounts.store import AccountCredentials, refresh_client_borrow
+from ..codex import CODEX_API_URL
 from ..runtime._async_close import (
     CloseFailureReporter,
     CloseOutcome,  # noqa: F401 - preserve the provider transport import
@@ -432,6 +435,35 @@ async def cleanup_transport[ErrorT: RuntimeError](
     return primary_exception
 
 
+CODEX_STREAM_BYTES = 64 * 1024 * 1024
+_CODEX_AUTH = {401, 403}
+_CODEX_TRANSIENT = {408, 429, 500, 502, 503, 504}
+_CODEX_STATUSES = {400, 409} | _CODEX_AUTH | _CODEX_TRANSIENT
+
+
+class CodexResponseRejected(ValueError):
+    """The raw response did not satisfy the closed upstream envelope."""
+
+
+def _codex_response_headers_valid(response: httpx.Response) -> bool:
+    fields = {key: response.headers.get_list(key) for key in (
+        "Content-Type", "Content-Encoding", "Content-Length", "Transfer-Encoding", "Retry-After",
+    )}
+    if fields["Content-Encoding"] or any(len(values) > 1 for values in fields.values()):
+        return False
+    length, transfer = fields["Content-Length"], fields["Transfer-Encoding"]
+    if length and (not length[0].isascii() or not length[0].isdecimal() or len(length[0]) > 8 or int(length[0]) > CODEX_STREAM_BYTES):
+        return False
+    if (length and transfer) or (response.http_version == "HTTP/1.1" and not (length or transfer)):
+        return False
+    if transfer and transfer[0].lower() != "chunked":
+        return False
+    if response.status_code != 200:
+        return response.status_code in _CODEX_STATUSES
+    media = response.headers.get("content-type", "").lower().split(";")
+    return media[0].strip() == "text/event-stream" and [x.strip() for x in media[1:]] in ([], ["charset=utf-8"])
+
+
 class CodexResponsesTransport:
     """Build the one raw Responses exchange shared by Codex callers."""
 
@@ -439,11 +471,54 @@ class CodexResponsesTransport:
     @contextlib.asynccontextmanager
     async def stream(
         client: httpx.AsyncClient, url: str, headers: Mapping[str, str], session_id: str, payload: bytes,
+        *, header_timeout: float | None = None,
     ) -> AsyncIterator[httpx.Response]:
         # Build the request directly: client defaults, cookies and auth are not part of Responses.
         request = httpx.Request("POST", url, headers={**headers, "session-id": session_id}, content=payload)
-        response = await client.send(request, auth=None, stream=True, follow_redirects=False)
+        async with asyncio.timeout(header_timeout):
+            response = await client.send(request, auth=None, stream=True, follow_redirects=False)
         try:
             yield response
         finally:
             await response.aclose()
+
+    @staticmethod
+    async def passthrough(
+        client: httpx.AsyncClient, credentials: AccountCredentials,
+        borrow: AbstractAsyncContextManager[httpx.AsyncClient], payload: bytes,
+        consume: Callable[[httpx.Response], Awaitable[None]], closing: Callable[[], bool],
+    ) -> int | None:
+        """Consume a successful raw stream once, or return a closed final HTTP status."""
+        if closing():
+            return None
+        async with asyncio.timeout(1800):
+            attempt = await credentials.access_existing_attempt(client, borrow)
+            session = str(uuid4())
+            for retried in (False, True):
+                if closing():
+                    return None
+                received_headers = False
+                try:
+                    async with CodexResponsesTransport.stream(
+                        client, CODEX_API_URL, credentials.auth_headers(attempt.token), session, payload,
+                        header_timeout=30,
+                    ) as response:
+                        received_headers = True
+                        status = response.status_code
+                        if not _codex_response_headers_valid(response):
+                            raise CodexResponseRejected
+                        if status == 200:
+                            await consume(response)
+                            return None
+                        if retried or closing() or status not in (_CODEX_TRANSIENT | _CODEX_AUTH):
+                            if not response.is_stream_consumed:
+                                async for _ in response.aiter_raw(chunk_size=65_536):
+                                    break
+                            return status
+                except httpx.ConnectError:
+                    if received_headers or retried or closing():
+                        raise
+                    continue
+                if status in _CODEX_AUTH and not closing():
+                    attempt = await credentials.refresh_existing_attempt(client, borrow, attempt.generation)
+        return None

@@ -11,10 +11,11 @@ from collections.abc import AsyncIterator
 from functools import cache
 from importlib.resources import files
 
+from ..providers.transport import CODEX_STREAM_BYTES
+
 MODEL = "gpt-5.6-luna"
 MIB = 1 << 20
 BODY = 8 * MIB
-STREAM = 64 * MIB
 
 
 class InvalidResponses(ValueError):
@@ -390,7 +391,7 @@ async def validated_sse(chunks: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
     try:
         async for chunk in chunks:
             total += len(chunk)
-            if total > STREAM:
+            if total > CODEX_STREAM_BYTES:
                 raise ResponsesLimit
             start = 0
             while start < len(chunk):
