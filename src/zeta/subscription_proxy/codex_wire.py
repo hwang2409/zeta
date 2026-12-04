@@ -100,7 +100,7 @@ class CodexWire:
                             if status == 200:
                                 committed = True
                                 writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")
-                                async for frame in validated_sse(response.aiter_bytes(chunk_size=16_384)):
+                                async for frame in validated_sse(response.aiter_bytes()):
                                     for offset in range(0, len(frame), 128 * 1024):
                                         writer.write(frame[offset : offset + 128 * 1024])
                                         async with asyncio.timeout(5):

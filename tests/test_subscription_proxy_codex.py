@@ -83,6 +83,49 @@ async def test_codex_raw_wire_is_bound_before_auth_and_never_forwards_inbound_he
 
 
 @pytest.mark.asyncio
+async def test_sse_flushes_each_small_event_before_upstream_finishes(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZETA_ACCOUNT_HOME", str(tmp_path))
+    creds = named_account_credentials(tmp_path, "codex", "fixture")
+    creds.save(OAuthTokens(_token("fixture-id"), "synthetic-refresh", 4_000_000_000))
+    first, rest = _SSE.split(b"\n\n", 1)
+    first += b"\n\n"
+    continue_stream = asyncio.Event()
+
+    class FakeStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield first
+            await await_or_fail(continue_stream.wait(), what="downstream first-event acknowledgement")
+            yield rest
+
+    def upstream(_request):
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream", "Transfer-Encoding": "chunked"},
+                              stream=FakeStream())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        runtime = ProxyRuntime(tmp_path, _codex_account=creds.account, _codex_client=client)
+        writer = None
+        try:
+            port, bearer = await runtime.bind_codex()
+            await runtime.admit_codex()
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            headers = f"Host: 127.0.0.1:{port}\r\nAuthorization: Bearer {bearer}\r\nContent-Type: application/json\r\nContent-Length: {len(_BODY)}\r\n\r\n"
+            writer.write(b"POST /v1/responses HTTP/1.1\r\n" + headers.encode() + _BODY)
+            await writer.drain()
+            await await_or_fail(reader.readuntil(b"\r\n\r\n"), what="downstream headers")
+            async with asyncio.timeout(1):  # test-contract: latency require delivery before upstream advances
+                assert await reader.readexactly(len(first)) == first
+            continue_stream.set()
+            assert await await_or_fail(reader.read(), what="remaining SSE frames") == rest
+        finally:
+            continue_stream.set()
+            if writer is not None:
+                writer.close()
+                await writer.wait_closed()
+            cleanup = _Cleanup()
+            await runtime.close_codex(cleanup, cleanup, cleanup)
+
+
+@pytest.mark.asyncio
 async def test_windows_refuses_before_executable_account_or_child(monkeypatch, capsys):
     def forbidden(*args):
         pytest.fail("Windows refusal must happen before this seam")
