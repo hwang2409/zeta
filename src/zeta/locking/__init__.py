@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import functools
 import os
 import stat
 import threading
@@ -10,6 +11,7 @@ from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from enum import IntEnum
 from pathlib import Path
+from types import TracebackType
 
 # sorts before every valid project id, so retention authorities are acquired
 # with project domains in one global order.
@@ -36,29 +38,48 @@ def _stack() -> list[tuple[_Rank, tuple[str, str] | None]]:
     return stack
 
 
-@contextmanager
-def ranked_lock(
-    rank: _Rank, *, domain: tuple[str, str] | None = None
-) -> Iterator[None]:
-    """Reject inversions before a physical lock is attempted."""
-    stack = _stack()
-    if stack:
-        previous_rank, previous_domain = stack[-1]
-        if rank < previous_rank:
-            raise RuntimeError("filesystem lock order inversion")
-        if rank == _Rank.DOMAIN and previous_rank == _Rank.DOMAIN:
-            assert domain is not None and previous_domain is not None
-            if domain <= previous_domain:
-                raise RuntimeError("project domain locks must be acquired in sorted order")
-    if rank == _Rank.DOMAIN and domain is None:
-        raise AssertionError("project domain rank requires a domain key")
-    stack.append((rank, domain))
-    try:
-        yield
-    finally:
-        if not stack or stack[-1] != (rank, domain):
+class _RankedLock(AbstractContextManager[None]):
+    __slots__ = ("_domain", "_rank", "_stack_ref")
+
+    def __init__(self, rank: _Rank, domain: tuple[str, str] | None = None) -> None:
+        self._rank = rank
+        self._domain = domain
+        self._stack_ref: list[tuple[_Rank, tuple[str, str] | None]] | None = None
+
+    def __enter__(self) -> None:
+        rank = self._rank
+        domain = self._domain
+        stack = _stack()
+        if stack:
+            previous_rank, previous_domain = stack[-1]
+            if rank < previous_rank:
+                raise RuntimeError("filesystem lock order inversion")
+            if rank == _Rank.DOMAIN and previous_rank == _Rank.DOMAIN:
+                assert domain is not None and previous_domain is not None
+                if domain <= previous_domain:
+                    raise RuntimeError("project domain locks must be acquired in sorted order")
+        if rank == _Rank.DOMAIN and domain is None:
+            raise AssertionError("project domain rank requires a domain key")
+        stack.append((rank, domain))
+        self._stack_ref = stack
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        stack = self._stack_ref
+        if not stack or stack[-1] != (self._rank, self._domain):
             raise RuntimeError("filesystem lock rank released on another thread or out of order")
         stack.pop()
+
+
+def ranked_lock(
+    rank: _Rank, *, domain: tuple[str, str] | None = None
+) -> AbstractContextManager[None]:
+    """Reject inversions before a physical lock is attempted."""
+    return _RankedLock(rank, domain)
 
 
 def format_lock() -> AbstractContextManager[None]:
@@ -105,6 +126,7 @@ def open_created(name: str, flags: int, mode: int, *, dir_fd: int) -> int:
     raise AssertionError("unreachable")
 
 
+@functools.lru_cache(maxsize=256)
 def domain_lock_name(project_id: str, domain: str) -> str:
     """Name of the process-shared lock file for one domain authority."""
     return f"{project_id.encode('utf-8').hex()}-{domain.encode('utf-8').hex()}.lock"

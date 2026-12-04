@@ -9,6 +9,7 @@ from rich.console import RenderableType
 from rich.padding import Padding
 from rich.text import Text
 
+from ..protocol.types import TextContent
 from . import theme
 
 if TYPE_CHECKING:
@@ -17,11 +18,13 @@ if TYPE_CHECKING:
 USER_DISPLAY_TEXT_METADATA = "zeta.user_display_text"
 # Marks full-screen rows of a sent-message band; only these bleed into margins.
 USER_BAND_CLASS = "class:user-band"
+_USER_BAND_PREFIX = f"{USER_BAND_CLASS} "
 
 
 def mark_band(line: list[tuple[str, str]]) -> list[tuple[str, str]]:
     """Tag one rendered row of a user message so the margin painter finds it."""
-    return [(f"{USER_BAND_CLASS} {style}", text) for style, text in line]
+    prefix = _USER_BAND_PREFIX
+    return [(prefix + style, text) for style, text in line]
 
 
 def mark_bands(
@@ -30,9 +33,13 @@ def mark_bands(
     user_units: Collection[object],
 ) -> list[list[tuple[str, str]]]:
     """Tag rows whose location belongs to a user unit; other rows are unchanged."""
+    if not user_units or not locations:
+        return list(lines)
+    loc_len = len(locations)
+    prefix = _USER_BAND_PREFIX
     return [
-        mark_band(line)
-        if index < len(locations) and locations[index][0] in user_units
+        [(prefix + style, text) for style, text in line]
+        if index < loc_len and locations[index][0] in user_units
         else line
         for index, line in enumerate(lines)
     ]
@@ -44,16 +51,10 @@ def displayed_user_text(message: Message) -> str:
     display_text = message.metadata.get(USER_DISPLAY_TEXT_METADATA)
     if isinstance(display_text, str):
         return display_text
-    from ..protocol.types import TextContent
-
-    return next(
-        (
-            block.text
-            for block in message.content
-            if isinstance(block, TextContent) and block.path is None
-        ),
-        "",
-    )
+    for block in message.content:
+        if isinstance(block, TextContent) and block.path is None:
+            return block.text
+    return ""
 
 
 def user_message(text: Text) -> RenderableType:

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import json
 import os
+import re
 from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..models.catalog import PROVIDER_MODELS, update_live_catalog
+from ..protocol._fast_json import loads as _json_loads
 
 if TYPE_CHECKING:
     from ..accounts import SessionAccountContext
@@ -21,10 +22,12 @@ _WRONG_PROVIDER_PREFIXES = {
     "codex": ("claude-", "gemini-", "llama-"),
     "ollama": (),
 }
+_WHITESPACE_RE = re.compile(r"\s")
+_MODEL_NAME_KEYS = ("id", "slug", "model", "name")
 
 
 def validate_model_name(provider: str, model: str) -> None:
-    if not model or any(character.isspace() for character in model):
+    if not model or _WHITESPACE_RE.search(model) is not None:
         raise ValueError("model must be one nonempty word")
     if model.startswith(_WRONG_PROVIDER_PREFIXES.get(provider, ())):
         raise ValueError(f"model {model!r} has a wrong-provider prefix for {provider}")
@@ -47,46 +50,48 @@ def match_models(query: str, choices: Iterable[str]) -> tuple[str, ...]:
     """Return the choices containing ``query`` case-insensitively, in order."""
 
     needle = query.strip().lower()
+    if not needle:
+        return tuple(choices)
     return tuple(name for name in choices if needle in name.lower())
 
 
 def _model_names_from_payload(payload: Any) -> frozenset[str] | None:
     if not isinstance(payload, dict):
         return None
-    entries = next(
-        (payload[key] for key in ("data", "models") if key in payload), None
-    )
+    entries = payload.get("data")
+    if entries is None and "data" not in payload:
+        entries = payload.get("models")
     if not isinstance(entries, list):
         return None
-    names = {
-        item
-        if isinstance(item, str)
-        else next(
-            (
-                item[key]
-                for key in ("id", "slug", "model", "name")
-                if isinstance(item, dict) and isinstance(item.get(key), str)
-            ),
-            None,
-        )
-        for item in entries
-    }
-    return frozenset(name for name in names if isinstance(name, str) and name)
+    names: set[str] = set()
+    for item in entries:
+        if isinstance(item, str):
+            if item:
+                names.add(item)
+        elif isinstance(item, dict):
+            for key in _MODEL_NAME_KEYS:
+                value = item.get(key)
+                if isinstance(value, str):
+                    if value:
+                        names.add(value)
+                    break
+    return frozenset(names)
 
 
 def _load_codex_model_catalog() -> frozenset[str] | None:
     configured_home = os.environ.get("CODEX_HOME")
-    codex_home = Path(configured_home) if configured_home else Path.home() / ".codex"
+    home = Path.home()
+    codex_home = Path(configured_home) if configured_home else home / ".codex"
     candidates = (
         codex_home / "models_cache.json",
         codex_home / "models.json",
-        Path.home() / ".config" / "codex" / "models.json",
+        home / ".config" / "codex" / "models.json",
         Path(__file__).with_name("models.json"),
     )
     for path in candidates:
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, TypeError):
+            payload = _json_loads(path.read_bytes())
+        except (OSError, ValueError, TypeError):
             continue
         if isinstance(payload, list):
             payload = {"data": payload}
@@ -107,7 +112,7 @@ def _load_ollama_model_catalog() -> frozenset[str] | None:
         )
         response.raise_for_status()
         return _model_names_from_payload(response.json())
-    except (OSError, ValueError, TypeError, json.JSONDecodeError, httpx.HTTPError):
+    except (OSError, ValueError, TypeError, httpx.HTTPError):
         return None
 
 
@@ -148,7 +153,6 @@ def _load_claude_model_catalog(
         RuntimeError,
         ValueError,
         TypeError,
-        json.JSONDecodeError,
         httpx.HTTPError,
     ):
         return None

@@ -7,8 +7,9 @@ import os
 import stat
 import time
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
-from contextvars import ContextVar
+from contextlib import AbstractContextManager, ExitStack, contextmanager
+from contextvars import ContextVar, Token
+from types import TracebackType
 from typing import TypeVar
 
 from ..core.session_files import require_off_loop_lock
@@ -28,6 +29,26 @@ _T = TypeVar("_T")
 _ACTIVE_WRITER_LEASE: ContextVar[WriterLease | None] = ContextVar(
     "project_writer_lease", default=None
 )
+
+
+class _LeaseContext(AbstractContextManager[None]):
+    __slots__ = ("_lease", "_token")
+
+    def __init__(self, lease: WriterLease) -> None:
+        self._lease = lease
+        self._token: Token[WriterLease | None] | None = None
+
+    def __enter__(self) -> None:
+        self._token = _ACTIVE_WRITER_LEASE.set(self._lease)
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        assert self._token is not None
+        _ACTIVE_WRITER_LEASE.reset(self._token)
 
 
 class ProjectLockingMixin:
@@ -162,13 +183,8 @@ class ProjectLockingMixin:
         return lease
 
     @staticmethod
-    @contextmanager
-    def _lease_context(lease: WriterLease) -> Iterator[None]:
-        token = _ACTIVE_WRITER_LEASE.set(lease)
-        try:
-            yield
-        finally:
-            _ACTIVE_WRITER_LEASE.reset(token)
+    def _lease_context(lease: WriterLease) -> AbstractContextManager[None]:
+        return _LeaseContext(lease)
 
     @staticmethod
     def _release_lock(lock_fd: int) -> None:
@@ -256,7 +272,9 @@ class ProjectLockingMixin:
         exclusive: bool,
     ) -> Iterator[tuple[int, ...]]:
         require_off_loop_lock("project domain authority", ProjectRegistryError)
-        if domains != tuple(sorted(set(domains))):
+        if len(domains) > 1 and not all(
+            domains[i] < domains[i + 1] for i in range(len(domains) - 1)
+        ):
             raise AssertionError("project domains must be unique and sorted")
         lease = self._storage_lease
         with self._lease_context(lease):

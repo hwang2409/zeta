@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
@@ -41,6 +40,7 @@ from ..model_input import ModelInputEnvelope
 from ..project_inbox import InboxError, ProjectInbox
 from ..project_memory_commands import run_memory_command
 from ..project_registry import ProjectRegistryError
+from ..protocol import _fast_json
 from ..runtime.status import capture_slash_status
 from ..session_retention import (
     disarm_retention,
@@ -238,7 +238,7 @@ class ServerSlashSession:
         if not payload:
             return "usage: /decisions batch <json array>"
         try:
-            submitted = json.loads(payload)
+            submitted = _fast_json.loads(payload)
             if not isinstance(submitted, list):
                 raise TypeError
             batch = [(item["id"], item["reply"]) for item in submitted]
@@ -247,7 +247,7 @@ class ServerSlashSession:
                 for item_id, reply in batch
             ) or len({item_id for item_id, _ in batch}) != len(batch):
                 raise TypeError
-        except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+        except (ValueError, KeyError, TypeError):
             return "batch must be a JSON array of objects with id and reply"
         return await self._run_decisions_batch(batch, from_session)
 
@@ -698,7 +698,7 @@ async def run_command(
                 ErrorDescriptor.OPERATION_BUSY, "a turn is already running"
             )
         return _model_input_result(envelope, register_model_input)
-    if name in {entry[0] for entry in registry.mcp_prompt_entries}:
+    if any(entry[0] == name for entry in registry.mcp_prompt_entries):
         return {"kind": SlashResultKindDescriptor.CLIENT_ONLY, "name": name}
     session = ServerSlashSession(runtime, approval_control, slash_lock=slash_lock)
     result = await registry.dispatch_async(session, text)

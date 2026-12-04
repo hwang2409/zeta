@@ -6,6 +6,8 @@ _ANSWER_PATTERN = re.compile(r"^Re ([^:\s]+):(?:\s|$)")
 
 
 def answer_question_id(message: str) -> str | None:
+    if not message.startswith("Re "):
+        return None
     match = _ANSWER_PATTERN.match(message)
     return match.group(1) if match is not None else None
 
