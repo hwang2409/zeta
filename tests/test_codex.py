@@ -33,6 +33,7 @@ from zeta.protocol.types import (
     ToolResult,
     ToolUseContent,
 )
+from zeta.providers import stream_diagnostics
 from zeta.providers.anthropic import OAuthTokens
 from zeta.providers.codex import (
     DEFAULT_CODEX_MODEL,
@@ -4543,8 +4544,19 @@ async def test_response_failed_server_error_is_retryable() -> None:
     pytest.param("sk-provider-supplied-secret" * 400, "unknown", id="unsafe-code"),
 ])
 async def test_response_failed_diagnostic_records_structured_context(
-    tmp_path: Path, code: str, safe_code: str,
+    tmp_path: Path, code: str, safe_code: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    loop_thread = threading.get_ident()
+    write_threads: list[int] = []
+    write = stream_diagnostics.write_stream_diagnostic
+
+    def record_write_thread(path, record):
+        write_threads.append(threading.get_ident())
+        return write(path, record)
+
+    # test-contract: seam observe the actual diagnostic write thread without replacing the write.
+    monkeypatch.setattr(stream_diagnostics, "write_stream_diagnostic", record_write_thread)
+
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
@@ -4593,6 +4605,7 @@ async def test_response_failed_diagnostic_records_structured_context(
     assert "raw provider message" not in serialized
     assert "sk-provider-supplied-secret" not in serialized
     await client.aclose()
+    assert len(write_threads) == 1 and write_threads[0] != loop_thread
 
 
 @pytest.mark.asyncio

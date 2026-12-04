@@ -11,12 +11,13 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from functools import wraps
+from functools import partial, wraps
 from typing import Any, Protocol, runtime_checkable
 
 import httpx
 
 from ..core.abort import AbortSignal
+from ..core.thread_call import run_must_complete_thread_call
 from ..protocol.types import (
     Message,
     StreamEvent,
@@ -829,7 +830,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         if self._is_unauthorized(error):
             return await self._retry_unauthorized(error)
         try:
-            return self._retry_allowed(error) and await self._retry(error, event_data)
+            return await self._retry_allowed(error) and await self._retry(error, event_data)
         finally:
             await self._finish_attempt(error)
 
@@ -837,7 +838,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         try:
             try:
                 if (
-                    not self._retry_allowed(error)
+                    not await self._retry_allowed(error)
                     or self._refreshed
                     or self._control.budget._attempt_limit_reached()
                     or not isinstance(self._attempt, AuthCapableProviderAttempt)
@@ -873,7 +874,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         if self._control.abort and self._control.abort.is_set():
             raise asyncio.CancelledError
 
-    def _retry_allowed(self, error: object) -> bool:
+    async def _retry_allowed(self, error: object) -> bool:
         if self._committed or self._control.budget.committed:
             self._control.budget.records.append(
                 {
@@ -881,13 +882,13 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                     "reason": "tool_call_completed",
                 }
             )
-            self._record_failure_decision(error, will_retry=False)
+            await self._record_failure_decision(error, will_retry=False)
             return False
         if self._control.abort and self._control.abort.is_set():
-            self._record_failure_decision(error, will_retry=False)
+            await self._record_failure_decision(error, will_retry=False)
             return False
         if self._emitted and self._control.reset is ResetPolicy.NO_RESET:
-            self._record_failure_decision(error, will_retry=False)
+            await self._record_failure_decision(error, will_retry=False)
             return False
         return True
 
@@ -900,7 +901,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         plan = self._control.budget.plan(
             error, self._clock.now(), event_data=event_data
         )
-        self._record_failure_decision(error, will_retry=plan is not None)
+        await self._record_failure_decision(error, will_retry=plan is not None)
         if plan is None:
             if retryable:
                 record_exhausted = getattr(
@@ -1015,7 +1016,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             # test-contract: seam every losing step task must drain fully
             await self._drain_preserving_cancellation(*tasks)
 
-    def _record_failure_decision(self, error: object, *, will_retry: bool) -> None:
+    async def _record_failure_decision(self, error: object, *, will_retry: bool) -> None:
         if getattr(error, "stream_diagnostic", None) is None:
             return
         diagnostic = error.stream_diagnostic
@@ -1023,11 +1024,12 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             error.stream_diagnostic = (*diagnostic[:3], self._control.budget.attempts)
         from .stream_diagnostics import StreamDiagnostics
 
-        StreamDiagnostics.record_failure_decision(
+        await run_must_complete_thread_call(partial(
+            StreamDiagnostics.record_failure_decision,
             error,
             provider=self._adapter.provider,
             will_retry=will_retry,
-        )
+        ))
 
     def _retry_notice(self, plan: RetryPlan, error: object) -> StreamEvent:
         if plan.is_rate_limit_hold:
