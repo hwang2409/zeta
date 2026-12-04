@@ -41,6 +41,10 @@ DeliveryDropReason = Literal[
     "restart", "abort", "clear", "disconnect", "turn_end", "failed"
 ]
 
+_DELIVERY_METHODS = frozenset({"send", "steer"})
+_DROP_REASONS = frozenset(
+    {"restart", "abort", "clear", "disconnect", "turn_end", "failed"}
+)
 _OUTCOME_BYTES: dict[DeliveryStatus, bytes] = {
     "queued": b"q",
     "delivered": b"d",
@@ -88,7 +92,7 @@ def validate_client_delivery_data(data: Mapping[str, object], session_id: str) -
     delivery_id = data.get("delivery_id")
     method = data.get("method")
     status = data.get("status")
-    if not valid_client_delivery_id(delivery_id) or method not in {"send", "steer"}:
+    if not valid_client_delivery_id(delivery_id) or method not in _DELIVERY_METHODS:
         raise ValueError("invalid client delivery")
 
     if "outcome" in data:
@@ -131,8 +135,7 @@ def validate_client_delivery_data(data: Mapping[str, object], session_id: str) -
         valid_transition = (
             method == "steer"
             and status == "dropped"
-            and reason
-            in {"restart", "abort", "clear", "disconnect", "turn_end", "failed"}
+            and reason in _DROP_REASONS
         )
     if not valid_transition:
         raise ValueError("invalid client delivery")
@@ -159,10 +162,19 @@ class ClientDeliveryMixin:
         delivery_entries: list[ConversationEntry] = []
         for entry in entries:
             if entry.type == "message":
-                message = Message.from_dict(entry.data["message"])
-                marker = message.metadata.get(CLIENT_DELIVERY_METADATA)
-                digest = _message_image_payload_digest(message)
-                if valid_client_delivery_id(marker) and digest is not None:
+                raw_message = entry.data["message"]
+                raw_metadata = raw_message.get("metadata")
+                if not isinstance(raw_metadata, dict):
+                    continue
+                marker = raw_metadata.get(CLIENT_DELIVERY_METADATA)
+                if not valid_client_delivery_id(marker):
+                    continue
+                stored_digest = raw_metadata.get(CLIENT_DELIVERY_PAYLOAD_DIGEST_METADATA)
+                if isinstance(stored_digest, str):
+                    payload_digests[marker] = stored_digest
+                    continue
+                digest = _message_image_payload_digest(Message.from_dict(raw_message))
+                if digest is not None:
                     payload_digests[marker] = digest
             elif entry.type == "client_delivery":
                 delivery_entries.append(entry)
@@ -448,12 +460,18 @@ def image_payload_digest(text: str, images: list[tuple[str, str, bytes]]) -> str
     """Fingerprint the semantic payload of one ``send_images`` request."""
 
     digest = hashlib.sha256()
-    values = [text.encode()]
+    encoded_text = text.encode()
+    digest.update(len(encoded_text).to_bytes(8, "big"))
+    digest.update(encoded_text)
     for name, media_type, data in images:
-        values.extend((name.encode(), media_type.encode(), data))
-    for value in values:
-        digest.update(len(value).to_bytes(8, "big"))
-        digest.update(value)
+        encoded_name = name.encode()
+        digest.update(len(encoded_name).to_bytes(8, "big"))
+        digest.update(encoded_name)
+        encoded_media = media_type.encode()
+        digest.update(len(encoded_media).to_bytes(8, "big"))
+        digest.update(encoded_media)
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
     return digest.hexdigest()
 
 

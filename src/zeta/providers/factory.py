@@ -46,6 +46,7 @@ DEFAULT_CLAUDE_MODEL = "claude-sonnet-4-6"
 # developers have it exported for unrelated tools), so a session only uses it
 # once this is also set explicitly.
 API_KEY_OPT_IN_VAR = "ZETA_ALLOW_API_KEY"
+_CREDENTIAL_PROVIDERS = frozenset({"claude", "codex"})
 
 
 def credential_store(
@@ -57,7 +58,7 @@ def credential_store(
 ) -> AccountCredentials | None:
     """Return the account credential adapter, or None for credential-free providers."""
 
-    if provider not in {"claude", "codex"}:
+    if provider not in _CREDENTIAL_PROVIDERS:
         return None
     if account_runtime is None:
         account_runtime = AccountHome(AccountStore(account_home(home)))

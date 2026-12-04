@@ -167,7 +167,12 @@ class ObserverSnapshotMixin:
         if known is None:
             return False
         length = min(offset, PREFIX_FINGERPRINT_BYTES)
-        return hashlib.blake2b(raw[offset - length : offset], digest_size=16).digest() == known
+        return (
+            hashlib.blake2b(
+                memoryview(raw)[offset - length : offset], digest_size=16
+            ).digest()
+            == known
+        )
 
     def _set_observer_log_stat(
         self: ConversationStore, stat: os.stat_result, offset: int, raw: bytes
@@ -177,7 +182,7 @@ class ObserverSnapshotMixin:
         self._log_offset = offset
         self._log_mtime_ns = stat.st_mtime_ns
         self._log_prefix_fingerprint = hashlib.blake2b(
-            raw[offset - length : offset], digest_size=16
+            memoryview(raw)[offset - length : offset], digest_size=16
         ).digest()
         self._transcript_generation += 1
 

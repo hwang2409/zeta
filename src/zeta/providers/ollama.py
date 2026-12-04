@@ -55,6 +55,11 @@ OLLAMA_API_URL = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = "qwen3:4b"
 OLLAMA_SHOW_TIMEOUT_SECONDS = 2.0
 OLLAMA_MAX_STREAM_LINE_BYTES = 1024 * 1024
+_OLLAMA_USAGE_FIELDS = (
+    ("prompt_eval_count", "prompt_tokens"),
+    ("eval_count", "completion_tokens"),
+    ("prompt_eval_cached_count", "prompt_tokens_details"),
+)
 
 
 class OllamaError(RuntimeError):
@@ -79,16 +84,29 @@ async def _bounded_stream_lines(response: httpx.Response) -> AsyncIterator[bytes
     chunks = response.aiter_bytes()
     async for chunk in chunks:
         report_transport_activity()
+        chunk_len = len(chunk)
         start = 0
-        while start < len(chunk):
+        mv: memoryview | None = None
+        while start < chunk_len:
             newline = chunk.find(b"\n", start)
-            end = len(chunk) if newline < 0 else newline
+            if not buffer and newline >= 0:
+                if newline - start > OLLAMA_MAX_STREAM_LINE_BYTES:
+                    raise OllamaError(
+                        "Ollama stream line exceeded "
+                        f"{OLLAMA_MAX_STREAM_LINE_BYTES} bytes"
+                    )
+                yield chunk[start:newline]
+                start = newline + 1
+                continue
+            end = chunk_len if newline < 0 else newline
             if len(buffer) + end - start > OLLAMA_MAX_STREAM_LINE_BYTES:
                 raise OllamaError(
                     "Ollama stream line exceeded "
                     f"{OLLAMA_MAX_STREAM_LINE_BYTES} bytes"
                 )
-            buffer.extend(memoryview(chunk)[start:end])
+            if mv is None:
+                mv = memoryview(chunk)
+            buffer.extend(mv[start:end])
             if newline < 0:
                 break
             yield bytes(buffer)
@@ -101,14 +119,19 @@ async def _bounded_stream_lines(response: httpx.Response) -> AsyncIterator[bytes
 def _content(message: Message) -> str:
     # Ollama reasoning is display-only: it has no portable signature and must
     # never be sent back as prompt content on a follow-up turn.
-    parts = [block.text for block in message.content if isinstance(block, TextContent)]
-    if any(
-        not isinstance(block, (TextContent, ThinkingContent, ToolUseContent))
-        for block in message.content
-    ):
-        raise OllamaError(
-            "Ollama provider supports text only; images/reasoning are unsupported"
-        )
+    parts: list[str] = []
+    for block in message.content:
+        block_type = type(block)
+        if block_type is TextContent:
+            parts.append(block.text)
+        elif block_type is ThinkingContent or block_type is ToolUseContent:
+            continue
+        elif isinstance(block, TextContent):
+            parts.append(block.text)
+        elif not isinstance(block, (ThinkingContent, ToolUseContent)):
+            raise OllamaError(
+                "Ollama provider supports text only; images/reasoning are unsupported"
+            )
     return "".join(parts)
 
 
@@ -117,17 +140,19 @@ def _messages(messages: Sequence[Message]) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     prior_calls: dict[str, ToolCall] = {}
     for message in messages:
-        if message.role is MessageRole.SYSTEM:
+        role = message.role
+        if role is MessageRole.SYSTEM:
             content = _content(message)
             if is_harness_notification(message):
                 content = f"{HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER}\n{content}"
                 result.append({"role": "user", "content": content})
             else:
                 result.append({"role": "system", "content": content})
-        elif message.role is MessageRole.TOOL_RESULT:
-            if message.tool_result is None:
+        elif role is MessageRole.TOOL_RESULT:
+            tool_result = message.tool_result
+            if tool_result is None:
                 raise OllamaError("tool result message is missing its result")
-            call_id = message.tool_result.tool_call_id
+            call_id = tool_result.tool_call_id
             call = prior_calls.get(call_id)
             if call is None:
                 raise OllamaError(
@@ -137,19 +162,32 @@ def _messages(messages: Sequence[Message]) -> list[dict[str, Any]]:
                 {
                     "role": "tool",
                     "tool_name": call.name,
-                    "content": message.tool_result.content,
+                    "content": tool_result.content,
                 }
             )
-        elif message.role in (MessageRole.USER, MessageRole.ASSISTANT):
+        elif role is MessageRole.USER or role is MessageRole.ASSISTANT:
+            parts: list[str] = []
+            calls: list[ToolCall] = []
+            for block in message.content:
+                block_type = type(block)
+                if block_type is TextContent:
+                    parts.append(block.text)
+                elif block_type is ToolUseContent:
+                    calls.append(block.tool_call)
+                elif block_type is ThinkingContent:
+                    continue
+                elif isinstance(block, TextContent):
+                    parts.append(block.text)
+                elif isinstance(block, ToolUseContent):
+                    calls.append(block.tool_call)
+                elif not isinstance(block, ThinkingContent):
+                    raise OllamaError(
+                        "Ollama provider supports text only; images/reasoning are unsupported"
+                    )
             row: dict[str, Any] = {
-                "role": message.role.value,
-                "content": _content(message),
+                "role": role.value,
+                "content": "".join(parts),
             }
-            calls = [
-                block.tool_call
-                for block in message.content
-                if isinstance(block, ToolUseContent)
-            ]
             if calls:
                 for call in calls:
                     if call.id in prior_calls:
@@ -216,8 +254,11 @@ def _tools(schemas: Sequence[ToolSchema]) -> list[dict[str, Any]]:
         name = schema.get("name")
         if type(name) is not str or not name:
             raise OllamaError("tool schema name must be a nonempty string")
-        parameters = schema.get("input_schema", schema.get("parameters", {}))
-        if not isinstance(parameters, Mapping):
+        if "input_schema" in schema:
+            parameters = schema["input_schema"]
+        else:
+            parameters = schema.get("parameters", {})
+        if type(parameters) is not dict and not isinstance(parameters, Mapping):
             raise OllamaError(f"tool schema {name!r} parameters must be an object")
         tools.append(
             {
@@ -372,8 +413,8 @@ class OllamaBackend(CompletionBackend):
                         retry_after=retry_after_seconds(response.headers),
                         retryable=response.status_code >= 500,
                     )
-                text = ""
-                thinking = ""
+                text_parts: list[str] = []
+                thinking_parts: list[str] = []
                 started = False
                 calls: list[ToolCall] = []
                 usage: dict[str, Any] = {}
@@ -388,13 +429,13 @@ class OllamaBackend(CompletionBackend):
                         raise OllamaError(
                             "Ollama stream contained malformed JSON"
                         ) from exc
-                    if not isinstance(item, Mapping):
+                    if type(item) is not dict and not isinstance(item, Mapping):
                         raise OllamaError("Ollama stream item must be an object")
                     report_transport_activity(TransportActivity.MODEL_PROGRESS)
                     if "error" in item:
                         raise OllamaError(f"Ollama error: {item['error']}")
                     message = item.get("message")
-                    if not isinstance(message, Mapping):
+                    if type(message) is not dict and not isinstance(message, Mapping):
                         raise OllamaError("Ollama stream message is invalid")
                     # Validate the complete frame before publishing anything. In
                     # particular, a malformed field must not leak a text delta or
@@ -405,41 +446,48 @@ class OllamaBackend(CompletionBackend):
                     thinking_chunk = message.get("thinking", "")
                     if type(thinking_chunk) is not str:
                         raise OllamaError("Ollama thinking delta is not a string")
-                    if "tool_calls" in message and not isinstance(
-                        message["tool_calls"], list
-                    ):
-                        raise OllamaError("Ollama tool_calls must be an array")
-                    frame_calls: list[ToolCall] = []
-                    for raw in message.get("tool_calls", []):
-                        if not isinstance(raw, Mapping) or not isinstance(
-                            raw.get("function"), Mapping
-                        ):
-                            raise OllamaError("Ollama tool call is malformed")
-                        function = raw["function"]
-                        name, args = function.get("name"), function.get("arguments", {})
-                        if type(name) is not str or not name:
-                            raise OllamaError("Ollama tool call name is invalid")
-                        if isinstance(args, str):
-                            try:
-                                args = fast_json_loads(args)
-                            except ValueError as exc:
-                                raise OllamaError(
-                                    "Ollama tool arguments are malformed JSON"
-                                ) from exc
-                        if not isinstance(args, Mapping):
-                            raise OllamaError("Ollama tool arguments must be an object")
-                        frame_calls.append(
-                            ToolCall(f"ollama-{uuid.uuid4()}", name, dict(args))
-                        )
+                    frame_calls: list[ToolCall] | None = None
+                    if "tool_calls" in message:
+                        raw_tool_calls = message["tool_calls"]
+                        if type(raw_tool_calls) is not list:
+                            raise OllamaError("Ollama tool_calls must be an array")
+                        if raw_tool_calls:
+                            frame_calls = []
+                            for raw in raw_tool_calls:
+                                if type(raw) is not dict and not isinstance(
+                                    raw, Mapping
+                                ):
+                                    raise OllamaError("Ollama tool call is malformed")
+                                function = raw.get("function")
+                                if type(function) is not dict and not isinstance(
+                                    function, Mapping
+                                ):
+                                    raise OllamaError("Ollama tool call is malformed")
+                                name = function.get("name")
+                                args = function.get("arguments", {})
+                                if type(name) is not str or not name:
+                                    raise OllamaError("Ollama tool call name is invalid")
+                                if type(args) is str:
+                                    try:
+                                        args = fast_json_loads(args)
+                                    except ValueError as exc:
+                                        raise OllamaError(
+                                            "Ollama tool arguments are malformed JSON"
+                                        ) from exc
+                                if type(args) is not dict and not isinstance(
+                                    args, Mapping
+                                ):
+                                    raise OllamaError(
+                                        "Ollama tool arguments must be an object"
+                                    )
+                                frame_calls.append(
+                                    ToolCall(f"ollama-{uuid.uuid4()}", name, dict(args))
+                                )
                     if "done" in item and type(item["done"]) is not bool:
                         raise OllamaError("Ollama done must be a boolean")
                     frame_done = item.get("done", False)
-                    frame_usage: dict[str, Any] = {}
-                    for field, normalized in (
-                        ("prompt_eval_count", "prompt_tokens"),
-                        ("eval_count", "completion_tokens"),
-                        ("prompt_eval_cached_count", "prompt_tokens_details"),
-                    ):
+                    frame_usage: dict[str, Any] | None = None
+                    for field, normalized in _OLLAMA_USAGE_FIELDS:
                         if field not in item:
                             continue
                         value = item[field]
@@ -447,6 +495,8 @@ class OllamaBackend(CompletionBackend):
                             raise OllamaError(
                                 f"Ollama {field} must be a non-negative integer"
                             )
+                        if frame_usage is None:
+                            frame_usage = {}
                         frame_usage[normalized] = (
                             {"cached_tokens": value}
                             if field == "prompt_eval_cached_count"
@@ -459,20 +509,22 @@ class OllamaBackend(CompletionBackend):
                             StreamEventType.MESSAGE_START, data={"model": self.model}
                         )
                     if thinking_chunk:
-                        thinking += thinking_chunk
+                        thinking_parts.append(thinking_chunk)
                         yield StreamEvent(
                             StreamEventType.MESSAGE_UPDATE,
                             content=ThinkingContent(thinking_chunk),
                         )
                     if chunk:
-                        text += chunk
+                        text_parts.append(chunk)
                         yield StreamEvent(StreamEventType.MESSAGE_UPDATE, delta=chunk)
-                    for call in frame_calls:
-                        calls.append(call)
-                        yield StreamEvent(
-                            StreamEventType.MESSAGE_UPDATE, tool_call=call
-                        )
-                    usage.update(frame_usage)
+                    if frame_calls:
+                        for call in frame_calls:
+                            calls.append(call)
+                            yield StreamEvent(
+                                StreamEventType.MESSAGE_UPDATE, tool_call=call
+                            )
+                    if frame_usage:
+                        usage.update(frame_usage)
                     if frame_done:
                         done = True
                         done_reason = item.get("done_reason")
@@ -487,6 +539,8 @@ class OllamaBackend(CompletionBackend):
                     raise OllamaError("Ollama stream ended before done")
                 # Keep thinking on MESSAGE_END for live display consumers; the
                 # agent loop strips unsigned thinking before persisting or replay.
+                thinking = "".join(thinking_parts)
+                text = "".join(text_parts)
                 content = ([ThinkingContent(thinking)] if thinking else [])
                 content.extend([TextContent(text)] if text else [])
                 content.extend(ToolUseContent(call) for call in calls)

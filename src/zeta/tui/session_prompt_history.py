@@ -40,24 +40,42 @@ class SessionPromptHistory:
     def navigating(self) -> bool:
         return self._index is not None
 
+    def _total_entries(self) -> int:
+        return sum(len(page) for page in self._entries)
+
+    def _entry_text_at(self, index: int) -> str:
+        for page in self._entries:
+            page_len = len(page)
+            if index < page_len:
+                return page[index][1]
+            index -= page_len
+        raise IndexError(index)
+
     def cursor_id(self) -> str | None:
-        entries = tuple(item for page in self._entries for item in page)
-        if self._index is None or self._index >= len(entries):
+        index = self._index
+        if index is None:
             return self._pending_cursor_id
-        return entries[self._index][0]
+        for page in self._entries:
+            page_len = len(page)
+            if index < page_len:
+                return page[index][0]
+            index -= page_len
+        return self._pending_cursor_id
 
     def restore_cursor(self, prompt_id: str | None) -> None:
         self._pending_cursor_id = prompt_id
         if prompt_id is None:
             self._index = None
             return
-        entries = tuple(item for page in self._entries for item in page)
-        self._index = next(
-            (index for index, item in enumerate(entries) if item[0] == prompt_id),
-            None,
-        )
-        if self._index is not None:
-            self._pending_cursor_id = None
+        offset = 0
+        for page in self._entries:
+            for item in page:
+                if item[0] == prompt_id:
+                    self._index = offset
+                    self._pending_cursor_id = None
+                    return
+                offset += 1
+        self._index = None
 
     def draft_document(self, displayed: Document) -> Document:
         return self._draft or displayed
@@ -215,25 +233,26 @@ class SessionPromptHistory:
 
     def older(self, session_path: Path, draft: Document) -> Document | None:
         self.bind(session_path)
-        entries = self.snapshot(session_path)
-        if not entries:
+        total = self._total_entries()
+        if not total:
             return None
         if self._index is None:
             self._draft = draft
-            self._index = len(entries) - 1
+            self._index = total - 1
         elif self._index > 0:
             self._index -= 1
         elif self._older is not None:
             return None
-        return Document(entries[self._index], cursor_position=len(entries[self._index]))
+        value = self._entry_text_at(self._index)
+        return Document(value, cursor_position=len(value))
 
     def newer(self, session_path: Path) -> Document | None:
         if self._session != session_path or self._index is None:
             return None
-        entries = self.snapshot(session_path)
-        if self._index < len(entries) - 1:
+        total = self._total_entries()
+        if self._index < total - 1:
             self._index += 1
-            value = entries[self._index]
+            value = self._entry_text_at(self._index)
             return Document(value, cursor_position=len(value))
         if self._newer is not None:
             return None
@@ -293,6 +312,17 @@ class SessionPromptHistory:
         retained_values: set[str] = set()
         newest_ordinal = 0
         published = False
+
+        def score_page(
+            candidates: list[tuple[int, str]],
+        ) -> list[tuple[int, int, str]]:
+            scored: list[tuple[int, int, str]] = []
+            for ordinal, value in candidates:
+                match = match_query(parsed, value)
+                if match is not None:
+                    scored.append((match.score, -ordinal, value))
+            return scored
+
         async for rows in source.prompt_pages():
             if generation != self._generation:
                 return
@@ -311,17 +341,7 @@ class SessionPromptHistory:
                     pending.append((ordinal, value))
                     pending_values.add(value)
 
-            def score_page(
-                candidates: tuple[tuple[int, str], ...],
-            ) -> list[tuple[int, int, str]]:
-                scored: list[tuple[int, int, str]] = []
-                for ordinal, value in candidates:
-                    match = match_query(parsed, value)
-                    if match is not None:
-                        scored.append((match.score, -ordinal, value))
-                return scored
-
-            candidates = await asyncio.to_thread(score_page, tuple(pending))
+            candidates = await asyncio.to_thread(score_page, pending)
             if generation != self._generation:
                 return
             for candidate in candidates:

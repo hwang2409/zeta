@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from bisect import bisect_right
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from operator import itemgetter
 from typing import Any
 
 from ...protocol.types import ToolCall
@@ -13,6 +15,10 @@ from ._history_index import HistoryIndex, IndexedPendingApprovalPage
 
 _PREPARED_APPROVAL_EXECUTION = object()
 _COMPLETED_APPROVAL_EXECUTION = object()
+_APPROVAL_HISTORY_TYPES = frozenset({"approval_history"})
+_APPROVAL_HISTORY_EVENTS = frozenset({"approval_request", "approval_end"})
+_APPROVAL_HISTORY_DECISIONS = frozenset({"allow", "deny", "abort"})
+_ROW_SEQ = itemgetter(0)
 
 
 @dataclass(slots=True)
@@ -33,12 +39,8 @@ class _ApprovalNowSnapshot:
 
 
 def validate_approval_history_data(data: Mapping[str, Any]) -> None:
-    # imported lazily to avoid a cycle through the store facade.
-    from ._approval_display import validated_approval_display
-    from ._incremental_validation import APPROVAL_RESOLUTION_REASONS
-
     event = data.get("event")
-    if event not in {"approval_request", "approval_end"}:
+    if event not in _APPROVAL_HISTORY_EVENTS:
         raise ValueError("invalid approval history event")
     request_id = data.get("request_id")
     if type(request_id) is not str or not request_id:
@@ -54,21 +56,27 @@ def validate_approval_history_data(data: Mapping[str, Any]) -> None:
         if type(child_id) is not str or not child_id:
             raise ValueError("approval history request must identify its child")
         if "approval_display" in data:
+            # imported lazily to avoid a cycle through the store facade.
+            from ._approval_display import validated_approval_display
+
             validated_approval_display(data["approval_display"])
         return
     end_data = data.get("data")
     if type(end_data) is not dict:
         raise ValueError("approval history end data must be an object")
     decision = end_data.get("decision")
-    if decision not in {"allow", "deny", "abort"}:
+    if decision not in _APPROVAL_HISTORY_DECISIONS:
         raise ValueError("invalid approval history decision")
     reason = end_data.get("reason")
-    if reason is not None and (
-        type(reason) is not str
-        or decision != "abort"
-        or reason not in APPROVAL_RESOLUTION_REASONS
-    ):
-        raise ValueError("invalid approval history reason")
+    if reason is not None:
+        from ._incremental_validation import APPROVAL_RESOLUTION_REASONS
+
+        if (
+            type(reason) is not str
+            or decision != "abort"
+            or reason not in APPROVAL_RESOLUTION_REASONS
+        ):
+            raise ValueError("invalid approval history reason")
     if data.get("reason") != reason and ("reason" in data or reason is not None):
         raise ValueError("approval history reason must match end data")
 
@@ -144,9 +152,11 @@ class ApprovalHistoryStoreMixin:
     def _resident_pending_approval_page(
         self, after_seq: int, limit: int
     ) -> IndexedPendingApprovalPage:
-        pending = [
-            row for row in self._approval_now_snapshot().pending if row[0] > after_seq
-        ]
+        all_pending = self._approval_now_snapshot().pending
+        start = bisect_right(all_pending, after_seq, key=_ROW_SEQ) if after_seq > 0 else 0
+        total = len(all_pending)
+        if start >= total:
+            return IndexedPendingApprovalPage((), None)
         # Requests of one message share a seq; the cursor is that seq with a
         # strict ``>``. Ending a page inside a message would skip its remaining
         # requests forever, so a page stops only at a message boundary (and
@@ -155,14 +165,16 @@ class ApprovalHistoryStoreMixin:
         # counts message seqs; both end only at a message boundary, so callers
         # must loop until ``next_seq is None`` and must not assume one ``limit``
         # returns every pending request.
-        page: list[tuple[int, str, Mapping[str, object]]] = []
-        for row in pending:
-            if len(page) >= limit and row[0] != page[-1][0]:
-                break
-            page.append(row)
+        end = min(start + max(limit, 1), total)
+        last_seq = all_pending[end - 1][0]
+        while end < total and all_pending[end][0] == last_seq:
+            end += 1
         return IndexedPendingApprovalPage(
-            tuple((request_id, tool_call) for _seq, request_id, tool_call in page),
-            page[-1][0] if len(page) < len(pending) else None,
+            tuple(
+                (request_id, tool_call)
+                for _seq, request_id, tool_call in all_pending[start:end]
+            ),
+            last_seq if end < total else None,
         )
 
     # One resident projection of the active branch, memoized by the active-leaf
@@ -199,12 +211,15 @@ class ApprovalHistoryStoreMixin:
                 resolutions[request_id] = dict(entry.data)
                 if request_id in states:
                     states[request_id] = (states[request_id][0], entry.data["decision"])
-        pending = tuple(
-            sorted(
-                (row for row in requested if row[1] not in resolved),
-                key=lambda row: row[0],
+        if requested:
+            pending = tuple(
+                sorted(
+                    (row for row in requested if row[1] not in resolved),
+                    key=_ROW_SEQ,
+                )
             )
-        )
+        else:
+            pending = ()
         return _ApprovalNowSnapshot(states, resolutions, pending)
 
     # The owner loop reads the request it just published (ApprovalPolicy and the
@@ -303,7 +318,7 @@ class ApprovalHistoryStoreMixin:
         """
         requests: dict[str, dict[str, Any]] = {}
         ended: set[str] = set()
-        for entry in self.relation_payloads({"approval_history"}):
+        for entry in self.relation_payloads(_APPROVAL_HISTORY_TYPES):
             data = entry.data
             event = data.get("event")
             if event == "approval_request":
@@ -327,7 +342,7 @@ class ApprovalHistoryStoreMixin:
         a repeated restart never writes a duplicate end."""
         wire_id = payload["request_id"]
         with self._append_lock():
-            for entry in self.relation_payloads({"approval_history"}):
+            for entry in self.relation_payloads(_APPROVAL_HISTORY_TYPES):
                 if (
                     entry.data.get("event") == "approval_end"
                     and entry.data.get("request_id") == wire_id

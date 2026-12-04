@@ -15,6 +15,7 @@ from ..session_files import open_session_file, session_directory
 # On Henry's 307 real sessions the first user message ends within 23.5 KB and 7 rows.
 MAX_PREFIX_BYTES = 256 * 1024
 MAX_PREFIX_ROWS = 64
+_USER_TEXT_BLOCK_TYPES = frozenset({"text", "thinking"})
 
 
 def first_user_message(sessions_dir: Path, session_id: str) -> str:
@@ -61,6 +62,6 @@ def _user_text(value: dict[str, Any]) -> str | None:
         block["text"]
         for block in content
         if isinstance(block, dict)
-        and block.get("type") in {"text", "thinking"}
+        and block.get("type") in _USER_TEXT_BLOCK_TYPES
         and isinstance(block.get("text"), str)
     )

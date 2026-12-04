@@ -560,7 +560,7 @@ class AgentTranscriptControl(UIControl):
                     await prepared_source.close()
                     raise
             if generation != self._activation_generation:
-                if prepared_source not in {None, self._root_source}:
+                if prepared_source is not None and prepared_source is not self._root_source:
                     await prepared_source.close()
                 return
 
@@ -570,7 +570,7 @@ class AgentTranscriptControl(UIControl):
                     prepared_source, state.anchor if state is not None else None
                 )
             if generation != self._activation_generation:
-                if prepared_source not in {None, self._root_source}:
+                if prepared_source is not None and prepared_source is not self._root_source:
                     await prepared_source.close()
                 return
             endpoint = (
@@ -590,7 +590,7 @@ class AgentTranscriptControl(UIControl):
                 else True
             )
             if not committed:
-                if prepared_source not in {None, self._root_source}:
+                if prepared_source is not None and prepared_source is not self._root_source:
                     await prepared_source.close()
                 return
 
@@ -651,7 +651,7 @@ class AgentTranscriptControl(UIControl):
         except asyncio.CancelledError:
             if committed and self._rollback_path is not None:
                 self._rollback_path(generation)
-            if prepared_source not in {None, self._root_source, self._source}:
+            if prepared_source is not None and prepared_source is not self._root_source and prepared_source is not self._source:
                 await prepared_source.close()
             raise
         except Exception as exc:
@@ -661,12 +661,12 @@ class AgentTranscriptControl(UIControl):
             if not isinstance(exc, (ConversationIntegrityError, OSError, SessionError, ValueError)):
                 if self._rollback_path is not None:
                     self._rollback_path(generation)
-                if prepared_source not in {None, self._root_source, self._source}:
+                if prepared_source is not None and prepared_source is not self._root_source and prepared_source is not self._source:
                     await prepared_source.close()
                 raise
             if self._rollback_path is not None:
                 self._rollback_path(generation)
-            if prepared_source not in {None, self._root_source, self._source}:
+            if prepared_source is not None and prepared_source is not self._root_source and prepared_source is not self._source:
                 await prepared_source.close()
             if self._invalidate is not None:
                 self._invalidate()
@@ -706,28 +706,29 @@ class AgentTranscriptControl(UIControl):
         self._live_text = ""
         self._live_unit = None
         provider = self._source.replay_provider if self._source is not None else None
-        for page in pages:
+        if pages:
             from .checkpoints import render_replayed_message
 
-            for unit in page.units:
-                entry = unit.value
-                if getattr(entry, "type", None) != "message" or entry.message is None:
-                    continue
-                self.transcript.begin_history_entry(unit.entry_id)
-                try:
-                    render_replayed_message(
-                        entry.message,
-                        presenter=self.presenter,
-                        print_user=self._print_user,
-                        print_unit=self.presenter.print_unit,
-                        tool_calls=self._tool_calls,
-                        include_thoughts=True,
-                        replay_tool_results=True,
-                        replay_tool_starts=True,
-                        provider=provider,
-                    )
-                finally:
-                    self.transcript.end_history_entry()
+            for page in pages:
+                for unit in page.units:
+                    entry = unit.value
+                    if getattr(entry, "type", None) != "message" or entry.message is None:
+                        continue
+                    self.transcript.begin_history_entry(unit.entry_id)
+                    try:
+                        render_replayed_message(
+                            entry.message,
+                            presenter=self.presenter,
+                            print_user=self._print_user,
+                            print_unit=self.presenter.print_unit,
+                            tool_calls=self._tool_calls,
+                            include_thoughts=True,
+                            replay_tool_results=True,
+                            replay_tool_starts=True,
+                            provider=provider,
+                        )
+                    finally:
+                        self.transcript.end_history_entry()
         self.render_live_text()
         if not follow_tail and anchor is not None:
             self.transcript.restore_durable_scroll_anchor(anchor)

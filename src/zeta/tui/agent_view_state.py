@@ -94,6 +94,7 @@ MAX_AGENT_LINE_CHARS = 2_000
 MAX_AGENT_SCAN_BYTES = MAX_AGENT_VIEW_LINES * (MAX_AGENT_LINE_CHARS + 256)
 _TRUNCATION_MARKER = "[older lines omitted]"
 _TERMINAL_AGENT_STATES = frozenset({"completed", "failed", "canceled"})
+_TEXT_BLOCK_TYPES = frozenset({"text", "thinking"})
 def agent_navigation_style_rules() -> dict[str, str]:
     """Return the prompt-toolkit style rules for the subagent navigator."""
 
@@ -143,29 +144,38 @@ def _text_lines(text: str, tail: int | None = None) -> Iterator[str]:
     if tail is not None:
         yield from text.splitlines()[-tail:]
         return
-    start = 0
-    # Each search runs again only once start passes its hit: one pass, not a
-    # scan to the end of the text for every line.
-    newline = text.find("\n")
-    carriage = text.find("\r")
-    while start < len(text):
-        if 0 <= newline < start:
-            newline = text.find("\n", start)
-        if 0 <= carriage < start:
-            carriage = text.find("\r", start)
-        ends = [index for index in (newline, carriage) if index >= 0]
-        end = min(ends) if ends else -1
-        if end < 0:
-            yield text[start:]
-            return
-        yield text[start:end]
-        start = end + 1
-        if text[end] == "\r" and start < len(text) and text[start] == "\n":
-            start += 1
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    if text.endswith("\n"):
+        lines.pop()
+    yield from lines
+
+
+def _text_line_count(text: str) -> int:
+    if not text:
+        return 1
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text.count("\n") + (0 if text.endswith("\n") else 1)
 
 
 def _bounded_text(text: str) -> str:
-    return "\n".join(short_agent_value(line) for line in _text_lines(text))
+    if not text:
+        return ""
+    if "\r" not in text and len(text) <= MAX_AGENT_LINE_CHARS:
+        return text.removesuffix("\n")
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    if text.endswith("\n"):
+        lines.pop()
+    limit = MAX_AGENT_LINE_CHARS
+    trunc = limit - 3
+    return "\n".join(
+        line if len(line) <= limit else line[:trunc] + "..."
+        for line in lines
+    )
 
 
 def _bounded_message(message: dict[str, Any]) -> dict[str, Any]:
@@ -180,7 +190,7 @@ def _bounded_message(message: dict[str, Any]) -> dict[str, Any]:
                 continue
             bounded_block = dict(block)
             if (
-                block.get("type") in {"text", "thinking"}
+                block.get("type") in _TEXT_BLOCK_TYPES
                 and isinstance(block.get("text"), str)
             ):
                 bounded_block["text"] = _bounded_text(block["text"])
@@ -241,14 +251,44 @@ def _message_lines(
                 yield f"tool result: {short_agent_value(line)}"
 
 
+def _rendered_line_count(
+    message: dict[str, Any], *, include_thinking_headers: bool
+) -> int:
+    count = 0
+    content = message.get("content")
+    if isinstance(content, list):
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            block_type = block.get("type")
+            if block_type == "text":
+                text = block.get("text")
+                if isinstance(text, str):
+                    count += _text_line_count(text)
+            elif block_type == "thinking":
+                if include_thinking_headers:
+                    count += 1
+                text = block.get("text")
+                if isinstance(text, str):
+                    count += _text_line_count(text)
+            elif block_type == "redacted_thinking":
+                count += 1
+            elif block_type == "tool_use":
+                call = block.get("tool_call")
+                if isinstance(call, dict) and isinstance(call.get("arguments", {}), dict):
+                    count += 1
+    result = message.get("tool_result")
+    if isinstance(result, dict):
+        result_content = result.get("content")
+        if isinstance(result_content, str):
+            count += _text_line_count(result_content)
+    return count
+
+
 def _message_line_count(message: dict[str, Any]) -> int:
     """Count persisted rows without synthetic thought headers."""
 
-    count = sum(1 for _ in _message_lines(message))
-    content = message.get("content")
-    if isinstance(content, list):
-        count -= sum(block.get("type") == "thinking" for block in content if isinstance(block, dict))
-    return count
+    return _rendered_line_count(message, include_thinking_headers=False)
 
 
 def _read_partial_row_tail(handle: Any, limit: int) -> bytes:
@@ -295,13 +335,13 @@ def _tail_message(message: dict[str, Any], limit: int) -> dict[str, Any]:
 
     if limit <= 0:
         return {**message, "content": []}
-    rendered_lines = list(_message_lines(message))
-    if len(rendered_lines) <= limit:
+    total_lines = _rendered_line_count(message, include_thinking_headers=True)
+    if total_lines <= limit:
         return message
 
     result = dict(message)
     content = message.get("content")
-    skipped = len(rendered_lines) - limit
+    skipped = total_lines - limit
     if isinstance(content, list):
         retained_content: list[dict[str, Any]] = []
         seen = 0
@@ -309,7 +349,7 @@ def _tail_message(message: dict[str, Any], limit: int) -> dict[str, Any]:
             if not isinstance(block, dict):
                 continue
             block_type = block.get("type")
-            if block_type in {"text", "thinking"} and isinstance(
+            if block_type in _TEXT_BLOCK_TYPES and isinstance(
                 block.get("text"), str
             ):
                 lines = list(_text_lines(block["text"]))
@@ -476,6 +516,7 @@ def _read_bounded_messages(
                     append_message(message)
                     content = message.get("content")
                     if isinstance(content, list):
+                        seen_call_ids: set[str] = set()
                         for block in content:
                             if not isinstance(block, dict):
                                 continue
@@ -485,9 +526,13 @@ def _read_bounded_messages(
                                 and isinstance(call, dict)
                                 and isinstance(call.get("id"), str)
                             ):
-                                tool_calls[call["id"]] = _tool_call_only(
-                                    message, call["id"]
-                                ) or message
+                                call_id = call["id"]
+                                if call_id not in seen_call_ids:
+                                    seen_call_ids.add(call_id)
+                                    tool_calls[call_id] = {
+                                        "role": "assistant",
+                                        "content": [block],
+                                    }
     except (OSError, SessionError):
         return BoundedAgentMessages((), None)
     marker: str | None = None

@@ -100,19 +100,20 @@ class ContextMarkerMixin:
         pinned: Message,
         source_entries: Sequence[ConversationEntry],
     ) -> int | None:
-        matches = [
-            source.seq
-            for source in source_entries
-            if entry.data["source_seq_start"]
-            <= source.seq
-            <= entry.data["source_seq_end"]
-            and source.type == "message"
-            and without_client_delivery_marker(
-                Message.from_dict(source.data["message"])
-            )
-            == without_client_delivery_marker(pinned)
-        ]
-        return matches[-1] if matches else None
+        start = entry.data["source_seq_start"]
+        end = entry.data["source_seq_end"]
+        normalized_pinned = without_client_delivery_marker(pinned)
+        for source in reversed(source_entries):
+            if (
+                start <= source.seq <= end
+                and source.type == "message"
+                and without_client_delivery_marker(
+                    Message.from_dict(source.data["message"])
+                )
+                == normalized_pinned
+            ):
+                return source.seq
+        return None
 
     @staticmethod
     def _eviction_view_messages(
@@ -123,24 +124,35 @@ class ContextMarkerMixin:
     ) -> list[Message]:
         """Project every evicted message once, at its source sequence."""
         pinned_seq = None if pinned is None else pinned.metadata.get("source_seq")
-        if pinned is not None and type(pinned_seq) is int:
-            pinned = Message(
-                pinned.role,
-                list(pinned.content),
-                tool_result=pinned.tool_result,
-                metadata={
+        has_int_pinned_seq = type(pinned_seq) is int
+        normalized_pinned: Message | None = None
+        pinned_meta_without_seq: dict[str, Any] | None = None
+        if pinned is not None:
+            if has_int_pinned_seq:
+                pinned = Message(
+                    pinned.role,
+                    list(pinned.content),
+                    tool_result=pinned.tool_result,
+                    metadata={
+                        key: value
+                        for key, value in pinned.metadata.items()
+                        if key != "source_seq"
+                    },
+                )
+            else:
+                normalized_pinned = without_client_delivery_marker(pinned)
+                pinned_meta_without_seq = {
                     key: value
-                    for key, value in pinned.metadata.items()
+                    for key, value in normalized_pinned.metadata.items()
                     if key != "source_seq"
-                },
-            )
+                }
         messages: list[Message] = []
         pin_index: int | None = None
         for index, item in enumerate(view):
             seq = item["seq"]
             if (
                 pinned is not None
-                and type(pinned_seq) is int
+                and has_int_pinned_seq
                 and seq >= pinned_seq
                 and pin_index is None
             ):
@@ -150,11 +162,9 @@ class ContextMarkerMixin:
                     if index % 4 == 3:
                         cooperative_pause()
                     continue
-            if pinned is not None and type(pinned_seq) is not int:
-                candidate = without_client_delivery_marker(
-                    ContextMarkerMixin._eviction_view_message(item)
-                )
-                normalized_pinned = without_client_delivery_marker(pinned)
+            message = ContextMarkerMixin._eviction_view_message(item)
+            if normalized_pinned is not None:
+                candidate = without_client_delivery_marker(message)
                 if (
                     candidate.role is normalized_pinned.role
                     and candidate.content == normalized_pinned.content
@@ -164,14 +174,9 @@ class ContextMarkerMixin:
                         for key, value in candidate.metadata.items()
                         if key != "source_seq"
                     }
-                    == {
-                        key: value
-                        for key, value in normalized_pinned.metadata.items()
-                        if key != "source_seq"
-                    }
+                    == pinned_meta_without_seq
                 ):
                     continue
-            message = ContextMarkerMixin._eviction_view_message(item)
             messages.append(message)
             if sources is not None:
                 sources[id(message)] = item
@@ -179,15 +184,12 @@ class ContextMarkerMixin:
                 cooperative_pause()
         if pinned is not None and pin_index is None:
             pin_index = len(messages)
-            if type(pinned_seq) is not int:
-                last_user = max(
-                    (
-                        i
-                        for i, message in enumerate(messages)
-                        if message.role is MessageRole.USER
-                    ),
-                    default=-1,
-                )
+            if not has_int_pinned_seq:
+                last_user = -1
+                for i in range(len(messages) - 1, -1, -1):
+                    if messages[i].role is MessageRole.USER:
+                        last_user = i
+                        break
                 pin_index = last_user + 1
             messages.insert(pin_index, pinned)
         if floor:

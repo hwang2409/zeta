@@ -10,31 +10,36 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, TypeAlias
 
+try:
+    import resource as _resource
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    _resource = None  # type: ignore[assignment]
+
 
 STREAM_DIAGNOSTICS_MAX_BYTES = 1024 * 1024
 _TEXT_MAX_BYTES = 300
 Cause: TypeAlias = str | type[BaseException]
 _CAUSE_SENTINELS = frozenset({"clean-eof", "message_stop"})
+_FD_DIRS = ("/proc/self/fd", "/dev/fd")
 
 
 def fd_diagnostics() -> dict[str, int]:
     """Return best-effort FD pressure facts without changing process limits."""
 
     result: dict[str, int] = {}
-    for directory in ("/proc/self/fd", "/dev/fd"):
+    for directory in _FD_DIRS:
         try:
             result["open_fd_count"] = len(os.listdir(directory))
             break
         except Exception:  # noqa: BLE001, S112 - diagnostics must not mask provider
             continue
-    try:
-        import resource
-
-        soft_limit, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
-        if soft_limit != getattr(resource, "RLIM_INFINITY", -1):
-            result["fd_soft_limit"] = soft_limit
-    except Exception:  # noqa: BLE001, S110 - diagnostics must not mask provider
-        pass
+    if _resource is not None:
+        try:
+            soft_limit, _ = _resource.getrlimit(_resource.RLIMIT_NOFILE)
+            if soft_limit != getattr(_resource, "RLIM_INFINITY", -1):
+                result["fd_soft_limit"] = soft_limit
+        except Exception:  # noqa: BLE001, S110 - diagnostics must not mask provider
+            pass
     return result
 
 
@@ -233,18 +238,23 @@ def write_stream_diagnostic(
 
 
 def _encode_record(record: Mapping[str, Any], cap: int) -> bytes:
-    record = dict(record)
-    cause = record.get("cause")
-    if isinstance(cause, str):
-        if cause in _CAUSE_SENTINELS:
-            record["cause"] = cause
+    max_text = min(_TEXT_MAX_BYTES, cap)
+    bounded: dict[str, Any] = {}
+    normalized_cause: str | None = None
+    for key, value in record.items():
+        if key == "cause":
+            if isinstance(value, str):
+                if value in _CAUSE_SENTINELS:
+                    normalized_cause = value
+                    bounded[key] = _truncate(value, max_text)
+            elif isinstance(value, type) and issubclass(value, BaseException):
+                normalized_cause = f"{value.__module__}.{value.__qualname__}"
+                bounded[key] = _truncate(normalized_cause, max_text)
+            continue
+        if type(value) is str or isinstance(value, str):
+            bounded[key] = _truncate(value, max_text)
         else:
-            record.pop("cause", None)
-    elif isinstance(cause, type) and issubclass(cause, BaseException):
-        record["cause"] = f"{cause.__module__}.{cause.__qualname__}"
-    else:
-        record.pop("cause", None)
-    bounded = {key: _bound_value(value, cap) for key, value in record.items()}
+            bounded[key] = value
     encoded = _json_line(bounded)
     while len(encoded) > cap:
         text_fields = [
@@ -252,26 +262,28 @@ def _encode_record(record: Mapping[str, Any], cap: int) -> bytes:
         ]
         if not text_fields:
             break
-        key = max(text_fields, key=lambda item: len(str(bounded[item]).encode()))
-        value = str(bounded[key])
+        key = max(text_fields, key=lambda item: len(bounded[item].encode()))
+        value = bounded[key]
         bounded[key] = _truncate(value, max(0, len(value.encode()) // 2))
         encoded = _json_line(bounded)
     if len(encoded) <= cap:
         return encoded
     fallback = {}
-    if isinstance(record.get("cause"), str):
-        fallback["cause"] = _truncate(record["cause"], max(0, cap // 4))
+    if normalized_cause is not None:
+        fallback["cause"] = _truncate(normalized_cause, max(0, cap // 4))
     encoded = _json_line(fallback)
     return encoded if len(encoded) <= cap else b""
 
 
 def _bound_value(value: Any, cap: int) -> Any:
-    if isinstance(value, str):
+    if type(value) is str or isinstance(value, str):
         return _truncate(value, min(_TEXT_MAX_BYTES, cap))
     return value
 
 
 def _truncate(value: str, max_bytes: int) -> str:
+    if len(value) <= max_bytes and value.isascii():
+        return value
     return value.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
 
 

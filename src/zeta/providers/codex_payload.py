@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from operator import itemgetter
 from typing import Any
 
 from zeta.protocol._fast_json import dumps_str as fast_json_dumps_str
@@ -34,27 +35,55 @@ from .payload_common import (
     provider_messages,
 )
 
+_TOOL_NAME_KEY = itemgetter("name")
+
 
 def _image_input_block(image: ToolImageBlock) -> dict[str, Any] | None:
+    mime_type = image["mimeType"]
+    if mime_type not in SUPPORTED_IMAGE_MEDIA_TYPES:
+        return None
     data = decoded_image_bytes(image)
-    if (
-        data is None
-        or image["mimeType"] not in SUPPORTED_IMAGE_MEDIA_TYPES
-        or not image_signature_matches(image["mimeType"], data)
-    ):
+    if data is None or not image_signature_matches(mime_type, data):
         return None
     return {
         "type": "input_image",
-        "image_url": f"data:{image['mimeType']};base64,{image['data']}",
+        "image_url": f"data:{mime_type};base64,{image['data']}",
     }
 
 
 def _wire_text(blocks: Sequence[ContentBlock], *, output: bool) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
+    append = result.append
+    text_type = "output_text" if output else "input_text"
     for block in blocks:
-        if isinstance(block, TextContent):
-            result.append({"type": "output_text" if output else "input_text", "text": block.text})
-        elif isinstance(block, ImageContent):
+        block_type = type(block)
+        if block_type is TextContent:
+            append({"type": text_type, "text": block.text})
+        elif block_type is ToolUseContent:
+            if output:
+                tool_call = block.tool_call
+                append(
+                    {
+                        "type": "function_call",
+                        "call_id": tool_call.id,
+                        "name": tool_call.name,
+                        "arguments": fast_json_dumps_str(
+                            tool_call.arguments, sort_keys=True
+                        ),
+                    }
+                )
+            else:
+                raise CodexHTTPError("tool calls are not valid user content")
+        elif block_type is ThinkingContent:
+            if output:
+                reasoning: dict[str, Any] = {
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": block.text}],
+                }
+                if block.signature:
+                    reasoning["encrypted_content"] = block.signature
+                append(reasoning)
+        elif block_type is ImageContent:
             if output:
                 raise CodexHTTPError("image content is not valid assistant output")
             image: ToolImageBlock = {
@@ -67,7 +96,29 @@ def _wire_text(blocks: Sequence[ContentBlock], *, output: bool) -> list[dict[str
             if block.size is not None:
                 image["size"] = block.size
             wire = _image_input_block(image)
-            result.append(
+            append(
+                wire
+                or {
+                    "type": "input_text",
+                    "text": image_description(image, detailed=True),
+                }
+            )
+        elif isinstance(block, TextContent):
+            append({"type": text_type, "text": block.text})
+        elif isinstance(block, ImageContent):
+            if output:
+                raise CodexHTTPError("image content is not valid assistant output")
+            image = {
+                "type": "image",
+                "data": block.data,
+                "mimeType": block.mime_type,
+            }
+            if block.path is not None:
+                image["path"] = block.path
+            if block.size is not None:
+                image["size"] = block.size
+            wire = _image_input_block(image)
+            append(
                 wire
                 or {
                     "type": "input_text",
@@ -76,22 +127,23 @@ def _wire_text(blocks: Sequence[ContentBlock], *, output: bool) -> list[dict[str
             )
         elif isinstance(block, ThinkingContent):
             if output:
-                reasoning: dict[str, Any] = {
+                reasoning = {
                     "type": "reasoning",
                     "summary": [{"type": "summary_text", "text": block.text}],
                 }
                 if block.signature:
                     reasoning["encrypted_content"] = block.signature
-                result.append(reasoning)
+                append(reasoning)
         elif isinstance(block, ToolUseContent):
             if output:
-                result.append(
+                tool_call = block.tool_call
+                append(
                     {
                         "type": "function_call",
-                        "call_id": block.tool_call.id,
-                        "name": block.tool_call.name,
+                        "call_id": tool_call.id,
+                        "name": tool_call.name,
                         "arguments": fast_json_dumps_str(
-                            block.tool_call.arguments, sort_keys=True
+                            tool_call.arguments, sort_keys=True
                         ),
                     }
                 )
@@ -103,6 +155,19 @@ def _wire_text(blocks: Sequence[ContentBlock], *, output: bool) -> list[dict[str
 
 
 def _copy_json_value(value: Any) -> Any:
+    value_type = type(value)
+    if value_type is dict:
+        return {k: _copy_json_value(v) for k, v in value.items()}
+    if value_type is list:
+        return [_copy_json_value(item) for item in value]
+    if (
+        value_type is str
+        or value_type is int
+        or value_type is bool
+        or value is None
+        or value_type is float
+    ):
+        return value
     if isinstance(value, Mapping):
         return {k: _copy_json_value(v) for k, v in value.items()}
     if isinstance(value, list):
@@ -112,11 +177,12 @@ def _copy_json_value(value: Any) -> Any:
 
 def _normalize_assistant_item(item: Mapping[str, Any]) -> dict[str, Any]:
     normalized = dict(item)
-    if item.get("role") != "assistant" or not isinstance(item.get("content"), list):
+    raw_content = item.get("content")
+    if item.get("role") != "assistant" or not isinstance(raw_content, list):
         return normalized
     content = []
-    for part in item["content"]:
-        if not isinstance(part, Mapping):
+    for part in raw_content:
+        if type(part) is not dict and not isinstance(part, Mapping):
             content.append(part)
             continue
         normalized_part = dict(part)
@@ -204,7 +270,8 @@ def build_responses_payload(
             if output and "codex_output_items" in message.metadata:
                 replayed = message.metadata["codex_output_items"]
                 if type(replayed) is not list or any(
-                    not isinstance(item, Mapping) for item in replayed
+                    type(item) is not dict and not isinstance(item, Mapping)
+                    for item in replayed
                 ):
                     raise CodexHTTPError("Codex replay output items are invalid")
                 input_items.extend(_normalize_assistant_item(item) for item in replayed)
@@ -241,7 +308,7 @@ def build_responses_payload(
             parameters = schema["input_schema"]
         else:
             parameters = {"type": "object", "properties": {}}
-        if not isinstance(parameters, Mapping):
+        if type(parameters) is not dict and not isinstance(parameters, Mapping):
             raise CodexHTTPError("tool schema parameters must be an object")
         tool: dict[str, Any] = {
             "type": "function",
@@ -317,7 +384,7 @@ def _cache_affinity_json(
     static = {key: value for key, value in payload.items() if key != "input"}
     tools = static.get("tools")
     if isinstance(tools, list):
-        static["tools"] = sorted(tools, key=lambda tool: tool["name"])
+        static["tools"] = sorted(tools, key=_TOOL_NAME_KEY)
     affinity = _cache_affinity_prefix(static, messages, model)
     return fast_json_dumps_str(affinity, sort_keys=True)
 

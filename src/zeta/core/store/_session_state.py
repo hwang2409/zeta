@@ -26,6 +26,18 @@ from ..todo import TodoItem, parse_todo_items
 
 Marker = dict[str, Any]
 
+_SCALAR_TYPES = (str, int, float, bool, type(None))
+
+
+def _clone_json_value(value: Any) -> Any:
+    if type(value) in _SCALAR_TYPES:
+        return value
+    if type(value) is dict:
+        return {k: _clone_json_value(v) for k, v in value.items()}
+    if type(value) is list:
+        return [_clone_json_value(item) for item in value]
+    return copy.deepcopy(value)
+
 
 def _join(live: Marker, stored: Marker) -> Marker:
     """Merge one key that both sides hold."""
@@ -68,14 +80,14 @@ class ChildMarkers:
     def get(self, key: str) -> Marker | None:
         """Return a detached copy of one marker."""
         marker = self._agent_children.get(key)
-        return None if marker is None else copy.deepcopy(marker)
+        return None if marker is None else _clone_json_value(marker)
 
     def __contains__(self, key: object) -> bool:
         return key in self._agent_children
 
     def snapshot(self) -> dict[str, Marker]:
         """Return a detached copy of every marker."""
-        return copy.deepcopy(self._agent_children)
+        return {k: _clone_json_value(v) for k, v in self._agent_children.items()}
 
     def baseline(self) -> dict[str, Marker]:
         """Return the shallow map that ``install`` compares against, and start noting deletes."""
@@ -128,7 +140,7 @@ class ChildMarkers:
         markers = {
             key: self._agent_children[key]
             for key in dirty
-            if key in self._agent_children and key not in deleted
+            if key in self._agent_children
         }
         return dirty, markers, deleted
 
@@ -148,17 +160,19 @@ class ChildMarkers:
         """Reload from the file: its keys exist; a memory-only value above it stays dirty."""
         current = self._agent_children
         merged: dict[str, Marker] = {}
-        changed = [key for key in current if key not in stored]
+        journal = self._journal
+        if journal is not None:
+            for key in current:
+                if key not in stored:
+                    journal.add(key)
         for key, loaded in stored.items():
             live = current.get(key)
             marker = loaded if live is None else _join(live, loaded)
             if marker is not loaded:
                 self._dirty_agent_children.add(key)
-            if marker is not live:
-                changed.append(key)
+            if journal is not None and marker is not live:
+                journal.add(key)
             merged[key] = marker
-        if self._journal is not None:
-            self._journal.update(changed)
         self._agent_children = merged
 
     def take_changes(self) -> dict[str, Marker | None]:
