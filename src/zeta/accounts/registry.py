@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, cast
 
+from zeta.protocol._fast_json import loads as fast_json_loads
+
 from ..core.session_files import SessionFileReplaced, child_directory
 from ..oauth import raise_if_out_of_files
 from ..storage_format import (
@@ -144,7 +146,7 @@ def _read_publication_pending(directory_fd: int) -> dict[str, str] | None:
     if raw is None:
         return None
     try:
-        value = json.loads(raw)
+        value = fast_json_loads(raw)
         if isinstance(value, Mapping):
             reject_unknown_keys(value, "account_publication_marker")
         if (
@@ -313,7 +315,7 @@ class _AccountRegistry:
                         raise
             if raw is None:
                 return _Registry.MISSING, empty
-            value = json.loads(raw)
+            value = fast_json_loads(raw)
             if (
                 not isinstance(value, Mapping)
                 or require_closed_variant(

@@ -16,7 +16,6 @@ from collections.abc import (
     Callable,
     Iterator,
     Mapping,
-    Sequence,
 )
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Self
@@ -202,11 +201,15 @@ def _usage_tokens(usage: object) -> _Usage | None:
 
     if not isinstance(usage, Mapping):
         return None
-    counts = [
-        value if type(value := usage.get(key)) is int and value >= 0 else None
-        for key in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")
-    ]
-    return sum(count or 0 for count in counts[:3]), counts[3] or 0, counts[1], counts[2]
+    inp = usage.get("input_tokens")
+    inp = inp if type(inp) is int and inp >= 0 else None
+    cread = usage.get("cache_read_input_tokens")
+    cread = cread if type(cread) is int and cread >= 0 else None
+    cwrite = usage.get("cache_creation_input_tokens")
+    cwrite = cwrite if type(cwrite) is int and cwrite >= 0 else None
+    out = usage.get("output_tokens")
+    out = out if type(out) is int and out >= 0 else None
+    return (inp or 0) + (cread or 0) + (cwrite or 0), out or 0, cread, cwrite
 
 
 def _add_usage(left: _Usage, right: _Usage) -> _Usage:
@@ -216,22 +219,24 @@ def _add_usage(left: _Usage, right: _Usage) -> _Usage:
     return left[0] + right[0], left[1] + right[1], cache(left[2], right[2]), cache(left[3], right[3])
 
 
+def _block_carries_output(block: ContentBlock | None) -> bool:
+    if isinstance(block, (TextContent, ThinkingContent)):
+        return bool(block.text)
+    if isinstance(block, RedactedThinkingContent):
+        return bool(block.data)
+    return isinstance(block, ToolUseContent)
+
+
 def _carries_model_output(event: StreamEvent) -> bool:
-    blocks: Sequence[ContentBlock | None]
     if event.type is StreamEventType.MESSAGE_UPDATE:
         if event.delta or event.tool_call is not None:
             return True
-        blocks = (event.content,)
-    elif event.type is StreamEventType.MESSAGE_END and event.message is not None:
-        blocks = event.message.content
-    else:
-        return False
-    return any(
-        (isinstance(block, (TextContent, ThinkingContent)) and block.text)
-        or (isinstance(block, RedactedThinkingContent) and block.data)
-        or isinstance(block, ToolUseContent)
-        for block in blocks
-    )
+        return _block_carries_output(event.content)
+    if event.type is StreamEventType.MESSAGE_END and event.message is not None:
+        for block in event.message.content:
+            if _block_carries_output(block):
+                return True
+    return False
 
 
 class InferenceObservation:

@@ -42,8 +42,22 @@ def _lock_file(home: Path, name: str) -> int:
     return fd
 
 
+_PLANNER_ACTIVE_LOCK = domain_lock_name(RETENTION_HOME_ID, "planner-active")
+_USER_OPEN_REQUEST_LOCK = domain_lock_name(RETENTION_HOME_ID, "user-open-request")
+_PLANNER_PROBE_LOCK = domain_lock_name(RETENTION_HOME_ID, "planner-probe")
+_DOMAIN_LOCK_NAMES = {
+    "planner-active": _PLANNER_ACTIVE_LOCK,
+    "user-open-request": _USER_OPEN_REQUEST_LOCK,
+    "planner-probe": _PLANNER_PROBE_LOCK,
+}
+
+
+def _lock_name(domain: str) -> str:
+    return _DOMAIN_LOCK_NAMES.get(domain) or domain_lock_name(RETENTION_HOME_ID, domain)
+
+
 def _fd(home: Path, domain: str) -> int:
-    return _lock_file(home, domain_lock_name(RETENTION_HOME_ID, domain))
+    return _lock_file(home, _lock_name(domain))
 
 
 def ensure_handshake_files(home: Path) -> None:
@@ -54,7 +68,7 @@ def ensure_handshake_files(home: Path) -> None:
 
 
 def _existing_handshake_file(home: Path, domain: str) -> int:
-    path = Path(home) / ".domain-locks" / domain_lock_name(RETENTION_HOME_ID, domain)
+    path = os.path.join(os.fspath(home), ".domain-locks", _lock_name(domain))
     fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -75,7 +89,8 @@ def planner_active(home: Path) -> Iterator[None]:
 
 
 def planner_request_pending(home: Path) -> bool:
-    path = Path(home) / ".domain-locks" / domain_lock_name(RETENTION_HOME_ID, "user-open-request")
+    home_str = os.fspath(home)
+    path = os.path.join(home_str, ".domain-locks", _USER_OPEN_REQUEST_LOCK)
     try:
         fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
@@ -83,7 +98,15 @@ def planner_request_pending(home: Path) -> bool:
     try:
         require_off_loop_lock("retention probe")
         # probers queue here, so one prober's brief LOCK_EX never reads as a user open to another
-        probe_fd = _fd(Path(home), "planner-probe")
+        probe_path = os.path.join(home_str, ".domain-locks", _PLANNER_PROBE_LOCK)
+        try:
+            probe_fd = os.open(probe_path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+            info = os.fstat(probe_fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                os.close(probe_fd)
+                raise OSError("retention lock must be a regular, unshared file")
+        except FileNotFoundError:
+            probe_fd = _lock_file(Path(home), _PLANNER_PROBE_LOCK)
         try:
             fcntl.flock(probe_fd, fcntl.LOCK_EX)
             try:

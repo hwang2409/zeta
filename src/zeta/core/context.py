@@ -81,17 +81,18 @@ def _with_interrupted_results(
     A call whose durable approval request never got ``allow`` did not run; any
     other call with no result may have run.
     """
-    allowed = {
-        entry.data.get("request_id")
-        for entry in entries
-        if entry.type == "approval_resolution" and entry.data.get("decision") == "allow"
-    }
-    requested = {
-        request["request_id"]
-        for entry in entries
-        if entry.type == "message"
-        for request in entry.data.get("approval_requests", ())
-    }
+    allowed: set[Any] = set()
+    requested: set[Any] = set()
+    for entry in entries:
+        entry_type = entry.type
+        if entry_type == "approval_resolution":
+            if entry.data.get("decision") == "allow":
+                allowed.add(entry.data.get("request_id"))
+        elif entry_type == "message":
+            reqs = entry.data.get("approval_requests")
+            if reqs:
+                for request in reqs:
+                    requested.add(request["request_id"])
     nested = nested_approval_anchors(entries)
     if nested:
         anchors = set(nested.values())
@@ -186,6 +187,7 @@ class ContextAssembler(ContextMarkerMixin):
         self.last_context: AssembledContext | None = None
         self.last_usage: dict[str, Any] = {}
         self._token_counts = MessageTokenCounts()
+        self._decoded_messages: dict[tuple[str, int], tuple[Message, Message]] = {}
         self._request_budget = ContextRequestBudget(
             self.store.context_calibration_records(),
             provider_limit=self.token_budget,
@@ -1103,8 +1105,11 @@ class ContextAssembler(ContextMarkerMixin):
         latest_user: int | None,
     ) -> int:
         minimum = self._minimum_tail_boundary(items)
+        call_indexes = self._tool_call_indexes(items)
         for candidate in range(boundary + 1, minimum + 1):
-            if not self._is_valid_tail_boundary(items, candidate):
+            if not self._is_valid_tail_boundary(
+                items, candidate, call_indexes=call_indexes
+            ):
                 continue
             messages = self._committed_messages(
                 items, candidate, system_messages, latest_user
@@ -1126,12 +1131,23 @@ class ContextAssembler(ContextMarkerMixin):
         return last if call_index is None else call_index
 
     @staticmethod
-    def _is_valid_tail_boundary(items: Sequence[_ContextItem], boundary: int) -> bool:
+    def _tool_call_indexes(items: Sequence[_ContextItem]) -> dict[str, int]:
         call_indexes: dict[str, int] = {}
         for index, item in enumerate(items):
             for block in item.message.content:
                 if isinstance(block, ToolUseContent):
                     call_indexes[block.tool_call.id] = index
+        return call_indexes
+
+    @staticmethod
+    def _is_valid_tail_boundary(
+        items: Sequence[_ContextItem],
+        boundary: int,
+        *,
+        call_indexes: dict[str, int] | None = None,
+    ) -> bool:
+        if call_indexes is None:
+            call_indexes = ContextAssembler._tool_call_indexes(items)
         return all(
             item.message.tool_result is None
             or call_indexes.get(item.message.tool_result.tool_call_id, -1) >= boundary
@@ -1273,38 +1289,54 @@ class ContextAssembler(ContextMarkerMixin):
         active_source_seqs: set[int] | None = None,
     ) -> list[_ContextItem]:
         all_markers = [entry for entry in entries if entry.type == "compaction"]
-        superseded_ids: set[str] = set()
-        for marker in all_markers:
-            superseded_ids.update(marker.data.get("replaces", []))
-        markers = [entry for entry in all_markers if entry.id not in superseded_ids]
-        active_source_seqs = active_source_seqs or {
-            entry.seq for entry in entries if entry.type in {"message", "compaction"}
-        }
-        valid_markers = [
-            entry
-            for entry in markers
-            if entry.data.get("kind") != EVICTION_KIND
-            or valid_eviction_view(entry, active_source_seqs)
-        ]
-        compacted_ranges = [
-            (entry.data["source_seq_start"], entry.data["source_seq_end"])
-            for entry in valid_markers
-        ]
-        pending_markers = sorted(
-            valid_markers, key=lambda marker: marker.data["source_seq_start"]
+        if all_markers:
+            superseded_ids: set[str] = set()
+            for marker in all_markers:
+                superseded_ids.update(marker.data.get("replaces", []))
+            markers = [entry for entry in all_markers if entry.id not in superseded_ids]
+            active_source_seqs = active_source_seqs or {
+                entry.seq for entry in entries if entry.type in {"message", "compaction"}
+            }
+            valid_markers = [
+                entry
+                for entry in markers
+                if entry.data.get("kind") != EVICTION_KIND
+                or valid_eviction_view(entry, active_source_seqs)
+            ]
+            compacted_ranges = [
+                (entry.data["source_seq_start"], entry.data["source_seq_end"])
+                for entry in valid_markers
+            ]
+            pending_markers = sorted(
+                valid_markers, key=lambda marker: marker.data["source_seq_start"]
+            )
+        else:
+            valid_markers = []
+            compacted_ranges = []
+            pending_markers = []
+        delivery_fold = getattr(getattr(self, "store", None), "delivery_fold", None)
+        has_pending_delivery = bool(
+            delivery_fold is not None
+            and (delivery_fold.active_prompts or delivery_fold.active_notifications)
         )
+        decoded_cache = self._decoded_messages
+        if len(decoded_cache) > 4096:
+            decoded_cache.clear()
         items: list[_ContextItem] = []
         emitted_marker_ids: set[str] = set()
         failed_tool_call_ids: set[str] = set()
         pinned_source_seq = getattr(
             getattr(self, "store", None), "pinned_source_seq", None
         )
+        pending_idx = 0
+        pending_len = len(pending_markers)
         for entry in entries:
             while (
-                pending_markers
-                and pending_markers[0].data["source_seq_start"] <= entry.seq
+                pending_idx < pending_len
+                and pending_markers[pending_idx].data["source_seq_start"] <= entry.seq
             ):
-                marker = pending_markers.pop(0)
+                marker = pending_markers[pending_idx]
+                pending_idx += 1
                 items.extend(
                     self._marker_items(
                         marker,
@@ -1318,26 +1350,32 @@ class ContextAssembler(ContextMarkerMixin):
                     )
                 )
                 emitted_marker_ids.add(marker.id)
-            if entry.type == "compaction":
-                continue
-            if entry.type in {"warning", "checkpoint", "fork"}:
-                continue
             if entry.type != "message":
                 continue
             raw_message = entry.data["message"]
-            raw_metadata = raw_message.get("metadata", {})
-            covered = any(
+            covered = bool(compacted_ranges) and any(
                 start <= entry.seq <= end for start, end in compacted_ranges
             )
-            if (
-                covered
-                and type(raw_metadata) is dict
-                and not raw_metadata.get(FAILED_TURN_MARKER)
-                and not self._is_pending_delivery_metadata(raw_metadata)
-            ):
-                continue
-            message = Message.from_dict(raw_message)
-            if self._is_pending_delivery_message(message):
+            if covered:
+                raw_metadata = raw_message.get("metadata", {})
+                if (
+                    type(raw_metadata) is dict
+                    and not raw_metadata.get(FAILED_TURN_MARKER)
+                    and (
+                        not has_pending_delivery
+                        or not self._is_pending_delivery_metadata(raw_metadata)
+                    )
+                ):
+                    continue
+            cache_key = (entry.id, entry.seq)
+            cached = decoded_cache.get(cache_key)
+            if cached is not None:
+                message, cleaned = cached
+            else:
+                message = Message.from_dict(raw_message)
+                cleaned = without_client_delivery_marker(message)
+                decoded_cache[cache_key] = (message, cleaned)
+            if has_pending_delivery and self._is_pending_delivery_message(message):
                 continue
             if message.metadata.get(FAILED_TURN_MARKER):
                 failed_tool_call_ids.update(
@@ -1354,11 +1392,7 @@ class ContextAssembler(ContextMarkerMixin):
                 and message.tool_result.tool_call_id in failed_tool_call_ids
             ):
                 continue
-            items.append(
-                _ContextItem(
-                    entry, without_client_delivery_marker(message), count_source=entry
-                )
-            )
+            items.append(_ContextItem(entry, cleaned, count_source=entry))
         for marker in valid_markers:
             if marker.id not in emitted_marker_ids:
                 items.extend(

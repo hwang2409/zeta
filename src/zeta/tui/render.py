@@ -10,7 +10,6 @@ from typing import Any, Literal
 from rich.cells import cell_len
 from rich.console import Group, RenderableType
 from rich.panel import Panel
-from rich.syntax import Syntax
 from rich.text import Text
 
 from ..memory.safety import redact_secrets
@@ -82,7 +81,6 @@ from .cards.shared import (
 from .cards.shared import (
     scan_tool_output as _scan_tool_output,
 )
-from .cards.tool import TOOL_CARD_REGISTRY
 
 MAX_RESULT = 180
 MAX_ERROR_REASON = 400
@@ -90,11 +88,55 @@ MAX_AGENT_NOTIFICATION_NAME = 64
 MAX_AGENT_NOTIFICATION_REASON = 80
 MAX_AGENT_NOTIFICATION_LINE = 78
 _NOTIFICATION_SGR_RE = re.compile(r"\x1b\[[0-?]*[ -/]*m")
+_MATCHES_RE = re.compile(r"(\d+)\s+matches?", re.IGNORECASE)
 SPINNER_FRAMES = ("·", "•", "●", "•")
 RECEIPT_TOOLS = frozenset(
     {"read", "glob", "grep", "search", "find", "list", "websearch"}
 )
 SUMMARY_TOOLS = frozenset({"glob", "grep", "search", "find", "websearch"})
+_RETRYABLE_ERROR_CODES = frozenset(
+    {
+        "account_lock_timeout",
+        "project_registry_busy",
+        "auth_error",
+        "backend_error",
+        "http_error",
+        "stream_error",
+        "timeout",
+        "transport_error",
+    }
+)
+_INBOX_HEALTH_STATES = frozenset({"healthy", "degraded"})
+_FAILED_OR_CANCELED_STATES = frozenset({"failed", "canceled"})
+_STREAM_LABELS = frozenset({"stdout", "stderr"})
+_IGNORED_EVENTS = frozenset(
+    {
+        StreamEventType.AGENT_END,
+        StreamEventType.COMPACTION_START,
+        StreamEventType.COMPACTION_END,
+    }
+)
+_VALID_LOOP_STATES = frozenset(
+    {
+        "streaming",
+        "tool-running",
+        "approval",
+        "idle",
+        "interrupted",
+        "compacting",
+    }
+)
+_NO_SPINNER_STATES = frozenset({"interrupted", "compacting"})
+_STATUS_CANDIDATES = (
+    (True, True, True, True),
+    (True, True, False, True),
+    (True, False, False, True),
+    (False, False, False, True),
+    (False, False, False, False),
+)
+_BULLET_WIDTH = cell_len("⏺ ")
+_SEP_WIDTH = cell_len(" · ")
+_REASON_PREFIX_WIDTH = cell_len(" · reason: ")
 ToolRenderMode = Literal["card", "receipt"]
 
 
@@ -166,7 +208,7 @@ def _receipt_arguments(
                 items = payload.get("sources", payload.get("results", []))
                 count = len(items) if isinstance(items, list) else 0
                 return f'"{pattern}" · {payload["backend"]} · {count} results'
-        matches = re.search(r"(\d+)\s+matches?", content, re.IGNORECASE)
+        matches = _MATCHES_RE.search(content)
         count = (
             matches.group(1)
             if matches
@@ -217,6 +259,8 @@ def render_error_card(event: StreamEvent) -> Panel:
         content.append(Text(f"account: {event.auth_account['label']}", style=theme.BODY))
         content.append(Text("reason: Account sign-in required.", style=theme.BODY))
     if is_json_payload:
+        from rich.syntax import Syntax
+
         content.extend(
             (
                 Text("payload · json", style=theme.DIM),
@@ -245,16 +289,7 @@ def render_error_card(event: StreamEvent) -> Panel:
 def is_retryable_error(error: ErrorInfo | None) -> bool:
     """Return whether an error can succeed when the provider is retried."""
 
-    return error is not None and error.code in {
-        "account_lock_timeout",
-        "project_registry_busy",
-        "auth_error",
-        "backend_error",
-        "http_error",
-        "stream_error",
-        "timeout",
-        "transport_error",
-    }
+    return error is not None and error.code in _RETRYABLE_ERROR_CODES
 
 
 
@@ -408,24 +443,25 @@ def _incomplete_control_start(value: str) -> int | None:
     if "\x1b" not in value:
         return None
     index = 0
-    while index < len(value):
-        if value[index] != "\x1b":
-            index += 1
-            continue
-        start = index
-        index += 1
-        if index == len(value):
+    length = len(value)
+    while index < length:
+        esc = value.find("\x1b", index)
+        if esc == -1:
+            return None
+        start = esc
+        index = esc + 1
+        if index == length:
             return start
         kind = value[index]
         index += 1
         if kind == "[":
-            while index < len(value) and not "\x40" <= value[index] <= "\x7e":
+            while index < length and not "\x40" <= value[index] <= "\x7e":
                 index += 1
-            if index == len(value):
+            if index == length:
                 return start
             index += 1
         elif kind in "]P^_":
-            while index < len(value):
+            while index < length:
                 if value[index] == "\x07":
                     index += 1
                     break
@@ -574,7 +610,7 @@ def render_agent_notification(
     if kind == "project_inbox_health":
         state = event.data.get("state")
         reason = event.data.get("reason")
-        if state not in {"healthy", "degraded"}:
+        if state not in _INBOX_HEALTH_STATES:
             return Text("project inbox health unavailable", style=theme.ERROR)
         suffix = f": {reason[:200]}" if isinstance(reason, str) else ""
         style = theme.RECEIPT if state == "healthy" else theme.WARNING
@@ -614,15 +650,15 @@ def render_agent_notification(
     name_limit = min(
         MAX_AGENT_NOTIFICATION_NAME,
         MAX_AGENT_NOTIFICATION_LINE
-        - cell_len("⏺ ")
-        - cell_len(" · ")
+        - _BULLET_WIDTH
+        - _SEP_WIDTH
         - cell_len(fixed_suffix),
     )
     parts = [
         f"⏺ {_compact_notification_text(description, name_limit)}",
         *status_parts,
     ]
-    if state in {"failed", "canceled"}:
+    if state in _FAILED_OR_CANCELED_STATES:
         text = (
             "conflicting completion state" if state_conflict else event.data.get("text")
         )
@@ -631,7 +667,7 @@ def render_agent_notification(
                 MAX_AGENT_NOTIFICATION_REASON,
                 MAX_AGENT_NOTIFICATION_LINE
                 - cell_len(" · ".join(parts))
-                - cell_len(" · reason: "),
+                - _REASON_PREFIX_WIDTH,
             )
             if reason_limit > 0:
                 reason = _compact_notification_text(text, reason_limit)
@@ -653,7 +689,18 @@ def render_event(
     Text deltas return None. The app owns their newline buffer and status bar.
     """
 
-    if event.type is StreamEventType.MESSAGE_END and event.data.get("truncated"):
+    event_type = event.type
+    if event_type is StreamEventType.MESSAGE_UPDATE:
+        if isinstance(event.content, ThinkingContent):
+            return render_thought(event.content.text, _duration(event.data))
+        if isinstance(event.content, RedactedThinkingContent):
+            return render_thought("redacted", _duration(event.data))
+        if isinstance(event.content, ToolUseContent):
+            return None
+        if isinstance(event.content, TextContent) or event.delta is not None:
+            return None
+        return None
+    if event_type is StreamEventType.MESSAGE_END and event.data.get("truncated"):
         dropped = event.data.get("dropped_tool_calls")
         if type(dropped) is int and dropped:
             noun = "tool call" if dropped == 1 else "tool calls"
@@ -722,6 +769,8 @@ def render_event(
                 f"⏺ /{macro} · running",
                 style=theme.RECEIPT,
             )
+        from .cards.tool import TOOL_CARD_REGISTRY
+
         card_renderer = TOOL_CARD_REGISTRY.get(event.tool_call.name.strip().lower())
         if card_renderer is not None:
             return card_renderer(event, True)
@@ -736,7 +785,7 @@ def render_event(
         stream = event.data.get("stream")
         if isinstance(event.data.get("step"), str):
             return _safe_text(f"  ↳ {event.delta}", style=theme.NOTICE)
-        label = f"[{stream}] " if stream in {"stdout", "stderr"} else ""
+        label = f"[{stream}] " if stream in _STREAM_LABELS else ""
         return _safe_text(f"  ↳ {label}{event.delta}", style=theme.DIM)
     if event.type is StreamEventType.TOOL_EXECUTION_END and event.tool_result:
         message_render = render_agent_tool_message(event, False, identity_index)
@@ -748,6 +797,8 @@ def render_event(
         if event.data.get("macro"):
             return _tool_receipt(event)
         if event.tool_call is not None:
+            from .cards.tool import TOOL_CARD_REGISTRY
+
             card_renderer = TOOL_CARD_REGISTRY.get(event.tool_call.name.strip().lower())
             if card_renderer is not None:
                 return card_renderer(event, False)
@@ -756,15 +807,11 @@ def render_event(
         if tool_render_mode(event, scan=scan) == "receipt":
             return _tool_receipt(event, scan)
         return _tool_card(event, scan=scan)
-    if event.type is StreamEventType.ERROR:
+    if event_type is StreamEventType.ERROR:
         return render_error_card(event)
-    if event.type in {
-        StreamEventType.AGENT_END,
-        StreamEventType.COMPACTION_START,
-        StreamEventType.COMPACTION_END,
-    }:
+    if event_type in _IGNORED_EVENTS:
         return None
-    if event.type is StreamEventType.TURN_START:
+    if event_type is StreamEventType.TURN_START:
         cause = event.data.get("cause")
         if event.data.get("turn") != 1 or not cause:
             return None
@@ -776,15 +823,6 @@ def render_event(
             else:
                 labels.append(wake["kind"].replace("_", " "))
         return _safe_text("turn started by " + "; ".join(labels), style=theme.NOTICE)
-    if event.type is StreamEventType.MESSAGE_UPDATE:
-        if isinstance(event.content, ThinkingContent):
-            return render_thought(event.content.text, _duration(event.data))
-        if isinstance(event.content, RedactedThinkingContent):
-            return render_thought("redacted", _duration(event.data))
-        if isinstance(event.content, ToolUseContent):
-            return None
-        if isinstance(event.content, TextContent) or event.delta is not None:
-            return None
     return None
 
 
@@ -841,20 +879,8 @@ def format_status(
         noun = "attention item" if decisions_count == 1 else "attention items"
         decisions_marker = f"● {decisions_count} {noun}"
 
-    state = (
-        loop_state
-        if loop_state
-        in {
-            "streaming",
-            "tool-running",
-            "approval",
-            "idle",
-            "interrupted",
-            "compacting",
-        }
-        else "streaming"
-    )
-    if show_spinner and state not in {"interrupted", "compacting"}:
+    state = loop_state if loop_state in _VALID_LOOP_STATES else "streaming"
+    if show_spinner and state not in _NO_SPINNER_STATES:
         state_text = f"{SPINNER_FRAMES[spinner_frame % len(SPINNER_FRAMES)]} {state}"
     else:
         state_text = state
@@ -969,13 +995,6 @@ def format_status(
                     value = candidate
                     break
         if transcript_search is None:
-            candidates = (
-                (True, True, True, True),
-                (True, True, False, True),
-                (True, False, False, True),
-                (False, False, False, True),
-                (False, False, False, False),
-            )
             context_present = any((model_segment, approval_segment, cwd_segment))
             selected: str | None = None
             for candidate_index, (
@@ -983,7 +1002,7 @@ def format_status(
                 include_approval,
                 include_cwd,
                 include_vim,
-            ) in enumerate(candidates):
+            ) in enumerate(_STATUS_CANDIDATES):
                 starts = (
                     range(len(right_segments) + 1)
                     if candidate_index == 0

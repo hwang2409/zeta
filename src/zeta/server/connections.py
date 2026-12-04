@@ -13,6 +13,7 @@ from typing import Any, Literal
 
 from ..agent.child_stream import subscribe_child_stream
 from ..core.agent_progress import register_child_run_sink
+from ..core.child_runs import child_run_for_features
 from ..core.session_files import descend_directory
 from ..core.store import ConversationStore, ObserverSnapshotChanged, TranscriptLoadError
 from ..core.store._child_runs import (
@@ -142,6 +143,22 @@ OPTIONAL_FIELD_FEATURES = {
         {"delivery_id", "user_message_delivery_id"}
     ),
 }
+_EVENTS_WITH_OPTIONAL_FIELDS = frozenset(ev for ev, _ in OPTIONAL_FIELD_FEATURES)
+_CHILD_LIFECYCLE_EVENTS = frozenset(
+    {
+        EventDescriptor.CHILD_STARTED,
+        EventDescriptor.CHILD_PROGRESS,
+        EventDescriptor.CHILD_ENDED,
+    }
+)
+_SHAPED_EVENTS = _CHILD_LIFECYCLE_EVENTS | frozenset(
+    {
+        EventDescriptor.USER_MESSAGE,
+        EventDescriptor.TOOL_START,
+        EventDescriptor.APPROVAL_END,
+    }
+)
+_WRITABLE_PHASES = frozenset({"claimed_buffering", "flushing", "ready"})
 
 
 async def _overflow_deadline_wait() -> None:
@@ -410,23 +427,20 @@ class ConnectionRegistry(ReplayOutput):
         required_feature: str | None,
         fields: dict[str, object],
         feature_fields: event_contract.FeatureFields | None = None,
+        route: _EventRoute | None = None,
     ) -> tuple[Admission, _Frame | None, _OutputState | None]:
         if state is None:
             return Admission("no_controller"), None, None
         if state.paused or state.role is None:
             return Admission("not_writable"), None, None
-        if self._feature_rejected(state, event, required_feature, fields):
+        if self._feature_rejected(state, event, required_feature, fields, route=route):
             return Admission("feature_rejected"), None, None
-        fields = self._fields_for_connection(state, event, fields, feature_fields=feature_fields)
-        frame = state.connection.codec.notification(event, session_id, **fields)
+        shaped = self._fields_for_connection(state, event, fields, feature_fields=feature_fields)
+        frame = state.connection.codec.notification(event, session_id, **shaped)
         if frame is None:
             return Admission("codec_rejected"), None, None
         output = state.output
-        if output is None or output.phase not in {
-            "claimed_buffering",
-            "flushing",
-            "ready",
-        }:
+        if output is None or output.phase not in _WRITABLE_PHASES:
             return Admission("not_writable"), None, None
         return Admission("admitted", state.connection), frame, output
 
@@ -436,14 +450,18 @@ class ConnectionRegistry(ReplayOutput):
         event: EventDescriptor,
         required_feature: str | None,
         fields: dict[str, object],
+        *,
+        route: _EventRoute | None = None,
     ) -> bool:
-        if event not in EVENT_FEATURES:
-            # fail closed: an event the table does not name is never admitted.
-            return True
-        required = EVENT_FEATURES[event].features
+        if route is None:
+            route = EVENT_FEATURES.get(event)
+            if route is None:
+                # fail closed: an event the table does not name is never admitted.
+                return True
+        required = route.features
         if required_feature is not None:
-            required |= frozenset({required_feature})
-        if not required <= history_features(state.features):
+            required = required | frozenset((required_feature,))
+        if required and not required <= history_features(state.features):
             return True
         return (
             event is EventDescriptor.APPROVAL_END
@@ -457,24 +475,31 @@ class ConnectionRegistry(ReplayOutput):
         state: _Connection, event: EventDescriptor, fields: dict[str, object], *,
         feature_fields: event_contract.FeatureFields | None = None,
     ) -> dict[str, object]:
+        if (
+            not feature_fields
+            and event not in _EVENTS_WITH_OPTIONAL_FIELDS
+            and event not in _SHAPED_EVENTS
+        ):
+            return fields
         shaped = dict(fields)
-        for feature, overrides in (feature_fields or {}).items():
-            if feature in state.features:
-                shaped.update(overrides)
-        for (field_event, name), required in OPTIONAL_FIELD_FEATURES.items():
-            if field_event is event and name in shaped and not required <= history_features(
-                state.features
-            ):
-                shaped.pop(name)
+        if feature_fields:
+            for feature, overrides in feature_fields.items():
+                if feature in state.features:
+                    shaped.update(overrides)
+        if event in _EVENTS_WITH_OPTIONAL_FIELDS:
+            hist_features = history_features(state.features)
+            for (field_event, name), required in OPTIONAL_FIELD_FEATURES.items():
+                if field_event is event and name in shaped and not required <= hist_features:
+                    shaped.pop(name)
+        if event not in _SHAPED_EVENTS:
+            return shaped
         return ConnectionRegistry._shape_event_fields(event, shaped, state.features)
 
     @staticmethod
     def _shape_event_fields(
         event: EventDescriptor, fields: dict[str, object], features: frozenset[str],
     ) -> dict[str, object]:
-        from ..core.child_runs import child_run_for_features
-
-        if event in {EventDescriptor.CHILD_STARTED, EventDescriptor.CHILD_PROGRESS, EventDescriptor.CHILD_ENDED}:
+        if event in _CHILD_LIFECYCLE_EVENTS:
             child = fields.get("child")
             if isinstance(child, dict):
                 row = child_run_for_features(child, child_recovery="child_recovery" in features)
@@ -524,13 +549,25 @@ class ConnectionRegistry(ReplayOutput):
         route = EVENT_FEATURES.get(event)
         if route is None or route.destination != "session":
             return Admission("feature_rejected")
-        receipt = self._receipt_key(event, session_id, fields)
+        receipt = self._receipt_key(event, session_id, fields) if event in _RECEIPT_EVENTS else None
         if receipt is not None and receipt in self._receipts:
             return Admission("admitted", owner)
-        coverage = (self._replay_covers(event, session_id, fields, replay_row, required_feature)
-                    if replay_scope is None else covers)
+        replay = self.replay
+        if replay_scope is None:
+            if session_id is None or (
+                not replay._deferred
+                and not replay._subscriptions
+                and not replay._pending
+                and event is EventDescriptor.ASSISTANT_DELTA
+            ):
+                coverage = None
+            else:
+                coverage = self._replay_covers(event, session_id, fields, replay_row, required_feature)
+        else:
+            coverage = covers
         state = self._connections.get(owner)
-        if not isinstance(coverage, DeferredFrame):
+        is_deferred = isinstance(coverage, DeferredFrame)
+        if not is_deferred and len(self._connections) > (1 if owner is not None else 0):
             self._publish_replay_subscribers(
                 event, session_id, required_feature, fields, coverage, replay_row,
                 exclude=owner, scope=replay_scope, feature_fields=feature_fields,
@@ -538,14 +575,14 @@ class ConnectionRegistry(ReplayOutput):
             )
         outcome, frame, output = self._event_preflight(
             state, event, session_id, required_feature=required_feature,
-            fields=fields, feature_fields=feature_fields,
+            fields=fields, feature_fields=feature_fields, route=route,
         )
         if state is None or frame is None or output is None:
             return outcome
-        if isinstance(coverage, DeferredFrame):
-            if self.replay.scope_for(owner) == ReplayScopeId.top(coverage.session_id):
+        if is_deferred:
+            if replay.scope_for(owner) == ReplayScopeId.top(coverage.session_id):
                 return outcome
-        elif self._publish_replay(
+        elif (replay._subscriptions or replay._pending) and self._publish_replay(
             state, event, session_id,
             self._fields_for_connection(state, event, fields, feature_fields=feature_fields),
             coverage, scope=replay_scope, replay_row=replay_row, receipt=receipt,
@@ -570,6 +607,19 @@ class ConnectionRegistry(ReplayOutput):
         self, state: _Connection, output: _OutputState, frame: _Frame, *, wait_for_write: bool,
         keep_admitted: bool = False, receipt: tuple[str, str] | None = None,
     ) -> Admission:
+        control = output.overflow_frame
+        if (
+            not output.overflowed
+            and output.phase == "ready"
+            and control is not None
+            and output.retained_bytes + len(frame) + len(control) <= OUTPUT_MAX_BYTES
+            and output.retained_frames + 2 <= OUTPUT_MAX_FRAMES
+        ):
+            future = self.loop.create_future() if wait_for_write else None
+            item = _OutputFrame(frame, future, receipt=receipt)
+            self._enqueue(output, item, wake=True)
+            write = None if future is None else self._await_frame(output, item, keep_admitted=keep_admitted)
+            return Admission("admitted", state.connection, write)
         if not self._admit(state, frame):
             return Admission("capacity_rejected")
         future = self.loop.create_future() if wait_for_write and output.phase == "ready" else None

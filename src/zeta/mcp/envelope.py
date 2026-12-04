@@ -11,11 +11,13 @@ from functools import partial
 from typing import BinaryIO
 
 from ..core.thread_call import run_owned_thread_call
+from ..protocol import _fast_json as fast_json
 from ..tools._spill import SpillStore
 from .blocking_io import mcp_blocking_io
 
 _SPILL_WRITE_SIZE = 64 * 1024
 _MEBIBYTE = 1024 * 1024
+_INLINE_JSON_PARSE_LIMIT = 16 * 1024
 
 
 def _format_wire_limit(size: int) -> str:
@@ -54,6 +56,18 @@ class MCPTransientQuotaError(RuntimeError):
 class MCPCallEnvelope:
     """Charge and retain one decoded response, keeping blocking work off-loop."""
 
+    __slots__ = (
+        "_handle",
+        "_join_spill",
+        "_parts",
+        "_reserved",
+        "_spill_buffer",
+        "_temporary",
+        "limits",
+        "spill_store",
+        "total",
+    )
+
     def __init__(
         self, limits: MCPCallLimits, spill_store: SpillStore, *, join_spill: bool = False
     ) -> None:
@@ -65,7 +79,7 @@ class MCPCallEnvelope:
         self._parts: list[bytes] = []
         self._temporary = None
         self._handle: BinaryIO | None = None
-        self._spill_buffer = bytearray()
+        self._spill_buffer: bytearray | None = None
         self._reserved = 0
 
     async def append(self, chunk: bytes) -> None:
@@ -91,11 +105,12 @@ class MCPCallEnvelope:
                     close_is_thread_safe=True,
                 )
                 self._temporary = temporary
-            self._spill_buffer.extend(b"".join(self._parts))
+            self._spill_buffer = bytearray(b"".join(self._parts))
             self._parts.clear()
         extra = self.total - self._reserved
         if extra:
             await self._reserve(extra)
+        assert self._spill_buffer is not None
         self._spill_buffer.extend(chunk)
         if len(self._spill_buffer) >= _SPILL_WRITE_SIZE:
             await self._flush_spill()
@@ -138,13 +153,19 @@ class MCPCallEnvelope:
         The caller still owns close(), so it can publish the value before disposal.
         """
         if self._handle is None:
-            return await run_blocking(partial(json.loads, b"".join(self._parts)))
+            payload = self._parts[0] if len(self._parts) == 1 else b"".join(self._parts)
+            if run_blocking is asyncio.to_thread and len(payload) <= _INLINE_JSON_PARSE_LIMIT:
+                return fast_json.loads(payload)
+            return await run_blocking(partial(fast_json.loads, payload))
         handle = self._handle
-        tail = bytes(self._spill_buffer)
-        self._spill_buffer.clear()
+        spill_buffer = self._spill_buffer
+        tail = bytes(spill_buffer) if spill_buffer else b""
+        if spill_buffer is not None:
+            spill_buffer.clear()
 
         def load() -> object:
-            handle.write(tail)
+            if tail:
+                handle.write(tail)
             handle.seek(0)
             return json.load(handle)
 
@@ -157,7 +178,9 @@ class MCPCallEnvelope:
         self._handle = None
         self._reserved = 0
         self._parts.clear()
-        self._spill_buffer.clear()
+        if self._spill_buffer is not None:
+            self._spill_buffer.clear()
+            self._spill_buffer = None
         if temporary is None and not reserved:
             return
 

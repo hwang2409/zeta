@@ -75,7 +75,7 @@ class _RaisingCloseClient(_LifecycleClient):
 async def test_suspend_and_close_are_bounded_across_close_behaviors(
     kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(server_actor_module, "CLIENT_CLOSE_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(server_actor_module, "CLIENT_CLOSE_TIMEOUT_SECONDS", 0.02)
     client: _LifecycleClient = {
         "success": _SuccessClient,
         "uncancellable": _UncancellableCloseClient,
@@ -226,7 +226,7 @@ async def test_repeated_rebinds_keep_abandoned_closes_bounded(
     """Each detach closes the bound client; an uncancellable close is abandoned.
     Repeated re-binds must not accumulate those abandoned closes: at most one
     stays live per server, and setting the gates drains them back to zero."""
-    monkeypatch.setattr(server_actor_module, "CLIENT_CLOSE_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(server_actor_module, "CLIENT_CLOSE_TIMEOUT_SECONDS", 0.02)
     clients: list[_UncancellableCloseClient] = []
 
     def build(_config: MCPServerConfig) -> _UncancellableCloseClient:
@@ -299,7 +299,7 @@ async def test_tool_refresh_close_is_bounded(
 ) -> None:
     """A tool refresh whose list_tools() ignores cancellation must not wedge
     suspend: the refresh close is routed through the same bounded drain."""
-    monkeypatch.setattr(server_actor_module, "CLIENT_CLOSE_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(server_actor_module, "CLIENT_CLOSE_TIMEOUT_SECONDS", 0.02)
     client = _RefreshBlockingClient(CONFIG)
     actor = _actor(client, tmp_path)
     actor.start()

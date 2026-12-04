@@ -11,7 +11,6 @@ from typing import Any
 
 from prompt_toolkit import PromptSession
 
-from ...core.session import env_home
 from ...diagnostics.tui_stalls import write_tui_diagnostic
 
 _DIAGNOSTIC_QUEUE: queue.Queue[tuple[Path, dict[str, Any]]] = queue.Queue(maxsize=32)
@@ -50,6 +49,8 @@ from ..render import render_event
 
 _TUI_ERROR_LOG = "tui-errors.jsonl"
 def tui_error_log() -> Path:
+    from ...core.session import env_home
+
     return env_home() / "logs" / _TUI_ERROR_LOG
 
 

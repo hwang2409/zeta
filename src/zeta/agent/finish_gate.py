@@ -46,58 +46,67 @@ def _format_finish_gate_details(
     stop_choices: list[str],
 ) -> list[str]:
     groups = [
-        (children, "background sub-agents", "more sub-agents", "agent_status"),
-        (tasks, "background tasks", "more tasks", "task_list"),
+        (
+            len(children),
+            tuple(
+                f"{identifier}: {_truncate_finish_gate_detail(detail)}"
+                for identifier, detail in children[:_FINISH_GATE_DETAIL_CAP]
+            ),
+            "background sub-agents",
+            "more sub-agents",
+            "agent_status",
+        ),
+        (
+            len(tasks),
+            tuple(
+                f"{identifier}: {_truncate_finish_gate_detail(detail)}"
+                for identifier, detail in tasks[:_FINISH_GATE_DETAIL_CAP]
+            ),
+            "background tasks",
+            "more tasks",
+            "task_list",
+        ),
     ]
     selected = [0, 0]
-    limit = min(_FINISH_GATE_DETAIL_CAP, len(children)) + min(
-        _FINISH_GATE_DETAIL_CAP, len(tasks)
-    )
-    for _ in range(limit):
-        group_index = next(
-            (
-                index
-                for index, (items, *_rest) in enumerate(groups)
-                if selected[index] < min(_FINISH_GATE_DETAIL_CAP, len(items))
-            ),
-            None,
-        )
-        if group_index is None:
-            break
-        selected[group_index] += 1
-        candidate = _render_finish_gate_details(groups, selected)
-        candidate_text = _finish_gate_text(candidate, stop_choices)
-        if (
-            len(
-                harness_notice("finish gate", candidate_text, event="agent_finish_gate")
-                .content[0]
-                .text.encode()
-            )
-            >= _FINISH_GATE_MESSAGE_BYTES
-        ):
-            selected[group_index] -= 1
-            break
-    return _render_finish_gate_details(groups, selected)
+    limits = [len(groups[0][1]), len(groups[1][1])]
+    best = _render_finish_gate_details(groups, selected)
+    for group_index in (0, 1):
+        group_limit = limits[group_index]
+        while selected[group_index] < group_limit:
+            selected[group_index] += 1
+            candidate = _render_finish_gate_details(groups, selected)
+            candidate_text = _finish_gate_text(candidate, stop_choices)
+            if (
+                len(
+                    harness_notice("finish gate", candidate_text, event="agent_finish_gate")
+                    .content[0]
+                    .text.encode()
+                )
+                >= _FINISH_GATE_MESSAGE_BYTES
+            ):
+                selected[group_index] -= 1
+                return best
+            best = candidate
+    return best
 
 
 def _render_finish_gate_details(
-    groups: list[tuple[tuple[tuple[str, str], ...], str, str, str]], selected: list[int]
+    groups: list[tuple[int, tuple[str, ...], str, str, str]], selected: list[int]
 ) -> list[str]:
     running = []
-    for (items, label, omitted_label, guidance), count in zip(groups, selected):
-        if not items:
+    for (total, formatted_items, label, omitted_label, guidance), count in zip(
+        groups, selected
+    ):
+        if not total:
             continue
-        entries = ", ".join(
-            f"{identifier}: {_truncate_finish_gate_detail(detail)}"
-            for identifier, detail in items[:count]
-        )
-        omitted = len(items) - count
+        entries = ", ".join(formatted_items[:count])
+        omitted = total - count
         details = (
             f"{entries}; {omitted} {omitted_label} omitted; use {guidance}"
             if omitted
             else entries
         )
-        running.append(f"{len(items)} {label} still running: {details}")
+        running.append(f"{total} {label} still running: {details}")
     return running
 
 
@@ -153,17 +162,17 @@ class CausalEpisodeRegistry:
     def claim(
         self, instance_id: str, staged_ids: tuple[str, ...]
     ) -> tuple[CausalEpisode | None, tuple[str, ...]]:
-        associated = {self._by_staged_id.get(item_id) for item_id in staged_ids}
-        associated.discard(None)
-        eligible = {episode for episode in associated if episode.remaining > 0}
-        unassociated = tuple(
-            item_id for item_id in staged_ids if item_id not in self._by_staged_id
-        )
-        for item_id in unassociated:
-            fresh = CausalEpisode()
-            eligible.add(fresh)
-            self._by_staged_id[item_id] = fresh
-            fresh.staged_ids.add(item_id)
+        by_staged_id = self._by_staged_id
+        eligible: set[CausalEpisode] = set()
+        for item_id in staged_ids:
+            existing = by_staged_id.get(item_id)
+            if existing is None:
+                fresh = CausalEpisode()
+                eligible.add(fresh)
+                by_staged_id[item_id] = fresh
+                fresh.staged_ids.add(item_id)
+            elif existing.remaining > 0:
+                eligible.add(existing)
         if not eligible:
             return None, staged_ids
         remaining = min(episode.remaining for episode in eligible) - 1
@@ -268,17 +277,21 @@ class FinishGateState:
     def can_wake_again(self, child_loop: AgentLoop) -> bool:
         """Return whether this idle child still owns a future wake source."""
 
-        instance_id = child_loop.agent_instance_id
         flow = getattr(child_loop, "step_delivery", None)
-        owned_children = bool(self.owned_children(child_loop))
-        owned_tasks = bool(self.owned_tasks(child_loop))
-        pending_question = instance_id is not None and (
+        if flow is not None and flow.has_model_visible_delivery:
+            return True
+        instance_id = child_loop.agent_instance_id
+        if instance_id is not None and (
             child_loop._background_owner.conversation_channel.has_pending_question(
                 instance_id
             )
+            or bool(self.owned_children(child_loop))
+        ):
+            return True
+        return any(
+            task.running
+            for task in child_loop.tool_registry.background_tasks.snapshot()
         )
-        pending_delivery = flow is not None and flow.has_model_visible_delivery
-        return any((owned_children, owned_tasks, pending_question, pending_delivery))
 
     async def run_model_turn(
         self,
@@ -610,6 +623,23 @@ async def _terminal_transition(
     return None
 
 
+_HANDOFF_DESCRIPTION = (
+    "Hand off running background work to the parent. Sub-agents "
+    "continue and report to the parent. Background tasks cannot be "
+    "adopted and are killed when this agent completes; provide where "
+    "their output can be found."
+)
+_HANDOFF_PARAMETERS: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "reason": {"type": "string", "minLength": 1},
+        "outputs": {"type": "string", "minLength": 1},
+    },
+    "required": ["reason", "outputs"],
+    "additionalProperties": False,
+}
+
+
 def _register_handoff(
     child_loop: AgentLoop, handoff: Callable[[dict[str, Any]], Awaitable[str]]
 ) -> None:
@@ -617,21 +647,8 @@ def _register_handoff(
         "agent_handoff",
         handoff,
         binding="loop",
-        description=(
-            "Hand off running background work to the parent. Sub-agents "
-            "continue and report to the parent. Background tasks cannot be "
-            "adopted and are killed when this agent completes; provide where "
-            "their output can be found."
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "reason": {"type": "string", "minLength": 1},
-                "outputs": {"type": "string", "minLength": 1},
-            },
-            "required": ["reason", "outputs"],
-            "additionalProperties": False,
-        },
+        description=_HANDOFF_DESCRIPTION,
+        parameters=_HANDOFF_PARAMETERS,
         requires_approval=False,
     )
 

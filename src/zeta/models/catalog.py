@@ -76,20 +76,41 @@ def default_model(provider: str) -> str | None:
 _LIVE_MODELS: dict[str, frozenset[str]] = {}
 
 
+def _build_model_to_provider() -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    for provider, models in PROVIDER_MODELS.items():
+        for model in models:
+            mapping.setdefault(model, provider)
+        for model in _LIVE_MODELS.get(provider, ()):
+            mapping.setdefault(model, provider)
+    return mapping
+
+
+_MODEL_TO_PROVIDER: dict[str, str] = _build_model_to_provider()
+_KNOWN_MODELS_CACHE: tuple[str, ...] = tuple(sorted(_MODEL_TO_PROVIDER))
+
+
 def update_live_catalog(provider: str, models: frozenset[str]) -> None:
     """Publish a successful live catalog for other model consumers."""
 
+    global _MODEL_TO_PROVIDER, _KNOWN_MODELS_CACHE
+    if _LIVE_MODELS.get(provider) == models:
+        return
     _LIVE_MODELS[provider] = models
+    _MODEL_TO_PROVIDER = _build_model_to_provider()
+    _KNOWN_MODELS_CACHE = tuple(
+        sorted(
+            model
+            for group in (*PROVIDER_MODELS.values(), *_LIVE_MODELS.values())
+            for model in group
+        )
+    )
 
 
 def known_model_names() -> list[str]:
     """Return every known static or successfully loaded live model, sorted."""
 
-    return sorted(
-        model
-        for models in (*PROVIDER_MODELS.values(), *_LIVE_MODELS.values())
-        for model in models
-    )
+    return list(_KNOWN_MODELS_CACHE)
 
 
 def provider_for_model(model: str) -> str:
@@ -100,9 +121,9 @@ def provider_for_model(model: str) -> str:
     neither of which a tool call can absorb.
     """
 
-    for provider, models in PROVIDER_MODELS.items():
-        if model in models or model in _LIVE_MODELS.get(provider, ()):
-            return provider
+    provider = _MODEL_TO_PROVIDER.get(model)
+    if provider is not None:
+        return provider
     if ":" in model:
         return "ollama"
     if model.startswith("claude-"):
@@ -111,7 +132,7 @@ def provider_for_model(model: str) -> str:
         len(model) > 1 and model[0] == "o" and model[1].isdigit()
     ):
         return "codex"
-    choices = ", ".join(known_model_names())
+    choices = ", ".join(_KNOWN_MODELS_CACHE)
     raise ValueError(f"unknown model {model!r}; choose one of: {choices}")
 
 

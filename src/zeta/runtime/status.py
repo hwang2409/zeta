@@ -34,10 +34,12 @@ def capture_slash_status(
 
     context_assembler = loop.context_assembler
     child_usage = context_assembler.descendant_usage
-    items = loop.store.todo_items()
-    hooks = loop.hooks
     transcript_store = loop.store
+    items = transcript_store.todo_items()
+    hooks = loop.hooks
     transcript_refs = transcript_store.branch_refs()
+    provider_windows = MODEL_CONTEXT_WINDOWS.get(provider)
+    raw_setup_counts = loop.connection_setup_counts()
     relay = loop.relay_status() if transcript_session_id in (None, session_id) else None
     return SlashStatusSnapshot(
         base=SlashStatus(
@@ -71,11 +73,15 @@ def capture_slash_status(
             usage_history=usage_tracker.history,
             usage_cost_by_model=usage_tracker.cost_by_model,
             compaction_history=(),
-            model_window=MODEL_CONTEXT_WINDOWS.get(provider, {}).get(model),
+            model_window=(
+                provider_windows.get(model) if provider_windows is not None else None
+            ),
             mcp_summary=loop.mcp_summary,
             explicit_finish=loop.explicit_finish,
-            connection_setup_counts=tuple(
-                MappingProxyType(dict(item)) for item in loop.connection_setup_counts()
+            connection_setup_counts=(
+                tuple(MappingProxyType(dict(item)) for item in raw_setup_counts)
+                if raw_setup_counts
+                else ()
             ),
             max_agent_depth=loop.max_agent_depth,
             automatic_memory_failure=(

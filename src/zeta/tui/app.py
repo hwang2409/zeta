@@ -11,7 +11,7 @@ from pathlib import Path
 from shutil import (
     get_terminal_size,  # noqa: F401 — monkey-patched by tests via zeta.tui.app.get_terminal_size
 )
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.application import get_app, run_in_terminal
@@ -23,40 +23,12 @@ from rich.console import Console, RenderableType
 from rich.padding import Padding
 from rich.text import Text
 
-from ..config.settings import (
-    DEFAULT_VOICE_ENGINE,
-    DEFAULT_VOICE_MODEL,
-    load_settings,  # noqa: F401 — monkey-patched by tests via zeta.tui.app.load_settings
-)
-from ..core.approval import ApprovalPolicy
-from ..core.process_env import subprocess_env
-from ..core.project_context import (
-    discover_project,
-    load_project_context,  # noqa: F401 — monkey-patched by tests via zeta.tui.app.load_project_context
-    project_instructions_editor_command,
-)
-from ..core.session import SessionMetadata, env_home
-from ..core.slash import (
-    SlashStatus,
-    UsageTracker,
-    _format_status,
-    build_slash_status,
-    create_slash_registry,
-)
-from ..protocol.types import Message
-from ..runtime.foreground_events import ForegroundEventPublisher
-from ..runtime.loop import AgentLoop
-from ..runtime.loop.persistence import DraftPersistence
-from ..submission.pipeline import SubmissionPipeline
-from ..telemetry import Telemetry
-from ..tools._shared.user_discovery import ExternalToolDiscovery
 from . import overlay, theme
 from .agent_card import (
     AgentNavigation,
     AgentRunCommandMixin,
     agent_navigation_style_rules,
 )
-from .bootstrap import build_backend
 from .cards.mcp_manager import MCPManager
 from .cards.shared import wrap_by_cells
 from .checkpoints import CheckpointTranscriptMixin, session_replay_provider
@@ -87,12 +59,10 @@ from .runtime.voice import VoiceInputMixin
 from .runtime_close import RuntimeCloseMixin
 from .session_prompt_history import SessionPromptHistory
 from .slash_handlers import SlashHandlerMixin
-from .slash_handlers.accounts_picker import AccountsPicker
 from .slash_handlers.command_runtime import CommandRuntimeMixin
 from .slash_handlers.decisions_panel import DecisionsMixin
 from .slash_handlers.fork_view import ForkViewMixin
 from .slash_handlers.mcp_manager import MCPManagerMixin
-from .slash_handlers.model_picker import ModelPicker
 from .slash_handlers.remote import RemoteViewMixin
 from .slash_handlers.tasks_panel import BackgroundTasksMixin
 from .theme import RICH_THEME
@@ -106,6 +76,18 @@ from .transcript.history_finder import HistoryFinder
 from .transcript.paged_history import PagedTranscriptHistory
 from .transcript.root_history_source import RootTUIHistorySource, owning_entry_id
 from .user import displayed_user_text
+
+if TYPE_CHECKING:
+    from ..core.approval import ApprovalPolicy
+    from ..core.session import SessionMetadata
+    from ..core.slash import SlashStatus
+    from ..protocol.types import Message
+    from ..runtime.foreground_events import ForegroundEventPublisher
+    from ..runtime.loop import AgentLoop
+    from ..telemetry import Telemetry
+    from ..tools._shared.user_discovery import ExternalToolDiscovery
+    from .slash_handlers.accounts_picker import AccountsPicker
+    from .slash_handlers.model_picker import ModelPicker
 
 
 def _wrap_status_line(line: str, width: int) -> list[overlay.FragmentLine]:
@@ -135,7 +117,12 @@ def _status_card_lines(
     status: SlashStatus | None, width: int | None = None
 ) -> list[overlay.FragmentLine]:
     # None: the card is open while its status is built.
-    formatted = ["loading…"] if status is None else _format_status(status).splitlines()
+    if status is None:
+        formatted = ["loading…"]
+    else:
+        from ..core.slash import _format_status
+
+        formatted = _format_status(status).splitlines()
     body = (
         [[overlay.value(line)] for line in formatted]
         if width is None
@@ -222,9 +209,17 @@ class TUIApp(
         observer_host: Any | None = None,
         telemetry: Telemetry | None = None,
         otel_endpoint: str | None = None,
-        voice_engine: str = DEFAULT_VOICE_ENGINE,
-        voice_model: str = DEFAULT_VOICE_MODEL,
+        voice_engine: str = "whisper.cpp",
+        voice_model: str = "small.en",
     ) -> None:
+        from ..core.project_context import discover_project
+        from ..core.session import env_home
+        from ..core.slash import UsageTracker, create_slash_registry
+        from ..runtime.foreground_events import ForegroundEventPublisher
+        from ..runtime.loop.persistence import DraftPersistence
+        from ..submission.pipeline import SubmissionPipeline
+        from ..telemetry import Telemetry
+
         app = weakref.proxy(self)
         self.loop = loop
         self._cli_yolo = cli_yolo
@@ -1159,6 +1154,8 @@ class TUIApp(
         snapshot = self._status_snapshot()
 
         async def load() -> None:
+            from ..core.slash import build_slash_status
+
             # Counting compactions can read the whole transcript: off the loop.
             status = await asyncio.to_thread(build_slash_status, snapshot)
             if self._status_card_open and not self._mcp_manager_open:
@@ -1273,6 +1270,9 @@ class TUIApp(
             self._presenter.print_unit(renderable)
     def open_project_instructions_editor(self, path: Path) -> str | Awaitable[str]:
         if not self._full_screen_active(): return f"project instructions: {path}"
+        from ..core.process_env import subprocess_env
+        from ..core.project_context import project_instructions_editor_command
+
         command = shlex.join(project_instructions_editor_command(path))
         async def run() -> str:
             try: status = await run_in_terminal(
@@ -1297,8 +1297,6 @@ class TUIApp(
 
 
 
-from .bootstrap import create_app, format_picker_row
-
 __all__ = ["TUIApp", "build_backend", "create_app", "format_picker_row", "main"]
 
 
@@ -1307,4 +1305,16 @@ def __getattr__(name: str) -> object:
         from ..cli.main import main
 
         return main
+    if name in ("build_backend", "create_app", "format_picker_row"):
+        from . import bootstrap
+
+        return getattr(bootstrap, name)
+    if name == "load_settings":
+        from ..config.settings import load_settings
+
+        return load_settings
+    if name == "load_project_context":
+        from ..core.project_context import load_project_context
+
+        return load_project_context
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

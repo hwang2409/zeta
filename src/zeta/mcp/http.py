@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
+import json  # noqa: F401
 import logging
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -16,6 +16,7 @@ import httpx
 
 from ..core.abort import AbortSignal
 from ..oauth import OAuthRefreshFailure, classify_oauth_refresh_failure
+from ..protocol import _fast_json as fast_json
 from ..tools._spill import SpillStore
 from .client import (
     MCPAuthRequiredError,
@@ -79,6 +80,7 @@ NOTIFICATION_RECONNECT_INITIAL_SECONDS = 0.1
 NOTIFICATION_RECONNECT_MAX_SECONDS = 5.0
 NOTIFICATION_STREAM_HEALTHY_SECONDS = 5.0
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_SSE_WHITESPACE = bytes(i for i in range(256) if chr(i).isspace())
 
 OAUTH_HINT = "run /mcp auth {name} to reauthorize"
 
@@ -522,7 +524,7 @@ class StreamableHTTPMCPClient(MCPClient):
         accept: str,
         content_type: str | None = None,
         extra_headers: Mapping[str, str | bytes] = (),
-        json: object = None,
+        json: object = None,  # noqa: F811
         timeout: httpx.Timeout | None = None,
     ) -> AsyncIterator[httpx.Response]:
         headers = self._auth_headers(oauth_token)
@@ -534,13 +536,14 @@ class StreamableHTTPMCPClient(MCPClient):
         if self.protocol_version is not None:
             headers["mcp-protocol-version"] = self.protocol_version
         headers.update(extra_headers)
+        content = fast_json.dumps_bytes(json) if json is not None else None
         transport_error: str | None = None
         try:
             async with self._client.stream(
                 method,
                 self.config.url,
                 headers=headers,
-                json=json,
+                content=content,
                 timeout=self._client.timeout if timeout is None else timeout,
             ) as response:
                 if response.status_code == 401:
@@ -789,22 +792,13 @@ class StreamableHTTPMCPClient(MCPClient):
             pass
 
     def _auth_headers(self, oauth_token: MCPOAuthToken | None) -> dict[str, str]:
-        def resolve(value: str) -> str:
-            def replace(match: re.Match[str]) -> str:
-                variable = match.group(1)
-                try:
-                    resolved = mcp_env_reference(variable, self.config.project_env_passthrough)
-                except ValueError as exc:
-                    raise MCPHTTPError(0, str(exc)) from None
-                if resolved is None:
-                    raise MCPHTTPError(
-                        0, f"missing environment variable for MCP header: {variable}"
-                    )
-                return resolved
-
-            return _ENV_PATTERN.sub(replace, value)
-
-        headers = {name: resolve(value) for name, value in self.config.headers.items()}
+        passthrough = self.config.project_env_passthrough
+        headers: dict[str, str] = {}
+        for name, value in self.config.headers.items():
+            if "${" in value:
+                headers[name] = _resolve_header_env(value, passthrough)
+            else:
+                headers[name] = value
         if self.config.auth_type == "bearer" and self.config.auth_token is not None:
             headers["authorization"] = f"Bearer {self.config.auth_token}"
         elif self.config.auth_type == "oauth" and oauth_token is not None:
@@ -813,6 +807,22 @@ class StreamableHTTPMCPClient(MCPClient):
                 scheme = "Bearer"
             headers["authorization"] = f"{scheme} {oauth_token.access_token}"
         return headers
+
+
+def _resolve_header_env(value: str, passthrough: tuple[str, ...]) -> str:
+    def replace(match: re.Match[str]) -> str:
+        variable = match.group(1)
+        try:
+            resolved = mcp_env_reference(variable, passthrough)
+        except ValueError as exc:
+            raise MCPHTTPError(0, str(exc)) from None
+        if resolved is None:
+            raise MCPHTTPError(
+                0, f"missing environment variable for MCP header: {variable}"
+            )
+        return resolved
+
+    return _ENV_PATTERN.sub(replace, value)
 
 
 async def _drain_pages(
@@ -853,7 +863,7 @@ async def _read_json_body(
 async def _response_detail(response: httpx.Response) -> str:
     body = await _read_capped_bytes(response, MAX_ERROR_DETAIL_BYTES)
     try:
-        value = json.loads(body)
+        value = fast_json.loads(body)
     except ValueError:
         return body.decode(errors="replace")[:1024]
     if type(value) is dict:
@@ -911,7 +921,7 @@ def _dispatch_sse_notification(
         notification_sink(method)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _SSEEvent:
     value: object
     event_id: bytes | None
@@ -989,10 +999,7 @@ async def _iter_sse_event_records(
     async def feed_data(data: bytes) -> None:
         nonlocal stripping_whitespace
         if stripping_whitespace:
-            offset = 0
-            while offset < len(data) and chr(data[offset]).isspace():
-                offset += 1
-            data = data[offset:]
+            data = data.lstrip(_SSE_WHITESPACE)
             if data:
                 stripping_whitespace = False
         await append_data(data)
@@ -1078,12 +1085,16 @@ async def _iter_sse_event_records(
                 while position < len(window):
                     cr = window.find(b"\r", position)
                     lf = window.find(b"\n", position)
-                    delimiters = [index for index in (cr, lf) if index >= 0]
-                    if not delimiters:
-                        charge(len(window) - position)
-                        await feed_line(window[position:], end_line=False)
-                        break
-                    delimiter = min(delimiters)
+                    if cr < 0:
+                        if lf < 0:
+                            charge(len(window) - position)
+                            await feed_line(window[position:], end_line=False)
+                            break
+                        delimiter = lf
+                    elif lf < 0 or cr < lf:
+                        delimiter = cr
+                    else:
+                        delimiter = lf
                     next_position = delimiter + 1
                     if window[delimiter] == 13:
                         if next_position < len(window) and window[next_position] == 10:

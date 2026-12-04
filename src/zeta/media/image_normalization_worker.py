@@ -142,6 +142,7 @@ def _image_payload(
     sent_dimensions: tuple[int, int],
     sent_format: str,
     note: str | None,
+    original_sha256: str | None = None,
 ) -> dict[str, object]:
     return {
         "kind": "image",
@@ -155,7 +156,9 @@ def _image_payload(
             "sent_width": sent_dimensions[0],
             "sent_height": sent_dimensions[1],
             "sent_format": sent_format,
-            "original_sha256": _sha256(handle),
+            "original_sha256": (
+                original_sha256 if original_sha256 is not None else _sha256(handle)
+            ),
             "note": note,
         },
     }
@@ -267,6 +270,7 @@ def _normalize_pillow(
                 sent_dimensions=original_dimensions,
                 sent_format=detected_format,
                 note=extra_note,
+                original_sha256=hashlib.sha256(data).hexdigest(),
             )
         if detected_format != "jpeg":
             try:
@@ -430,6 +434,7 @@ def _run(handle: BinaryIO, file_size: int, policy: ImagePolicy) -> dict[str, obj
                     sent_dimensions=fallback_dimensions,
                     sent_format=fallback_format,
                     note=None,
+                    original_sha256=hashlib.sha256(data).hexdigest(),
                 )
         if _stream_is_utf8(handle):
             return {"kind": "text"}

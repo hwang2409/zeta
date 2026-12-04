@@ -283,6 +283,11 @@ class FullScreenPromptSession(PromptSession[str]):
                 pass
 
 
+_INSERT_MODES: Final[frozenset[InputMode]] = frozenset(
+    {InputMode.INSERT, InputMode.INSERT_MULTIPLE}
+)
+
+
 class VimCursorShapeConfig(CursorShapeConfig):
     """Use a beam in insert mode and a block in every other vi mode.
 
@@ -297,10 +302,10 @@ class VimCursorShapeConfig(CursorShapeConfig):
     def get_cursor_shape(self, application: Application[Any]) -> CursorShape:
         if getattr(application, "editing_mode", None) is not EditingMode.VI:
             return CursorShape._NEVER_CHANGE
-        if self._insert_beam and getattr(application.vi_state, "input_mode", None) in {
-            InputMode.INSERT,
-            InputMode.INSERT_MULTIPLE,
-        }:
+        if (
+            self._insert_beam
+            and getattr(application.vi_state, "input_mode", None) in _INSERT_MODES
+        ):
             return CursorShape.BEAM
         return CursorShape.BLOCK
 
@@ -500,14 +505,16 @@ def build_key_bindings(
             and search_active()
         )
 
+    default_buffer_focused = has_focus(DEFAULT_BUFFER)
+
     @Condition
     def composer_focused() -> bool:
-        return has_focus(DEFAULT_BUFFER)()
+        return default_buffer_focused()
 
     @Condition
     def composer_vi_navigation_mode() -> bool:
         return (
-            has_focus(DEFAULT_BUFFER)()
+            default_buffer_focused()
             and get_app().editing_mode is EditingMode.VI
             and get_app().vi_state.input_mode is InputMode.NAVIGATION
         )
@@ -576,7 +583,7 @@ def build_key_bindings(
         return (
             interactions_enabled()
             and full_screen_mode()
-            and has_focus(DEFAULT_BUFFER)()
+            and default_buffer_focused()
             and composer_agent_navigation_ready is not None
             and composer_agent_navigation_ready()
             and not has_completions()

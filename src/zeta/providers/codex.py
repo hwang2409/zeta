@@ -30,12 +30,15 @@ from typing import Any
 import httpx
 
 from .completion import (
+    _ACTIVITY_REPORTER,
+    _NON_PROGRESS_EVENTS,
     MAX_STALL_RETRIES,
     TRANSPORT_IDLE_SECONDS,
     AuthIteratorProviderAttempt,
     CompletionControl,
     CompletionRun,
     ProviderAttempt,
+    TransportActivity,
     complete as own_completion,
     is_completion_sentinel,
     report_provider_record,
@@ -59,7 +62,6 @@ from .transport import (
     is_control_exception,
     request_error,
     retry_after_seconds,
-    sse_lines,
 )
 from .usage import normalize_usage
 from ..protocol.types import (
@@ -134,6 +136,19 @@ class _BlockState:
     text_parts: list[str] = field(default_factory=list)
     text_done: bool = False
 
+    def joined_text(self) -> str:
+        parts = self.text_parts
+        if not parts:
+            return ""
+        if len(parts) == 1:
+            return parts[0]
+        joined = "".join(parts)
+        self.text_parts = [joined]
+        return joined
+
+    def set_text(self, value: str) -> None:
+        self.text_parts = [value] if value else []
+
 
 @dataclass(slots=True)
 class _ReassemblyState:
@@ -152,13 +167,26 @@ class _ItemState:
     name: str = ""
     call_id: str = ""
     text: str = ""
-    arguments: str = ""
+    arguments_parts: list[str] = field(default_factory=list)
     summary_text: str = ""
     raw_text: str = ""
     encrypted_content: str | None = None
     completed_item: dict[str, Any] | None = None
     completion_status: object = None
     blocks: set[BlockKey] = field(default_factory=set)
+
+    def joined_arguments(self) -> str:
+        parts = self.arguments_parts
+        if not parts:
+            return ""
+        if len(parts) == 1:
+            return parts[0]
+        joined = "".join(parts)
+        self.arguments_parts = [joined]
+        return joined
+
+    def set_arguments(self, value: str) -> None:
+        self.arguments_parts = [value] if value else []
 
 
 class CodexBackend(CompletionBackend):
@@ -447,15 +475,75 @@ async def _decode_response(
                 diagnostics_path, provider="codex", count=reassembly.mismatches
             )
 
-    async for line in sse_lines(response):
-        record = decoder.feed(line)
-        if record is None:
+    activity_reporter = _ACTIVITY_REPORTER.get()
+    decoder_data = decoder.data
+    decoder_finish = decoder.finish
+    event_count = 0
+    async for line in response.aiter_lines():
+        if activity_reporter is not None:
+            activity_reporter(TransportActivity.TRANSPORT_ONLY)
+        if not line:
+            record = decoder_finish()
+            if record is None:
+                continue
+        else:
+            first = line[0]
+            if first == "d":
+                if line.startswith("data:"):
+                    decoder_data.append(
+                        line[6:] if len(line) > 5 and line[5] == " " else line[5:]
+                    )
+            elif first == "e" and line.startswith("event:"):
+                decoder.event = (
+                    line[7:] if len(line) > 6 and line[6] == " " else line[6:]
+                )
             continue
-        report_provider_record(record[1].get("type", record[0]))
-        progress.observe(record)
-        response_data["max_progress_gap_s"] = progress.maximum_gap_s()
         event, payload = record
-        response_data["event_count"] = response_data.get("event_count", 0) + 1
+        event_type = payload.get("type", event)
+        if activity_reporter is not None:
+            activity_reporter(
+                TransportActivity.TRANSPORT_ONLY
+                if event_type in _NON_PROGRESS_EVENTS
+                else TransportActivity.MODEL_PROGRESS
+            )
+        event_count += 1
+        if event_type == "response.output_text.delta" and response_state == "started":
+            now = monotonic()
+            gap = now - progress.last_at
+            progress.max_gap_s = max(progress.max_gap_s, gap)
+            progress.last_at = now
+            index = payload.get("output_index")
+            content_index = payload.get("content_index")
+            if (
+                type(index) is int
+                and index >= 0
+                and type(content_index) is int
+                and content_index >= 0
+            ):
+                item = items.get(index)
+                if (
+                    item is not None
+                    and item.state == "active"
+                    and item.kind == "message"
+                    and ("item_id" not in payload or payload["item_id"] == item.item_id)
+                ):
+                    block = blocks.get((index, "message", content_index))
+                    if (
+                        block is not None
+                        and block.kind == "output_text"
+                        and block.state == "active"
+                    ):
+                        delta = payload.get("delta")
+                        if type(delta) is str:
+                            block.text_parts.append(delta)
+                            yield StreamEvent(
+                                StreamEventType.MESSAGE_UPDATE, delta=delta
+                            )
+                            continue
+        else:
+            progress.observe(record)
+        response_data["max_progress_gap_s"] = progress.max_gap_s
+        response_data["event_count"] = event_count
         translated, response_state = _translate_event(
             event,
             payload,
@@ -474,8 +562,9 @@ async def _decode_response(
     if record is not None:
         report_provider_record(record[1].get("type", record[0]))
         progress.observe(record)
+        event_count += 1
         response_data["max_progress_gap_s"] = progress.maximum_gap_s()
-        response_data["event_count"] = response_data.get("event_count", 0) + 1
+        response_data["event_count"] = event_count
         translated, response_state = _translate_event(
             record[0],
             record[1],
@@ -755,7 +844,7 @@ def _translate_delta(
         delta = payload.get("delta")
         if type(delta) is not str:
             raise CodexStreamError("Codex tool delta is invalid")
-        item.arguments += delta
+        item.arguments_parts.append(delta)
         return StreamEvent(
             StreamEventType.MESSAGE_UPDATE,
             tool_call=ToolCall(item.call_id, item.name, {}),
@@ -906,11 +995,12 @@ def _finish_block(
             _reconcile_completed_text(block, complete_text, reassembly)
         complete_args = payload.get("arguments")
         if type(complete_args) is str and block.kind == "tool_call":
-            if item.arguments and complete_args != item.arguments:
+            streamed_args = item.joined_arguments()
+            if streamed_args and complete_args != streamed_args:
                 raise _stream_inconsistent(
                     "Codex completed arguments do not match deltas"
                 )
-            item.arguments = complete_args
+            item.set_arguments(complete_args)
     if event_type == "response.reasoning_summary_text.done":
         if block.text_done:
             raise CodexStreamError("Codex reasoning text stop is duplicated")
@@ -931,10 +1021,10 @@ def _reconcile_completed_text(
     complete_text: str,
     reassembly: _ReassemblyState,
 ) -> None:
-    streamed = "".join(block.text_parts)
+    streamed = block.joined_text()
     if streamed:
         reassembly.reconcile(complete_text, streamed)
-    block.text_parts = [complete_text]
+    block.set_text(complete_text)
 
 
 def _require_tool_match(actual: Any, streamed: Any, error: str) -> None:
@@ -1150,7 +1240,7 @@ def _merge_completed_item(
                 raise CodexStreamError("Codex completed message part is invalid")
             completed_parts.append((part_type, part[text_key]))
         streamed_parts = [
-            (blocks[key].kind, "".join(blocks[key].text_parts))
+            (blocks[key].kind, blocks[key].joined_text())
             for key in sorted(item.blocks)
             if key[1] == "message"
         ]
@@ -1170,7 +1260,7 @@ def _merge_completed_item(
                 raise CodexStreamError("Codex completed reasoning summary is invalid")
             completed_summary.append(part["text"])
         streamed_summary = [
-            "".join(blocks[key].text_parts)
+            blocks[key].joined_text()
             for key in sorted(item.blocks)
             if key[1] == "thinking"
         ]
@@ -1193,7 +1283,7 @@ def _merge_completed_item(
                     )
                 completed_raw.append(part["text"])
         streamed_raw = [
-            "".join(blocks[key].text_parts)
+            blocks[key].joined_text()
             for key in sorted(item.blocks)
             if key[1] == "thinking_raw"
         ]
@@ -1218,10 +1308,10 @@ def _merge_completed_item(
             raise CodexStreamError("Codex completed tool arguments are invalid")
         _require_tool_match(
             arguments,
-            item.arguments,
+            item.joined_arguments(),
             "Codex completed tool does not match its deltas",
         )
-        item.arguments = arguments
+        item.set_arguments(arguments)
     item.completed_item = dict(complete)
 
 
@@ -1232,6 +1322,6 @@ def _complete_item(item: _ItemState) -> list[ContentBlock]:
         if not item.summary_text and not item.encrypted_content and not item.raw_text:
             return []
         return [ThinkingContent(item.summary_text, item.encrypted_content)]
-    arguments = _parse_complete_object(item.arguments)
+    arguments = _parse_complete_object(item.joined_arguments())
     return [ToolUseContent(ToolCall(item.call_id, item.name, arguments))]
 

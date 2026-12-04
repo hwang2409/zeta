@@ -4785,8 +4785,11 @@ async def test_oauth_refresh_rejection_renders_as_login_problem(tmp_path: Path) 
     ids=["connect", "read", "timeout", "malformed"],
 )
 async def test_transport_failure_shapes_render_error_cards(
-    tmp_path: Path, error: Exception
+    tmp_path: Path, error: Exception, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(
+        "zeta.providers.completion.retry_wait_seconds", lambda *_args: 0.0
+    )
     app = TUIApp(
         AgentLoop(
             RaisedErrorBackend(error),
@@ -6733,7 +6736,7 @@ async def test_mcp_mount_notice_is_suppressed_after_terminal_restore(
         monkeypatch.setattr(session, "restore_terminal", restore_terminal)
         run_task = asyncio.create_task(app.run(session))
         await wait_until(lambda: app._input_loop_active)
-        pipe.send_text("\\x04")
+        pipe.send_text("\x04")
         await asyncio.wait_for(run_task, timeout=2)
 
     assert notices == []
@@ -6775,7 +6778,7 @@ async def test_mcp_notices_suppressed_while_suspended_for_fork_and_rendered_afte
         assert app.loop._mcp_notice_sink is not None
         app.loop._mcp_notice_sink("after resume")
         assert notices == ["after resume"]
-        pipe.send_text("\\x04")
+        pipe.send_text("\x04")
         await asyncio.wait_for(resumed_task, timeout=2)
 
 
@@ -8254,7 +8257,11 @@ async def test_verbose_transition_flushes_before_raw_event(
     tmp_path: Path,
     event: StreamEvent,
     raw_marker: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(
+        "zeta.providers.completion.retry_wait_seconds", lambda *_args: 0.0
+    )
     app = TUIApp(
         AgentLoop(
             EventBackend(event),
@@ -11076,13 +11083,14 @@ async def test_composer_screen_fill_is_scoped_to_multiline_input(
         cells = [screen.data_buffer[y][x] for y in range(24) for x in range(40)]
         composer_cells = [cell for cell in cells if "class:text-area" in cell.style]
         assert composer_cells
+        prompt_style = app._prompt_style()
         assert all(
-            app._prompt_style().get_attrs_for_style_str(cell.style).bgcolor
+            prompt_style.get_attrs_for_style_str(cell.style).bgcolor
             == palette.composer_fill.lstrip("#")
             for cell in composer_cells
         )
         assert all(
-            not app._prompt_style().get_attrs_for_style_str(cell.style).bgcolor
+            not prompt_style.get_attrs_for_style_str(cell.style).bgcolor
             for cell in cells
             if "class:text-area" not in cell.style
         )
@@ -16722,7 +16730,13 @@ async def test_cold_prompt_history_keys_follow_owned_navigation(
         session.app.output = DummyOutput()
         app._active_session = session
         changes: list[str] = []
-        session.default_buffer.on_text_changed += lambda buffer: changes.append(buffer.text)
+        text_changed = asyncio.Event()
+
+        def on_text_changed(buffer: object) -> None:
+            changes.append(buffer.text)  # type: ignore[attr-defined]
+            text_changed.set()
+
+        session.default_buffer.on_text_changed += on_text_changed
         processed_keys = 0
 
         def key_processed(_event: object) -> None:
@@ -16755,19 +16769,27 @@ async def test_cold_prompt_history_keys_follow_owned_navigation(
                     session.default_buffer.text = "exact child draft"
 
             if journey in {"up", "down", "child-up", "child-down"}:
+                async def wait_for_buffer_text(expected_text: str, error_msg: str) -> None:
+                    deadline = asyncio.get_running_loop().time() + 2.0
+                    while session.default_buffer.text != expected_text:
+                        remaining = deadline - asyncio.get_running_loop().time()
+                        if remaining <= 0:
+                            raise AssertionError(error_msg)
+                        text_changed.clear()
+                        if session.default_buffer.text == expected_text:
+                            break
+                        try:
+                            await asyncio.wait_for(text_changed.wait(), timeout=remaining)
+                        except TimeoutError as exc:
+                            raise AssertionError(error_msg) from exc
+
                 for index, expected in enumerate(reversed(prompts)):
                     before = processed_keys
+                    text_changed.clear()
                     pipe.send_text("\x1b[A")
-                    try:
-                        await wait_until(
-                            lambda expected=expected: (
-                                session.default_buffer.text == expected
-                            )
-                        )
-                    except AssertionError as exc:
-                        raise AssertionError(
-                            f"Up did not select prompt {expected!r}"
-                        ) from exc
+                    await wait_for_buffer_text(
+                        expected, f"Up did not select prompt {expected!r}"
+                    )
                     assert processed_keys > before
                     assert session.default_buffer.text == expected, (
                         f"Up did not select prompt {expected!r}"
@@ -16779,19 +16801,14 @@ async def test_cold_prompt_history_keys_follow_owned_navigation(
                     for expected in (*prompts[1:], restored_draft):
                         before = processed_keys
                         assert session.app.layout.has_focus(session.default_buffer)
+                        text_changed.clear()
                         pipe.send_text("\x1b[B")
-                        try:
-                            await wait_until(
-                                lambda expected=expected: (
-                                    session.default_buffer.text == expected
-                                )
-                            )
-                        except AssertionError as exc:
-                            raise AssertionError(
-                                f"Down expected {expected!r}, got "
-                                f"{session.default_buffer.text!r}; "
-                                f"index={app._agent_navigation.transcript_control.prompt_history._index}"
-                            ) from exc
+                        await wait_for_buffer_text(
+                            expected,
+                            f"Down expected {expected!r}, got "
+                            f"{session.default_buffer.text!r}; "
+                            f"index={app._agent_navigation.transcript_control.prompt_history._index}",
+                        )
             elif journey == "edit":
                 pipe.send_text("\x1b[A")
                 await wait_until(lambda: session.default_buffer.text == prompts[-1])

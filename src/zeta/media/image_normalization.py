@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -95,36 +96,13 @@ def _fits(
     )
 
 
-def _header(file_descriptor: int, file_size: int) -> _ImageHeader | None:
-    prefix = os.pread(file_descriptor, min(file_size, 64 * 1024), 0)
-    media_type = detect_image_media_type(prefix)
-    if media_type is None:
-        return None
-    dimensions = image_dimensions(
-        {"type": "image", "data": "", "mimeType": media_type}, prefix
-    )
-    if dimensions is None and media_type == "image/jpeg":
-        dimensions = jpeg_dimensions(
-            os.pread(file_descriptor, min(file_size, 8 * 1024 * 1024), 0)
-        )
-    if dimensions is None:
-        return None
-    fallback = _ImageHeader(
-        media_type,
-        media_type.removeprefix("image/"),
-        dimensions,
-        None,
-        None,
-    )
-    if dimensions[0] * dimensions[1] > MAX_NORMALIZABLE_PIXELS:
-        return fallback
+def _inspect_pil_header(
+    handle: io.BufferedIOBase | io.RawIOBase | io.BytesIO, fallback: _ImageHeader
+) -> _ImageHeader:
     try:
         from PIL import Image
 
-        with (
-            os.fdopen(os.dup(file_descriptor), "rb") as handle,
-            Image.open(handle) as image,
-        ):
+        with Image.open(handle) as image:
             format_name = _FORMAT_NAMES.get(image.format or "")
             if format_name is None:
                 return fallback
@@ -144,6 +122,68 @@ def _header(file_descriptor: int, file_size: int) -> _ImageHeader | None:
         return fallback
     except (OSError, RuntimeError, SyntaxError, ValueError):
         return fallback
+
+
+def _header_from_bytes(data: bytes) -> _ImageHeader | None:
+    media_type = detect_image_media_type(data)
+    if media_type is None:
+        return None
+    dimensions = image_dimensions(
+        {"type": "image", "data": "", "mimeType": media_type}, data
+    )
+    if dimensions is None and media_type == "image/jpeg":
+        dimensions = jpeg_dimensions(data)
+    if dimensions is None:
+        return None
+    fallback = _ImageHeader(
+        media_type,
+        media_type.removeprefix("image/"),
+        dimensions,
+        None,
+        None,
+    )
+    if dimensions[0] * dimensions[1] > MAX_NORMALIZABLE_PIXELS:
+        return fallback
+    with io.BytesIO(data) as handle:
+        return _inspect_pil_header(handle, fallback)
+
+
+def _header(
+    file_descriptor: int, file_size: int
+) -> tuple[_ImageHeader | None, bytes | None]:
+    prefix = os.pread(file_descriptor, min(file_size, 64 * 1024), 0)
+    prefetched = prefix if len(prefix) == file_size else None
+    media_type = detect_image_media_type(prefix)
+    if media_type is None:
+        return None, prefetched
+    dimensions = image_dimensions(
+        {"type": "image", "data": "", "mimeType": media_type}, prefix
+    )
+    if dimensions is None and media_type == "image/jpeg":
+        dimensions = jpeg_dimensions(
+            prefetched
+            if prefetched is not None
+            else os.pread(file_descriptor, min(file_size, 8 * 1024 * 1024), 0)
+        )
+    if dimensions is None:
+        return None, prefetched
+    fallback = _ImageHeader(
+        media_type,
+        media_type.removeprefix("image/"),
+        dimensions,
+        None,
+        None,
+    )
+    if dimensions[0] * dimensions[1] > MAX_NORMALIZABLE_PIXELS:
+        return fallback, prefetched
+    if prefetched is not None:
+        with io.BytesIO(prefetched) as handle:
+            return _inspect_pil_header(handle, fallback), prefetched
+    try:
+        with os.fdopen(os.dup(file_descriptor), "rb") as handle:
+            return _inspect_pil_header(handle, fallback), None
+    except OSError:
+        return fallback, None
 
 
 def _omitted(
@@ -169,20 +209,12 @@ def _omitted(
     )
 
 
-def _fast_path(
-    file_descriptor: int,
+def _fast_path_from_bytes(
+    data: bytes,
     file_size: int,
     policy: ImagePolicy,
     header: _ImageHeader,
 ) -> NormalizationResult | None:
-    if (
-        header.animated is not False
-        or header.orientation != 1
-        or header.format_name not in policy.accepted_formats
-        or not _fits(file_size, header.dimensions, header.media_type, policy)
-    ):
-        return None
-    data = _pread_all(file_descriptor, file_size)
     if detect_image_media_type(data, complete=True) is None:
         return None
     width, height = header.dimensions
@@ -200,6 +232,30 @@ def _fast_path(
             original_sha256=hashlib.sha256(data).hexdigest(),
         )
     )
+
+
+def _fast_path_eligible(
+    file_size: int, policy: ImagePolicy, header: _ImageHeader
+) -> bool:
+    return (
+        header.animated is False
+        and header.orientation == 1
+        and header.format_name in policy.accepted_formats
+        and _fits(file_size, header.dimensions, header.media_type, policy)
+    )
+
+
+def _fast_path(
+    file_descriptor: int,
+    file_size: int,
+    policy: ImagePolicy,
+    header: _ImageHeader,
+    prefetched: bytes | None = None,
+) -> NormalizationResult | None:
+    if not _fast_path_eligible(file_size, policy, header):
+        return None
+    data = prefetched if prefetched is not None else _pread_all(file_descriptor, file_size)
+    return _fast_path_from_bytes(data, file_size, policy, header)
 
 
 def _process_rss_bytes(process_id: int) -> int:
@@ -370,11 +426,22 @@ def _read_worker_result(
 async def normalize_image_bytes(data: bytes, policy: ImagePolicy) -> PreparedImage:
     """Normalize an in-memory image through the isolated worker."""
 
+    file_size = len(data)
+    header = _header_from_bytes(data)
+    if (
+        header is not None
+        and header.dimensions[0] * header.dimensions[1] <= MAX_NORMALIZABLE_PIXELS
+        and _fast_path_eligible(file_size, policy, header)
+    ):
+        fast = _fast_path_from_bytes(data, file_size, policy, header)
+        if fast is not None and fast.image is not None and fast.image.data is not None:
+            return fast.image
+
     with tempfile.TemporaryFile() as handle:
         handle.write(data)
         handle.flush()
         result = await prepare_image(
-            os.dup(handle.fileno()), file_size=len(data), policy=policy
+            os.dup(handle.fileno()), file_size=file_size, policy=policy
         )
     if result.image is None or result.image.data is None:
         detail = result.error or (result.image.note if result.image else None)
@@ -396,7 +463,7 @@ async def prepare_image(
 
     with ExitStack() as input_cleanup:
         input_cleanup.callback(os.close, file_descriptor)
-        header = _header(file_descriptor, file_size)
+        header, prefetched = _header(file_descriptor, file_size)
         if (
             header is not None
             and header.dimensions[0] * header.dimensions[1] > MAX_NORMALIZABLE_PIXELS
@@ -409,7 +476,7 @@ async def prepare_image(
                 "the original remains available at the reported path.",
             )
         if header is not None:
-            fast = _fast_path(file_descriptor, file_size, policy, header)
+            fast = _fast_path(file_descriptor, file_size, policy, header, prefetched)
             if fast is not None:
                 return fast
 

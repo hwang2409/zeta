@@ -14,6 +14,9 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from zeta.protocol._fast_json import dumps_bytes as fast_json_dumps_bytes
+from zeta.protocol._fast_json import loads as fast_json_loads
+
 from ..oauth import CredentialReadError
 
 if TYPE_CHECKING:
@@ -161,13 +164,23 @@ def _codex_window(
     )
 
 
-def read_usage(store: AccountStore, account: AccountId, *, now: datetime | None = None) -> UsageState:
+def read_usage(
+    store: AccountStore,
+    account: AccountId,
+    *,
+    now: datetime | None = None,
+    _home_fd: int | None = None,
+) -> UsageState:
     now = _utc(now or datetime.now(UTC))
     try:
-        raw = store._read_usage_bytes(account)
+        raw = (
+            store._read_usage_bytes_at(_home_fd, account)
+            if _home_fd is not None
+            else store._read_usage_bytes(account)
+        )
         if raw is None:
             return UsageState(None, "usage unknown")
-        value = json.loads(raw)
+        value = fast_json_loads(raw)
         if not isinstance(value, Mapping) or value.get("version") != 1:
             raise ValueError
         snapshot = _snapshot_from_json(value) if value.get("captured_at") else None
@@ -378,7 +391,7 @@ class AccountUsage:
         }
         if snapshot is not None:
             value.update(_snapshot_json(snapshot))
-        data = (json.dumps(value, separators=(",", ":"), sort_keys=True) + "\n").encode()
+        data = fast_json_dumps_bytes(value, sort_keys=True) + b"\n"
         self.store._write_usage_bytes(account, data)
 
 
@@ -410,13 +423,13 @@ def clear_auth_error(store: AccountStore, account: AccountId) -> None:
         if raw is None:
             return
         try:
-            value = json.loads(raw)
+            value = fast_json_loads(raw)
         except ValueError:  # includes bad UTF-8; read_usage already shows it as invalid
             return
         if not isinstance(value, dict) or value.get("last_error") != _AUTH_ERROR:
             return
         value["last_error"] = None
-        data = (json.dumps(value, separators=(",", ":"), sort_keys=True) + "\n").encode()
+        data = fast_json_dumps_bytes(value, sort_keys=True) + b"\n"
         store._write_usage_bytes(account, data)
 
 

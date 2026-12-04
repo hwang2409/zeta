@@ -6,6 +6,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 _PRIVATE = ContextVar("private_http_io", default=False)
+_BASE_LOGGER_NAMES = frozenset(("asyncio", "httpx", "httpcore"))
+_BASE_PREFIXES = ("httpcore.",)
 
 
 def _public_http_record(_record: logging.LogRecord) -> bool:
@@ -15,9 +17,12 @@ def _public_http_record(_record: logging.LogRecord) -> bool:
 @contextmanager
 def private_http_io(*extra_prefixes: str) -> Iterator[None]:
     # At DEBUG, httpcore can log response headers verbatim.
-    for name, logger in logging.Logger.manager.loggerDict.copy().items():
-        if isinstance(logger, logging.Logger) and (
-            name in ("asyncio", "httpx", "httpcore") or name.startswith(("httpcore.", *extra_prefixes))
+    prefixes = ("httpcore.", *extra_prefixes) if extra_prefixes else _BASE_PREFIXES
+    for name, logger in list(logging.Logger.manager.loggerDict.items()):
+        if (
+            isinstance(logger, logging.Logger)
+            and (name in _BASE_LOGGER_NAMES or name.startswith(prefixes))
+            and _public_http_record not in logger.filters
         ):
             logger.addFilter(_public_http_record)
     token = _PRIVATE.set(True)

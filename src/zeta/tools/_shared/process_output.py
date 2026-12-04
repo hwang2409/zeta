@@ -20,7 +20,7 @@ def task_exit_headline(task_id: str, exit_code: int | None, command: str, note: 
 def output_tail(output: bytearray | None) -> str:
     if not output:
         return ""
-    return "\n".join(bytes(output)[-2_048:].decode(errors="replace").splitlines()[-20:])
+    return "\n".join(output[-2_048:].decode(errors="replace").splitlines()[-20:])
 
 
 def utf8_chunk(data: bytes, limit: int) -> bytes:
@@ -48,6 +48,8 @@ def utf8_char_chunk(data: bytes, limit: int) -> bytes:
     """Cap decoded UTF-8 characters without advancing past retained bytes."""
     if limit == 0:
         return b""
+    if len(data) <= limit:
+        return data
     if data.isascii():
         return data[:limit]
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")

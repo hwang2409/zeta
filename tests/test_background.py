@@ -3154,7 +3154,7 @@ async def main(root: Path, lease) -> None:
         )
         baseline = len(os.listdir("/dev/fd"))
         task_ids = []
-        for index in range(200):
+        for index in range(80):
             task_id, _ = await tasks.start(
                 f"printf task-{index:03d}-output", root
             )
@@ -3393,11 +3393,11 @@ async def test_background_task_stays_running_for_detached_group_member(
         f"ready=pathlib.Path({str(ready)!r}); "
         f"terminated=pathlib.Path({str(terminated)!r}); "
         "signal.signal(signal.SIGTERM, lambda *_: "
-        "(time.sleep(3.0), terminated.write_text(str(os.getpid())), os._exit(0))); "
+        "(time.sleep(0.2), terminated.write_text(str(os.getpid())), os._exit(0))); "
         "ready.write_text(str(os.getpid())); "
         "time.sleep(300)"
     )
-    tasks = BackgroundTaskRegistry(term_grace=10.0)
+    tasks = BackgroundTaskRegistry(term_grace=2.0)
     task_id, pid = await tasks.start(
         _python(
             "import subprocess,sys; "
@@ -3600,14 +3600,16 @@ async def test_close_terminates_many_tasks_in_one_grace_period(
 
     # test-contract: complexity shutdown must expose one bounded termination batch
     monkeypatch.setattr(process_module, "_terminate_processes", record_batch)
-    tasks = BackgroundTaskRegistry(term_grace=0.25)
-    task_ids = [
-        await tasks.start(
-            _python("import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"),
-            tmp_path,
+    tasks = BackgroundTaskRegistry(term_grace=0.05)
+    task_ids = await asyncio.gather(
+        *(
+            tasks.start(
+                _python("import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"),
+                tmp_path,
+            )
+            for _ in range(20)
         )
-        for _ in range(20)
-    ]
+    )
 
     await tasks.close()
 

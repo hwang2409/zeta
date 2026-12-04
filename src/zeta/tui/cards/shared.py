@@ -53,22 +53,29 @@ def scan_tool_output(content: str) -> BoundedToolOutput:
     """Read a bounded prefix of tool output without building line lists."""
 
     lines: list[str] = []
+    append = lines.append
+    find = content.find
+    content_len = len(content)
     start = 0
-    scan_end = min(len(content), MAX_TOOL_SCAN_BYTES)
+    scan_end = min(content_len, MAX_TOOL_SCAN_BYTES)
+    max_slice = MAX_RESULT + 1
     truncated = False
-    while start < len(content) and len(lines) < MAX_TOOL_SCAN_LINES:
-        newline = content.find("\n", start, scan_end)
+    while start < content_len and len(lines) < MAX_TOOL_SCAN_LINES:
+        newline = find("\n", start, scan_end)
         if newline < 0:
             end = scan_end
-            line = content[start:end]
-            lines.append(line.removesuffix("\r")[: MAX_RESULT + 1])
-            if end < len(content):
+            line_end = end - 1 if end > start and content[end - 1] == "\r" else end
+            append(content[start : min(line_end, start + max_slice)])
+            if end < content_len:
                 truncated = True
-            start = len(content)
+            start = content_len
             break
-        lines.append(content[start:newline].removesuffix("\r")[: MAX_RESULT + 1])
+        line_end = (
+            newline - 1 if newline > start and content[newline - 1] == "\r" else newline
+        )
+        append(content[start : min(line_end, start + max_slice)])
         start = newline + 1
-    if start < len(content):
+    if start < content_len:
         truncated = True
     return BoundedToolOutput(
         tuple(lines),
@@ -80,10 +87,18 @@ def scan_tool_output(content: str) -> BoundedToolOutput:
 def infer_language(path: str) -> str:
     """Return the syntax lexer for a path, with text as the safe fallback."""
 
+    if "\\" not in path:
+        name = path.rstrip("/").rsplit("/", 1)[-1]
+        dot = name.rfind(".")
+        if 0 < dot < len(name) - 1:
+            return LANGUAGE_BY_EXTENSION.get(name[dot:].lower(), "text")
+        return "text"
     return LANGUAGE_BY_EXTENSION.get(PurePath(path).suffix.lower(), "text")
 
 
 def _cell_prefix(text: str, width: int) -> int:
+    if text.isascii() and text.isprintable():
+        return min(len(text), max(1, width))
     cells = 0
     for index, character in enumerate(text):
         step = get_cwidth(character)
@@ -93,37 +108,65 @@ def _cell_prefix(text: str, width: int) -> int:
     return len(text)
 
 
-def _wrap_prefix(text: str, width: int, *, prefer_boundaries: bool) -> int:
-    split = _cell_prefix(text, width)
+def _wrap_prefix(
+    text: str,
+    width: int,
+    *,
+    prefer_boundaries: bool,
+    ascii_printable: bool = False,
+) -> int:
+    split = min(len(text), width) if ascii_printable else _cell_prefix(text, width)
     if not prefer_boundaries:
         return split
-    separator = max(text.rfind(mark, 0, split) for mark in "/-_.")
+    separator = max(
+        text.rfind("/", 0, split),
+        text.rfind("-", 0, split),
+        text.rfind("_", 0, split),
+        text.rfind(".", 0, split),
+    )
     if separator < 0:
         return split
     split = separator + 1
-    while split < len(text) and get_cwidth(text[split]) == 0:
-        split += 1
+    if not ascii_printable:
+        while split < len(text) and get_cwidth(text[split]) == 0:
+            split += 1
     return split
 
 
 def _wrap_by_cells(text: str, width: int, *, prefer_boundaries: bool) -> list[str]:
     width = max(1, width)
     lines: list[str] = []
+    append = lines.append
     for paragraph in text.splitlines() or [""]:
+        ascii_printable = paragraph.isascii() and paragraph.isprintable()
         current = ""
+        current_width = 0
         for word in paragraph.split() or [""]:
-            piece = f"{current} {word}".strip()
-            if get_cwidth(piece) <= width:
-                current = piece
+            word_width = len(word) if ascii_printable else get_cwidth(word)
+            if not current:
+                if word_width <= width:
+                    current = word
+                    current_width = word_width
+                    continue
+            elif current_width + 1 + word_width <= width:
+                current = f"{current} {word}"
+                current_width += 1 + word_width
                 continue
-            if current:
-                lines.append(current)
-            while get_cwidth(word) > width:
-                split = _wrap_prefix(word, width, prefer_boundaries=prefer_boundaries)
-                lines.append(word[:split])
+            else:
+                append(current)
+            while word_width > width:
+                split = _wrap_prefix(
+                    word,
+                    width,
+                    prefer_boundaries=prefer_boundaries,
+                    ascii_printable=ascii_printable,
+                )
+                append(word[:split])
                 word = word[split:]
+                word_width = len(word) if ascii_printable else get_cwidth(word)
             current = word
-        lines.append(current)
+            current_width = word_width
+        append(current)
     return lines
 
 

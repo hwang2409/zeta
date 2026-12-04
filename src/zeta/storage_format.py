@@ -25,6 +25,7 @@ from typing import Any, Final, Self
 
 from ._unix_permissions import make_private_directory
 from .locking import format_lock, open_created, shape_lock
+from .protocol import _fast_json as fast_json
 
 WRITER_EPOCH: Final = 13
 P06_FEATURE_EPOCH: Final = 6
@@ -379,8 +380,8 @@ def reject_unknown_keys(payload: Mapping[str, object], shape: str) -> None:
     accepted = ACCEPTED_KEY_SETS.get(shape)
     if accepted is None:
         raise StorageFormatError(f"stored key shape is not registered: {shape}")
-    unknown = set(payload) - accepted
-    if unknown:
+    if not payload.keys() <= accepted:
+        unknown = set(payload) - accepted
         raise StorageFormatError(
             f"unknown keys for {shape}: {sorted(unknown)!r}"
         )
@@ -1070,6 +1071,20 @@ def _mapping_at(
     return parent, path[-1]
 
 
+_JSON_PRIMITIVES = (str, int, float, bool, type(None))
+
+
+def _clone_json(value: Any) -> Any:
+    t = type(value)
+    if t in _JSON_PRIMITIVES:
+        return value
+    if t is dict:
+        return {k: _clone_json(v) for k, v in value.items()}
+    if t is list:
+        return [_clone_json(v) for v in value]
+    return copy.deepcopy(value)
+
+
 def _merge_mapping(existing: dict[str, Any], value: Mapping[str, Any]) -> None:
     for key, child in value.items():
         if type(key) is not str:
@@ -1078,7 +1093,7 @@ def _merge_mapping(existing: dict[str, Any], value: Mapping[str, Any]) -> None:
         if type(child) is dict and type(current) is dict:
             _merge_mapping(current, child)
         else:
-            existing[key] = copy.deepcopy(child)
+            existing[key] = _clone_json(child)
 
 
 def apply_mutations(raw: object, mutations: Iterable[Mutation]) -> dict[str, Any]:
@@ -1086,7 +1101,7 @@ def apply_mutations(raw: object, mutations: Iterable[Mutation]) -> dict[str, Any
 
     if type(raw) is not dict:
         raise StorageFormatError("stored JSON root must be an object")
-    return _apply_mutations_in_place(copy.deepcopy(raw), mutations)
+    return _apply_mutations_in_place(_clone_json(raw), mutations)
 
 
 def _apply_mutations_in_place(
@@ -1103,7 +1118,7 @@ def _apply_mutations_in_place(
         if isinstance(mutation, DeleteValue):
             parent.pop(key, None)
         elif isinstance(mutation, ReplaceSubtree):
-            parent[key] = copy.deepcopy(mutation.value)
+            parent[key] = _clone_json(mutation.value)
         elif isinstance(mutation, PatchRecords):
             parent[key] = _apply_record_mutations(
                 parent.get(key, []),
@@ -1111,13 +1126,14 @@ def _apply_mutations_in_place(
                 identity=mutation.identity,
                 delete_ids=mutation.delete_ids,
                 name=".".join(mutation.path),
+                in_place=True,
             )
         else:
             current = parent.get(key)
             if type(mutation.value) is dict and type(current) is dict:
                 _merge_mapping(current, mutation.value)
             else:
-                parent[key] = copy.deepcopy(mutation.value)
+                parent[key] = _clone_json(mutation.value)
     return output
 
 
@@ -1155,7 +1171,7 @@ def _record_id(
         not isinstance(value, (str, int)) or isinstance(value, bool) for value in values
     ):
         raise StorageFormatError(f"stored JSON record identity is invalid: {name}")
-    return json.dumps(values, separators=(",", ":"))
+    return fast_json.dumps_str(values)
 
 
 def _apply_record_mutations(
@@ -1165,11 +1181,12 @@ def _apply_record_mutations(
     identity: str | tuple[str, ...],
     delete_ids: Iterable[str],
     name: str,
+    in_place: bool = False,
 ) -> list[dict[str, Any]]:
     if type(raw) is not list or any(type(item) is not dict for item in raw):
         raise StorageFormatError(f"stored JSON record collection is invalid: {name}")
 
-    output = copy.deepcopy(raw)
+    output = raw if in_place else _clone_json(raw)
     positions: dict[str, int] = {}
     for index, record in enumerate(output):
         record_id = _record_id(record, identity, name)
@@ -1192,6 +1209,8 @@ def _apply_record_mutations(
             _merge_mapping(current, record)
             output.append(current)
 
+    if not deleted:
+        return output
     return [
         record for record in output if _record_id(record, identity, name) not in deleted
     ]
@@ -1236,18 +1255,16 @@ class WriterLease:
             try:
                 fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd)
             except FileNotFoundError:
-                raw = {} if initial is None else copy.deepcopy(initial)
+                raw = {} if initial is None else _clone_json(initial)
             else:
                 try:
                     with os.fdopen(fd, "rb") as stream:
-                        raw = json.load(stream)
+                        raw = fast_json.loads(stream.read())
                 except (OSError, ValueError) as exc:
                     raise StorageFormatError(f"stored JSON is invalid: {name}") from exc
             # The parse is owned here, so it is patched without a whole-file copy.
             output = _apply_mutations_in_place(raw, mutations)
-            encoded = (
-                json.dumps(output, separators=(",", ":"), sort_keys=True) + "\n"
-            ).encode()
+            encoded = fast_json.dumps_bytes(output, sort_keys=True) + b"\n"
             publish(directory_fd, name, encoded)
             return output
 
@@ -1273,13 +1290,13 @@ class WriterLease:
             try:
                 fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd)
             except FileNotFoundError:
-                raw: object = ([] if not path else {}) if initial is None else initial
+                raw: object = ([] if not path else {}) if initial is None else _clone_json(initial)
                 exists = False
             else:
                 exists = True
                 try:
                     with os.fdopen(fd, "rb") as stream:
-                        raw = json.load(stream)
+                        raw = fast_json.loads(stream.read())
                 except (ValueError, RecursionError) as exc:
                     if on_invalid_json is not None:
                         on_invalid_json()
@@ -1289,6 +1306,8 @@ class WriterLease:
             if validate is not None and exists:
                 validate(raw)
             records = raw
+            parent: dict[str, Any] | None = None
+            key = ""
             if path:
                 if type(raw) is not dict:
                     raise StorageFormatError("stored JSON root must be an object")
@@ -1300,13 +1319,13 @@ class WriterLease:
                 identity=identity,
                 delete_ids=delete_ids,
                 name=name,
+                in_place=True,
             )
             published: object = output
-            if path:
-                published = apply_mutations(raw, (ReplaceSubtree(path, output),))
-            encoded = (
-                json.dumps(published, separators=(",", ":"), sort_keys=True) + "\n"
-            ).encode()
+            if parent is not None:
+                parent[key] = output
+                published = raw
+            encoded = fast_json.dumps_bytes(published, sort_keys=True) + b"\n"
             publish(directory_fd, name, encoded)
             return output
 

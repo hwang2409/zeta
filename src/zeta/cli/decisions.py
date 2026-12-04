@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
-import json
 import sys
-from pathlib import Path
 
 
 def add_subcommand(commands: argparse._SubParsersAction) -> None:
@@ -38,8 +35,14 @@ def add_subcommand(commands: argparse._SubParsersAction) -> None:
 
 def run(args: argparse.Namespace) -> int:
     try:
+        import asyncio
+        from pathlib import Path
+
+        import orjson
+
         from ..codex import CodexBackendError
         from ..decisions import DecisionsRequest, decide
+        from ..protocol import _fast_json
 
         try:
             text = (
@@ -51,9 +54,9 @@ def run(args: argparse.Namespace) -> int:
 
         try:
             questions = (
-                json.loads(Path(args.questions).read_text(encoding="utf-8"))
+                _fast_json.loads(Path(args.questions).read_bytes())
                 if args.questions is not None
-                else [json.loads(question) for question in args.question]
+                else [_fast_json.loads(question) for question in args.question]
             )
         except OSError:
             print("zeta decisions: could not read the questions file", file=sys.stderr)
@@ -72,7 +75,13 @@ def run(args: argparse.Namespace) -> int:
             # The client exposes only sanitized error messages.
             print(f"zeta decisions: {exc}", file=sys.stderr)
             return 1
-        print(json.dumps(response["answers"], indent=2))
+        try:
+            rendered = orjson.dumps(response["answers"], option=orjson.OPT_INDENT_2).decode("utf-8")
+        except TypeError:
+            import json
+
+            rendered = json.dumps(response["answers"], indent=2)
+        print(rendered)
         return 0
     except KeyboardInterrupt:
         return 130

@@ -72,6 +72,12 @@ if TYPE_CHECKING:
 
 USER_MESSAGE_MAX_BYTES = 262_144
 CONTROLLER_HANDOFF_DEADLINE_SECONDS = 10.0
+_END_MESSAGE_EVENTS = frozenset(
+    {StreamEventType.MESSAGE_START, StreamEventType.ASSISTANT_RESET}
+)
+_APPROVAL_STREAM_EVENTS = frozenset(
+    {StreamEventType.TOOL_APPROVAL_START, StreamEventType.TOOL_APPROVAL_END}
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1163,12 +1169,9 @@ class ServeControl:
         if in_flight is not None:
             if kind is StreamEventType.AGENT_START:
                 in_flight.start_run(session_id)
-            elif kind in {StreamEventType.MESSAGE_START, StreamEventType.ASSISTANT_RESET}:
+            elif kind in _END_MESSAGE_EVENTS:
                 in_flight.end_message()
-        if kind not in {
-            StreamEventType.TOOL_APPROVAL_START,
-            StreamEventType.TOOL_APPROVAL_END,
-        }:
+        if kind not in _APPROVAL_STREAM_EVENTS:
             self._end_stale_approvals(session_id)
         if kind is StreamEventType.MESSAGE_UPDATE:
             delta = event.delta

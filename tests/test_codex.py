@@ -3308,8 +3308,14 @@ async def test_stream_rejects_in_progress_completed_message(tmp_path: Path) -> N
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["reasoning", "function_call"])
 async def test_stream_rejects_in_progress_completed_items(
-    tmp_path: Path, kind: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
 ) -> None:
+    async def no_sleep(delay: float) -> None:
+        del delay
+
+    monkeypatch.setattr(codex_module.asyncio, "sleep", no_sleep)
     if kind == "reasoning":
         item = {
             "type": "reasoning",

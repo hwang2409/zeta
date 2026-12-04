@@ -82,6 +82,11 @@ from ..registry import (
 from .approval import ChildApprovalPolicy  # noqa: F401
 
 _TRUNCATION_NOTE = "\n[truncated]"
+_TRUNCATION_NOTE_JSON_LEN = len(encode_json(_TRUNCATION_NOTE))
+_CONTROL_CHAR_TABLE = dict.fromkeys((*range(32), 127), " ")
+_NUMERIC_TYPES = (int, float)
+_REPORT_STATUSES = frozenset({"done", "blocked", "failed"})
+_RECOVERABLE_OWNER_STATES = frozenset({None, "recovery"})
 _TERMINAL_AGENT_STATES = frozenset(
     {"completed", "failed", "canceled", "turn_limit"}
 )
@@ -148,7 +153,7 @@ def _agent_status_elapsed(
         raise ValueError("invalid child timestamps") from exc
     if finished_at is not None and stored_elapsed is not _MISSING:
         elapsed = max(0.0, float(stored_elapsed))
-    elif type(started_monotonic) in {int, float} and monotonic_pid == os.getpid():
+    elif type(started_monotonic) in _NUMERIC_TYPES and monotonic_pid == os.getpid():
         elapsed = max(0.0, time.monotonic() - started_monotonic)
     else:
         elapsed = max(0.0, (ended - started).total_seconds())
@@ -177,11 +182,7 @@ def _status_text(value: object, field: str, default: str = "") -> str:
 
 def _sanitize_status_reason(value: object) -> str:
     try:
-        text = str(value)
-        sanitized = "".join(
-            character if ord(character) >= 32 and ord(character) != 127 else " "
-            for character in text
-        ).strip()
+        sanitized = str(value).translate(_CONTROL_CHAR_TABLE).strip()
     except BaseException:  # noqa: BLE001 - formatting must not break the boundary
         return _STATUS_REASON_FALLBACK
     return _truncate_status_text(
@@ -281,28 +282,40 @@ def _agent_output_page(
     max_bytes: int,
 ) -> dict[str, object] | None:
     total = len(output)
+    full_size = len(output.encode("utf-8"))
     requested_end = total if limit is None else min(total, offset + limit)
 
     def build(candidate: str, candidate_end: int) -> dict[str, object]:
-        block = text_block(candidate, full_size=len(output.encode("utf-8")))
+        truncated = candidate_end < total
+        block = text_block(candidate, full_size=full_size)
         block["full_size_chars"] = total
-        block["truncated"] = candidate_end < total
-        if candidate_end < total:
+        block["truncated"] = truncated
+        structured: dict[str, object] = {
+            "handle": handle,
+            "offset": offset,
+            "truncated": truncated,
+            "total": total,
+        }
+        if truncated:
             block["next_offset"] = candidate_end
+            structured["next_offset"] = candidate_end
         return {
             "content": [block],
             "isError": False,
-            "structuredContent": {
-                "handle": handle,
-                "offset": offset,
-                "truncated": candidate_end < total,
-                "total": total,
-                **({"next_offset": candidate_end} if candidate_end < total else {}),
-            },
+            "structuredContent": structured,
         }
 
+    # Fast path: requested slice already fits without binary search.
+    # Every character takes >= 1 byte in JSON, so slices longer than max_bytes cannot fit.
+    if requested_end - offset <= max_bytes:
+        result = build(output[offset:requested_end], requested_end)
+        if len(encode_json(result)) <= max_bytes:
+            return result
+        high = requested_end - 1
+    else:
+        high = offset + max_bytes
+
     low = offset
-    high = requested_end
     while low < high:
         middle = (low + high + 1) // 2
         result = build(output[offset:middle], middle)
@@ -533,7 +546,7 @@ def _project_agent_status(
             entry.data.get("report_status")
             for entry in reversed(notifications)
             if entry.data.get("child_instance_id") == handle
-            and entry.data.get("report_status") in {"done", "blocked", "failed"}
+            and entry.data.get("report_status") in _REPORT_STATUSES
         ),
         None,
     )
@@ -569,8 +582,7 @@ def _is_finished_agent_status(child: dict[str, StructuredContentValue]) -> bool:
 def _truncate_status_text(value: str, max_bytes: int) -> str:
     if len(encode_json(value)) <= max_bytes:
         return value
-    note_size = len(encode_json(_TRUNCATION_NOTE))
-    if max_bytes <= note_size:
+    if max_bytes <= _TRUNCATION_NOTE_JSON_LEN:
         return ""
     low = 0
     high = len(value)
@@ -597,35 +609,25 @@ def _status_response(
     idle_usage: dict[str, object] | None = None,
     session_accounts: Sequence[AccountStatus] = (),
 ) -> dict[str, object]:
-    details = "\n".join(
-        (
-            "child {handle}: state: {state}; started_at: {started_at}; "
-            "finished_at: {finished_at}; elapsed: {elapsed:.2f}s; "
-            "turns_used: {turns_used}; step: {current_step}; "
-            "{cwd_field}result: {final_result}{report_status_field}{reason_field}"
-        ).format(
-            **{
-                **child,
-                "final_result": child.get("final_result", ""),
-                "cwd_field": (
-                    f"cwd: {child['cwd']}; " if child.get("cwd") else ""
-                ),
-                "report_status_field": (
-                    f"; report_status: {child['report_status']}"
-                    if child.get("report_status")
-                    else ""
-                ),
-                "reason_field": (
-                    f"; reason: {child['reason']}" if child.get("reason") else ""
-                ),
-            }
+    detail_lines: list[str] = []
+    for child in children:
+        cwd = child.get("cwd")
+        cwd_field = f"cwd: {cwd}; " if cwd else ""
+        report_status = child.get("report_status")
+        report_status_field = f"; report_status: {report_status}" if report_status else ""
+        reason = child.get("reason")
+        reason_field = f"; reason: {reason}" if reason else ""
+        status = project_account_status(child.get("account_status"))
+        account_field = f"; account: {account_status_text(status)}" if status is not None else ""
+        detail_lines.append(
+            f"child {child['handle']}: state: {child['state']}; "
+            f"started_at: {child['started_at']}; finished_at: {child['finished_at']}; "
+            f"elapsed: {child['elapsed']:.2f}s; turns_used: {child['turns_used']}; "
+            f"step: {child['current_step']}; {cwd_field}"
+            f"result: {child.get('final_result', '')}{report_status_field}{reason_field}"
+            f"{format_agent_stats(child)}{account_field}"
         )
-        + format_agent_stats(child)
-        + (f"; account: {account_status_text(status)}" if (
-            status := project_account_status(child.get("account_status"))
-        ) is not None else "")
-        for child in children
-    )
+    details = "\n".join(detail_lines)
     omission_notice = (
         f"\n{finished_omitted} finished children omitted (query by handle for results)"
         if finished_omitted
@@ -831,7 +833,7 @@ def _read_agent_status(
                 if (
                     running_handles is not None
                     and handle not in running_handles
-                    and owner_state in {None, "recovery"}
+                    and owner_state in _RECOVERABLE_OWNER_STATES
                     and item["state"] in _AGENT_STATES_REQUIRING_OWNER
                 ):
                     item = _lost_agent_status(

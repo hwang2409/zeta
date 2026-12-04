@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import re
@@ -15,6 +14,7 @@ from urllib.parse import urlparse
 from ..config.tool_policy import MCP_TOOL_SEPARATOR
 from ..core.process_env import credential_env_passthrough, is_credential_env_name
 from ..core.session import env_home, login_home
+from ..protocol import _fast_json as fast_json
 from .filename import encode_mcp_filename
 
 logger = logging.getLogger(__name__)
@@ -217,9 +217,8 @@ def _read_mcp_document(path: Path) -> dict[str, object]:
     if not path.exists():
         return {}
     try:
-        with path.open(encoding="utf-8") as handle:
-            value = json.load(handle)
-    except (json.JSONDecodeError, OSError) as exc:
+        value = fast_json.loads(path.read_bytes())
+    except (ValueError, OSError) as exc:
         raise MCPConfigError(f"could not read MCP config {path}: {exc}") from exc
     if type(value) is not dict:
         raise MCPConfigError(f"MCP config must be an object: {path}")

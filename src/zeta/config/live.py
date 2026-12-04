@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
@@ -102,7 +103,7 @@ class LiveConfigCandidate:
 
 def _stat(path: Path) -> _FileStat | None:
     try:
-        value = path.stat()
+        value = os.stat(path)
     except OSError:
         return None
     return value.st_mtime_ns, value.st_size, value.st_ino, value.st_mode
@@ -111,15 +112,32 @@ def _stat(path: Path) -> _FileStat | None:
 def _agent_manifest(scope: LiveConfigScope) -> _Manifest:
     manifest: list[tuple[str, _FileStat | None]] = []
     for root in (scope.home / "agents", scope.project_dir / ".zeta" / "agents"):
+        root_str = str(root)
         try:
-            entries = sorted(root.iterdir(), key=lambda path: path.name)
+            with os.scandir(root_str) as it:
+                entries = [
+                    entry
+                    for entry in it
+                    if entry.name.lower().endswith(".md")
+                ]
         except OSError:
-            manifest.append((str(root), None))
+            manifest.append((root_str, None))
             continue
-        manifest.append((str(root), _stat(root)))
-        for path in entries:
-            if path.suffix.casefold() == ".md":
-                manifest.append((str(path), _stat(path)))
+        manifest.append((root_str, _stat(root)))
+        if entries:
+            entries.sort(key=lambda entry: entry.name)
+            for entry in entries:
+                try:
+                    st = entry.stat()
+                    stat_val: _FileStat | None = (
+                        st.st_mtime_ns,
+                        st.st_size,
+                        st.st_ino,
+                        st.st_mode,
+                    )
+                except OSError:
+                    stat_val = None
+                manifest.append((entry.path, stat_val))
     return tuple(manifest)
 
 
@@ -169,6 +187,8 @@ def _retained_agents(current: AgentCatalog, discovered: AgentCatalog) -> AgentCa
 
 
 def _delta(old: tuple[Any, ...], new: tuple[Any, ...]) -> CatalogDelta:
+    if old is new or old == new:
+        return CatalogDelta()
     old_by_name = {item.name: item for item in old}
     new_by_name = {item.name: item for item in new}
     old_names = set(old_by_name)

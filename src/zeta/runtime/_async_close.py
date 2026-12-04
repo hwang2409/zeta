@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 _BACKGROUND_CLOSE_TASKS: set[asyncio.Task[object]] = set()
+_CONTROL_EXCEPTIONS = (asyncio.CancelledError, GeneratorExit)
 CloseFailureReporter = Callable[[int, BaseException], None]
 
 
@@ -66,7 +67,7 @@ def report_loop_cleanup_failure(
 
 
 def is_control_exception(value: BaseException) -> bool:
-    return isinstance(value, (asyncio.CancelledError, GeneratorExit))
+    return isinstance(value, _CONTROL_EXCEPTIONS)
 
 
 def control_priority(value: BaseException) -> int:
@@ -143,6 +144,7 @@ async def close_transport_resources(
     """Close every owned resource and return each ordinary failure."""
 
     created: list[asyncio.Task[object]] = []
+    tasks: tuple[asyncio.Task[object], ...] = ()
     try:
         for close in closes:
             created.append(asyncio.create_task(close))
@@ -151,13 +153,10 @@ async def close_transport_resources(
             await asyncio.sleep(0)
             for task in tasks:
                 task.cancel()
-        results = tuple(await asyncio.gather(*tasks, return_exceptions=True))
-        cancellation = next(
-            (result for result in results if isinstance(result, asyncio.CancelledError)),
-            None,
-        )
-        if cancellation is not None:
-            raise cancellation
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for result in results:
+            if isinstance(result, asyncio.CancelledError):
+                raise result
         return CloseOutcome(
             tuple(
                 CloseFailure(index, result)
@@ -166,7 +165,8 @@ async def close_transport_resources(
             )
         )
     finally:
-        tasks = tuple(created)
+        if len(tasks) != len(created):
+            tasks = tuple(created)
         pending = tuple(task for task in tasks if not task.done())
         for task in pending:
             task.cancel()

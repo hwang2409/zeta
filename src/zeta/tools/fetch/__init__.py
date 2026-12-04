@@ -6,6 +6,7 @@ import asyncio
 import codecs
 import io
 import os
+import re
 import socket
 import zlib
 from collections.abc import AsyncIterator, Callable, Mapping
@@ -523,6 +524,12 @@ def response_text(response: httpx.Response) -> str:
     return response.content.decode(encoding, errors="replace")
 
 
+_WS_CHARS = " \t\f\v\n"
+_NL_WS_RE = re.compile(r"[ \t\f\v]*\n[\n \t\f\v]*")
+_SPACE_WS_RE = re.compile(r"[ \t\f\v]+")
+_IGNORED_HTML_TAGS = frozenset({"script", "style"})
+
+
 class _NormalizedTextWriter:
     """Normalize readable text while retaining only one input chunk."""
 
@@ -535,28 +542,50 @@ class _NormalizedTextWriter:
         self._pending_newline = False
 
     def write(self, value: str) -> None:
-        output: list[str] = []
-        for character in value:
-            if character == "\n":
+        if not value:
+            return
+        stripped_l = value.lstrip(_WS_CHARS)
+        if not stripped_l:
+            if "\n" in value:
                 self._pending_newline = True
                 self._pending_space = False
-                continue
-            if character in " \t\f\v":
-                if not self._pending_newline:
-                    self._pending_space = True
-                continue
-            if self._has_output:
-                if self._pending_newline:
-                    output.append("\n")
-                elif self._pending_space:
-                    output.append(" ")
-            output.append(character)
-            self._has_output = True
+            elif not self._pending_newline:
+                self._pending_space = True
+            return
+        lead_len = len(value) - len(stripped_l)
+        if lead_len:
+            if "\n" in value[:lead_len]:
+                self._pending_newline = True
+                self._pending_space = False
+            elif not self._pending_newline:
+                self._pending_space = True
+        core = stripped_l.rstrip(_WS_CHARS)
+        trail_start = len(core)
+        has_trail = trail_start < len(stripped_l)
+        if self._has_output:
+            if self._pending_newline:
+                prefix = "\n"
+            elif self._pending_space:
+                prefix = " "
+            else:
+                prefix = ""
+        else:
+            prefix = ""
+        if "\n" in core:
+            core = _NL_WS_RE.sub("\n", core)
+        core = _SPACE_WS_RE.sub(" ", core)
+        text = prefix + core if prefix else core
+        self._has_output = True
+        if has_trail:
+            if "\n" in stripped_l[trail_start:]:
+                self._pending_newline = True
+                self._pending_space = False
+            else:
+                self._pending_newline = False
+                self._pending_space = True
+        else:
             self._pending_newline = False
             self._pending_space = False
-        if not output:
-            return
-        text = "".join(output)
         encoded = text.encode("utf-8")
         self.destination.write(encoded)
         self.full_size_chars += len(text)
@@ -608,22 +637,24 @@ class _ReadableHTMLParser(HTMLParser):
             self.writer.write(value)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        tag = tag.lower()
-        if tag in {"script", "style"}:
+        if tag in _IGNORED_HTML_TAGS:
             self._ignored_depth += 1
             return
         if self._ignored_depth:
             return
         if tag == "a" and self._link_parts is None:
-            href = dict(attrs).get("href")
+            href: str | None = None
+            for attr_name, attr_value in attrs:
+                if attr_name == "href":
+                    href = attr_value
+                    break
             self._link_href = urljoin(self.base_url, href) if href else None
             self._link_parts = []
         if tag in self._block_tags:
             self._emit("\n")
 
     def handle_endtag(self, tag: str) -> None:
-        tag = tag.lower()
-        if tag in {"script", "style"}:
+        if tag in _IGNORED_HTML_TAGS:
             if self._ignored_depth:
                 self._ignored_depth -= 1
             return
@@ -737,6 +768,11 @@ def _stream_readable_text(
 
 def _fit_page_prefix(value: str, *, char_limit: int, byte_limit: int) -> str:
     high = min(len(value), max(0, char_limit))
+    if high == 0 or byte_limit <= 0:
+        return ""
+    candidate = value[:high]
+    if len(candidate.encode("utf-8")) <= byte_limit:
+        return candidate
     low = 0
     while low < high:
         middle = (low + high + 1) // 2

@@ -2972,7 +2972,13 @@ async def test_network_eof_salvage_records_exception_and_headers(
 @pytest.mark.asyncio
 async def test_anthropic_failure_persists_signed_empty_thinking_through_loop(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    async def no_sleep(delay: float) -> None:
+        del delay
+
+    monkeypatch.setattr(anthropic_module.asyncio, "sleep", no_sleep)
+    monkeypatch.setattr("zeta.runtime.loop._completion.asyncio.sleep", no_sleep)
     request = httpx.Request("POST", "https://test.invalid/v1/messages")
 
     class Response:
@@ -3686,7 +3692,12 @@ async def test_response_cleanup_cancellation_wins_over_stream_error(
 @pytest.mark.asyncio
 async def test_owned_client_close_cancellation_is_separate_from_stream_error(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    async def no_sleep(delay: float) -> None:
+        del delay
+
+    monkeypatch.setattr(anthropic_module.asyncio, "sleep", no_sleep)
     cleanup_started = asyncio.Event()
     release = asyncio.Event()
 
@@ -3900,6 +3911,9 @@ async def test_cancel_mid_thinking_drops_partial_block_before_resume(
 
 
 async def _assert_malformed_stream_raises(tmp_path: Path, stream: str) -> None:
+    async def no_sleep(delay: float) -> None:
+        del delay
+
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
@@ -3911,8 +3925,9 @@ async def _assert_malformed_stream_raises(tmp_path: Path, stream: str) -> None:
     store = anthropic_credentials(tmp_path / "zeta.json")
     store.save(OAuthTokens("access-test", "refresh-test", 4_000_000_000))
     client = client_for(handler)
-    with pytest.raises(AnthropicStreamError):
-        [event async for event in AnthropicBackend(client=client, token_store=store).complete([], [], control=completion_control())]
+    with patch.object(anthropic_module.asyncio, "sleep", no_sleep):
+        with pytest.raises(AnthropicStreamError):
+            [event async for event in AnthropicBackend(client=client, token_store=store).complete([], [], control=completion_control())]
     await client.aclose()
 
 

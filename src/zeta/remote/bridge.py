@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import importlib.metadata
-import json
 import os
 import socket
 import stat
@@ -13,10 +12,15 @@ import time
 from pathlib import Path
 from typing import TextIO
 
+from ..protocol import _fast_json
 from .descriptor import DescriptorError, descriptor_dir, validate
 
 MAX_INPUT_BYTES = 64 * 1024
 MAX_ROW_BYTES = 8192
+_PROBE_HELLO_FRAME = (
+    b'{"jsonrpc":"2.0","id":1,"method":"hello","params":'
+    b'{"protocol_version":"1.2","role":"observer","features":["serve_observers"]}}\n'
+)
 
 
 def _machine_id(home: Path) -> str:
@@ -68,7 +72,7 @@ def _rows(home: Path) -> list[dict[str, object]]:
         row = descriptor.payload()
         row["kind"] = "session"
         row["state"] = _probe_state(descriptor)
-        encoded = json.dumps(row, separators=(",", ":")).encode()
+        encoded = _fast_json.dumps_bytes(row)
         if len(encoded) <= MAX_ROW_BYTES:
             result.append(row)
     return result
@@ -82,8 +86,7 @@ def _probe_state(descriptor) -> str | None:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(max(0.0, deadline - time.monotonic()))
         sock.connect(descriptor.socket)
-        hello = {"jsonrpc": "2.0", "id": 1, "method": "hello", "params": {"protocol_version": "1.2", "role": "observer", "features": ["serve_observers"]}}
-        sock.sendall(json.dumps(hello, separators=(",", ":")).encode() + b"\n")
+        sock.sendall(_PROBE_HELLO_FRAME)
 
         data = b""
 
@@ -94,7 +97,7 @@ def _probe_state(descriptor) -> str | None:
                     line, data = data.split(b"\n", 1)
                     if not line:
                         continue
-                    response = json.loads(line)
+                    response = _fast_json.loads(line)
                     if response.get("id") == request_id:
                         return response
                 remaining = deadline - time.monotonic()
@@ -120,7 +123,7 @@ def _probe_state(descriptor) -> str | None:
         if state == "tool":
             return "running"
         return state if state in {"idle", "running"} else None
-    except (OSError, ValueError, TimeoutError, ConnectionError, json.JSONDecodeError):
+    except (OSError, ValueError, TimeoutError, ConnectionError):
         return None
     finally:
         if sock is not None:
@@ -130,9 +133,9 @@ def _probe_state(descriptor) -> str | None:
 
 def list_descriptors(home: Path, out: TextIO = sys.stdout) -> int:
     header = {"kind": "host", "bridge_version": 1, "zeta_version": importlib.metadata.version("zeta"), "machine_id": _machine_id(home), "hostname": socket.gethostname()}
-    print(json.dumps(header, separators=(",", ":")), file=out, flush=True)
+    print(_fast_json.dumps_str(header), file=out, flush=True)
     for row in _rows(home):
-        print(json.dumps(row, separators=(",", ":")), file=out, flush=True)
+        print(_fast_json.dumps_str(row), file=out, flush=True)
     return 0
 
 

@@ -31,6 +31,7 @@ from .store._child_runs import parse_child_run_id, run_row_identity
 
 TERMINAL_AGENT_STATES = frozenset({"completed", "failed", "canceled"})
 NONTERMINAL_AGENT_STATES = frozenset({"running", "idle", "finishing", "suspended"})
+_ACTIVE_NONTERMINAL_STATES = NONTERMINAL_AGENT_STATES - {"suspended"}
 _VALID_AGENT_STATES = NONTERMINAL_AGENT_STATES | TERMINAL_AGENT_STATES
 _MISSING = object()
 _STATUS_REASON_FALLBACK = "child status unavailable"
@@ -38,9 +39,12 @@ _STATUS_REASON_MAX_BYTES = 8192
 
 
 def _bounded_text(value: str, max_bytes: int) -> str:
-    if len(value.encode("utf-8")) <= max_bytes:
+    if len(value) <= max_bytes and value.isascii():
         return value
-    return value.encode("utf-8")[:max_bytes].decode("utf-8", "ignore")
+    encoded = value.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return value
+    return encoded[:max_bytes].decode("utf-8", "ignore")
 
 
 def _agent_status_elapsed(
@@ -101,13 +105,15 @@ def _sanitize_status_reason(value: object) -> str:
     return _bounded_text(sanitized or _STATUS_REASON_FALLBACK, _STATUS_REASON_MAX_BYTES)
 
 
-def _canonical_child_path(session_dir: Path, value: object) -> Path | None:
+def _canonical_child_path(
+    session_dir: Path, value: object, *, session_root: Path | None = None
+) -> Path | None:
     if type(value) is not str or not value:
         return None
     try:
-        session_root = session_dir.absolute()
+        root = session_dir.absolute() if session_root is None else session_root
         child_path = Path(value).absolute()
-        relative = child_path.relative_to(session_root)
+        relative = child_path.relative_to(root)
     except (OSError, RuntimeError, ValueError):
         return None
     parts = relative.parts
@@ -127,11 +133,14 @@ def active_agent_receipts(store: object) -> dict[str, Path]:
     if not callable(receipt_data) or not isinstance(session_dir, Path):
         raise TypeError("agent status is unavailable outside an agent session")
     receipts: dict[str, Path] = {}
+    session_root = session_dir.absolute()
 
     def add_receipt(handle: object, child_path: object) -> None:
         if type(handle) is not str or not handle:
             return
-        canonical_path = _canonical_child_path(session_dir, child_path)
+        canonical_path = _canonical_child_path(
+            session_dir, child_path, session_root=session_root
+        )
         if canonical_path is not None:
             receipts.setdefault(handle, canonical_path)
 
@@ -169,7 +178,7 @@ def project_orphaned_lifecycle(
     *, child_path: Path, completed: bool = False,
 ) -> dict[str, Any]:
     if (
-        owner is None and lifecycle.get("state") in NONTERMINAL_AGENT_STATES - {"suspended"}
+        owner is None and lifecycle.get("state") in _ACTIVE_NONTERMINAL_STATES
         and marker_supports_recovery(marker) and not completed and not lifecycle.get("finished_at")
     ):
         with ConversationStore(child_path.parent, session_id=child_path.name, _read_only=True, _must_exist=True) as child:
@@ -198,7 +207,7 @@ def read_child_lifecycle(
         if owner is not None or not isinstance(result, LoadedAgentLifecycle):
             return result, owner
         lifecycle = result.value
-        if lifecycle.get("state") not in NONTERMINAL_AGENT_STATES - {"suspended"}:
+        if lifecycle.get("state") not in _ACTIVE_NONTERMINAL_STATES:
             return result, owner
         run_id = lifecycle.get("handle")
         if parent_fd == store.directory_fd:
@@ -360,9 +369,12 @@ def read_agent_status(
     notifications = getattr(store, "agent_notifications", lambda **_kwargs: [])(
         pending_only=False
     )
-    for handle, child_path in active_receipts.items():
-        if requested_handle is not None and handle != requested_handle:
-            continue
+    receipt_items = (
+        ((requested_handle, active_receipts[requested_handle]),)
+        if requested_handle is not None
+        else active_receipts.items()
+    )
+    for handle, child_path in receipt_items:
         try:
             lifecycle_read, owner_state = read_lifecycle(store, child_path)
             if isinstance(lifecycle_read, MissingAgentLifecycle):
@@ -382,7 +394,7 @@ def read_agent_status(
                     running_handles is not None
                     and handle not in running_handles
                     and owner_state in {None, "recovery"}
-                    and item["state"] in NONTERMINAL_AGENT_STATES - {"suspended"}
+                    and item["state"] in _ACTIVE_NONTERMINAL_STATES
                 ):
                     item = _lost_agent_status(item, requested=requested_handle is not None)
             else:
@@ -400,6 +412,7 @@ def read_agent_status(
 
 
 _PROVIDER_RETRY_FIELDS = ("suspension_reason", "retry_state", "retry_started_at", "retry_deadline_at", "next_retry_at")
+_PROVIDER_RETRY_FIELDS_SET = frozenset(_PROVIDER_RETRY_FIELDS)
 
 
 def _provider_retry_fields(lifecycle: dict) -> dict:
@@ -411,7 +424,7 @@ def _provider_retry_fields(lifecycle: dict) -> dict:
 def child_run_for_features(row: dict[str, Any], *, child_recovery: bool) -> dict[str, Any]:
     """Project a child run row, not its event or history envelope."""
     if not child_recovery and row.get("status") == "suspended":
-        legacy = {key: value for key, value in row.items() if key not in _PROVIDER_RETRY_FIELDS}
+        legacy = {key: value for key, value in row.items() if key not in _PROVIDER_RETRY_FIELDS_SET}
         legacy["status"] = "running"
         if row.get("suspension_reason") == "provider_unavailable":
             legacy["current_step"] = "thinking"

@@ -268,9 +268,14 @@ def _cursor(store: ConversationStore) -> CommittedLogCursor:
 
 
 def _dedupe_id(
-    store: ConversationStore, key: ConversationDedupeKey, ordinal: int
+    store: ConversationStore,
+    key: ConversationDedupeKey,
+    ordinal: int,
+    *,
+    identity: str | None = None,
 ) -> str:
-    identity = _target_key(store.session_dir)
+    if identity is None:
+        identity = _target_key(store.session_dir)
     material = f"{identity}\0{key.namespace}\0{key.id}\0{ordinal}".encode()
     return hashlib.sha256(material).hexdigest()
 
@@ -294,6 +299,7 @@ def _resolve_append_dedupe[ResultT](
     command: AppendConversationRows[ResultT],
     generation_before: int,
     deterministic_ids: tuple[str, ...],
+    next_dedupe_id: str | None = None,
 ) -> CommittedDelta[ResultT | None] | None:
     key = command.dedupe_key
     if key is None:
@@ -301,19 +307,16 @@ def _resolve_append_dedupe[ResultT](
     existing_refs = tuple(
         store._resident_rows.row_by_id(entry_id) for entry_id in deterministic_ids
     )
-    existing = tuple(
-        store._resident_rows.entry(ref) if ref is not None else None
-        for ref in existing_refs
-    )
-    next_exists = (
-        store._resident_rows.row_by_id(_dedupe_id(store, key, len(command.rows)))
-        is not None
-    )
-    if not any(entry is not None for entry in existing) and not next_exists:
+    if next_dedupe_id is None:
+        next_dedupe_id = _dedupe_id(store, key, len(command.rows))
+    next_exists = store._resident_rows.row_by_id(next_dedupe_id) is not None
+    if not any(ref is not None for ref in existing_refs) and not next_exists:
         return None
-    if any(entry is None for entry in existing) or next_exists:
+    if any(ref is None for ref in existing_refs) or next_exists:
         raise ConversationDedupeConflict(key)
-    committed = tuple(entry for entry in existing if entry is not None)
+    committed = tuple(
+        store._resident_rows.entry(ref) for ref in existing_refs if ref is not None
+    )
     expected_content = tuple((row.entry_type, dict(row.data)) for row in command.rows)
     actual_content = tuple((entry.type, entry.data) for entry in committed)
     if actual_content != expected_content:
@@ -425,13 +428,21 @@ def _execute_append[ResultT](
     with store._append_lock():
         generation_before = store.conversation_generation
         key = command.dedupe_key
-        deterministic_ids = (
-            tuple(_dedupe_id(store, key, index) for index in range(len(command.rows)))
-            if key is not None
-            else ()
-        )
+        if key is not None:
+            identity = _target_key(store.session_dir)
+            row_count = len(command.rows)
+            deterministic_ids = tuple(
+                _dedupe_id(store, key, index, identity=identity)
+                for index in range(row_count)
+            )
+            next_dedupe_id: str | None = _dedupe_id(
+                store, key, row_count, identity=identity
+            )
+        else:
+            deterministic_ids = ()
+            next_dedupe_id = None
         duplicate = _resolve_append_dedupe(
-            store, command, generation_before, deterministic_ids
+            store, command, generation_before, deterministic_ids, next_dedupe_id
         )
         if duplicate is not None:
             return duplicate
@@ -483,12 +494,12 @@ def _execute_store_command[ResultT](
         if command.baseline_digest is None
         else command.baseline_digest
     )
+    baseline_patch = _snapshot_patch(store, command.patch_fields)
     expected_patch = (
-        _snapshot_patch(store, command.patch_fields)
+        baseline_patch
         if command.baseline_patch is None
         else command.baseline_patch
     )
-    baseline_patch = _snapshot_patch(store, command.patch_fields)
     writer_baseline_matches = (
         len(store._resident_rows.rows) == baseline_count
         and store._entry_prefix_digest == baseline_digest

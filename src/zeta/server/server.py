@@ -82,6 +82,7 @@ from .transport import TcpDiscovery, WebSocketServer, token_matches
 from .turn_context import PendingTurnContexts
 
 logger = logging.getLogger(__name__)
+_JOIN_METHODS = frozenset({"session_history_and_subscribe", "session_interaction_join", "child_run_events"})
 
 
 def _report_close_failure(error: BaseException) -> None:
@@ -983,7 +984,7 @@ class _Client:
             frame, unexpected = request_error_frame(self.codec, request_id, exc)
             await self._reply_error(settlement, frame, internal=exc if unexpected else None)
         else:
-            if request["method"] in {"session_history_and_subscribe", "session_interaction_join", "child_run_events"}:
+            if request["method"] in _JOIN_METHODS:
                 def baseline_builder(result):
                     return self.connections._shape_history_for_features(
                         self, self.connections.child_runs.with_baseline(result)
@@ -993,12 +994,8 @@ class _Client:
                 )
             else:
                 written = await self._write(self.codec.response(request_id, result))
-            if (
-                written
-                and request["method"] == "hello"
-                and self.role == "controller"
-                and "approval_reconnect" in self.features
-            ):
+            if (written and request["method"] == "hello" and self.role == "controller"
+                    and "approval_reconnect" in self.features):
                 if self.server.controllers.controller_mode == "multi":
                     record = self.server.controllers.controller_for(self)
                     if record is None:
@@ -1042,10 +1039,14 @@ class _Client:
         """
         telemetry = self.server.telemetry
         # hello itself is never parented: features are still empty while it runs
-        received = request["trace_context"] if "otel" in self.features else {}
-        carrier = {key: value for key, value in received.items() if type(value) is str}
-        accepted = telemetry.extract(carrier)
-        malformed = any(key not in accepted for key in received)
+        received = request["trace_context"] if "otel" in self.features else None
+        if received:
+            carrier = {key: value for key, value in received.items() if type(value) is str}
+            accepted = telemetry.extract(carrier)
+            malformed = any(key not in accepted for key in received)
+        else:
+            accepted = telemetry.extract({})
+            malformed = False
         with (
             telemetry.use_trace_context({} if malformed else accepted),
             telemetry.serve_span(request["method"]) as span,

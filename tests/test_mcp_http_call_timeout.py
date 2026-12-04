@@ -25,8 +25,8 @@ from zeta.skills import SkillCatalog
 from zeta.tools.registry import ToolRegistry
 
 _REAL_ASYNC_HTTP = httpx.AsyncHTTPTransport.handle_async_request
-CLIENT_CAP = 1.0
-SLOW_INSIDE_DEADLINE = 1.3
+CLIENT_CAP = 0.1
+SLOW_INSIDE_DEADLINE = 0.2
 
 
 class _SlowToolHandler(BaseHTTPRequestHandler):
@@ -180,12 +180,12 @@ async def test_call_past_deadline_times_out_without_degrading_server(
     slow_server: _Server, tmp_path: Path
 ) -> None:
     _SlowToolHandler.delays = {"hang": 30.0, "fast": 0.0}
-    mount, registry = await _mount(tmp_path, slow_server.url, deadline=1.5)
+    mount, registry = await _mount(tmp_path, slow_server.url, deadline=0.2)
     try:
         result = await _call(mount, "hang")
 
         assert result == make_error_result(
-            "MCP tool slow__hang exceeded the 1.5s deadline"
+            "MCP tool slow__hang exceeded the 0.2s deadline"
         )
         assert mount.statuses["slow"].state == "mounted"
         follow_up = await _call(mount, "fast")
@@ -202,7 +202,7 @@ async def test_connect_failure_after_deadline_timeout_still_degrades(
     slow_server: _Server, tmp_path: Path
 ) -> None:
     _SlowToolHandler.delays = {"hang": 30.0, "fast": 0.0}
-    mount, registry = await _mount(tmp_path, slow_server.url, deadline=1.5)
+    mount, registry = await _mount(tmp_path, slow_server.url, deadline=0.2)
     try:
         await _call(mount, "hang")
         assert mount.statuses["slow"].state == "mounted"

@@ -11,6 +11,7 @@ from ..memory.entry_store import EntryMemorySnapshot
 from ..project_errors import ProjectRegistryError
 from ..project_memory_history import MemoryContextEntry
 from ..project_schema import MAX_PROJECTS, PROJECT_ID_PATTERN
+from ..protocol._fast_json import loads as _json_loads
 
 if TYPE_CHECKING:
     from ..project_registry import Project, ProjectRegistry
@@ -147,13 +148,18 @@ class ProjectContextProjectionMixin:
                 read_identities
             )
             if selected is None:
-                memory, entry_memory, memory_health = [], None, None
+                memory: tuple[MemoryContextEntry, ...] = ()
+                entry_memory, memory_health = None, None
             else:
                 try:
                     projection, malformed_source = (
                         self.memory_transactions.read_for_context(selected.project_id)
                     )
-                    memory = list(projection.memory)
+                    memory = (
+                        projection.memory
+                        if type(projection.memory) is tuple
+                        else tuple(projection.memory)
+                    )
                     entry_memory = (
                         projection.snapshot if projection.format == 2 else None
                     )
@@ -167,13 +173,11 @@ class ProjectContextProjectionMixin:
                         else None
                     )
                 except (OSError, ProjectRegistryError, ValueError):
-                    memory, entry_memory = [], None
+                    memory, entry_memory = (), None
                     source = "memory"
                     pointer_path = self.root / selected.project_id / "memory-current.json"
                     try:
-                        import json
-
-                        pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
+                        pointer = _json_loads(pointer_path.read_bytes())
                         current = pointer.get("current")
                         if isinstance(current, str):
                             source = f"memory-versions/versions/{current}.json"
@@ -201,7 +205,7 @@ class ProjectContextProjectionMixin:
                 projects=tuple(
                     sorted(projects, key=lambda item: (item.name, item.project_id))
                 ),
-                memory=tuple(memory),
+                memory=memory,
                 entry_memory=entry_memory,
                 health=finding,
             )

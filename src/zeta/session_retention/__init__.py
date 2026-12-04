@@ -9,7 +9,6 @@ planner entry points.
 from __future__ import annotations
 
 import copy
-import json
 import os
 import secrets
 import time
@@ -22,6 +21,9 @@ from datetime import UTC, datetime
 from importlib.metadata import version as package_version
 from pathlib import Path
 from typing import Literal, Self
+
+from zeta.protocol._fast_json import dumps_bytes as fast_json_dumps_bytes
+from zeta.protocol._fast_json import loads as fast_json_loads
 
 from ..core.session_files import (
     SessionError,
@@ -339,11 +341,11 @@ def append_retention_history(
     path = Path(home) / _HISTORY_FILENAME
     rows: list[dict[str, object]] = []
     try:
-        with path.open(encoding="utf-8") as stream:
+        with path.open("rb") as stream:
             for line in stream:
                 if not line.strip():
                     continue
-                value = json.loads(line)
+                value = fast_json_loads(line)
                 if type(value) is not dict:
                     raise RetentionPlannerError("malformed retention history")
                 validate_retention_history(value)
@@ -361,7 +363,7 @@ def append_retention_history(
         try:
             atomic_publish_file(
                 home_fd, _HISTORY_FILENAME,
-                ("".join(json.dumps(row, separators=(",", ":"), sort_keys=True) + "\n" for row in rows)).encode(),
+                b"".join(fast_json_dumps_bytes(row, sort_keys=True) + b"\n" for row in rows),
             )
         finally:
             os.close(home_fd)
@@ -429,7 +431,7 @@ def _publish_arm(token: CoordinatorToken, home_fd: int, arm: dict) -> None:
     validate_retention_arm(arm)
     atomic_publish_file(
         home_fd, _ARM_FILENAME,
-        (json.dumps(arm, separators=(",", ":"), sort_keys=True) + "\n").encode(),
+        fast_json_dumps_bytes(arm, sort_keys=True) + b"\n",
     )
 
 
@@ -566,14 +568,14 @@ def disarm_retention(
 def read_retention_history(home: str | Path) -> tuple[dict[str, object], ...]:
     """Read and validate the bounded history projection."""
     try:
-        lines = (Path(home) / _HISTORY_FILENAME).read_text(encoding="utf-8").splitlines()
+        lines = (Path(home) / _HISTORY_FILENAME).read_bytes().splitlines()
     except FileNotFoundError:
         return ()
     if len(lines) > _MAX_HISTORY:
         raise RetentionPlannerError("retention history exceeds bound")
     output = []
     for line in lines:
-        value = json.loads(line)
+        value = fast_json_loads(line)
         if type(value) is not dict:
             raise RetentionPlannerError("malformed retention history")
         validate_retention_history(value)
@@ -602,7 +604,7 @@ def _read_json(directory_fd: int, name: str, scan=None) -> object | None:
             scan.charge(info.st_size)
         with os.fdopen(fd, "rb") as stream:
             fd = -1
-            return json.loads(stream.read())
+            return fast_json_loads(stream.read())
     except (OSError, ValueError) as exc:
         raise RetentionPlannerError(f"malformed retention read: {name}") from exc
     finally:
@@ -633,7 +635,7 @@ def _store_state(token: CoordinatorToken, home_fd: int, state: dict) -> None:
     atomic_publish_file(
         home_fd,
         _STATE_FILENAME,
-        (json.dumps(state, separators=(",", ":"), sort_keys=True) + "\n").encode(),
+        fast_json_dumps_bytes(state, sort_keys=True) + b"\n",
     )
 
 def _now_ns() -> int:
@@ -1150,23 +1152,24 @@ class RetentionPlanner:
         """Walk one bounded step; True once a walk finished and still matches."""
         walk = flight.walk
         root_entries = 0
+        entries_per_root = self.bounds.entries_per_root
+        charge_entry = budget.charge_entry
         while not walk.done:
             if walk.listing is None:
                 walk.listing = _walk_directory(flight, walk, budget)
             comps, entries = walk.listing
-            with _descend(flight.root_fd, comps) as dfd:
-                while root_entries < self.bounds.entries_per_root:
-                    entries.charge = budget.charge_entry
-                    try:
-                        entry = next(entries)
-                    except StopIteration:
-                        entries.close()
-                        walk.listing = None
-                        break
-                    _visit(flight, dfd, comps, entry)
-                    root_entries += 1
-                else:
-                    return False
+            entries.charge = charge_entry
+            while root_entries < entries_per_root:
+                try:
+                    entry = next(entries)
+                except StopIteration:
+                    entries.close()
+                    walk.listing = None
+                    break
+                _visit(flight, None, comps, entry)
+                root_entries += 1
+            else:
+                return False
         if _fingerprints_intact(flight):
             return True
         if flight.rewalked:
@@ -1260,21 +1263,22 @@ class _ClosureAuthority:
             if comps:
                 child_parts = [part for part in comps if part != _AGENTS_DIRNAME]
                 ids.add(root_id + ":" + ":".join(child_parts))
-        checks = (
-            lambda: "session is being deleted" if _reservation_present(self.home_fd, root_id, self.scan) else None,
-            lambda: _authority_store_reason(self.flight, self.scan),
-            lambda: _authority_transcript_recovery_reason(
-                self.flight, self._names_by_store()
-            ),
-            lambda: _authority_memory_reconciliation_reason(
-                self.flight, self._names_by_store()
-            ),
-            lambda: self.planner._authority_sent_reason(self.flight, self.scan),
-            lambda: "pinned" if self.planner._pinned(self.sessions_fd, self.flight.root_fd, root_id, self.scan) else None,
-            lambda: _authority_inbox_reason(self.home_fd, ids, self.scan),
-            lambda: _authority_dependents(self.sessions_fd, root_id, self.scan),
-        )
-        if (reason := next((item for check in checks if (item := check()) is not None), None)) is not None:
+        if _reservation_present(self.home_fd, root_id, self.scan):
+            return "session is being deleted"
+        if (reason := _authority_store_reason(self.flight, self.scan)) is not None:
+            return reason
+        stores = self._names_by_store()
+        if (reason := _authority_transcript_recovery_reason(self.flight, stores)) is not None:
+            return reason
+        if (reason := _authority_memory_reconciliation_reason(self.flight, stores)) is not None:
+            return reason
+        if (reason := self.planner._authority_sent_reason(self.flight, self.scan)) is not None:
+            return reason
+        if self.planner._pinned(self.sessions_fd, self.flight.root_fd, root_id, self.scan):
+            return "pinned"
+        if (reason := _authority_inbox_reason(self.home_fd, ids, self.scan)) is not None:
+            return reason
+        if (reason := _authority_dependents(self.sessions_fd, root_id, self.scan)) is not None:
             return reason
         if min(self.flight.walk.max_activity, self.sweep.anchor) >= self.sweep.cutoff_ns:
             return "not old enough"

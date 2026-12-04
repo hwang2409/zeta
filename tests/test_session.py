@@ -2393,12 +2393,17 @@ def test_session_preview_picker_limits_recent_sessions(
 ) -> None:
     home = tmp_path / "zeta-home"
     monkeypatch.setenv("ZETA_HOME", str(home))
+    manager = SessionManager(home)
     sessions = []
     for _ in range(21):
-        app = create_app(_args())
-        sessions.append(app.loop.store.session_id)
-        app.loop.store.close()
-    manager = SessionManager(home)
+        opened = manager.create(
+            provider="codex",
+            model="offline",
+            cwd=tmp_path,
+            auto_project=False,
+        )
+        sessions.append(opened.store.session_id)
+        opened.store.close()
     for index, session_id in enumerate(sessions):
         metadata = manager.read_metadata(session_id)
         metadata.updated_at = f"2030-01-01T00:00:{index:02d}+00:00"

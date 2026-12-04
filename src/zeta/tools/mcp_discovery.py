@@ -46,8 +46,9 @@ async def _discover(
         names = arguments.get("names")
         if type(names) is not list or not names or len(names) > MAX_DISCOVERY_RESULTS:
             return _text(f"names must contain 1-{MAX_DISCOVERY_RESULTS} tool names")
-        if any(type(name) is not str for name in names):
-            return _text("names must contain strings")
+        for name in names:
+            if type(name) is not str:
+                return _text("names must contain strings")
         activated, rejected = mount.activate_tools(registry, names)
         message = []
         if activated:

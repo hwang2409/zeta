@@ -14,9 +14,20 @@ from ...protocol.types import (
     assistant_text,
 )
 from .. import render, theme
-from ..bootstrap import background_notice
 from ..render import render_markdown, render_thought, render_thought_live_delta
 from ..transcript import stream_key
+
+_APPROVAL_EVENTS = frozenset(
+    (StreamEventType.TOOL_APPROVAL_START, StreamEventType.TOOL_APPROVAL_END)
+)
+_TOOL_EXECUTION_EVENTS = frozenset(
+    (
+        StreamEventType.TOOL_EXECUTION_START,
+        StreamEventType.TOOL_EXECUTION_UPDATE,
+        StreamEventType.TOOL_EXECUTION_END,
+    )
+)
+_THINKING_KINDS = frozenset(("thinking", "redacted-thinking"))
 
 
 class StreamEventMixin:
@@ -91,6 +102,8 @@ class StreamEventMixin:
     def _handle_background_notice(self, notice: object) -> None:
         self._agent_navigation.request_refresh()
         if not self._defer_startup_notice(notice):
+            from ..bootstrap import background_notice
+
             background_notice(self, notice)
 
     def _handle_background_event(self, event: StreamEvent) -> None:
@@ -100,12 +113,13 @@ class StreamEventMixin:
     def _handle_background_event_now(self, event: StreamEvent) -> None:
         """Render child progress while keeping completion notices at turn boundaries."""
         self._refresh_decisions_for_event(event)
-        if event.type in render.BACKGROUND_EVENTS_RENDERED_IMMEDIATELY:
+        event_type = event.type
+        if event_type in render.BACKGROUND_EVENTS_RENDERED_IMMEDIATELY:
             rendered = self._presenter.render_event(event)
             if rendered is not None:
                 receipt_id = (
                     event.data.get("notification_id")
-                    if event.type is StreamEventType.AGENT_NOTIFICATION
+                    if event_type is StreamEventType.AGENT_NOTIFICATION
                     else None
                 )
                 self._root_notices.publish(
@@ -113,25 +127,18 @@ class StreamEventMixin:
                 )
                 self._invalidate_background_prompt()
             return
-        if event.type in {
-            StreamEventType.TOOL_APPROVAL_START,
-            StreamEventType.TOOL_APPROVAL_END,
-        }:
+        if event_type in _APPROVAL_EVENTS:
             self._handle_tool_event(event)
             self._finish_background_invalidation()
             return
         if event.data.get("agent_instance_id") is not None:
             return
-        if event.type in {
-            StreamEventType.TOOL_EXECUTION_START,
-            StreamEventType.TOOL_EXECUTION_UPDATE,
-            StreamEventType.TOOL_EXECUTION_END,
-        }:
-            if event.type is StreamEventType.TOOL_EXECUTION_START:
+        if event_type in _TOOL_EXECUTION_EVENTS:
+            if event_type is StreamEventType.TOOL_EXECUTION_START:
                 self._agent_navigation.request_refresh()
             presentation = self._presenter.handle_tool_event(event, aborted=False)
             if presentation is not None and presentation.visible_output:
-                if event.type is StreamEventType.TOOL_EXECUTION_END:
+                if event_type is StreamEventType.TOOL_EXECUTION_END:
                     self._finish_background_invalidation()
                 else:
                     self._invalidate_background_prompt()
@@ -183,7 +190,7 @@ class StreamEventMixin:
 
     def _flush_stream_kind(self, *, preserve_inline: bool = False) -> None:
         if (
-            self._stream_kind in {"thinking", "redacted-thinking"}
+            self._stream_kind in _THINKING_KINDS
             and self._thinking_chunks
         ):
             self._print_committed(["".join(self._thinking_chunks)], thinking=True)
@@ -204,7 +211,7 @@ class StreamEventMixin:
             )
 
     def _finish_message(self, event: StreamEvent) -> None:
-        if self._stream_kind in {"thinking", "redacted-thinking"}:
+        if self._stream_kind in _THINKING_KINDS:
             self._flush_stream_kind()
         value = (
             assistant_text(event.message)
@@ -227,33 +234,33 @@ class StreamEventMixin:
         incoming_kind, incoming_identity = stream_key(event)
         if incoming_kind is None:
             return
-        if self._stream_kind is not None and (incoming_kind, incoming_identity) != (
-            self._stream_kind,
-            self._stream_identity,
+        if self._stream_kind is not None and (
+            incoming_kind != self._stream_kind
+            or incoming_identity != self._stream_identity
         ):
             self._flush_pending_stream()
-        redacted = incoming_kind == "redacted-thinking"
-        thinking = redacted
-        value = "redacted" if thinking else event.delta
-        if isinstance(event.content, TextContent):
-            value = event.content.text
-        elif isinstance(event.content, ThinkingContent):
-            value = event.content.text
+        thinking = incoming_kind == "redacted-thinking"
+        content = event.content
+        if isinstance(content, TextContent):
+            value = content.text
+        elif isinstance(content, ThinkingContent):
+            value = content.text
             thinking = True
+        else:
+            value = "redacted" if thinking else event.delta
         if not value:
             return
         self._streaming = True
-        stream_kind = incoming_kind
-        assert stream_kind is not None
-        self._stream_kind = stream_kind
+        self._stream_kind = incoming_kind
         self._stream_identity = incoming_identity
         if thinking:
+            now = time.monotonic()
             if self._thinking_started_at is None:
-                self._thinking_started_at = time.monotonic()
+                self._thinking_started_at = now
+                self._thinking_duration = 0.0
+            else:
+                self._thinking_duration = max(0.0, now - self._thinking_started_at)
             self._thinking_chunks.append(value)
-            self._thinking_duration = max(
-                0.0, time.monotonic() - self._thinking_started_at
-            )
             rendered, self._partial = render_thought_live_delta(
                 value, self._partial, provider=self.provider
             )
@@ -276,30 +283,31 @@ class StreamEventMixin:
         self._thinking_duration = self._thinking_started_at = None
 
     def _prepare_stream_event(self, event: StreamEvent) -> None:
-        if event.type is StreamEventType.MESSAGE_START:
+        event_type = event.type
+        if event_type is StreamEventType.MESSAGE_UPDATE:
+            incoming_kind, incoming_identity = stream_key(event)
+            if incoming_kind is None:
+                return
+            if (
+                incoming_kind != self._stream_kind
+                or incoming_identity != self._stream_identity
+            ):
+                self._flush_pending_stream()
+            return
+        if event_type is StreamEventType.MESSAGE_START:
             self._flush_pending_stream()
             self._presenter.reset_assistant_message()
             self._assistant_chunks.clear()
             return
-        if event.type is StreamEventType.MESSAGE_END:
+        if event_type is StreamEventType.MESSAGE_END or event_type is StreamEventType.RETRY:
             return
-        if event.type is StreamEventType.ERROR:
+        if event_type is StreamEventType.ERROR:
             self._flush_stream_kind(preserve_inline=True)
             self._presenter.reset_assistant_unit()
             return
-        if event.type is StreamEventType.ASSISTANT_RESET:
+        if event_type is StreamEventType.ASSISTANT_RESET:
             self._presenter.discard_assistant_message()
             self._reset_stream_state()
             self._reset_stream_buffers()
             return
-        if event.type is StreamEventType.RETRY:
-            return
-        if event.type is not StreamEventType.MESSAGE_UPDATE:
-            self._flush_pending_stream()
-            return
-        incoming_kind, incoming_identity = stream_key(event)
-        if incoming_kind is None:
-            return
-        current = self._stream_kind, self._stream_identity
-        if (incoming_kind, incoming_identity) != current:
-            self._flush_pending_stream()
+        self._flush_pending_stream()

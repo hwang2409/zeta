@@ -9,10 +9,6 @@ from prompt_toolkit.key_binding import KeyBindings, merge_key_bindings
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.shortcuts import input_dialog, radiolist_dialog, yes_no_dialog
 
-from ...mcp.oauth_store import (
-    MCPCredentialStoreError,
-    public_credential_store_error,
-)
 from ..cards.mcp_manager import MCPAddDraft
 from ..composer import FullScreenPromptSession
 
@@ -34,6 +30,11 @@ class MCPManagerMixin:
         self._invalidate_prompt()
 
     async def _sync_mcp_manager(self) -> None:
+        from ...mcp.oauth_store import (
+            MCPCredentialStoreError,
+            public_credential_store_error,
+        )
+
         await self.loop._ensure_mcp_servers()
         self._mcp_manager.service.mount = self.loop._mcp_mount
         await self._mcp_manager.service.sync_runtime()
@@ -220,6 +221,11 @@ class MCPManagerMixin:
         )
 
     async def _dispatch_mcp_manager(self, key: str) -> None:
+        from ...mcp.oauth_store import (
+            MCPCredentialStoreError,
+            public_credential_store_error,
+        )
+
         try:
             await self._mcp_manager.dispatch(key)
         except MCPCredentialStoreError as exc:

@@ -49,13 +49,14 @@ from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from ..agent.budget import DEFAULT_MAX_AGENT_DEPTH, HARD_MAX_AGENT_DEPTH
-from ..core.approval import parse_approval_rule
-from ..mcp.envelope import MCPCallLimits
 from ..models.catalog import PROVIDERS, REMOVED_PROVIDER_ERROR, provider_for_model
 from .tool_policy import parse_tool_patterns, validate_tool_patterns
+
+if TYPE_CHECKING:
+    from ..mcp.envelope import MCPCallLimits
 
 SETTINGS_FILENAME = "settings.toml"
 DEFAULT_VOICE_ENGINE = "whisper.cpp"
@@ -121,6 +122,11 @@ _ANTHROPIC_KEYS = frozenset({"oauth_compat"})
 _COMMAND_KEYS = frozenset({"command_niceness"})
 _VOICE_KEYS = frozenset({"engine", "model"})
 _AGENTS_KEYS = frozenset({"explicit_finish", "max_depth"})
+_CODE_MODE_KEYS = frozenset({"enabled"})
+_MEMORY_KEYS = frozenset({"auto", "model", "token_threshold", "idle_minutes"})
+_RETENTION_KEYS = frozenset({"days"})
+_OTEL_KEYS = frozenset({"endpoint"})
+_MCP_KEYS = frozenset({"call_deadline_seconds", "max_wire_bytes", "spill_after_bytes"})
 _EMPTY_MAPPING: Mapping[str, Any] = MappingProxyType({})
 
 
@@ -509,19 +515,19 @@ def _validate_policy_layer(
 ) -> tuple[tuple[str, ...] | None, tuple[str, ...] | None]:
     """Validate one trust layer before policy composition."""
 
-    where = _display_path(path) if path is not None else "settings"
-
     def patterns(key: str) -> tuple[str, ...] | None:
         if key not in data:
             return None
         raw = data[key]
         if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+            where = _display_path(path) if path is not None else "settings"
             raise SettingsError(
                 f"invalid policy in {where}: {key} must be a list of patterns"
             )
         try:
             return validate_tool_patterns(raw, field=key)
         except (TypeError, ValueError) as exc:
+            where = _display_path(path) if path is not None else "settings"
             raise SettingsError(f"invalid policy in {where}: {exc}") from exc
 
     return patterns("tools"), patterns("disallowed_tools")
@@ -607,6 +613,8 @@ def _deep_merge(base: Mapping[str, Any], overlay: Mapping[str, Any]) -> dict[str
 def _validated_mcp_limits(value: object) -> MCPCallLimits:
     if not isinstance(value, Mapping):
         raise SettingsError("mcp settings must be a table")
+    from ..mcp.envelope import MCPCallLimits
+
     try:
         return MCPCallLimits(
             deadline_seconds=float(value.get("call_deadline_seconds", 300.0)),
@@ -618,7 +626,7 @@ def _validated_mcp_limits(value: object) -> MCPCallLimits:
 
 
 def _validated_voice(voice: object) -> tuple[str, str]:
-    if not isinstance(voice, Mapping) or set(voice) - _VOICE_KEYS:
+    if not isinstance(voice, Mapping) or (voice and not voice.keys() <= _VOICE_KEYS):
         raise SettingsError("invalid voice settings")
     voice_engine = voice.get("engine", DEFAULT_VOICE_ENGINE)
     voice_model = voice.get("model", DEFAULT_VOICE_MODEL)
@@ -659,8 +667,10 @@ def _validate(
     auto_project = _validated_bool(data, "auto_project", notices)
     inbox_enabled = _validated_inbox(data, notices)
     anthropic_oauth_compat = _validated_anthropic(data, notices)
-    agents_table = data.get("agents", {})
-    if not isinstance(agents_table, Mapping) or set(agents_table) - _AGENTS_KEYS:
+    agents_table = data.get("agents", _EMPTY_MAPPING)
+    if not isinstance(agents_table, Mapping) or (
+        agents_table and not agents_table.keys() <= _AGENTS_KEYS
+    ):
         raise SettingsError("invalid agents settings")
     agents_explicit_finish = agents_table.get("explicit_finish")
     if agents_explicit_finish is not None and type(agents_explicit_finish) is not bool:
@@ -672,44 +682,49 @@ def _validate(
         )
     allow_hooks = _validated_bool(data, "allow_hooks", notices)
     allow_external_tools = _validated_bool(data, "allow_external_tools", notices)
-    code_mode = data.get("code_mode", {})
-    if not isinstance(code_mode, Mapping) or set(code_mode) - {"enabled"}:
+    code_mode = data.get("code_mode", _EMPTY_MAPPING)
+    if not isinstance(code_mode, Mapping) or (
+        code_mode and not code_mode.keys() <= _CODE_MODE_KEYS
+    ):
         raise SettingsError("invalid code_mode settings")
     code_mode_enabled = code_mode.get("enabled", False)
     if type(code_mode_enabled) is not bool:
         raise SettingsError("code_mode.enabled must be a boolean")
-    memory = data.get("memory", {})
+    memory = data.get("memory", _EMPTY_MAPPING)
     if not isinstance(memory, Mapping):
         notices.append("settings · ignored key 'memory': expected table")
-        memory = {}
-    for key in memory.keys() - {"auto", "model", "token_threshold", "idle_minutes"}:
-        notices.append(f"settings · ignored unknown key 'memory.{key}'")
+        memory = _EMPTY_MAPPING
+    if memory and not memory.keys() <= _MEMORY_KEYS:
+        for key in memory.keys() - _MEMORY_KEYS:
+            notices.append(f"settings · ignored unknown key 'memory.{key}'")
     memory_auto = _validated_bool(memory, "auto", notices)
     memory_model = _validated_string(memory, "model", notices)
     memory_token_threshold = _validated_positive_int(
         memory, "token_threshold", notices
     )
     memory_idle_minutes = _validated_positive_int(memory, "idle_minutes", notices)
-    commands = data.get("commands", {})
+    commands = data.get("commands", _EMPTY_MAPPING)
     if not isinstance(commands, Mapping):
         notices.append("settings · ignored key 'commands': expected table")
-        commands = {}
-    for key in commands.keys() - _COMMAND_KEYS:
-        notices.append(f"settings · ignored unknown key 'commands.{key}'")
-    retention = data.get("retention", {})
+        commands = _EMPTY_MAPPING
+    if commands and not commands.keys() <= _COMMAND_KEYS:
+        for key in commands.keys() - _COMMAND_KEYS:
+            notices.append(f"settings · ignored unknown key 'commands.{key}'")
+    retention = data.get("retention", _EMPTY_MAPPING)
     if not isinstance(retention, Mapping):
         notices.append("settings · ignored key 'retention': expected table")
-        retention = {}
-    for key in retention.keys() - {"days"}:
-        notices.append(f"settings · ignored unknown key 'retention.{key}'")
+        retention = _EMPTY_MAPPING
+    if retention and not retention.keys() <= _RETENTION_KEYS:
+        for key in retention.keys() - _RETENTION_KEYS:
+            notices.append(f"settings · ignored unknown key 'retention.{key}'")
     retention_days = _validated_int_range(
         retention, "days", notices, minimum=0, maximum=3650, prefix="retention"
     )
     command_niceness = _validated_int_range(
         commands, "command_niceness", notices, minimum=0, maximum=19
     )
-    otel = data.get("otel", {})
-    if not isinstance(otel, Mapping) or set(otel) - {"endpoint"}:
+    otel = data.get("otel", _EMPTY_MAPPING)
+    if not isinstance(otel, Mapping) or (otel and not otel.keys() <= _OTEL_KEYS):
         raise SettingsError("invalid otel settings")
     otel_endpoint = otel.get("endpoint")
     if otel_endpoint is not None:
@@ -720,12 +735,13 @@ def _validate(
             validate_loopback_endpoint(otel_endpoint)
         except TelemetryError as exc:
             raise SettingsError(str(exc)) from None
-    voice_engine, voice_model = _validated_voice(data.get("voice", {}))
-    mcp = data.get("mcp", {})
+    voice_engine, voice_model = _validated_voice(data.get("voice", _EMPTY_MAPPING))
+    mcp = data.get("mcp", _EMPTY_MAPPING)
     mcp_limits = _validated_mcp_limits(mcp)
     mcp = cast(Mapping[str, Any], mcp)
-    for key in mcp.keys() - {"call_deadline_seconds", "max_wire_bytes", "spill_after_bytes"}:
-        notices.append(f"settings · ignored unknown key 'mcp.{key}'")
+    if mcp and not mcp.keys() <= _MCP_KEYS:
+        for key in mcp.keys() - _MCP_KEYS:
+            notices.append(f"settings · ignored unknown key 'mcp.{key}'")
     tool_allow = _validated_tool_patterns(data, "tools", notices, optional=True)
     tool_deny = _validated_tool_patterns(
         data, "disallowed_tools", notices, optional=False
@@ -953,6 +969,10 @@ def _validated_rules(
     warnings: list[str],
 ) -> tuple[str, ...]:
     """Keep only entries that parse as ``tool`` or ``tool(pattern)``."""
+
+    if not entries:
+        return ()
+    from ..core.approval import parse_approval_rule
 
     kept: list[str] = []
     for entry in entries:

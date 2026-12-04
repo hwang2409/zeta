@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Literal
 
 from ...locking import execution_lock
+from ...protocol import _fast_json
 from ...storage_format import RegistryLock, WriterLease, drain_releases
 from ..checkpoints import ConversationIntegrityError
 from ..fsio import write_all
@@ -83,7 +84,7 @@ def _read_owner_hint(fd: int) -> tuple[OwnerSurface | None, int | None, str | No
     try:
         os.lseek(fd, 0, os.SEEK_SET)
         raw = os.read(fd, 4096)
-        value = json.loads(raw)
+        value = _fast_json.loads(raw)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None, None, None
     if type(value) is not dict:
@@ -160,16 +161,15 @@ def execution_owner_state(
 
 
 def _publish_owner(fd: int, owner: OwnerHint, epoch: str) -> None:
-    record = json.dumps(
+    record = _fast_json.dumps_bytes(
         {
             "execution_epoch": epoch,
             "pid": owner.pid,
             "process_start": None,
             "surface": owner.surface,
         },
-        separators=(",", ":"),
         sort_keys=True,
-    ).encode()
+    )
     os.lseek(fd, 0, os.SEEK_SET)
     os.ftruncate(fd, 0)
     write_all(fd, record)

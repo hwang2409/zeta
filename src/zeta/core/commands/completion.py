@@ -5,10 +5,9 @@ from __future__ import annotations
 _INSTALL_COMMENT = "# install: zeta completion {shell} > {destination}\n"
 
 
-def zsh_script() -> str:
-    return (
-        _INSTALL_COMMENT.format(shell="zsh", destination="~/.zsh/completions/_zeta")
-        + r"""#compdef zeta
+_ZSH_SCRIPT = (
+    _INSTALL_COMMENT.format(shell="zsh", destination="~/.zsh/completions/_zeta")
+    + r"""#compdef zeta
 
 _zeta() {
     local context state line command_index command_name token
@@ -159,15 +158,18 @@ _zeta() {
 
 compdef _zeta zeta
 """
+)
+
+
+def zsh_script() -> str:
+    return _ZSH_SCRIPT
+
+
+_BASH_SCRIPT = (
+    _INSTALL_COMMENT.format(
+        shell="bash", destination="~/.local/share/bash-completion/completions/zeta"
     )
-
-
-def bash_script() -> str:
-    return (
-        _INSTALL_COMMENT.format(
-            shell="bash", destination="~/.local/share/bash-completion/completions/zeta"
-        )
-        + r"""_zeta_completions() {
+    + r"""_zeta_completions() {
     local cur command verb token
     local command_index=0 index=1
     cur="${COMP_WORDS[COMP_CWORD]}"
@@ -305,7 +307,11 @@ def bash_script() -> str:
 
 complete -F _zeta_completions zeta
 """
-    )
+)
+
+
+def bash_script() -> str:
+    return _BASH_SCRIPT
 
 
 def completion_script(shell: str) -> str:

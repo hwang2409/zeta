@@ -52,6 +52,7 @@ def download_model(path: Path, stop: threading.Event, url: str = MODEL_URL) -> N
     temporary = path.with_name(f".{path.name}.{os.urandom(6).hex()}.partial")
     try:
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        digest = hashlib.sha256()
         with os.fdopen(fd, "wb") as output, urllib.request.urlopen(url, timeout=30) as response:
             total = 0
             while chunk := response.read(1024 * 1024):
@@ -60,10 +61,11 @@ def download_model(path: Path, stop: threading.Event, url: str = MODEL_URL) -> N
                 total += len(chunk)
                 if total > MAX_MODEL_BYTES:
                     raise RuntimeError("voice model download exceeds 500 MB")
+                digest.update(chunk)
                 output.write(chunk)
             output.flush()
             os.fsync(output.fileno())
-        if not verify_model(temporary, stop):
+        if stop.is_set() or digest.hexdigest() != MODEL_SHA256:
             raise RuntimeError("downloaded voice model failed sha256 verification")
         os.replace(temporary, path)
     finally:

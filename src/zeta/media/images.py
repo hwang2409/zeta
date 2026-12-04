@@ -18,21 +18,24 @@ SUPPORTED_IMAGE_MEDIA_TYPES = frozenset(
 ImageValidation = Literal["valid", "incomplete", "invalid"]
 IMAGE_DEGRADATION_WARNING = "[image block unavailable: invalid stored image data]"
 _MAX_JPEG_HEADER_SCAN = 8 * 1024 * 1024
+_JPEG_SOF_MARKERS = frozenset(
+    (*range(0xC0, 0xC4), *range(0xC5, 0xC8), *range(0xC9, 0xCC), *range(0xCD, 0xD0))
+)
 
 
 def jpeg_dimensions(data: bytes) -> tuple[int, int] | None:
     """Find a JPEG SOF marker without decoding pixels, within a bounded prefix."""
 
-    data = data[:_MAX_JPEG_HEADER_SCAN]
-    if len(data) < 2 or data[:2] != b"\xff\xd8":
+    limit = min(len(data), _MAX_JPEG_HEADER_SCAN)
+    if limit < 2 or data[:2] != b"\xff\xd8":
         return None
     offset = 2
-    while offset < len(data):
+    while offset < limit:
         if data[offset] != 0xFF:
             return None
-        while offset < len(data) and data[offset] == 0xFF:
+        while offset < limit and data[offset] == 0xFF:
             offset += 1
-        if offset >= len(data):
+        if offset >= limit:
             return None
         marker = data[offset]
         offset += 1
@@ -40,17 +43,16 @@ def jpeg_dimensions(data: bytes) -> tuple[int, int] | None:
             return None
         if marker == 0x00 or marker == 0xD8 or 0xD0 <= marker <= 0xD7:
             continue
-        if offset + 2 > len(data):
+        if offset + 2 > limit:
             return None
-        segment_size = int.from_bytes(data[offset : offset + 2], "big")
-        if segment_size < 2 or offset + segment_size > len(data):
+        segment_size = (data[offset] << 8) | data[offset + 1]
+        if segment_size < 2 or offset + segment_size > limit:
             return None
-        if (0xC0 <= marker <= 0xC3 or 0xC5 <= marker <= 0xC7
-                or 0xC9 <= marker <= 0xCB or 0xCD <= marker <= 0xCF):
+        if marker in _JPEG_SOF_MARKERS:
             if segment_size < 7:
                 return None
-            height = int.from_bytes(data[offset + 3 : offset + 5], "big")
-            width = int.from_bytes(data[offset + 5 : offset + 7], "big")
+            height = (data[offset + 3] << 8) | data[offset + 4]
+            width = (data[offset + 5] << 8) | data[offset + 6]
             return (width, height) if width and height else None
         offset += segment_size
     return None
@@ -179,18 +181,17 @@ def _jpeg_validation_status(data: bytes, total_size: int) -> ImageValidation:
         offset = segment_end
         if marker != 0xDA:
             continue
+        data_len = len(data)
         while True:
-            if offset >= len(data):
-                return "incomplete" if len(data) < total_size else "invalid"
-            if data[offset] != 0xFF:
+            next_ff = data.find(b"\xff", offset)
+            if next_ff == -1:
+                return "incomplete" if data_len < total_size else "invalid"
+            marker_start = next_ff
+            offset = next_ff + 1
+            while offset < data_len and data[offset] == 0xFF:
                 offset += 1
-                continue
-            marker_start = offset
-            offset += 1
-            while offset < len(data) and data[offset] == 0xFF:
-                offset += 1
-            if offset >= len(data):
-                return "incomplete" if len(data) < total_size else "invalid"
+            if offset >= data_len:
+                return "incomplete" if data_len < total_size else "invalid"
             scan_marker = data[offset]
             if scan_marker == 0x00 or 0xD0 <= scan_marker <= 0xD7:
                 offset += 1
@@ -383,28 +384,25 @@ def image_dimensions(
         and image_signature_matches(mime_type, data)
     ):
         offset = 2
-        while offset + 9 < len(data):
-            if data[offset] != 0xFF:
-                offset += 1
-                continue
-            marker = data[offset + 1]
-            offset += 2
+        data_len = len(data)
+        while offset + 9 < data_len:
+            next_ff = data.find(b"\xff", offset)
+            if next_ff == -1 or next_ff + 9 >= data_len:
+                break
+            marker = data[next_ff + 1]
+            offset = next_ff + 2
             if marker in {0xD8, 0xD9}:
                 continue
-            if offset + 2 > len(data):
+            if offset + 2 > data_len:
                 break
-            segment_size = int.from_bytes(data[offset : offset + 2], "big")
-            if segment_size < 2 or offset + segment_size > len(data):
+            segment_size = (data[offset] << 8) | data[offset + 1]
+            if segment_size < 2 or offset + segment_size > data_len:
                 break
-            if marker in set(range(0xC0, 0xC4)) | set(range(0xC5, 0xC8)) | set(
-                range(0xC9, 0xCC)
-            ) | set(range(0xCD, 0xD0)):
-                dimensions = (
-                    int.from_bytes(data[offset + 5 : offset + 7], "big"),
-                    int.from_bytes(data[offset + 3 : offset + 5], "big"),
-                )
-                if all(dimensions):
-                    return dimensions
+            if marker in _JPEG_SOF_MARKERS:
+                width = (data[offset + 5] << 8) | data[offset + 6]
+                height = (data[offset + 3] << 8) | data[offset + 4]
+                if width and height:
+                    return width, height
             offset += segment_size
     width = block.get("width")
     height = block.get("height")

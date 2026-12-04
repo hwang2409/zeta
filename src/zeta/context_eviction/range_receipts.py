@@ -71,7 +71,8 @@ def range_receipt_candidate(
     while index < len(records):
         unit, next_index = _receipt_unit(records, index, allows)
         if unit is None:
-            flush()
+            if run:
+                flush()
             output.append(records[index])
             index += 1
             continue
@@ -79,7 +80,8 @@ def range_receipt_candidate(
             flush()
         run.append(unit)
         index = next_index
-    flush()
+    if run:
+        flush()
     return RangeCandidate(output, frozenset(coalesced))
 
 

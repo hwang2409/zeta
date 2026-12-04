@@ -27,6 +27,7 @@ from ..storage_format import (
     mapping_mutations,
 )
 from .agent_progress import (
+    _copy_lifecycle,
     live_agent_lifecycle,
     post_child_progress,
     publish_live_agent_lifecycle,
@@ -47,7 +48,34 @@ _AGENT_STATES = CLOSED_VARIANTS["child_lifecycle.state"]
 _SUSPENSION_FIELDS = (
     "retry_state", "retry_started_at", "retry_deadline_at", "retry_probe_at", "retry_step", "next_retry_at", "suspended_at", "suspension_reason", "resume_mode", "recovery_blocked",
 )
-_TERMINAL_AGENT_STATES = {"completed", "canceled", "failed"}
+_TERMINAL_AGENT_STATES = frozenset(("completed", "canceled", "failed"))
+_LIVE_AGENT_STATES = frozenset(("running", "idle", "finishing"))
+_RETRY_STATES = frozenset(("retrying", "stopped"))
+_RESUME_MODES = frozenset(("idle", "active"))
+_SUSPENSION_REASONS = frozenset(("normal_exit", "owner_lost", "provider_unavailable"))
+_NUMERIC_TYPES = frozenset((int, float))
+_UTC_ZERO = timedelta(0)
+_ACTIVITY_DEFAULT_STEPS = {
+    "idle": "idle, waiting for follow-up",
+    "running": "running follow-up",
+}
+_LIVE_MERGE_FIELDS = ("current_step", "turns_used", "tool_calls", "elapsed")
+_STATE_DELETE_KEYS = (
+    "todo_items",
+    "todo_dismissed",
+    "agent_counter",
+    "agent_parent",
+    "agent_canceled",
+)
+_RETRY_CLEAR_KEYS = ("retry_started_at", "retry_deadline_at", "retry_probe_at", "retry_step")
+_ACTIVATE_CLEAR_KEYS = (
+    "recovery_blocked",
+    "suspended_at",
+    "suspension_reason",
+    "resume_mode",
+    "retry_state",
+    "next_retry_at",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,16 +101,25 @@ AgentLifecycleRead = MissingAgentLifecycle | LoadedAgentLifecycle | BrokenAgentL
 
 def _validate_provider_retry(lifecycle: dict[str, Any]) -> None:
     retrying = lifecycle.get("retry_state")
-    if lifecycle.get("suspension_reason") == "provider_unavailable" and retrying not in {"retrying", "stopped"}:
+    suspension_reason = lifecycle.get("suspension_reason")
+    if (
+        retrying is None
+        and suspension_reason != "provider_unavailable"
+        and "next_retry_at" not in lifecycle
+        and "retry_started_at" not in lifecycle
+        and "retry_deadline_at" not in lifecycle
+    ):
+        return
+    if suspension_reason == "provider_unavailable" and retrying not in _RETRY_STATES:
         raise ValueError("invalid provider retry state")
-    if retrying is not None and (lifecycle["state"] != "suspended" or lifecycle.get("suspension_reason") != "provider_unavailable"):
+    if retrying is not None and (lifecycle["state"] != "suspended" or suspension_reason != "provider_unavailable"):
         raise ValueError("provider retry state outside provider suspension")
     if ("next_retry_at" in lifecycle) != (retrying == "retrying"):
         raise ValueError("invalid provider retry time")
     if retrying is not None or "retry_started_at" in lifecycle or "retry_deadline_at" in lifecycle:
         for key in ("retry_started_at", "retry_deadline_at", "retry_probe_at", *(("next_retry_at",) if retrying == "retrying" else ())):
             timestamp = lifecycle.get(key)
-            if type(timestamp) is not str or len(timestamp) > 40 or datetime.fromisoformat(timestamp).utcoffset() != timedelta(0):
+            if type(timestamp) is not str or len(timestamp) > 40 or datetime.fromisoformat(timestamp).utcoffset() != _UTC_ZERO:
                 raise ValueError("invalid UTC provider retry timestamp")
         step = lifecycle.get("retry_step")
         if type(step) is not int or not 0 <= step <= 6:
@@ -98,7 +135,7 @@ def _clear_terminal_suspension(lifecycle: dict[str, Any], replacement_step: str 
 
 def _apply_provider_retry(lifecycle: dict[str, Any], retry: dict[str, str | int] | None) -> None:
     if retry is None:
-        for key in ("retry_started_at", "retry_deadline_at", "retry_probe_at", "retry_step"):
+        for key in _RETRY_CLEAR_KEYS:
             lifecycle.pop(key, None)
         return
     if "retry_started_at" not in lifecycle:
@@ -107,9 +144,11 @@ def _apply_provider_retry(lifecycle: dict[str, Any], retry: dict[str, str | int]
     lifecycle.update(state="suspended", suspended_at=_now(), suspension_reason="provider_unavailable", resume_mode="active")
     if "next_retry_at" not in retry:
         lifecycle.pop("next_retry_at", None)
-    lifecycle["current_step"] = "suspended: provider unavailable"
-    if lifecycle["retry_state"] == "retrying":
-        lifecycle["current_step"] += ", retrying"
+    lifecycle["current_step"] = (
+        "suspended: provider unavailable, retrying"
+        if lifecycle["retry_state"] == "retrying"
+        else "suspended: provider unavailable"
+    )
 
 
 def _validate_status_lifecycle(value: object) -> dict[str, Any]:
@@ -120,16 +159,17 @@ def _validate_status_lifecycle(value: object) -> dict[str, Any]:
     finished_at = lifecycle.get("finished_at")
     if state not in _AGENT_STATES:
         raise ValueError("invalid child metadata state")
-    for field in ("started_at", "finished_at"):
-        timestamp = lifecycle.get(field)
-        if timestamp is None and field == "finished_at":
-            continue
-        if type(timestamp) is not str:
-            raise ValueError("invalid child timestamps")
-        try:
-            datetime.fromisoformat(timestamp)
-        except ValueError as exc:
-            raise ValueError("invalid child timestamps") from exc
+    started_at = lifecycle.get("started_at")
+    if type(started_at) is not str:
+        raise ValueError("invalid child timestamps")
+    try:
+        datetime.fromisoformat(started_at)
+        if finished_at is not None:
+            if type(finished_at) is not str:
+                raise ValueError("invalid child timestamps")
+            datetime.fromisoformat(finished_at)
+    except ValueError as exc:
+        raise ValueError("invalid child timestamps") from exc
     episode = lifecycle.get("suspension_episode")
     if "suspension_episode" in lifecycle and (type(episode) is not int or episode < 1):
         raise ValueError("invalid suspension episode")
@@ -141,32 +181,41 @@ def _validate_status_lifecycle(value: object) -> dict[str, Any]:
         suspended_at = lifecycle.get("suspended_at")
         if (
             episode is None
-            or lifecycle.get("resume_mode") not in ("idle", "active")
-            or lifecycle.get("suspension_reason") not in ("normal_exit", "owner_lost", "provider_unavailable")
+            or lifecycle.get("resume_mode") not in _RESUME_MODES
+            or lifecycle.get("suspension_reason") not in _SUSPENSION_REASONS
             or type(suspended_at) is not str or len(suspended_at) > 40
         ):
             raise ValueError("invalid child suspension")
         datetime.fromisoformat(suspended_at)
     _validate_provider_retry(lifecycle)
-    blocked = lifecycle.get("recovery_blocked")
-    if "recovery_blocked" in lifecycle and (state != "suspended" or type(blocked) is not str or not 0 < len(blocked) <= 160):
-        raise ValueError("invalid child recovery reason")
-    if state in _TERMINAL_AGENT_STATES and finished_at is None:
-        raise ValueError("terminal state has no finished_at")
-    if state not in _TERMINAL_AGENT_STATES and finished_at is not None:
+    if "recovery_blocked" in lifecycle:
+        blocked = lifecycle["recovery_blocked"]
+        if state != "suspended" or type(blocked) is not str or not 0 < len(blocked) <= 160:
+            raise ValueError("invalid child recovery reason")
+    if state in _TERMINAL_AGENT_STATES:
+        if finished_at is None:
+            raise ValueError("terminal state has no finished_at")
+    elif finished_at is not None:
         raise ValueError("non-terminal state has finished_at")
-    for field, minimum in (("turns_used", 0), ("tool_calls", 0), ("depth", 1)):
-        field_value = lifecycle.get(field, 0 if field != "depth" else None)
-        if type(field_value) is not int or field_value < minimum:
-            raise ValueError(f"invalid child metadata {field}")
-    for field in ("current_step", "agent_type"):
-        if type(lifecycle.get(field)) is not str:
-            raise ValueError(f"invalid child metadata {field}")
-    for field in ("handle", "description"):
-        if field in lifecycle and type(lifecycle[field]) is not str:
-            raise ValueError(f"invalid child metadata {field}")
+    turns_used = lifecycle.get("turns_used", 0)
+    if type(turns_used) is not int or turns_used < 0:
+        raise ValueError("invalid child metadata turns_used")
+    tool_calls = lifecycle.get("tool_calls", 0)
+    if type(tool_calls) is not int or tool_calls < 0:
+        raise ValueError("invalid child metadata tool_calls")
+    depth = lifecycle.get("depth")
+    if type(depth) is not int or depth < 1:
+        raise ValueError("invalid child metadata depth")
+    if type(lifecycle.get("current_step")) is not str:
+        raise ValueError("invalid child metadata current_step")
+    if type(lifecycle.get("agent_type")) is not str:
+        raise ValueError("invalid child metadata agent_type")
+    if "handle" in lifecycle and type(lifecycle["handle"]) is not str:
+        raise ValueError("invalid child metadata handle")
+    if "description" in lifecycle and type(lifecycle["description"]) is not str:
+        raise ValueError("invalid child metadata description")
     elapsed = lifecycle.get("elapsed", 0.0)
-    if type(elapsed) not in {int, float} or not math.isfinite(elapsed) or elapsed < 0:
+    if type(elapsed) not in _NUMERIC_TYPES or not math.isfinite(elapsed) or elapsed < 0:
         raise ValueError("invalid child metadata elapsed")
     if "final_result" in lifecycle and type(lifecycle["final_result"]) is not str:
         raise ValueError("invalid child final_result")
@@ -204,17 +253,7 @@ def _session_state_mutations(
     mutations = list(
         mapping_mutations(
             state,
-            delete=(
-                key
-                for key in (
-                    "todo_items",
-                    "todo_dismissed",
-                    "agent_counter",
-                    "agent_parent",
-                    "agent_canceled",
-                )
-                if key not in state
-            ),
+            delete=(key for key in _STATE_DELETE_KEYS if key not in state),
         )
     )
     mutations.extend(
@@ -260,12 +299,12 @@ def _lifecycle_elapsed(
 ) -> float:
     started_monotonic = lifecycle.get("started_monotonic")
     if (
-        type(started_monotonic) in {int, float}
+        type(started_monotonic) in _NUMERIC_TYPES
         and lifecycle.get("monotonic_pid") == os.getpid()
     ):
         return max(0.0, time.monotonic() - started_monotonic)
     stored_elapsed = lifecycle.get("elapsed")
-    if type(stored_elapsed) in {int, float}:
+    if type(stored_elapsed) in _NUMERIC_TYPES:
         return max(0.0, float(stored_elapsed))
     started_at = lifecycle.get("started_at")
     ended_at = finished_at or lifecycle.get("finished_at") or _now()
@@ -344,16 +383,25 @@ def _same_json(left: object, right: object) -> bool:
     external type change skip marker validation.
     """
 
-    if type(left) is not type(right):
+    if left is right:
+        return True
+    left_type = type(left)
+    if left_type is not type(right):
         return False
-    if type(left) is dict:
-        return left.keys() == right.keys() and all(
-            _same_json(value, right[key]) for key, value in left.items()
-        )
-    if type(left) is list:
-        return len(left) == len(right) and all(
-            _same_json(a, b) for a, b in zip(left, right, strict=True)
-        )
+    if left_type is dict:
+        if len(left) != len(right):
+            return False
+        for key, value in left.items():
+            if key not in right or not _same_json(value, right[key]):
+                return False
+        return True
+    if left_type is list:
+        if len(left) != len(right):
+            return False
+        for a, b in zip(left, right):
+            if not _same_json(a, b):
+                return False
+        return True
     return left == right
 
 
@@ -465,8 +513,8 @@ def _parse_agent_state(
     return {
         "agent_counter": agent_counter,
         "agent_children": children,
-        "agent_parent": copy.deepcopy(agent_parent),
-        "agent_canceled": copy.deepcopy(agent_canceled),
+        "agent_parent": agent_parent.copy() if agent_parent is not None else None,
+        "agent_canceled": agent_canceled.copy() if agent_canceled is not None else None,
     }
 
 
@@ -488,9 +536,9 @@ def _apply_agent_state(
     if agent_children:
         state["agent_children"] = agent_children
     if agent_parent is not None:
-        state["agent_parent"] = copy.deepcopy(agent_parent)
+        state["agent_parent"] = agent_parent.copy()
     if agent_canceled is not None:
-        state["agent_canceled"] = copy.deepcopy(agent_canceled)
+        state["agent_canceled"] = agent_canceled.copy()
 
 
 class AgentStateMixin:
@@ -672,7 +720,7 @@ class AgentStateMixin:
             self._load()
             self._load_session_state()
             if self._agent_lifecycle is not None and live_lifecycle is not None:
-                for field in ("current_step", "turns_used", "tool_calls", "elapsed"):
+                for field in _LIVE_MERGE_FIELDS:
                     if field in live_lifecycle:
                         self._agent_lifecycle[field] = live_lifecycle[field]
             agent_type = self.agent_type()
@@ -711,12 +759,16 @@ class AgentStateMixin:
     def agent_canceled(self) -> dict[str, Any] | None:
         """Return the durable cancellation marker, if one exists."""
 
-        return copy.deepcopy(self._agent_canceled)
+        return self._agent_canceled.copy() if self._agent_canceled is not None else None
 
     def agent_lifecycle(self) -> dict[str, Any] | None:
         """Return a detached snapshot of this child lifecycle."""
 
-        return copy.deepcopy(self._agent_lifecycle)
+        return (
+            _copy_lifecycle(self._agent_lifecycle)
+            if self._agent_lifecycle is not None
+            else None
+        )
 
     def agent_handle(self) -> str | None:
         """Return this child's stable handle, if it has one."""
@@ -794,44 +846,45 @@ class AgentStateMixin:
             raise ValueError("agent lifecycle turns must be nonnegative")
         if tool_calls is not None and (type(tool_calls) is not int or tool_calls < 0):
             raise ValueError("agent lifecycle tool calls must be nonnegative")
-        if state is not None and state not in {"running", "idle", "finishing"}:
+        if state is not None and state not in _LIVE_AGENT_STATES:
             raise ValueError("agent lifecycle live state is invalid")
         if idle_since is not None and not isinstance(idle_since, str):
             raise ValueError("agent lifecycle idle timestamp is invalid")
-        if self._agent_lifecycle is None:
+        lifecycle = self._agent_lifecycle
+        if lifecycle is None:
             return
         before = (
-            self._agent_lifecycle.get("current_step"),
-            self._agent_lifecycle.get("state"),
-            self._agent_lifecycle.get("account_status"),
+            lifecycle.get("current_step"),
+            lifecycle.get("state"),
+            lifecycle.get("account_status"),
         )
         if account_status is not None:
-            self._agent_lifecycle["account_status"] = account_status
+            lifecycle["account_status"] = account_status
         if current_step is not None:
-            self._agent_lifecycle["current_step"] = current_step
+            lifecycle["current_step"] = current_step
         if turns_used is not None:
-            self._agent_lifecycle["turns_used"] = turns_used
+            lifecycle["turns_used"] = turns_used
         if tool_calls is not None:
-            self._agent_lifecycle["tool_calls"] += tool_calls
+            lifecycle["tool_calls"] += tool_calls
         if state is not None:
-            self._agent_lifecycle["state"] = state
+            lifecycle["state"] = state
         if idle_since is not None:
-            self._agent_lifecycle["idle_since"] = idle_since
-        self._agent_lifecycle["elapsed"] = _lifecycle_elapsed(self._agent_lifecycle)
-        publish_live_agent_lifecycle(self.agent_lifecycle_path, self._agent_lifecycle)
+            lifecycle["idle_since"] = idle_since
+        lifecycle["elapsed"] = _lifecycle_elapsed(lifecycle)
+        publish_live_agent_lifecycle(self.agent_lifecycle_path, lifecycle)
         # Only semantic changes, not turns or elapsed, publish progress.
         if before != (
-            self._agent_lifecycle.get("current_step"),
-            self._agent_lifecycle.get("state"),
-            self._agent_lifecycle.get("account_status"),
+            lifecycle.get("current_step"),
+            lifecycle.get("state"),
+            lifecycle.get("account_status"),
         ):
-            post_child_progress(self, self._agent_lifecycle)
+            post_child_progress(self, lifecycle)
 
     def persist_child_activity(self, *, state: str | None, turns: int | None, current_step: str | None = None) -> None:
         live = live_agent_lifecycle(self.agent_lifecycle_path)
         with self._append_lock():
             self._load_session_state()
-            if self._agent_lifecycle is None or self._agent_lifecycle["state"] not in {"running", "idle", "finishing"}:
+            if self._agent_lifecycle is None or self._agent_lifecycle["state"] not in _LIVE_AGENT_STATES:
                 return
             if (state, turns, current_step) == (None, None, None) and (live or self._agent_lifecycle)["state"] != "running":
                 return  # a progress save queued behind a rest must not write the rested state
@@ -839,7 +892,7 @@ class AgentStateMixin:
                 self._agent_lifecycle.update(live)
             self.update_agent_lifecycle(
                 state=state, turns_used=turns,
-                current_step=current_step or {"idle": "idle, waiting for follow-up", "running": "running follow-up"}.get(state),
+                current_step=current_step or _ACTIVITY_DEFAULT_STEPS.get(state),
                 idle_since=_now() if state == "idle" else None,
             )
             self._write_agent_lifecycle()
@@ -889,13 +942,13 @@ class AgentStateMixin:
                 lifecycle["current_step"] = "idle, waiting for follow-up" if lifecycle["state"] == "idle" else "recovering interrupted work"
                 if retry_schedule is not None:
                     lifecycle["retry_probe_at"], lifecycle["retry_step"] = retry_schedule
-                for key in ("recovery_blocked", "suspended_at", "suspension_reason", "resume_mode", "retry_state", "next_retry_at"):
+                for key in _ACTIVATE_CLEAR_KEYS:
                     lifecycle.pop(key, None)
             elif lifecycle["state"] == "suspended" and blocked is not None:
                 lifecycle["recovery_blocked"] = blocked[:160]
                 lifecycle["current_step"] = f"recovery blocked: {blocked[:160]}"
             else:
-                return copy.deepcopy(lifecycle)
+                return _copy_lifecycle(lifecycle)
             _validate_status_lifecycle(lifecycle)
             self._write_agent_lifecycle()
             if lifecycle["state"] == "suspended":
@@ -903,7 +956,7 @@ class AgentStateMixin:
             else:
                 publish_live_agent_lifecycle(self.agent_lifecycle_path, lifecycle)
             post_child_progress(self, lifecycle)
-            return copy.deepcopy(lifecycle)
+            return _copy_lifecycle(lifecycle)
 
     def finish_agent_lifecycle(
         self,
@@ -921,7 +974,7 @@ class AgentStateMixin:
     ) -> None:
         """Persist a terminal child state and its final result text."""
 
-        if state not in {"completed", "canceled", "failed"} or not final_result:
+        if state not in _TERMINAL_AGENT_STATES or not final_result:
             raise ValueError("invalid terminal agent lifecycle")
         if terminal_error is not None and (state != "failed" or read_terminal_error(terminal_error) is None):
             raise ValueError("invalid child terminal_error")
@@ -941,7 +994,7 @@ class AgentStateMixin:
             if self._agent_lifecycle is None:
                 return
             if live_lifecycle is not None:
-                for field in ("current_step", "turns_used", "tool_calls", "elapsed"):
+                for field in _LIVE_MERGE_FIELDS:
                     if field in live_lifecycle:
                         self._agent_lifecycle[field] = live_lifecycle[field]
             if self._agent_lifecycle.get("finished_at") is not None:

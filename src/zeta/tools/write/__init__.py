@@ -48,17 +48,16 @@ def _write_target(
     content: str,
     *,
     create_parents: bool,
-    was_created: bool,
     abort_signal: AbortSignal,
     execution_context: ToolExecutionContext,
     publication: PublicationGuard,
-) -> tuple[str, bytes, str]:
+) -> tuple[str, bytes, str, bool]:
     try:
         encoded_content = content.encode("utf-8")
     except UnicodeEncodeError as exc:
         raise ValueError("content must be valid UTF-8") from exc
 
-    if was_created:
+    try:
         with open_parent(
             registry,
             raw_path,
@@ -74,7 +73,8 @@ def _write_target(
                 abort_signal,
                 publication,
             )
-    else:
+        was_created = True
+    except FileExistsError:
         with open_target(
             registry,
             raw_path,
@@ -89,7 +89,8 @@ def _write_target(
                 abort_signal,
                 publication,
             )
-    return path, encoded_content, hashlib.sha256(encoded_content).hexdigest()
+        was_created = False
+    return path, encoded_content, hashlib.sha256(encoded_content).hexdigest(), was_created
 
 
 async def _write(
@@ -99,25 +100,16 @@ async def _write(
     *,
     execution_context: ToolExecutionContext,
 ) -> StructuredToolResult:
-    async def write_target(was_created: bool) -> tuple[str, bytes, str]:
-        return await run_file_worker(
-            _write_target,
-            registry,
-            arguments["path"],
-            arguments["content"],
-            create_parents=arguments.get("create_parents", False),
-            was_created=was_created,
-            abort_signal=abort_signal,
-            execution_context=execution_context,
-            signal=abort_signal,
-        )
-
-    try:
-        path, encoded_content, digest = await write_target(True)
-        was_created = True
-    except FileExistsError:
-        path, encoded_content, digest = await write_target(False)
-        was_created = False
+    path, encoded_content, digest, was_created = await run_file_worker(
+        _write_target,
+        registry,
+        arguments["path"],
+        arguments["content"],
+        create_parents=arguments.get("create_parents", False),
+        abort_signal=abort_signal,
+        execution_context=execution_context,
+        signal=abort_signal,
+    )
 
     structured_content: WriteStructuredContent = {
         "path": path,

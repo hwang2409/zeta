@@ -264,22 +264,27 @@ def _compose_child_project_context(
 ) -> ProjectContext:
     """Apply child guidance while retaining owned-span locations."""
 
+    profile_body = child_profile_contribution(preset.prompt_suffix)
     prompt = _compose_child_system_prompt(
         context.system_prompt,
         preset,
         explicit_finish=explicit_finish,
+        profile_body=profile_body,
     )
-    shift = (
-        len(preset.preamble) + 2 if preset.preamble and isinstance(prompt, str) else 0
+    is_str = isinstance(prompt, str)
+    shift = len(preset.preamble) + 2 if preset.preamble and is_str else 0
+    components = (
+        {
+            key: {**component, "offset": int(component["offset"]) + shift}
+            for key, component in context.prompt_components.items()
+            if key != CHILD_PROFILE_BODY
+        }
+        if is_str
+        else {}
     )
-    components = {
-        key: {**component, "offset": int(component["offset"]) + shift}
-        for key, component in context.prompt_components.items()
-        if key != CHILD_PROFILE_BODY and isinstance(prompt, str)
-    }
     if preset.path is not None and preset.prompt_suffix:
-        text = prompt if isinstance(prompt, str) else assistant_text(prompt)
-        length = len(child_profile_contribution(preset.prompt_suffix))
+        text = prompt if is_str else assistant_text(prompt)
+        length = len(profile_body)
         finish_length = len(_EXPLICIT_FINISH_GUIDANCE) + 2 if explicit_finish else 0
         span = owned_span(text, len(text) - finish_length - length, length)
         components[CHILD_PROFILE_BODY] = {
@@ -340,11 +345,16 @@ def _compose_child_system_prompt(
     preset: AgentPreset,
     *,
     explicit_finish: bool = False,
+    profile_body: str | None = None,
 ) -> str | Message:
     """Apply the preset preamble and custom body to the child prompt."""
 
     composed = compose_system_prompt(system_prompt, preset.preamble)
-    body = child_profile_contribution(preset.prompt_suffix)
+    body = (
+        child_profile_contribution(preset.prompt_suffix)
+        if profile_body is None
+        else profile_body
+    )
     if explicit_finish:
         body += "\n\n" + _EXPLICIT_FINISH_GUIDANCE
     if not body:

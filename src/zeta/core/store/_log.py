@@ -22,6 +22,8 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
+from zeta.protocol._fast_json import dumps_bytes as _json_dumps_bytes
+
 from ...agent.receipt import encode_json
 from ...protocol.types import Message
 from ...storage_format import StorageFeature, feature_enabled
@@ -74,6 +76,9 @@ MAX_PENDING_APPEND_RECEIPTS = 256
 type InstalledEntriesDelta = tuple[ConversationEntry, ...] | Literal["reset"]
 
 _LOGGER = logging.getLogger(__name__)
+_SORTED_JSON_ENCODE = json.JSONEncoder(
+    ensure_ascii=True, separators=(",", ":"), sort_keys=True
+).encode
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,6 +162,8 @@ class _FullLoadValidator:
         )
         self._warm_approvals = _ApprovalValidationOverlay()
         self._warm_semantic_error: tuple[_PhysicalRow, ConversationIntegrityError] | None = None
+        self._linear_ok: bool = active_branch_ids is None
+        self._linear_tail_id: str | None = None
 
     def _error(
         self,
@@ -269,6 +276,20 @@ class _FullLoadValidator:
                 )
             except ConversationIntegrityError as exc:
                 self._warm_semantic_error = (row, exc)
+        elif self._linear_ok:
+            if entry.parent_id == self._linear_tail_id:
+                self._linear_tail_id = entry.id
+                if self._warm_semantic_error is None:
+                    try:
+                        self.state._apply_to_working_fold(
+                            entry,
+                            self._warm_approvals,
+                            validated_payload if isinstance(validated_payload, Message) else None,
+                        )
+                    except ConversationIntegrityError as exc:
+                        self._warm_semantic_error = (row, exc)
+            else:
+                self._linear_ok = False
         self.state._resident_rows.append_loaded(
             entry, offset=row.byte_offset, length=row.length
         )
@@ -282,7 +303,16 @@ class _FullLoadValidator:
         ):
             self._client_delivery_entries.append(entry)
         self.by_id[entry.id] = self.state._resident_rows.rows[-1]
-        self.rows_by_id[entry.id] = replace(row, value=None)
+        self.rows_by_id[entry.id] = _PhysicalRow(
+            row.row_number,
+            row.byte_offset,
+            row.length,
+            row.prefix_digest,
+            None,
+            row.terminated,
+            row.final,
+            row.torn,
+        )
         self.state._entry_ids.add(entry.id)
         self.state._record_entry_prefix(entry)
         if len(self.state._resident_rows.rows) == self.baseline[0]:
@@ -330,6 +360,16 @@ class _FullLoadValidator:
         while current is not None:
             branch.append(current)
             current = self.by_id.get(current.parent_id) if current.parent_id else None
+        if self._linear_ok and head.id == self._linear_tail_id:
+            if self._warm_semantic_error is not None:
+                row, error = self._warm_semantic_error
+                raise self._error(
+                    row,
+                    kind="broken_links",
+                    reason_code=self._semantic_reason(error),
+                ) from error
+            self.state._entry_ids = entry_ids
+            return
         selected_ids = tuple(ref.id for ref in reversed(branch))
         if self._warm_branch_ids == selected_ids:
             if self._warm_semantic_error is not None:
@@ -349,35 +389,40 @@ class _FullLoadValidator:
         ):
             self._apply_semantic_entry(entry, self.rows_by_id[entry.id], approvals)
 
-    @staticmethod
-    def _semantic_reason(error: ConversationIntegrityError) -> str:
+    _SEMANTIC_REASON_PREFIXES = (
+        ("standalone approval requests", "standalone_approval_request"),
+        ("approval resolution is not linked", "unlinked_approval_resolution"),
+        ("duplicate approval request", "duplicate_approval_request"),
+        ("duplicate approval resolution", "duplicate_approval_resolution"),
+        ("notification acknowledgement is not linked", "unlinked_notification_ack"),
+        ("duplicate notification acknowledgement", "duplicate_notification_ack"),
+        (
+            "notification TUI presentation is not linked",
+            "unlinked_notification_presentation",
+        ),
+        (
+            "duplicate notification TUI presentation",
+            "duplicate_notification_presentation",
+        ),
+        (
+            "pending prompt acknowledgement is not linked",
+            "unlinked_pending_prompt_ack",
+        ),
+        (
+            "duplicate pending prompt acknowledgement",
+            "duplicate_pending_prompt_ack",
+        ),
+    )
+
+    @classmethod
+    def _semantic_reason(cls, error: ConversationIntegrityError) -> str:
         message = str(error)
-        prefixes = (
-            ("standalone approval requests", "standalone_approval_request"),
-            ("approval resolution is not linked", "unlinked_approval_resolution"),
-            ("duplicate approval request", "duplicate_approval_request"),
-            ("duplicate approval resolution", "duplicate_approval_resolution"),
-            ("notification acknowledgement is not linked", "unlinked_notification_ack"),
-            ("duplicate notification acknowledgement", "duplicate_notification_ack"),
-            (
-                "notification TUI presentation is not linked",
-                "unlinked_notification_presentation",
-            ),
-            (
-                "duplicate notification TUI presentation",
-                "duplicate_notification_presentation",
-            ),
-            (
-                "pending prompt acknowledgement is not linked",
-                "unlinked_pending_prompt_ack",
-            ),
-            (
-                "duplicate pending prompt acknowledgement",
-                "duplicate_pending_prompt_ack",
-            ),
-        )
         return next(
-            (code for prefix, code in prefixes if message.startswith(prefix)),
+            (
+                code
+                for prefix, code in cls._SEMANTIC_REASON_PREFIXES
+                if message.startswith(prefix)
+            ),
             "invalid_active_branch_links",
         )
 
@@ -468,7 +513,11 @@ class ConversationLogMixin:
 
     @staticmethod
     def _encoded_entry_line(entry: ConversationEntry) -> bytes:
-        return encode_json(entry.to_dict()) + b"\n"
+        payload = entry.to_dict()
+        encoded = _json_dumps_bytes(payload, sort_keys=True)
+        if encoded.isascii():
+            return encoded + b"\n"
+        return _SORTED_JSON_ENCODE(payload).encode("utf-8") + b"\n"
 
     @staticmethod
     def _next_entry_prefix_digest(previous: bytes, encoded_line: bytes) -> bytes:
@@ -1127,9 +1176,11 @@ class ConversationLogMixin:
         ends: list[int] = []
         offset = 0
         index = 0
-        while offset < len(raw):
-            newline = raw.find(b"\n", offset)
-            line_end = len(raw) if newline < 0 else newline + 1
+        raw_len = len(raw)
+        raw_find = raw.find
+        while offset < raw_len:
+            newline = raw_find(b"\n", offset)
+            line_end = raw_len if newline < 0 else newline + 1
             line = raw[offset:line_end]
             # Parsing runs in worker threads for live views. A short sleep
             # releases the GIL long enough for the owner event loop to paint.
@@ -1139,7 +1190,7 @@ class ConversationLogMixin:
                 row = load_session_json(line)
             except ConversationIntegrityError as exc:
                 if (
-                    line_end != len(raw)
+                    line_end != raw_len
                     or line.endswith(b"\n")
                     or not isinstance(
                         exc.__cause__, (json.JSONDecodeError, UnicodeError)
@@ -1169,8 +1220,13 @@ class ConversationLogMixin:
 
     @staticmethod
     def _read_fd(fd: int, length: int) -> bytes:
-        chunks: list[bytes] = []
-        remaining = length
+        if length <= 0:
+            return b""
+        first = os.read(fd, min(length, 1024 * 1024))
+        if len(first) == length or not first:
+            return first
+        chunks = [first]
+        remaining = length - len(first)
         while remaining:
             chunk = os.read(fd, min(remaining, 1024 * 1024))
             if not chunk:
@@ -1218,7 +1274,8 @@ class ConversationLogMixin:
         )
 
     def _write_line(self: ConversationStore, row: dict[str, Any]) -> None:
-        encoded = encode_json(row) + b"\n"
+        encoded_row = _json_dumps_bytes(row, sort_keys=True)
+        encoded = (encoded_row if encoded_row.isascii() else encode_json(row)) + b"\n"
         if (
             self._write_deadline is not None
             and time.monotonic() >= self._write_deadline
@@ -1235,7 +1292,7 @@ class ConversationLogMixin:
             open_session_file(
                 self.directory_fd,
                 "conversation.jsonl",
-                os.O_WRONLY | os.O_APPEND | os.O_CREAT,
+                os.O_RDWR | os.O_APPEND | os.O_CREAT,
             ),
             "ab",
         ) as handle:
@@ -1246,7 +1303,8 @@ class ConversationLogMixin:
             handle.flush()
             os.fsync(handle.fileno())
             after = os.fstat(handle.fileno())
-            self._set_log_stat(after)
+            fingerprint = self._prefix_fingerprint(handle.fileno(), after.st_size)
+            self._set_log_stat(after, fingerprint=fingerprint)
             if before is not None:
                 self._record_persisted_append(
                     PersistedAppend(

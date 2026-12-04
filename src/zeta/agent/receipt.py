@@ -13,6 +13,7 @@ from markdown_it import MarkdownIt
 
 from ..core.agent_progress import publish_child_ended
 from ..core.checkpoints import ConversationEntry
+from ..protocol import _fast_json
 from ..protocol.terminal_error import provider_terminal_error
 from ..protocol.types import (
     ErrorInfo,
@@ -177,9 +178,15 @@ def child_failure_result(
     return terminal_result(state="failed", text=text)
 
 
+_MARKDOWN_PARSER = MarkdownIt("commonmark").enable("table")
+
+
 def encode_json(value: object) -> bytes:
     """Encode JSON exactly as receipt rows and receipt payloads are encoded."""
 
+    raw = _fast_json.dumps_bytes(value, sort_keys=True)
+    if raw.isascii():
+        return raw
     return json.dumps(
         value,
         ensure_ascii=True,
@@ -189,7 +196,13 @@ def encode_json(value: object) -> bytes:
 
 
 def json_size(value: object) -> int:
-    return len(encode_json(value))
+    raw = _fast_json.dumps_bytes(value)
+    if raw.isascii():
+        return len(raw)
+    text = raw.decode("utf-8")
+    ascii_count = len(text.encode("ascii", "ignore"))
+    utf16_units = len(text.encode("utf-16-le")) >> 1
+    return 6 * utf16_units - 5 * ascii_count
 
 
 def valid_killed_task_fields(data: Mapping[str, Any]) -> bool:
@@ -312,13 +325,10 @@ def _candidate(
     return result
 
 
-def _serialized_sizes(
-    result: StructuredToolResult,
+def _persisted_row_size(
+    measured: StructuredToolResult,
     tool_call_id: str,
-    envelope: Callable[[StructuredToolResult], StructuredToolResult] | None = None,
-) -> tuple[int, int]:
-    measured = envelope(result) if envelope is not None else result
-    payload_size = json_size(measured)
+) -> int:
     text = measured["content"][0]["text"]
     tool_result = ToolResult(
         tool_call_id,
@@ -335,15 +345,23 @@ def _serialized_sizes(
     )
     message_data = message.to_dict()
     persisted_entry = ConversationEntry(
-        seq=_PERSISTED_ENTRY_SEQ,
+        seq=0,
         id=_PERSISTED_ENTRY_ID,
         parent_id=_PERSISTED_ENTRY_ID,
         lane="main",
         type="message",
         data={"message": message_data},
     )
-    persisted_row_size = json_size(persisted_entry.to_dict()) + 1
-    return payload_size, persisted_row_size
+    return json_size(persisted_entry.to_dict()) + len(str(_PERSISTED_ENTRY_SEQ))
+
+
+def _serialized_sizes(
+    result: StructuredToolResult,
+    tool_call_id: str,
+    envelope: Callable[[StructuredToolResult], StructuredToolResult] | None = None,
+) -> tuple[int, int]:
+    measured = envelope(result) if envelope is not None else result
+    return json_size(measured), _persisted_row_size(measured, tool_call_id)
 
 
 def _fits(
@@ -352,7 +370,10 @@ def _fits(
     envelope: Callable[[StructuredToolResult], StructuredToolResult] | None,
     max_bytes: int,
 ) -> bool:
-    return max(_serialized_sizes(result, tool_call_id, envelope)) <= max_bytes
+    measured = envelope(result) if envelope is not None else result
+    if json_size(measured) > max_bytes:
+        return False
+    return _persisted_row_size(measured, tool_call_id) <= max_bytes
 
 
 def _with_answer_limit(
@@ -655,7 +676,7 @@ def _markdown_cut(summary: str, end: int) -> int:
     # Block maps have source offsets in lines; inline tokens have no source
     # columns. Keep only whole inline blocks that might contain a link or code.
     offsets = [0, *(match.end() for match in re.finditer(r"\r\n?|\n", summary)), len(summary)]
-    for token in MarkdownIt("commonmark").enable("table").parse(summary):
+    for token in _MARKDOWN_PARSER.parse(summary):
         if token.map is None:
             continue
         first, last = token.map

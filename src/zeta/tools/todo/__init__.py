@@ -50,8 +50,8 @@ async def _todo(
     arguments: TodoArguments,
 ) -> StructuredToolResult:
     store = registry.todo_store
-    unexpected = sorted(set(arguments) - {"items"})
-    if unexpected:
+    if len(arguments) > 1 or (arguments and "items" not in arguments):
+        unexpected = sorted(k for k in arguments if k != "items")
         return _todo_error(
             "todo arguments contain only items; unexpected properties: "
             + ", ".join(unexpected)

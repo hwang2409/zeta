@@ -17,6 +17,7 @@ from typing import Literal, TypedDict
 
 from ..core.fsio import write_all
 from ..core.session import env_home
+from ..protocol import _fast_json as fast_json
 from ..storage_format import WriterLease, mapping_mutations, open_writer
 from .client import MCPError
 from .filename import encode_mcp_filename
@@ -324,7 +325,7 @@ class MCPCredentialStore:
         if len(data) > _MAX_CREDENTIAL_RECORD_BYTES:
             raise self._error(name, operation, CredentialStoreErrorReason.OVERSIZED)
         try:
-            value = json.loads(data.decode("utf-8"))
+            value = fast_json.loads(data)
             return _snapshot_from_json(value)
         except (
             UnicodeDecodeError,

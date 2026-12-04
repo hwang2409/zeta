@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import math
 import re
@@ -12,6 +13,18 @@ from typing import Any
 from ..protocol.types import StructuredToolResult, validate_tool_content_block
 
 MAX_STRUCTURED_CONTENT_DEPTH = 32
+_EXPECTED_RESULT_KEYS = frozenset({"content", "isError", "structuredContent"})
+_ALLOWED_RESULT_KEYS = frozenset(
+    {"content", "isError", "structuredContent", "isCanceled"}
+)
+_SCALAR_TYPES = frozenset({str, int, bool})
+_NUMERIC_TYPES = frozenset({int, float})
+_JSON_SCALAR_TYPES = frozenset({bool, float, int, str})
+
+
+@functools.lru_cache(maxsize=256)
+def _compile_pattern(pattern: str) -> re.Pattern[str]:
+    return re.compile(pattern)
 
 
 def validate_tool_result(result: object) -> StructuredToolResult:
@@ -19,20 +32,35 @@ def validate_tool_result(result: object) -> StructuredToolResult:
 
     if type(result) is not dict:
         raise ValueError("expected a structured result object")
-    if any(type(key) is not str for key in result):
-        raise ValueError("top-level keys must be strings")
-    expected_keys = {"content", "isError", "structuredContent"}
-    result_keys = set(result)
-    if "content_blocks" in result_keys:
-        raise ValueError("legacy content_blocks is not allowed")
-    missing_keys = expected_keys - result_keys
-    if missing_keys:
-        missing = ", ".join(sorted(missing_keys))
-        raise ValueError(f"missing top-level keys: {missing}")
-    extra_keys = result_keys - expected_keys - {"isCanceled"}
-    if extra_keys:
-        extra = ", ".join(sorted(extra_keys))
-        raise ValueError(f"unexpected top-level keys: {extra}")
+    n = len(result)
+    if not (
+        (
+            n == 3
+            and "content" in result
+            and "isError" in result
+            and "structuredContent" in result
+        )
+        or (
+            n == 4
+            and "content" in result
+            and "isError" in result
+            and "structuredContent" in result
+            and "isCanceled" in result
+        )
+    ):
+        if any(type(key) is not str for key in result):
+            raise ValueError("top-level keys must be strings")
+        result_keys = set(result)
+        if "content_blocks" in result_keys:
+            raise ValueError("legacy content_blocks is not allowed")
+        missing_keys = _EXPECTED_RESULT_KEYS - result_keys
+        if missing_keys:
+            missing = ", ".join(sorted(missing_keys))
+            raise ValueError(f"missing top-level keys: {missing}")
+        extra_keys = result_keys - _ALLOWED_RESULT_KEYS
+        if extra_keys:
+            extra = ", ".join(sorted(extra_keys))
+            raise ValueError(f"unexpected top-level keys: {extra}")
 
     content = result["content"]
     if type(content) is not list:
@@ -55,40 +83,65 @@ def validate_tool_result(result: object) -> StructuredToolResult:
     return {**result, "content": normalized_content}
 
 
-def _validate_structured_content(value: object) -> None:
-    pending: list[tuple[object, int, bool]] = [(value, 0, False)]
-    active: set[int] = set()
-    while pending:
-        current, depth, leaving = pending.pop()
-        if leaving:
-            active.remove(id(current))
-            continue
-        if depth > MAX_STRUCTURED_CONTENT_DEPTH:
-            raise ValueError(
-                f"structuredContent depth > {MAX_STRUCTURED_CONTENT_DEPTH}"
-            )
-        if current is None or type(current) in {str, int, bool}:
-            continue
-        if type(current) is float:
-            if not math.isfinite(current):
-                raise ValueError("structuredContent must contain finite numbers")
-            continue
-        if type(current) not in {list, dict}:
-            raise ValueError("structuredContent must contain JSON values")
-        current_id = id(current)
-        if current_id in active:
-            raise ValueError("cyclic structuredContent")
-        active.add(current_id)
-        if type(current) is list:
-            pending.append((current, depth, True))
-            pending.extend((item, depth + 1, False) for item in reversed(current))
-            continue
-        items = list(current.items())
-        pending.append((current, depth, True))
-        for key, item in reversed(items):
-            if type(key) is not str:
-                raise ValueError("structuredContent object keys must be strings")
-            pending.append((item, depth + 1, False))
+def _validate_structured_content(
+    value: object, depth: int = 0, active: set[int] | None = None
+) -> None:
+    if depth > MAX_STRUCTURED_CONTENT_DEPTH:
+        raise ValueError(
+            f"structuredContent depth > {MAX_STRUCTURED_CONTENT_DEPTH}"
+        )
+    if value is None:
+        return
+    t = type(value)
+    if t is str or t is int or t is bool:
+        return
+    if t is float:
+        if not math.isfinite(value):
+            raise ValueError("structuredContent must contain finite numbers")
+        return
+    if t is dict:
+        current_id = id(value)
+        if active is None:
+            active = {current_id}
+        else:
+            if current_id in active:
+                raise ValueError("cyclic structuredContent")
+            active.add(current_id)
+        next_depth = depth + 1
+        try:
+            for key, item in value.items():
+                if type(key) is not str:
+                    raise ValueError("structuredContent object keys must be strings")
+                if item is None:
+                    continue
+                it = type(item)
+                if it is str or it is int or it is bool:
+                    continue
+                _validate_structured_content(item, next_depth, active)
+        finally:
+            active.remove(current_id)
+        return
+    if t is list:
+        current_id = id(value)
+        if active is None:
+            active = {current_id}
+        else:
+            if current_id in active:
+                raise ValueError("cyclic structuredContent")
+            active.add(current_id)
+        next_depth = depth + 1
+        try:
+            for item in value:
+                if item is None:
+                    continue
+                it = type(item)
+                if it is str or it is int or it is bool:
+                    continue
+                _validate_structured_content(item, next_depth, active)
+        finally:
+            active.remove(current_id)
+        return
+    raise ValueError("structuredContent must contain JSON values")
 
 
 def _normalize_schema(
@@ -115,7 +168,7 @@ def _normalize_schema(
 
 
 def _validate_json_data(value: Any, path: str) -> None:
-    if value is None or type(value) in {bool, float, int, str}:
+    if value is None or type(value) in _JSON_SCALAR_TYPES:
         return
     if type(value) is list:
         for index, item in enumerate(value):
@@ -132,7 +185,11 @@ def _validate_json_data(value: Any, path: str) -> None:
 
 def _reject_context_placeholder(arguments: object) -> None:
     # Evicted calls show {"eviction_receipt": ...} as their arguments; models copy it.
-    if type(arguments) is dict and set(arguments) == {"eviction_receipt"}:
+    if (
+        type(arguments) is dict
+        and len(arguments) == 1
+        and "eviction_receipt" in arguments
+    ):
         raise ValueError("you copied a context placeholder; send the real arguments")
 
 
@@ -154,21 +211,38 @@ def _coerce_arguments(arguments: object) -> dict[str, Any]:
 
 
 def _validate_finite_numbers(value: Any, path: str) -> None:
-    if type(value) is float and not math.isfinite(value):
-        raise ValueError(f"{path} must contain only finite numbers")
+    t = type(value)
+    if t is str or t is int or t is bool or value is None:
+        return
+    if t is float:
+        if not math.isfinite(value):
+            raise ValueError(f"{path} must contain only finite numbers")
+        return
+    if t is dict:
+        for key, child in value.items():
+            ct = type(child)
+            if ct is str or ct is int or ct is bool or child is None:
+                continue
+            _validate_finite_numbers(child, f"{path}.{key}")
+        return
+    if t is list or t is tuple:
+        for index, child in enumerate(value):
+            ct = type(child)
+            if ct is str or ct is int or ct is bool or child is None:
+                continue
+            _validate_finite_numbers(child, f"{path}[{index}]")
+        return
     if isinstance(value, Mapping):
         for key, child in value.items():
             _validate_finite_numbers(child, f"{path}.{key}")
-    elif isinstance(value, (list, tuple)):
-        for index, child in enumerate(value):
-            _validate_finite_numbers(child, f"{path}[{index}]")
 
 
 def _validate_schema(value: Any, schema: Mapping[str, Any], path: str) -> None:
     expected_type = schema.get("type")
     if expected_type is not None and not _matches_type(value, expected_type):
         raise ValueError(f"{path} must be {expected_type}")
-    if type(value) is float and not math.isfinite(value):
+    t = type(value)
+    if t is float and not math.isfinite(value):
         raise ValueError(f"{path} must be finite")
     if "const" in schema and not _schema_equal(value, schema["const"]):
         raise ValueError(f"{path} must equal the declared constant")
@@ -176,65 +250,86 @@ def _validate_schema(value: Any, schema: Mapping[str, Any], path: str) -> None:
         _schema_equal(value, option) for option in schema["enum"]
     ):
         raise ValueError(f"{path} is not an allowed value")
-    if isinstance(value, str):
-        if len(value) < schema.get("minLength", 0):
+    if t is str or isinstance(value, str):
+        min_length = schema.get("minLength")
+        if min_length is not None and len(value) < min_length:
             raise ValueError(
-                f"{path} is too short ({len(value)} < {schema['minLength']} characters)"
+                f"{path} is too short ({len(value)} < {min_length} characters)"
             )
-        if "maxLength" in schema and len(value) > schema["maxLength"]:
+        max_length = schema.get("maxLength")
+        if max_length is not None and len(value) > max_length:
             raise ValueError(
-                f"{path} is too long ({len(value)} > {schema['maxLength']} characters)"
+                f"{path} is too long ({len(value)} > {max_length} characters)"
             )
-        if "pattern" in schema and re.fullmatch(schema["pattern"], value) is None:
+        pattern = schema.get("pattern")
+        if pattern is not None and _compile_pattern(pattern).fullmatch(value) is None:
             raise ValueError(f"{path} does not match the required pattern")
-    if type(value) in {int, float} and type(value) is not bool:
+        return
+    if t is int or t is float:
         if "minimum" in schema and value < schema["minimum"]:
             raise ValueError(f"{path} is below the minimum")
         if "exclusiveMinimum" in schema and value <= schema["exclusiveMinimum"]:
             raise ValueError(f"{path} is not above the exclusive minimum")
         if "maximum" in schema and value > schema["maximum"]:
             raise ValueError(f"{path} is above the maximum")
-    if isinstance(value, Mapping):
-        properties = schema.get("properties", {})
-        required = schema.get("required", [])
-        for key in required:
-            if key not in value:
-                raise ValueError(f"{path}.{key} is required")
+        return
+    if t is bool or value is None:
+        return
+    if t is dict or isinstance(value, Mapping):
+        properties = schema.get("properties")
+        required = schema.get("required")
+        if required:
+            for key in required:
+                if key not in value:
+                    raise ValueError(f"{path}.{key} is required")
         if schema.get("additionalProperties") is False:
-            extra = sorted(set(value) - set(properties))
-            if extra:
+            if properties:
+                for key in value:
+                    if key not in properties:
+                        extra = sorted(set(value) - set(properties))
+                        raise ValueError(
+                            f"{path} has unexpected properties: {', '.join(extra)}"
+                        )
+            elif value:
+                extra = sorted(value)
                 raise ValueError(
                     f"{path} has unexpected properties: {', '.join(extra)}"
                 )
-        for key, child_schema in properties.items():
-            if key in value:
-                _validate_schema(value[key], child_schema, f"{path}.{key}")
-    if isinstance(value, list):
-        if "minItems" in schema and len(value) < schema["minItems"]:
+        if properties:
+            for key, child_schema in properties.items():
+                if key in value:
+                    _validate_schema(value[key], child_schema, f"{path}.{key}")
+        return
+    if t is list or isinstance(value, list):
+        min_items = schema.get("minItems")
+        if min_items is not None and len(value) < min_items:
             raise ValueError(f"{path} has too few items")
-        if "maxItems" in schema and len(value) > schema["maxItems"]:
+        max_items = schema.get("maxItems")
+        if max_items is not None and len(value) > max_items:
             raise ValueError(
-                f"{path} has too many items ({len(value)} > {schema['maxItems']})"
+                f"{path} has too many items ({len(value)} > {max_items})"
             )
         item_schema = schema.get("items")
-        if isinstance(item_schema, Mapping):
+        if item_schema is not None and (
+            type(item_schema) is dict or isinstance(item_schema, Mapping)
+        ):
             for index, item in enumerate(value):
                 _validate_schema(item, item_schema, f"{path}[{index}]")
 
 
 def _matches_type(value: Any, expected: object) -> bool:
-    if expected == "object":
-        return isinstance(value, dict)
-    if expected == "array":
-        return isinstance(value, list)
     if expected == "string":
-        return isinstance(value, str)
+        return type(value) is str or isinstance(value, str)
+    if expected == "object":
+        return type(value) is dict or isinstance(value, dict)
+    if expected == "array":
+        return type(value) is list or isinstance(value, list)
     if expected == "boolean":
         return type(value) is bool
     if expected == "integer":
         return type(value) is int
     if expected == "number":
-        return type(value) in {int, float}
+        return type(value) in _NUMERIC_TYPES
     if expected == "null":
         return value is None
     return False

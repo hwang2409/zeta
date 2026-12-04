@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
-import re
 import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -15,6 +13,7 @@ from typing import Any
 from zeta.core.checkpoints import ConversationEntry
 from zeta.core.store import PersistedAppend, TranscriptLoadError
 from zeta.memory.safety import redact_secrets
+from zeta.protocol._fast_json import loads as _json_loads
 from zeta.protocol.types import MESSAGE_ORIGIN_METADATA
 
 MAX_DIAGNOSTIC_CHARS = 240
@@ -57,67 +56,101 @@ class _ReadResult:
 
 
 def _bounded_text(value: str, max_chars: int) -> str:
-    clean = re.sub(r"\s+", " ", value).strip()
+    clean = " ".join(value.split())
     return clean if len(clean) <= max_chars else clean[: max_chars - 1] + "…"
+
+
+def _is_mapping(value: Any) -> bool:
+    return type(value) is dict or isinstance(value, Mapping)
+
+
+def _project_entry_fields(
+    seq: int,
+    entry_id: str,
+    parent_id: str | None,
+    lane: str,
+    entry_type: str,
+    entry_data: dict[str, Any],
+) -> dict[str, Any]:
+    """Retain only sanitized evidence and branch fields needed for later rendering."""
+
+    data: dict[str, Any] = {}
+    created_at = entry_data.get("created_at")
+    if type(created_at) is str or isinstance(created_at, str):
+        data["created_at"] = redact_secrets(created_at)
+    timestamp = entry_data.get("timestamp")
+    if type(timestamp) is str or isinstance(timestamp, str):
+        data["timestamp"] = redact_secrets(timestamp)
+    if entry_type == "message":
+        message = entry_data.get("message")
+        if type(message) is dict or isinstance(message, Mapping):
+            projected = _project_message(message)
+            if projected is not None:
+                data["message"] = projected
+    elif entry_type == "notification" and entry_data.get("kind") == "agent_completion":
+        data.update(
+            {
+                "kind": "agent_completion",
+                "description": redact_secrets(
+                    str(entry_data.get("description") or "child agent")
+                ),
+                "status": redact_secrets(str(entry_data.get("status") or "unknown")),
+                "text": redact_secrets(str(entry_data.get("text") or "")),
+            }
+        )
+    return {
+        "seq": seq,
+        "id": entry_id,
+        "parent_id": parent_id,
+        "lane": lane,
+        "type": entry_type,
+        "data": data,
+    }
 
 
 def _project_entry(entry: ConversationEntry) -> dict[str, Any]:
     """Retain only sanitized evidence and branch fields needed for later rendering."""
 
-    data: dict[str, Any] = {}
-    for key in ("created_at", "timestamp"):
-        value = entry.data.get(key)
-        if isinstance(value, str):
-            data[key] = redact_secrets(value)
-    if entry.type == "message":
-        message = entry.data.get("message")
-        if isinstance(message, Mapping):
-            projected = _project_message(message)
-            if projected is not None:
-                data["message"] = projected
-    elif entry.type == "notification" and entry.data.get("kind") == "agent_completion":
-        data.update(
-            {
-                "kind": "agent_completion",
-                "description": redact_secrets(
-                    str(entry.data.get("description") or "child agent")
-                ),
-                "status": redact_secrets(str(entry.data.get("status") or "unknown")),
-                "text": redact_secrets(str(entry.data.get("text") or "")),
-            }
-        )
-    return ConversationEntry(
-        seq=entry.seq,
-        id=entry.id,
-        parent_id=entry.parent_id,
-        lane=entry.lane,
-        type=entry.type,
-        data=data,
-    ).to_dict()
+    return _project_entry_fields(
+        entry.seq,
+        entry.id,
+        entry.parent_id,
+        entry.lane,
+        entry.type,
+        entry.data,
+    )
 
 
 def _project_message(message: Mapping[str, Any]) -> dict[str, Any] | None:
     role = message.get("role")
-    if not isinstance(role, str):
+    if type(role) is not str and not isinstance(role, str):
         return None
     metadata = message.get("metadata")
-    projected_metadata = {
-        key: value
-        for key in (MESSAGE_ORIGIN_METADATA, "response_state", "turn_failed")
-        if isinstance(metadata, Mapping)
-        and isinstance((value := metadata.get(key)), (str, bool))
-    }
+    projected_metadata: dict[str, str | bool] = {}
+    if type(metadata) is dict or isinstance(metadata, Mapping):
+        val = metadata.get(MESSAGE_ORIGIN_METADATA)
+        if type(val) is str or type(val) is bool or isinstance(val, (str, bool)):
+            projected_metadata[MESSAGE_ORIGIN_METADATA] = val
+        val = metadata.get("response_state")
+        if type(val) is str or type(val) is bool or isinstance(val, (str, bool)):
+            projected_metadata["response_state"] = val
+        val = metadata.get("turn_failed")
+        if type(val) is str or type(val) is bool or isinstance(val, (str, bool)):
+            projected_metadata["turn_failed"] = val
     content: list[dict[str, Any]] = []
     blocks = message.get("content")
-    if isinstance(blocks, list):
+    if type(blocks) is list or isinstance(blocks, list):
         for block in blocks:
-            if not isinstance(block, Mapping):
+            if type(block) is not dict and not isinstance(block, Mapping):
                 continue
-            if block.get("type") == "text" and isinstance(block.get("text"), str):
-                content.append({"type": "text", "text": redact_secrets(block["text"])})
-            elif block.get("type") == "tool_use":
+            block_type = block.get("type")
+            if block_type == "text":
+                text_val = block.get("text")
+                if type(text_val) is str or isinstance(text_val, str):
+                    content.append({"type": "text", "text": redact_secrets(text_val)})
+            elif block_type == "tool_use":
                 call = block.get("tool_call")
-                if isinstance(call, Mapping):
+                if type(call) is dict or isinstance(call, Mapping):
                     content.append(
                         {"type": "tool_use", "tool_call": _project_tool_call(call)}
                     )
@@ -127,7 +160,7 @@ def _project_message(message: Mapping[str, Any]) -> dict[str, Any] | None:
         "metadata": projected_metadata,
     }
     result = message.get("tool_result")
-    if isinstance(result, Mapping):
+    if result is not None and (type(result) is dict or isinstance(result, Mapping)):
         raw = result.get("content")
         text = raw if isinstance(raw, str) else ""
         lines = [line.strip() for line in text.splitlines() if line.strip()]
@@ -147,7 +180,7 @@ def _project_message(message: Mapping[str, Any]) -> dict[str, Any] | None:
 def _project_tool_call(call: Mapping[str, Any]) -> dict[str, Any]:
     arguments = call.get("arguments")
     projected_arguments: dict[str, str] = {}
-    if isinstance(arguments, Mapping):
+    if _is_mapping(arguments):
         for key in _SAFE_ARGUMENTS:
             value = arguments.get(key)
             if isinstance(value, str):
@@ -178,19 +211,47 @@ def _read_transcript(
             and cursor.prefix_digest is not None
             and _source_identity(info) == _cursor_identity(cursor)
         )
-        verified = (
-            cursor is not None
-            and cursor.incremental_ready
-            and append_receipts is not None
-            and _receipts_extend_cursor(fd, info, cursor, append_receipts)
-        )
-        prefix_verified = (
-            cursor is not None
-            and cursor.incremental_ready
-            and _prefix_extends_cursor(fd, info, cursor)
-        )
-        full = cursor is None or not (unchanged or verified or prefix_verified)
-        prefix_digest = _prefix_digest(fd, info.st_size)
+        if unchanged:
+            full = False
+            prefix_digest = cursor.prefix_digest  # type: ignore[union-attr]
+            if cursor.byte_offset >= info.st_size:  # type: ignore[union-attr]
+                return _ReadResult(
+                    (),
+                    cursor.byte_offset,  # type: ignore[union-attr]
+                    cursor.last_seq,  # type: ignore[union-attr]
+                    info.st_dev,
+                    info.st_ino,
+                    info.st_mtime_ns,
+                    info.st_ctime_ns,
+                    info.st_size,
+                    cursor.last_entry_id,  # type: ignore[union-attr]
+                    False,
+                    0,
+                    prefix_digest,
+                )
+        else:
+            verified = (
+                cursor is not None
+                and cursor.incremental_ready
+                and append_receipts is not None
+                and _receipts_extend_cursor(fd, info, cursor, append_receipts)
+            )
+            prefix_verified = (
+                not verified
+                and cursor is not None
+                and cursor.incremental_ready
+                and _prefix_extends_cursor(fd, info, cursor)
+            )
+            full = cursor is None or not (verified or prefix_verified)
+            if (
+                prefix_verified
+                and cursor is not None
+                and cursor.prefix_digest is not None
+                and cursor.source_size >= PREFIX_DIGEST_BYTES
+            ):
+                prefix_digest = cursor.prefix_digest
+            else:
+                prefix_digest = _prefix_digest(fd, info.st_size)
         offset = 0 if full else cursor.byte_offset
         os.lseek(fd, offset, os.SEEK_SET)
         rows: list[dict[str, Any]] = []
@@ -219,33 +280,30 @@ def _read_transcript(
                 prefix_digest="",
             )
 
+        st_size = info.st_size
         with os.fdopen(fd, "rb", closefd=False) as handle:
-            while True:
-                start = handle.tell()
-                remaining = info.st_size - start
-                if remaining <= 0:
-                    offset = start
-                    break
+            while offset < st_size:
+                remaining = st_size - offset
                 line = handle.readline(min(MAX_ROW_BYTES + 1, remaining))
                 if not line:
-                    offset = start
                     break
                 physical_row += 1
-                bytes_read += len(line)
+                line_len = len(line)
+                bytes_read += line_len
                 row = physical_row if full else None
-                if len(line) > MAX_ROW_BYTES:
+                if line_len > MAX_ROW_BYTES:
                     raise corrupt("invalid_payload")
                 if not line.endswith(b"\n"):
-                    offset = start
                     break
-                offset = handle.tell()
+                offset += line_len
                 try:
-                    value = json.loads(line)
+                    value = _json_loads(line)
                 except ValueError as exc:
                     raise corrupt("invalid_json") from exc
                 if not isinstance(value, dict):
                     raise corrupt("invalid_payload")
-                if value.get("type") == "header":
+                entry_type = value.get("type")
+                if entry_type == "header":
                     if not full or rows:
                         if not full:
                             return _read_transcript(path, None, session_id=session_id)
@@ -253,6 +311,37 @@ def _read_transcript(
                             "unrecoverable_header", kind="unrecoverable_header"
                         )
                     continue
+                if entry_type == "message":
+                    seq = value.get("seq")
+                    entry_id = value.get("id")
+                    parent_id = value.get("parent_id")
+                    lane = value.get("lane")
+                    entry_data = value.get("data")
+                    if (
+                        type(seq) is int
+                        and type(entry_id) is str
+                        and entry_id
+                        and (
+                            parent_id is None
+                            or (type(parent_id) is str and parent_id)
+                        )
+                        and lane == "main"
+                        and type(entry_data) is dict
+                    ):
+                        if seq != last_seq + 1:
+                            if not full:
+                                return _read_transcript(
+                                    path, None, session_id=session_id
+                                )
+                            raise corrupt("invalid_sequence")
+                        rows.append(
+                            _project_entry_fields(
+                                seq, entry_id, parent_id, lane, entry_type, entry_data
+                            )
+                        )
+                        last_seq = seq
+                        last_entry_id = entry_id
+                        continue
                 try:
                     entry = ConversationEntry.from_dict(value)
                 except (ValueError, TypeError) as exc:

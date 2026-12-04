@@ -16,31 +16,22 @@ from rich.panel import Panel
 from rich.segment import Segment
 from rich.text import Text
 
-from ...agent.child_stream import live_child_text
-from ...agent.conversation_channel import has_follow_up_loop
-from ...agent.explicit_finish import format_idle_resource_usage, idle_resource_usage
-from ...agent.receipt import (
-    finish_report_truncation_note,
-    has_agent_receipt_suffix,
-    split_killed_task_notice,
-    terminal_state,
-)
-from ...core.agent_progress import live_agent_lifecycle
-from ...core.checkpoints import ConversationIntegrityError
-from ...core.child_runs import NONTERMINAL_AGENT_STATES, child_run_rows
-from ...protocol.types import MessageOrigin, StreamEvent, StreamEventType, ToolCall
-from ...tools.agent import send_to_run
 from .. import theme
 from .agent_sync import (
     AgentTranscriptSource,
     AgentTranscriptTreeSnapshot,
 )
-from .base import compact_tool_card, strip_terminal_controls
-from .markdown import render_markdown
 from .shared import hard_wrap_by_cells
 
 if TYPE_CHECKING:
+    from ...protocol.types import StreamEvent, ToolCall
     from .agent_message import AgentIdentityIndex
+
+
+def _integrity_error_type() -> type[Exception]:
+    from ...core.checkpoints import ConversationIntegrityError
+
+    return ConversationIntegrityError
 
 AGENT_TOOL_NAME = "agent"
 MAX_ARGUMENTS = 140
@@ -66,6 +57,8 @@ class _Receipt:
     ) -> RenderResult:
         yield self._header
         answer = self._answer.removesuffix(self._note).rstrip() if self._note else self._answer
+        from .markdown import render_markdown
+
         lines = console.render_lines(render_markdown(answer), options, pad=False)
         if len(lines) > MAX_RECEIPT_LINES:
             # The child view keeps the whole report; the parent shows its head.
@@ -161,6 +154,8 @@ def _arguments(arguments: dict[str, Any]) -> str:
 def _read_lifecycle(path: str) -> dict[str, Any]:
     if not path:
         return {}
+    from ...core.agent_progress import live_agent_lifecycle
+
     lifecycle_path = Path(path) / "agent_lifecycle.json"
     resident = live_agent_lifecycle(lifecycle_path)
     return resident if resident is not None else {}
@@ -484,7 +479,7 @@ class AgentCard:
             try:
                 snapshot = source.refresh(recursive=True)
                 tail = cls._tail_lines(snapshot, snapshot.root, limit)
-            except (ConversationIntegrityError, OSError, ValueError):
+            except (_integrity_error_type(), OSError, ValueError):
                 pass
             finally:
                 source.close()
@@ -551,6 +546,13 @@ class AgentCard:
                 and value >= 1
             ):
                 display_depth = value
+        from ...agent.receipt import (
+            finish_report_truncation_note,
+            has_agent_receipt_suffix,
+            split_killed_task_notice,
+            terminal_state,
+        )
+
         turns = turns or 0
         receipt_status = terminal_state(
             error=result.is_error,
@@ -622,6 +624,8 @@ class AgentCard:
 
     @classmethod
     def render_start(cls, event: StreamEvent) -> RenderableType | None:
+        from ...protocol.types import StreamEventType
+
         call = event.tool_call
         if event.type is not StreamEventType.TOOL_EXECUTION_START or call is None:
             return None
@@ -633,6 +637,8 @@ class AgentCard:
         )
 
     def start(self, event: StreamEvent) -> None:
+        from ...protocol.types import StreamEventType
+
         if event.type is not StreamEventType.TOOL_EXECUTION_START:
             return
         depth = event.data.get("depth")
@@ -644,6 +650,9 @@ class AgentCard:
         return max(0.0, time.monotonic() - self._started_at)
 
     def _progress(self) -> Panel | None:
+        from ...agent.child_stream import live_child_text
+        from .base import strip_terminal_controls
+
         live = live_child_text(Path(self._child_session_path)) if self._child_session_path else ""
         return type(self).render_progress(
             self.call,
@@ -693,7 +702,7 @@ class AgentCard:
             if source is not None:
                 try:
                     self.apply_transcript_snapshot(source.refresh(recursive=True))
-                except (ConversationIntegrityError, OSError, ValueError):
+                except (_integrity_error_type(), OSError, ValueError):
                     pass
 
     def apply_transcript_snapshot(
@@ -710,6 +719,11 @@ class AgentCard:
                 MAX_TAIL_LINES,
             )
         )
+        from ...agent.explicit_finish import (
+            format_idle_resource_usage,
+            idle_resource_usage,
+        )
+
         usage = idle_resource_usage(snapshot.lifecycles)
         status_lines: list[_TailLine] = []
         root_lifecycle = snapshot.lifecycles[0] if snapshot.lifecycles else {}
@@ -746,7 +760,7 @@ class AgentCard:
             return False
         try:
             snapshot = await asyncio.to_thread(source.refresh, recursive=True)
-        except (ConversationIntegrityError, OSError, RuntimeError, ValueError):
+        except (_integrity_error_type(), OSError, RuntimeError, ValueError):
             return False
         return self.apply_transcript_snapshot(snapshot)
 
@@ -775,7 +789,7 @@ class AgentCard:
             try:
                 snapshot = await asyncio.to_thread(source.refresh, recursive=True)
                 self.apply_transcript_snapshot(snapshot)
-            except (ConversationIntegrityError, OSError, RuntimeError, ValueError):
+            except (_integrity_error_type(), OSError, RuntimeError, ValueError):
                 pass
             finally:
                 await asyncio.to_thread(source.close)
@@ -815,9 +829,11 @@ class AgentCard:
             if rendered is None or not isinstance(rendered, Panel):
                 return None
             self._receipt = rendered
-            return (
-                self._receipt if self._expanded else compact_tool_card(rendered)
-            )
+            if self._expanded:
+                return self._receipt
+            from .base import compact_tool_card
+
+            return compact_tool_card(rendered)
         self._finished = True
         self._elapsed_seconds = self._elapsed()
         result = event.tool_result
@@ -875,10 +891,13 @@ class AgentCard:
 
     def _expanded_render(self) -> Panel | None:
         tail = self._tail
-        live = (
-            strip_terminal_controls(live_child_text(Path(self._child_session_path))).strip()
-            if self.active else ""
-        )
+        if self.active:
+            from ...agent.child_stream import live_child_text
+            from .base import strip_terminal_controls
+
+            live = strip_terminal_controls(live_child_text(Path(self._child_session_path))).strip()
+        else:
+            live = ""
         if live:
             tail = (*tail, _TailLine(live.rsplit("\n", 1)[-1], wrap=True))
         return type(self)._expanded_panel(
@@ -896,7 +915,11 @@ class AgentCard:
             if self._receipt is None:
                 return None
             self._expanded = not self._expanded
-            return self._receipt if self._expanded else compact_tool_card(self._receipt)
+            if self._expanded:
+                return self._receipt
+            from .base import compact_tool_card
+
+            return compact_tool_card(self._receipt)
         self._expanded = not self._expanded
         if self._expanded:
             return self._expanded_render()
@@ -980,6 +1003,8 @@ class AgentRunCommandMixin:
         child_id = self._agent_navigation.child_instance_id()
         target = self._child_prompt_target(child_id) if child_id else None
         marker = target[0] if target is not None else None
+        from ...agent.conversation_channel import has_follow_up_loop
+
         eligible = marker is not None and has_follow_up_loop(
             accepts_follow_ups=marker.get("accepts_follow_ups") is True,
             background=marker.get("background") is True,
@@ -1000,8 +1025,12 @@ class AgentRunCommandMixin:
         session = self._active_session
         buffer = session.default_buffer if session is not None else None
         ui_generation = getattr(self, "_ui_generation", 0)
+        send_fn = _resolve_send_to_run()
+
+        from ...protocol.types import MessageOrigin
+
         task = asyncio.create_task(
-            send_to_run(
+            send_fn(
                 self.loop.store,
                 child_id,
                 value,
@@ -1068,6 +1097,8 @@ class AgentRunCommandMixin:
 
     async def slash_runs(self, args: str) -> str:
         del args
+        from ...core.child_runs import NONTERMINAL_AGENT_STATES, child_run_rows
+
         owner = self.loop._background_owner
         rows = await asyncio.to_thread(
             child_run_rows,
@@ -1095,7 +1126,11 @@ class AgentRunCommandMixin:
         run_id, message = parts
         target = self._child_prompt_target(run_id)
         history_path = target[1] if target is not None else None
-        error = await send_to_run(
+        send_fn = _resolve_send_to_run()
+
+        from ...protocol.types import MessageOrigin
+
+        error = await send_fn(
             self.loop.store,
             run_id,
             message,
@@ -1112,3 +1147,20 @@ class AgentRunCommandMixin:
             "tool call, before its next model call; an idle child receives it at "
             "its next turn"
         )
+
+
+def _resolve_send_to_run() -> Any:
+    patched = globals().get("send_to_run")
+    if patched is not None:
+        return patched
+    from ...tools.agent import send_to_run
+
+    return send_to_run
+
+
+def __getattr__(name: str) -> object:
+    if name == "send_to_run":
+        from ...tools.agent import send_to_run
+
+        return send_to_run
+    raise AttributeError(name)

@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import fcntl
 import hmac
-import json
 import logging
 import os
 import secrets
@@ -29,6 +28,7 @@ from websockets.protocol import State
 
 from ..core.thread_call import run_owned_thread_call
 from ..locking import open_created
+from ..protocol import _fast_json
 from ..runtime.offload import await_joined_offload
 from .protocol import MAX_FRAME_BYTES
 
@@ -38,6 +38,8 @@ if TYPE_CHECKING:
 _UPGRADE_TIMEOUT = 5
 _LOGGER = logging.getLogger("zeta.server.websocket")
 _LOGGER.disabled = True
+_ALLOWED_ORIGIN_SCHEMES = frozenset(("http", "https"))
+_CLOSED_STATES = frozenset((State.CLOSING, State.CLOSED))
 
 
 def validate_origins(origins: Sequence[str]) -> tuple[str, ...]:
@@ -49,7 +51,7 @@ def validate_origins(origins: Sequence[str]) -> tuple[str, ...]:
         except ValueError as exc:
             raise ValueError(f"invalid WebSocket origin: {origin!r}") from exc
         if (
-            parsed.scheme not in {"http", "https"}
+            parsed.scheme not in _ALLOWED_ORIGIN_SCHEMES
             or not parsed.hostname
             or port is None
             or parsed.username is not None
@@ -287,7 +289,7 @@ class WebSocketConnection:
         return message.encode("utf-8") + b"\n"
 
     def peer_closed(self) -> bool:
-        return self._connection.state in (State.CLOSING, State.CLOSED)
+        return self._connection.state in _CLOSED_STATES
 
     def write(self, payload: bytes) -> None:
         if self._pending is not None:
@@ -422,7 +424,7 @@ def write_connection_file(
     payload: dict[str, object],
     transport: str = "WebSocket",
 ) -> None:
-    data = json.dumps(payload, separators=(",", ":")).encode()
+    data = _fast_json.dumps_bytes(payload)
     parent_fd = _prepare_parent(path, secure_parent=secure_parent)
     temporary = f".{path.name}.{secrets.token_hex(16)}.tmp"
     fd = -1
@@ -476,9 +478,9 @@ def remove_connection_file(
         )
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return
-        with os.fdopen(fd) as handle:
+        with os.fdopen(fd, "rb") as handle:
             fd = -1
-            value = json.load(handle)
+            value = _fast_json.loads(handle.read())
         if token_matches(value.get("token"), token):
             os.unlink(path.name, dir_fd=parent_fd)
     except (OSError, ValueError, AttributeError):

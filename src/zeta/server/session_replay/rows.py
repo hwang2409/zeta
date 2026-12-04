@@ -111,9 +111,12 @@ def _user_turn(facts: RowFacts) -> UserTurnMessageAfter:
 Source = _Source | PublishFirst | KeyBuilder
 
 
+_EMPTY_MAPPING: Mapping[str, Any] = {}
+
+
 def _data(fields: Mapping[str, Any]) -> Mapping[str, Any]:
     data = fields.get("data")
-    return data if isinstance(data, Mapping) else {}
+    return data if isinstance(data, Mapping) else _EMPTY_MAPPING
 
 
 def _child(fields: Mapping[str, Any], owner: str | None) -> bool:
@@ -262,6 +265,9 @@ ROUTES: dict[tuple[EventDescriptor, str], Source] = {
 # events with a publish-first variant: routed even before any stream exists
 PUBLISH_FIRST_EVENTS = frozenset(
     event for (event, _variant), source in ROUTES.items() if isinstance(source, PublishFirst)
+)
+LIVE_ONLY_EVENTS = frozenset(
+    event for (event, variant_name), source in ROUTES.items() if variant_name == "" and source is LIVE
 )
 
 

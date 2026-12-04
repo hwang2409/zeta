@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import gc
-import json
 import logging
 import os
 import sys
@@ -14,9 +13,12 @@ import threading
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from types import FrameType
 from typing import Any
+
+from zeta.protocol._fast_json import dumps_bytes
 
 from ..core.fsio import write_all
 
@@ -35,6 +37,14 @@ _MAX_FUNCTION_CHARS = 120
 _IDLE_FUNCTIONS = frozenset({"get", "join", "poll", "select", "sleep", "wait"})
 _PACKAGE_ROOT = Path(__file__).parents[1]
 _STDLIB_ROOT = Path(sysconfig.get_paths()["stdlib"])
+_ENCODE_LIMITS = (
+    (_MAX_DISTINCT_STACKS, _MAX_FRAMES, _MAX_RETAINED_THREADS),
+    (4, 12, _MAX_RETAINED_THREADS),
+    (2, 8, 12),
+    (1, 4, 8),
+    (1, 1, 4),
+    (0, 0, 0),
+)
 
 
 class TUIStallWatchdog:
@@ -126,8 +136,9 @@ class TUIStallWatchdog:
         loop = self._loop
         if loop is None:
             return
+        answered = threading.Event()
         while not self._stop.is_set():
-            answered = threading.Event()
+            answered.clear()
             self._gc_probe_start = (self._gc_totals, self._gc_started, time.perf_counter())
             gc_probe_start = self._gc_probe_start
             started_monotonic = self._clock()
@@ -135,11 +146,11 @@ class TUIStallWatchdog:
             if self._before_probe is not None:
                 self._before_probe()
             loop.call_soon_threadsafe(answered.set)
-            stacks: dict[tuple[tuple[str, int, str], ...], list[int]] = {}
+            stacks: dict[tuple[tuple[str, int, str], ...], list[int]] | None = None
             other_threads: dict[
                 tuple[int, str],
                 dict[tuple[tuple[str, int, str], ...], list[int]],
-            ] = {}
+            ] | None = None
             observed_thread_count = 0
             next_sample = started_monotonic + self.stall_threshold
             while not answered.wait(self.probe_interval):
@@ -148,16 +159,19 @@ class TUIStallWatchdog:
                 now = self._clock()
                 if now < next_sample:
                     continue
+                if stacks is None:
+                    stacks = {}
+                    other_threads = {}
                 observed_thread_count = max(
                     observed_thread_count,
-                    self._sample_stacks(stacks, other_threads),
+                    self._sample_stacks(stacks, other_threads),  # type: ignore[arg-type]
                 )
                 next_sample = now + self.sample_interval
             self._finish_probe(
                 started_monotonic,
                 started_utc,
-                stacks,
-                other_threads,
+                stacks if stacks is not None else {},
+                other_threads if other_threads is not None else {},
                 observed_thread_count,
                 gc_probe_start,
             )
@@ -215,11 +229,12 @@ class TUIStallWatchdog:
             _count_stack(stacks, tuple(_trim_stack(loop_frame)))
 
         names = self._thread_names()
+        loop_thread_id = self._loop_thread_id
         watchdog_thread_id = threading.get_ident()
         candidates = [
             (thread_id, names.get(thread_id, "unknown"), frame)
             for thread_id, frame in frames.items()
-            if thread_id not in {self._loop_thread_id, watchdog_thread_id}
+            if thread_id != loop_thread_id and thread_id != watchdog_thread_id
         ]
         candidates.sort(
             key=lambda candidate: (
@@ -325,18 +340,24 @@ class TUIStallWatchdog:
             self._gc_started = None
             if started is None:
                 return
-            milliseconds = max(0.0, time.perf_counter() - started[0]) * 1000
+            elapsed = time.perf_counter() - started[0]
+            milliseconds = elapsed * 1000.0 if elapsed > 0.0 else 0.0
             generation = started[1]
-            totals = self._gc_totals
-            by_generation = [*totals[4:]]
-            if 0 <= generation < len(by_generation):
-                by_generation[generation] += milliseconds
+            t0, t1, t2, t3, g0, g1, g2 = self._gc_totals
+            if generation == 0:
+                g0 += milliseconds
+            elif generation == 1:
+                g1 += milliseconds
+            elif generation == 2:
+                g2 += milliseconds
             self._gc_totals = (
-                totals[0] + milliseconds,
-                totals[1] + 1,
-                totals[2] + info.get("collected", 0),
-                totals[3] + info.get("uncollectable", 0),
-                *by_generation,
+                t0 + milliseconds,
+                t1 + 1,
+                t2 + info.get("collected", 0),
+                t3 + info.get("uncollectable", 0),
+                g0,
+                g1,
+                g2,
             )
         except BaseException:  # noqa: BLE001 - diagnostics must never affect garbage collection
             return
@@ -437,24 +458,14 @@ def _append_bounded_record(path: Path, encoded: bytes, max_bytes: int) -> None:
 
 
 def _encode_bounded_record(record: dict[str, Any], max_bytes: int) -> bytes:
-    limits = (
-        (_MAX_DISTINCT_STACKS, _MAX_FRAMES, _MAX_RETAINED_THREADS),
-        (4, 12, _MAX_RETAINED_THREADS),
-        (2, 8, 12),
-        (1, 4, 8),
-        (1, 1, 4),
-        (0, 0, 0),
-    )
-    for stack_limit, frame_limit, thread_limit in limits:
+    for stack_limit, frame_limit, thread_limit in _ENCODE_LIMITS:
         reduced = _reduce_record(
             record,
             stack_limit=stack_limit,
             frame_limit=frame_limit,
             thread_limit=thread_limit,
         )
-        encoded = (
-            json.dumps(reduced, separators=(",", ":"), ensure_ascii=False) + "\n"
-        ).encode("utf-8")
+        encoded = dumps_bytes(reduced) + b"\n"
         if len(encoded) <= max_bytes:
             return encoded
     raise ValueError("TUI stall diagnostic metadata exceeds the log size limit")
@@ -518,33 +529,44 @@ def _current_thread_names() -> dict[int, str]:
     }
 
 
-def _is_idle_stack(stack: tuple[tuple[str, int, str], ...]) -> bool:
-    if not stack:
-        return False
-    file, _line, function = stack[0]
+def _is_idle_location(file: str, function: str) -> bool:
     return function in _IDLE_FUNCTIONS or (
         function == "_worker"
         and file.replace("\\", "/").endswith("/concurrent/futures/thread.py")
     )
 
 
+def _is_idle_stack(stack: tuple[tuple[str, int, str], ...]) -> bool:
+    if not stack:
+        return False
+    file, _line, function = stack[0]
+    return _is_idle_location(file, function)
+
+
 def _is_idle_frame(frame: FrameType) -> bool:
-    return _is_idle_stack(
-        ((frame.f_code.co_filename, frame.f_lineno, frame.f_code.co_name),)
-    )
+    code = frame.f_code
+    return _is_idle_location(code.co_filename, code.co_name)
+
+
+@lru_cache(maxsize=2048)
+def _inspect_filename(filename: str) -> tuple[bool, str]:
+    path = Path(filename)
+    return _is_relevant_path(path), str(path)[-_MAX_PATH_CHARS:]
 
 
 def _trim_stack(frame: FrameType) -> list[tuple[str, int, str]]:
     frames: list[tuple[str, int, str]] = []
     innermost = True
+    inspect_filename = _inspect_filename
     while frame is not None and len(frames) < _MAX_FRAMES:
-        path = Path(frame.f_code.co_filename)
-        if innermost or _is_relevant_path(path):
+        code = frame.f_code
+        is_relevant, normalized = inspect_filename(code.co_filename)
+        if innermost or is_relevant:
             frames.append(
                 (
-                    str(path)[-_MAX_PATH_CHARS:],
+                    normalized,
                     frame.f_lineno,
-                    frame.f_code.co_name[-_MAX_FUNCTION_CHARS:],
+                    code.co_name[-_MAX_FUNCTION_CHARS:],
                 )
             )
         innermost = False

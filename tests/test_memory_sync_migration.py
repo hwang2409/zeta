@@ -812,6 +812,8 @@ def test_sync_rejects_migration_manifest_without_source_and_plan_integrity(
 def test_migration_references_survive_bounded_local_and_remote_history(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(ProjectRegistry, "_entry_retention_limit", lambda self: 4)
+    monkeypatch.setattr("zeta.remote_sync.project_publish._MAX_HISTORY", 4)
     first = tmp_path / "home"
     second = tmp_path / "second"
     second.mkdir()
@@ -823,7 +825,7 @@ def test_migration_references_survive_bounded_local_and_remote_history(
     push_project_memory(first, transport, project_id=project_id)
 
     remote = ProjectRegistry(second / "projects")
-    for index in range(1, 130):
+    for index in range(1, 7):
         _add(registry, project_id, f"post-migration update {index}")
         publish_remote_version(remote.root / project_id, registry.root / project_id)
 
@@ -1588,8 +1590,18 @@ def test_sync_state_size_bounded_over_add_sync_compact_cycles(tmp_path: Path) ->
     first, second = tmp_path / "first", tmp_path / "second"
     local, project_id = _fixture(first, tmp_path / "workspace")
     push_project_memory(first, LocalTransport(second), project_id=project_id)
-    for seq in range(1, 41):
-        _add(local, project_id, f"temporary {seq}", seq)
+    for cycle in range(5):
+        before = local._entry_memory_state(project_id)
+        operations = tuple(
+            AddOperation("state", f"temporary {cycle * 8 + offset}", _source(cycle * 8 + offset))
+            for offset in range(1, 9)
+        )
+        local._compare_and_swap_entries(
+            project_id,
+            expected_digest=before.digest,
+            operations=operations,
+            reconciliation_key=None,
+        )
         push_project_memory(first, LocalTransport(second), project_id=project_id)
         for registry in (local, ProjectRegistry(second / "projects")):
             current = registry._entry_memory_state(project_id)

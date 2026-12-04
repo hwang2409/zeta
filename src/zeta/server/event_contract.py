@@ -85,13 +85,64 @@ def config_changed_wire_fields(event: StreamEvent) -> dict[str, object]:
     return {"data": event.data}
 
 
+_SAFE_TOOL_STR_LEN = TOOL_OUTPUT_MAX_BYTES // 4
+_SCALAR_TYPES = {int, bool, float}
+
+
 def project_tool_value(value: object) -> tuple[object, bool]:
     """Bound string leaves in tool wire data."""
+    vtype = type(value)
+    if vtype is str:
+        if len(value) <= _SAFE_TOOL_STR_LEN:
+            return value, False
+        projected = bounded(value, TOOL_OUTPUT_MAX_BYTES)
+        return projected, projected is not value
+    if vtype is dict:
+        result: dict[object, object] = {}
+        truncated = False
+        for key, item in value.items():
+            itype = type(item)
+            if itype is str:
+                if len(item) > _SAFE_TOOL_STR_LEN:
+                    projected = bounded(item, TOOL_OUTPUT_MAX_BYTES)
+                    if projected is not item:
+                        truncated = True
+                        item = projected
+                result[key] = item
+            elif item is None or itype in _SCALAR_TYPES:
+                result[key] = item
+            else:
+                projected, item_truncated = project_tool_value(item)
+                result[key] = projected
+                if item_truncated:
+                    truncated = True
+        return result, truncated
+    if vtype is list or vtype is tuple:
+        result_list: list[object] = []
+        append = result_list.append
+        truncated = False
+        for item in value:
+            itype = type(item)
+            if itype is str:
+                if len(item) > _SAFE_TOOL_STR_LEN:
+                    projected = bounded(item, TOOL_OUTPUT_MAX_BYTES)
+                    if projected is not item:
+                        truncated = True
+                        item = projected
+                append(item)
+            elif item is None or itype in _SCALAR_TYPES:
+                append(item)
+            else:
+                projected, item_truncated = project_tool_value(item)
+                append(projected)
+                if item_truncated:
+                    truncated = True
+        return result_list, truncated
     if isinstance(value, str):
         projected = bounded(value, TOOL_OUTPUT_MAX_BYTES)
-        return projected, projected != value
+        return projected, projected is not value
     if isinstance(value, dict):
-        result: dict[object, object] = {}
+        result = {}
         truncated = False
         for key, item in value.items():
             projected, item_truncated = project_tool_value(item)
@@ -99,13 +150,13 @@ def project_tool_value(value: object) -> tuple[object, bool]:
             truncated |= item_truncated
         return result, truncated
     if isinstance(value, (list, tuple)):
-        result = []
+        result_list = []
         truncated = False
         for item in value:
             projected, item_truncated = project_tool_value(item)
-            result.append(projected)
+            result_list.append(projected)
             truncated |= item_truncated
-        return result, truncated
+        return result_list, truncated
     return value, False
 
 
@@ -292,10 +343,16 @@ def tool_end(event: StreamEvent, *, fidelity: bool = False) -> dict[str, object]
         tool_call = _project_tool_call(tool_call)
         if result is not None:
             structured = result.get("structured_content")
-            projected, _ = project_tool_value(result)
-            if structured is not None:
-                projected_structured, wire_truncated = project_tool_value(structured)
-                projected["structured_content"] = projected_structured
+            if structured is None:
+                projected, _ = project_tool_value(result)
+            else:
+                projected = {}
+                for key, item in result.items():
+                    if key == "structured_content":
+                        projected_structured, wire_truncated = project_tool_value(structured)
+                        projected[key] = projected_structured
+                    else:
+                        projected[key], _ = project_tool_value(item)
                 projected["structured_content_truncated"] = (
                     structured_content_truncated(
                         structured, wire_truncated=wire_truncated

@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
-from collections.abc import Iterator
 from functools import partial
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast
 
 import httpx
+import orjson
 
 from ..accounts import AccountId
 from ..accounts.home import AccountHomes
@@ -18,6 +19,7 @@ from ..codex import CodexAuthError, CodexHTTPError, CodexLoginRequiredError
 from ..core.http_privacy import private_http_io
 from ..core.session import account_home
 from ..core.thread_call import run_owned_thread_call
+from ..protocol import _fast_json as fast_json
 from ..providers.factory import credential_store
 from ..providers.transport import HTTPClientLease, retry_after_seconds
 from ..runtime._async_close import merge_exception, report_loop_cleanup_failure
@@ -233,21 +235,46 @@ def _array(value: object, minimum: int, maximum: int) -> bool:
 
 
 def _compact_json(value: object) -> bytes:
-    return json.dumps(value, allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode()
+    try:
+        return orjson.dumps(value)
+    except TypeError:
+        return json.dumps(value, allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode()
 
 
-def _json_values(value: JSONValue, depth: int = 0) -> Iterator[JSONValue]:
-    yield value
-    if type(value) not in (dict, list):
-        if value is not None and type(value) not in (bool, int, float, str):
-            raise ValueError
-        return
-    if depth == 32:
-        raise ValueError
-    if type(value) is dict and any(type(key) is not str for key in value):
-        raise ValueError
-    for child in value.values() if type(value) is dict else value:
-        yield from _json_values(child, depth + 1)
+_JSON_SCALARS = (bool, int, str)
+
+
+def _valid_json_tree(root: object) -> bool:
+    count = 0
+    stack: list[tuple[object, int]] = [(root, 0)]
+    while stack:
+        value, depth = stack.pop()
+        count += 1
+        if count > 10_000:
+            return False
+        t = type(value)
+        if t is dict:
+            if depth == 32:
+                return False
+            next_depth = depth + 1
+            for k, v in value.items():
+                if type(k) is not str:
+                    return False
+                stack.append((v, next_depth))
+        elif t is list:
+            if depth == 32:
+                return False
+            next_depth = depth + 1
+            for v in value:
+                stack.append((v, next_depth))
+        elif value is None or t in _JSON_SCALARS:
+            continue
+        elif t is float:
+            if not math.isfinite(value):
+                return False
+        else:
+            return False
+    return True
 
 
 def _valid_json_part(data: object) -> bool:
@@ -255,36 +282,42 @@ def _valid_json_part(data: object) -> bool:
         _array(data, 0, 9_999) and all(type(item) is dict for item in data)
     ):
         return False
+    if not _valid_json_tree(data):
+        return False
     try:
-        return all(n < 10_000 for n, _ in enumerate(_json_values(data))) and (
-            len(_compact_json(data)) <= 256 * 1024
-        )
-    except ValueError:
+        return len(_compact_json(data)) <= 256 * 1024
+    except (ValueError, UnicodeEncodeError):
         return False
 
 
 _INPUT_PARTS = ("input_text", "input_image", "input_json")
+_TEXT_PART_FIELDS = frozenset({"type", "text"})
+_REFUSAL_PART_FIELDS = frozenset({"type", "refusal"})
+_JSON_PART_FIELDS = frozenset({"type", "data"})
+_IMAGE_PART_FIELDS = frozenset({"type", "image_url", "detail"})
 
 
 def _valid_part(part: object, kinds: tuple[str, ...]) -> bool:
-    if type(part) is not dict or part.get("type") not in kinds:
+    if type(part) is not dict:
         return False
-    match part["type"]:
-        case "input_text" | "output_text":
-            return part.keys() == {"type", "text"} and _text(part["text"], _MAX_INPUT_TEXT)
-        case "refusal":
-            return part.keys() == {"type", "refusal"} and _text(part["refusal"], _MAX_INPUT_TEXT)
-        case "input_json":
-            return part.keys() == {"type", "data"} and _valid_json_part(part["data"])
-        case "input_image":
-            return _valid_image(part)
+    kind = part.get("type")
+    if kind not in kinds:
+        return False
+    if kind == "input_text" or kind == "output_text":
+        return part.keys() == _TEXT_PART_FIELDS and _text(part["text"], _MAX_INPUT_TEXT)
+    if kind == "refusal":
+        return part.keys() == _REFUSAL_PART_FIELDS and _text(part["refusal"], _MAX_INPUT_TEXT)
+    if kind == "input_json":
+        return part.keys() == _JSON_PART_FIELDS and _valid_json_part(part["data"])
+    if kind == "input_image":
+        return _valid_image(part)
     return False
 
 
 def _valid_image(part: dict) -> bool:
     url = part.get("image_url")
     return (
-        part.keys() <= {"type", "image_url", "detail"}
+        part.keys() <= _IMAGE_PART_FIELDS
         and _text(url, 1_073_741_824)
         and url.startswith(("data:", "http://", "https://"))
         and part.get("detail") in (None, "low", "high", "auto", "original")
@@ -307,12 +340,14 @@ _MESSAGE_PARTS = {
 }
 
 
+_MESSAGE_FIELDS = frozenset({"type", "role", "content"})
+_ASSISTANT_MESSAGE_FIELDS = frozenset({"type", "role", "content", "phase"})
+
+
 def _valid_message(item: dict) -> bool:
     role = item.get("role")
     kinds = _MESSAGE_PARTS.get(role) if type(role) is str else None
-    fields = {"type", "role", "content"}
-    if role == "assistant":
-        fields.add("phase")
+    fields = _ASSISTANT_MESSAGE_FIELDS if role == "assistant" else _MESSAGE_FIELDS
     return (
         kinds is not None
         and item.keys() <= fields
@@ -321,7 +356,12 @@ def _valid_message(item: dict) -> bool:
     )
 
 
-_CALL_FIELDS = {"type", "call_id", "id", "status"}
+_CALL_FIELDS = frozenset({"type", "call_id", "id", "status"})
+_FUNCTION_CALL_FIELDS = _CALL_FIELDS | {"name", "namespace", "arguments"}
+_CUSTOM_TOOL_CALL_FIELDS = _CALL_FIELDS | {"name", "namespace", "input"}
+_CALL_OUTPUT_FIELDS = _CALL_FIELDS | {"output"}
+_FUNCTION_NAME_RE = re.compile(r"[a-zA-Z0-9_.-]+")
+_IDENTIFIER_RE = re.compile(r"[a-zA-Z0-9_-]+")
 _CALL_OUTPUT_TYPES = {
     "function_call_output": "function_call",
     "custom_tool_call_output": "custom_tool_call",
@@ -342,26 +382,27 @@ def _valid_tool_item(item: dict) -> bool:
     )
 
 
-def _identifier(value: object, limit: int, pattern: str) -> bool:
-    return _text(value, limit) and re.fullmatch(pattern, value) is not None
+def _identifier(value: object, limit: int, pattern: re.Pattern[str]) -> bool:
+    return _text(value, limit) and pattern.fullmatch(value) is not None
 
 
 def _valid_call(item: dict, kind: str) -> bool:
     function = kind == "function_call"
     field = "arguments" if function else "input"
+    fields = _FUNCTION_CALL_FIELDS if function else _CUSTOM_TOOL_CALL_FIELDS
     limit = 128 if function else 64
     namespace = item.get("namespace")
     return (
-        item.keys() <= _CALL_FIELDS | {"name", "namespace", field}
+        item.keys() <= fields
         and _text(item.get(field))
-        and _identifier(item.get("name"), limit, r"[a-zA-Z0-9_.-]+" if function else r"[a-zA-Z0-9_-]+")
-        and (namespace is None or _identifier(namespace, limit, r"[a-zA-Z0-9_-]+"))
+        and _identifier(item.get("name"), limit, _FUNCTION_NAME_RE if function else _IDENTIFIER_RE)
+        and (namespace is None or _identifier(namespace, limit, _IDENTIFIER_RE))
     )
 
 
 def _valid_output(item: dict, calls: set[tuple[str, str]], call_kind: str) -> bool:
     return (
-        item.keys() <= _CALL_FIELDS | {"output"}
+        item.keys() <= _CALL_OUTPUT_FIELDS
         and (call_kind, item["call_id"]) in calls
         and _valid_content(item.get("output"), ("input_text", "input_image"))
     )
@@ -390,7 +431,12 @@ def _valid_input(value: object) -> bool:
     )
 
 
-_QUESTION_FIELDS = {"type", "name", "instructions"}
+_QUESTION_FIELDS = frozenset({"type", "name", "instructions"})
+_CHOICE_QUESTION_FIELDS = _QUESTION_FIELDS | {"choices"}
+_SCORE_QUESTION_FIELDS = _QUESTION_FIELDS | {"levels"}
+_CHOICE_OPTION_FIELDS = frozenset({"value", "description"})
+_SCORE_OPTION_FIELDS = frozenset({"label", "description"})
+_REQUEST_FIELDS = frozenset({"input", "questions"})
 
 
 def _validate_predicate(question: dict) -> None:
@@ -398,10 +444,10 @@ def _validate_predicate(question: dict) -> None:
         raise ValueError("Invalid Decisions predicate fields.")
 
 
-def _valid_option(option: object, key: str) -> bool:
+def _valid_option(option: object, fields: frozenset[str]) -> bool:
     return (
         type(option) is dict
-        and option.keys() <= {key, "description"}
+        and option.keys() <= fields
         and ("description" not in option or _text(option["description"]))
     )
 
@@ -410,8 +456,9 @@ def _validate_choice(question: dict) -> None:
     choices = question.get("choices")
     if not _array(choices, 2, 255):
         raise ValueError("A Decisions choice question requires 2–255 choices.")
-    if not question.keys() <= _QUESTION_FIELDS | {"choices"} or not all(
-        _valid_option(option, "value") and _choice_value(option.get("value")) for option in choices
+    if not question.keys() <= _CHOICE_QUESTION_FIELDS or not all(
+        _valid_option(option, _CHOICE_OPTION_FIELDS) and _choice_value(option.get("value"))
+        for option in choices
     ):
         raise ValueError("Invalid Decisions choice.")
     if len({option["value"] for option in choices}) != len(choices):
@@ -422,8 +469,8 @@ def _validate_score(question: dict) -> None:
     levels = question.get("levels")
     if not _array(levels, 2, 10):
         raise ValueError("A Decisions score question requires 2–10 levels.")
-    if not question.keys() <= _QUESTION_FIELDS | {"levels"} or not all(
-        _valid_option(level, "label") and _text(level.get("label")) for level in levels
+    if not question.keys() <= _SCORE_QUESTION_FIELDS or not all(
+        _valid_option(level, _SCORE_OPTION_FIELDS) and _text(level.get("label")) for level in levels
     ):
         raise ValueError("Invalid Decisions score level.")
 
@@ -451,7 +498,7 @@ def _validate_question(question: object) -> None:
 
 
 def _encode(request: DecisionsRequest) -> bytes:
-    if type(request) is not dict or request.keys() != {"input", "questions"}:
+    if type(request) is not dict or request.keys() != _REQUEST_FIELDS:
         raise ValueError("Decisions requires input and questions.")
     if not _valid_input(request["input"]):
         raise ValueError("Invalid Decisions input.")
@@ -569,7 +616,7 @@ def _counts(value: object, *keys: str) -> bool:
 
 def _parse(body: bytes, questions: list[Question]) -> DecisionsResponse:
     try:
-        value = json.loads(body)
+        value = fast_json.loads(body)
     except (ValueError, RecursionError):
         value = None
     if type(value) is dict and value.get("model") == _MODEL:

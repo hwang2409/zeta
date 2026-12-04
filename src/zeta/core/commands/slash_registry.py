@@ -346,6 +346,8 @@ class SlashCommandRegistry:
         self._notices: list[str] = []
         self._warning_notices: set[str] = set()
         self._mcp_prompts = MCPPromptCommands(self._notices, self._warning_notices)
+        self._custom_commands_cache: tuple[CustomCommand, ...] | None = None
+        self._completion_entries_cache: tuple[tuple[str, str, str], ...] | None = None
 
     def register(self, command: SlashCommand) -> None:
         if not is_slash_safe_name(command.name):
@@ -353,14 +355,19 @@ class SlashCommandRegistry:
         if command.name in self._commands:
             raise ValueError(f"slash command already registered: {command.name}")
         self._commands[command.name] = command
+        self._completion_entries_cache = None
 
     @property
     def custom_commands(self) -> tuple[CustomCommand, ...]:
         """Return loaded custom commands in stable name order."""
 
-        return tuple(
-            self._custom_commands[name] for name in sorted(self._custom_commands)
-        )
+        cached = self._custom_commands_cache
+        if cached is None:
+            cached = tuple(
+                self._custom_commands[name] for name in sorted(self._custom_commands)
+            )
+            self._custom_commands_cache = cached
+        return cached
 
     @property
     def builtin_commands(self) -> tuple[SlashCommand, ...]:
@@ -406,6 +413,9 @@ class SlashCommandRegistry:
     def completion_entries(self) -> tuple[tuple[str, str, str], ...]:
         """Return command names, descriptions, and custom source badges."""
 
+        cached = self._completion_entries_cache
+        if cached is not None:
+            return cached
         builtins = tuple(
             (command.name, command.description, "")
             for command in self._commands.values()
@@ -420,11 +430,14 @@ class SlashCommandRegistry:
             for skill in self._skills.values()
         )
         prompts = self._mcp_prompts.completion_entries()
-        return builtins + custom + skills + prompts
+        cached = builtins + custom + skills + prompts
+        self._completion_entries_cache = cached
+        return cached
 
     def set_mcp_prompts(self, entries: Sequence[tuple[str, str, MCPPrompt]]) -> None:
         """Replace live MCP prompt commands from one mount snapshot."""
         self._mcp_prompts.replace(tuple(entries))
+        self._completion_entries_cache = None
 
     def register_custom(self, command: CustomCommand) -> None:
         """Register a custom command unless a built-in owns its name."""
@@ -448,6 +461,8 @@ class SlashCommandRegistry:
         if command.name in self._custom_commands and command.source == "home":
             return
         self._custom_commands[command.name] = command
+        self._custom_commands_cache = None
+        self._completion_entries_cache = None
 
     def prepare_live_config(
         self, catalog: SkillCatalog, _agents: object
@@ -464,6 +479,7 @@ class SlashCommandRegistry:
         self._skills = prepared.skills
         self._skill_notices = prepared.notices
         self._skill_warning_notices = prepared.warning_notices
+        self._completion_entries_cache = None
 
     def register_skills(self, catalog: SkillCatalog) -> None:
         """Replace skills after built-ins and custom commands."""
@@ -473,8 +489,11 @@ class SlashCommandRegistry:
     def _route(self, session: SlashSession, value: str) -> _Route | None:
         """Resolve one input to its lock label and its deferred execution."""
 
-        first_line = value.split("\n", 1)[0]
+        nl = value.find("\n")
+        first_line = value if nl < 0 else value[:nl]
         if not first_line.startswith("/") or first_line.startswith("//"):
+            if not self._skills or "$" not in value:
+                return None
             mentions = dollar_skill_mentions(value, self._skills)
             if not mentions:
                 return None

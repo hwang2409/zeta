@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 from collections.abc import Callable
-
-from ..storage_format import StorageFormatError
 
 
 def create_tui_app(
@@ -14,10 +11,13 @@ def create_tui_app(
     tui_print: Callable[[str], None],
     has_console_message: Callable[[Exception], bool],
 ) -> object | None:
+    from ..storage_format import StorageFormatError
     from ..tui.bootstrap import create_app
 
     try:
         if args.continue_session or args.resume is not None:
+            import asyncio
+
             tui_print("Loading session…")
             return asyncio.run(asyncio.to_thread(create_app, args))
         return create_app(args)

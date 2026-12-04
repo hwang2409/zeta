@@ -163,18 +163,19 @@ def _wav_header(pcm_bytes: int) -> bytes:
 def validate_wav(path: Path) -> None:
     """Reject anything except complete mono 16 kHz signed PCM wav."""
     with path.open("rb") as stream:
-        data = stream.read(44 + MAX_PCM_BYTES + 1)
-    if len(data) < 44 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        size = os.fstat(stream.fileno()).st_size
+        header = stream.read(44)
+    if len(header) < 44 or header[:4] != b"RIFF" or header[8:12] != b"WAVE":
         raise ValueError("voice capture is not a wav file")
-    audio_format, channels, rate = struct.unpack_from("<HHI", data, 20)
-    bits = struct.unpack_from("<H", data, 34)[0]
+    audio_format, channels, rate = struct.unpack_from("<HHI", header, 20)
+    bits = struct.unpack_from("<H", header, 34)[0]
     if audio_format != 1 or channels != 1 or rate != 16_000 or bits != 16:
         raise ValueError("voice capture must be mono 16 kHz PCM")
-    if len(data) - 44 > MAX_PCM_BYTES:
+    if size - 44 > MAX_PCM_BYTES:
         raise ValueError("voice capture is longer than 120 seconds")
-    if len(data) != struct.unpack_from("<I", data, 4)[0] + 8:
+    if size != struct.unpack_from("<I", header, 4)[0] + 8:
         raise ValueError("voice capture is incomplete")
-    if len(data) == 44:
+    if size == 44:
         raise ValueError("no speech was captured")
 
 

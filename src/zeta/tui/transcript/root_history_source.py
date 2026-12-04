@@ -9,7 +9,26 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
-from ...core.store._rows import MessageFacts
+_MESSAGE_FACTS_TYPE: type[Any] | None = None
+_COPIED_ENTRY_TYPES = frozenset({
+    "checkpoint",
+    "fork",
+    "compaction",
+    "notification",
+    "notification_ack",
+    "notification_tui_presented",
+    "turn_end",
+    "warning",
+})
+
+
+def _message_facts_type() -> type[Any]:
+    global _MESSAGE_FACTS_TYPE
+    if _MESSAGE_FACTS_TYPE is None:
+        from ...core.store._rows import MessageFacts
+
+        _MESSAGE_FACTS_TYPE = MessageFacts
+    return _MESSAGE_FACTS_TYPE
 from ...protocol.types import (
     FAILED_TURN_MARKER,
     MESSAGE_ORIGIN_METADATA,
@@ -52,16 +71,19 @@ def owning_entry_id(unit_id: str) -> str:
     return unit_id.rpartition(_DEPENDENCY)[2]
 
 
-def _project_entry(entry: Any) -> TUIReplayEntry:
+def _project_entry(entry: Any, parsed: Message | None = None) -> TUIReplayEntry:
     message = None
     if entry.type == "message":
-        parsed = Message.from_dict(entry.data["message"])
+        if parsed is None:
+            parsed = Message.from_dict(entry.data["message"])
         content = [
             replace(
                 block,
                 tool_call=replace(
                     block.tool_call,
-                    arguments=copy.deepcopy(block.tool_call.arguments),
+                    arguments=copy.deepcopy(block.tool_call.arguments)
+                    if block.tool_call.arguments
+                    else {},
                 ),
             )
             if isinstance(block, ToolUseContent)
@@ -72,19 +94,18 @@ def _project_entry(entry: Any) -> TUIReplayEntry:
         if tool_result is not None:
             tool_result = replace(
                 tool_result,
-                structured_content=copy.deepcopy(tool_result.structured_content),
+                structured_content=copy.deepcopy(tool_result.structured_content)
+                if tool_result.structured_content is not None
+                else None,
             )
         message = replace(
             parsed,
             content=content,
             tool_result=tool_result,
-            metadata=copy.deepcopy(parsed.metadata),
+            metadata=copy.deepcopy(parsed.metadata) if parsed.metadata else {},
         )
         data: dict[str, Any] = {}
-    elif entry.type in {
-        "checkpoint", "fork", "compaction", "notification", "notification_ack",
-        "notification_tui_presented", "turn_end", "warning",
-    }:
+    elif entry.type in _COPIED_ENTRY_TYPES:
         data = copy.deepcopy(entry.data)
     else:
         data = {}
@@ -140,32 +161,33 @@ class RootTUIHistorySource:
             )
         )
         def bundle(entry: Any) -> tuple[list[TUIHistoryUnit], int]:
-            projected: list[tuple[str, Any]] = []
+            projected: list[tuple[str, Any, Message | None]] = []
+            parsed_message: Message | None = None
             if entry.type == "message":
-                message = Message.from_dict(entry.data["message"])
+                parsed_message = Message.from_dict(entry.data["message"])
                 if (
-                    message.role is MessageRole.ASSISTANT
-                    and message.metadata.get(FAILED_TURN_MARKER)
+                    parsed_message.role is MessageRole.ASSISTANT
+                    and parsed_message.metadata.get(FAILED_TURN_MARKER)
                 ):
                     dependency = self._store.tui_user_dependency(entry.seq)
                     if dependency is not None:
                         projected.append(
-                            (dependency_unit_id(dependency.id, entry.id), dependency)
+                            (dependency_unit_id(dependency.id, entry.id), dependency, None)
                         )
-                result = message.tool_result
+                result = parsed_message.tool_result
                 if result is not None:
                     dependency = self._store.tui_tool_call_dependency(
                         result.tool_call_id, entry.seq
                     )
                     if dependency is not None:
                         projected.append(
-                            (dependency_unit_id(dependency.id, entry.id), dependency)
+                            (dependency_unit_id(dependency.id, entry.id), dependency, None)
                         )
-            projected.append((entry.id, entry))
+            projected.append((entry.id, entry, parsed_message))
             units: list[TUIHistoryUnit] = []
             decoded_bytes = 0
-            for entry_id, item in projected:
-                value = _project_entry(item)
+            for entry_id, item, parsed in projected:
+                value = _project_entry(item, parsed)
                 units.append(TUIHistoryUnit(entry_id, value))
                 decoded_bytes += len(str(value).encode("utf-8", errors="replace"))
             return units, decoded_bytes
@@ -213,10 +235,11 @@ class RootTUIHistorySource:
 
     def _entry_page_sync(self, entry_id: str) -> TUIHistoryPage:
         refs = self._store.branch_refs()
-        target = next((ref for ref in refs if ref.id == entry_id), None)
-        if target is None:
+        position = next(
+            (index for index, ref in enumerate(refs) if ref.id == entry_id), None
+        )
+        if position is None:
             return TUIHistoryPage(())
-        position = next(index for index, ref in enumerate(refs) if ref.id == entry_id)
         return self._page_sync(HistoryCursor(str(position + 1)), "older")
 
     async def reveal(self, entry_id: str) -> TUIHistoryPage:
@@ -226,10 +249,11 @@ class RootTUIHistorySource:
         )
 
     def _prompt_refs_sync(self) -> list[Any]:
+        message_facts_type = _message_facts_type()
         return [
             ref for ref in self._store.branch_refs()
             if ref.type == "message"
-            and isinstance(ref.facts, MessageFacts)
+            and isinstance(ref.facts, message_facts_type)
             and ref.facts.is_user
         ]
 
@@ -323,12 +347,13 @@ class RootTUIHistorySource:
             if position is None:
                 return None
             scan = reversed(refs[:position]) if direction == "older" else refs[position + 1:]
+            message_facts_type = _message_facts_type()
             return next(
                 (
                     ref.id
                     for ref in scan
                     if ref.type == "message"
-                    and isinstance(ref.facts, MessageFacts)
+                    and isinstance(ref.facts, message_facts_type)
                     and ref.facts.is_user_forkpoint
                 ),
                 None,

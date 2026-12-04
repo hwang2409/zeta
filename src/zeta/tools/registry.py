@@ -17,7 +17,7 @@ from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum, auto
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -116,14 +116,34 @@ ToolHandlerFactory = Callable[["ToolRegistry"], ToolHandler]
 HandlerBinding = Literal["loop", "shared"]
 def _bind_handler(handler: ToolHandler, registry: ToolRegistry) -> ToolHandler:
     return partial(handler, registry)
-def _discover_tool_modules() -> list[str]:
-    package = importlib.import_module(__package__)  # import-boundary: load the package being scanned  # fmt: skip
+@lru_cache(maxsize=8)
+def _discover_tool_modules_for_path(
+    package_name: str, package_path: tuple[str, ...]
+) -> tuple[str, ...]:
     modules = (
-        f"{package.__name__}.{module_info.name}"
-        for module_info in pkgutil.iter_modules(package.__path__)
+        f"{package_name}.{module_info.name}"
+        for module_info in pkgutil.iter_modules(package_path)
         if not module_info.name.startswith("_")
     )
-    return sorted(modules, key=lambda name: (name.endswith(".agent"), name))
+    return tuple(sorted(modules, key=lambda name: (name.endswith(".agent"), name)))
+
+
+def _discover_tool_modules() -> tuple[str, ...]:
+    package = importlib.import_module(__package__)  # import-boundary: load the package being scanned  # fmt: skip
+    return _discover_tool_modules_for_path(package.__name__, tuple(package.__path__))
+
+
+def _copy_json_value(value: Any) -> Any:
+    value_type = type(value)
+    if value_type is dict:
+        return {k: _copy_json_value(v) for k, v in value.items()}
+    if value_type is list:
+        return [_copy_json_value(v) for v in value]
+    if value_type in (str, int, float, bool) or value is None:
+        return value
+    if value_type is tuple:
+        return tuple(_copy_json_value(v) for v in value)
+    return copy.deepcopy(value)
 def _register_discovered_tools(registry: ToolRegistry) -> None:
     """Load modules with ``register(registry)``; underscore modules are helpers."""
     for module_name in _discover_tool_modules():
@@ -187,7 +207,7 @@ class ToolDefinition:
         return {
             "name": self.name,
             "description": self.description,
-            "parameters": copy.deepcopy(self.parameters),
+            "parameters": _copy_json_value(self.parameters),
         }
 def _copy_definition(
     definition: ToolDefinition, registry: ToolRegistry | None = None
@@ -198,7 +218,7 @@ def _copy_definition(
         else definition.handler
     )
     return replace(
-        definition, parameters=copy.deepcopy(definition.parameters), handler=handler
+        definition, parameters=_copy_json_value(definition.parameters), handler=handler
     )
 def _open_directory_fd(path: Path) -> tuple[int, tuple[int, int]]:
     """Open a directory descriptor for a session cwd, rejecting symlinks."""
@@ -441,7 +461,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
                 if filtered is not None:
                     allowed.append(filtered)
             else:
-                allowed.append(copy.deepcopy(schema))
+                allowed.append(_copy_json_value(schema))
         return allowed
     @property
     def definitions(self) -> tuple[ToolDefinition, ...]:
@@ -469,6 +489,15 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
 
         return frozenset(
             name for name in self._tools if self.tool_is_allowed_by_policy(name)
+        )
+
+    def is_parallel_safe(self, name: str) -> bool:
+        """Return whether an allowed tool can execute in parallel without copying definitions."""
+        definition = self._tools.get(name)
+        return (
+            definition is not None
+            and definition.parallel_safe
+            and self.tool_is_allowed(name)
         )
 
     def is_code_mode_call(self, name: str = "code") -> bool:

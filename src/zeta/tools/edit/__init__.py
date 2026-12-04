@@ -53,6 +53,9 @@ def _count_overlapping(content: str, old_string: str) -> int:
     return count
 
 
+_DEFAULT_COUNT_OVERLAPPING = _count_overlapping
+
+
 def _edit_target(
     registry: ToolRegistry,
     raw_path: str,
@@ -65,8 +68,10 @@ def _edit_target(
 ) -> StructuredToolResult:
     try:
         for old_string, new_string in replacements:
-            old_string.encode("utf-8")
-            new_string.encode("utf-8")
+            if not old_string.isascii():
+                old_string.encode("utf-8")
+            if not new_string.isascii():
+                new_string.encode("utf-8")
     except UnicodeEncodeError as exc:
         raise ValueError("old_string and new_string must be valid UTF-8") from exc
 
@@ -84,18 +89,33 @@ def _edit_target(
         except UnicodeDecodeError as exc:
             raise ValueError(f"file is not valid UTF-8: {path}") from exc
 
+        use_fast_find = _count_overlapping is _DEFAULT_COUNT_OVERLAPPING
         matches: list[tuple[int, int, str, int]] = []
         for index, (old_string, new_string) in enumerate(replacements):
             label = f"edits {index + 1}: " if batch else ""
-            match_count = _count_overlapping(content, old_string)
-            if match_count == 0:
-                return _error_result(f"{label}old_string not found in {raw_path}")
-            if match_count > 1:
-                return _error_result(
-                    f"{label}old_string found {match_count} times in "
-                    f"{raw_path}; must be unique"
-                )
-            start = content.find(old_string)
+            if use_fast_find:
+                start = content.find(old_string)
+                if start == -1:
+                    return _error_result(f"{label}old_string not found in {raw_path}")
+                second = content.find(old_string, start + 1)
+                if second != -1:
+                    match_count = 2 + _count_overlapping(
+                        content[second + 1 :], old_string
+                    )
+                    return _error_result(
+                        f"{label}old_string found {match_count} times in "
+                        f"{raw_path}; must be unique"
+                    )
+            else:
+                match_count = _count_overlapping(content, old_string)
+                if match_count == 0:
+                    return _error_result(f"{label}old_string not found in {raw_path}")
+                if match_count > 1:
+                    return _error_result(
+                        f"{label}old_string found {match_count} times in "
+                        f"{raw_path}; must be unique"
+                    )
+                start = content.find(old_string)
             matches.append((start, start + len(old_string), new_string, index))
 
         matches.sort(key=lambda match: match[0])

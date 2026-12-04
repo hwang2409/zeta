@@ -27,6 +27,10 @@ def _bounded_summary(lines: list[str], max_chars: int) -> str:
     return f"{body_start}{body}{suffix}"
 
 
+def _is_mapping(value: object) -> bool:
+    return type(value) is dict or isinstance(value, Mapping)
+
+
 def _tool_result_line(result: Mapping[object, object]) -> str:
     """Return a bounded head/tail excerpt of one serialized tool result."""
 
@@ -37,7 +41,7 @@ def _tool_result_line(result: Mapping[object, object]) -> str:
         text = "".join(
             block.get("text", "")
             for block in content
-            if isinstance(block, Mapping) and type(block.get("text")) is str
+            if _is_mapping(block) and type(block.get("text")) is str
         )
     else:
         text = ""
@@ -60,9 +64,14 @@ def fallback_summary(source: str, *, max_chars: int) -> str:
             [FALLBACK_SUMMARY_PREFIX, f"source_sha256={digest}"], max_chars
         )
     rows = rows if isinstance(rows, list) else []
+    total_chars = len(FALLBACK_SUMMARY_PREFIX)
     for row in rows:
-        if not isinstance(row, Mapping):
+        if total_chars > max_chars:
+            break
+        prev_len = len(lines)
+        if not _is_mapping(row):
             lines.append(f"summary: {str(row)[:400]}")
+            total_chars += 1 + len(lines[-1])
             continue
         role = str(row.get("role", "unknown"))[:100]
         content = row.get("content")
@@ -70,26 +79,37 @@ def fallback_summary(source: str, *, max_chars: int) -> str:
         text = "".join(
             block.get("text", "")
             for block in blocks
-            if isinstance(block, Mapping) and type(block.get("text")) is str
+            if _is_mapping(block) and type(block.get("text")) is str
         )
-        nonempty = [line for line in text.splitlines() if line.strip()]
         if role == "user":
             lines.append(f"user: {text[:400]}")
-        elif nonempty:
-            excerpt = nonempty[0][:200]
-            if len(nonempty) > 1:
-                excerpt += f" … {nonempty[-1][:200]}"
-            lines.append(f"{role}: {excerpt}")
+        elif text:
+            first_nonempty: str | None = None
+            last_nonempty: str | None = None
+            nonempty_count = 0
+            for line in text.splitlines():
+                if line.strip():
+                    if first_nonempty is None:
+                        first_nonempty = line
+                    last_nonempty = line
+                    nonempty_count += 1
+            if first_nonempty is not None:
+                excerpt = first_nonempty[:200]
+                if nonempty_count > 1 and last_nonempty is not None:
+                    excerpt += f" … {last_nonempty[:200]}"
+                lines.append(f"{role}: {excerpt}")
         result = row.get("tool_result")
-        if isinstance(result, Mapping):
+        if _is_mapping(result):
             lines.append(_tool_result_line(result))
         for block in blocks:
-            call = block.get("tool_call") if isinstance(block, Mapping) else None
-            if isinstance(call, Mapping):
+            call = block.get("tool_call") if _is_mapping(block) else None
+            if _is_mapping(call):
                 args = json.dumps(call.get("arguments", {}), sort_keys=True)
                 digest = hashlib.sha256(args.encode()).hexdigest()[:16]
                 name = str(call.get("name", "unknown"))[:400]
                 lines.append(f"tool: {name} args_sha256={digest}")
+        for line in lines[prev_len:]:
+            total_chars += 1 + len(line)
     return _bounded_summary(lines, max_chars)
 
 

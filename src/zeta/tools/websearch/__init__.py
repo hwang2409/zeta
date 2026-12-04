@@ -49,11 +49,20 @@ class SearchResult(TypedDict):
     snippet: str
 
 
+_DDG_EMPTY_CONTAINER_CLASSES = frozenset({"no-results__container", "result__title"})
+_DDG_EMPTY_MARKER_CLASSES = frozenset({"no-results"})
+_DDG_EMPTY_MESSAGE_CLASSES = frozenset({"no-results__message"})
+_DDG_SNIPPET_TAGS = frozenset({"a", "div"})
+_DDG_LITE_SNIPPET_TAGS = frozenset({"a", "td"})
+_DDG_HOMEPAGE_HOSTS = frozenset({"duckduckgo.com", "www.duckduckgo.com"})
+_DDG_HOMEPAGE_PATHS = frozenset({"", "/"})
+
+
 class _DuckDuckGoParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.results: list[SearchResult] = []
-        self._title: tuple[str, str] | None = None
+        self._title: tuple[str, list[str]] | None = None
         self._snippet: list[str] | None = None
         self._empty_container_depth = 0
         self._empty_marker_seen = False
@@ -64,21 +73,18 @@ class _DuckDuckGoParser(HTMLParser):
         self.saw_homepage = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        attributes = dict(attrs)
-        classes = set((attributes.get("class") or "").split())
-        rels = {rel.lower() for rel in (attributes.get("rel") or "").split()}
-        if tag == "link" and "canonical" in rels:
-            self.saw_homepage = _is_ddg_homepage(attributes.get("href", ""))
-        elif tag == "body" and "body--home" in classes:
-            self.saw_homepage = True
-        elif tag == "div" and classes == {"no-results__container", "result__title"}:
-            self._empty_container_depth = 1
-        elif self._empty_container_depth:
+        if self._empty_container_depth:
             self._empty_container_depth += 1
-            if tag == "span" and classes == {"no-results"}:
-                self._empty_marker_seen = True
-            elif tag == "div" and classes == {"no-results__message"}:
-                self._empty_message_depth = 1
+            if tag == "span" and attrs:
+                cls = _attr_value(attrs, "class")
+                if cls and set(cls.split()) == _DDG_EMPTY_MARKER_CLASSES:
+                    self._empty_marker_seen = True
+            elif tag == "div" and attrs:
+                cls = _attr_value(attrs, "class")
+                if cls and set(cls.split()) == _DDG_EMPTY_MESSAGE_CLASSES:
+                    self._empty_message_depth = 1
+                elif self._empty_message_depth:
+                    self._empty_message_depth += 1
             elif self._empty_message_depth:
                 self._empty_message_depth += 1
             if tag == "h1" and self._empty_message_depth:
@@ -86,11 +92,36 @@ class _DuckDuckGoParser(HTMLParser):
                 self._empty_heading_text = []
             elif self._empty_heading_depth:
                 self._empty_heading_depth += 1
-        elif tag == "a" and "result__a" in classes:
-            href = _decode_result_url(attributes.get("href", ""))
-            self._title = (href, "")
-        elif tag in {"a", "div"} and "result__snippet" in classes:
-            self._snippet = []
+            return
+        if not attrs:
+            return
+        if tag == "a":
+            cls = _attr_value(attrs, "class")
+            if not cls:
+                return
+            classes = cls.split()
+            if "result__a" in classes:
+                href = _decode_result_url(_attr_value(attrs, "href") or "")
+                self._title = (href, [])
+            elif "result__snippet" in classes:
+                self._snippet = []
+        elif tag == "div":
+            cls = _attr_value(attrs, "class")
+            if not cls:
+                return
+            classes = set(cls.split())
+            if classes == _DDG_EMPTY_CONTAINER_CLASSES:
+                self._empty_container_depth = 1
+            elif "result__snippet" in classes:
+                self._snippet = []
+        elif tag == "link":
+            rel = _attr_value(attrs, "rel")
+            if rel and "canonical" in rel.lower().split():
+                self.saw_homepage = _is_ddg_homepage(_attr_value(attrs, "href") or "")
+        elif tag == "body":
+            cls = _attr_value(attrs, "class")
+            if cls and "body--home" in cls.split():
+                self.saw_homepage = True
 
     def handle_endtag(self, tag: str) -> None:
         if self._empty_heading_depth:
@@ -106,13 +137,12 @@ class _DuckDuckGoParser(HTMLParser):
             self._empty_container_depth -= 1
             return
         if tag == "a" and self._title is not None:
-            href, title = self._title
-            if href and title.strip():
-                self.results.append(
-                    {"title": title.strip(), "url": href, "snippet": ""}
-                )
+            href, title_parts = self._title
+            title = "".join(title_parts).strip()
+            if href and title:
+                self.results.append({"title": title, "url": href, "snippet": ""})
             self._title = None
-        elif tag in {"a", "div"} and self._snippet is not None:
+        elif tag in _DDG_SNIPPET_TAGS and self._snippet is not None:
             snippet = " ".join("".join(self._snippet).split())
             if self.results:
                 self.results[-1]["snippet"] = snippet
@@ -123,9 +153,16 @@ class _DuckDuckGoParser(HTMLParser):
             self._empty_heading_text.append(data)
             return
         if self._title is not None:
-            self._title = (self._title[0], self._title[1] + data)
+            self._title[1].append(data)
         if self._snippet is not None:
             self._snippet.append(data)
+
+
+def _attr_value(attrs: list[tuple[str, str | None]], name: str) -> str | None:
+    for key, value in attrs:
+        if key == name:
+            return value
+    return None
 
 
 def _decode_result_url(raw_url: str) -> str:
@@ -140,10 +177,10 @@ def _decode_result_url(raw_url: str) -> str:
 
 def _is_ddg_homepage(raw_url: str) -> bool:
     parsed = urlsplit(raw_url)
-    return parsed.hostname in {
-        "duckduckgo.com",
-        "www.duckduckgo.com",
-    } and parsed.path in {"", "/"}
+    return (
+        parsed.hostname in _DDG_HOMEPAGE_HOSTS
+        and parsed.path in _DDG_HOMEPAGE_PATHS
+    )
 
 
 def parse_search_results(body: str, *, max_results: int) -> list[SearchResult]:
@@ -169,14 +206,17 @@ class _DuckDuckGoLiteParser(HTMLParser):
         self._snippet_depth = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        attributes = dict(attrs)
-        classes = set((attributes.get("class") or "").split())
-        if tag == "a" and "result-link" in classes:
-            self._title = (_decode_result_url(attributes.get("href", "")), [])
+        classes: list[str] | None = None
+        if attrs and tag in _DDG_LITE_SNIPPET_TAGS:
+            cls = _attr_value(attrs, "class")
+            if cls:
+                classes = cls.split()
+        if tag == "a" and classes is not None and "result-link" in classes:
+            self._title = (_decode_result_url(_attr_value(attrs, "href") or ""), [])
             self._title_depth = 1
         elif self._title is not None:
             self._title_depth += 1
-        if tag in {"a", "td"} and "result-snippet" in classes:
+        if classes is not None and "result-snippet" in classes:
             self._snippet = []
             self._snippet_depth = 1
         elif self._snippet is not None:

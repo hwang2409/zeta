@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from types import MappingProxyType
 
 from ..agent.budget import HARD_MAX_AGENT_DEPTH
 from ..agent.presets import AGENT_PRESETS, AgentPreset, valid_max_turns
@@ -30,21 +31,35 @@ _CLAUDE_TOOL_NAMES = {
 }
 
 
+_PACKAGED_AGENT_PRESETS: tuple[AgentPreset, ...] = tuple(
+    replace(preset, source="packaged") for preset in AGENT_PRESETS.values()
+)
+
+
 @dataclass(frozen=True, slots=True)
 class AgentCatalog:
     """The immutable agent definitions mounted into one session."""
 
     agents: tuple[AgentPreset, ...]
     notices: tuple[str, ...] = ()
+    _by_name: MappingProxyType[str, AgentPreset] = field(
+        init=False, repr=False, compare=False, hash=False
+    )
+
+    def __post_init__(self) -> None:
+        by_name: dict[str, AgentPreset] = {}
+        for agent in self.agents:
+            by_name.setdefault(agent.name, agent)
+        object.__setattr__(self, "_by_name", MappingProxyType(by_name))
 
     @classmethod
     def empty(cls) -> AgentCatalog:
         return cls(())
 
     def find(self, name: str) -> AgentPreset:
-        for agent in self.agents:
-            if agent.name == name:
-                return agent
+        agent = self._by_name.get(name)
+        if agent is not None:
+            return agent
         available = ", ".join(agent.name for agent in self.agents) or "none"
         raise ValueError(f"unknown agent preset {name!r}; available presets: {available}")
 
@@ -294,9 +309,7 @@ def discover_session_agents(
     agents, notices = discover_session_items(
         home=home,
         project_dir=project_dir,
-        packaged=lambda _notices: [
-            replace(preset, source="packaged") for preset in AGENT_PRESETS.values()
-        ],
+        packaged=lambda _notices: list(_PACKAGED_AGENT_PRESETS),
         discover=lambda root, source, notices: discover_agents(
             root, source=source, notices=notices, capture=capture
         ),

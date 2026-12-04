@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import difflib
-import json
 from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from zeta.protocol import _fast_json as fast_json
 
 from ...memory.entry_store import MemoryEntry
 from ...memory.entry_views import entry_value, kind_views, render_all_kinds
@@ -58,6 +59,18 @@ MAX_VERSION_SOURCE_LIMIT = 64
 _MAX_OPTIONAL_DEPTH = 64
 _MAX_OPTIONAL_NODES = 10_000
 _OMIT = object()
+_INBOX_STATUSES = frozenset({"new", "claimed", "done"})
+_PROVENANCE_KEYS = frozenset(
+    {
+        "session_id",
+        "seq_start",
+        "seq_end",
+        "model",
+        "accepted_by",
+        "source",
+        "peer",
+    }
+)
 _REQUIRED_MESSAGE_FIELDS = frozenset(
     {
         "schema_version",
@@ -276,7 +289,7 @@ class ProjectRequests:
     ) -> dict[str, object]:
         self._only(params, {"project_id", "status", "offset", "limit"})
         status = params.get("status", "new")
-        if not isinstance(status, str) or status not in {"new", "claimed", "done"}:
+        if not isinstance(status, str) or status not in _INBOX_STATUSES:
             raise RequestValidationError("status must be new, claimed, or done")
         offset = self._integer(params, "offset", 0, minimum=0)
         limit = self._integer(
@@ -416,30 +429,17 @@ class ProjectRequests:
 
     @staticmethod
     def _record(record: dict[str, object]) -> dict[str, object]:
-        raw_provenance = record.get("provenance", {})
-        provenance = (
-            {
-                key: value
-                for key, value in raw_provenance.items()
-                if key
-                in {
-                    "session_id",
-                    "seq_start",
-                    "seq_end",
-                    "model",
-                    "accepted_by",
-                    "source",
-                    "peer",
-                }
-            }
-            if isinstance(raw_provenance, dict)
-            else {}
-        )
+        raw_provenance = record.get("provenance")
+        provenance: dict[str, object] = {}
         provenance_truncated = False
-        for key, value in list(provenance.items()):
-            if isinstance(value, str):
-                provenance[key], truncated = _truncate_utf8(value, 4096)
-                provenance_truncated = provenance_truncated or truncated
+        if isinstance(raw_provenance, dict):
+            for key, value in raw_provenance.items():
+                if key in _PROVENANCE_KEYS:
+                    if isinstance(value, str):
+                        value, truncated = _truncate_utf8(value, 4096)
+                        if truncated:
+                            provenance_truncated = True
+                    provenance[key] = value
         result: dict[str, object] = {
             "version_id": record.get("version"),
             "timestamp": record.get("created_at"),
@@ -704,7 +704,7 @@ class EntryProjectViews:
             if with_sources:
                 largest = max(
                     with_sources,
-                    key=lambda item: len(json.dumps(item["sources"]).encode()),
+                    key=lambda item: len(fast_json.dumps_bytes(item["sources"])),
                 )
                 sources = largest["sources"]
                 assert isinstance(sources, list)
@@ -818,7 +818,7 @@ def _copy_optional_json(value: object) -> object:
 
 
 def _json_size(value: object) -> int:
-    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+    return len(fast_json.dumps_bytes(value))
 
 
 def _field_path(path: tuple[str | int, ...]) -> str:
@@ -890,6 +890,8 @@ def project_request_error(
 
 
 def _truncate_utf8(value: str, maximum: int) -> tuple[str, bool]:
+    if len(value) * 4 <= maximum or (len(value) <= maximum and value.isascii()):
+        return value, False
     payload = value.encode("utf-8")
     if len(payload) <= maximum:
         return value, False

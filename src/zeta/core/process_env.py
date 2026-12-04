@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import tempfile
 from collections.abc import Mapping
+from functools import lru_cache
 from pathlib import Path
 
 # These names cover the sensitive-name basket used by auth redaction, plus
@@ -70,11 +71,15 @@ def _normalize_env_name(name: str) -> str:
 
 
 _DENIED_ENV_NAMES = frozenset(_normalize_env_name(name) for name in CREDENTIAL_ENV_NAMES)
+_CREDENTIAL_ENV_SUFFIXES = ("_TOKEN", "_KEY", "_SECRET")
 
 
+@lru_cache(maxsize=1024)
 def is_credential_env_name(name: str) -> bool:
-    return _normalize_env_name(name) in _DENIED_ENV_NAMES or name.upper().endswith(
-        ("_TOKEN", "_KEY", "_SECRET")
+    upper = name.upper()
+    return (
+        upper.endswith(_CREDENTIAL_ENV_SUFFIXES)
+        or upper.replace("_", "").replace("-", "") in _DENIED_ENV_NAMES
     )
 
 
@@ -94,11 +99,19 @@ def subprocess_env(overrides: Mapping[str, str] | None = None) -> dict[str, str]
     """Read home settings and return a scrubbed parent env with explicit overrides."""
 
     passthrough = credential_env_passthrough()
-    environment = {
-        name: value
-        for name, value in os.environ.items()
-        if name in passthrough or not is_credential_env_name(name)
-    }
+    is_cred = is_credential_env_name
+    if passthrough:
+        environment = {
+            name: value
+            for name, value in os.environ.items()
+            if name in passthrough or not is_cred(name)
+        }
+    else:
+        environment = {
+            name: value
+            for name, value in os.environ.items()
+            if not is_cred(name)
+        }
     # Child processes launched by tools are distinguishable from direct user
     # commands. This blocks accidental model authorization through the shell.
     environment["ZETA_TOOL_SUBPROCESS"] = "1"

@@ -92,7 +92,9 @@ class TextContent:
         return ContentType.TEXT
 
     def to_dict(self) -> dict[str, Any]:
-        result: dict[str, Any] = {"type": self.type.value, "text": self.text}
+        if self.path is None and self.size is None:
+            return {"type": "text", "text": self.text}
+        result: dict[str, Any] = {"type": "text", "text": self.text}
         if self.path is not None:
             result["path"] = self.path
         if self.size is not None:
@@ -113,7 +115,7 @@ class ImageContent:
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
-            "type": self.type.value,
+            "type": "image",
             "data": self.data,
             "mimeType": self.mime_type,
         }
@@ -134,7 +136,7 @@ class ThinkingContent:
         return ContentType.THINKING
 
     def to_dict(self) -> dict[str, Any]:
-        result: dict[str, Any] = {"type": self.type.value, "text": self.text}
+        result: dict[str, Any] = {"type": "thinking", "text": self.text}
         if self.text:
             result["body"] = self.text
         if self.signature is not None:
@@ -151,7 +153,7 @@ class RedactedThinkingContent:
         return ContentType.REDACTED_THINKING
 
     def to_dict(self) -> dict[str, Any]:
-        return {"type": self.type.value, "data": self.data}
+        return {"type": "redacted_thinking", "data": self.data}
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,7 +192,11 @@ class ToolUseContent:
         return ContentType.TOOL_USE
 
     def to_dict(self) -> dict[str, Any]:
-        return {"type": self.type.value, "tool_call": self.tool_call.to_dict()}
+        tc = self.tool_call
+        return {
+            "type": "tool_use",
+            "tool_call": {"id": tc.id, "name": tc.name, "arguments": tc.arguments},
+        }
 
 
 ContentBlock = (
@@ -291,44 +297,62 @@ def validate_tool_content_block(
     raise ValueError(f"{prefix}.type is unsupported: {block_type}")
 
 
+_ROLE_BY_VALUE: dict[str, MessageRole] = {role.value: role for role in MessageRole}
+_HARNESS_NUDGE_VALUE = MessageOrigin.HARNESS_NUDGE.value
+_SYSTEM_ROLES = frozenset((MessageRole.SYSTEM, MessageRole.SYSTEM.value))
+_TEXT_REQUIRED_KEYS = frozenset(("type", "text", "truncated", "full_size"))
+_IMAGE_REQUIRED_KEYS = frozenset(("type", "data", "mimeType"))
+_RESOURCE_REQUIRED_KEYS = frozenset(("type", "resource"))
+_RESOURCE_ALLOWED_KEYS = frozenset(("uri", "mimeType", "text", "blob"))
+_ANNOTATIONS_ALLOWED_KEYS = frozenset(("audience", "priority", "lastModified"))
+_AUDIENCE_ROLES = frozenset(("user", "assistant"))
+_PRIORITY_TYPES = (int, float)
+
+
 def _validate_text_block(prefix: str, block: dict[str, Any]) -> ToolTextBlock:
-    required_keys = {"type", "text", "truncated", "full_size"}
     try:
         reject_unknown_keys(block, "tool_result_text")
     except ValueError:
         raise ValueError(f"{prefix} has an invalid text shape") from None
-    if not required_keys <= set(block):
+    if not (_TEXT_REQUIRED_KEYS <= block.keys()):
         raise ValueError(f"{prefix} has an invalid text shape")
-    if type(block["text"]) is not str:
+    text = block["text"]
+    truncated = block["truncated"]
+    full_size = block["full_size"]
+    if type(text) is not str:
         raise ValueError(f"{prefix}.text must be a string")
-    if type(block["truncated"]) is not bool:
+    if type(truncated) is not bool:
         raise ValueError(f"{prefix}.truncated must be a boolean")
-    if type(block["full_size"]) is not int or block["full_size"] < 0:
+    if type(full_size) is not int or full_size < 0:
         raise ValueError(f"{prefix}.full_size must be nonnegative")
-    if "full_size_chars" in block and (
-        type(block["full_size_chars"]) is not int or block["full_size_chars"] < 0
-    ):
-        raise ValueError(f"{prefix}.full_size_chars must be nonnegative")
-    if "next_offset" in block and (
-        type(block["next_offset"]) is not int or block["next_offset"] < 0
-    ):
-        raise ValueError(f"{prefix}.next_offset must be nonnegative")
-    if "spill_path" in block and (
-        type(block["spill_path"]) is not str or not block["spill_path"]
-    ):
-        raise ValueError(f"{prefix}.spill_path must be a nonempty string")
+    if len(block) == 4:
+        return {
+            "type": "text",
+            "text": text,
+            "truncated": truncated,
+            "full_size": full_size,
+        }
     normalized: ToolTextBlock = {
         "type": "text",
-        "text": block["text"],
-        "truncated": block["truncated"],
-        "full_size": block["full_size"],
+        "text": text,
+        "truncated": truncated,
+        "full_size": full_size,
     }
     if "full_size_chars" in block:
-        normalized["full_size_chars"] = block["full_size_chars"]
+        full_size_chars = block["full_size_chars"]
+        if type(full_size_chars) is not int or full_size_chars < 0:
+            raise ValueError(f"{prefix}.full_size_chars must be nonnegative")
+        normalized["full_size_chars"] = full_size_chars
     if "next_offset" in block:
-        normalized["next_offset"] = block["next_offset"]
+        next_offset = block["next_offset"]
+        if type(next_offset) is not int or next_offset < 0:
+            raise ValueError(f"{prefix}.next_offset must be nonnegative")
+        normalized["next_offset"] = next_offset
     if "spill_path" in block:
-        normalized["spill_path"] = block["spill_path"]
+        spill_path = block["spill_path"]
+        if type(spill_path) is not str or not spill_path:
+            raise ValueError(f"{prefix}.spill_path must be a nonempty string")
+        normalized["spill_path"] = spill_path
     if "annotations" in block:
         normalized["annotations"] = _validate_annotations(prefix, block["annotations"])
     return normalized
@@ -337,12 +361,11 @@ def _validate_text_block(prefix: str, block: dict[str, Any]) -> ToolTextBlock:
 def _validate_image_block(
     prefix: str, block: dict[str, Any], *, complete_image: bool
 ) -> ToolImageBlock:
-    required_keys = {"type", "data", "mimeType"}
     try:
         reject_unknown_keys(block, "tool_result_image")
     except ValueError:
         raise ValueError(f"{prefix} has an invalid image shape") from None
-    if not required_keys <= set(block):
+    if not (_IMAGE_REQUIRED_KEYS <= block.keys()):
         raise ValueError(f"{prefix} has an invalid image shape")
     if type(block.get("data")) is not str:
         raise ValueError(f"{prefix}.data must be a string")
@@ -389,12 +412,11 @@ def _validate_image_block(
 
 
 def _validate_resource_block(prefix: str, block: dict[str, Any]) -> ToolResourceBlock:
-    required_keys = {"type", "resource"}
     try:
         reject_unknown_keys(block, "tool_result_resource")
     except ValueError:
         raise ValueError(f"{prefix} has an invalid resource shape") from None
-    if not required_keys <= set(block):
+    if not (_RESOURCE_REQUIRED_KEYS <= block.keys()):
         raise ValueError(f"{prefix} has an invalid resource shape")
     resource = block.get("resource")
     if type(resource) is not dict:
@@ -403,8 +425,7 @@ def _validate_resource_block(prefix: str, block: dict[str, Any]) -> ToolResource
         reject_unknown_keys(resource, "tool_result_resource_contents")
     except ValueError:
         raise ValueError(f"{prefix}.resource has unsupported fields") from None
-    resource_keys = {"uri", "mimeType", "text", "blob"}
-    if not set(resource) <= resource_keys:
+    if not (resource.keys() <= _RESOURCE_ALLOWED_KEYS):
         raise ValueError(f"{prefix}.resource has unsupported fields")
     if type(resource.get("uri")) is not str:
         raise ValueError(f"{prefix}.resource.uri must be a string")
@@ -443,14 +464,13 @@ def _validate_annotations(prefix: str, value: object) -> ToolAnnotations:
         reject_unknown_keys(value, "tool_result_annotations")
     except ValueError:
         raise ValueError(f"{prefix}.annotations has unsupported fields") from None
-    allowed_keys = {"audience", "priority", "lastModified"}
-    if not set(value) <= allowed_keys:
+    if not (value.keys() <= _ANNOTATIONS_ALLOWED_KEYS):
         raise ValueError(f"{prefix}.annotations has unsupported fields")
     normalized: ToolAnnotations = {}
     if "audience" in value:
         audience = value["audience"]
         if type(audience) is not list or any(
-            type(role) is not str or role not in {"user", "assistant"}
+            type(role) is not str or role not in _AUDIENCE_ROLES
             for role in audience
         ):
             raise ValueError(
@@ -460,7 +480,7 @@ def _validate_annotations(prefix: str, value: object) -> ToolAnnotations:
     if "priority" in value:
         priority = value["priority"]
         if (
-            type(priority) not in {int, float}
+            type(priority) not in _PRIORITY_TYPES
             or not math.isfinite(priority)
             or not 0 <= priority <= 1
         ):
@@ -525,13 +545,14 @@ def content_from_dict(value: Mapping[str, Any]) -> ContentBlock:
     content_type_value = value.get("type")
     if type(content_type_value) is not str:
         raise ValueError("content type must be a string")
-    content_type = ContentType(content_type_value)
-    if content_type is ContentType.TEXT:
+    if content_type_value == "text":
         text = value.get("text")
         if type(text) is not str:
             raise ValueError("text content text must be a string")
         path = value.get("path")
         size = value.get("size")
+        if path is None and size is None:
+            return TextContent(text)
         if path is not None and (type(path) is not str or not path):
             raise ValueError("text content path must be a nonempty string")
         if size is not None and (type(size) is not int or size < 0):
@@ -539,7 +560,29 @@ def content_from_dict(value: Mapping[str, Any]) -> ContentBlock:
         if (path is None) != (size is None):
             raise ValueError("text content path and size must be provided together")
         return TextContent(text, path, size)
-    if content_type is ContentType.IMAGE:
+    if content_type_value == "tool_use":
+        tool_call = value.get("tool_call")
+        if type(tool_call) is not dict:
+            raise ValueError("tool-use content tool_call must be an object")
+        call_id = tool_call.get("id")
+        name = tool_call.get("name")
+        arguments = tool_call.get("arguments")
+        if type(call_id) is not str or not call_id:
+            raise ValueError("tool call id must be a nonempty string")
+        if type(name) is not str or not name:
+            raise ValueError("tool call name must be a nonempty string")
+        if type(arguments) is not dict:
+            raise ValueError("tool call arguments must be an object")
+        return ToolUseContent(ToolCall(call_id, name, arguments))
+    if content_type_value == "thinking":
+        text = value.get("text")
+        if type(text) is not str:
+            raise ValueError("thinking content text must be a string")
+        signature = value.get("signature")
+        if signature is not None and type(signature) is not str:
+            raise ValueError("thinking content signature must be a string")
+        return ThinkingContent(text, signature)
+    if content_type_value == "image":
         data = value.get("data")
         mime_type = value.get("mimeType")
         path = value.get("path")
@@ -561,23 +604,13 @@ def content_from_dict(value: Mapping[str, Any]) -> ContentBlock:
         if size is not None and (type(size) is not int or size < 0):
             raise ValueError("image content size must be a nonnegative integer")
         return ImageContent(data, mime_type, path, size)
-    if content_type is ContentType.THINKING:
-        text = value.get("text")
-        if type(text) is not str:
-            raise ValueError("thinking content text must be a string")
-        signature = value.get("signature")
-        if signature is not None and type(signature) is not str:
-            raise ValueError("thinking content signature must be a string")
-        return ThinkingContent(text, signature)
-    if content_type is ContentType.REDACTED_THINKING:
+    if content_type_value == "redacted_thinking":
         data = value.get("data")
         if type(data) is not str or not data:
             raise ValueError("redacted thinking data must be a nonempty string")
         return RedactedThinkingContent(data)
-    tool_call = value.get("tool_call")
-    if type(tool_call) is not dict:
-        raise ValueError("tool-use content tool_call must be an object")
-    return ToolUseContent(ToolCall.from_dict(tool_call))
+    ContentType(content_type_value)
+    raise ValueError(f"unsupported content type: {content_type_value}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -695,23 +728,38 @@ class Message:
             raise ValueError("message role must be a string")
         if type(content_value) is not list:
             raise ValueError("message content must be an array")
-        if any(type(block) is not dict for block in content_value):
-            raise ValueError("message content blocks must be objects")
+        role = _ROLE_BY_VALUE.get(role_value)
+        if role is None:
+            role = MessageRole(role_value)
         tool_result_value = value.get("tool_result")
-        if "tool_result" in value and type(tool_result_value) is not dict:
+        if tool_result_value is None:
+            if "tool_result" in value:
+                raise ValueError("message tool_result must be an object")
+        elif type(tool_result_value) is not dict:
             raise ValueError("message tool_result must be an object")
-        metadata_value = value.get("metadata", {})
-        if type(metadata_value) is not dict:
+        metadata_value = value.get("metadata")
+        if metadata_value is None:
+            if "metadata" in value:
+                raise ValueError("message metadata must be an object")
+            metadata: dict[str, Any] = {}
+        elif type(metadata_value) is not dict:
             raise ValueError("message metadata must be an object")
+        else:
+            metadata = dict(metadata_value)
+        content_blocks: list[ContentBlock] = []
+        for block in content_value:
+            if type(block) is not dict:
+                raise ValueError("message content blocks must be objects")
+            content_blocks.append(content_from_dict(block))
         return cls(
-            role=MessageRole(role_value),
-            content=[content_from_dict(block) for block in content_value],
+            role=role,
+            content=content_blocks,
             tool_result=(
                 ToolResult.from_dict(tool_result_value)
                 if tool_result_value is not None
                 else None
             ),
-            metadata=dict(metadata_value),
+            metadata=metadata,
         )
 
 
@@ -740,14 +788,24 @@ def harness_notice(
 def is_visible_harness_notice(message: Message | Mapping[str, Any]) -> bool:
     """True for zeta-authored system guidance shown as a transcript notice."""
 
+    if type(message) is Message:
+        if message.role is not MessageRole.SYSTEM:
+            return False
+        metadata = message.metadata
+        return (
+            bool(metadata)
+            and metadata.get(MESSAGE_ORIGIN_METADATA) == _HARNESS_NUDGE_VALUE
+            and metadata.get("zeta.notice_visible") is True
+        )
     role = message.role if isinstance(message, Message) else message.get("role")
+    if role not in _SYSTEM_ROLES:
+        return False
     metadata = (
         message.metadata if isinstance(message, Message) else message.get("metadata", {})
     )
     return (
-        role in {MessageRole.SYSTEM, MessageRole.SYSTEM.value}
-        and isinstance(metadata, Mapping)
-        and metadata.get(MESSAGE_ORIGIN_METADATA) == MessageOrigin.HARNESS_NUDGE.value
+        (type(metadata) is dict or isinstance(metadata, Mapping))
+        and metadata.get(MESSAGE_ORIGIN_METADATA) == _HARNESS_NUDGE_VALUE
         and metadata.get("zeta.notice_visible") is True
     )
 
@@ -755,12 +813,18 @@ def is_visible_harness_notice(message: Message | Mapping[str, Any]) -> bool:
 def is_passive_harness_message(message: Message | Mapping[str, Any]) -> bool:
     """True for provider-visible harness input that is not a user message."""
 
+    if type(message) is Message:
+        metadata = message.metadata
+        return (
+            bool(metadata)
+            and metadata.get(MESSAGE_ORIGIN_METADATA) == _HARNESS_NUDGE_VALUE
+        )
     metadata = (
         message.metadata if isinstance(message, Message) else message.get("metadata")
     )
     return (
-        isinstance(metadata, Mapping)
-        and metadata.get(MESSAGE_ORIGIN_METADATA) == MessageOrigin.HARNESS_NUDGE.value
+        (type(metadata) is dict or isinstance(metadata, Mapping))
+        and metadata.get(MESSAGE_ORIGIN_METADATA) == _HARNESS_NUDGE_VALUE
     )
 
 

@@ -353,16 +353,24 @@ def translate_call_result(value: object) -> StructuredToolResult:
     return {"content": blocks, "isError": is_error, "structuredContent": structured_content}
 
 
+_JSON_PRIMITIVE_TYPES = frozenset((str, int, bool))
+
+
 def _validate_json_value(value: object) -> None:
-    if value is None or type(value) in {str, int, bool, float}:
-        if type(value) is float and not math.isfinite(value):
+    if value is None:
+        return
+    t = type(value)
+    if t in _JSON_PRIMITIVE_TYPES:
+        return
+    if t is float:
+        if not math.isfinite(value):
             raise ValueError("floating point values must be finite")
         return
-    if type(value) is list:
+    if t is list:
         for item in value:
             _validate_json_value(item)
         return
-    if type(value) is dict:
+    if t is dict:
         for key, item in value.items():
             if type(key) is not str:
                 raise ValueError("object keys must be strings")

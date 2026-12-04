@@ -45,8 +45,8 @@ class PreDispatchWatchdog:
         finally:
             if not work.done():
                 work.cancel()
-            # test-contract: durability a submitted write must settle before the next turn
-            await asyncio.gather(work, return_exceptions=True)
+                # test-contract: durability a submitted write must settle before the next turn
+                await asyncio.gather(work, return_exceptions=True)
 
     def _timeout(self, stage: str, description: str) -> PreDispatchTimeout:
         minutes = PRE_DISPATCH_TIMEOUT_SECONDS // 60

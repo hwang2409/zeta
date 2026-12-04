@@ -38,7 +38,7 @@ class _BoundedText:
         return self._full_size
 
     def append(self, value: str) -> None:
-        self._full_size += len(value.encode("utf-8"))
+        self._full_size += len(value) if value.isascii() else len(value.encode("utf-8"))
         remaining = self.limit - self._length
         if remaining > 0:
             retained = value[:remaining]
@@ -73,9 +73,28 @@ def text_block(
         raise ValueError("text block cap must be a positive integer")
     if full_size is not None and (type(full_size) is not int or full_size < 0):
         raise ValueError("text block full_size must be a nonnegative integer")
-    original_size = len(text.encode("utf-8")) if full_size is None else full_size
-    shown = text if cap is None else text[:cap]
-    truncated = shown != text or original_size > len(shown.encode("utf-8"))
+    if cap is None:
+        shown = text
+        shown_size = len(text) if text.isascii() else len(text.encode("utf-8"))
+        if full_size is None:
+            original_size = shown_size
+            truncated = False
+        else:
+            original_size = full_size
+            truncated = original_size > shown_size
+    else:
+        shown = text[:cap]
+        is_sliced = len(shown) < len(text)
+        original_size = (
+            (len(text) if text.isascii() else len(text.encode("utf-8")))
+            if full_size is None
+            else full_size
+        )
+        if is_sliced:
+            truncated = True
+        else:
+            shown_size = len(shown) if shown.isascii() else len(shown.encode("utf-8"))
+            truncated = original_size > shown_size
     return {
         "type": "text",
         "text": shown,

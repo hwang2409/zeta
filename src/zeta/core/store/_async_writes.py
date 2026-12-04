@@ -763,7 +763,7 @@ class AsyncDurableWritesMixin:
             or delta._resident_patch.replace_entries
         ):
             return entries
-        existing_ids = {ref.id for ref in self._resident_rows.rows}
+        existing_ids = self._entry_ids
         missing = next(
             (
                 index
@@ -785,37 +785,8 @@ class AsyncDurableWritesMixin:
         entries_to_install: tuple[ConversationEntry, ...],
         delta: CommittedDelta[Any],
     ) -> list[ConversationEntry]:
-        entries = (
-            list(entries_to_install)
-            if delta._resident_patch.replace_entries
-            else list(copy.deepcopy(entries_to_install))
-        )
-        original = delta.entries_to_install
-        first = (
-            next(
-                (
-                    index
-                    for index, entry in enumerate(original)
-                    if entry.id == entries[0].id
-                ),
-                len(original),
-            )
-            if entries
-            else 0
-        )
-        encoded_lengths = [
-            len(encode_json(entry.to_dict())) + 1 for entry in original
-        ]
-        start_offset = (
-            delta.log_cursor.offset
-            - sum(encoded_lengths)
-            + sum(encoded_lengths[:first])
-        )
-        if entries and delta.resident_rows is not None:
-            installed_ref = delta.resident_rows.row_by_id(entries[0].id)
-            if installed_ref is not None:
-                start_offset = installed_ref.offset
         if delta._resident_patch.replace_entries:
+            entries = list(entries_to_install)
             self._before_incremental_state_install()
             self._reset_generation += 1
             if delta.resident_rows is None:
@@ -830,7 +801,31 @@ class AsyncDurableWritesMixin:
                 lambda: self._reset_generation,
             )
             self._entry_ids = {ref.id for ref in self._resident_rows.rows}
-        elif entries:
+            return entries
+        entries = list(copy.deepcopy(entries_to_install))
+        if entries:
+            start_offset: int | None = None
+            if delta.resident_rows is not None:
+                installed_ref = delta.resident_rows.row_by_id(entries[0].id)
+                if installed_ref is not None:
+                    start_offset = installed_ref.offset
+            if start_offset is None:
+                original = delta.entries_to_install
+                first = (
+                    0
+                    if entries_to_install is original
+                    else next(
+                        (
+                            index
+                            for index, entry in enumerate(original)
+                            if entry.id == entries[0].id
+                        ),
+                        len(original),
+                    )
+                )
+                start_offset = delta.log_cursor.offset - sum(
+                    len(encode_json(entry.to_dict())) + 1 for entry in original[first:]
+                )
             self._before_incremental_state_install()
             if delta._resident_patch.raw_entries:
                 self._resident_rows.extend(entries, start_offset=start_offset)

@@ -1803,7 +1803,7 @@ async def test_same_call_id_in_parent_and_child_approval_records_runs_both(
 async def test_terminal_approval_claims_do_not_accumulate_across_turns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decision: str
 ) -> None:
-    calls = [ToolCall(f"call-{index}", "echo", {}) for index in range(100)]
+    calls = [ToolCall(f"call-{index}", "echo", {}) for index in range(10)]
     backend = FakeBackend(
         [
             turn

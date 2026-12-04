@@ -47,9 +47,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
 import sys
-from typing import IO, Any
 
 from ..core.approval import ApprovalDecision
 from ..core.session import SessionError
@@ -58,14 +56,9 @@ from ..protocol.types import MessageOrigin
 from .driver import (
     DENIAL_MARKER,
     TOOL_RESULT_MAX_BYTES,
+    _emit_jsonl,
     drive_turn,
 )
-
-
-def _emit_jsonl(stream: IO[str], event: dict[str, Any]) -> None:
-    stream.write(json.dumps(event, separators=(",", ":"), ensure_ascii=False))
-    stream.write("\n")
-    stream.flush()
 
 
 def run_headless(args: argparse.Namespace, prompt: str) -> int:

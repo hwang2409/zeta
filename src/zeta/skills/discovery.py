@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,6 +13,8 @@ from typing import Protocol
 import yaml
 
 _logger = logging.getLogger(__name__)
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_WHITESPACE_RE = re.compile(r"\s")
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,9 +36,7 @@ class NamedItem(Protocol):
 def is_slash_safe_name(name: str) -> bool:
     """Return whether a name can be addressed by slash input."""
 
-    return bool(name) and "/" not in name and not any(
-        character.isspace() for character in name
-    )
+    return bool(name) and "/" not in name and _WHITESPACE_RE.search(name) is None
 
 
 def contained_path(path: Path, root: Path, kind: str) -> Path:
@@ -72,7 +74,7 @@ def parse_frontmatter(
     """Parse common frontmatter while ignoring unknown keys."""
 
     try:
-        values = yaml.safe_load("\n".join(lines))
+        values = yaml.load("\n".join(lines), Loader=_YAML_LOADER)
     except yaml.YAMLError as exc:
         raise ValueError(f"{kind} {path} has invalid YAML frontmatter") from exc
     if not isinstance(values, dict):
@@ -113,15 +115,49 @@ def parse_document(raw: bytes, entry_path: Path, path: Path, root: Path, kind: s
 
 
 def _parse_markdown(raw: bytes, path: Path, kind: str) -> tuple[dict[str, object], str]:
-    lines = raw.decode("utf-8").splitlines()
+    text = raw.decode("utf-8")
+    if "\r" not in text:
+        first_nl = text.find("\n")
+        if first_nl == -1:
+            if text.strip() != "---":
+                raise ValueError(f"{kind} {path} is missing YAML frontmatter")
+            raise ValueError(f"{kind} {path} has unterminated YAML frontmatter")
+        if text[:first_nl].strip() != "---":
+            raise ValueError(f"{kind} {path} is missing YAML frontmatter")
+        pos = first_nl + 1
+        fm_lines: list[str] = []
+        end_pos = -1
+        while True:
+            next_nl = text.find("\n", pos)
+            if next_nl == -1:
+                line = text[pos:]
+                if line.strip() == "---":
+                    end_pos = len(text)
+                break
+            line = text[pos:next_nl]
+            if line.strip() == "---":
+                end_pos = next_nl + 1
+                break
+            fm_lines.append(line)
+            pos = next_nl + 1
+        if end_pos == -1:
+            raise ValueError(f"{kind} {path} has unterminated YAML frontmatter")
+        metadata = parse_frontmatter(fm_lines, path, kind)
+        body = text[end_pos:].strip()
+        if not body:
+            raise ValueError(f"{kind} {path} has an empty prompt body")
+        return metadata, body
+
+    lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
         raise ValueError(f"{kind} {path} is missing YAML frontmatter")
-    try:
-        end = next(
-            index for index, line in enumerate(lines[1:], 1) if line.strip() == "---"
-        )
-    except StopIteration as exc:
-        raise ValueError(f"{kind} {path} has unterminated YAML frontmatter") from exc
+    end = -1
+    for index in range(1, len(lines)):
+        if lines[index].strip() == "---":
+            end = index
+            break
+    if end == -1:
+        raise ValueError(f"{kind} {path} has unterminated YAML frontmatter")
     metadata = parse_frontmatter(lines[1:end], path, kind)
     body = "\n".join(lines[end + 1 :]).strip()
     if not body:
@@ -144,13 +180,16 @@ def discover_markdown[Item](
         return []
     try:
         root = directory.resolve()
-        flat = list(directory.glob("*.md"))
-        directories = (
-            [path for path in directory.iterdir() if path.is_dir()]
-            if document_name is not None
-            else []
-        )
-        paths = sorted(flat + directories, key=lambda path: path.name)
+        entries: list[tuple[str, Path, bool]] = []
+        with os.scandir(directory) as scanner:
+            for dir_entry in scanner:
+                name = dir_entry.name
+                if dir_entry.is_dir():
+                    if document_name is not None:
+                        entries.append((name, Path(dir_entry.path), True))
+                elif name.endswith(".md"):
+                    entries.append((name, Path(dir_entry.path), False))
+        entries.sort(key=lambda item: item[0])
     except (OSError, RuntimeError, UnicodeError) as exc:
         notice = warn_discovery(directory, exc, kind)
         if notices is not None:
@@ -159,15 +198,15 @@ def discover_markdown[Item](
 
     discovered: list[Item] = []
     paths_by_name: dict[str, Path] = {}
-    for entry_path in paths:
+    for _, entry_path, is_dir in entries:
         document_path = (
             entry_path / document_name
-            if document_name is not None and entry_path.is_dir()
+            if document_name is not None and is_dir
             else entry_path
         )
         try:
             resolved_path = contained_path(document_path, root, kind)
-            if entry_path.is_dir() and not resolved_path.is_file():
+            if is_dir and not resolved_path.is_file():
                 continue
             document = parse_document(
                 resolved_path.read_bytes(), entry_path, resolved_path, root, kind

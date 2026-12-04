@@ -7,12 +7,12 @@ one validated snapshot and do not need to understand entry lifecycle rules.
 from __future__ import annotations
 
 import dataclasses
-import json
 import logging
 from collections.abc import Iterable, Mapping
 
 from zeta.memory.entry_store import MAX_ENTRIES, MemoryEntry, MemoryState
 from zeta.memory.safety import redact_secrets
+from zeta.protocol._fast_json import dumps_bytes
 
 _LOG = logging.getLogger(__name__)
 
@@ -61,16 +61,12 @@ def active_entries(state: MemoryState, *, kind: str | None = None) -> list[Memor
     )
 
 
-def render_kind(state: MemoryState, kind_key: str) -> str:
-    """Render one schema kind without the generated-file header."""
-    kind = next((item for item in state.schema.kinds if item.key == kind_key), None)
-    if kind is None:
-        raise ValueError(f"unknown memory kind: {kind_key}")
-    entries = active_entries(state, kind=kind_key)
-    migrating_legacy_documents = any(
-        isinstance(entry, MemoryEntry) and entry.representation == "legacy_document"
-        for entry in state.entries.values()
-    )
+def _render_kind_entries(
+    kind_name: str,
+    entries: list[MemoryEntry],
+    *,
+    migrating_legacy_documents: bool,
+) -> str:
     prefix: list[str] = []
     heading_level = "##"
     if migrating_legacy_documents:
@@ -86,7 +82,7 @@ def render_kind(state: MemoryState, kind_key: str) -> str:
         entries = structured
     accepted = [entry for entry in entries if entry_is_accepted(entry)]
     automatic = [entry for entry in entries if not entry_is_accepted(entry)]
-    lines = prefix or [f"# {kind.name}", ""]
+    lines = prefix or [f"# {kind_name}", ""]
     for heading, values in (("Accepted", accepted), ("Automatic", automatic)):
         lines.extend((f"{heading_level} {heading}", ""))
         if not values:
@@ -100,19 +96,102 @@ def render_kind(state: MemoryState, kind_key: str) -> str:
     return "\n".join(lines)
 
 
+def _has_legacy_documents(state: MemoryState) -> bool:
+    return any(
+        isinstance(entry, MemoryEntry) and entry.representation == "legacy_document"
+        for entry in state.entries.values()
+    )
+
+
+def _active_entries_by_kind(state: MemoryState) -> dict[str, list[MemoryEntry]]:
+    grouped: dict[str, list[MemoryEntry]] = {kind.key: [] for kind in state.schema.kinds}
+    for entry in state.entries.values():
+        if isinstance(entry, MemoryEntry) and entry.status == "active":
+            bucket = grouped.get(entry.kind)
+            if bucket is not None:
+                bucket.append(entry)
+    for bucket in grouped.values():
+        if len(bucket) > 1:
+            bucket.sort(
+                key=lambda item: (
+                    item.created_at,
+                    item.migration_order if item.migration_order is not None else MAX_ENTRIES,
+                    item.id,
+                )
+            )
+    return grouped
+
+
+def render_kind(state: MemoryState, kind_key: str) -> str:
+    """Render one schema kind without the generated-file header."""
+    kind = next((item for item in state.schema.kinds if item.key == kind_key), None)
+    if kind is None:
+        raise ValueError(f"unknown memory kind: {kind_key}")
+    entries = active_entries(state, kind=kind_key)
+    return _render_kind_entries(
+        kind.name,
+        entries,
+        migrating_legacy_documents=_has_legacy_documents(state),
+    )
+
+
 def render_all_kinds(state: MemoryState) -> dict[str, str]:
-    return {kind.key: render_kind(state, kind.key) for kind in state.schema.kinds}
+    grouped = _active_entries_by_kind(state)
+    migrating = _has_legacy_documents(state)
+    return {
+        kind.key: _render_kind_entries(
+            kind.name, grouped[kind.key], migrating_legacy_documents=migrating
+        )
+        for kind in state.schema.kinds
+    }
 
 
 def entry_value(entry: MemoryEntry) -> dict[str, object]:
-    value = dataclasses.asdict(entry)
-    value["supersedes"] = list(entry.supersedes)
-    value["superseded_by"] = list(entry.superseded_by)
-    value["sources"] = [
-        {**dataclasses.asdict(source), "origins": list(source.origins)}
-        for source in entry.sources
-    ]
-    return value
+    migration_source = entry.migration_source
+    return {
+        "id": entry.id,
+        "project_id": entry.project_id,
+        "kind": entry.kind,
+        "text": entry.text,
+        "representation": entry.representation,
+        "status": entry.status,
+        "created_at": entry.created_at,
+        "updated_at": entry.updated_at,
+        "seen_at": entry.seen_at,
+        "expires_at": entry.expires_at,
+        "expiry_is_default": entry.expiry_is_default,
+        "valid_from": entry.valid_from,
+        "valid_until": entry.valid_until,
+        "supersedes": list(entry.supersedes),
+        "superseded_by": list(entry.superseded_by),
+        "sources": [
+            {
+                "session_id": source.session_id,
+                "seq_start": source.seq_start,
+                "seq_end": source.seq_end,
+                "origins": list(source.origins),
+                "observed_at": source.observed_at,
+                "evidence_rank": source.evidence_rank,
+            }
+            for source in entry.sources
+        ],
+        "automatic": entry.automatic,
+        "accepted_at": entry.accepted_at,
+        "accepted_by": entry.accepted_by,
+        "last_operation_id": entry.last_operation_id,
+        "section": entry.section,
+        "migration_order": entry.migration_order,
+        "migration_source": (
+            None
+            if migration_source is None
+            else {
+                "filename": migration_source.filename,
+                "section": migration_source.section,
+                "line_start": migration_source.line_start,
+                "line_end": migration_source.line_end,
+            }
+        ),
+    }
 
 
 def inspect_value(
@@ -132,24 +211,39 @@ def inspect_value(
         key=lambda item: (item.updated_at, item.id),
         reverse=True,
     )[:inactive_limit]
-    schema = dataclasses.asdict(state.schema)
-    schema["kinds"] = [dataclasses.asdict(kind) for kind in state.schema.kinds]
+    schema = {
+        "version": state.schema.version,
+        "profile": state.schema.profile,
+        "kinds": [
+            {
+                "key": kind.key,
+                "name": kind.name,
+                "description": kind.description,
+                "prompt_mode": kind.prompt_mode,
+                "prompt_priority": kind.prompt_priority,
+                "prompt_max_entries": kind.prompt_max_entries,
+                "default_expiry_days": kind.default_expiry_days,
+            }
+            for kind in state.schema.kinds
+        ],
+    }
+    inactive_values: list[dict[str, object]] = [
+        {
+            "id": entry.id,
+            "kind": entry.kind,
+            "status": entry.status,
+            "updated_at": entry.updated_at,
+            "superseded_by": list(entry.superseded_by),
+        }
+        for entry in inactive
+    ]
     result: dict[str, object] = {
         "format": 2,
         "generation": state.generation,
         "schema": schema,
         "entries": [],
         "entries_truncated": False,
-        "inactive": [
-            {
-                "id": entry.id,
-                "kind": entry.kind,
-                "status": entry.status,
-                "updated_at": entry.updated_at,
-                "superseded_by": list(entry.superseded_by),
-            }
-            for entry in inactive
-        ],
+        "inactive": inactive_values,
     }
     values = [entry_value(entry) for entry in active]
     if byte_cap is None:
@@ -157,38 +251,46 @@ def inspect_value(
         return result
     if type(byte_cap) is not int or byte_cap < 1024:
         raise ValueError("memory view byte cap is too small")
-    while _json_size(result) > byte_cap and result["inactive"]:
-        result["inactive"].pop()  # type: ignore[union-attr]
+    current_size = _json_size(result)
+    while current_size > byte_cap and inactive_values:
+        removed = inactive_values.pop()
+        current_size -= _json_size(removed) + (1 if inactive_values else 0)
     selected: list[dict[str, object]] = []
     result["entries"] = selected
     for value in values:
-        selected.append(value)
-        if _json_size(result) > byte_cap:
-            selected.pop()
+        delta = _json_size(value) + (1 if selected else 0)
+        if current_size + delta > byte_cap:
             break
+        selected.append(value)
+        current_size += delta
     if len(selected) < len(values):
         result["entries_truncated"] = True
     return result
 
 
 def _json_size(value: object) -> int:
-    return len(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode())
+    return len(dumps_bytes(value))
 
 
 def kind_views(state: MemoryState) -> list[dict[str, object]]:
     """Return the formatted, count-bearing serve overview."""
+    grouped = _active_entries_by_kind(state)
+    migrating = _has_legacy_documents(state)
     result: list[dict[str, object]] = []
     for kind in state.schema.kinds:
-        entries = active_entries(state, kind=kind.key)
+        entries = grouped[kind.key]
+        accepted_count = sum(entry_is_accepted(entry) for entry in entries)
         result.append(
             {
                 "key": kind.key,
                 "name": kind.name,
                 "description": kind.description,
                 "active_count": len(entries),
-                "automatic_count": sum(not entry_is_accepted(entry) for entry in entries),
-                "accepted_count": sum(entry_is_accepted(entry) for entry in entries),
-                "rendered": render_kind(state, kind.key),
+                "automatic_count": len(entries) - accepted_count,
+                "accepted_count": accepted_count,
+                "rendered": _render_kind_entries(
+                    kind.name, entries, migrating_legacy_documents=migrating
+                ),
                 "rendered_truncated": False,
             }
         )

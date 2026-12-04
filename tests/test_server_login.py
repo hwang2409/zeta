@@ -325,7 +325,7 @@ async def test_login_failures_release_listener_and_allow_retry(tmp_path, monkeyp
     server, reader, writer, _ = await connect(tmp_path)
     manager = next(iter(server.connections.clients()), None).logins
     if outcome in {"timeout", "exchange_timeout"}:
-        manager.timeout = 0.3
+        manager.timeout = 0.05
     try:
         started = (await rpc(reader, writer, "login_start", provider="claude"))["result"]
         if outcome in {"state", "denied", "exchange", "exchange_timeout"}:

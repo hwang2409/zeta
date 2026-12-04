@@ -23,6 +23,7 @@ from ...codex import (
 )
 from ...core.abort import AbortSignal
 from ...core.session import account_home
+from ...protocol import _fast_json
 from .._web_clients import SessionWebClients
 
 CODEX_SEARCH_MODEL = DEFAULT_CODEX_MODEL
@@ -140,7 +141,7 @@ async def _events(
         if not value or value == "[DONE]":
             continue
         try:
-            event = json.loads(value)
+            event = _fast_json.loads(value)
         except json.JSONDecodeError as exc:
             raise CodexStreamError("Codex search returned invalid SSE data") from exc
         if isinstance(event, dict):

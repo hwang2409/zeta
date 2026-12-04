@@ -15,25 +15,36 @@ _LOGGER = logging.getLogger(__name__)
 CHECK_INTERVAL_SECONDS = 180.0
 
 
+def _git_directory_from_marker(marker: Path) -> tuple[Path, Path] | None:
+    try:
+        if marker.is_dir():
+            git_dir = marker
+        elif marker.is_file() and (
+            line := marker.read_text(encoding="utf-8").strip()
+        ).startswith("gitdir: "):
+            git_dir = (marker.parent / line[8:]).resolve()
+        else:
+            return None
+        common = git_dir
+        commondir = git_dir / "commondir"
+        if commondir.is_file():
+            common = (git_dir / commondir.read_text(encoding="utf-8").strip()).resolve()
+        return git_dir, common
+    except OSError:
+        return None
+
+
 def _git_directory(package_dir: Path) -> tuple[Path, Path] | None:
     for directory in (package_dir, *package_dir.parents):
         marker = directory / ".git"
         try:
-            if marker.is_dir():
-                git_dir = marker
-            elif marker.is_file() and (line := marker.read_text(encoding="utf-8").strip()).startswith(
-                "gitdir: "
-            ):
-                git_dir = (marker.parent / line[8:]).resolve()
-            else:
+            if not marker.exists():
                 continue
-            common = git_dir
-            commondir = git_dir / "commondir"
-            if commondir.is_file():
-                common = (git_dir / commondir.read_text(encoding="utf-8").strip()).resolve()
-            return git_dir, common
         except OSError:
             return None
+        resolved = _git_directory_from_marker(marker)
+        if resolved is not None:
+            return resolved
     return None
 
 
@@ -57,11 +68,7 @@ def _ref_value(git_dir: Path, common_dir: Path, ref: str) -> str | None:
     return None
 
 
-def _checkout_revision(package_dir: Path) -> str | None:
-    directories = _git_directory(package_dir)
-    if directories is None:
-        return None
-    git_dir, common_dir = directories
+def _checkout_revision_from_dirs(git_dir: Path, common_dir: Path) -> str | None:
     try:
         head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
     except OSError:
@@ -71,16 +78,23 @@ def _checkout_revision(package_dir: Path) -> str | None:
     return head or None
 
 
+def _checkout_revision(package_dir: Path) -> str | None:
+    directories = _git_directory(package_dir)
+    if directories is None:
+        return None
+    return _checkout_revision_from_dirs(*directories)
+
+
 def source_revision(package_file: str | Path) -> str | None:
     """Return the checkout revision, or a bounded installed-source fingerprint."""
     package_dir = Path(package_file).resolve().parent
-    checkout_marker = next(
-        (directory / ".git" for directory in (package_dir, *package_dir.parents)
-         if (directory / ".git").exists()),
-        None,
-    )
-    if checkout_marker is not None:
-        return _checkout_revision(package_dir)
+    for directory in (package_dir, *package_dir.parents):
+        marker = directory / ".git"
+        if marker.exists():
+            directories = _git_directory_from_marker(marker)
+            if directories is None:
+                return _checkout_revision(package_dir)
+            return _checkout_revision_from_dirs(*directories)
     try:
         digest = hashlib.sha256()
         for count, path in enumerate(package_dir.rglob("*.py")):

@@ -6,8 +6,12 @@ import asyncio
 import copy
 import time
 from dataclasses import dataclass
+from functools import lru_cache
 from io import StringIO
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from rich.style import Style
 
 from prompt_toolkit.application.current import get_app
 from prompt_toolkit.data_structures import Point
@@ -204,7 +208,11 @@ class TranscriptVirtualMixin:
                 search_rendered = rendered[2]
             else:
                 search_rendered = self._search_rendered(unit, actual_width)
-            plain = Text.from_ansi(search_rendered).plain
+            plain = (
+                re_ansi.sub("", search_rendered)
+                if "\x1b" in search_rendered
+                else search_rendered
+            )
         self._unit_search_cache.setdefault(unit.key, {})[actual_width] = (
             revision,
             plain,
@@ -526,29 +534,28 @@ class TranscriptVirtualMixin:
             return lines, [
                 (unit, base_offset + offset) for offset in range(len(lines))
             ]
-        rendered_entry = self._render_cache.get(unit.key)
+        cache_key = (width, revision, self._search_active)
         line_entry = self._unit_lines_cache.get(unit.key)
         location_entry = self._unit_locations_cache.get(unit.key)
         if (
-            rendered_entry is not None
-            and rendered_entry[:2] == (width, revision)
-            and line_entry is not None
-            and line_entry[0] is rendered_entry[2]
+            line_entry is not None
+            and line_entry[0] == cache_key
             and location_entry is not None
-            and location_entry[0] is rendered_entry[2]
+            and location_entry[0] == cache_key
         ):
             lines = line_entry[1]
-            self._unit_heights[(width, unit.key, revision)] = len(lines)
-            self._remember_unit_height(width, index, len(lines))
-            return lines, [(unit, offset) for offset in location_entry[2]]
+            height_key = (width, unit.key, revision)
+            line_count = len(lines)
+            if self._unit_heights.get(height_key) != line_count:
+                self._unit_heights[height_key] = line_count
+                self._remember_unit_height(width, index, line_count)
+            return lines, location_entry[3]
         lines = self._unit_parsed_lines(unit, width)
-        self._unit_heights[(width, unit.key, revision)] = len(lines)
-        self._remember_unit_height(width, index, len(lines))
-        # ``_unit_parsed_lines`` populated the render cache. Avoid even a
-        # cached _render_unit call so count-based work remains viewport-bound.
-        rendered = self._render_cache[unit.key][2]
-        _plain, offsets = self._unit_locations(unit, width, rendered)
-        return lines, [(unit, offset) for offset in offsets]
+        line_count = len(lines)
+        self._unit_heights[(width, unit.key, revision)] = line_count
+        self._remember_unit_height(width, index, line_count)
+        self._unit_locations(unit, width)
+        return lines, self._unit_locations_cache[unit.key][3]
 
     def _height_index(self, width: int) -> _HeightIndex:
         index = self._height_indexes.get(width)
@@ -638,7 +645,45 @@ class TranscriptVirtualMixin:
             offset = 0
         return self._clamp_virtual_start((index, offset), width)
 
+    def _get_render_console(self, output: StringIO, width: int) -> Console:
+        console = getattr(self, "_reusable_console", None)
+        if console is None:
+            console = Console(
+                file=output,
+                force_terminal=True,
+                color_system="truecolor",
+                no_color=False,
+                width=width,
+                theme=RICH_THEME,
+            )
+            self._reusable_console = console
+        else:
+            console.file = output
+            console._width = width
+        return console
+
     def _virtual_content(self, width: int, height: int) -> UIContent:
+        cache_key = (
+            width,
+            height,
+            self._revision,
+            self._follow_tail,
+            self._virtual_start,
+            self._pending_virtual_scroll,
+            self._search_active,
+            self._search_query,
+            self._search_index,
+            self._virtual_search_key,
+            len(self._virtual_search_occurrences),
+        )
+        cached_content = getattr(self, "_virtual_content_cache", None)
+        if (
+            self._lazy_viewport
+            and not self._virtual_start_needs_clamp
+            and cached_content is not None
+            and cached_content[0] == cache_key
+        ):
+            return cached_content[1]
         wanted = max(height, height * _VIRTUAL_MARGIN_SCREENS)
         geometry_changed = self._virtual_width != width or self._virtual_height != height
         content_may_have_shrunk = (
@@ -736,26 +781,43 @@ class TranscriptVirtualMixin:
         def get_line(line: int) -> list[tuple[str, str]]:
             return lines[line] if 0 <= line < len(lines) else []
 
-        return UIContent(
+        content = UIContent(
             get_line=get_line,
             line_count=len(lines),
             cursor_position=Point(x=0, y=0),
             show_cursor=False,
         )
+        self._virtual_content_cache = (
+            (
+                width,
+                height,
+                self._revision,
+                self._follow_tail,
+                self._virtual_start,
+                self._pending_virtual_scroll,
+                self._search_active,
+                self._search_query,
+                self._search_index,
+                self._virtual_search_key,
+                len(self._virtual_search_occurrences),
+            ),
+            content,
+        )
+        return content
 
     def _streaming_tail_lines(
         self, value: StreamingText, width: int, height: int
     ) -> tuple[int, list[list[tuple[str, str]]]]:
         output = StringIO()
-        console = Console(
-            file=output,
-            force_terminal=True,
-            color_system="truecolor",
-            no_color=False,
-            width=width,
-            theme=RICH_THEME,
-        )
+        console = self._get_render_console(output, width)
         base_offset, wrapped = value.tail_with_offset(console, width, height)
+        if not any(line.spans or "\x1b" in line.plain for line in wrapped):
+            pt_style = theme.prompt_toolkit_style(value.style)
+            lines = [
+                [(pt_style, text)] if (text := line.plain) else []
+                for line in wrapped
+            ]
+            return base_offset, lines or [[]]
         rendered = Text("", style=value.style)
         for index, line in enumerate(wrapped):
             if index:
@@ -799,13 +861,13 @@ class TranscriptVirtualMixin:
     @staticmethod
     def _plain_lines(rendered: str) -> list[str]:
         if "\x1b" in rendered:
-            rendered = Text.from_ansi(rendered).plain
+            rendered = re_ansi.sub("", rendered)
         return rendered.splitlines() or [""]
 
     @staticmethod
     def _strip_padding(line: str) -> str:
         if "\x1b" in line:
-            line = Text.from_ansi(line).plain
+            line = re_ansi.sub("", line)
         return line.rstrip()
 
     @staticmethod
@@ -830,3 +892,54 @@ class TranscriptVirtualMixin:
         if preceding:
             return preceding[-1][0]
         return candidates[0][0]
+
+
+_ANSI_STANDARD_NAMES = (
+    "ansiblack", "ansired", "ansigreen", "ansiyellow",
+    "ansiblue", "ansimagenta", "ansicyan", "ansigray",
+    "ansibrightblack", "ansibrightred", "ansibrightgreen", "ansibrightyellow",
+    "ansibrightblue", "ansibrightmagenta", "ansibrightcyan", "ansiwhite",
+)
+
+
+@lru_cache(maxsize=512)
+def _rich_style_to_pt(style: Style | None) -> str:
+    from rich.color import ColorType
+    from rich.style import Style as RichStyle
+
+    if style is None or style == RichStyle.null():
+        return ""
+    parts: list[str] = []
+    color = style.color
+    if color is not None:
+        if color.type == ColorType.DEFAULT:
+            parts.append("ansidefault")
+        elif color.type == ColorType.STANDARD and color.number is not None and 0 <= color.number < 16:
+            parts.append(_ANSI_STANDARD_NAMES[color.number])
+        else:
+            tc = color.get_truecolor()
+            parts.append(f"#{tc.red:02x}{tc.green:02x}{tc.blue:02x}")
+    bgcolor = style.bgcolor
+    if bgcolor is not None:
+        if bgcolor.type == ColorType.DEFAULT:
+            parts.append("bg:ansidefault")
+        elif bgcolor.type == ColorType.STANDARD and bgcolor.number is not None and 0 <= bgcolor.number < 16:
+            parts.append(f"bg:{_ANSI_STANDARD_NAMES[bgcolor.number]}")
+        else:
+            tc = bgcolor.get_truecolor()
+            parts.append(f"bg:#{tc.red:02x}{tc.green:02x}{tc.blue:02x}")
+    if style.bold:
+        parts.append("bold")
+    if style.dim:
+        parts.append("dim")
+    if style.italic:
+        parts.append("italic")
+    if style.underline:
+        parts.append("underline")
+    if style.blink:
+        parts.append("blink")
+    if style.reverse:
+        parts.append("reverse")
+    if style.strike:
+        parts.append("strike")
+    return " ".join(parts)

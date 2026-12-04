@@ -238,7 +238,12 @@ async def _open_record_elsewhere(record: Path) -> asyncio.subprocess.Process:
 
 @pytest.mark.asyncio
 async def test_exited_orphan_is_not_killed_and_child_is_told(tmp_path, monkeypatch):
-    session_id, (pid,) = await _crash_with_running_bash(tmp_path, "sleep 2", pid_files=("pid",))
+    gate = tmp_path / "gate"
+    os.mkfifo(gate)
+    session_id, (pid,) = await _crash_with_running_bash(
+        tmp_path, f"read _ < {shlex.quote(str(gate))}", pid_files=("pid",),
+    )
+    gate.write_text("\n")
     await wait_pid_exited(pid)
     (record,) = _records()
     unrelated = await asyncio.create_subprocess_exec("sleep", "120", start_new_session=True)

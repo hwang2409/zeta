@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import json
 import re
 import sqlite3
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
+
+from zeta.protocol._fast_json import loads as _json_loads
 
 from ...protocol.types import (
     ASSISTANT_RESPONSE_ABORTED,
@@ -23,7 +24,6 @@ from ...protocol.types import (
     MessageRole,
     assistant_text,
     is_passive_harness_message,
-    is_visible_harness_notice,
 )
 from ...storage_format import reject_unknown_keys
 from ._async_writes import _AppendTurnEndCommand, _AppendWakeStartCommand
@@ -39,49 +39,67 @@ if TYPE_CHECKING:
 RECENT_ROW_WINDOW = 1024
 
 
+_HISTORY_EXTRA_TYPES = frozenset(
+    {"client_delivery", "approval_resolution", "approval_history", "turn_end"}
+)
+_HARNESS_NUDGE_VALUE = MessageOrigin.HARNESS_NUDGE.value
+_TURN_END_TEXT = {
+    "user_stop": "turn stopped by the user",
+    "error": "turn ended with an error",
+    "disconnect": "turn ended when the controller disconnected",
+}
 WAKE_START = "wake_start"
 
 
 def starts_next_group(entry_type: str, data: Mapping[str, object]) -> bool:
     if entry_type == "message":
         message = data.get("message")
-        return isinstance(message, dict) and not (
-            is_passive_harness_message(message)
-            and not is_visible_harness_notice(message)
-        )
+        if type(message) is not dict:
+            return False
+        metadata = message.get("metadata")
+        if (
+            type(metadata) is dict
+            and metadata.get(MESSAGE_ORIGIN_METADATA) == _HARNESS_NUDGE_VALUE
+        ):
+            return metadata.get("zeta.notice_visible") is True
+        return True
     return entry_type == "notification" or (
         entry_type == "warning" and data.get("kind") in ("transcript_recovery", WAKE_START)
     )
 
 
 def belongs_in_history(entry_type: str, data: Mapping[str, object]) -> bool:
-    return starts_next_group(entry_type, data) or entry_type in {
-        "client_delivery", "approval_resolution", "approval_history", "turn_end"
-    }
+    return entry_type in _HISTORY_EXTRA_TYPES or starts_next_group(entry_type, data)
 
 
 def overlay_resident_entries(
     store: ConversationStore, page: IndexedHistoryPage
 ) -> IndexedHistoryPage:
-    def resident_entry(entry: ConversationEntry) -> ConversationEntry:
-        if entry.seq > len(store._resident_rows.rows):
-            return entry
-        resident = store.entry(store._resident_rows.rows[entry.seq - 1])
-        if resident.id != entry.id:
-            return entry
-        accepted = entry.data.get("_accepted_message")
-        if accepted is None:
-            return resident
-        return replace(
-            resident,
-            data={**resident.data, "_accepted_message": accepted},
-        )
-
-    groups = tuple(
-        tuple(resident_entry(entry) for entry in group)
-        for group in page.groups
-    )
-    return replace(page, groups=groups)
+    rows = store._resident_rows.rows
+    row_count = len(rows)
+    get_entry = store.entry
+    groups: list[tuple[ConversationEntry, ...]] = []
+    for group in page.groups:
+        out: list[ConversationEntry] = []
+        for entry in group:
+            seq = entry.seq
+            if seq <= row_count:
+                resident = get_entry(rows[seq - 1])
+                if resident.id == entry.id:
+                    accepted = entry.data.get("_accepted_message")
+                    if accepted is None:
+                        out.append(resident)
+                    else:
+                        out.append(
+                            replace(
+                                resident,
+                                data={**resident.data, "_accepted_message": accepted},
+                            )
+                        )
+                    continue
+            out.append(entry)
+        groups.append(tuple(out))
+    return replace(page, groups=tuple(groups))
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,12 +327,58 @@ def create_schema(connection: sqlite3.Connection) -> None:
     )
 
 
+def _dict_message_text(content: list[object]) -> str | None:
+    parts: list[str] = []
+    for block in content:
+        if type(block) is not dict:
+            return None
+        if block.get("type") == "text":
+            text = block.get("text")
+            if type(text) is not str:
+                return None
+            parts.append(text)
+    return "".join(parts)
+
+
 def searchable_units(
     entry_type: str, data: Mapping[str, object]
 ) -> tuple[str, ...]:
     """Return the visible search text for each unit painted by root replay."""
 
     if entry_type == "message":
+        raw_message = data.get("message")
+        if type(raw_message) is dict:
+            role = raw_message.get("role")
+            content = raw_message.get("content")
+            metadata = raw_message.get("metadata")
+            if type(content) is list and (metadata is None or type(metadata) is dict):
+                is_passive = (
+                    metadata is not None
+                    and metadata.get(MESSAGE_ORIGIN_METADATA) == _HARNESS_NUDGE_VALUE
+                )
+                if is_passive or role == "user":
+                    text = _dict_message_text(content)
+                    if text is not None:
+                        return (text,) if text else ()
+                elif role == "assistant":
+                    text = _dict_message_text(content)
+                    if text is not None:
+                        units = [text] if text else []
+                        if metadata is not None and metadata.get(FAILED_TURN_MARKER):
+                            error = metadata.get(FAILED_TURN_ERROR)
+                            if isinstance(error, Mapping):
+                                units.append(
+                                    " ".join(str(value) for value in error.values())
+                                )
+                            else:
+                                units.append("provider failure")
+                        return tuple(units)
+                elif role == "tool_result":
+                    tool_result = raw_message.get("tool_result")
+                    if type(tool_result) is dict and "content" in tool_result:
+                        return (str(tool_result["content"]),)
+                    if tool_result is None:
+                        return ()
         try:
             message = Message.from_dict(data["message"])
         except (KeyError, TypeError, ValueError):
@@ -350,12 +414,7 @@ def searchable_units(
             ),
         )
     if entry_type == "turn_end":
-        reason = data.get("reason")
-        text = {
-            "user_stop": "turn stopped by the user",
-            "error": "turn ended with an error",
-            "disconnect": "turn ended when the controller disconnected",
-        }.get(reason)
+        text = _TURN_END_TEXT.get(data.get("reason"))
         return (text,) if text is not None else ()
     if entry_type == "warning" and data.get("kind") == "transcript_recovery":
         return (
@@ -514,7 +573,7 @@ def nested_anchors(
                 "ORDER BY 1", (call_id, entry.seq, parent, entry.seq),
             )
             anchors.update(nested_approval_anchors(tuple(
-                ConversationEntry(seq, eid, pid, lane, kind, json.loads(data))
+                ConversationEntry(seq, eid, pid, lane, kind, _json_loads(data))
                 for seq, eid, pid, lane, kind, data in rows
             )))
     return frozenset(anchors)

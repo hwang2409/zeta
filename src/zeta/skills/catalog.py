@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from html import escape
@@ -181,12 +182,14 @@ def skill_roots_signature(
     )
     signature: list[tuple[str, tuple[int, int, int, int] | None]] = []
     for root in roots:
+        root_str = str(root)
         try:
-            entries = sorted(root.iterdir(), key=lambda path: path.name)
+            with os.scandir(root) as scanner:
+                entries = sorted(scanner, key=lambda entry: entry.name)
             root_stat = root.stat()
             signature.append(
                 (
-                    str(root),
+                    root_str,
                     (
                         root_stat.st_mtime_ns,
                         root_stat.st_size,
@@ -196,18 +199,28 @@ def skill_roots_signature(
                 )
             )
         except OSError:
-            signature.append((str(root), None))
+            signature.append((root_str, None))
             continue
         for entry in entries:
-            document = entry / "SKILL.md" if entry.is_dir() else entry
-            if not (entry.is_dir() or entry.suffix.casefold() == ".md"):
-                continue
-            try:
-                stat = document.stat()
-                value = (stat.st_mtime_ns, stat.st_size, stat.st_ino, stat.st_mode)
-            except OSError:
-                value = None
-            signature.append((str(document), value))
+            is_dir = entry.is_dir()
+            if is_dir:
+                doc_path = os.path.join(entry.path, "SKILL.md")
+                try:
+                    stat = os.stat(doc_path)
+                    value = (stat.st_mtime_ns, stat.st_size, stat.st_ino, stat.st_mode)
+                except OSError:
+                    value = None
+                signature.append((doc_path, value))
+            else:
+                name = entry.name
+                if len(name) < 3 or name[-3:].casefold() != ".md":
+                    continue
+                try:
+                    stat = entry.stat()
+                    value = (stat.st_mtime_ns, stat.st_size, stat.st_ino, stat.st_mode)
+                except OSError:
+                    value = None
+                signature.append((entry.path, value))
     return tuple(signature)
 
 

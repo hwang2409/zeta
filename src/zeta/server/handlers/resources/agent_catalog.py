@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import hashlib
-import json
 
 from ....core.store._child_runs import parse_child_run_id
+from ....protocol import _fast_json as fast_json
 from ....read_page import Key, TooLarge, page_result, resume
 from ...resource_protocol import Access, ResourceMethod, require_params, run_owner
 from . import _agent_run_catalog as catalog
@@ -22,7 +22,7 @@ def _public_page(page, start, fits):
         data = {"items": items}
         if cursor is not None:
             data["next_cursor"] = cursor
-        raw = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
+        raw = fast_json.dumps_bytes(data, sort_keys=True)
         return {"revision": hashlib.sha256(raw).hexdigest(), "data": data}
 
     try:

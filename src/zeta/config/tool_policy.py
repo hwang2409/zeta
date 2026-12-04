@@ -6,10 +6,21 @@ import copy
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
+from functools import lru_cache
 from typing import Any, Protocol
 
 MCP_TOOL_SEPARATOR = "__"
 _GLOB_CHARACTERS = frozenset("*?[")
+
+
+def _copy_schema_value(value: Any) -> Any:
+    if type(value) is dict:
+        return {k: _copy_schema_value(v) for k, v in value.items()}
+    if type(value) is list:
+        return [_copy_schema_value(v) for v in value]
+    if type(value) in (str, int, float, bool, type(None)):
+        return value
+    return copy.deepcopy(value)
 
 
 class ResolvedToolCapability(Protocol):
@@ -31,19 +42,20 @@ class ToolSelector:
 
     @property
     def exact(self) -> bool:
-        return not any(character in self.name for character in _GLOB_CHARACTERS)
+        name = self.name
+        return "*" not in name and "?" not in name and "[" not in name
 
     def matches(self, name: str, action: str | None) -> bool:
-        return fnmatchcase(name, self.name) and (
-            self.action is None or self.action == action
-        )
+        if self.action is not None and self.action != action:
+            return False
+        pattern = self.name
+        if "*" not in pattern and "?" not in pattern and "[" not in pattern:
+            return name == pattern
+        return fnmatchcase(name, pattern)
 
 
-def parse_tool_selector(text: str) -> ToolSelector:
-    """Parse ``name`` or ``name(action)`` capability syntax."""
-
-    if type(text) is not str or not text:
-        raise ValueError(f"invalid tool selector {text!r}: expected a nonempty string")
+@lru_cache(maxsize=1024)
+def _parse_tool_selector_cached(text: str) -> ToolSelector:
     name = text
     action: str | None = None
     if "(" in text or ")" in text:
@@ -67,6 +79,14 @@ def parse_tool_selector(text: str) -> ToolSelector:
     return ToolSelector(name, action)
 
 
+def parse_tool_selector(text: str) -> ToolSelector:
+    """Parse ``name`` or ``name(action)`` capability syntax."""
+
+    if type(text) is not str or not text:
+        raise ValueError(f"invalid tool selector {text!r}: expected a nonempty string")
+    return _parse_tool_selector_cached(text)
+
+
 def validate_tool_patterns(
     value: Sequence[str] | None,
     *,
@@ -79,14 +99,18 @@ def validate_tool_patterns(
     if isinstance(value, (str, bytes)):
         raise TypeError(f"{field} must be a list of patterns")
     patterns: list[str] = []
+    seen: set[str] = set()
     for item in value:
-        if type(item) is not str or not item.strip():
+        if type(item) is not str:
             raise ValueError(f"{field} must contain nonempty strings")
         pattern = item.strip()
+        if not pattern:
+            raise ValueError(f"{field} must contain nonempty strings")
         if "," in pattern:
             raise ValueError(f"{field} patterns must not contain commas")
-        normalized = str(parse_tool_selector(pattern))
-        if normalized not in patterns:
+        normalized = str(_parse_tool_selector_cached(pattern))
+        if normalized not in seen:
+            seen.add(normalized)
             patterns.append(normalized)
     return tuple(patterns)
 
@@ -99,8 +123,49 @@ def parse_tool_patterns(value: str | None, *, field: str) -> tuple[str, ...] | N
     return validate_tool_patterns(value.split(","), field=field)
 
 
-def _selectors(patterns: Sequence[str]) -> tuple[ToolSelector, ...]:
-    return tuple(parse_tool_selector(pattern) for pattern in patterns)
+@lru_cache(maxsize=512)
+def _selectors(patterns: tuple[str, ...]) -> tuple[ToolSelector, ...]:
+    return tuple(_parse_tool_selector_cached(pattern) for pattern in patterns)
+
+
+@dataclass(frozen=True, slots=True)
+class _CompiledLayer:
+    exact_any: frozenset[str]
+    exact_action: frozenset[tuple[str, str]]
+    globs: tuple[ToolSelector, ...]
+
+    def matches(self, name: str, action: str | None) -> bool:
+        if name in self.exact_any:
+            return True
+        if action is not None and (name, action) in self.exact_action:
+            return True
+        for selector in self.globs:
+            if (
+                (selector.action is None or selector.action == action)
+                and fnmatchcase(name, selector.name)
+            ):
+                return True
+        return False
+
+
+@lru_cache(maxsize=512)
+def _compiled_layer(patterns: tuple[str, ...]) -> _CompiledLayer:
+    exact_any: list[str] = []
+    exact_action: list[tuple[str, str]] = []
+    globs: list[ToolSelector] = []
+    for selector in _selectors(patterns):
+        if selector.exact:
+            if selector.action is None:
+                exact_any.append(selector.name)
+            else:
+                exact_action.append((selector.name, selector.action))
+        else:
+            globs.append(selector)
+    return _CompiledLayer(
+        exact_any=frozenset(exact_any),
+        exact_action=frozenset(exact_action),
+        globs=tuple(globs),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,13 +206,10 @@ class ToolPolicy:
         return ToolPolicy.create(allow, deny, allow_layers=layers)
 
     def _allows_capability(self, name: str, action: str | None) -> bool:
-        allowed = all(
-            any(selector.matches(name, action) for selector in _selectors(layer))
-            for layer in self.allow_layers
-        )
-        return allowed and not any(
-            selector.matches(name, action) for selector in _selectors(self.deny)
-        )
+        for layer in self.allow_layers:
+            if not _compiled_layer(layer).matches(name, action):
+                return False
+        return not (self.deny and _compiled_layer(self.deny).matches(name, action))
 
     def allows(self, name: str) -> bool:
         """Compatibility spelling for a tool with no action metadata."""
@@ -185,7 +247,7 @@ class ToolPolicy:
                     ):
                         action_values = enum
         if action_values is None:
-            return copy.deepcopy(schema) if self.allows_tool(name) else None
+            return _copy_schema_value(schema) if self.allows_tool(name) else None
         allowed = [
             action
             for action in action_values
@@ -193,7 +255,7 @@ class ToolPolicy:
         ]
         if not allowed:
             return None
-        filtered = copy.deepcopy(schema)
+        filtered = _copy_schema_value(schema)
         filtered["parameters"]["properties"]["action"]["enum"] = allowed
         return filtered
 

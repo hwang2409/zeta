@@ -37,7 +37,8 @@ from .payload_common import (
 
 ANTHROPIC_MAX_BASE64_CHARACTERS = ANTHROPIC_IMAGE_POLICY.max_wire_size
 ANTHROPIC_MAX_IMAGE_DIMENSION = ANTHROPIC_IMAGE_POLICY.max_dimension
-_CACHEABLE_BLOCK_TYPES = {"text", "tool_use", "tool_result", "image"}
+_CACHEABLE_BLOCK_TYPES = frozenset({"text", "tool_use", "tool_result", "image"})
+_TOOL_SCHEMA_SKIP_KEYS = frozenset({"name", "description", "cache_control"})
 
 
 def _image_block_from_content(content: ImageContent) -> ToolImageBlock:
@@ -56,24 +57,27 @@ def _image_block_from_content(content: ImageContent) -> ToolImageBlock:
 def _image_wire_block(
     image: ToolImageBlock,
 ) -> tuple[dict[str, Any] | None, str | None]:
+    mime_type = image["mimeType"]
+    if mime_type not in SUPPORTED_IMAGE_MEDIA_TYPES:
+        return None, f"unsupported media type {mime_type}"
     data = decoded_image_bytes(image)
-    dimensions = image_dimensions(image, data)
-    if image["mimeType"] not in SUPPORTED_IMAGE_MEDIA_TYPES:
-        return None, f"unsupported media type {image['mimeType']}"
     if data is None:
         return None, "invalid base64 payload"
+    raw_data = image["data"]
     if (
         ANTHROPIC_MAX_BASE64_CHARACTERS is not None
-        and len(image["data"]) > ANTHROPIC_MAX_BASE64_CHARACTERS
+        and len(raw_data) > ANTHROPIC_MAX_BASE64_CHARACTERS
     ):
         return None, (
-            f"encoded image is {len(image['data'])} characters; limit is "
+            f"encoded image is {len(raw_data)} characters; limit is "
             f"{ANTHROPIC_MAX_BASE64_CHARACTERS} characters"
         )
-    if not image_signature_matches(image["mimeType"], data):
+    if not image_signature_matches(mime_type, data):
         return None, "invalid image data"
-    if dimensions is not None and any(
-        dimension > ANTHROPIC_MAX_IMAGE_DIMENSION for dimension in dimensions
+    dimensions = image_dimensions(image, data)
+    if dimensions is not None and (
+        dimensions[0] > ANTHROPIC_MAX_IMAGE_DIMENSION
+        or dimensions[1] > ANTHROPIC_MAX_IMAGE_DIMENSION
     ):
         return None, (
             f"image dimensions are {dimensions[0]}x{dimensions[1]}; "
@@ -85,8 +89,8 @@ def _image_wire_block(
             "type": "image",
             "source": {
                 "type": "base64",
-                "media_type": image["mimeType"],
-                "data": image["data"],
+                "media_type": mime_type,
+                "data": raw_data,
             },
         },
         None,
@@ -95,16 +99,54 @@ def _image_wire_block(
 
 def _wire_content(blocks: Sequence[ContentBlock]) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
+    append = result.append
     for block in blocks:
-        if isinstance(block, TextContent):
-            result.append({"type": "text", "text": block.text})
+        block_type = type(block)
+        if block_type is TextContent:
+            append({"type": "text", "text": block.text})
+        elif block_type is ToolUseContent:
+            tool_call = block.tool_call
+            append(
+                {
+                    "type": "tool_use",
+                    "id": tool_call.id,
+                    "name": tool_call.name,
+                    "input": tool_call.arguments,
+                }
+            )
+        elif block_type is ThinkingContent:
+            if not block.signature:
+                continue
+            append(
+                {
+                    "type": "thinking",
+                    "thinking": block.text,
+                    "signature": block.signature,
+                }
+            )
+        elif block_type is ImageContent:
+            image = _image_block_from_content(block)
+            wire, reason = _image_wire_block(image)
+            if wire is not None:
+                append(wire)
+            else:
+                append(
+                    {
+                        "type": "text",
+                        "text": image_description(image, detailed=True, reason=reason),
+                    }
+                )
+        elif block_type is RedactedThinkingContent:
+            append({"type": "redacted_thinking", "data": block.data})
+        elif isinstance(block, TextContent):
+            append({"type": "text", "text": block.text})
         elif isinstance(block, ImageContent):
             image = _image_block_from_content(block)
             wire, reason = _image_wire_block(image)
             if wire is not None:
-                result.append(wire)
+                append(wire)
             else:
-                result.append(
+                append(
                     {
                         "type": "text",
                         "text": image_description(image, detailed=True, reason=reason),
@@ -113,7 +155,7 @@ def _wire_content(blocks: Sequence[ContentBlock]) -> list[dict[str, Any]]:
         elif isinstance(block, ThinkingContent):
             if not block.signature:
                 continue
-            result.append(
+            append(
                 {
                     "type": "thinking",
                     "thinking": block.text,
@@ -121,14 +163,15 @@ def _wire_content(blocks: Sequence[ContentBlock]) -> list[dict[str, Any]]:
                 }
             )
         elif isinstance(block, RedactedThinkingContent):
-            result.append({"type": "redacted_thinking", "data": block.data})
+            append({"type": "redacted_thinking", "data": block.data})
         elif isinstance(block, ToolUseContent):
-            result.append(
+            tool_call = block.tool_call
+            append(
                 {
                     "type": "tool_use",
-                    "id": block.tool_call.id,
-                    "name": block.tool_call.name,
-                    "input": block.tool_call.arguments,
+                    "id": tool_call.id,
+                    "name": tool_call.name,
+                    "input": tool_call.arguments,
                 }
             )
         else:
@@ -144,9 +187,6 @@ def _wire_tool_result_content(result: ToolResult) -> str | list[dict[str, Any]]:
     has_native_image = False
     wire_blocks: list[dict[str, Any]] = []
     for block in result.content_blocks:
-        if block["type"] == "text":
-            wire_blocks.append({"type": "text", "text": flatten_tool_content([block])})
-            continue
         if block["type"] != "image":
             wire_blocks.append(
                 {"type": "text", "text": flatten_tool_content([block])}
@@ -186,8 +226,10 @@ def build_messages_payload(
     wire_messages: list[dict[str, Any]] = []
     system_at_head = True
     previous_message_was_nudge = False
+    last_assistant = -1
     for message in messages:
-        if message.role is MessageRole.SYSTEM:
+        msg_role = message.role
+        if msg_role is MessageRole.SYSTEM:
             content = _wire_content(message.content)
             if system_at_head and not is_harness_notification(message):
                 if content and any(
@@ -213,33 +255,37 @@ def build_messages_payload(
             )
             continue
         system_at_head = False
-        if message.role is MessageRole.TOOL_RESULT:
-            if message.tool_result is None:
+        if msg_role is MessageRole.TOOL_RESULT:
+            tool_result = message.tool_result
+            if tool_result is None:
                 raise ValueError("tool result message is missing its result")
             content = [
                 {
                     "type": "tool_result",
-                    "tool_use_id": message.tool_result.tool_call_id,
-                    "content": _wire_tool_result_content(message.tool_result),
-                    "is_error": message.tool_result.is_error,
+                    "tool_use_id": tool_result.tool_call_id,
+                    "content": _wire_tool_result_content(tool_result),
+                    "is_error": tool_result.is_error,
                 }
             ]
             wire_messages.append({"role": "user", "content": content})
             previous_message_was_nudge = False
             continue
-        role = "assistant" if message.role is MessageRole.ASSISTANT else "user"
+        is_assistant = msg_role is MessageRole.ASSISTANT
+        role = "assistant" if is_assistant else "user"
         blocks = (
             images_before_prompt(message)
-            if message.role is MessageRole.USER
+            if msg_role is MessageRole.USER
             else message.content
         )
         content = _wire_content(blocks)
-        message_was_appended = bool(content or role != "assistant")
+        message_was_appended = bool(content or not is_assistant)
         if message_was_appended:
+            if is_assistant:
+                last_assistant = len(wire_messages)
             wire_messages.append({"role": role, "content": content})
         previous_message_was_nudge = (
             message_was_appended
-            and role == "user"
+            and not is_assistant
             and message.metadata.get("zeta_event") == "empty_turn_nudge"
         )
 
@@ -261,20 +307,12 @@ def build_messages_payload(
         payload["tools"] = tools
     # Keep the previous request's last user block in reach even when a tool
     # batch adds more than Anthropic's 20-block cache lookback limit.
-    last_assistant = next(
-        (
-            index
-            for index in range(len(wire_messages) - 1, -1, -1)
-            if wire_messages[index]["role"] == "assistant"
-        ),
-        -1,
-    )
     latest: dict[str, Any] | None = None
     previous: dict[str, Any] | None = None
     for index in range(len(wire_messages) - 1, -1, -1):
         message = wire_messages[index]
         content = message["content"]
-        if not isinstance(content, list):
+        if type(content) is not list:
             continue
         for block in reversed(content):
             if _is_cacheable_block(block):
@@ -313,12 +351,15 @@ def _wire_tool_schema(schema: ToolSchema) -> dict[str, Any]:
     name = schema.get("name")
     if type(name) is not str or not name:
         raise ValueError("tool schema name must be a nonempty string")
-    input_schema = schema.get("input_schema", schema.get("parameters"))
-    if not isinstance(input_schema, Mapping):
+    if "input_schema" in schema:
+        input_schema = schema["input_schema"]
+    else:
+        input_schema = schema.get("parameters")
+    if type(input_schema) is not dict and not isinstance(input_schema, Mapping):
         input_schema = {
             key: value
             for key, value in schema.items()
-            if key not in {"name", "description", "cache_control"}
+            if key not in _TOOL_SCHEMA_SKIP_KEYS
         }
     result: dict[str, Any] = {"name": name, "input_schema": dict(input_schema)}
     description = schema.get("description")

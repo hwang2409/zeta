@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
-import json
 import os
 import secrets
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
+
+from zeta.protocol import _fast_json
 
 from .attention_records import (
     AttentionRecord,
@@ -642,7 +644,7 @@ class AttentionReplies:
     @staticmethod
     def _message_id(pairs: list[tuple[str, str]]) -> str:
         return hashlib.sha256(
-            json.dumps(sorted(pairs), separators=(",", ":")).encode()
+            _fast_json.dumps_bytes(sorted(pairs))
         ).hexdigest()[:32]
 
     @staticmethod
@@ -661,6 +663,4 @@ def _reply_section(record: AttentionRecord, reply: str) -> str:
 
 
 def _now() -> str:
-    from datetime import UTC, datetime
-
     return datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")

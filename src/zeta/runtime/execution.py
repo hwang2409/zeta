@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import weakref
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from functools import partial
@@ -124,6 +125,90 @@ async def _yield_for_abort(
 
 ToolHandler = Callable[..., ToolHandlerResult | Awaitable[ToolHandlerResult]]
 
+_SENTINEL = object()
+
+
+@dataclass(frozen=True, slots=True)
+class _HandlerCallSpec:
+    accepts_execution_context: bool
+    with_stream_mode: int
+    without_stream_mode: int
+
+
+_HANDLER_SPEC_CACHE: weakref.WeakKeyDictionary[
+    object, dict[tuple[int, frozenset[str]], _HandlerCallSpec]
+] = weakref.WeakKeyDictionary()
+
+
+def _unwrap_handler(handler: ToolHandler) -> tuple[object, int, frozenset[str]]:
+    pos_count = 0
+    kw_names: set[str] = set()
+    current: object = handler
+    while isinstance(current, partial):
+        pos_count += len(current.args)
+        if current.keywords:
+            kw_names.update(current.keywords)
+        current = current.func
+    return current, pos_count, frozenset(kw_names)
+
+
+def _compute_handler_spec(handler: ToolHandler) -> _HandlerCallSpec:
+    try:
+        signature = inspect.signature(handler)
+    except (TypeError, ValueError):
+        return _HandlerCallSpec(False, -1, -1)
+
+    accepts_ctx = "execution_context" in signature.parameters
+
+    without_mode = 2
+    try:
+        signature.bind(_SENTINEL, _SENTINEL)
+        without_mode = 0
+    except TypeError:
+        try:
+            signature.bind(_SENTINEL, abort_signal=_SENTINEL)
+            without_mode = 1
+        except TypeError:
+            without_mode = 2
+
+    with_mode = 3
+    try:
+        signature.bind(_SENTINEL, _SENTINEL, _SENTINEL)
+        with_mode = 0
+    except TypeError:
+        try:
+            signature.bind(_SENTINEL, abort_signal=_SENTINEL, stream_publisher=_SENTINEL)
+            with_mode = 1
+        except TypeError:
+            try:
+                signature.bind(_SENTINEL, _SENTINEL, stream_publisher=_SENTINEL)
+                with_mode = 2
+            except TypeError:
+                with_mode = 3
+
+    return _HandlerCallSpec(accepts_ctx, with_mode, without_mode)
+
+
+def _get_handler_spec(handler: ToolHandler) -> _HandlerCallSpec:
+    base, pos_count, kw_names = _unwrap_handler(handler)
+    key = (pos_count, kw_names)
+    try:
+        per_base = _HANDLER_SPEC_CACHE.get(base)
+        if per_base is not None:
+            spec = per_base.get(key)
+            if spec is not None:
+                return spec
+    except TypeError:
+        return _compute_handler_spec(handler)
+
+    spec = _compute_handler_spec(handler)
+    try:
+        per_base = _HANDLER_SPEC_CACHE.setdefault(base, {})
+        per_base[key] = spec
+    except TypeError:
+        pass
+    return spec
+
 
 async def invoke_handler(
     handler: ToolHandler,
@@ -131,85 +216,40 @@ async def invoke_handler(
     abort_signal: AbortSignal,
     stream_publisher: ToolStreamPublisher | None = None,
 ) -> ToolHandlerResult:
-    try:
-        signature = inspect.signature(handler)
-    except (TypeError, ValueError):
+    spec = _get_handler_spec(handler)
+    if spec.without_stream_mode == -1:
         result = handler(arguments, abort_signal)
-    else:
-        if stream_publisher is not None:
-            result = _invoke_with_stream(
-                handler, signature, arguments, abort_signal, stream_publisher
-            )
-        else:
-            result = _invoke_without_stream(handler, signature, arguments, abort_signal)
-    if inspect.isawaitable(result):
-        result = await result
-    return result
-
-
-def _invoke_with_stream(
-    handler: ToolHandler,
-    signature: inspect.Signature,
-    arguments: dict[str, Any],
-    abort_signal: AbortSignal,
-    stream_publisher: ToolStreamPublisher,
-) -> ToolHandlerResult | Awaitable[ToolHandlerResult]:
-    try:
-        signature.bind(arguments, abort_signal, stream_publisher)
-    except TypeError:
-        try:
-            signature.bind(
+    elif stream_publisher is not None and spec.with_stream_mode != 3:
+        if spec.with_stream_mode == 0:
+            result = handler(arguments, abort_signal, stream_publisher)
+        elif spec.with_stream_mode == 1:
+            result = handler(
                 arguments,
                 abort_signal=abort_signal,
                 stream_publisher=stream_publisher,
             )
-        except TypeError:
-            try:
-                signature.bind(
-                    arguments, abort_signal, stream_publisher=stream_publisher
-                )
-            except TypeError:
-                return _invoke_without_stream(
-                    handler, signature, arguments, abort_signal
-                )
-            return handler(
+        else:
+            result = handler(
                 arguments,
                 abort_signal,
                 stream_publisher=stream_publisher,
             )
-        return handler(
-            arguments,
-            abort_signal=abort_signal,
-            stream_publisher=stream_publisher,
-        )
-    return handler(arguments, abort_signal, stream_publisher)
-
-
-def _invoke_without_stream(
-    handler: ToolHandler,
-    signature: inspect.Signature,
-    arguments: dict[str, Any],
-    abort_signal: AbortSignal,
-) -> ToolHandlerResult | Awaitable[ToolHandlerResult]:
-    try:
-        signature.bind(arguments, abort_signal)
-    except TypeError:
-        try:
-            signature.bind(arguments, abort_signal=abort_signal)
-        except TypeError:
-            signature.bind(arguments)
-            return handler(arguments)
-        return handler(arguments, abort_signal=abort_signal)
-    return handler(arguments, abort_signal)
+    elif spec.without_stream_mode == 0:
+        result = handler(arguments, abort_signal)
+    elif spec.without_stream_mode == 1:
+        result = handler(arguments, abort_signal=abort_signal)
+    else:
+        result = handler(arguments)
+    if inspect.isawaitable(result):
+        result = await result
+    return result
 
 
 def bind_execution_context(
     handler: ToolHandler,
     context: ToolExecutionContext,
 ) -> ToolHandler:
-    try:
-        inspect.signature(handler).parameters["execution_context"]
-    except (KeyError, TypeError, ValueError):
+    if not _get_handler_spec(handler).accepts_execution_context:
         return handler
     return partial(handler, execution_context=context)
 

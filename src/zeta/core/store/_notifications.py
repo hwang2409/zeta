@@ -31,6 +31,10 @@ if TYPE_CHECKING:
     from ._store import ConversationStore
 
 
+_AGENT_NOTIFICATION_STATUSES = frozenset({"completed", "error", "canceled"})
+_CLOSE_QUESTION_REASONS = frozenset({"finished", "canceled"})
+
+
 class NotificationStateMixin:
     """Keep human presentation separate from parent-agent consumption."""
 
@@ -77,7 +81,7 @@ class NotificationStateMixin:
             not child_instance_id
             or not child_session_path
             or not description
-            or status not in {"completed", "error", "canceled"}
+            or status not in _AGENT_NOTIFICATION_STATUSES
             or not text
             or type(text) is not str
             or len(text) > MAX_AGENT_NOTIFICATION_TEXT
@@ -135,22 +139,20 @@ class NotificationStateMixin:
         background_metadata: tuple[str, str] = ("run_background", "natural_exit"),
     ) -> ConversationEntry:
         """Persist a bounded notification for a model-owned process exit."""
-        if not task_id or not command or type(exit_code) not in {int, type(None)}:
+        if not task_id or not command or (
+            exit_code is not None and type(exit_code) is not int
+        ):
             raise ValueError("invalid task notification")
         with self._append_lock():
             # Confirm id-set hits against the branch, preserving old scan behavior.
             if task_id in self._task_notification_ids:
-                existing = next(
-                    (
-                        entry
-                        for entry in self.agent_notifications(pending_only=False)
-                        if entry.data.get("kind") == TASK_EXITED_NOTIFICATION_KIND
-                        and entry.data.get("task_id") == task_id
-                    ),
-                    None,
-                )
-                if existing is not None:
-                    return existing
+                for ref in self.branch_refs():
+                    if (
+                        ref.type == "notification"
+                        and isinstance(ref.facts, tuple)
+                        and ref.facts[:2] == (TASK_EXITED_NOTIFICATION_KIND, task_id)
+                    ):
+                        return self._snapshot_entry(self.entry(ref))
             if len(output_tail) > 2_048:
                 raise ValueError("task notification output is too long")
             data: dict[str, Any] = {
@@ -264,7 +266,7 @@ class NotificationStateMixin:
     ) -> int:
         """Close pending questions and append one terminal notice for each."""
 
-        if not child_instance_id or reason not in {"finished", "canceled"}:
+        if not child_instance_id or reason not in _CLOSE_QUESTION_REASONS:
             raise ValueError("invalid child question closure")
         with self._append_lock():
             questions = [
@@ -535,9 +537,13 @@ class NotificationStateMixin:
     ) -> None:
         """Persist presentation markers in one append batch without acknowledging."""
 
-        ordered_ids = list(dict.fromkeys(notification_ids))
-        if not ordered_ids:
+        if not notification_ids:
             return
+        ordered_ids = (
+            notification_ids
+            if len(notification_ids) == 1
+            else list(dict.fromkeys(notification_ids))
+        )
         with self._append_lock():
             fold = self._delivery_fold
             unknown = next(
@@ -575,9 +581,13 @@ class NotificationStateMixin:
     ) -> None:
         """Durably consume one claimed notification batch atomically."""
 
-        ordered_ids = list(dict.fromkeys(notification_ids))
-        if not ordered_ids:
+        if not notification_ids:
             return
+        ordered_ids = (
+            notification_ids
+            if len(notification_ids) == 1
+            else list(dict.fromkeys(notification_ids))
+        )
         with self._append_lock():
             fold = self._delivery_fold
             unknown = next(

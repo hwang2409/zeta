@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import dataclasses
-import json
 import logging
 import os
 from pathlib import Path
@@ -18,12 +17,13 @@ from zeta.memory.entry_views import (
     render_all_kinds,
 )
 from zeta.project_errors import ProjectRegistryError
+from zeta.protocol._fast_json import dumps_bytes as _fast_json_dumps_bytes
 
 _LOG = logging.getLogger(__name__)
 
 
 def _json_size(value: object) -> int:
-    return len(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode())
+    return len(_fast_json_dumps_bytes(value))
 
 
 class EntryMemoryViewMixin:

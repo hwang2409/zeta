@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import AsyncIterable, AsyncIterator
 from contextlib import aclosing
 from dataclasses import dataclass
@@ -25,21 +26,23 @@ class ServeEvent:
 class ForegroundEventSubscription:
     """A bounded, async view of events admitted by a publisher."""
 
+    __slots__ = ("_closed", "_events", "_max_pending", "_waiter")
+
     def __init__(self, max_pending: int) -> None:
         if max_pending < 1:
             raise ValueError("max_pending must be positive")
-        self._events: asyncio.Queue[StreamEvent] = asyncio.Queue(max_pending)
+        self._max_pending = max_pending
+        self._events: deque[StreamEvent] = deque()
         self._closed = False
         self._waiter: asyncio.Future[None] | None = None
 
     def _admit(self, event: StreamEvent) -> bool:
-        if self._closed:
+        if self._closed or len(self._events) >= self._max_pending:
             return False
-        try:
-            self._events.put_nowait(event)
-        except asyncio.QueueFull:
-            return False
-        self._wake()
+        self._events.append(event)
+        waiter = self._waiter
+        if waiter is not None and not waiter.done():
+            waiter.set_result(None)
         return True
 
     def _wake(self) -> None:
@@ -57,24 +60,26 @@ class ForegroundEventSubscription:
         return self
 
     async def __anext__(self) -> StreamEvent:
+        events = self._events
         while True:
+            if events:
+                return events.popleft()
+            if self._closed:
+                raise StopAsyncIteration
+            loop = asyncio.get_running_loop()
+            waiter = loop.create_future()
+            self._waiter = waiter
             try:
-                return self._events.get_nowait()
-            except asyncio.QueueEmpty:
-                if self._closed:
-                    raise StopAsyncIteration
-                loop = asyncio.get_running_loop()
-                waiter = loop.create_future()
-                self._waiter = waiter
-                try:
-                    await waiter
-                finally:
-                    if self._waiter is waiter:
-                        self._waiter = None
+                await waiter
+            finally:
+                if self._waiter is waiter:
+                    self._waiter = None
 
 
 class ForegroundEventPublisher:
     """Fan out foreground events without making their producer wait."""
+
+    __slots__ = ("_closed", "_max_pending", "_subscriptions")
 
     def __init__(self, *, max_pending: int = 256) -> None:
         if max_pending < 1:
@@ -104,11 +109,13 @@ class ForegroundEventPublisher:
 
     async def events(self, source: AsyncIterable[StreamEvent]) -> AsyncIterator[StreamEvent]:
         iterator = aiter(source)
+        subscriptions = self._subscriptions
         try:
             async for event in iterator:
-                for subscription in tuple(self._subscriptions):
-                    if not subscription._admit(event):
-                        self.unsubscribe(subscription)
+                if subscriptions:
+                    for subscription in tuple(subscriptions):
+                        if not subscription._admit(event):
+                            self.unsubscribe(subscription)
                 yield event
         finally:
             close = getattr(iterator, "aclose", None)

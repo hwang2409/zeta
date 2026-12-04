@@ -8,7 +8,6 @@ import errno
 import fcntl
 import hashlib
 import io
-import json
 import os
 import resource
 import secrets
@@ -20,6 +19,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote_plus
+
+from .protocol import _fast_json
 
 DEFAULT_STREAM_STALL_SECONDS = 90.0
 
@@ -165,22 +166,10 @@ _TOKEN_CHARS = frozenset(
 
 
 def _is_sensitive_name(name: str) -> bool:
-    decoded = unquote_plus(name).strip().strip("\"'")
-    normalized: list[str] = []
-    for index, character in enumerate(decoded):
-        if not character.isalnum():
-            continue
-        if character.isupper() and index:
-            previous = decoded[index - 1]
-            following = decoded[index + 1] if index + 1 < len(decoded) else ""
-            if (
-                previous.islower()
-                or previous.isdigit()
-                or (previous.isupper() and following.islower())
-            ):
-                normalized.append("_")
-        normalized.append(character.lower())
-    return "".join(normalized).replace("_", "") in _SENSITIVE_ERROR_NAMES
+    decoded = (unquote_plus(name) if ("%" in name or "+" in name) else name).strip().strip("\"'")
+    if decoded.isalnum():
+        return decoded.lower() in _SENSITIVE_ERROR_NAMES
+    return "".join(c for c in decoded if c.isalnum()).lower() in _SENSITIVE_ERROR_NAMES
 
 
 def _line_parts(line: str) -> tuple[str, str]:
@@ -495,9 +484,9 @@ def error_body_excerpt(body: bytes, *, limit: int = 300) -> str:
     """Return a short, whitespace-collapsed provider error without secrets."""
 
     try:
-        value = _redact_error_value(json.loads(body))
-        text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+        value = _redact_error_value(_fast_json.loads(body))
+        text = _fast_json.dumps_str(value)
+    except (UnicodeDecodeError, TypeError, ValueError):
         text = body[: max(limit * 4, 4096)].decode("utf-8", errors="replace")
         if text.lstrip("\ufeff \t\r\n").startswith("<"):
             text = f"HTML error page ({len(body)} bytes)"
@@ -514,9 +503,9 @@ def _jwt_payload(token: str | None) -> Mapping[str, Any]:
         if len(parts) != 3:
             return {}
         encoded = parts[1] + "=" * (-len(parts[1]) % 4)
-        payload = json.loads(base64.urlsafe_b64decode(encoded).decode("utf-8"))
+        payload = _fast_json.loads(base64.urlsafe_b64decode(encoded))
         return payload if isinstance(payload, Mapping) else {}
-    except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+    except (binascii.Error, UnicodeDecodeError, ValueError):
         return {}
 
 

@@ -56,6 +56,7 @@ from .project_schema import (
     validate_project_root,
     validate_project_text,
 )
+from .protocol import _fast_json
 from .storage_format import (
     WriterLease,
     mapping_mutations,
@@ -73,6 +74,9 @@ MAX_CREATE_RETRIES = 32
 _PROJECT_ID = project_schema.PROJECT_ID_PATTERN
 _SESSION_ID = re.compile(r"[0-9a-f]{32}\Z")
 _CHILD_SESSION_ID = re.compile(r"([0-9a-f]{32})(?::[1-9][0-9]*)+\Z")
+_INVALID_TEXT_RE = re.compile(r"[\x00-\x1f\ud800-\udfff]")
+_INVALID_TEXT_ALLOW_SURROGATES_RE = re.compile(r"[\x00-\x1f]")
+_LIBC_RENAME: tuple[str, Callable[..., int]] | None = None
 
 
 def _is_represented_child_record(
@@ -144,10 +148,10 @@ def _validate_text(
         raise ProjectRegistryError(
             f"{field} must be a non-empty string of at most {maximum} characters"
         )
-    if "\x00" in value or any(
-        ord(char) < 32 or (not allow_surrogates and 0xD800 <= ord(char) <= 0xDFFF)
-        for char in value
-    ):
+    pattern = (
+        _INVALID_TEXT_ALLOW_SURROGATES_RE if allow_surrogates else _INVALID_TEXT_RE
+    )
+    if pattern.search(value) is not None:
         raise ProjectRegistryError(f"{field} contains an invalid character")
     return value
 
@@ -186,42 +190,48 @@ def _new_id(prefix: str) -> str:
     return prefix + secrets.token_hex(ID_HEX_LENGTH // 2)
 
 
-def _rename_without_replacement(root_fd: int, staging: str, final: str) -> None:
-    """Atomically rename a directory only if its destination is absent."""
+def _get_libc_rename() -> tuple[str, Callable[..., int]] | None:
+    global _LIBC_RENAME
+    if _LIBC_RENAME is not None:
+        return _LIBC_RENAME
     libc = ctypes.CDLL(None, use_errno=True)
     if hasattr(libc, "renameatx_np"):
-        renameatx_np = libc.renameatx_np
-        renameatx_np.argtypes = [
+        fn = libc.renameatx_np
+        fn.argtypes = [
             ctypes.c_int,
             ctypes.c_char_p,
             ctypes.c_int,
             ctypes.c_char_p,
             ctypes.c_uint,
         ]
-        renameatx_np.restype = ctypes.c_int
-        result = renameatx_np(
-            root_fd,
-            os.fsencode(staging),
-            root_fd,
-            os.fsencode(final),
-            0x00000004,  # RENAME_EXCL on Darwin
-        )
+        fn.restype = ctypes.c_int
+        _LIBC_RENAME = ("darwin", fn)
     elif hasattr(libc, "renameat2"):
-        renameat2 = libc.renameat2
-        renameat2.argtypes = [
+        fn = libc.renameat2
+        fn.argtypes = [
             ctypes.c_int,
             ctypes.c_char_p,
             ctypes.c_int,
             ctypes.c_char_p,
             ctypes.c_uint,
         ]
-        renameat2.restype = ctypes.c_int
-        result = renameat2(
+        fn.restype = ctypes.c_int
+        _LIBC_RENAME = ("linux", fn)
+    return _LIBC_RENAME
+
+
+def _rename_without_replacement(root_fd: int, staging: str, final: str) -> None:
+    """Atomically rename a directory only if its destination is absent."""
+    libc_rename = _get_libc_rename()
+    if libc_rename is not None:
+        kind, fn = libc_rename
+        flags = 0x00000004 if kind == "darwin" else 0x1
+        result = fn(
             root_fd,
             os.fsencode(staging),
             root_fd,
             os.fsencode(final),
-            0x1,  # RENAME_NOREPLACE on Linux
+            flags,
         )
     else:
         try:
@@ -436,7 +446,7 @@ class ProjectRegistry(
         name: str,
         value: dict[str, object],
     ) -> None:
-        encoded = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+        encoded = _fast_json.dumps_bytes(value, sort_keys=True)
         if len(encoded) + 1 > MAX_RECORD_SIZE:
             raise ProjectRegistryError(f"project record {name} is too large")
         lease.publish_json(
@@ -902,16 +912,18 @@ class ProjectRegistry(
                     break
                 total += len(data)
                 pending.extend(data)
+                offset = 0
                 while True:
-                    try:
-                        position = pending.index(10)
-                    except ValueError:
+                    position = pending.find(10, offset)
+                    if position == -1:
+                        if offset:
+                            del pending[:offset]
                         if len(pending) > MAX_SESSION_REFERENCE_SIZE:
                             raise ProjectRegistryError(
                                 "project session reference is too large"
                             )
                         break
-                    if position > MAX_SESSION_REFERENCE_SIZE:
+                    if position - offset > MAX_SESSION_REFERENCE_SIZE:
                         raise ProjectRegistryError(
                             "project session reference is too large"
                         )
@@ -920,8 +932,8 @@ class ProjectRegistry(
                         raise ProjectRegistryError(
                             "project session references exceed the limit"
                         )
-                    yield bytes(pending[:position])
-                    del pending[: position + 1]
+                    yield bytes(pending[offset:position])
+                    offset = position + 1
             if total > maximum:
                 raise ProjectRegistryError(
                     "project session references exceed the limit"
@@ -938,8 +950,8 @@ class ProjectRegistry(
         if len(line) > MAX_SESSION_REFERENCE_SIZE:
             raise ProjectRegistryError("project session reference is too large")
         try:
-            return cls._decode_session_link(json.loads(line.decode("utf-8")))
-        except (json.JSONDecodeError, UnicodeDecodeError, TypeError) as exc:
+            return cls._decode_session_link(_fast_json.loads(line))
+        except (json.JSONDecodeError, UnicodeDecodeError, TypeError, ValueError) as exc:
             raise ProjectRegistryError("malformed project session reference") from exc
 
     @classmethod
@@ -1233,16 +1245,13 @@ class ProjectRegistry(
             )
             if not changed:
                 return
-            payload = b"".join(
-                (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
-                for record in retained
-            )
-            if any(
-                len((json.dumps(record, sort_keys=True) + "\n").encode("utf-8"))
-                > MAX_SESSION_REFERENCE_SIZE
-                for record in retained
-            ):
-                raise ProjectRegistryError("project session reference is too large")
+            encoded_records: list[bytes] = []
+            for record in retained:
+                encoded = (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
+                if len(encoded) > MAX_SESSION_REFERENCE_SIZE:
+                    raise ProjectRegistryError("project session reference is too large")
+                encoded_records.append(encoded)
+            payload = b"".join(encoded_records)
             def publish() -> None:
                 if compacted and existing:
                     self._backup_session_records(directory_fd, existing)

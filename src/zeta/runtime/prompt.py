@@ -41,12 +41,16 @@ def child_profile_contribution(body: str) -> str:
     return f"\n\n{body}" if body else ""
 
 
+def _sha256_hex(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
 def owned_span(text: str, offset: int = 0, length: int | None = None) -> OwnedSpan:
     """Describe one exact slice of text."""
 
     span_length = len(text) - offset if length is None else length
     value = text[offset : offset + span_length]
-    return OwnedSpan(offset, span_length, hashlib.sha256(value.encode()).hexdigest())
+    return OwnedSpan(offset, span_length, _sha256_hex(value))
 
 
 def _span(value: Mapping[str, int | str]) -> OwnedSpan:
@@ -62,10 +66,12 @@ def _serialized(span: OwnedSpan) -> dict[str, int | str]:
 
 
 def _validate_span(text: str, key: str, span: OwnedSpan) -> None:
-    if span.offset < 0 or span.length < 0 or span.offset + span.length > len(text):
+    offset = span.offset
+    length = span.length
+    end = offset + length
+    if offset < 0 or length < 0 or end > len(text):
         raise ValueError(f"owned prompt span {key!r} is out of bounds")
-    actual = owned_span(text, span.offset, span.length).digest
-    if actual != span.digest:
+    if _sha256_hex(text[offset:end]) != span.digest:
         raise ValueError(f"owned prompt span {key!r} digest does not match")
 
 
@@ -78,14 +84,23 @@ def _strictly_contains(outer: OwnedSpan, inner: OwnedSpan) -> bool:
 
 
 def _validate_relationships(spans: Mapping[str, OwnedSpan]) -> None:
-    items = list(spans.items())
-    for index, (left_key, left) in enumerate(items):
-        for right_key, right in items[index + 1 :]:
-            if _strictly_contains(left, right) or _strictly_contains(right, left):
+    if len(spans) < 2:
+        return
+    bounds = [
+        (key, span.offset, span.offset + span.length)
+        for key, span in spans.items()
+    ]
+    count = len(bounds)
+    for index in range(count - 1):
+        left_key, left_start, left_end = bounds[index]
+        for other in range(index + 1, count):
+            right_key, right_start, right_end = bounds[other]
+            if left_end <= right_start or right_end <= left_start:
                 continue
-            left_end = left.offset + left.length
-            right_end = right.offset + right.length
-            if left_end <= right.offset or right_end <= left.offset:
+            if (left_start != right_start or left_end != right_end) and (
+                (left_start <= right_start and right_end <= left_end)
+                or (right_start <= left_start and left_end <= right_end)
+            ):
                 continue
             raise ValueError(
                 f"owned prompt spans {left_key!r} and {right_key!r} partially overlap"
@@ -95,9 +110,18 @@ def _validate_relationships(spans: Mapping[str, OwnedSpan]) -> None:
 def _prompt_text(prompt: str | Message) -> str:
     if isinstance(prompt, str):
         return prompt
-    if any(not isinstance(block, TextContent) for block in prompt.content):
+    content = prompt.content
+    if len(content) == 1:
+        block = content[0]
+        if type(block) is TextContent or isinstance(block, TextContent):
+            return block.text
         raise ValueError("owned runtime prompts must contain only text")
-    return "".join(block.text for block in prompt.content)
+    parts: list[str] = []
+    for block in content:
+        if type(block) is not TextContent and not isinstance(block, TextContent):
+            raise ValueError("owned runtime prompts must contain only text")
+        parts.append(block.text)
+    return "".join(parts)
 
 
 def _with_prompt_text(prompt: str | Message, text: str) -> str | Message:
@@ -158,24 +182,23 @@ def replace_owned_fragment(
     if key not in spans:
         raise KeyError(key)
 
-    fragment_spans = dict(fragment.spans)
+    fragment_spans = fragment.spans
     if key in fragment_spans:
         raise ValueError(f"replacement fragment cannot redefine target {key!r}")
-    for name, span in fragment_spans.items():
-        _validate_span(fragment.text, name, span)
-    _validate_relationships(fragment_spans)
+    if fragment_spans:
+        for name, span in fragment_spans.items():
+            _validate_span(fragment.text, name, span)
+        _validate_relationships(fragment_spans)
 
     target = spans[key]
-    target_end = target.offset + target.length
+    target_offset = target.offset
+    target_end = target_offset + target.length
     replacement = fragment.text
-    updated_text = text[: target.offset] + replacement + text[target_end:]
+    updated_text = text[:target_offset] + replacement + text[target_end:]
     delta = len(replacement) - target.length
-    descendants = {
-        name for name, span in spans.items() if _strictly_contains(target, span)
-    }
     updated: dict[str, OwnedSpan] = {}
     for name, span in spans.items():
-        if name == key or name in descendants:
+        if name == key or _strictly_contains(target, span):
             continue
         if _strictly_contains(span, target):
             updated[name] = owned_span(updated_text, span.offset, span.length + delta)
@@ -184,9 +207,12 @@ def replace_owned_fragment(
         else:
             updated[name] = span
 
-    updated[key] = owned_span(updated_text, target.offset, len(replacement))
-    for name, span in fragment_spans.items():
-        updated[name] = OwnedSpan(target.offset + span.offset, span.length, span.digest)
+    updated[key] = OwnedSpan(target_offset, len(replacement), _sha256_hex(replacement))
+    if fragment_spans:
+        for name, span in fragment_spans.items():
+            updated[name] = OwnedSpan(
+                target_offset + span.offset, span.length, span.digest
+            )
     _validate_relationships(updated)
     return RuntimePrompt(
         _with_prompt_text(prompt.system_prompt, updated_text),

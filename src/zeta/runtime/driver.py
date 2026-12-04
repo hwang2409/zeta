@@ -1,9 +1,9 @@
 """Drive a normal agent turn without a frontend."""
 from __future__ import annotations
 
-import json
 from typing import IO, TYPE_CHECKING, Any
 
+from ..protocol._fast_json import dumps_bytes, dumps_str
 from ..protocol.types import (
     Message,
     MessageOrigin,
@@ -20,9 +20,22 @@ if TYPE_CHECKING:
 TOOL_RESULT_MAX_BYTES = 8_000
 DENIAL_MARKER = "tool execution denied"
 ASSISTANT_RESET_MARKER = "[assistant response restarted]"
+_RETRY_FIELDS = (
+    "kind",
+    "retry",
+    "attempt",
+    "reason",
+    "delay",
+    "is_stall",
+    "retry_after",
+    "until",
+    "provider",
+)
 
 
 def _bounded(value: str, limit: int = TOOL_RESULT_MAX_BYTES) -> str:
+    if len(value) * 4 <= limit:
+        return value
     data = value.encode("utf-8")
     if len(data) <= limit:
         return value
@@ -35,15 +48,16 @@ def _bounded_arguments(
     arguments: dict[str, object],
     limit: int = TOOL_RESULT_MAX_BYTES,
 ) -> dict[str, object] | str:
-    serialized = json.dumps(arguments, separators=(",", ":"), ensure_ascii=False)
-    if len(serialized.encode("utf-8")) <= limit:
+    raw = dumps_bytes(arguments)
+    if len(raw) <= limit:
         return arguments
-    return _bounded(serialized, limit)
+    kept = raw[:limit].decode("utf-8", errors="ignore")
+    dropped = len(raw) - limit
+    return kept + f"... [truncated: {dropped} bytes]"
 
 
 def _emit_jsonl(stream: IO[str], event: dict[str, Any]) -> None:
-    stream.write(json.dumps(event, separators=(",", ":"), ensure_ascii=False))
-    stream.write("\n")
+    stream.write(dumps_str(event) + "\n")
     stream.flush()
 
 
@@ -151,17 +165,7 @@ async def drive_turn(
             display = text if isinstance(text, str) and text else "retrying"
             if format == "json":
                 payload: dict[str, Any] = {"type": "retry", "text": display}
-                for key in (
-                    "kind",
-                    "retry",
-                    "attempt",
-                    "reason",
-                    "delay",
-                    "is_stall",
-                    "retry_after",
-                    "until",
-                    "provider",
-                ):
+                for key in _RETRY_FIELDS:
                     if key in data:
                         payload[key] = data[key]
                 _emit_jsonl(stdout, payload)

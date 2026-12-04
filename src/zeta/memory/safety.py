@@ -30,15 +30,41 @@ _TOKEN_PATTERNS = (
     re.compile(r"(?<=\bBearer\s)[A-Za-z0-9._~+/-]{16,}=*", re.IGNORECASE),
 )
 _SECRET_PATTERNS = (*_TOKEN_PATTERNS, re.compile(_KEY_PREFIX + r"\S+", re.IGNORECASE))
+_DEFAULT_TOKEN_PATTERNS = _TOKEN_PATTERNS
+_DEFAULT_SECRET_PATTERNS = _SECRET_PATTERNS
+_SECRET_SUBSTRINGS = (
+    "-----begin ",
+    "akia",
+    "sk-",
+    "sk_",
+    "ghp_",
+    "github_pat_",
+    "xox",
+    "xapp-",
+    "eyj",
+    "bearer",
+    "password",
+    "passwd",
+    "api",
+    "access",
+    "secret",
+)
 _KEY_START = re.compile(_KEY_PREFIX + r"(?=\S)", re.IGNORECASE)
 _RUN = re.compile(r"\S+")
 
 REDACTED_SECRET = "[secret omitted]"
 
 
+def _may_contain_default_secret(value: str) -> bool:
+    lower = value.lower()
+    return any(token in lower for token in _SECRET_SUBSTRINGS)
+
+
 def contains_secret(value: str) -> bool:
     """Return whether text matches a shared secret pattern."""
 
+    if _SECRET_PATTERNS is _DEFAULT_SECRET_PATTERNS and not _may_contain_default_secret(value):
+        return False
     return any(pattern.search(value) for pattern in _SECRET_PATTERNS)
 
 
@@ -75,9 +101,14 @@ def _secret_spans(value: str) -> list[tuple[int, int]]:
 def redact_secrets(value: str) -> str:
     """Replace complete secret-bearing matches while retaining safe context."""
 
+    if _TOKEN_PATTERNS is _DEFAULT_TOKEN_PATTERNS and not _may_contain_default_secret(value):
+        return value
     # Match on the original text and merge overlapping spans, so one pattern
     # never matches inside another pattern's marker or leftover fragment.
-    spans = sorted(_secret_spans(value))
+    spans = _secret_spans(value)
+    if not spans:
+        return value
+    spans.sort()
     merged: list[list[int]] = []
     for start, end in spans:
         if merged and start <= merged[-1][1]:

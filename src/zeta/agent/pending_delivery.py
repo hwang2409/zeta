@@ -363,17 +363,37 @@ class StepDeliveryFlow:
         assembler = self._context_assembler
         assert assembler is not None
         context = self._without_staged(assembled, staged)
-        context_tokens, prompt_tokens, steering_tokens = await asyncio.gather(
-            asyncio.to_thread(assembler.estimate_messages, context),
-            asyncio.to_thread(
-                assembler.estimate_messages,
-                () if staged.prompt_message is None else (staged.prompt_message,),
-            ),
-            asyncio.to_thread(
-                assembler.estimate_messages,
-                () if steering is None else steering.messages,
-            ),
-        )
+        has_prompt = staged.prompt_message is not None
+        has_steering = steering is not None and bool(steering.messages)
+        if not has_prompt and not has_steering:
+            context_tokens = await asyncio.to_thread(
+                assembler.estimate_messages, context
+            )
+            prompt_tokens = 0
+            steering_tokens = 0
+        else:
+            tasks = [asyncio.to_thread(assembler.estimate_messages, context)]
+            if has_prompt:
+                tasks.append(
+                    asyncio.to_thread(
+                        assembler.estimate_messages, (staged.prompt_message,)
+                    )
+                )
+            if has_steering:
+                tasks.append(
+                    asyncio.to_thread(
+                        assembler.estimate_messages, steering.messages
+                    )
+                )
+            results = await asyncio.gather(*tasks)
+            context_tokens = results[0]
+            idx = 1
+            if has_prompt:
+                prompt_tokens = results[idx]
+                idx += 1
+            else:
+                prompt_tokens = 0
+            steering_tokens = results[idx] if has_steering else 0
         if context_tokens + prompt_tokens + steering_tokens <= budget:
             return await self._add_notification(
                 staged,
@@ -494,21 +514,33 @@ class StepDeliveryFlow:
     def _without_staged(
         assembled: Sequence[Message], staged: StagedDelivery
     ) -> list[Message]:
-        notification_ids = frozenset(staged.notification_ids)
+        has_notifications = bool(staged.notification_ids)
+        prompt_id = staged.prompt_id
+        prompt_message = (
+            staged.prompt_message
+            if staged.prompt_message is not None
+            and staged.prompt_message.metadata.get(PENDING_PROMPT_ID_METADATA) is None
+            else None
+        )
+        if not has_notifications and prompt_id is None and prompt_message is None:
+            return list(assembled)
+        notification_ids = (
+            frozenset(staged.notification_ids) if has_notifications else None
+        )
         return [
             message
             for message in assembled
             if (
-                staged.prompt_id is None
-                or message.metadata.get(PENDING_PROMPT_ID_METADATA) != staged.prompt_id
+                prompt_id is None
+                or message.metadata.get(PENDING_PROMPT_ID_METADATA) != prompt_id
             )
-            and not notification_ids.intersection(_message_notification_ids(message))
-            and not (
-                staged.prompt_message is not None
-                and staged.prompt_message.metadata.get(PENDING_PROMPT_ID_METADATA)
-                is None
-                and message == staged.prompt_message
+            and (
+                notification_ids is None
+                or not notification_ids.intersection(
+                    _message_notification_ids(message)
+                )
             )
+            and (prompt_message is None or message != prompt_message)
         ]
 
     async def _add_notification(
@@ -534,7 +566,9 @@ class StepDeliveryFlow:
             max(0, budget - without_tokens - context_tokens),
         )
         selected = staged
-        if capacity > 0:
+        if capacity > 0 and (
+            staged.more_notifications or notification_context is not None
+        ):
             selected = await self.store.stage_delivery_request(
                 capacity,
                 assembler.estimate_messages,

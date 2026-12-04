@@ -23,6 +23,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
+from zeta.protocol._fast_json import (
+    dumps_bytes as _fast_json_dumps_bytes,
+)
+from zeta.protocol._fast_json import (
+    loads as _fast_json_loads,
+)
+
 from ..core.process_env import subprocess_env
 from ..core.session import SessionManager
 from ..core.session_execution import RUNTIME_LEASE_NAME
@@ -489,40 +496,56 @@ def _git_metadata(cwd: Path) -> dict[str, str | None]:
     }
 
 
+def _scan_regular_files(root: Path) -> list[tuple[tuple[str, ...], str, str]]:
+    """Walk regular non-excluded files under root, sorted by relative path parts."""
+    found: list[tuple[tuple[str, ...], str, str]] = []
+    stack: list[tuple[str, tuple[str, ...]]] = [(os.fspath(root), ())]
+    while stack:
+        current_dir, prefix = stack.pop()
+        with os.scandir(current_dir) as it:
+            for entry in it:
+                if entry.is_symlink():
+                    continue
+                name = entry.name
+                parts = (*prefix, name)
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append((entry.path, parts))
+                elif entry.is_file(follow_symlinks=False) and name not in _EXCLUDED_NAMES:
+                    found.append((parts, entry.path, name))
+    found.sort(key=lambda item: item[0])
+    return found
+
+
 def _directory_digest(root: Path) -> str:
     digest = hashlib.sha256()
     if not root.exists():
         return "missing"
-    for path in sorted(root.rglob("*")):
-        if not path.is_file() or path.is_symlink() or path.name in _EXCLUDED_NAMES:
-            continue
-        digest.update(path.relative_to(root).as_posix().encode("utf-8") + b"\0")
-        _stream_file(path, digest)
+    for parts, full_path, _name in _scan_regular_files(root):
+        digest.update("/".join(parts).encode("utf-8") + b"\0")
+        _stream_file(full_path, digest)
     return digest.hexdigest()
 
 
 def _tree_state(root: Path) -> tuple[int, str]:
     digest = hashlib.sha256()
     last_seq = 0
-    for path in sorted(root.rglob("*")):
-        if not path.is_file() or path.is_symlink() or path.name in _EXCLUDED_NAMES:
+    for parts, full_path, name in _scan_regular_files(root):
+        if len(parts) == 1 and name == "transfer.json":
             continue
-        relative = path.relative_to(root).as_posix()
-        if relative == "transfer.json":
-            continue
-        digest.update(relative.encode("utf-8") + b"\0")
-        lines = _stream_file(
-            path, digest, count_lines=path.name == "conversation.jsonl"
-        )
-        if path.name == "conversation.jsonl":
+        digest.update("/".join(parts).encode("utf-8") + b"\0")
+        is_conv = name == "conversation.jsonl"
+        lines = _stream_file(full_path, digest, count_lines=is_conv)
+        if is_conv:
             last_seq += max(0, lines - 1)
     return last_seq, digest.hexdigest()
 
 
-def _stream_file(path: Path, digest: _Digest, *, count_lines: bool = False) -> int:
+def _stream_file(
+    path: Path | str, digest: _Digest, *, count_lines: bool = False
+) -> int:
     lines = 0
     last = b""
-    with path.open("rb") as stream:
+    with open(path, "rb") as stream:
         while chunk := stream.read(1024 * 1024):
             digest.update(chunk)
             if count_lines:
@@ -539,7 +562,14 @@ def _rewrite_cwd(snapshot: Path, cwd: Path) -> None:
     meta = _read_json(meta_path)
     meta["cwd"] = cwd_text
     _write_metadata(meta_path, meta)
-    for log in snapshot.rglob("conversation.jsonl"):
+    conversation_logs: list[Path] = []
+    state_paths: list[Path] = []
+    for dirpath, _dirnames, filenames in os.walk(snapshot):
+        if "conversation.jsonl" in filenames:
+            conversation_logs.append(Path(dirpath) / "conversation.jsonl")
+        if "session_state.json" in filenames:
+            state_paths.append(Path(dirpath) / "session_state.json")
+    for log in conversation_logs:
         temporary = log.with_name(f".{log.name}.{os.getpid()}.tmp")
         original = log.stat()
         try:
@@ -551,13 +581,10 @@ def _rewrite_cwd(snapshot: Path, cwd: Path) -> None:
                     b"\n"
                 ):
                     raise RemoteSyncError(f"conversation header is too large: {log}")
-                header = json.loads(first)
+                header = _fast_json_loads(first)
                 header["data"]["cwd"] = cwd_text
                 with temporary.open("xb") as output:
-                    output.write(
-                        json.dumps(header, separators=(",", ":")).encode("utf-8")
-                        + b"\n"
-                    )
+                    output.write(_fast_json_dumps_bytes(header) + b"\n")
                     shutil.copyfileobj(source, output, length=1024 * 1024)
             temporary.chmod(0o600)
             # A cwd rewrite is not activity; keep the transcript's retention age.
@@ -565,7 +592,7 @@ def _rewrite_cwd(snapshot: Path, cwd: Path) -> None:
             os.replace(temporary, log)
         finally:
             temporary.unlink(missing_ok=True)
-    for state_path in snapshot.rglob("session_state.json"):
+    for state_path in state_paths:
         state = _read_json(state_path)
         state["bash_cwd"] = cwd_text
         _write_json(state_path, state)
@@ -716,7 +743,7 @@ def _result(manifest: dict[str, object]) -> SessionTransferResult:
 
 def _fsync_file(path: Path) -> None:
     try:
-        with path.open("rb") as stream:
+        with open(path, "rb") as stream:
             os.fsync(stream.fileno())
     except OSError as exc:
         raise RemoteSyncError(f"cannot fsync file: {path}") from exc
@@ -787,7 +814,7 @@ def _atomic_copy_file(source: Path, destination: Path) -> None:
 
 def _read_json(path: Path) -> dict[str, object]:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        value = _fast_json_loads(path.read_bytes())
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise RemoteSyncError(f"cannot read transfer data: {path}") from exc
     if not isinstance(value, dict):

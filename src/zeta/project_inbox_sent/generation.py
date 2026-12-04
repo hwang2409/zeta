@@ -58,21 +58,9 @@ class InboxGeneration:
             raise InboxError("invalid inbox generation")
         return int(text)
 
-    def project_generation(self, project_id: str) -> int:
-        """Read one inbox generation for the scanner without the inbox lock.
-
-        Uses the O_NOFOLLOW directory helpers like every other inbox read, so a
-        symlinked path component cannot redirect the read.
-        """
+    def _read_under_root(self, root_fd: int, project_id: str) -> int:
         from ..project_inbox import InboxError
 
-        try:
-            root_fd = os.open(
-                os.fspath(self._registry.root),
-                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-            )
-        except (FileNotFoundError, NotADirectoryError):
-            return 0
         try:
             with (
                 child_directory(root_fd, project_id, create=False) as project_fd,
@@ -83,5 +71,37 @@ class InboxGeneration:
             return 0
         except OSError as exc:
             raise InboxError("invalid inbox generation") from exc
+
+    def project_generation(self, project_id: str) -> int:
+        """Read one inbox generation for the scanner without the inbox lock.
+
+        Uses the O_NOFOLLOW directory helpers like every other inbox read, so a
+        symlinked path component cannot redirect the read.
+        """
+        try:
+            root_fd = os.open(
+                os.fspath(self._registry.root),
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            )
+        except (FileNotFoundError, NotADirectoryError):
+            return 0
+        try:
+            return self._read_under_root(root_fd, project_id)
+        finally:
+            os.close(root_fd)
+
+    def project_generations(self, project_ids: tuple[str, ...] | list[str]) -> list[int]:
+        """Read multiple inbox generations sharing a single root directory fd."""
+        if not project_ids:
+            return []
+        try:
+            root_fd = os.open(
+                os.fspath(self._registry.root),
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            )
+        except (FileNotFoundError, NotADirectoryError):
+            return [0] * len(project_ids)
+        try:
+            return [self._read_under_root(root_fd, pid) for pid in project_ids]
         finally:
             os.close(root_fd)

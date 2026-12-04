@@ -5,25 +5,64 @@ from __future__ import annotations
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from markdown_it import MarkdownIt
-from mdit_py_plugins.tasklists import tasklists_plugin
 from rich import box
 from rich.cells import cell_len
 from rich.console import Console, Group, RenderableType
-from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
 from .. import theme
 from .base import strip_terminal_controls as _strip_terminal_controls
 
-_MARKDOWN = (
-    MarkdownIt("commonmark").enable(("table", "strikethrough")).use(tasklists_plugin)
-)
+if TYPE_CHECKING:
+    from markdown_it import MarkdownIt
+    from rich.syntax import Syntax
+
+class _LazyMarkdown:
+    """Defer importing markdown_it until the first parse or attribute access."""
+
+    def __init__(self) -> None:
+        object.__setattr__(self, "_instance", None)
+
+    def _load(self) -> MarkdownIt:
+        instance: MarkdownIt | None = object.__getattribute__(self, "_instance")
+        if instance is None:
+            from markdown_it import MarkdownIt
+            from mdit_py_plugins.tasklists import tasklists_plugin
+
+            instance = (
+                MarkdownIt("commonmark")
+                .enable(("table", "strikethrough"))
+                .use(tasklists_plugin)
+            )
+            object.__setattr__(self, "_instance", instance)
+        return instance
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._load(), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(self._load(), name, value)
+
+
+_MARKDOWN: Any = _LazyMarkdown()
 _MAX_MARKDOWN_SECONDS = 1.0
 _MAX_MARKDOWN_TABLE_ROWS = 1_000
+_HEADING_PREFIXES = (
+    "",
+    "bold underline ",
+    "bold ",
+    "bold ",
+    "underline ",
+    "",
+    "italic ",
+)
+
+
+def _get_markdown() -> Any:
+    return _MARKDOWN
 
 
 @dataclass(slots=True)
@@ -52,6 +91,8 @@ def _token_tree(tokens: Iterable[Any]) -> list[_MarkdownNode]:
 
 
 def _inline_style(active: set[str], *, link: bool = False) -> str:
+    if not active and not link:
+        return theme.BODY
     styles: list[str] = [] if "strike" in active else [theme.BODY]
     if link:
         styles.append("underline")
@@ -61,59 +102,73 @@ def _inline_style(active: set[str], *, link: bool = False) -> str:
 
 def _render_inline_tokens(tokens: Iterable[Any]) -> Text:
     rendered = Text()
+    rendered_append = rendered.append
+    body_style = theme.BODY
     active: set[str] = set()
     link_href: list[str] = []
     strike_seen = False
-
-    def append(value: str, *, style: str | None = None) -> None:
-        if value:
-            rendered.append(
-                value,
-                style=style or _inline_style(active, link=bool(link_href)),
-            )
+    current_style = body_style
 
     for token in tokens:
         token_type = token.type
         if token_type == "text":
-            append(token.content)
+            content = token.content
+            if content:
+                rendered_append(content, style=current_style)
         elif token_type == "code_inline":
-            append(token.content, style=theme.BODY)
+            content = token.content
+            if content:
+                rendered_append(content, style=body_style)
         elif token_type == "softbreak":
-            append(" ")
+            rendered_append(" ", style=current_style)
         elif token_type == "hardbreak":
-            append("\n")
+            rendered_append("\n", style=current_style)
         elif token_type == "strong_open":
             active.add("bold")
+            current_style = _inline_style(active, link=bool(link_href))
         elif token_type == "strong_close":
             active.discard("bold")
+            current_style = _inline_style(active, link=bool(link_href))
         elif token_type == "em_open":
             active.add("italic")
+            current_style = _inline_style(active, link=bool(link_href))
         elif token_type == "em_close":
             active.discard("italic")
+            current_style = _inline_style(active, link=bool(link_href))
         elif token_type == "s_open":
             strike_seen = True
             active.add("strike")
+            current_style = _inline_style(active, link=bool(link_href))
         elif token_type == "s_close":
             active.discard("strike")
+            current_style = _inline_style(active, link=bool(link_href))
         elif token_type == "link_open":
             href = token.attrGet("href") or ""
             link_href.append(href)
+            current_style = _inline_style(active, link=True)
         elif token_type == "link_close":
             href = link_href.pop() if link_href else ""
+            current_style = _inline_style(active, link=bool(link_href))
             if href:
-                append(f" ({href})", style=theme.CHROME)
+                rendered_append(f" ({href})", style=theme.CHROME)
         elif token_type == "image":
             src = token.attrGet("src") or ""
-            append(f"![{token.content}]({src})")
+            rendered_append(f"![{token.content}]({src})", style=current_style)
         elif token_type == "html_inline":
-            if token.content.startswith('<input class="task-list-item-checkbox"'):
-                append("[x]" if 'checked="checked"' in token.content else "[ ]")
-            else:
-                append(token.content)
+            content = token.content
+            if content.startswith('<input class="task-list-item-checkbox"'):
+                rendered_append(
+                    "[x]" if 'checked="checked"' in content else "[ ]",
+                    style=current_style,
+                )
+            elif content:
+                rendered_append(content, style=current_style)
         else:
-            append(token.content)
+            content = token.content
+            if content:
+                rendered_append(content, style=current_style)
     if not strike_seen:
-        rendered.style = theme.BODY
+        rendered.style = body_style
     return rendered
 
 
@@ -128,12 +183,14 @@ def _inline_child(node: _MarkdownNode) -> Text:
 def render_line(value: str) -> Text:
     """Render one inline markdown value through markdown-it."""
 
-    token = _MARKDOWN.parseInline(value)[0]
+    token = _get_markdown().parseInline(value)[0]
     return _render_inline_tokens(token.children or [])
 
 
 def render_code(value: str, language: str = "text") -> Syntax:
     """Render a complete code block with syntax highlighting."""
+
+    from rich.syntax import Syntax
 
     return Syntax(
         value,
@@ -151,9 +208,12 @@ class _Prefixed:
     style: str
 
     def __rich_console__(self, console: Console, options: Any) -> Iterable[Text]:
-        inner_options = options.update_width(
-            max(1, options.max_width - cell_len(self.prefix))
+        prefix_width = (
+            len(self.prefix)
+            if self.prefix.isascii() and self.prefix.isprintable()
+            else cell_len(self.prefix)
         )
+        inner_options = options.update_width(max(1, options.max_width - prefix_width))
         for line in console.render_lines(self.renderable, inner_options):
             text = Text()
             for segment in line:
@@ -176,11 +236,15 @@ def _wrapped_list_item(
     prefix: str,
     width: int,
 ) -> Text:
-    lines = content.wrap(console, max(1, width - cell_len(prefix)), overflow="fold")
+    prefix_width = (
+        len(prefix) if prefix.isascii() and prefix.isprintable() else cell_len(prefix)
+    )
+    lines = content.wrap(console, max(1, width - prefix_width), overflow="fold")
     result = Text()
+    continuation = "\n" + " " * prefix_width
     for index, line in enumerate(lines):
         if index:
-            result.append("\n" + " " * cell_len(prefix))
+            result.append(continuation)
         else:
             result.append(prefix)
         result.append_text(line)
@@ -337,16 +401,8 @@ def _render_blocks(
         elif token_type == "heading_open":
             heading = _inline_child(node)
             level = int(node.token.tag.removeprefix("h") or 1)
-            heading.stylize(
-                {
-                    1: f"bold underline {theme.BODY}",
-                    2: f"bold {theme.BODY}",
-                    3: f"bold {theme.BODY}",
-                    4: f"underline {theme.BODY}",
-                    5: theme.BODY,
-                    6: f"italic {theme.BODY}",
-                }.get(level, theme.BODY)
-            )
+            prefix = _HEADING_PREFIXES[level] if 1 <= level <= 6 else ""
+            heading.stylize(f"{prefix}{theme.BODY}" if prefix else theme.BODY)
             rendered.append(heading)
         elif token_type in {"bullet_list_open", "ordered_list_open"}:
             rendered.append(_render_list(node, console, width, deadline=deadline))
@@ -389,7 +445,7 @@ class MarkdownDocument:
         self._parsed = True
         started = time.monotonic()
         try:
-            tokens = _MARKDOWN.parse(self.source)
+            tokens = _get_markdown().parse(self.source)
             if time.monotonic() - started > _MAX_MARKDOWN_SECONDS:
                 raise TimeoutError("markdown rendering exceeded its time budget")
             self.nodes = _token_tree(tokens)

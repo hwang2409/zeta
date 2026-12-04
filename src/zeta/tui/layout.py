@@ -31,8 +31,6 @@ from rich.cells import cell_len
 import zeta
 
 from ..runtime.update_notice import process_update_monitor
-from ..core.session import _preview_text
-from ..core.slash import context_window
 from . import theme
 from .agent_card import AgentNavigation
 from .cards.picker_card import PickerCardControl
@@ -50,6 +48,7 @@ MAX_CHROME_ROWS = 18
 STATUS_CARD_MAX_WIDTH = 72
 STATUS_CARD_MARGIN = 2
 QUEUED_VISIBLE_ROWS = 3
+_UNDOABLE_LOOP_STATES = frozenset({"streaming", "compacting", "tool-running", "approval"})
 
 
 def detach_completion_menus(container: Container) -> None:
@@ -269,6 +268,8 @@ def queued_lines(panel: QueuedPanel, terminal_width: int) -> StyleAndTextTuples:
         fragments.append(
             (f"fg:{theme.CHROME}", f"{indent}queued · {panel.label} · {len(messages)}")
         )
+    from ..core.session import _preview_text
+
     width = max(1, content_width(terminal_width) - 2)
     for message in messages[:QUEUED_VISIBLE_ROWS]:
         fragments += [
@@ -332,6 +333,8 @@ def composer_content_width(terminal_width: int) -> int:
 
 
 def resume_picker_line(value: str, width: int) -> str:
+    from ..core.session import _preview_text
+
     return " " * CONTENT_MARGIN + _preview_text(value, limit=width)
 
 
@@ -393,16 +396,25 @@ class WheelRouter(Container):
         # cache holds each wrapper, which closes over its handler, so the ids
         # it is keyed by cannot be reused underneath it.
         wrapped: dict[int, MouseHandler] = {}
+        wrapped_get = wrapped.get
         rows = mouse_handlers.mouse_handlers
         y_range = range(write_position.ypos, write_position.ypos + write_position.height)
         x_range = range(write_position.xpos, write_position.xpos + write_position.width)
+        last_id = -1
+        last_handler: MouseHandler | None = None
         for y in y_range:
             row = rows[y]
             for x in x_range:
                 inner = row[x]
-                handler = wrapped.get(id(inner))
+                inner_id = id(inner)
+                if inner_id == last_id:
+                    row[x] = last_handler  # type: ignore[assignment]
+                    continue
+                handler = wrapped_get(inner_id)
                 if handler is None:
-                    handler = wrapped[id(inner)] = self._wheel_handler(inner)
+                    handler = wrapped[inner_id] = self._wheel_handler(inner)
+                last_id = inner_id
+                last_handler = handler
                 row[x] = handler
 
     def _wheel_handler(self, inner: MouseHandler) -> MouseHandler:
@@ -522,6 +534,8 @@ def status_toolbar(app: Any, terminal_width: int | None = None) -> list[tuple[st
         "cache_creation_input_tokens",
         app.loop.context_assembler.cache_creation_input_tokens_this_session,
     )
+    from ..core.slash import context_window
+
     transcript = app._viewed_transcript()
     status = format_status(
         app.provider,
@@ -547,7 +561,7 @@ def status_toolbar(app: Any, terminal_width: int | None = None) -> list[tuple[st
         undo_available=(
             app._undo_candidate is not None
             and app.active
-            and app._loop_state in {"streaming", "compacting", "tool-running", "approval"}
+            and app._loop_state in _UNDOABLE_LOOP_STATES
         ),
         transcript_search=(
             transcript.search_query if transcript.search_active else None

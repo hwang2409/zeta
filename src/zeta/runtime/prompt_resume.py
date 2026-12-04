@@ -33,6 +33,14 @@ from .project_registry_state import ProjectRegistryState
 from .prompt import PromptFragment, RuntimePrompt, replace_owned_fragment
 
 ContextLoader = Callable[..., ProjectContext]
+_EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+_UNAVAILABLE_MEMORY_HEALTH_CODES = frozenset(
+    {
+        "malformed_project",
+        "malformed_memory",
+        "project_not_found",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,12 +127,7 @@ def _conservative_context(
             or (
                 projection.health is not None
                 and projection.health.project_id == metadata.project_id
-                and projection.health.code
-                in {
-                    "malformed_project",
-                    "malformed_memory",
-                    "project_not_found",
-                }
+                and projection.health.code in _UNAVAILABLE_MEMORY_HEALTH_CODES
             )
         )
     )
@@ -135,7 +138,7 @@ def _conservative_context(
         and length is not None
     ):
         prompt = prompt[:offset] + prompt[offset + length :]
-        empty_digest = hashlib.sha256(b"").hexdigest()
+        empty_digest = _EMPTY_SHA256
         if metadata.prompt_recipe is not None:
             # A pre-recipe session keeps its span only in the legacy fields.
             components["project_memory"] = {

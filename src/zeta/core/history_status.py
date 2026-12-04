@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import json
 import sqlite3
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, is_dataclass
 from typing import TYPE_CHECKING
 
+from ..protocol import _fast_json
 from .checkpoints import ConversationEntry
 
 if TYPE_CHECKING:
@@ -15,6 +15,8 @@ StatusProjection = tuple[int, int, tuple["CompactionSummary", ...]]
 
 
 def active_ids(rows: Sequence[object]) -> set[str]:
+    if not rows:
+        return set()
     by_id = {str(entry.id): entry for entry in rows}
     active: set[str] = set()
     current = rows[-1] if rows else None
@@ -41,7 +43,7 @@ def facts(value: object) -> dict[str, object]:
 
 def stored_facts(connection: sqlite3.Connection) -> dict[str, object] | None:
     row = connection.execute("SELECT value FROM meta WHERE key='facts'").fetchone()
-    return facts(json.loads(row[0])) if row is not None else None
+    return facts(_fast_json.loads(row[0])) if row is not None else None
 
 
 def warm_facts(value: object) -> object:
@@ -53,17 +55,20 @@ def warm_facts(value: object) -> object:
 
 
 def _value(value: object) -> str:
-    return json.dumps(value, separators=(",", ":"), sort_keys=True)
+    return _fast_json.dumps_str(value, sort_keys=True)
 
 
 def _entry(row: tuple[object, ...]) -> ConversationEntry:
+    raw_data = row[5]
     return ConversationEntry(
         seq=int(row[0]),
         id=str(row[1]),
         parent_id=str(row[2]) if row[2] is not None else None,
         lane=str(row[3]),
         type=str(row[4]),
-        data=json.loads(str(row[5])),
+        data=_fast_json.loads(
+            raw_data if isinstance(raw_data, (str, bytes)) else str(raw_data)
+        ),
     )
 
 
@@ -75,13 +80,19 @@ def write(connection: sqlite3.Connection) -> StatusProjection:
         "SELECT seq,id,parent_id,lane,type,data FROM entries "
         "WHERE tui_group IS NOT NULL ORDER BY seq"
     )
-    history = compaction_history(tuple(_entry(row) for row in rows), message_token_count)
+    entries: list[ConversationEntry] = []
+    marker_count = 0
+    checkpoint_count = 0
+    for row in rows:
+        entry = _entry(row)
+        entries.append(entry)
+        if entry.type == "compaction":
+            marker_count += 1
+        elif entry.type == "checkpoint":
+            checkpoint_count += 1
+    history = compaction_history(tuple(entries), message_token_count)
     _store(connection, history)
-    marker_count, checkpoint_count = connection.execute(
-        "SELECT SUM(type='compaction'),SUM(type='checkpoint') "
-        "FROM entries WHERE tui_group IS NOT NULL"
-    ).fetchone()
-    return int(marker_count or 0), int(checkpoint_count or 0), history
+    return marker_count, checkpoint_count, history
 
 
 def update(
@@ -157,7 +168,7 @@ def load(connection: sqlite3.Connection) -> StatusProjection | None:
     return (
         int(marker_count or 0),
         int(checkpoint_count or 0),
-        tuple(CompactionSummary(**item) for item in json.loads(row[0])),
+        tuple(CompactionSummary(**item) for item in _fast_json.loads(row[0])),
     )
 
 

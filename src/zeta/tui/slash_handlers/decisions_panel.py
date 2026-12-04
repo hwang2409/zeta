@@ -14,20 +14,17 @@ import asyncio
 import threading
 import weakref
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from prompt_toolkit.document import Document
 
-from ...attention_decisions import format_open_decisions
-from ...attention_records import Broken, broken_record_refusal
 from ...protocol.types import StreamEvent, StreamEventType
-from ...runtime.project_registry_state import (
-    ProjectRegistryState,
-    available_project_registry,
-)
-from ..cards.decisions import DecisionsPanel
 from ..composer import FullScreenPromptSession
 from ..overlay import OverlayControl
 from ..overlay_text_field import OverlayTextField
+
+if TYPE_CHECKING:
+    from ...runtime.project_registry_state import ProjectRegistryState
 
 # The scan touches the filesystem (a directory flock per session plus its
 # attention records); a few-second cadence keeps the status-bar count fresh
@@ -44,6 +41,11 @@ def _registry_state(app: object) -> ProjectRegistryState:
     state = getattr(tool_registry, "project_registry_state", None)
     if state is not None:
         return state
+    from ...runtime.project_registry_state import (
+        ProjectRegistryState,
+        available_project_registry,
+    )
+
     registry = getattr(loop, "project_registry", None)
     return (
         ProjectRegistryState(registry)
@@ -178,6 +180,8 @@ class DecisionsMixin:
                 else None
             ),
         )
+        from ..cards.decisions import DecisionsPanel
+
         self._decisions_panel = DecisionsPanel(self._decisions_answer_field)
         self._decisions_panel_control = OverlayControl()
         self._decisions_panel_open = False
@@ -242,6 +246,8 @@ class DecisionsMixin:
             )
             if record is None:
                 return "attention item not found"
+            from ...attention_records import Broken, broken_record_refusal
+
             if isinstance(record, Broken):
                 return broken_record_refusal(record)
             replies = self._attention_replies(record.session_id)
@@ -257,6 +263,8 @@ class DecisionsMixin:
                 self.loop.store.session_id,
             )
             return f"replied to {attention_id}"
+        from ...attention_decisions import format_open_decisions
+
         return format_open_decisions(items, fyi=command == "fyi")
 
     # -- status-bar count scan ----------------------------------------------
@@ -344,6 +352,8 @@ class DecisionsMixin:
         except TimeoutError as exc:
             self._set_decisions_error(exc)
             items = await self._read_decisions(timeout=None, generation=generation)
+        from ...attention_records import Broken
+
         action_items = {
             (item.session_id, item.record.id) for item in items
             if not isinstance(item.record, Broken) and not item.is_fyi
@@ -497,7 +507,10 @@ class DecisionsMixin:
         elif (
             key == "d"
             and panel.selected is not None
-            and not isinstance(panel.selected.record, Broken)
+            and not isinstance(
+                panel.selected.record,
+                __import__("zeta.attention_records", fromlist=["Broken"]).Broken,
+            )
             and panel.selected.record.kind != "decision"
         ):
             self._dismiss_selected()
@@ -559,6 +572,8 @@ class DecisionsMixin:
         item = self._decisions_panel.selected
         if item is None:
             return
+        from ...attention_records import Broken
+
         record = item.record
         if isinstance(record, Broken):
             self._print_system(f"attention record is broken: {record.reason}")

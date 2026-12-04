@@ -10,79 +10,46 @@ import sqlite3
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ...agent.receipt import encode_json
+from zeta.protocol._fast_json import dumps_bytes as _json_dumps_bytes
+from zeta.protocol._fast_json import loads as _json_loads
+
 from ...protocol.types import ToolCall
 from .. import history_status, session_files
 from ..checkpoints import ConversationEntry
 from ..transcript_recovery import recovery_status
 from . import _row_history
+from ._history_index_types import (
+    _ORDERED_JSON_ENCODE,
+    _SCHEMA_AFTER_ROW_HISTORY,
+    _SCHEMA_BEFORE_ROW_HISTORY,
+    _SORTED_JSON_ENCODE,
+    HistoryIndexClosedError,
+    HistoryIndexError,
+    HistoryIndexThreadSafetyError,
+    HistoryIndexUnavailableError,
+    IndexedApprovalResolution,
+    IndexedApprovalState,
+    IndexedHistoryPage,
+    IndexedPendingApprovalPage,
+    InvalidHistoryPageRequest,
+    StaleHistorySnapshot,
+    _encode_ascii_json_bytes,
+)
+from ._rows import MessageFacts, warm_facts_dict
 
 _HISTORY_PAGE_ATTEMPTS = 16
 
+
+def _warm_facts(facts: object) -> object:
+    if type(facts) is MessageFacts and facts.calibration is None:
+        return warm_facts_dict(facts)
+    return history_status.warm_facts(facts)
+
 if TYPE_CHECKING:
     from ._store import ConversationStore
-
-
-class HistoryIndexError(RuntimeError):
-    """base class for derived history index failures."""
-
-
-class HistoryIndexClosedError(HistoryIndexError):
-    """the index has been closed and cannot be reopened."""
-
-
-class HistoryIndexUnavailableError(HistoryIndexError):
-    """the disposable index is missing, corrupt, or unavailable."""
-
-
-class HistoryIndexThreadSafetyError(HistoryIndexError):
-    """sqlite cannot safely be used by the store's executor threads."""
-
-    def __init__(self, observed: int, *, required: int = 3) -> None:
-        super().__init__(f"sqlite threadsafety {observed}; required {required}")
-        self.observed = observed
-        self.required = required
-
-
-class StaleHistorySnapshot(HistoryIndexError):
-    """the authoritative transcript changed during a history request."""
-
-
-class InvalidHistoryPageRequest(HistoryIndexError):
-    """the caller supplied a cursor outside the indexed history."""
-
-
-@dataclass(frozen=True, slots=True)
-class IndexedApprovalState:
-    request_entry_id: str
-    tool_call: Mapping[str, object]
-    decision: str | None
-
-
-@dataclass(frozen=True, slots=True)
-class IndexedApprovalResolution:
-    data: Mapping[str, str]
-
-
-@dataclass(frozen=True, slots=True)
-class IndexedPendingApprovalPage:
-    items: tuple[tuple[str, Mapping[str, object]], ...]
-    next_seq: int | None
-
-
-@dataclass(frozen=True, slots=True)
-class IndexedHistoryPage:
-    groups: tuple[tuple[ConversationEntry, ...], ...]
-    start: int
-    total: int
-    approval_calls: Mapping[str, object]
-    endpoint: str | None
-    repair_generation: str | None
-    nested_anchors: frozenset[str] = frozenset()
 
 
 class HistoryIndex:
@@ -109,6 +76,43 @@ class HistoryIndex:
         self._available = False
         self._status_projection: tuple[int, int, tuple[object, ...]] | None = None
         self._warm_active_ids: tuple[str, ...] | None = None
+        self._write_conn: sqlite3.Connection | None = None
+        self._write_conn_identity: tuple[int, int] | None = None
+        self._cached_seq_groups: tuple[int, int, int] | None = None
+
+    def _close_write_conn(self) -> None:
+        conn = self._write_conn
+        self._write_conn = None
+        self._write_conn_identity = None
+        self._cached_seq_groups = None
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    def _get_write_connection(self) -> sqlite3.Connection:
+        if self._write_conn is not None:
+            try:
+                st = os.stat(
+                    self._NAME, dir_fd=self._directory_fd, follow_symlinks=False
+                )
+            except OSError:
+                self._close_write_conn()
+            else:
+                if (st.st_dev, st.st_ino) == self._write_conn_identity:
+                    return self._write_conn
+                self._close_write_conn()
+        conn = self._connection(write=True)
+        try:
+            st = os.stat(self._NAME, dir_fd=self._directory_fd, follow_symlinks=False)
+        except OSError:
+            conn.close()
+            raise
+        self._write_conn = conn
+        self._write_conn_identity = (st.st_dev, st.st_ino)
+        self._cached_seq_groups = None
+        return conn
 
     @property
     def available(self) -> bool:
@@ -164,13 +168,19 @@ class HistoryIndex:
 
     @staticmethod
     def _value(value: object) -> str:
-        return json.dumps(value, separators=(",", ":"), sort_keys=True)
+        encoded = _json_dumps_bytes(value, sort_keys=True)
+        if encoded.isascii():
+            return encoded.decode("ascii")
+        return _SORTED_JSON_ENCODE(value)
 
     @staticmethod
     def _value_ordered(value: object) -> str:
         # Approval-resolution data is read back and reserialized for a
         # byte-identical transcript row, so its key order must be preserved.
-        return json.dumps(value, separators=(",", ":"))
+        encoded = _json_dumps_bytes(value)
+        if encoded.isascii():
+            return encoded.decode("ascii")
+        return _ORDERED_JSON_ENCODE(value)
 
     @staticmethod
     def _row(entry: object) -> tuple[int, str, str | None, str, str, str]:
@@ -190,52 +200,11 @@ class HistoryIndex:
         )
 
     def _create_schema(self, connection: sqlite3.Connection) -> None:
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value BLOB NOT NULL)"
-        )
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS entries ("
-            "seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, parent_id TEXT, "
-            "lane TEXT NOT NULL, type TEXT NOT NULL, data BLOB NOT NULL, "
-            "history_group INTEGER, tui_group INTEGER)"
-        )
-        connection.execute("CREATE INDEX IF NOT EXISTS entries_parent ON entries(parent_id)")
-        connection.execute("CREATE INDEX IF NOT EXISTS entries_type ON entries(type)")
-        connection.execute("CREATE INDEX IF NOT EXISTS entries_history_group ON entries(history_group,seq)")
-        connection.execute("CREATE INDEX IF NOT EXISTS entries_tui_group ON entries(tui_group,seq)")
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS approval_calls ("
-            "request_id TEXT PRIMARY KEY, tool_call BLOB NOT NULL)"
-        )
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS accepted_messages ("
-            "delivery_id TEXT PRIMARY KEY, message BLOB NOT NULL)"
-        )
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS message_tool_calls ("
-            "entry_seq INTEGER NOT NULL, tool_ordinal INTEGER NOT NULL, "
-            "entry_id TEXT NOT NULL, call_id TEXT NOT NULL, call_data BLOB NOT NULL, "
-            "PRIMARY KEY(entry_seq,tool_ordinal))"
-        )
-        connection.execute(
-            "CREATE INDEX IF NOT EXISTS message_tool_calls_lookup "
-            "ON message_tool_calls(call_id,entry_seq)"
-        )
+        for statement in _SCHEMA_BEFORE_ROW_HISTORY:
+            connection.execute(statement)
         _row_history.create_schema(connection)
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS active_approval_requests ("
-            "request_id TEXT PRIMARY KEY, request_seq INTEGER NOT NULL, "
-            "request_entry_id TEXT NOT NULL, tool_call BLOB NOT NULL)"
-        )
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS active_approval_resolutions ("
-            "request_id TEXT PRIMARY KEY, decision TEXT NOT NULL, data BLOB NOT NULL)"
-        )
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS warm_rows ("
-            "seq INTEGER PRIMARY KEY, byte_offset INTEGER NOT NULL, "
-            "byte_length INTEGER NOT NULL, facts BLOB)"
-        )
+        for statement in _SCHEMA_AFTER_ROW_HISTORY:
+            connection.execute(statement)
 
     @property
     def warm_active_ids(self) -> tuple[str, ...] | None:
@@ -291,25 +260,16 @@ class HistoryIndex:
                 indexed_entries = connection.execute(
                     "SELECT seq,id,parent_id,lane,type,data FROM entries ORDER BY seq"
                 )
+                encode = _SORTED_JSON_ENCODE
+                sha256 = hashlib.sha256
                 for seq, entry_id, parent_id, lane, entry_type, data in indexed_entries:
-                    encoded_line = b"".join(
-                        (
-                            b'{"data":',
-                            data.encode(),
-                            b',"id":',
-                            encode_json(entry_id),
-                            b',"lane":',
-                            encode_json(lane),
-                            b',"parent_id":',
-                            encode_json(parent_id),
-                            b',"seq":',
-                            encode_json(seq),
-                            b',"type":',
-                            encode_json(entry_type),
-                            b"}\n",
-                        )
-                    )
-                    digest = hashlib.sha256(digest + encoded_line).digest()
+                    id_j = f'"{entry_id}"' if entry_id.isascii() and '"' not in entry_id and "\\" not in entry_id else encode(entry_id)
+                    p_j = "null" if parent_id is None else (f'"{parent_id}"' if parent_id.isascii() and '"' not in parent_id and "\\" not in parent_id else encode(parent_id))
+                    l_j = '"main"' if lane == "main" else encode(lane)
+                    t_j = '"message"' if entry_type == "message" else encode(entry_type)
+                    h = sha256(digest)
+                    h.update(f'{{"data":{data},"id":{id_j},"lane":{l_j},"parent_id":{p_j},"seq":{seq},"type":{t_j}}}\n'.encode())
+                    digest = h.digest()
                 if digest != expected_digest:
                     return None
                 rows = connection.execute(
@@ -342,7 +302,7 @@ class HistoryIndex:
                         "parent_id": row[2],
                         "lane": row[3],
                         "type": row[4],
-                        "data": json.loads(row[5]),
+                        "data": _json_loads(row[5]),
                     }
                     for row in payload_rows
                 ]
@@ -384,6 +344,7 @@ class HistoryIndex:
             raise HistoryIndexClosedError("history index is closed")
 
     def _remove_file(self) -> None:
+        self._close_write_conn()
         try:
             os.unlink(self._NAME, dir_fd=self._directory_fd)
         except FileNotFoundError:
@@ -414,65 +375,58 @@ class HistoryIndex:
                 count = 0
                 entry_batch: list[tuple[object, ...]] = []
                 warm_batch: list[tuple[object, ...]] = []
+                search_batch: list[tuple[object, ...]] = []
+                tool_batch: list[tuple[object, ...]] = []
+                history_extra = _row_history._HISTORY_EXTRA_TYPES
+                starts_next = _row_history.starts_next_group
+                searchable_units = _row_history.searchable_units
+                encode_val = self._value
                 for ref, entry in zip(row_refs, validated_rows, strict=True):
                     count += 1
                     seq, entry_id, parent_id, lane, entry_type, encoded = self._row(entry)
                     data = (
                         entry["data"]
-                        if isinstance(entry, Mapping)
-                        else json.loads(encoded)
+                        if type(entry) is dict or isinstance(entry, Mapping)
+                        else getattr(entry, "data", None)
                     )
                     active = entry_id in active_ids
-                    history_group = (
-                        group if active and _row_history.belongs_in_history(entry_type, data) else None
-                    )
-                    if active and _row_history.starts_next_group(entry_type, data):
-                        group += 1
-                    tui_history_group = tui_group if active else None
                     if active:
+                        next_group = starts_next(entry_type, data)
+                        history_group = group if (next_group or entry_type in history_extra) else None
+                        if next_group:
+                            group += 1
+                        tui_history_group = tui_group
                         tui_group += 1
-                    entry_batch.append(
-                        (
-                            seq, entry_id, parent_id, lane, entry_type, encoded,
-                            history_group, tui_history_group,
-                        )
-                    )
-                    warm_batch.append(
-                        (
-                            seq,
-                            int(getattr(ref, "offset", 0)),
-                            int(getattr(ref, "length", 0)),
-                            self._value(history_status.warm_facts(getattr(ref, "facts", None))),
-                        )
-                    )
+                    else:
+                        history_group = tui_history_group = None
+                    entry_batch.append((seq, entry_id, parent_id, lane, entry_type, encoded, history_group, tui_history_group))
+                    warm_batch.append((seq, int(getattr(ref, "offset", 0)), int(getattr(ref, "length", 0)), encode_val(_warm_facts(getattr(ref, "facts", None)))))
                     if len(entry_batch) == 2048:
-                        connection.executemany(
-                            "INSERT INTO entries("
-                            "seq,id,parent_id,lane,type,data,history_group,tui_group) "
-                            "VALUES(?,?,?,?,?,?,?,?)",
-                            entry_batch,
-                        )
-                        connection.executemany(
-                            "INSERT INTO warm_rows(seq,byte_offset,byte_length,facts) "
-                            "VALUES(?,?,?,?)",
-                            warm_batch,
-                        )
+                        connection.executemany("INSERT INTO entries(seq,id,parent_id,lane,type,data,history_group,tui_group) VALUES(?,?,?,?,?,?,?,?)", entry_batch)
+                        connection.executemany("INSERT INTO warm_rows(seq,byte_offset,byte_length,facts) VALUES(?,?,?,?)", warm_batch)
                         entry_batch.clear()
                         warm_batch.clear()
                     if active:
-                        _row_history.write_text(
-                            connection, seq, entry_id, entry_type, data
-                        )
+                        for unit_ordinal, text in enumerate(searchable_units(entry_type, data)):
+                            search_batch.append((seq, entry_id, unit_ordinal, text.casefold()))
                     if active and entry_type == "message":
-                        self._write_tool_calls(connection, seq, entry_id, data)
+                        msg = data.get("message")
+                        if type(msg) is dict and type(content := msg.get("content")) is list:
+                            ordinal = 0
+                            for block in content:
+                                if type(block) is dict and block.get("type") == "tool_use":
+                                    call = block.get("tool_call")
+                                    if type(call) is dict and type(call_id := call.get("id")) is str:
+                                        tool_batch.append((seq, ordinal, entry_id, call_id, encode_val(call)))
+                                        ordinal += 1
                         for approval in data.get("approval_requests", ()):
                             connection.execute(
                                 "INSERT OR REPLACE INTO approval_calls(request_id,tool_call) VALUES(?,?)",
-                                (approval["request_id"], self._value(approval["tool_call"])),
+                                (approval["request_id"], encode_val(approval["tool_call"])),
                             )
                             connection.execute(
                                 "INSERT INTO active_approval_requests(request_id,request_seq,request_entry_id,tool_call) VALUES(?,?,?,?)",
-                                (approval["request_id"], seq, entry_id, self._value(approval["tool_call"])),
+                                (approval["request_id"], seq, entry_id, encode_val(approval["tool_call"])),
                             )
                     if active and entry_type == "approval_resolution":
                         connection.execute(
@@ -482,19 +436,14 @@ class HistoryIndex:
                     if active and entry_type == "client_delivery" and isinstance(data.get("accepted_message"), dict):
                         connection.execute(
                             "INSERT OR REPLACE INTO accepted_messages(delivery_id,message) VALUES(?,?)",
-                            (data["delivery_id"], self._value(data["accepted_message"])),
+                            (data["delivery_id"], encode_val(data["accepted_message"])),
                         )
-                connection.executemany(
-                    "INSERT INTO entries("
-                    "seq,id,parent_id,lane,type,data,history_group,tui_group) "
-                    "VALUES(?,?,?,?,?,?,?,?)",
-                    entry_batch,
-                )
-                connection.executemany(
-                    "INSERT INTO warm_rows(seq,byte_offset,byte_length,facts) "
-                    "VALUES(?,?,?,?)",
-                    warm_batch,
-                )
+                connection.executemany("INSERT INTO entries(seq,id,parent_id,lane,type,data,history_group,tui_group) VALUES(?,?,?,?,?,?,?,?)", entry_batch)
+                connection.executemany("INSERT INTO warm_rows(seq,byte_offset,byte_length,facts) VALUES(?,?,?,?)", warm_batch)
+                if search_batch:
+                    connection.executemany("INSERT INTO message_search(entry_seq,entry_id,unit_ordinal,text) VALUES(?,?,?,?)", search_batch)
+                if tool_batch:
+                    connection.executemany("INSERT OR REPLACE INTO message_tool_calls(entry_seq,tool_ordinal,entry_id,call_id,call_data) VALUES(?,?,?,?,?)", tool_batch)
                 connection.execute("CREATE INDEX entries_parent ON entries(parent_id)")
                 connection.execute("CREATE INDEX entries_type ON entries(type)")
                 connection.execute(
@@ -528,7 +477,7 @@ class HistoryIndex:
     @staticmethod
     def _entry_digest(previous: bytes, entry: object) -> bytes:
         value = entry if isinstance(entry, Mapping) else entry.to_dict()
-        return hashlib.sha256(previous + encode_json(value) + b"\n").digest()
+        return hashlib.sha256(previous + _encode_ascii_json_bytes(value) + b"\n").digest()
 
     def _suffix_start(
         self,
@@ -621,16 +570,23 @@ class HistoryIndex:
     ) -> None:
         if not entries:
             return
-        expected_seq = int(
-            connection.execute("SELECT COALESCE(MAX(seq),0) + 1 FROM entries").fetchone()[0]
-        )
+        if self._cached_seq_groups is not None and connection is self._write_conn:
+            expected_seq, history_groups, tui_groups = self._cached_seq_groups
+        else:
+            expected_seq = int(
+                connection.execute(
+                    "SELECT COALESCE(MAX(seq),0) + 1 FROM entries"
+                ).fetchone()[0]
+            )
+            stored = history_status.stored_facts(connection) or {}
+            history_groups = int(stored.get("history_groups", 0))
+            tui_groups = int(stored.get("tui_groups", 0))
         if expected_seq != self._row(entries[0])[0]:
             raise HistoryIndexUnavailableError("history index delta is not contiguous")
-        stored = history_status.stored_facts(connection) or {}
         projected, total, tui_total = self._project_entries(
             entries,
-            int(stored.get("history_groups", 0)),
-            int(stored.get("tui_groups", 0)),
+            history_groups,
+            tui_groups,
         )
         with connection:
             connection.executemany(
@@ -644,7 +600,7 @@ class HistoryIndex:
             )
             from ._rows import row_facts
 
-            lengths = [len(encode_json(entry.to_dict())) + 1 for entry in entries]
+            lengths = [len(_encode_ascii_json_bytes(entry.to_dict())) + 1 for entry in entries]
             offset = int(history_status.facts(facts)["byte_boundary"]) - sum(lengths)
             warm_rows = []
             for entry, length in zip(entries, lengths, strict=True):
@@ -668,6 +624,13 @@ class HistoryIndex:
             self._status_projection = history_status.update(
                 connection, self._status_projection, entries
             )
+        if connection is self._write_conn:
+            last_seq = (
+                entries[-1]["seq"]
+                if isinstance(entries[-1], Mapping)
+                else entries[-1].seq
+            )
+            self._cached_seq_groups = (last_seq + 1, total, tui_total)
 
     def catch_up_validated(
         self, source_facts: object, validated_rows: Sequence[object]
@@ -776,18 +739,16 @@ class HistoryIndex:
             self._check_open()
             if self._observer:
                 raise HistoryIndexUnavailableError("observer index is read-only")
-            connection: sqlite3.Connection | None = None
             try:
-                connection = self._connection(write=True)
+                connection = self._get_write_connection()
                 self._append_entries(connection, facts, entries)
                 self._available = True
             except HistoryIndexError:
+                self._close_write_conn()
                 raise
             except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+                self._close_write_conn()
                 raise HistoryIndexUnavailableError("history index commit failed") from exc
-            finally:
-                if connection is not None:
-                    connection.close()
 
     def _page_bounds(
         self, request: Mapping[str, object], total: int
@@ -819,7 +780,7 @@ class HistoryIndex:
         groups: list[list[ConversationEntry]] = [[] for _ in range(stop - start)]
         request_ids: set[str] = set()
         for seq, entry_id, parent_id, lane, entry_type, data_json, group in raw:
-            data = json.loads(data_json)
+            data = _json_loads(data_json)
             if entry_type == "approval_resolution":
                 request_ids.add(data["request_id"])
             if entry_type == "client_delivery" and data.get("status") in {"delivered", "dropped"}:
@@ -828,7 +789,7 @@ class HistoryIndex:
                     (data.get("delivery_id"),),
                 ).fetchone()
                 if accepted is not None:
-                    data = {**data, "_accepted_message": json.loads(accepted[0])}
+                    data = {**data, "_accepted_message": _json_loads(accepted[0])}
             groups[int(group) - start].append(
                 ConversationEntry(seq, entry_id, parent_id, lane, entry_type, data)
             )
@@ -841,7 +802,7 @@ class HistoryIndex:
             return {}
         placeholders = ",".join("?" for _ in request_ids)
         return {
-            request_id: json.loads(tool_call)
+            request_id: _json_loads(tool_call)
             for request_id, tool_call in connection.execute(
                 f"SELECT request_id,tool_call FROM approval_calls WHERE request_id IN ({placeholders})",
                 tuple(request_ids),
@@ -935,7 +896,7 @@ class HistoryIndex:
             groups = tuple(
                 (
                     ConversationEntry(
-                        seq, entry_id, parent_id, lane, entry_type, json.loads(data)
+                        seq, entry_id, parent_id, lane, entry_type, _json_loads(data)
                     ),
                 )
                 for seq, entry_id, parent_id, lane, entry_type, data in rows
@@ -981,7 +942,7 @@ class HistoryIndex:
                 return None
             seq, entry_id, parent_id, lane, entry_type, data = row
             return ConversationEntry(
-                seq, entry_id, parent_id, lane, entry_type, json.loads(data)
+                seq, entry_id, parent_id, lane, entry_type, _json_loads(data)
             )
 
     def tool_call_dependency(
@@ -1008,7 +969,7 @@ class HistoryIndex:
                     "message": {
                         "role": "assistant",
                         "content": [
-                            {"type": "tool_use", "tool_call": json.loads(call_data)}
+                            {"type": "tool_use", "tool_call": _json_loads(call_data)}
                         ],
                     }
                 },
@@ -1060,7 +1021,7 @@ class HistoryIndex:
         if not rows:
             return None
         request_entry_id, tool_call, decision = rows[0]
-        return IndexedApprovalState(request_entry_id, json.loads(tool_call), decision)
+        return IndexedApprovalState(request_entry_id, _json_loads(tool_call), decision)
 
     def approval_resolution(
         self, facts: object, request_id: str
@@ -1073,7 +1034,7 @@ class HistoryIndex:
         return (
             None
             if not rows
-            else IndexedApprovalResolution(json.loads(rows[0][0]))
+            else IndexedApprovalResolution(_json_loads(rows[0][0]))
         )
 
     def pending_approval_page(
@@ -1103,7 +1064,7 @@ class HistoryIndex:
         )
         seqs = {row[1] for row in rows}
         return IndexedPendingApprovalPage(
-            tuple((request_id, json.loads(tool_call)) for request_id, _seq, tool_call in rows),
+            tuple((request_id, _json_loads(tool_call)) for request_id, _seq, tool_call in rows),
             int(rows[-1][1]) if len(seqs) == limit else None,
         )
 
@@ -1113,6 +1074,7 @@ class HistoryIndex:
     def close(self) -> None:
         with self._lock:
             self._closed = True
+            self._close_write_conn()
 
 
 def _rebuild_history_index(store: ConversationStore) -> dict[str, object]:
@@ -1311,7 +1273,7 @@ class HistoryPageStoreMixin:
         digest = self._entry_prefix_digest
         for entry in entries:
             digest = self._next_entry_prefix_digest(
-                digest, encode_json(entry.to_dict()) + b"\n"
+                digest, _encode_ascii_json_bytes(entry.to_dict()) + b"\n"
             )
         facts = self._history_index_facts()
         last = entries[-1]

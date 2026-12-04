@@ -37,38 +37,50 @@ def _log_path(directory: Path) -> Path:
 
 def _retain_logs(directory: Path) -> None:
     now_ns = time.time_ns()
-    for temp in directory.glob(".*.tmp"):
-        try:
-            fd = os.open(temp, os.O_RDONLY | os.O_NOFOLLOW)
-            try:
-                # never lock a fresh temp: its owner's own non-blocking lock would fail
-                stale = now_ns - os.fstat(fd).st_mtime_ns > _TUI_STDERR_TEMP_MAX_AGE_NS
-                if stale:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    locked = os.fstat(fd)
+    candidates: list[tuple[str, os.stat_result]] = []
+    total = 0
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                name = entry.name
+                if name.startswith(".") and name.endswith(".tmp"):
+                    temp_path = entry.path
                     try:
-                        current = os.stat(temp, follow_symlinks=False)
+                        fd = os.open(temp_path, os.O_RDONLY | os.O_NOFOLLOW)
+                        try:
+                            # never lock a fresh temp: its owner's own non-blocking lock would fail
+                            stale = (
+                                now_ns - os.fstat(fd).st_mtime_ns
+                                > _TUI_STDERR_TEMP_MAX_AGE_NS
+                            )
+                            if stale:
+                                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                locked = os.fstat(fd)
+                                try:
+                                    current = os.stat(temp_path, follow_symlinks=False)
+                                except OSError:
+                                    continue
+                                if (locked.st_dev, locked.st_ino) == (
+                                    current.st_dev,
+                                    current.st_ino,
+                                ):
+                                    os.unlink(temp_path)
+                        finally:
+                            os.close(fd)
                     except OSError:
                         continue
-                    if (locked.st_dev, locked.st_ino) == (current.st_dev, current.st_ino):
-                        os.unlink(temp)
-            finally:
-                os.close(fd)
-        except OSError:
-            continue
-    candidates: list[tuple[Path, os.stat_result]] = []
-    try:
-        for path in directory.glob("*.log"):
-            try:
-                candidates.append((path, os.stat(path, follow_symlinks=False)))
-            except OSError:
-                continue
+                elif name.endswith(".log"):
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    candidates.append((entry.path, st))
+                    total += st.st_size
     except OSError:
         return
-    candidates.sort(key=lambda item: item[1].st_mtime_ns)
-    total = sum(stat.st_size for _, stat in candidates)
     if total <= _TUI_STDERR_MAX_BYTES:
         return
+    candidates.sort(key=lambda item: item[1].st_mtime_ns)
     for path, candidate in candidates:
         if total <= _TUI_STDERR_MAX_BYTES:
             break

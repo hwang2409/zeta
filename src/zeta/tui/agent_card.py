@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import replace
 from pathlib import Path
 from time import monotonic as _monotonic
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from prompt_toolkit.application.current import get_app
 from prompt_toolkit.document import Document
@@ -21,13 +21,9 @@ from prompt_toolkit.mouse_events import MouseEvent, MouseEventType
 from rich.console import Console
 from rich.text import Text
 
-from ..agent.child_stream import live_child_text
-from ..core.agent_progress import live_agent_lifecycle, overlay_agent_progress
-from ..core.checkpoints import ConversationIntegrityError
-from ..core.session_files import SessionError
-from ..core.store import ConversationStore
-from ..protocol.terminal_error import read_terminal_error
-from ..protocol.types import Message, ToolCall
+if TYPE_CHECKING:
+    from ..core.store import ConversationStore
+    from ..protocol.types import Message, ToolCall
 from . import theme
 from .agent_view_state import (
     _TERMINAL_AGENT_STATES,
@@ -65,7 +61,6 @@ from .cards.agent_sync import (
     candidate_paths,
     registered_child_markers,
 )
-from .cards.base import strip_terminal_controls
 from .cards.shared import (
     MAX_CARD_COLUMNS,
     MAX_CARD_LINES,
@@ -77,10 +72,11 @@ from .cards.shared import (
 from .cards.shared import (
     scan_tool_output as _scan_tool_output,
 )
-from .cards.tool import TOOL_CARD_REGISTRY, register_tool_card
-from .checkpoints import render_replayed_message
 from .todo import TodoSnapshot
 from .user import displayed_user_text, user_message
+
+if TYPE_CHECKING:
+    from .cards.tool import TOOL_CARD_REGISTRY, register_tool_card
 
 __all__ = [
     "MAX_AGENT_SCAN_BYTES",
@@ -107,6 +103,18 @@ __all__ = [
 
 _AGENT_REFRESH_INTERVAL_SECONDS = 1.0
 _AGENT_IDLE_REFRESH_INTERVAL_SECONDS = 4.0
+
+_LAZY_TOOL_CARD_EXPORTS = frozenset({"TOOL_CARD_REGISTRY", "register_tool_card"})
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_TOOL_CARD_EXPORTS:
+        from .cards import tool as _tool_cards
+
+        value = getattr(_tool_cards, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 async def _anchored_pages(source: Any, anchor: tuple[Any, ...] | None) -> tuple[Any, ...]:
@@ -552,7 +560,7 @@ class AgentTranscriptControl(UIControl):
                     await prepared_source.close()
                     raise
             if generation != self._activation_generation:
-                if prepared_source not in {None, self._root_source}:
+                if prepared_source is not None and prepared_source is not self._root_source:
                     await prepared_source.close()
                 return
 
@@ -562,7 +570,7 @@ class AgentTranscriptControl(UIControl):
                     prepared_source, state.anchor if state is not None else None
                 )
             if generation != self._activation_generation:
-                if prepared_source not in {None, self._root_source}:
+                if prepared_source is not None and prepared_source is not self._root_source:
                     await prepared_source.close()
                 return
             endpoint = (
@@ -582,7 +590,7 @@ class AgentTranscriptControl(UIControl):
                 else True
             )
             if not committed:
-                if prepared_source not in {None, self._root_source}:
+                if prepared_source is not None and prepared_source is not self._root_source:
                     await prepared_source.close()
                 return
 
@@ -643,22 +651,25 @@ class AgentTranscriptControl(UIControl):
         except asyncio.CancelledError:
             if committed and self._rollback_path is not None:
                 self._rollback_path(generation)
-            if prepared_source not in {None, self._root_source, self._source}:
+            if prepared_source is not None and prepared_source is not self._root_source and prepared_source is not self._source:
                 await prepared_source.close()
             raise
-        except (ConversationIntegrityError, OSError, SessionError, ValueError):
+        except Exception as exc:
+            from ..core.checkpoints import ConversationIntegrityError
+            from ..core.session_files import SessionError
+
+            if not isinstance(exc, (ConversationIntegrityError, OSError, SessionError, ValueError)):
+                if self._rollback_path is not None:
+                    self._rollback_path(generation)
+                if prepared_source is not None and prepared_source is not self._root_source and prepared_source is not self._source:
+                    await prepared_source.close()
+                raise
             if self._rollback_path is not None:
                 self._rollback_path(generation)
-            if prepared_source not in {None, self._root_source, self._source}:
+            if prepared_source is not None and prepared_source is not self._root_source and prepared_source is not self._source:
                 await prepared_source.close()
             if self._invalidate is not None:
                 self._invalidate()
-        except Exception:
-            if self._rollback_path is not None:
-                self._rollback_path(generation)
-            if prepared_source not in {None, self._root_source, self._source}:
-                await prepared_source.close()
-            raise
         finally:
             if generation == self._activation_generation and path == self._pending_path:
                 self._pending_path = None
@@ -695,26 +706,29 @@ class AgentTranscriptControl(UIControl):
         self._live_text = ""
         self._live_unit = None
         provider = self._source.replay_provider if self._source is not None else None
-        for page in pages:
-            for unit in page.units:
-                entry = unit.value
-                if getattr(entry, "type", None) != "message" or entry.message is None:
-                    continue
-                self.transcript.begin_history_entry(unit.entry_id)
-                try:
-                    render_replayed_message(
-                        entry.message,
-                        presenter=self.presenter,
-                        print_user=self._print_user,
-                        print_unit=self.presenter.print_unit,
-                        tool_calls=self._tool_calls,
-                        include_thoughts=True,
-                        replay_tool_results=True,
-                        replay_tool_starts=True,
-                        provider=provider,
-                    )
-                finally:
-                    self.transcript.end_history_entry()
+        if pages:
+            from .checkpoints import render_replayed_message
+
+            for page in pages:
+                for unit in page.units:
+                    entry = unit.value
+                    if getattr(entry, "type", None) != "message" or entry.message is None:
+                        continue
+                    self.transcript.begin_history_entry(unit.entry_id)
+                    try:
+                        render_replayed_message(
+                            entry.message,
+                            presenter=self.presenter,
+                            print_user=self._print_user,
+                            print_unit=self.presenter.print_unit,
+                            tool_calls=self._tool_calls,
+                            include_thoughts=True,
+                            replay_tool_results=True,
+                            replay_tool_starts=True,
+                            provider=provider,
+                        )
+                    finally:
+                        self.transcript.end_history_entry()
         self.render_live_text()
         if not follow_tail and anchor is not None:
             self.transcript.restore_durable_scroll_anchor(anchor)
@@ -722,16 +736,18 @@ class AgentTranscriptControl(UIControl):
     def render_live_text(self) -> None:
         """Update the transient tail without rebuilding the durable pages."""
         path = self._path
-        text = (
-            live_child_text(path)
-            if path is not None and path != self._root_path
-            and not self._history_pager.can_load_newer
-            else ""
-        )
+        if path is not None and path != self._root_path and not self._history_pager.can_load_newer:
+            from ..agent.child_stream import live_child_text
+
+            text = live_child_text(path)
+        else:
+            text = ""
         if text == self._live_text:
             return
         self._live_text = text
         if text:
+            from .cards.base import strip_terminal_controls
+
             rendered = Text(strip_terminal_controls(text), style=theme.BODY)
             if self._live_unit is None:
                 self._live_unit = self.transcript.append(rendered)
@@ -1205,6 +1221,8 @@ class AgentNavigation:
         if cached is None or cached[0] != key:
             cached = (key, _durable_agent_metadata(path, fallback))
             self._metadata_cache[path] = cached
+        from ..core.agent_progress import live_agent_lifecycle, overlay_agent_progress
+
         return overlay_agent_progress(cached[1], live_agent_lifecycle(lifecycle_path))
 
     def _root_entry(self) -> AgentEntry:
@@ -1373,10 +1391,13 @@ class AgentNavigation:
         entries.extend(children)
         if path == self.root_path and not children and len(entries) == 1:
             entries.clear()
-        terminal_error = (
-            read_terminal_error(_durable_agent_metadata(path).get("terminal_error"))
-            if path != self.root_path else None
-        )
+        terminal_error = None
+        if path != self.root_path:
+            from ..protocol.terminal_error import read_terminal_error
+
+            terminal_error = read_terminal_error(
+                _durable_agent_metadata(path).get("terminal_error")
+            )
         return _PreparedNavigation(tuple(entries), terminal_error["message"] if terminal_error else None)
 
     def _commit_view_path(

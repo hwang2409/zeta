@@ -62,11 +62,44 @@ type NotificationSelector = Callable[
 ]
 
 _LOGGER = logging.getLogger(__name__)
-_MUTATION_ONLY_KINDS = {
-    "child_question_close",
-    "child_question_reroute",
-    "question_answer_ack",
+_MUTATION_ONLY_KINDS = frozenset(
+    {
+        "child_question_close",
+        "child_question_reroute",
+        "question_answer_ack",
+    }
+)
+_DURABLE_KIND_BY_DELIVERY_KIND: Mapping[str, str] = {
+    "task_exit": "task_exited",
+    "inbox": "project_inbox",
+    "child_completion": "agent_completion",
+    "macro_completion": "agent_completion",
 }
+_COMPLETION_DELIVERY_KINDS = frozenset({"child_completion", "macro_completion"})
+_DEDUPE_KEY_FIELD: Mapping[str, str] = {
+    "task_exit": "task_id",
+    "inbox": "project_id",
+    "child_question": "question_id",
+}
+_CLOSE_QUEUE_INTENTS = frozenset({"segment_end", "foreground_end", "finish"})
+_VALID_DELIVERY_KINDS = frozenset(
+    {
+        "task_exit",
+        "inbox",
+        "child_idle",
+        "child_hold",
+        "child_question",
+        "child_question_close",
+        "child_question_reroute",
+        "question_answer_ack",
+        "child_completion",
+        "macro_completion",
+    }
+)
+_DEDUPE_REQUIRED_KINDS = frozenset(
+    {"task_exit", "inbox", "child_question", "child_completion"}
+)
+_AFTER_COMMIT_KINDS = frozenset({"inbox", "child_completion", "macro_completion"})
 
 type SettleOutcome = Literal["keep", "fold", "ack_moot"]
 type LateOutcome = Literal["reroute", "keep", "ack_moot"]
@@ -201,12 +234,7 @@ def _commit_delivery_input(
     kind = item.kind
     if kind in _MUTATION_ONLY_KINDS:
         return _commit_notification_mutation(store, kind, data)
-    durable_kind = {
-        "task_exit": "task_exited",
-        "inbox": "project_inbox",
-        "child_completion": "agent_completion",
-        "macro_completion": "agent_completion",
-    }.get(kind, kind)
+    durable_kind = _DURABLE_KIND_BY_DELIVERY_KIND.get(kind, kind)
     data["kind"] = durable_kind
     data.setdefault("origin", MessageOrigin.NOTIFICATION.value)
     validate_notification_data(data)
@@ -254,12 +282,14 @@ def _commit_delivery_input(
                 result_entries = (store._snapshot_entry(existing),)
                 default_changed = False
         elif kind == "inbox" and (
+            (project_id := data.get("project_id")) is not None or True
+        ) and (
             pending := next(
                 (
                     entry
                     for entry in store._delivery_fold.active_notifications.values()
                     if entry.data.get("kind") == "project_inbox"
-                    and entry.data.get("project_id") == data.get("project_id")
+                    and entry.data.get("project_id") == project_id
                 ),
                 None,
             )
@@ -292,7 +322,7 @@ def _existing_notification(
     data: Mapping[str, Any],
     dedupe_key: str | None,
 ) -> ConversationEntry | None:
-    if kind in {"child_completion", "macro_completion"}:
+    if kind in _COMPLETION_DELIVERY_KINDS:
         child_id = data.get("child_instance_id")
         if type(child_id) is str:
             return store._delivery_fold.completions_by_child.get(child_id)
@@ -302,22 +332,26 @@ def _existing_notification(
         task_id = data.get("task_id")
         if type(task_id) is str:
             return store.task_exit_notification(task_id)
-    key_field = {
-        "task_exit": "task_id",
-        "inbox": "project_id",
-        "child_question": "question_id",
-    }.get(kind)
+    key_field = _DEDUPE_KEY_FIELD.get(kind)
     if key_field is None:
         return None
+    target_key = data.get(key_field)
+    if kind == "inbox":
+        target_msg_ids = data.get("message_ids")
+        return next(
+            (
+                entry
+                for entry in store._delivery_fold.active_notifications.values()
+                if entry.data.get(key_field) == target_key
+                and entry.data.get("message_ids") == target_msg_ids
+            ),
+            None,
+        )
     return next(
         (
             entry
             for entry in store._delivery_fold.active_notifications.values()
-            if entry.data.get(key_field) == data.get(key_field)
-            and (
-                kind != "inbox"
-                or entry.data.get("message_ids") == data.get("message_ids")
-            )
+            if entry.data.get(key_field) == target_key
         ),
         None,
     )
@@ -342,12 +376,14 @@ def _commit_notification_mutation(
 def _question_answer_ack_rows(
     store: ConversationStore, data: Mapping[str, Any]
 ) -> tuple[list[ConversationEntry], list[tuple[str, dict[str, Any]]]]:
+    child_id = data.get("child_instance_id")
+    question_id = data.get("question_id")
     entries = [
         entry
         for entry in store._delivery_fold.active_notifications.values()
         if entry.data.get("kind") == "child_question"
-        and entry.data.get("child_instance_id") == data.get("child_instance_id")
-        and entry.data.get("question_id") == data.get("question_id")
+        and entry.data.get("child_instance_id") == child_id
+        and entry.data.get("question_id") == question_id
     ]
     rows = [("notification_ack", {"notification_id": entry.id}) for entry in entries]
     return entries, rows
@@ -357,12 +393,14 @@ def _child_question_mutation_rows(
     store: ConversationStore, kind: DeliveryKind, data: Mapping[str, Any]
 ) -> tuple[list[ConversationEntry], list[tuple[str, dict[str, Any]]]]:
     child_id = data.get("child_instance_id")
+    has_question_id = "question_id" in data
+    target_question_id = data.get("question_id") if has_question_id else None
     entries = [
         entry
         for entry in store._delivery_fold.active_notifications.values()
         if entry.data.get("kind") == "child_question"
         and entry.data.get("child_instance_id") == child_id
-        and ("question_id" not in data or entry.data.get("question_id") == data["question_id"])
+        and (not has_question_id or entry.data.get("question_id") == target_question_id)
     ]
     rows: list[tuple[str, dict[str, Any]]] = []
     if kind == "child_question_close" and "question_id" in data and not entries:
@@ -542,23 +580,16 @@ def _acknowledge_staged_delivery(
         prompt_entry = store._delivery_fold.active_prompts.get(prompt_id or "")
         if prompt_entry is not None:
             rows.append(("pending_prompt_ack", {"prompt_id": prompt_id}))
-        live_ids = {
-            entry_id
-            for entry_id in notification_ids
-            if entry_id in store._delivery_fold.active_notifications
-        }
-        notifications = tuple(
-            store._snapshot_entry(store._delivery_fold.active_notifications[entry_id])
-            for entry_id in notification_ids
-            if entry_id in live_ids
-        )
+        active = store._delivery_fold.active_notifications
+        notifications_list: list[ConversationEntry] = []
+        for entry_id in notification_ids:
+            entry = active.get(entry_id)
+            if entry is not None:
+                notifications_list.append(store._snapshot_entry(entry))
+                rows.append(("notification_ack", {"notification_id": entry_id}))
+        notifications = tuple(notifications_list)
         delivered_prompt = (
             store._snapshot_entry(prompt_entry) if prompt_entry is not None else None
-        )
-        rows.extend(
-            ("notification_ack", {"notification_id": entry_id})
-            for entry_id in notification_ids
-            if entry_id in live_ids
         )
         if rows:
             store._append_many_unlocked(rows)
@@ -570,12 +601,10 @@ def _admit_terminal(
 ) -> tuple[bool, bool]:
     with store.pending_prompt_queue._lock():
         prompts = store.pending_prompt_queue._pending_unlocked()
-        notifications = [
-            entry
+        pending = bool(prompts) or any(
+            entry.data.get("display_only") is not True
             for entry in store._delivery_fold.active_notifications.values()
-            if entry.data.get("display_only") is not True
-        ]
-        pending = bool(prompts or notifications)
+        )
         if intent == "segment_end" and not pending:
             # A segment_end pass that finds nothing pending means the run ended
             # (run_consumer always breaks after it). Refuse any later prompt.
@@ -583,7 +612,7 @@ def _admit_terminal(
         closed = False
         if (
             not pending
-            and intent in {"segment_end", "foreground_end", "finish"}
+            and intent in _CLOSE_QUEUE_INTENTS
             and not store.pending_prompt_queue._queue_closed_unlocked()
         ):
             store._append_row_unlocked("pending_queue_closed", {})
@@ -671,31 +700,13 @@ def validate_delivery_input(item: DeliveryInput) -> DeliverySource:
         return "prompt"
     if not isinstance(item, NotificationInput):
         raise TypeError("delivery input must be PromptInput or NotificationInput")
-    if item.kind not in {
-        "task_exit",
-        "inbox",
-        "child_idle",
-        "child_hold",
-        "child_question",
-        "child_question_close",
-        "child_question_reroute",
-        "question_answer_ack",
-        "child_completion",
-        "macro_completion",
-    }:
+    if item.kind not in _VALID_DELIVERY_KINDS:
         raise ValueError("unknown delivery kind")
     if not item.data:
         raise ValueError("notification data must not be empty")
-    if (
-        item.kind in {"task_exit", "inbox", "child_question", "child_completion"}
-        and not item.dedupe_key
-    ):
+    if item.kind in _DEDUPE_REQUIRED_KINDS and not item.dedupe_key:
         raise ValueError(f"{item.kind} requires a dedupe key")
-    if item.after_commit is not None and item.kind not in {
-        "inbox",
-        "child_completion",
-        "macro_completion",
-    }:
+    if item.after_commit is not None and item.kind not in _AFTER_COMMIT_KINDS:
         raise ValueError("after_commit is not valid for this delivery kind")
     if item.tui_presented and item.kind != "task_exit":
         raise ValueError("tui_presented is only valid for task exits")

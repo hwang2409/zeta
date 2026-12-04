@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import inspect
 import os
+from bisect import bisect_right
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -125,7 +126,7 @@ class UsageTracker:
 
     def _record_cost_delta(self, current: Mapping[str, int], model: str) -> None:
         snapshot = usage_delta(current, self._cost_baseline, 0, model)
-        self._cost_baseline = dict(current)
+        self._cost_baseline = current if type(current) is dict else dict(current)
         if snapshot.cache_total or snapshot.output_tokens:
             if self.provider is not None:
                 snapshot = replace(
@@ -268,7 +269,8 @@ Keep the file concise. Record useful commands, an architecture map, and project 
 def context_window(provider: str, model: str) -> int | None:
     """Return a model's published context window, or None when unknown."""
 
-    return MODEL_CONTEXT_WINDOWS.get(provider, {}).get(model)
+    windows = MODEL_CONTEXT_WINDOWS.get(provider)
+    return None if windows is None else windows.get(model)
 
 
 def budget_for_model(provider: str, model: str) -> int:
@@ -346,10 +348,12 @@ def compaction_summary(
     entries: Sequence[ConversationEntry],
     token_counter: Callable[[Message], int],
     turn: int,
+    *,
+    _by_id: dict[str, ConversationEntry] | None = None,
 ) -> CompactionSummary:
     """Build display data from one durable compaction marker."""
 
-    source_messages, entries_folded = _compaction_source(marker, entries)
+    source_messages, entries_folded = _compaction_source(marker, entries, by_id=_by_id)
     marker_message, summary = _compaction_replacements(marker)
     source_tokens = sum(token_counter(message) for message in source_messages)
     return CompactionSummary(
@@ -365,17 +369,20 @@ def compaction_summary(
 def _compaction_source(
     marker: ConversationEntry,
     entries: Sequence[ConversationEntry],
+    *,
+    by_id: dict[str, ConversationEntry] | None = None,
 ) -> tuple[list[Message], int]:
     start = marker.data["source_seq_start"]
     end = marker.data["source_seq_end"]
     replaces = marker.data.get("replaces", [])
-    by_id = {entry.id: entry for entry in entries}
+    if by_id is None and replaces:
+        by_id = {entry.id: entry for entry in entries}
     source_messages: list[Message] = []
     entries_folded = 0
     consumed: set[str] = set()
     replaced_ranges: list[tuple[int, int]] = []
     for entry_id in replaces:
-        entry = by_id.get(entry_id)
+        entry = by_id.get(entry_id) if by_id is not None else None
         if entry is None:
             continue
         consumed.add(entry.id)
@@ -392,11 +399,14 @@ def _compaction_source(
             continue
         if not (start <= entry.seq <= end):
             continue
-        if any(lo <= entry.seq <= hi for lo, hi in replaced_ranges):
+        if replaced_ranges and any(lo <= entry.seq <= hi for lo, hi in replaced_ranges):
             continue
-        if not _is_folded_message(entry):
+        message = Message.from_dict(entry.data["message"])
+        if message.role is MessageRole.COMPACTION or message.metadata.get(
+            "compaction_summary"
+        ):
             continue
-        source_messages.append(Message.from_dict(entry.data["message"]))
+        source_messages.append(message)
         entries_folded += 1
     return source_messages, entries_folded
 
@@ -440,16 +450,21 @@ def usage_delta(
 ) -> UsageSnapshot:
     """Build one turn snapshot from cumulative counter deltas."""
 
-    def delta(name: str) -> int:
-        return max(0, current.get(name, 0) - previous.get(name, 0))
-
     return UsageSnapshot(
         turn=turn,
         model=model,
-        input_tokens=delta("input_tokens"),
-        output_tokens=delta("output_tokens"),
-        cache_read_input_tokens=delta("cache_read_input_tokens"),
-        cache_creation_input_tokens=delta("cache_creation_input_tokens"),
+        input_tokens=max(0, current.get("input_tokens", 0) - previous.get("input_tokens", 0)),
+        output_tokens=max(0, current.get("output_tokens", 0) - previous.get("output_tokens", 0)),
+        cache_read_input_tokens=max(
+            0,
+            current.get("cache_read_input_tokens", 0)
+            - previous.get("cache_read_input_tokens", 0),
+        ),
+        cache_creation_input_tokens=max(
+            0,
+            current.get("cache_creation_input_tokens", 0)
+            - previous.get("cache_creation_input_tokens", 0),
+        ),
     )
 
 
@@ -469,7 +484,8 @@ LONG_CONTEXT_MODELS = frozenset(
 def _snapshot_cost(provider: str, snapshot: UsageSnapshot) -> float | None:
     if snapshot.model is None:
         return None
-    pricing = MODEL_PRICES.get(provider, {}).get(snapshot.model)
+    provider_prices = MODEL_PRICES.get(provider)
+    pricing = None if provider_prices is None else provider_prices.get(snapshot.model)
     if pricing is None:
         return None
     multiplier = (
@@ -493,22 +509,32 @@ def compaction_history(
 ) -> tuple[CompactionSummary, ...]:
     """Convert durable compaction markers into ordered display data."""
 
-    markers = [entry for entry in entries if entry.type == "compaction"]
+    markers: list[ConversationEntry] = []
+    user_seqs: list[int] = []
+    user_role = MessageRole.USER.value
+    for entry in entries:
+        if entry.type == "compaction":
+            markers.append(entry)
+        elif (
+            entry.type == "message"
+            and entry.data["message"].get("role") == user_role
+        ):
+            user_seqs.append(entry.seq)
+    if not markers:
+        return ()
+    user_seqs.sort()
+    by_id = (
+        {entry.id: entry for entry in entries}
+        if any(marker.data.get("replaces") for marker in markers)
+        else None
+    )
     return tuple(
         compaction_summary(
             marker,
             entries,
             token_counter,
-            max(
-                1,
-                sum(
-                    entry.type == "message"
-                    and Message.from_dict(entry.data["message"]).role
-                    is MessageRole.USER
-                    for entry in entries
-                    if entry.seq <= marker.seq
-                ),
-            ),
+            max(1, bisect_right(user_seqs, marker.seq)),
+            _by_id=by_id,
         )
         for marker in markers
     )
@@ -821,9 +847,10 @@ def _format_status(status: SlashStatus) -> str:
 def _format_estimated_cost(status: SlashStatus) -> str:
     """Estimate cost only when each turn has a known model and rate."""
 
+    provider_prices = MODEL_PRICES.get(status.provider)
     usage = status.usage_cost_by_model or status.usage_history
     if not usage:
-        if MODEL_PRICES.get(status.provider, {}).get(status.model) is None:
+        if provider_prices is None or provider_prices.get(status.model) is None:
             return f"unavailable (unknown model: {status.model})"
         return "unavailable (model attribution unavailable)"
     if status.usage_cost_by_model and all(
@@ -839,7 +866,7 @@ def _format_estimated_cost(status: SlashStatus) -> str:
     for snapshot in usage:
         if snapshot.model is None:
             return "unavailable (model attribution unavailable)"
-        pricing = MODEL_PRICES.get(status.provider, {}).get(snapshot.model)
+        pricing = None if provider_prices is None else provider_prices.get(snapshot.model)
         if pricing is None:
             return f"unavailable (unknown model: {snapshot.model})"
         if snapshot.cache_creation_input_tokens and pricing.cache_write is None:
@@ -916,21 +943,10 @@ def _memory_mutates(args: str) -> bool:
     )
 
 
-def _memory_read_only(args: str) -> bool:
-    action = args.strip()
-    return action in {"", "retry", "log"} or action.startswith("log ")
-
-
-def _vim_mutates(args: str) -> bool:
-    return args.strip().lower() in {"on", "off", "toggle"}
-
-
-def _project_mutates(args: str) -> bool:
-    return args.strip() == "init"
-
-
-def _mcp_mutates(args: str) -> bool:
-    return args.strip().partition(" ")[0] in {
+_MEMORY_READ_ONLY_ACTIONS = frozenset(("", "retry", "log"))
+_VIM_MUTATING_ARGS = frozenset(("on", "off", "toggle"))
+_MCP_MUTATING_ACTIONS = frozenset(
+    (
         "add",
         "remove",
         "enable",
@@ -940,11 +956,30 @@ def _mcp_mutates(args: str) -> bool:
         "auth",
         "logout",
         "reconnect",
-    }
+    )
+)
+_DECISIONS_MUTATING_ACTIONS = frozenset(("dismiss", "reply"))
+
+
+def _memory_read_only(args: str) -> bool:
+    action = args.strip()
+    return action in _MEMORY_READ_ONLY_ACTIONS or action.startswith("log ")
+
+
+def _vim_mutates(args: str) -> bool:
+    return args.strip().lower() in _VIM_MUTATING_ARGS
+
+
+def _project_mutates(args: str) -> bool:
+    return args.strip() == "init"
+
+
+def _mcp_mutates(args: str) -> bool:
+    return args.strip().partition(" ")[0] in _MCP_MUTATING_ACTIONS
 
 
 def _decisions_mutates(args: str) -> bool:
-    return args.strip().partition(" ")[0] in {"dismiss", "reply"}
+    return args.strip().partition(" ")[0] in _DECISIONS_MUTATING_ACTIONS
 
 
 def create_slash_registry(

@@ -14,6 +14,8 @@ from typing import Any, ClassVar, TypeVar
 
 import httpx
 
+from zeta.protocol._fast_json import loads as fast_json_loads
+
 from ..accounts.store import refresh_client_borrow
 from ..runtime._async_close import (
     CloseFailureReporter,
@@ -167,30 +169,38 @@ class SSEEventAccumulator[ErrorT: RuntimeError]:
     def feed(self, line: str) -> tuple[str, dict[str, Any]] | None:
         if not line:
             return self.finish()
-        if line.startswith(":"):
-            return None
-        field, _, value = line.partition(":")
-        value = value.removeprefix(" ")
-        if field == "event":
-            self.event = value
-        elif field == "data":
-            self.data.append(value)
+        first = line[0]
+        if first == "d":
+            if line.startswith("data:"):
+                self.data.append(
+                    line[6:] if len(line) > 5 and line[5] == " " else line[5:]
+                )
+        elif first == "e" and line.startswith("event:"):
+            self.event = (
+                line[7:] if len(line) > 6 and line[6] == " " else line[6:]
+            )
         return None
 
     def finish(self) -> tuple[str, dict[str, Any]] | None:
-        if not self.data:
+        data = self.data
+        if not data:
             self.event = "message"
             return None
         event = self.event
-        value = "\n".join(self.data)
+        value = data[0] if len(data) == 1 else "\n".join(data)
         self.event = "message"
-        self.data = []
+        data.clear()
         if value == "[DONE]":
             return event, {"type": "done"}
         try:
-            payload = json.loads(value)
-        except (json.JSONDecodeError, TypeError) as exc:
-            raise self.error_type(f"{self.provider} returned invalid SSE JSON") from exc
+            payload = fast_json_loads(value)
+        except (ValueError, TypeError):
+            try:
+                payload = json.loads(value)
+            except (json.JSONDecodeError, TypeError) as exc:
+                raise self.error_type(
+                    f"{self.provider} returned invalid SSE JSON"
+                ) from exc
         if not isinstance(payload, dict):
             raise self.error_type(f"{self.provider} SSE payload is not an object")
         return event, payload
@@ -330,10 +340,13 @@ class StreamProgressDiagnostics:
         self.last_at = time.monotonic()
         self.max_gap_s = 0.0
 
-    def observe(self, record: tuple[str, dict[str, Any]]) -> None:
+    def observe(
+        self, record: tuple[str, dict[str, Any]], *, now: float | None = None
+    ) -> None:
         event, payload = record
         if payload.get("type", event) not in self._NON_PROGRESS_EVENTS:
-            now = time.monotonic()
+            if now is None:
+                now = time.monotonic()
             self.max_gap_s = max(self.max_gap_s, now - self.last_at)
             self.last_at = now
 

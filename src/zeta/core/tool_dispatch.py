@@ -11,6 +11,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
 
+import orjson
+
 from ..protocol.types import (
     StreamEvent,
     StreamEventType,
@@ -23,6 +25,25 @@ from .abort import AbortSignal
 from .agent_progress import read_agent_lifecycle
 
 TaskResult = TypeVar("TaskResult")
+
+_LIFECYCLE_EVENT_TYPES: dict[str, StreamEventType] = {
+    "approval_start": StreamEventType.TOOL_APPROVAL_START,
+    "approval_end": StreamEventType.TOOL_APPROVAL_END,
+    "execution_start": StreamEventType.TOOL_EXECUTION_START,
+    "execution_end": StreamEventType.TOOL_EXECUTION_END,
+}
+
+
+def _can_parallel_call(registry: _ToolRegistry, name: str) -> bool:
+    is_parallel_safe = getattr(registry, "is_parallel_safe", None)
+    if is_parallel_safe is not None:
+        return bool(is_parallel_safe(name)) and not registry.is_code_mode_call(name)
+    definition = registry.definitions_by_name.get(name)
+    return (
+        definition is not None
+        and definition.parallel_safe
+        and not registry.is_code_mode_call(name)
+    )
 
 
 class ToolDispatchCoordinator:
@@ -178,7 +199,10 @@ async def execute_owned_tool(
 
 
 def _json_bytes(value: object) -> int:
-    return len(json.dumps(value, ensure_ascii=False, default=str).encode())
+    try:
+        return len(orjson.dumps(value, default=str))
+    except TypeError:
+        return len(json.dumps(value, ensure_ascii=False, default=str).encode())
 
 
 async def dispatch_tool_calls(
@@ -195,23 +219,35 @@ async def dispatch_tool_calls(
     execution_owner = asyncio.current_task()
     # Advisory output is capped below; lifecycle events must never be dropped.
     stream_updates: asyncio.Queue[StreamEvent] = asyncio.Queue()
+    pending_updates = 0
+
+    def consume_update(event: StreamEvent) -> StreamEvent:
+        nonlocal pending_updates
+        if event.type is StreamEventType.TOOL_EXECUTION_UPDATE:
+            pending_updates -= 1
+        return event
 
     def enqueue_tool_update(event: StreamEvent) -> None:
-        retained: list[StreamEvent] = []
-        while not stream_updates.empty():
-            retained.append(stream_updates.get_nowait())
-        update_count = sum(
-            item.type is StreamEventType.TOOL_EXECUTION_UPDATE for item in retained
-        )
-        if update_count >= 128:
+        nonlocal pending_updates
+        if pending_updates >= 128:
+            retained: list[StreamEvent] = []
+            while not stream_updates.empty():
+                retained.append(stream_updates.get_nowait())
             first_update = next(
-                index
-                for index, item in enumerate(retained)
-                if item.type is StreamEventType.TOOL_EXECUTION_UPDATE
+                (
+                    index
+                    for index, item in enumerate(retained)
+                    if item.type is StreamEventType.TOOL_EXECUTION_UPDATE
+                ),
+                None,
             )
-            del retained[first_update]
-        for queued in retained:
-            stream_updates.put_nowait(queued)
+            if first_update is not None:
+                del retained[first_update]
+                pending_updates -= 1
+            for queued in retained:
+                stream_updates.put_nowait(queued)
+        if event.type is StreamEventType.TOOL_EXECUTION_UPDATE:
+            pending_updates += 1
         stream_updates.put_nowait(event)
 
     def enqueue_tool_lifecycle(
@@ -220,12 +256,7 @@ async def dispatch_tool_calls(
         data: Mapping[str, object] | None = None,
         tool_result: ToolResult | None = None,
     ) -> None:
-        event_type = {
-            "approval_start": StreamEventType.TOOL_APPROVAL_START,
-            "approval_end": StreamEventType.TOOL_APPROVAL_END,
-            "execution_start": StreamEventType.TOOL_EXECUTION_START,
-            "execution_end": StreamEventType.TOOL_EXECUTION_END,
-        }.get(kind)
+        event_type = _LIFECYCLE_EVENT_TYPES.get(kind)
         if event_type is not None:
             stream_updates.put_nowait(
                 StreamEvent(
@@ -277,24 +308,16 @@ async def dispatch_tool_calls(
                 continue
             parallel_calls: list[ToolCall] = []
             registry = loop.tool_registry
-            if registry is not None:
-                definition = registry.definitions_by_name.get(tool_call.name)
-                if (
-                    definition is not None and definition.parallel_safe
-                    and not registry.is_code_mode_call(tool_call.name)
-                ):
-                    parallel_calls.append(calls[call_index])
-                    while call_index + len(parallel_calls) < len(calls):
-                        next_call = calls[call_index + len(parallel_calls)]
-                        if not loop.plan_mode_allows(next_call):
-                            break
-                        next_definition = registry.definitions_by_name.get(next_call.name)
-                        if (
-                            next_definition is None or not next_definition.parallel_safe
-                            or registry.is_code_mode_call(next_call.name)
-                        ):
-                            break
-                        parallel_calls.append(next_call)
+            if registry is not None and _can_parallel_call(registry, tool_call.name):
+                parallel_calls.append(calls[call_index])
+                while call_index + len(parallel_calls) < len(calls):
+                    next_call = calls[call_index + len(parallel_calls)]
+                    if (
+                        not loop.plan_mode_allows(next_call)
+                        or not _can_parallel_call(registry, next_call.name)
+                    ):
+                        break
+                    parallel_calls.append(next_call)
             if len(parallel_calls) > 1:
                 async def run_parallel(tool_call: ToolCall) -> StructuredToolResult:
                     async with coordinator.slot(parallel_safe=True):
@@ -315,7 +338,7 @@ async def dispatch_tool_calls(
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                     if update_task in done:
-                        yield update_task.result()
+                        yield consume_update(update_task.result())
                     else:
                         update_task.cancel()
                         await asyncio.gather(
@@ -348,7 +371,7 @@ async def dispatch_tool_calls(
                         finished.append((tool_call, result))
                     if finished:
                         while not stream_updates.empty():
-                            yield stream_updates.get_nowait()
+                            yield consume_update(stream_updates.get_nowait())
                         for tool_call, result in finished:
                             yield StreamEvent(
                                 StreamEventType.TOOL_EXECUTION_END,
@@ -356,7 +379,7 @@ async def dispatch_tool_calls(
                                 tool_result=result,
                             )
                 while not stream_updates.empty():
-                    yield stream_updates.get_nowait()
+                    yield consume_update(stream_updates.get_nowait())
                 call_index += len(parallel_calls)
                 continue
 
@@ -389,7 +412,7 @@ async def dispatch_tool_calls(
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                     if update_task in done:
-                        yield update_task.result()
+                        yield consume_update(update_task.result())
                     else:
                         update_task.cancel()
                         await asyncio.gather(
@@ -398,7 +421,7 @@ async def dispatch_tool_calls(
                         )
                     if active_task in done:
                         while not stream_updates.empty():
-                            yield stream_updates.get_nowait()
+                            yield consume_update(stream_updates.get_nowait())
                         break
                 result = active_task.result()
                 active_task = None

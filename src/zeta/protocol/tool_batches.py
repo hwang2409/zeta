@@ -7,12 +7,13 @@ from .types import (
     ASSISTANT_RESPONSE_STATE,
     ASSISTANT_RESPONSE_SYNTHETIC,
     FAILED_TURN_MARKER,
+    MESSAGE_ORIGIN_METADATA,
     Message,
+    MessageOrigin,
     MessageRole,
     TextContent,
     ToolResult,
     ToolUseContent,
-    is_passive_harness_message,
 )
 
 logger = logging.getLogger(__name__)
@@ -22,13 +23,25 @@ MAYBE_RUN_TEXT = (
     "interrupted: may or may not have taken effect; check before retrying"
 )
 
+_ASSISTANT = MessageRole.ASSISTANT
+_TOOL_RESULT = MessageRole.TOOL_RESULT
+_HARNESS_NUDGE_VALUE = MessageOrigin.HARNESS_NUDGE.value
+
+
+def _identity_message(message: Message) -> Message:
+    return message
+
+
+def _maybe_run_stand_in(call_id: str) -> Message:
+    return interrupted_tool_result(call_id, not_run=False)
+
 
 def interrupted_tool_result(call_id: str, *, not_run: bool) -> Message:
     """Stand in for the result a dead process never wrote."""
 
     text = NOT_RUN_TEXT if not_run else MAYBE_RUN_TEXT
     return Message(
-        MessageRole.TOOL_RESULT,
+        _TOOL_RESULT,
         [TextContent(text)],
         tool_result=ToolResult(call_id, text, is_error=True),
     )
@@ -54,55 +67,81 @@ def repair_tool_batches[T](
     """
 
     result: list[T] = []
+    result_append = result.append
+    result_extend = result.extend
+    is_identity = message_of is _identity_message
+    n = len(items)
     index = 0
-    while index < len(items):
+    while index < n:
         item = items[index]
-        message = message_of(item)
+        message: Message = item if is_identity else message_of(item)  # type: ignore[assignment]
         index += 1
-        call_ids = _call_ids(message) if message.role is MessageRole.ASSISTANT else []
+        if message.role is not _ASSISTANT:
+            result_append(item)
+            continue
+        call_ids = _call_ids(message)
         if not call_ids:
-            result.append(item)
+            result_append(item)
             continue
         batch_results: list[T] = []
+        by_id: dict[str, T] = {}
         notices: list[T] = []
         # notices not yet followed by a result or anchor of this batch
         pending: list[T] = []
-        while index < len(items):
-            candidate = message_of(items[index])
-            if candidate.role is MessageRole.TOOL_RESULT:
-                batch_results.append(items[index])
-            elif is_passive_harness_message(candidate):
+        while index < n:
+            next_item = items[index]
+            candidate: Message = next_item if is_identity else message_of(next_item)  # type: ignore[assignment]
+            role = candidate.role
+            if role is _TOOL_RESULT:
+                batch_results.append(next_item)
+                tool_result = candidate.tool_result
+                if tool_result is not None and tool_result.tool_call_id not in by_id:
+                    by_id[tool_result.tool_call_id] = next_item
+            elif (
+                candidate.metadata
+                and candidate.metadata.get(MESSAGE_ORIGIN_METADATA)
+                == _HARNESS_NUDGE_VALUE
+            ):
                 # written mid-batch (shell cwd recovery); it follows the results
-                pending.append(items[index])
+                pending.append(next_item)
                 index += 1
                 continue
             elif not _is_anchor(candidate, call_ids):
                 break
-            notices.extend(pending)
-            pending.clear()
+            if pending:
+                notices.extend(pending)
+                pending.clear()
             index += 1
         # trailing notices are not part of the batch; they stay after it
-        index -= len(pending)
-        by_id: dict[str, T] = {}
-        for candidate in batch_results:
-            tool_result = message_of(candidate).tool_result
-            if tool_result is not None:
-                by_id.setdefault(tool_result.tool_call_id, candidate)
-        unique = len(set(call_ids)) == len(call_ids)
-        complete = (
-            unique and len(batch_results) == len(call_ids) and set(by_id) == set(call_ids)
-        )
+        if pending:
+            index -= len(pending)
+        num_calls = len(call_ids)
+        if num_calls == 1:
+            unique = True
+            complete = len(batch_results) == 1 and call_ids[0] in by_id
+        else:
+            call_id_set = set(call_ids)
+            unique = len(call_id_set) == num_calls
+            complete = (
+                unique
+                and len(batch_results) == num_calls
+                and len(by_id) == num_calls
+                and by_id.keys() == call_id_set
+            )
         if complete:
             # parallel results are stored as each call ends; the model sees call order
-            result.append(item)
-            result.extend(by_id[call_id] for call_id in call_ids)
-        elif index == len(items):
-            result.append(item)
-            result.extend(batch_results)
+            result_append(item)
+            for call_id in call_ids:
+                result_append(by_id[call_id])
+        elif index == n:
+            result_append(item)
+            result_extend(batch_results)
         elif unique and not message.metadata.get(FAILED_TURN_MARKER):
-            result.append(item)
-            result.extend(by_id.get(call_id) or stand_in(call_id) for call_id in call_ids)
-        result.extend(notices)
+            result_append(item)
+            for call_id in call_ids:
+                result_append(by_id.get(call_id) or stand_in(call_id))
+        if notices:
+            result_extend(notices)
     return result
 
 
@@ -110,19 +149,21 @@ def _call_ids(message: Message) -> list[str]:
     return [
         block.tool_call.id
         for block in message.content
-        if isinstance(block, ToolUseContent)
+        if type(block) is ToolUseContent
     ]
 
 
 def _is_anchor(message: Message, call_ids: list[str]) -> bool:
-    return (
-        message.role is MessageRole.ASSISTANT
-        and message.metadata.get(ASSISTANT_RESPONSE_STATE) == ASSISTANT_RESPONSE_SYNTHETIC
-        and bool(message.content)
-        and all(
-            isinstance(block, ToolUseContent) and block.tool_call.id in call_ids
-            for block in message.content
-        )
+    if (
+        message.role is not _ASSISTANT
+        or not message.metadata
+        or message.metadata.get(ASSISTANT_RESPONSE_STATE) != ASSISTANT_RESPONSE_SYNTHETIC
+        or not message.content
+    ):
+        return False
+    return all(
+        type(block) is ToolUseContent and block.tool_call.id in call_ids
+        for block in message.content
     )
 
 
@@ -133,36 +174,43 @@ def complete_tool_batches(messages: Sequence[Message]) -> list[Message]:
     Here none exist, so a missing result may or may not have taken effect.
     """
 
-    kept: list[Message] = []
+    kept: list[Message] | None = None
+    previous: Message | None = None
     for index, message in enumerate(messages):
-        previous = messages[index - 1] if index else None
         if (
-            message.role is MessageRole.TOOL_RESULT
+            message.role is _TOOL_RESULT
             and previous is not None
-            and not _call_ids(previous)
             and _is_eviction_receipt(previous)
+            and not _call_ids(previous)
         ):
+            if kept is None:
+                kept = list(messages[:index])
+            previous = message
             continue
-        kept.append(message)
-    if len(kept) != len(messages):
+        if kept is not None:
+            kept.append(message)
+        previous = message
+    if kept is not None:
         logger.warning(
             "dropped %d orphan tool result(s) from provider payload",
             len(messages) - len(kept),
         )
-    return repair_tool_batches(
-        kept,
-        lambda message: message,
-        lambda call_id: interrupted_tool_result(call_id, not_run=False),
-    )
+        source: Sequence[Message] = kept
+    else:
+        source = messages
+    return repair_tool_batches(source, _identity_message, _maybe_run_stand_in)
 
 
 def _is_eviction_receipt(message: Message) -> bool:
-    fields = message.metadata.get("eviction_receipt_fields")
+    metadata = message.metadata
+    if not metadata:
+        return False
+    fields = metadata.get("eviction_receipt_fields")
     return (
-        isinstance(fields, dict)
+        type(fields) is dict
         and type(fields.get("collapsed_into_seq")) is int
         and type(fields.get("older_read")) is bool
     ) or (
-        type(message.metadata.get("collapsed_into_seq")) is int
-        and type(message.metadata.get("older_read")) is bool
+        type(metadata.get("collapsed_into_seq")) is int
+        and type(metadata.get("older_read")) is bool
     )

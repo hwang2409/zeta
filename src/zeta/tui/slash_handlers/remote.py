@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from prompt_toolkit.document import Document
 from prompt_toolkit.layout.containers import HSplit, Window
@@ -14,19 +14,15 @@ from rich.panel import Panel
 from rich.text import Text
 
 from ...protocol.types import StreamEvent, StreamEventType, ToolCall
-from ...remote.client import RemoteSessionClient
-from ...remote.discovery import (
-    RemoteSession,
-    choose_session,
-    configured_hosts,
-    split_target,
-)
-from ...remote.wire import RemoteWireError
 from .. import theme
 from ..cards.picker_card import HINT_MARKER, SELECTED_MARKER
 from ..checkpoints import render_replayed_message
 from ..transcript import TranscriptPresenter, TranscriptWidget
 from ..user import displayed_user_text, user_message
+
+if TYPE_CHECKING:
+    from ...remote.client import RemoteSessionClient
+    from ...remote.discovery import RemoteSession
 
 
 @dataclass
@@ -175,6 +171,8 @@ class RemoteViewMixin:
             self._remote_select_task = asyncio.create_task(self._select_remote(picker.selected))
 
     async def _select_remote(self, chosen: RemoteSession) -> None:
+        from ...remote.wire import RemoteWireError
+
         try:
             await self._open_remote(self._remote_client(), chosen)
         except (RemoteWireError, ValueError) as exc:
@@ -199,6 +197,8 @@ class RemoteViewMixin:
 
     def _remote_client(self) -> RemoteSessionClient:
         if self._remote_session_client is None:
+            from ...remote.client import RemoteSessionClient
+
             self._remote_session_client = RemoteSessionClient(
                 Path(self._zeta_home or Path.home() / ".zeta")
             )
@@ -227,6 +227,9 @@ class RemoteViewMixin:
         self._next_image_token = next_image_token
 
     async def slash_remote(self, args: str) -> str:
+        from ...remote.discovery import choose_session, configured_hosts, split_target
+        from ...remote.wire import RemoteWireError
+
         target = args.strip()
         client = self._remote_client()
         try:

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import fcntl
-import json
 import os
 import stat
 from collections.abc import Callable
 from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
+
+from zeta.protocol._fast_json import loads as fast_json_loads
 
 from ..attention_forks import read_attention_fork
 from ..attention_records import AttentionRecord
@@ -170,10 +171,13 @@ def _visit(flight: _InFlight, dfd, comps, entry) -> None:
 
 def _fingerprints_intact(flight: _InFlight) -> bool:
     for relpath, dev, ino, mtime in flight.walk.fingerprints:
-        comps = tuple(p for p in relpath.split("/") if p)
         try:
-            with _descend(flight.root_fd, comps) as dfd:
-                cur = os.fstat(dfd)
+            if not relpath:
+                cur = os.fstat(flight.root_fd)
+            else:
+                comps = tuple(p for p in relpath.split("/") if p)
+                with _descend(flight.root_fd, comps) as dfd:
+                    cur = os.fstat(dfd)
         except (OSError, SessionError):
             return False
         if (cur.st_dev, cur.st_ino, cur.st_mtime_ns) != (dev, ino, mtime):
@@ -247,15 +251,18 @@ def _authority_memory_reconciliation_reason(
     flight: _InFlight, stores
 ) -> str | None:
     for comps, store_names in stores:
-        names = set(store_names)
+        has_cursor = "memory-reconcile.json" in store_names
+        has_receipts = "memory-reconcile-receipts.jsonl" in store_names
+        if not has_cursor and not has_receipts:
+            continue
         with _descend(flight.root_fd, comps) as dfd:
             cursor = (
                 _read_authority_bytes(dfd, "memory-reconcile.json")
-                if "memory-reconcile.json" in names else None
+                if has_cursor else None
             )
             receipts = (
                 _read_authority_bytes(dfd, "memory-reconcile-receipts.jsonl")
-                if "memory-reconcile-receipts.jsonl" in names else None
+                if has_receipts else None
             )
             if classify_reconciliation_records(cursor, receipts):
                 return "unresolved memory reconciliation"
@@ -317,7 +324,7 @@ def _header_created_ns(directory_fd: int, scan: _ClosureBudget) -> int | None:
     if not first:
         return 0
     try:
-        header = json.loads(first)
+        header = fast_json_loads(first)
         text = header["data"]["created_at"]
         if header["type"] != "header" or type(text) is not str:
             raise ValueError

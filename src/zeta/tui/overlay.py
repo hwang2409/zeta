@@ -42,6 +42,8 @@ def _s(style: str) -> str:
 
 
 def _cells(text: str) -> int:
+    if text.isascii() and text.isprintable():
+        return len(text)
     return sum(max(0, get_cwidth(character)) for character in text)
 
 
@@ -125,22 +127,41 @@ def _truncate(line: FragmentLine, width: int) -> tuple[FragmentLine, int]:
     kept: FragmentLine = []
     cells = 0
     for fragment in line:
-        if cells >= width:
+        remaining = width - cells
+        if remaining <= 0:
             break
         style, text = fragment[:2]
-        piece: list[str] = []
+        if not text:
+            continue
+        if text.isascii() and text.isprintable():
+            text_len = len(text)
+            if text_len <= remaining:
+                kept.append(fragment)
+                cells += text_len
+            else:
+                clipped_text = text[:remaining]
+                if len(fragment) == 3:
+                    kept.append((style, clipped_text, fragment[2]))
+                else:
+                    kept.append((style, clipped_text))
+                cells = width
+            continue
+        cut = 0
         for character in text:
             step = max(0, get_cwidth(character))
             if cells + step > width:
                 break
-            piece.append(character)
             cells += step
-        if piece:
-            clipped_text = "".join(piece)
-            if len(fragment) == 3:
-                kept.append((style, clipped_text, fragment[2]))
+            cut += 1
+        if cut:
+            if cut == len(text):
+                kept.append(fragment)
             else:
-                kept.append((style, clipped_text))
+                clipped_text = text[:cut]
+                if len(fragment) == 3:
+                    kept.append((style, clipped_text, fragment[2]))
+                else:
+                    kept.append((style, clipped_text))
     return kept, cells
 
 
@@ -151,7 +172,7 @@ def frame_line(line: FragmentLine, *, content_width: int, border: str) -> Fragme
         return [(border, "│"), (_s(theme.DIM), "─" * content_width), (border, "│")]
     clipped, cells = _truncate(line, content_width)
     if cells < content_width:
-        clipped = [*clipped, (_s(theme.BODY), " " * (content_width - cells))]
+        clipped.append((_s(theme.BODY), " " * (content_width - cells)))
     return [(border, "│"), *clipped, (border, "│")]
 
 
@@ -280,10 +301,15 @@ class OverlayControl(UIControl):
             rows.append(
                 frame_line(hint(text), content_width=content_width, border=border)
             )
-        for _ in range(capacity - len(window)):
-            rows.append(
-                [(border, "│"), (_s(theme.BODY), " " * content_width), (border, "│")]
-            )
+        pad_count = capacity - len(window)
+        if pad_count > 0:
+            blank_row: FragmentLine = [
+                (border, "│"),
+                (_s(theme.BODY), " " * content_width),
+                (border, "│"),
+            ]
+            for _ in range(pad_count):
+                rows.append(blank_row)
         rows.append([(border, "└" + "─" * content_width + "┘")])
 
         return UIContent(

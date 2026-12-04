@@ -42,6 +42,8 @@ def highlight_fragments(
 class SearchMatch:
     """One match and its line-local highlight ranges."""
 
+    __slots__ = ("ranges",)
+
     def __init__(self, ranges: tuple[tuple[int, int, int], ...]) -> None:
         self.ranges = ranges
 
@@ -58,11 +60,23 @@ class HighlightCache:
         self._base = Text.from_ansi(base)
         self._lines = list(self._base.split("\n"))
         self._line_matches: dict[int, list[tuple[int, int, int]]] = {}
+        self._match_lines: list[tuple[int, ...]] = []
         for match_index, match in enumerate(matches):
+            lines_for_match: list[int] = []
             for line, start, end in match.ranges:
                 self._line_matches.setdefault(line, []).append(
                     (match_index, start, end)
                 )
+                lines_for_match.append(line)
+            self._match_lines.append(tuple(lines_for_match))
+        self._console = Console(
+            file=StringIO(),
+            force_terminal=True,
+            color_system="truecolor",
+            no_color=False,
+            width=max(1, self._width),
+            theme=RICH_THEME,
+        )
         self._fragments: list[str] | None = None
         self._current_index: int | None = None
         self._changed_lines: set[int] = set()
@@ -73,14 +87,8 @@ class HighlightCache:
 
     def _render_text(self, text: Text) -> str:
         output = StringIO()
-        Console(
-            file=output,
-            force_terminal=True,
-            color_system="truecolor",
-            no_color=False,
-            width=max(1, self._width),
-            theme=RICH_THEME,
-        ).print(text, end="")
+        self._console.file = output
+        self._console.print(text, end="")
         return output.getvalue()
 
     def _build_line_fragments(
@@ -156,17 +164,10 @@ class HighlightCache:
         elif self._current_index != current_index:
             previous = self._current_index
             changed_lines: set[int] = set()
-            if previous is not None:
-                changed_lines.update(
-                    line
-                    for line, ranges in self._line_matches.items()
-                    if any(match_index == previous for match_index, _, _ in ranges)
-                )
-            changed_lines.update(
-                line
-                for line, ranges in self._line_matches.items()
-                if any(match_index == current_index for match_index, _, _ in ranges)
-            )
+            if previous is not None and 0 <= previous < len(self._match_lines):
+                changed_lines.update(self._match_lines[previous])
+            if 0 <= current_index < len(self._match_lines):
+                changed_lines.update(self._match_lines[current_index])
             for line in changed_lines:
                 if line not in self._line_fragment_cache:
                     self._line_fragment_cache[line] = self._build_line_fragments(
@@ -179,7 +180,7 @@ class HighlightCache:
                     match_indices = {
                         match_index
                         for match_index, _, _ in self._line_matches[line]
-                        if match_index in {previous, current_index}
+                        if match_index == previous or match_index == current_index
                     }
                     for match_index in match_indices:
                         self._update_line_fragment(
@@ -204,13 +205,39 @@ def find_matches(plain_lines: list[str], query: str) -> list[SearchMatch]:
 
     if not query or not plain_lines:
         return []
+    matches: list[SearchMatch] = []
+    if "\n" not in query:
+        if query.isascii():
+            needle = query.lower()
+            qlen = len(needle)
+            pattern: re.Pattern[str] | None = None
+            for line_index, line in enumerate(plain_lines):
+                if line.isascii():
+                    hay = line.lower()
+                    pos = hay.find(needle)
+                    while pos != -1:
+                        matches.append(SearchMatch(((line_index, pos, pos + qlen),)))
+                        pos = hay.find(needle, pos + qlen)
+                else:
+                    if pattern is None:
+                        pattern = re.compile(re.escape(query), re.IGNORECASE)
+                    for found in pattern.finditer(line):
+                        matches.append(
+                            SearchMatch(((line_index, found.start(), found.end()),))
+                        )
+            return matches
+        pattern = re.compile(re.escape(query), re.IGNORECASE)
+        for line_index, line in enumerate(plain_lines):
+            for found in pattern.finditer(line):
+                matches.append(SearchMatch(((line_index, found.start(), found.end()),)))
+        return matches
+
     plain = "\n".join(plain_lines)
     line_starts: list[int] = []
     offset = 0
     for line in plain_lines:
         line_starts.append(offset)
         offset += len(line) + 1
-    matches: list[SearchMatch] = []
     for found in re.finditer(re.escape(query), plain, re.IGNORECASE):
         ranges: list[tuple[int, int, int]] = []
         end = found.end()

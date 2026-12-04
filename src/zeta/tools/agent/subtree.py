@@ -150,6 +150,10 @@ class _SubtreeDiscovery:
         self.store = store
         self.requested_handle = requested_handle
         self.caller = _caller_handle(store)
+        self._caller_prefix = f"{self.caller}:"
+        self._requested_prefix = (
+            f"{requested_handle}:" if requested_handle is not None else None
+        )
         self.root_id = self.caller.split(":", 1)[0]
         self.root_path = _root_path(store, self.caller)
         self.found: dict[str, Path] = {}
@@ -289,13 +293,15 @@ class _SubtreeDiscovery:
 
     def _relevant(self, handle: str) -> bool:
         """Checked before any child open, so one handle never reads its siblings."""
-        if not handle.startswith(f"{self.caller}:"):
+        if not handle.startswith(self._caller_prefix):
             return False
         requested = self.requested_handle
-        return requested is None or (
+        if requested is None:
+            return True
+        return (
             requested == handle
             or requested.startswith(f"{handle}:")
-            or handle.startswith(f"{requested}:")
+            or handle.startswith(self._requested_prefix)  # type: ignore[arg-type]
         )
 
 
@@ -337,6 +343,7 @@ def read_status_result(
 ) -> dict[str, object]:
     from . import (
         _AGENT_STATES_REQUIRING_OWNER,
+        _RECOVERABLE_OWNER_STATES,
         BrokenAgentLifecycle,
         LoadedAgentLifecycle,
         MissingAgentLifecycle,
@@ -395,7 +402,7 @@ def read_status_result(
                 if (
                     running_handles is not None
                     and handle not in running_handles
-                    and owner_state in {None, "recovery"}
+                    and owner_state in _RECOVERABLE_OWNER_STATES
                     and item["state"] in _AGENT_STATES_REQUIRING_OWNER
                 ):
                     item = _lost_agent_status(
@@ -411,8 +418,9 @@ def read_status_result(
     children.sort(key=lambda child: str(child["started_at"]))
 
     if requested_handle is None:
-        finished_omitted = sum(_is_finished_agent_status(child) for child in children)
-        children = [child for child in children if not _is_finished_agent_status(child)]
+        unfinished = [child for child in children if not _is_finished_agent_status(child)]
+        finished_omitted = len(children) - len(unfinished)
+        children = unfinished
     else:
         finished_omitted = 0
     total = len(children)

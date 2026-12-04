@@ -12,13 +12,15 @@ from .protocol import ErrorDescriptor, ProtocolError, bounded
 
 MAX_CONTENT_READ = 524_288
 _ROW_PREFIX = "r1"
+_ROW_FIELD_TOKENS = {
+    "message.content": "mc",
+    "message.tool_result.content_blocks": "tc",
+}
+_ROW_FIELDS = frozenset(_ROW_FIELD_TOKENS.values())
 
 
 def row_handle(entry_id: str, field: str, block_index: int) -> str:
-    token = {
-        "message.content": "mc",
-        "message.tool_result.content_blocks": "tc",
-    }.get(field)
+    token = _ROW_FIELD_TOKENS.get(field)
     if token is None:
         raise ValueError("unsupported content row field")
     return f"{_ROW_PREFIX}.{entry_id}.{token}.{block_index}"
@@ -35,7 +37,7 @@ def _decode_handle(handle: object) -> tuple[str, str, int] | None:
     if len(parts) != 4 or parts[0] != _ROW_PREFIX:
         return None
     entry_id, field, index = parts[1:]
-    if field not in {"mc", "tc"} or not entry_id or not index.isdigit():
+    if field not in _ROW_FIELDS or not entry_id or not index.isdigit():
         return None
     return entry_id, field, int(index)
 

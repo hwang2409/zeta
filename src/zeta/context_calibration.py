@@ -39,6 +39,7 @@ class ContextCalibration:
         self._safety_margin = safety_margin
         self._normal_target_ratio = normal_target_ratio
         self._emergency_target_ratio = emergency_target_ratio
+        self._provider_budgets = self._compute_provider_budgets()
         self.ratio = 1.0
         self.has_measurement = False
         self.provider_token_total: int | None = None
@@ -49,29 +50,7 @@ class ContextCalibration:
             elif record.estimate is not None and record.actual is not None:
                 self._observe(record.estimate, record.actual)
 
-    @staticmethod
-    def provider_input_tokens(usage: Mapping[str, Any]) -> int | None:
-        values = [
-            usage.get("input_tokens", usage.get("prompt_tokens")),
-            usage.get("cache_read_input_tokens"),
-            usage.get("cache_creation_input_tokens"),
-        ]
-        known = [value for value in values if type(value) is int and value >= 0]
-        return sum(known) if known else None
-
-    def calibrate(
-        self,
-        estimated_prompt_tokens: int,
-        provider_prompt_tokens: int,
-    ) -> ProviderContextBudgets:
-        """Record one exact request pair and return all provider-space budgets."""
-
-        self._observe(estimated_prompt_tokens, provider_prompt_tokens)
-        self.provider_token_total = provider_prompt_tokens
-        return self.provider_budgets
-
-    @property
-    def provider_budgets(self) -> ProviderContextBudgets:
+    def _compute_provider_budgets(self) -> ProviderContextBudgets:
         return ProviderContextBudgets(
             trigger=max(
                 1, int(self._provider_limit * (1 - self._safety_margin))
@@ -83,6 +62,43 @@ class ContextCalibration:
                 1, int(self._provider_limit * self._emergency_target_ratio)
             ),
         )
+
+    @staticmethod
+    def provider_input_tokens(usage: Mapping[str, Any]) -> int | None:
+        total = 0
+        found = False
+        first = (
+            usage["input_tokens"]
+            if "input_tokens" in usage
+            else usage.get("prompt_tokens")
+        )
+        if type(first) is int and first >= 0:
+            total += first
+            found = True
+        cache_read = usage.get("cache_read_input_tokens")
+        if type(cache_read) is int and cache_read >= 0:
+            total += cache_read
+            found = True
+        cache_create = usage.get("cache_creation_input_tokens")
+        if type(cache_create) is int and cache_create >= 0:
+            total += cache_create
+            found = True
+        return total if found else None
+
+    def calibrate(
+        self,
+        estimated_prompt_tokens: int,
+        provider_prompt_tokens: int,
+    ) -> ProviderContextBudgets:
+        """Record one exact request pair and return all provider-space budgets."""
+
+        self._observe(estimated_prompt_tokens, provider_prompt_tokens)
+        self.provider_token_total = provider_prompt_tokens
+        return self._provider_budgets
+
+    @property
+    def provider_budgets(self) -> ProviderContextBudgets:
+        return self._provider_budgets
 
     def _observe(self, estimated: int, actual: int) -> None:
         if actual <= 0 or estimated <= 0:
@@ -110,6 +126,7 @@ class ContextCalibration:
         if provider_limit <= 0:
             raise ValueError("provider limit must be positive")
         self._provider_limit = provider_limit
+        self._provider_budgets = self._compute_provider_budgets()
         self.provider_token_total = None
 
     def reset_provider_total(self) -> None:

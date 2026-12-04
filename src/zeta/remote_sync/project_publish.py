@@ -33,6 +33,10 @@ from ..project_registry import ProjectRegistry
 from ..storage_format import reject_unknown_keys
 
 MEMORY_FILES = ("brief.md", "state.md", "backlog.md", "changelog.md", "decisions.md")
+_MEMORY_FILES_SET = frozenset(MEMORY_FILES)
+_MEMORY_CONFLICT_PREFIXES = tuple(f"{standard}.conflict-" for standard in MEMORY_FILES)
+_ROOT_PAYLOAD_FILES = frozenset(("project.json", "memory-current.json"))
+_TOP_PAYLOAD_DIRS = frozenset(("memory-versions", "history"))
 # Atomic mirror temporaries written by _publish_mirror_file for any schema kind:
 # ".<kind>.md.<uuid4 hex>.tmp" (kind keys: project_schema.KIND_KEY_PATTERN).
 _MIRROR_TEMPORARY = re.compile(
@@ -317,13 +321,29 @@ def _tree_digest(root: Path, paths: Iterator[Path]) -> str:
 def transfer_digest(root: Path) -> str:
     """Hash every file in one exact transfer tree."""
 
-    paths: list[Path] = []
-    for path in root.rglob("*"):
-        if path.is_symlink():
-            raise ProjectPublicationError("project snapshot contains a symlink")
-        if path.is_file():
-            paths.append(path)
-    return _tree_digest(root, iter(paths))
+    entries: list[tuple[str, str]] = []
+    stack: list[tuple[str, tuple[str, ...]]] = [(os.fspath(root), ())]
+    while stack:
+        current_dir, prefix = stack.pop()
+        with os.scandir(current_dir) as it:
+            for entry in it:
+                if entry.is_symlink():
+                    raise ProjectPublicationError("project snapshot contains a symlink")
+                parts = (*prefix, entry.name)
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append((entry.path, parts))
+                elif entry.is_file(follow_symlinks=False):
+                    entries.append((_canonical_snapshot_path(parts), entry.path))
+    digest = hashlib.sha256(_TREE_DIGEST_DOMAIN)
+    entries.sort()
+    for relative_text, full_path in entries:
+        relative = relative_text.encode("ascii")
+        with open(full_path, "rb") as stream:
+            content = hashlib.file_digest(stream, "sha256")
+        digest.update(len(relative).to_bytes(8, "big"))
+        digest.update(relative)
+        digest.update(content.digest())
+    return digest.hexdigest()
 
 
 def _is_memory_mirror_temporary(root: Path, path: Path) -> bool:
@@ -342,56 +362,79 @@ def _is_atomic_temporary(root: Path, path: Path) -> bool:
 def synchronized_payload_paths(root: Path) -> tuple[Path, ...]:
     """Return the one canonical regular-file payload carried by project sync."""
 
+    root_str = os.fspath(root)
     for name in ("memory", "memory-versions", "history", "sync"):
-        directory = root / name
         try:
-            info = directory.lstat()
+            info = os.lstat(os.path.join(root_str, name))
         except FileNotFoundError:
             continue
         if not stat.S_ISDIR(info.st_mode):
             raise ProjectPublicationError(f"project snapshot member is unsafe: {name}")
-    has_version_store = (root / "memory-current.json").is_file()
-    paths: list[Path] = []
-    for path in sorted(root.rglob("*")):
-        relative = path.relative_to(root)
-        parts = relative.parts
-        if (
-            _is_atomic_temporary(root, path)
-            or not path.is_file()
-            or _is_memory_mirror_temporary(root, path)
-            or not _is_synchronized_payload_path(parts, has_version_store)
-        ):
-            continue
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode):
-            raise ProjectPublicationError(
-                f"project snapshot member is unsafe: {relative.as_posix()}"
-            )
-        paths.append(path)
-    return tuple(paths)
+    has_version_store = os.path.isfile(os.path.join(root_str, "memory-current.json"))
+    found: list[tuple[tuple[str, ...], str]] = []
+    stack: list[tuple[str, tuple[str, ...]]] = [(root_str, ())]
+    while stack:
+        current_dir, prefix = stack.pop()
+        with os.scandir(current_dir) as it:
+            for entry in it:
+                name = entry.name
+                parts = (*prefix, name)
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append((entry.path, parts))
+                    continue
+                if _ATOMIC_TEMPORARY.fullmatch(name):
+                    continue
+                if (
+                    len(parts) == 2
+                    and parts[0] == "sync"
+                    and _LEGACY_SYNC_TEMPORARY.fullmatch(name)
+                ):
+                    continue
+                if (
+                    len(parts) == 2
+                    and parts[0] == "memory"
+                    and _MIRROR_TEMPORARY.fullmatch(name)
+                ):
+                    continue
+                if not _is_synchronized_payload_path(parts, has_version_store):
+                    continue
+                if entry.is_symlink():
+                    if os.path.isfile(entry.path):
+                        raise ProjectPublicationError(
+                            f"project snapshot member is unsafe: {'/'.join(parts)}"
+                        )
+                    continue
+                info = entry.stat(follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                found.append((parts, entry.path))
+    found.sort(key=lambda item: item[0])
+    return tuple(Path(full_path) for _, full_path in found)
 
 
 def _is_synchronized_payload_path(
     parts: tuple[str, ...], has_version_store: bool
 ) -> bool:
-    if parts in {("project.json",), ("memory-current.json",)}:
-        return True
     if not parts:
         return False
-    if parts[0] in {"memory-versions", "history"} and len(parts) > 1:
+    n = len(parts)
+    first = parts[0]
+    if n == 1:
+        return first in _ROOT_PAYLOAD_FILES
+    if first in _TOP_PAYLOAD_DIRS:
         return True
-    if parts[0] == "sync" and len(parts) == 2:
-        return parts[1].endswith(".json")
-    if parts[0] != "memory" or len(parts) < 2:
+    if first == "sync":
+        return n == 2 and parts[1].endswith(".json")
+    if first != "memory":
         return False
-    if parts[1] == "history" and len(parts) > 2:
+    second = parts[1]
+    if second == "history" and n > 2:
         return True
-    if len(parts) != 2:
+    if n != 2:
         return False
-    name = parts[1]
-    return any(
-        name.startswith(f"{standard}.conflict-") for standard in MEMORY_FILES
-    ) or (not has_version_store and name in MEMORY_FILES)
+    return second.startswith(_MEMORY_CONFLICT_PREFIXES) or (
+        not has_version_store and second in _MEMORY_FILES_SET
+    )
 
 
 def validated_side_file_payloads(snapshot: Path) -> tuple[tuple[Path, bytes], ...]:
@@ -401,14 +444,15 @@ def validated_side_file_payloads(snapshot: Path) -> tuple[tuple[Path, bytes], ..
     memory = snapshot / "memory"
     if (snapshot / "memory-current.json").is_file() and memory.is_dir():
         payload_paths.extend(
-            path for path in sorted(memory.iterdir()) if path.name in MEMORY_FILES
+            path for path in sorted(memory.iterdir()) if path.name in _MEMORY_FILES_SET
         )
     selected: list[tuple[Path, int]] = []
     total = 0
     for path in payload_paths:
         relative = path.relative_to(snapshot)
-        is_memory = relative.parent == Path("memory")
-        is_sync = relative.parent == Path("sync")
+        parts = relative.parts
+        is_memory = len(parts) == 2 and parts[0] == "memory"
+        is_sync = len(parts) == 2 and parts[0] == "sync"
         if not is_memory and not is_sync:
             continue
         info = path.lstat()

@@ -20,7 +20,21 @@ _MAX_STORED_TEXT_BYTES = 1024
 _MAX_TIMESTAMP_BYTES = 64
 
 
+def _utf8_len_exceeds(value: str, limit: int) -> bool:
+    if len(value) > limit:
+        return True
+    if value.isascii():
+        return False
+    return len(value.encode("utf-8")) > limit
+
+
+def _is_valid_run_segment(segment: str) -> bool:
+    return bool(segment) and segment[0] != "0" and segment.isascii() and segment.isdigit()
+
+
 def _bounded_utf8(value: str, limit: int) -> str:
+    if len(value) <= limit and value.isascii():
+        return value
     return value.encode("utf-8")[:limit].decode("utf-8", "ignore")
 
 
@@ -28,24 +42,42 @@ def child_run_segments(parent_session_id: str, run_id: str | None) -> tuple[int,
     """Map one public child id to its validated numeric directory segments."""
     if run_id is None:
         return ()
-    parse_child_run_id(parent_session_id, run_id)
-    prefix = f"{parent_session_id}:"
-    return tuple(int(segment) for segment in run_id[len(prefix) :].split(":"))
+    if type(parent_session_id) is not str or not parent_session_id:
+        raise ValueError("invalid parent session id")
+    if type(run_id) is not str or _utf8_len_exceeds(run_id, _MAX_RUN_ID_BYTES):
+        raise ValueError("invalid child run id")
+    prefix_len = len(parent_session_id)
+    if (
+        len(run_id) <= prefix_len
+        or run_id[prefix_len] != ":"
+        or not run_id.startswith(parent_session_id)
+    ):
+        raise ValueError("child run id has the wrong parent")
+    segments = run_id[prefix_len + 1 :].split(":")
+    if not 1 <= len(segments) <= _MAX_RUN_DEPTH:
+        raise ValueError("invalid child run id depth")
+    if not all(_is_valid_run_segment(segment) for segment in segments):
+        raise ValueError("invalid child run id segment")
+    return tuple(int(segment) for segment in segments)
 
 
 def parse_child_run_id(parent_session_id: str, run_id: str) -> tuple[int, str | None]:
     """Validate a public run id and return its leaf number and parent id."""
     if type(parent_session_id) is not str or not parent_session_id:
         raise ValueError("invalid parent session id")
-    if type(run_id) is not str or len(run_id.encode("utf-8")) > _MAX_RUN_ID_BYTES:
+    if type(run_id) is not str or _utf8_len_exceeds(run_id, _MAX_RUN_ID_BYTES):
         raise ValueError("invalid child run id")
-    prefix = f"{parent_session_id}:"
-    if not run_id.startswith(prefix):
+    prefix_len = len(parent_session_id)
+    if (
+        len(run_id) <= prefix_len
+        or run_id[prefix_len] != ":"
+        or not run_id.startswith(parent_session_id)
+    ):
         raise ValueError("child run id has the wrong parent")
-    segments = run_id[len(prefix) :].split(":")
+    segments = run_id[prefix_len + 1 :].split(":")
     if not 1 <= len(segments) <= _MAX_RUN_DEPTH:
         raise ValueError("invalid child run id depth")
-    if any(_RUN_SEGMENT.fullmatch(segment) is None for segment in segments):
+    if not all(_is_valid_run_segment(segment) for segment in segments):
         raise ValueError("invalid child run id segment")
     return int(segments[-1]), run_id.rpartition(":")[0] if len(segments) > 1 else None
 
@@ -55,9 +87,11 @@ def run_row_identity(run_id: str) -> tuple[str, str | None]:
     its parent run id (null for a direct child, whose parent is the session).
     Lenient by design: it derives, never validates. Callers that need a validated
     id call ``parse_child_run_id`` at the trust boundary first."""
-    session_id = run_id.split(":", 1)[0]
-    parent_run_id = run_id.rpartition(":")[0] if run_id.count(":") > 1 else None
-    return session_id, parent_run_id
+    first = run_id.find(":")
+    if first == -1:
+        return run_id, None
+    last = run_id.rfind(":")
+    return run_id[:first], run_id[:last] if last != first else None
 
 
 def verify_child_run_directory(directory_fd: int, run_id: str) -> None:
@@ -81,21 +115,21 @@ def validate_child_run_started_data(data: Mapping[str, Any]) -> None:
     if (
         type(run_id) is not str
         or not run_id
-        or len(run_id.encode("utf-8")) > _MAX_RUN_ID_BYTES
-        or type(parent_run_id) not in {str, type(None)}
+        or _utf8_len_exceeds(run_id, _MAX_RUN_ID_BYTES)
+        or (parent_run_id is not None and type(parent_run_id) is not str)
         or parent_run_id == ""
         or type(task) is not str
         or not task
-        or len(task.encode("utf-8")) > _MAX_STORED_TEXT_BYTES
+        or _utf8_len_exceeds(task, _MAX_STORED_TEXT_BYTES)
         or type(started_at) is not str
         or not started_at
-        or len(started_at.encode("utf-8")) > _MAX_TIMESTAMP_BYTES
+        or _utf8_len_exceeds(started_at, _MAX_TIMESTAMP_BYTES)
         or (
             name is not None
             and (
                 type(name) is not str
                 or not name
-                or len(name.encode("utf-8")) > _MAX_STORED_TEXT_BYTES
+                or _utf8_len_exceeds(name, _MAX_STORED_TEXT_BYTES)
             )
         )
     ):
@@ -104,7 +138,7 @@ def validate_child_run_started_data(data: Mapping[str, Any]) -> None:
     if (
         len(parts) < 2
         or len(parts) - 1 > _MAX_RUN_DEPTH
-        or any(_RUN_SEGMENT.fullmatch(part) is None for part in parts[1:])
+        or not all(_is_valid_run_segment(part) for part in parts[1:])
     ):
         raise ValueError("invalid child run id")
     expected_parent = ":".join(parts[:-1]) if len(parts) > 2 else None

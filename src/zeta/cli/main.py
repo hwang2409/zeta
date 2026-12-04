@@ -3,31 +3,14 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
-import copy
-import errno
-import json
 import os
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from ..config.tool_policy import parse_tool_patterns
-from ..core.commands.completion import completion_script
-from ..core.session import SessionError, account_home, env_home
+from ..config.home_paths import account_home, env_home
 from ..models.catalog import PROVIDERS, REMOVED_PROVIDER_ERROR
-from ..remote.update import add_remote_parser, run_remote_update
-from ..storage_format import (
-    StorageFeature,
-    StorageFormatError,
-    advance,
-    feature_enabled,
-    writer_epoch,
-)
-from .relay import add_relay_parser
-from .retention import create_tui_app
 
 if TYPE_CHECKING:
     import httpx
@@ -62,10 +45,50 @@ def __getattr__(name: str) -> object:
         from ..oauth import OAUTH_REFRESH_TIMEOUT_SECONDS
 
         return OAUTH_REFRESH_TIMEOUT_SECONDS
+    if name == "asyncio":
+        import asyncio
+
+        return asyncio
+    if name == "SessionError":
+        from ..core.session_files import SessionError
+
+        return SessionError
+    if name in {
+        "StorageFeature",
+        "StorageFormatError",
+        "advance",
+        "feature_enabled",
+        "writer_epoch",
+    }:
+        from .. import storage_format
+
+        return getattr(storage_format, name)
+    if name in {"add_remote_parser", "run_remote_update"}:
+        from ..remote import update
+
+        return getattr(update, name)
+    if name == "completion_script":
+        from ..core.commands.completion import completion_script
+
+        return completion_script
+    if name == "add_relay_parser":
+        from .relay import add_relay_parser
+
+        return add_relay_parser
+    if name == "create_tui_app":
+        from .retention import create_tui_app
+
+        return create_tui_app
+    if name == "parse_tool_patterns":
+        from ..config.tool_policy import parse_tool_patterns
+
+        return parse_tool_patterns
     raise AttributeError(name)
 
 
 def _tool_patterns_arg(value: str) -> str:
+    from ..config.tool_policy import parse_tool_patterns
+
     try:
         parse_tool_patterns(value, field="tool patterns")
     except (TypeError, ValueError) as exc:
@@ -468,6 +491,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="run trusted global command hooks in restricted served sessions",
     )
+    from ..remote.update import add_remote_parser
+    from ..storage_format import writer_epoch
+    from .relay import add_relay_parser
+
     add_remote_parser(commands)
     add_relay_parser(commands)
     storage_format_parser = commands.add_parser(
@@ -525,6 +552,7 @@ def _login_label(args: argparse.Namespace) -> str:
 
 def _handle_login(args: argparse.Namespace) -> int:
     from ..accounts.login import login_failure_message
+    from ..storage_format import StorageFormatError
 
     try:
         handle = _run_login(args.provider, _login_label(args), args.replace)
@@ -546,6 +574,8 @@ def _print_accounts(store: AccountStore, *, as_json: bool) -> None:
 
     accounts = store.list_display()
     if as_json:
+        import json
+
         print(
             json.dumps(
                 [
@@ -583,6 +613,8 @@ def _print_accounts(store: AccountStore, *, as_json: bool) -> None:
 
 
 def _expiry_iso(expires_at: float) -> str:
+    from datetime import UTC, datetime
+
     return datetime.fromtimestamp(expires_at, UTC).isoformat().replace("+00:00", "Z")
 
 
@@ -608,6 +640,9 @@ def _refresh_failure(exc: RuntimeError) -> dict[str, object]:
 async def _read_safe_account_status(
     credentials: AccountCredentials,
 ) -> tuple[OAuthTokens | None, dict[str, object]]:
+    import asyncio
+    import errno
+
     from ..accounts import AccountCredentialLockTimeoutError, AccountError
     from ..oauth import OAUTH_REFRESH_TIMEOUT_SECONDS as default_refresh_timeout
 
@@ -740,6 +775,8 @@ def _migration_pending_status(
 async def _account_statuses(
     store: AccountStore, provider: str | None, *, refresh: bool
 ) -> tuple[list[dict[str, object]], bool]:
+    import asyncio
+
     accounts = [
         item
         for item in await asyncio.to_thread(store.list_catalog)
@@ -785,6 +822,8 @@ def _print_account_statuses(
     from ..accounts.login import no_accounts_message
 
     if as_json:
+        import json
+
         print(json.dumps(statuses))
         return
     if not statuses:
@@ -828,6 +867,8 @@ def _run_accounts_action(store: AccountStore, args: argparse.Namespace) -> int:
         print(store.logout(account, sessions_root=env_home() / "sessions"))
         return 0
     if args.action == "refresh":
+        import asyncio
+
         asyncio.run(AccountUsage(store).refresh_stale())
         _print_accounts(store, as_json=args.json)
         return 0
@@ -838,6 +879,8 @@ def _run_accounts_action(store: AccountStore, args: argparse.Namespace) -> int:
         print(store.rename(account, args.new_label))
         return 0
     if args.action == "status":
+        import asyncio
+
         provider = args.account
         if provider not in {None, "anthropic", "codex"}:
             raise AccountError("status provider must be anthropic or codex")
@@ -890,6 +933,8 @@ def _tui_print(message: str) -> None:
 
 
 def _create_tui_app(args: argparse.Namespace) -> object | None:
+    from .retention import create_tui_app
+
     return create_tui_app(args, _tui_print, _has_console_message)
 
 
@@ -959,9 +1004,12 @@ def _run_tui_lifecycle_captured(
                 exit_status = 1
                 break
             current_session_id = app.loop.store.session_id
-            if retention_owner is None and not args.no_session and feature_enabled(app.loop.store._storage_lease.observed_epoch, StorageFeature.SESSION_RETENTION_ACTIVATION):
-                from ..session_retention.activation import make_retention_owner
-                retention_owner = make_retention_owner(env_home(), app.loop.store._storage_lease)
+            if retention_owner is None and not args.no_session:
+                from ..storage_format import StorageFeature, feature_enabled
+
+                if feature_enabled(app.loop.store._storage_lease.observed_epoch, StorageFeature.SESSION_RETENTION_ACTIVATION):
+                    from ..session_retention.activation import make_retention_owner
+                    retention_owner = make_retention_owner(env_home(), app.loop.store._storage_lease)
             run_app = app
             _attach_retention_owner(run_app, retention_owner)
             if retention_owner is not None:
@@ -1014,6 +1062,8 @@ def _run_tui_lifecycle_captured(
             break
     finally:
         if retention_owner is not None:
+            import asyncio
+
             asyncio.run(retention_owner.stop())
         _retain_active_draft(app, retained_drafts)
         for retained_draft in retained_drafts:
@@ -1056,6 +1106,7 @@ def _exec_restart(entrypoint: str, argv: list[str], session_id: str) -> int:
 def _has_console_message(exc: Exception) -> bool:
     from ..accounts import AccountError
     from ..oauth import CredentialReadError
+    from ..storage_format import StorageFormatError
     return isinstance(exc, StorageFormatError | AccountError | CredentialReadError)
 def _run_console(run: Callable[[], int]) -> int:
     try:
@@ -1091,6 +1142,9 @@ async def _run_tui(app: object, args: argparse.Namespace) -> tuple[bool, bool]:
     closes the fork and re-shows the main UI; only a real exit closes the main
     runtime.
     """
+    import asyncio
+    import copy
+
     from ..tui.bootstrap import create_app
     from ..tui.fork_session import run_fork_stack
 
@@ -1132,6 +1186,9 @@ def _main(argv: list[str] | None = None) -> int:
 
         return run(args)
     if args.command == "mcp":
+        import asyncio
+        import json
+
         from ..core.project_context import discover_repo_root
         from ..mcp.management import MCPManagementError, MCPManagementService
         from ..mcp.oauth_store import (
@@ -1259,7 +1316,11 @@ def _main(argv: list[str] | None = None) -> int:
 
         return _run_inbox(args)
     if args.command == "serve":
+        import asyncio
+
+        from ..core.session_files import SessionError
         from ..server import ServerAlreadyListeningError, ZetaServer, run_server
+        from ..storage_format import StorageFormatError
 
         try:
             server = ZetaServer(
@@ -1309,8 +1370,12 @@ def _main(argv: list[str] | None = None) -> int:
             return 130
         return 0
     if args.command == "remote":
+        from ..remote.update import run_remote_update
+
         return run_remote_update(args.host)
     if args.command == "storage-format":
+        from ..storage_format import StorageFormatError, advance
+
         try:
             advance(
                 env_home(),
@@ -1323,6 +1388,8 @@ def _main(argv: list[str] | None = None) -> int:
         print(f"stored format advanced to epoch {args.target_epoch}")
         return 0
     if args.command == "completion":
+        from ..core.commands.completion import completion_script
+
         print(completion_script(args.shell), end="")
         return 0
     if args.force_provider and args.model is None:

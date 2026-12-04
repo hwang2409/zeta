@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from prompt_toolkit.formatted_text import StyleAndTextTuples
 from prompt_toolkit.layout.controls import (
@@ -12,13 +13,24 @@ from prompt_toolkit.layout.controls import (
     UIControl,
 )
 
-from ..core.store import ConversationStore
-from ..core.todo import TodoItem, todo_items_for_display
+from ..core.todo import todo_items_for_display
 from . import theme
+
+if TYPE_CHECKING:
+    from ..core.store import ConversationStore
+    from ..core.todo import TodoItem
 
 VISIBLE_ROWS = 6
 TODO_PAD_LEFT = 2
 TODO_PAD_BOTTOM = 1
+_ACTIVE_STATUSES = frozenset(("pending", "in_progress"))
+_STATUS_PREFIXES = {
+    "pending": "[ ] ",
+    "in_progress": "[>] ",
+    "completed": "[x] ",
+    "canceled": "[-] ",
+}
+_PAD_CELL: tuple[str, str] = ("", " " * TODO_PAD_LEFT)
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,9 +75,12 @@ class TodoWidget(UIControl):
 
     @staticmethod
     def _is_terminal(items: Sequence[TodoItem]) -> bool:
-        return bool(items) and all(
-            item["status"] not in {"pending", "in_progress"} for item in items
-        )
+        if not items:
+            return False
+        for item in items:
+            if item["status"] in _ACTIVE_STATUSES:
+                return False
+        return True
 
     def _render_lines(
         self, width: int, max_height: int | None = None
@@ -96,19 +111,16 @@ class TodoWidget(UIControl):
             remaining = len(display_items) - visible_rows
             if remaining > 0:
                 lines.append([(f"fg:{theme.DIM}", f"+{remaining} more")])
-        padded = [[("", " " * TODO_PAD_LEFT), *line] for line in lines]
-        return [*padded, *([[]] * TODO_PAD_BOTTOM)]
+        padded = [[_PAD_CELL, *line] for line in lines]
+        for _ in range(TODO_PAD_BOTTOM):
+            padded.append([])
+        return padded
 
     @staticmethod
     def _render_item(item: TodoItem, width: int) -> StyleAndTextTuples:
-        glyphs = {
-            "pending": "[ ]",
-            "in_progress": "[>]",
-            "completed": "[x]",
-            "canceled": "[-]",
-        }
-        glyph_style = theme.AGENT_MAIN if item["status"] == "in_progress" else theme.DIM
-        prefix = f"{glyphs[item['status']]} "
+        status = item["status"]
+        glyph_style = theme.AGENT_MAIN if status == "in_progress" else theme.DIM
+        prefix = _STATUS_PREFIXES[status]
         available = max(1, width - len(prefix))
         content = item["content"]
         if len(content) > available:
@@ -117,11 +129,9 @@ class TodoWidget(UIControl):
 
     def create_content(self, width: int, height: int) -> UIContent:
         lines = self._render_lines(max(1, width), max_height=height)
-
-        def get_line(index: int) -> StyleAndTextTuples:
-            return lines[index]
-
-        return UIContent(get_line=get_line, line_count=len(lines), show_cursor=False)
+        return UIContent(
+            get_line=lines.__getitem__, line_count=len(lines), show_cursor=False
+        )
 
     def preferred_width(self, max_available_width: int) -> int | None:
         return max_available_width
@@ -133,5 +143,19 @@ class TodoWidget(UIControl):
         wrap_lines: bool,
         get_line_prefix: GetLinePrefixCallable | None,
     ) -> int | None:
-        del wrap_lines, get_line_prefix
-        return min(max_available_height, len(self._render_lines(max(1, width))))
+        del width, wrap_lines, get_line_prefix
+        snapshot = self._selected_snapshot()
+        if snapshot is None or snapshot.dismissed:
+            return 0
+        if snapshot.unavailable:
+            return min(max_available_height, 2)
+        items = snapshot.items
+        if not items:
+            return 0
+        if self._is_terminal(items):
+            height = 1 + TODO_PAD_BOTTOM
+        else:
+            n_items = len(items)
+            visible_rows = min(VISIBLE_ROWS, n_items)
+            height = visible_rows + (1 if n_items > visible_rows else 0) + TODO_PAD_BOTTOM
+        return min(max_available_height, height)

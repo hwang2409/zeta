@@ -1,7 +1,6 @@
 """Async relay runner interface. The caller owns all retry and reconnect policy."""
 from __future__ import annotations
 
-import json
 import re
 from codecs import BOM_UTF8
 from collections.abc import AsyncIterator, Callable
@@ -10,6 +9,8 @@ from datetime import datetime
 from typing import Any, Self
 
 import httpx
+
+from zeta.protocol._fast_json import dumps_bytes, loads
 
 from .address import valid_address
 from .credential import BEARER, ID, Credential, validate_origin
@@ -20,6 +21,8 @@ _MAX_REQUEST = 70 * 1024
 # Even ASCII-escaped JSON control characters expand by at most six bytes each.
 _MAX_LINE = 6 * _MAX_REQUEST
 _LINE_END = re.compile(rb"\r\n?|\n")
+_TIMESTAMP_RE = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z")
+_CURSOR_RE = re.compile(rb"[0-9]{1,19}")
 _CODES = frozenset({
     "unauthorized", "address_in_use", "join_limit", "recipient_not_joined", "id_conflict",
     "cursor_not_issued", "capacity", "busy", "request_too_large", "invalid_request",
@@ -82,7 +85,7 @@ class Message:
 
 def _object(raw: bytes) -> dict[str, Any]:
     try:
-        result = json.loads(raw.decode("utf-8"))
+        result = loads(raw)
         if isinstance(result, dict):
             return result
     except (ValueError, RecursionError):
@@ -118,7 +121,7 @@ def _address(row: dict, name: str) -> str:
 
 def _timestamp(row: dict, name: str) -> datetime:
     value = row.get(name)
-    if isinstance(value, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z", value):
+    if isinstance(value, str) and _TIMESTAMP_RE.fullmatch(value):
         try:
             return datetime.fromisoformat(value)
         except ValueError:
@@ -159,14 +162,17 @@ async def _lines(response: httpx.Response) -> AsyncIterator[bytes]:
         start = int(ended_with_cr and chunk.startswith(b"\n"))
         ended_with_cr = chunk.endswith(b"\r")
         for end in _LINE_END.finditer(chunk, start):
-            pending.extend(chunk[start:end.start()])
-            line = bytes(pending)
+            if pending:
+                pending.extend(chunk[start:end.start()])
+                line = bytes(pending)
+                pending.clear()
+            else:
+                line = chunk[start:end.start()]
             if first_line:
                 line = line.removeprefix(BOM_UTF8)
                 first_line = False
             if len(line) > _MAX_LINE:
                 raise RelayProtocolError("oversized relay stream line")
-            pending.clear()
             start = end.end()
             yield line
         pending.extend(chunk[start:])
@@ -200,7 +206,7 @@ async def _frames(response: httpx.Response) -> AsyncIterator[tuple[int, Message]
 
 def _cursor(fields: dict[bytes, bytes]) -> int:
     value = fields.get(b"id", b"")
-    if fields.get(b"event") == b"message" and b"data" in fields and re.fullmatch(rb"[0-9]{1,19}", value):
+    if fields.get(b"event") == b"message" and b"data" in fields and _CURSOR_RE.fullmatch(value):
         cursor = int(value)
         if 0 < cursor <= _MAX_CURSOR:
             return cursor
@@ -302,10 +308,9 @@ class RelayClient:
         if not _valid_text(kind, title, body):
             raise RelayError(422, "invalid_request")
         try:
-            content = json.dumps(
+            content = dumps_bytes(
                 {"id": id, "to": to, "kind": kind, "title": title, "body": body, "in_reply_to": in_reply_to},
-                ensure_ascii=False, separators=(",", ":"),
-            ).encode("utf-8")
+            )
         except UnicodeError:
             content = None
         if content is None:
