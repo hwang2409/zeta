@@ -197,9 +197,21 @@ class _AppendWakeStartCommand(_StoreMutationCommand):
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _AppendTurnEndCommand(_StoreMutationCommand):
     data: dict[str, Any]
+    inbox_message_ids: tuple[str, ...]
 
     def apply(self, store: Any) -> None:
-        store._append_row("turn_end", self.data)
+        if not self.inbox_message_ids:
+            store._append_row("turn_end", self.data)
+            return
+        store.append_many([
+            ("warning", {
+                "kind": "turn_inbox_delivery",
+                "message": "inbox delivery completed by this turn",
+                "turn_id": self.data["turn_id"],
+                "message_ids": list(self.inbox_message_ids),
+            }),
+            ("turn_end", self.data),
+        ])
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
