@@ -1031,10 +1031,8 @@ class AccountCredentials:
 
             async def refresh_and_release() -> ExistingCredentialAttempt:
                 async with AsyncExitStack() as transport, guard.pop_all():
-                    refresh_client = client
-                    if borrow is not None and not bounded:
-                        refresh_client = await transport.enter_async_context(borrow)
-                    return await self._refresh_locked(lease, tokens, refresh_client, borrow=borrow if bounded else None)
+                    refresh_client = client if borrow is None else await transport.enter_async_context(borrow)
+                    return await self._refresh_locked(lease, tokens, refresh_client)
 
             task = owner.start(self.store, self.account, refresh_and_release(), bounded=bounded)
             return await owner.observe(task, join=borrow is None)
@@ -1074,16 +1072,12 @@ class AccountCredentials:
         return self._driver.beta_header()  # type: ignore[attr-defined, no-any-return]
 
     async def _refresh_locked(
-        self, lease: CredentialGuardLease, tokens: OAuthTokens, client: httpx.AsyncClient,
-        *, borrow: AbstractAsyncContextManager[httpx.AsyncClient] | None,
+        self, lease: CredentialGuardLease, tokens: OAuthTokens, client: httpx.AsyncClient
     ) -> ExistingCredentialAttempt:
         owner = self.store._refreshes
         remaining = owner.begin_network()
         try:
-            async with AsyncExitStack() as transport:
-                if borrow is not None:
-                    client = await transport.enter_async_context(borrow)
-                refreshed = await asyncio.wait_for(self.refresh(tokens.refresh_token, client), timeout=remaining)
+            refreshed = await asyncio.wait_for(self.refresh(tokens.refresh_token, client), timeout=remaining)
         except TimeoutError as exc:
             if self.account.provider == "google":
                 from ..providers.google_wire import GoogleWireError

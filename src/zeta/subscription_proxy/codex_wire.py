@@ -71,8 +71,8 @@ class CodexWire:
         self._credentials = credentials
         self._lease = HTTPClientLease(_client, timeout=httpx.Timeout(60, connect=10), trust_env=False)
 
-    async def aclose(self) -> None:
-        await self._lease.aclose()
+    async def close_after_network(self) -> None:
+        await self._lease.close_after_network()
 
     async def exchange(self, payload: bytes, writer: asyncio.StreamWriter, closing: Callable[[], bool]) -> None:
         committed = False

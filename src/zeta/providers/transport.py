@@ -277,6 +277,12 @@ class HTTPClientLease:
                 _retain_background_closes((self._close.task,), report_failure)
             raise
 
+    async def close_after_network(self) -> None:
+        """Close transport after the caller drains network, not logical publication."""
+        self.start_close()
+        self._close.abort()
+        await self._close.wait()
+
     async def refresh(
         self, refresh_token: Callable[[httpx.AsyncClient], Awaitable[str]]
     ) -> str:

@@ -18,7 +18,7 @@ from threading import Thread
 from uuid import uuid4
 
 from .._unix_permissions import prepare_socket_directory
-from ..accounts.home import AccountHomes
+from ..accounts.home import AccountHomes, RefreshStopSnapshot
 from ..accounts.publication import atomic_publish
 from ..accounts.registry import AccountId
 from ..core.http_privacy import private_http_io
@@ -471,7 +471,7 @@ class ProxyRuntime:
         end = snapshot.stop_started + SHUTDOWN_SECONDS
         if self._server is not None:
             self._server.close()
-        cleanup = asyncio.create_task(self._close_codex_runtime(child, private, end))
+        cleanup = asyncio.create_task(self._close_codex_runtime(child, private, snapshot, end))
         try:
             saved = await self._close_codex_refresh(snapshot, end, owner)
             clean = cleanup.done() and cleanup.result()
@@ -486,7 +486,7 @@ class ProxyRuntime:
                 _cancel(cleanup)
             owner.deactivate()
 
-    async def _close_codex_runtime(self, child, private, end: float) -> bool:
+    async def _close_codex_runtime(self, child, private, snapshot: RefreshStopSnapshot, end: float) -> bool:
         for connection, writer in self._connections.values():
             if connection.active is None:
                 writer.transport.abort()
@@ -506,7 +506,9 @@ class ProxyRuntime:
                 if self._connections:
                     await asyncio.wait(tuple(self._connections))
                 if self._wire is not None:
-                    await self._wire.aclose()
+                    while any(a.phase in {"admitted", "network"} for a in self._homes.refresh_publication_state(snapshot).attempts):
+                        await asyncio.sleep(0.02)
+                    await self._wire.close_after_network()
             return True
         except (OSError, RuntimeError, ValueError):
             return False
@@ -602,8 +604,6 @@ class ProxyRuntime:
             writer.transport.abort()
         try:
             async with asyncio.timeout(max(0.0, end - time.monotonic())):
-                if self._wire is not None:
-                    await self._wire.aclose()
                 with private_http_io("zeta.accounts."):
                     await self._homes.close()
                 if self._server is not None:
