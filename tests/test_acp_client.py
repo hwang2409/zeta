@@ -6,9 +6,12 @@ import os
 import sys
 import threading
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+import pytest_asyncio
 
+from zeta.acp import client
 from zeta.acp.client import ACPError
 from zeta.acp.config import ACPAgentConfig
 from zeta.acp.session import ACPSession
@@ -35,15 +38,15 @@ class Agent:
     def methods(self):
         return [frame["method"] for frame in self.frames() if "method" in frame]
 
-    async def start(self, commit):
-        await self.session.start(self.config, str(self.cwd), "run", "agy", commit)
+    async def start(self, commit, **kwargs):
+        await self.session.start(self.config, str(self.cwd), "run", "agy", commit, **kwargs)
 
-    async def run(self):
+    async def run(self, **kwargs):
         async def commit(record):
             assert record.pid == record.pgid == record.sid
 
         try:
-            await self.start(commit)
+            await self.start(commit, **kwargs)
             return await self.session.prompt("world")
         finally:
             await self.session.close()
@@ -294,3 +297,205 @@ async def test_stop_kills_snapshotted_grandchild_after_leader_exits(tmp_path, mo
             except ProcessLookupError:
                 pass
         await asyncio.to_thread(process.wait, 5)
+
+
+@pytest.mark.parametrize(("scenario", "reason"), [
+    ("stderr-0", None), ("stderr-1", "aggregate stderr"),
+    ("output-0", None), ("output-1", "normalized output"),
+    ("recover-load", None), ("recover-count", "replay frames"), ("recover-bytes", "replay bytes"),
+])
+async def test_child_buffer_limits(agent, scenario, reason):
+    fake = agent(scenario)
+    restoring = scenario.startswith("recover-")
+    params = {"session_id": "fake-recovery"} if restoring else {}
+    if reason is not None:
+        with pytest.raises(ACPError, match=f"^acp_limit: {reason}$"):
+            await fake.run(**params)
+        assert not fake.session.text
+    else:
+        result, _ = await fake.run(**params)
+        expected = {"output-0": "é" * 5000, "recover-load": "first live answer"}
+        assert result == expected.get(scenario, "hello world")
+    assert not (fake.cwd / "external-process.lock").exists()
+    assert fake.session.process.poll() is not None
+
+
+async def test_child_replay_has_its_own_deadline(agent, monkeypatch):
+    from zeta.acp import client
+
+    fake = agent("recover-stall")
+    # test-contract: latency shrink the production deadlines; startup is not the replay owner
+    monkeypatch.setattr(client, "STARTUP_SECONDS", 5)
+    monkeypatch.setattr(client, "REPLAY_SECONDS", 0.2, raising=False)
+    with pytest.raises(ACPError, match="^acp_timeout: session restoration$"):
+        await fake.run(session_id="fake-recovery")
+    assert fake.methods() == ["initialize", "session/load"]
+    assert not (fake.cwd / "external-process.lock").exists()
+
+
+@pytest_asyncio.fixture
+async def acp_transport():
+    reader = asyncio.StreamReader(limit=client.FRAME_BYTES)
+    writer = Mock(spec=asyncio.StreamWriter, drain=AsyncMock())
+    return client.BoundedACPTransport(reader, writer)
+
+
+def _frame(message, size=None):
+    body = json.dumps(message, separators=(",", ":")).encode()
+    if size is not None:
+        assert len(body) < size
+        body = body.ljust(size - 1)
+    return body + b"\n"
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+async def test_outbound_frame_boundary(acp_transport, extra):
+    transport = acp_transport
+    message = {"jsonrpc": "2.0", "method": "$/cancel_request", "params": {"text": ""}}
+    size = client.FRAME_BYTES + extra
+    message["params"]["text"] = "x" * (size - len(_frame(message)))
+    raw = _frame(message)
+    assert len(raw) == size
+    await transport.send(message)
+    if extra:
+        assert str(transport.failure) == "acp_limit: outbound frame"
+        # test-contract: seam an oversized outbound frame must not reach the pipe
+        transport.writer.write.assert_not_called()
+    else:
+        assert transport.failure is None
+        # test-contract: seam the pipe must get the complete frame including its delimiter
+        transport.writer.write.assert_called_once_with(raw)
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+@pytest.mark.parametrize("reason", ["inbound frame", "aggregate stdout"])
+async def test_receive_byte_boundaries(acp_transport, reason, extra):
+    transport = acp_transport
+    message = {"jsonrpc": "2.0", "method": "$/cancel_request"}
+    final = client.FRAME_BYTES
+    prior = 0
+    if reason == "aggregate stdout":
+        # Leave room for a final frame plus one byte within the individual frame cap.
+        final //= 2
+        prior = client.WIRE_BYTES - final
+        full, tail = divmod(prior, client.FRAME_BYTES)
+        for size in [client.FRAME_BYTES] * full + ([tail] if tail else []):
+            transport.reader.feed_data(_frame(message, size))
+            assert await transport.receive() == message
+        assert transport.wire_bytes == prior
+    transport.reader.feed_data(_frame(message, final + extra))
+    transport.reader.feed_eof()
+    assert await transport.receive() == (None if extra else message)
+    assert transport.reader.at_eof()
+    if extra:
+        assert str(transport.failure) == f"acp_limit: {reason}"
+        assert await transport.receive() is None
+    else:
+        assert transport.failure is None
+    assert transport.wire_bytes == prior + (0 if extra else final)
+    assert not transport.incoming and not transport.outgoing
+    # test-contract: seam rejected input must not echo payload to the peer
+    transport.writer.write.assert_not_called()
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+@pytest.mark.parametrize("kind", ["agent_thought_chunk", "tool_call", "tool_call_update", "permission"])
+async def test_detail_frame_boundary(acp_transport, kind, extra):
+    transport = acp_transport
+    transport.session_id = "fake-session"
+    params = {"sessionId": transport.session_id}
+    detail = {"toolCallId": "offline"}
+    if kind == "permission":
+        message = {"jsonrpc": "2.0", "method": "session/request_permission", "id": 1, "params": params}
+        params.update(toolCall=detail, options=[])
+    else:
+        message = {"jsonrpc": "2.0", "method": "session/update", "params": params}
+        if kind == "agent_thought_chunk":
+            detail = {"type": "text"}
+            params["update"] = {"sessionUpdate": kind, "content": detail}
+        else:
+            params["update"] = {"sessionUpdate": kind, **detail}
+            detail = params["update"]
+    field = "text" if kind == "agent_thought_chunk" else "title"
+    detail[field] = ""
+    size = client.PROGRESS_BYTES + extra
+    detail[field] = "x" * (size - len(_frame(message)))
+    raw = _frame(message)
+    assert len(raw) == size
+    transport.reader.feed_data(raw)
+    transport.reader.feed_eof()
+    assert await transport.receive() == (None if extra else message)
+    assert transport.reader.at_eof() and transport.wire_bytes == size
+    if extra:
+        assert str(transport.failure) == "acp_limit: tool or thought frame"
+        assert await transport.receive() is None
+    else:
+        assert transport.failure is None
+    assert transport.incoming == ({1: "session/request_permission"} if kind == "permission" and not extra else {})
+    # test-contract: seam rejected input must not echo payload to the peer
+    transport.writer.write.assert_not_called()
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+@pytest.mark.parametrize("reason", ["replay frames", "replay bytes"])
+async def test_replay_acceptance_boundary(acp_transport, reason, extra):
+    transport = acp_transport
+    transport.session_id = "fake-recovery"
+    transport.restoring = "session/load"
+    await transport.send({"jsonrpc": "2.0", "method": transport.restoring, "id": 1})
+    update = _frame({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": transport.session_id,
+        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": MARKER}},
+    }})
+    if reason == "replay frames":
+        accepted_frames = client.REPLAY_FRAMES
+        accepted_bytes = len(update) * accepted_frames
+        transport.reader.feed_data(update * (accepted_frames + extra))
+    else:
+        accepted_frames = 1
+        accepted_bytes = client.REPLAY_BYTES
+        transport.reader.feed_data(update[:-1].ljust(accepted_bytes + extra - 1) + b"\n")
+        if extra:
+            accepted_frames = accepted_bytes = 0
+    response = {"jsonrpc": "2.0", "id": 1, "result": {}}
+    if not extra:
+        transport.reader.feed_data(_frame(response))
+    transport.reader.feed_eof()
+    assert await transport.receive() == (None if extra else response)
+    assert transport.reader.at_eof()
+    assert (transport.replay_frames, transport.replay_bytes) == (accepted_frames, accepted_bytes)
+    assert not transport.incoming
+    if extra:
+        assert str(transport.failure) == f"acp_limit: {reason}"
+        assert await transport.receive() is None
+    else:
+        assert transport.failure is None and transport.restoring is None
+        assert transport.outgoing == {1: None}
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+async def test_active_request_boundary(acp_transport, extra):
+    transport = acp_transport
+    method = "session/request_permission"
+    for request_id in range(client._MAX_ACTIVE_REQUESTS):
+        request = {"jsonrpc": "2.0", "id": request_id, "method": method}
+        transport.reader.feed_data(_frame(request))
+        assert await transport.receive() == request
+    assert transport.failure is None and not transport.incoming_idle.is_set()
+    reply = {"jsonrpc": "2.0", "id": 0, "result": {"outcome": {"outcome": "cancelled"}}}
+    if not extra:
+        await transport.send(reply)
+    next_id = client._MAX_ACTIVE_REQUESTS
+    request = {"jsonrpc": "2.0", "id": next_id, "method": method}
+    transport.reader.feed_data(_frame(request))
+    assert await transport.receive() == (None if extra else request)
+    admitted = range(next_id) if extra else range(1, next_id + 1)
+    assert transport.incoming == dict.fromkeys(admitted, method)
+    if extra:
+        assert str(transport.failure) == "acp_limit: active agent requests"
+        assert await transport.receive() is None
+    else:
+        assert transport.failure is None
+    for request_id in tuple(transport.incoming):
+        await transport.send({**reply, "id": request_id})
+    assert not transport.incoming and transport.incoming_idle.is_set()

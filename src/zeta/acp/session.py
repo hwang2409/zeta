@@ -26,6 +26,7 @@ from acp.schema import (
 )
 
 from ..agent.background_lifecycle import _complete_despite_cancellation
+from ..agent.explicit_finish import _wait_for_idle_wake
 from ..core.abort import AbortSignal
 from ..core.approval import ApprovalDecision
 from ..core.process_env import external_subprocess_env
@@ -41,6 +42,8 @@ from . import client
 from .client import ACPError, BoundedACPTransport
 from .config import ACPAgentConfig
 
+OUTPUT_BYTES = 10_000
+
 type _RequestApproval = Callable[[dict[str, object], AbortSignal], Awaitable[ApprovalDecision | None]]
 
 
@@ -50,13 +53,13 @@ class ACPSession:
         self._request_approval = request_approval
         self._permission_work: dict[asyncio.Task, AbortSignal] = {}
         self.question: str | None = None
-        self._mixed_or_truncated = False
+        self._mixed_output = False
         self.record: ExternalProcessRecord | None = None
         self.process: subprocess.Popen | None = None
         self.pipes: list[asyncio.BaseTransport] = []
         self.connection: acp.ClientSideConnection | None = None
         self.text: list[str] = []
-        self.remaining = 10_000
+        self.remaining = OUTPUT_BYTES
         self.tools: set[str] = set()
         self.tasks: list[asyncio.Task] = []
 
@@ -69,7 +72,7 @@ class ACPSession:
                 await self._spawn(config, cwd, run_id, harness, commit)
                 assert self.process is not None
                 stdout = await self._reader(self.process.stdout)
-                stderr = await self._reader(self.process.stderr)
+                stderr = await self._reader(self.process.stderr, limit=client.STDERR_CHUNK)
                 loop = asyncio.get_running_loop()
                 pipe, protocol = await loop.connect_write_pipe(asyncio.streams.FlowControlMixin, self.process.stdin)
                 self.pipes.append(pipe)
@@ -116,10 +119,8 @@ class ACPSession:
         if not 1 <= len(text) <= 100_000:
             raise ACPError("acp_limit", "invalid prompt size")
         self.question = None
-        self._mixed_or_truncated = False
-        self.text.clear()
-        self.remaining = 10_000
-        self.tools.clear()
+        self._mixed_output = False
+        self.remaining = OUTPUT_BYTES
         self.transport.prompt_settled.clear()
         self.transport.prompting = True
         try:
@@ -129,6 +130,10 @@ class ACPSession:
                 ))
                 if response.stop_reason in {"cancelled", "refusal"}:
                     raise ACPError("acp_canceled" if response.stop_reason == "cancelled" else "acp_protocol")
+            result = "".join(self.text)
+            if response.stop_reason == "end_turn" and not self._mixed_output:
+                self.question = _final_question(result)
+            return result, len(self.tools)
         except TimeoutError:
             raise ACPError("acp_timeout") from None
         except acp.RequestError as exc:
@@ -136,17 +141,18 @@ class ACPSession:
             raise ACPError(kind) from None
         finally:
             self.transport.prompting = False
+            self.text.clear()
+            self.tools.clear()
             if self._permission_work:
                 cleanup = asyncio.create_task(self._settle_permissions())
                 if await _complete_despite_cancellation(cleanup):
                     raise asyncio.CancelledError
-        text = "".join(self.text)
-        if response.stop_reason == "end_turn" and not self._mixed_or_truncated:
-            self.question = _final_question(text)
-        return text, len(self.tools)
 
-    async def _reader(self, file) -> asyncio.StreamReader:
-        reader = asyncio.StreamReader(limit=client.FRAME_BYTES + 1)
+    async def wait_for_idle_wake(self, wake: Callable[[], Awaitable[None]], timeout: float | None) -> bool:
+        return await self._exchange(_wait_for_idle_wake(wake, timeout))
+
+    async def _reader(self, file, *, limit: int = client.FRAME_BYTES) -> asyncio.StreamReader:
+        reader = asyncio.StreamReader(limit=limit)
         pipe, _ = await asyncio.get_running_loop().connect_read_pipe(
             lambda: asyncio.StreamReaderProtocol(reader), file,
         )
@@ -159,9 +165,13 @@ class ACPSession:
         self.transport.disconnected()
 
     async def _drain_stderr(self, reader: asyncio.StreamReader) -> None:
+        remaining = client.STDERR_BYTES
         with suppress(OSError):
-            while await reader.read(client.STDERR_CHUNK):
-                pass
+            while chunk := await reader.read(min(client.STDERR_CHUNK, remaining + 1)):
+                if len(chunk) > remaining:
+                    self.transport.fail("acp_limit", "aggregate stderr")
+                    return
+                remaining -= len(chunk)
 
     async def _exchange[T](self, operation: Awaitable[T]) -> T:
         work = asyncio.ensure_future(operation)
@@ -191,32 +201,40 @@ class ACPSession:
         sessions = capabilities.session_capabilities if capabilities else None
         self.transport.session_id = session_id
         if sessions is not None and sessions.resume is not None:
-            self.transport.restoring = "session/resume"
-            await self.connection.resume_session(session_id=session_id, cwd=cwd, mcp_servers=[])
+            method, restore = "session/resume", self.connection.resume_session
         elif capabilities is not None and capabilities.load_session:
-            self.transport.restoring = "session/load"
-            await self.connection.load_session(session_id=session_id, cwd=cwd, mcp_servers=[])
+            method, restore = "session/load", self.connection.load_session
         else:
             raise ACPError("external_session_nonrecoverable", "agent does not support context restoration")
+        self.transport.restoring = method
+        try:
+            async with asyncio.timeout(client.REPLAY_SECONDS):
+                await restore(session_id=session_id, cwd=cwd, mcp_servers=[])
+        except TimeoutError:
+            raise ACPError("acp_timeout", "session restoration") from None
 
     async def session_update(self, session_id: str, update: object, **_: object) -> None:
         if not self._live_prompt(session_id):
             return
         if isinstance(update, AgentMessageChunk):
             if not isinstance(update.content, TextContentBlock):
-                self._mixed_or_truncated = True
+                self._mixed_output = True
                 return
             raw = update.content.text
-            text = _safe_text(raw)[:self.remaining]
-            self._mixed_or_truncated |= text != raw
+            text = _safe_text(raw)
+            size = len(text.encode())
+            if size > self.remaining:
+                self.transport.fail("acp_limit", "normalized output")
+                return
+            self._mixed_output |= text != raw
             if text:
                 self.text.append(text)
-                self.remaining -= len(text)
+                self.remaining -= size
         elif isinstance(update, ToolCallStart):
             self.tools.add(update.tool_call_id)
-            self._mixed_or_truncated |= bool(self.text)
+            self._mixed_output |= bool(self.text)
         elif isinstance(update, ToolCallProgress):
-            self._mixed_or_truncated |= bool(self.text)
+            self._mixed_output |= bool(self.text)
 
     def _live_prompt(self, session_id: str) -> bool:
         return (
@@ -230,7 +248,7 @@ class ACPSession:
         cancelled = RequestPermissionResponse(outcome=DeniedOutcome(outcome="cancelled"))
         if self._request_approval is None or not self._live_prompt(session_id):
             return cancelled
-        self._mixed_or_truncated |= bool(self.text)
+        self._mixed_output |= bool(self.text)
         signal = AbortSignal()
         operation = {
             "title": _safe_text(tool_call.title or "").replace("\n", " ").replace("\t", " ") or "external operation",

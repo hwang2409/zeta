@@ -15,10 +15,13 @@ from .config import _unique_object
 
 STARTUP_SECONDS = 30
 PROMPT_SECONDS = 30 * 60
-CLOSE_SECONDS = 2
+REPLAY_SECONDS = 10
 FRAME_BYTES = 1 << 20
 WIRE_BYTES = 16 << 20
+REPLAY_BYTES = 256 << 10
+REPLAY_FRAMES = 256
 PROGRESS_BYTES = 256 << 10
+STDERR_BYTES = 256 << 10
 STDERR_CHUNK = 8192
 _MAX_ACTIVE_REQUESTS = 32
 
@@ -97,6 +100,8 @@ class BoundedACPTransport:
         # Only a confirmed ID may be used for prompt, cancel, or close.
         self._pending_session_id: str | None = None
         self.restoring: str | None = None
+        self.replay_bytes = 0
+        self.replay_frames = 0
         self.prompting = False
         self.prompt_settled = asyncio.Event()
         self.incoming: dict[int | str, str] = {}
@@ -178,10 +183,10 @@ class BoundedACPTransport:
             if len(raw) > FRAME_BYTES:
                 self.fail("acp_limit", "inbound frame")
                 return None
-            self.wire_bytes += len(raw)
-            if self.wire_bytes > WIRE_BYTES:
+            if len(raw) > WIRE_BYTES - self.wire_bytes:
                 self.fail("acp_limit", "aggregate stdout")
                 return None
+            self.wire_bytes += len(raw)
             try:
                 message = json.loads(raw.decode("utf-8"), parse_constant=_invalid_constant, object_pairs_hook=_unique_object)
             except (ValueError, RecursionError):
@@ -190,7 +195,7 @@ class BoundedACPTransport:
             if not _valid_envelope(message):
                 self._reject(-32600)
                 return None
-            if self._dispatchable(message):
+            if self._dispatchable(message, len(raw)):
                 return message
         return None
 
@@ -202,13 +207,39 @@ class BoundedACPTransport:
             }).encode() + b"\n")
         self.fail("acp_protocol", "invalid JSON" if code == -32700 else "invalid envelope")
 
-    def _dispatchable(self, message: dict[str, Any]) -> bool:
+    def _dispatchable(self, message: dict[str, Any], size: int) -> bool:
         method = message.get("method")
         if method is None:
             return self._accept_response(message)
+        if self.restoring is not None:
+            # Do not admit vendor callbacks while loading history, even if the peer asks.
+            if "id" in message:
+                self.fail("acp_protocol", "agent request during restoration")
+                return False
+            if self.replay_frames == REPLAY_FRAMES:
+                self.fail("acp_limit", "replay frames")
+                return False
+            if size > REPLAY_BYTES - self.replay_bytes:
+                self.fail("acp_limit", "replay bytes")
+                return False
+            self.replay_frames += 1
+            self.replay_bytes += size
+        elif size > PROGRESS_BYTES and self._is_tool_or_thought(method, message):
+            self.fail("acp_limit", "tool or thought frame")
+            return False
         if "id" in message:
             return self._accept_request(method, message)
         return self._accept_notification(method, message)
+
+    @staticmethod
+    def _is_tool_or_thought(method: str, message: dict[str, Any]) -> bool:
+        if method == "session/request_permission":
+            return True
+        params = message.get("params")
+        update = params.get("update") if isinstance(params, dict) else None
+        return method == "session/update" and isinstance(update, dict) and update.get("sessionUpdate") in (
+            "agent_thought_chunk", "tool_call", "tool_call_update",
+        )
 
     def _accept_response(self, message: dict[str, Any]) -> bool:
         request_id = message["id"]
@@ -269,7 +300,7 @@ class BoundedACPTransport:
         params = message.get("params")
         session_id = params.get("sessionId") if isinstance(params, dict) else None
         known_id = self.session_id or self._pending_session_id
-        if (not isinstance(session_id, str) or not session_id or known_id not in (None, session_id)
+        if (not valid_external_session_id(session_id) or known_id not in (None, session_id)
                 or (self.session_id is None and sum(m == "session/new" for m in self.outgoing.values()) != 1)):
             self.fail("acp_protocol", "invalid update session")
             return False

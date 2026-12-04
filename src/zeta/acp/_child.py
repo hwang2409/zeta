@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from ..tools.agent.approval import ChildApprovalPolicy
     from .session import ACPSession
 
+type _IdleWake = Callable[[Callable[[], Awaitable[None]], float | None], Awaitable[bool]]
 type _ExternalTurn = Callable[
     [AgentLoop, str, MessageOrigin, Callable[[], None]], AsyncIterator[StreamEvent]
 ]
@@ -78,7 +79,7 @@ class _ExternalChild:
         self, parent_store: ConversationStore, child_store: ConversationStore,
         owner: ChildRunTransitionOwner, approval_policy: ChildApprovalPolicy | None,
         publish: Callable[[str, ToolCall], None],
-    ) -> AsyncIterator[_ExternalTurn]:
+    ) -> AsyncIterator[tuple[_ExternalTurn, dict[str, _IdleWake]]]:
         from .client import ACPError
         from .session import ACPSession
 
@@ -101,6 +102,8 @@ class _ExternalChild:
                 await owner._withdraw_external_questions()
             finally:
                 await session.close()
+                if session.record is not None:
+                    await checkpoint(process=None)
 
         try:
             try:
@@ -109,7 +112,7 @@ class _ExternalChild:
                     session_id=self.session_id,
                 )
             except (OSError, ValueError, ACPError) as exc:
-                if self.ready is not None:
+                if self.ready is not None and not (isinstance(exc, ACPError) and exc.kind in {"acp_limit", "acp_timeout"}):
                     raise ACPError("state_unavailable", "external_session_nonrecoverable") from exc
                 raise
             if self.session_id is None:
@@ -128,7 +131,7 @@ class _ExternalChild:
 
             if self.ready is not None and not self.ready.done():
                 self.ready.set_result(None)
-            yield partial(_turn, session, owner, prompt, checkpoint)
+            yield partial(_turn, session, owner, prompt, checkpoint), {"idle_wait": session.wait_for_idle_wake}
         finally:
             cleanup = asyncio.create_task(close())
             if await _complete_despite_cancellation(cleanup):
