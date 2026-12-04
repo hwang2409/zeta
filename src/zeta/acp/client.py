@@ -10,6 +10,7 @@ from typing import Any, get_args
 from acp.schema import SessionNotification
 from pydantic import ValidationError
 
+from ..agent.resume_descriptor import valid_external_session_id
 from .config import _unique_object
 
 STARTUP_SECONDS = 30
@@ -95,6 +96,7 @@ class BoundedACPTransport:
         self.session_id: str | None = None
         # Only a confirmed ID may be used for prompt, cancel, or close.
         self._pending_session_id: str | None = None
+        self.restoring: str | None = None
         self.prompting = False
         self.prompt_settled = asyncio.Event()
         self.incoming: dict[int | str, str] = {}
@@ -221,6 +223,10 @@ class BoundedACPTransport:
             self.prompt_settled.set()
             if "session/request_permission" in self.incoming.values():
                 self.fail("acp_protocol", "prompt ended with pending permission")
+        if request_method == self.restoring:
+            self.restoring = None
+            if "result" in message and not isinstance(message["result"], dict):
+                self.fail("acp_protocol", "invalid recovery response")
         if "result" in message:
             result = message["result"]
             if request_method == "initialize":
@@ -229,7 +235,7 @@ class BoundedACPTransport:
             elif request_method == "session/new":
                 session_id = result.get("sessionId") if isinstance(result, dict) else None
                 known_id = self.session_id or self._pending_session_id
-                if not isinstance(session_id, str) or not session_id or known_id not in (None, session_id):
+                if not valid_external_session_id(session_id) or known_id not in (None, session_id):
                     self.fail("acp_protocol", "invalid session id")
                     return False
                 self.session_id = session_id
@@ -269,7 +275,7 @@ class BoundedACPTransport:
             return False
         update = params.get("update")
         tag = update.get("sessionUpdate") if isinstance(update, dict) else None
-        if isinstance(tag, str) and tag not in _UPDATE_TYPES:
+        if self.restoring is None and isinstance(tag, str) and tag not in _UPDATE_TYPES:
             self.unknown_session_update += 1
             return False
         if isinstance(tag, str) and tag in _UNOFFERED_UPDATES:
@@ -281,6 +287,12 @@ class BoundedACPTransport:
             SessionNotification.model_validate(params)
         except (ValidationError, RecursionError):
             self.fail("acp_protocol", "invalid update")
+            return False
+        if self.restoring is not None:
+            if self.restoring == "session/resume" and tag in {
+                "user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update",
+            }:
+                self.fail("acp_protocol", "unexpected resume replay")
             return False
         if known_id is None:
             self._pending_session_id = session_id

@@ -493,7 +493,10 @@ def test_strict_production_validators_are_bound_to_registry(
         "description": "work", "background": True, "follow_up": True, "explicit_finish": False,
         "account_pins": "selected", "selected_accounts": {},
     }
-    external = {"harness": "agy", "process": None, "cwd": "/tmp", "depth": 1, "description": "work"}
+    external = {
+        "session_id": None, "prompt_seq": 0, "prompt_state": None, "effective_max_turns": None,
+        "harness": "agy", "process": None, "cwd": "/tmp", "depth": 1, "description": "work",
+    }
     recovered = {
         "kind": "child_recovered", "origin": "notification", "logical_id": "child-recovered:root:1:1",
         "child_instance_id": "root:1", "episode": 1, "child_session_path": "/tmp/agents/1",

@@ -11,7 +11,7 @@ from pathlib import Path
 SCENARIO, = sys.argv[1:]
 LEDGER = Path("wire.jsonl")
 SECRET = "untrusted-wire-marker"
-SID = f'fake-session-{os.getpid()}'
+SID = "fake-recovery" if SCENARIO.startswith("recover-") else f"fake-session-{os.getpid()}"
 
 
 def record(**data):
@@ -71,11 +71,36 @@ def run():
     assert init["params"]["clientInfo"]["name"] == "zeta"
     version = {"version": 2, "version_type": "1"}.get(SCENARIO, 1)
     hello = {"protocolVersion": version}
+    if SCENARIO.startswith("recover-"):
+        hello["agentCapabilities"] = {"loadSession": True, "sessionCapabilities": (
+            {"resume": {}} if SCENARIO == "recover-resume" else {}
+        )}
     send(id=init["id"], result=hello)
     if SCENARIO == "duplicate_response":
         send(id=init["id"], result={**hello, "_meta": {"ignored": SECRET}})
     new = receive()
     if new is None:
+        return
+    if SCENARIO.startswith("recover-"):
+        method = "session/resume" if SCENARIO == "recover-resume" else "session/load"
+        assert new["method"] == method
+        assert new["params"] == {"cwd": os.getcwd(), "mcpServers": [], "sessionId": SID}
+        if method == "session/load":
+            update("user_message_chunk", "durable prompt")
+            update(text="du")
+            update(text="rable answer")
+            update("tool_call", content=[], toolCallId="replay-tool", title="Replay operation")
+            update("tool_call_update", content=[], toolCallId="replay-tool", status="completed")
+            update("user_message_chunk", "interrupted prompt")
+            if SCENARIO == "recover-invalid":
+                update(content={"type": "text", "badField": SECRET})
+        send(id=new["id"], result={})
+        record(restored=True)
+        while (frame := receive()) is not None:
+            if frame["method"] == "session/prompt":
+                assert frame["params"]["sessionId"] == SID
+                update(text="first live answer")
+                send(id=frame["id"], result={"stopReason": "end_turn"})
         return
     assert new["method"] == "session/new"
     assert new["params"] == {"cwd": os.getcwd(), "mcpServers": []}

@@ -907,7 +907,7 @@ async def _run_child(
     selected_accounts = child_account_pins.snapshot() if child_account_pins is not None else {}
     resume = None
     if external_child is not None:
-        resume = external_child.resume_descriptor(child_cwd, description, child_depth)
+        resume = external_child.resume_descriptor(child_cwd, description, child_depth, requested_max_turns)
     elif background and loop.store.child_recovery_enabled:
         provider = getattr(child_backend, "provider", None)
         resolved_model, _ = _child_model_and_budget(loop, child_backend, provider, model)
@@ -1272,9 +1272,8 @@ async def _run_installed_child(
         }
     )
     if resumed_idle:
-        run_kwargs["resumed_idle"] = True
         consume = consume_run
-        run_kwargs.setdefault("tool_call_id", tool_call.id)
+        run_kwargs.update(resumed_idle=True, tool_call_id=tool_call.id)
         run_kwargs.pop("origin", None)
     if activation is not None and not resumed_idle:
         run_kwargs["harness_notice_message"] = harness_notice(
@@ -1303,7 +1302,8 @@ async def _run_installed_child(
     initial_prompt = f"{preset.body}\n\n{prompt}" if external_child is not None and preset.body else prompt
 
     async def run_child() -> dict[str, object]:
-        if spawn_ready is not None:
+        restoring = external_child is not None and resumed_idle
+        if spawn_ready is not None and not restoring:
             await spawn_ready.wait()
         hold_wake = HoldWake(
             loop._background_owner.conversation_channel if background else None,
@@ -1314,6 +1314,8 @@ async def _run_installed_child(
         progress_saver = loop._create_task(save_progress_while_running()) if run_owner.recoverable else None
         try:
             async with turn_context as external_turn:
+                if restoring and activation is not None:
+                    await activation.wait()
                 result = await consume(
                     child_loop,
                     initial_prompt,

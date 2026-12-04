@@ -62,7 +62,7 @@ class ACPSession:
 
     async def start(
         self, config: ACPAgentConfig, cwd: str, run_id: str, harness: str,
-        commit: Callable[[ExternalProcessRecord], Awaitable[None]],
+        commit: Callable[[ExternalProcessRecord], Awaitable[None]], *, session_id: str | None = None,
     ) -> None:
         try:
             async with asyncio.timeout(client.STARTUP_SECONDS):
@@ -77,7 +77,7 @@ class ACPSession:
                 self.tasks = [asyncio.create_task(self._drain_stderr(stderr)),
                               asyncio.create_task(self._watch_exit(self.process))]
                 self.connection = acp.connect_to_agent(cast(acp.Client, self), self.transport)
-                await self._exchange(self._start(cwd))
+                await self._exchange(self._start(cwd, session_id))
         except TimeoutError:
             raise ACPError("acp_timeout") from None
         except acp.RequestError:
@@ -106,8 +106,8 @@ class ACPSession:
                 raise asyncio.CancelledError
             record = await await_joined_offload(launch.verify, self.process.pid, client.STARTUP_SECONDS / 2)
             await commit(record)
-            launch.allow_exec()
             self.record = record
+            await await_joined_offload(launch.allow_exec)
         finally:
             await await_joined_offload(launch.__exit__, None, None, None)
 
@@ -154,7 +154,7 @@ class ACPSession:
         return reader
 
     async def _watch_exit(self, process: subprocess.Popen) -> None:
-        while process.poll() is None:
+        while await await_joined_offload(process.poll) is None:
             await asyncio.sleep(0.1)
         self.transport.disconnected()
 
@@ -176,7 +176,7 @@ class ACPSession:
             raise self.transport.failure
         return work.result()
 
-    async def _start(self, cwd: str) -> None:
+    async def _start(self, cwd: str, session_id: str | None) -> None:
         assert self.connection is not None
         hello = await self.connection.initialize(
             protocol_version=1, client_capabilities=ClientCapabilities(fs=None, auth=None),
@@ -184,7 +184,20 @@ class ACPSession:
         )
         if hello.protocol_version != 1:
             raise ACPError("acp_protocol", "unsupported protocol version")
-        await self.connection.new_session(cwd=cwd, mcp_servers=[])
+        if session_id is None:
+            await self.connection.new_session(cwd=cwd, mcp_servers=[])
+            return
+        capabilities = hello.agent_capabilities
+        sessions = capabilities.session_capabilities if capabilities else None
+        self.transport.session_id = session_id
+        if sessions is not None and sessions.resume is not None:
+            self.transport.restoring = "session/resume"
+            await self.connection.resume_session(session_id=session_id, cwd=cwd, mcp_servers=[])
+        elif capabilities is not None and capabilities.load_session:
+            self.transport.restoring = "session/load"
+            await self.connection.load_session(session_id=session_id, cwd=cwd, mcp_servers=[])
+        else:
+            raise ACPError("external_session_nonrecoverable", "agent does not support context restoration")
 
     async def session_update(self, session_id: str, update: object, **_: object) -> None:
         if not self._live_prompt(session_id):

@@ -429,7 +429,9 @@ class ExternalLaunch:
         os.write(self.parent_release, b"1")
 
 
-def _group_members(record: ExternalProcessRecord, known: set[tuple[int, tuple[int, ...]]]):
+def _group_members(
+    record: ExternalProcessRecord, known: set[tuple[int, tuple[int, ...]]],
+) -> set[tuple[int, tuple[int, ...]]]:
     processes = _external_launcher.census(record.pgid)
     members = set()
     for item in processes.values():
@@ -455,7 +457,7 @@ def _group_members(record: ExternalProcessRecord, known: set[tuple[int, tuple[in
 def stop_external_process(
     session_dir: Path, record: ExternalProcessRecord, *, exited: bool = False,
 ) -> None:
-    """Both signals require matching leader identity; KILL also needs census continuity."""
+    """Attribute TERM to the leader and KILL only to exact surviving snapshot members."""
     path = _external_record_path(session_dir)
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
@@ -471,20 +473,32 @@ def stop_external_process(
                 return
             if not record.matches(leader):
                 raise ExternalTreeUnproven()
+            deadline = time.monotonic() + _STOP_TIMEOUT_SECONDS
             before = _group_members(record, {leader_key})
-            if leader_key not in before or not record.matches(_external_launcher.identity(record.pid)):
+            if (leader_key not in before or not record.matches(_external_launcher.identity(record.pid))
+                    or time.monotonic() >= deadline):
                 raise ExternalTreeUnproven()
             os.killpg(record.pgid, signal.SIGTERM)
             time.sleep(0.1)
             after = _group_members(record, before)
-            if after:
-                if not after & before or not record.matches(_external_launcher.identity(record.pid)):
+            if time.monotonic() >= deadline or after and not after & before:
+                raise ExternalTreeUnproven()
+            for pid, birth in sorted(after & before):
+                current = _external_launcher.identity(pid)
+                if current is None or current.zombie or current.birth != birth:
+                    continue
+                if (current.pgid, current.sid) != (record.pgid, record.sid) or time.monotonic() >= deadline:
                     raise ExternalTreeUnproven()
-                os.killpg(record.pgid, signal.SIGKILL)
-            deadline = time.monotonic() + _STOP_TIMEOUT_SECONDS
-            while members := _group_members(record, before):
-                if not members & before or time.monotonic() >= deadline:
+                os.kill(pid, signal.SIGKILL)
+            while True:
+                members = _group_members(record, before)
+                if time.monotonic() >= deadline:
                     raise ExternalTreeUnproven()
+                if not members:
+                    # An fd holder outside the census can disprove exit, never establish it.
+                    if not _try_lock(fd):
+                        raise ExternalTreeUnproven()
+                    break
                 time.sleep(0.05)
             path.unlink()
         finally:

@@ -383,12 +383,12 @@ class _RegisterAgentChildCommand(_StoreMutationCommand):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class _CommitExternalProcessCommand(_StoreMutationCommand):
+class _CheckpointExternalChildCommand(_StoreMutationCommand):
     run_id: str
-    process: dict[str, Any]
+    checkpoint: dict[str, Any]
 
     def apply(self, store: Any) -> None:
-        store.commit_external_process(self.run_id, self.process)
+        store.checkpoint_external_child(self.run_id, self.checkpoint)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
