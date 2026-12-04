@@ -113,6 +113,52 @@ async def test_participant_changes_only_approval_mode_and_explicit_deny_wins(tmp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["unix", "websocket"])
+@pytest.mark.parametrize("method", ["session_settings", "status"])
+async def test_participant_reads_only_its_joined_session(tmp_path, transport, method):
+    async with shared(tmp_path, transport=transport, owner_extra=()) as (server, owner, _, client, _, sid, connect):
+        target = {"session_id": sid}
+        other, _, _ = await connect(extra=FEATURES)
+        other_id = (await other.request(2, "new_session", {}))["result"]["session"]["session_id"]
+        assert "result" in await client.request(2, JOIN, target)
+
+        expected = (await owner.request(3, method, target))["result"]
+        reply = await client.request(3, method, target)
+        assert reply.get("result") == expected, "participant read must match the owner's"
+        for params, code in (({"session_id": other_id}, -32003), ({}, -32602)):
+            assert (await client.request(4, method, params))["error"]["code"] == code
+
+        server.connections.invalidate_replay_scope(ReplayScopeId.top(sid), "evicted")
+        assert (await client.request(5, method, target))["error"]["code"] == -32003
+        assert (await owner.request(4, method, target))["result"] == expected
+
+
+@pytest.mark.asyncio
+async def test_participant_status_refuses_in_flight_read_after_eviction(tmp_path, monkeypatch):
+    async with shared(tmp_path) as (server, _, _, client, _, sid, _):
+        target = {"session_id": sid}
+        assert "result" in await client.request(2, JOIN, target)
+        read_status = server.connections.read_status
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def held_read_status(*args):
+            entered.set()
+            await await_or_fail(release.wait(), what="release participant status read")
+            return await read_status(*args)
+
+        # test-contract: seam pause status after it captures the snapshot but before it returns it.
+        monkeypatch.setattr(server.connections, "read_status", held_read_status)
+        pending = asyncio.create_task(client.request(3, "status", target))
+        try:
+            await await_or_fail(entered.wait(), what="participant status captures its snapshot")
+            server.connections.invalidate_replay_scope(ReplayScopeId.top(sid), "evicted")
+        finally:
+            release.set()
+            reply = await await_or_fail(pending, what="participant status reply")
+        assert reply.get("error", {}).get("code") == -32003, "revoked status must not return a snapshot"
+
+
+@pytest.mark.asyncio
 async def test_shared_settings_refuses_commit_without_authority(tmp_path, monkeypatch):
     switch_model = SessionAccountContext.switch_model
     refused = Mock(return_value=False)
