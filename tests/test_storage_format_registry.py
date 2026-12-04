@@ -88,6 +88,7 @@ from zeta.storage_format import (
 )
 from zeta.tools._shared.background_output_archive import _BackgroundOutputArchive
 
+
 @pytest.mark.parametrize("race", ["double-close", "retain-vs-close"])
 def test_writer_lease_reference_lifecycle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, race: str
@@ -132,33 +133,36 @@ def test_writer_lease_reference_lifecycle(
 
     if race == "double-close":
         monkeypatch.setattr(storage_format, "WriterLease", ScheduledLease)
-    with open_writer(tmp_path) as lease:
-        with monkeypatch.context() as schedule, ThreadPoolExecutor(max_workers=2) as pool:
-            # test-contract: seam choose which worker reaches the real registry lock first.
-            schedule.setattr(storage_format, "_REGISTRY_LOCK", ScheduledLock())
-            if race == "double-close":
-                with lease.retain():
-                    first = pool.submit(lease.close)
-                    second = pool.submit(lease.close)
-                    first.result(timeout=10)
-                    second.result(timeout=10)
-                    try:
-                        asyncio.run(reopen_on_event_loop())
-                    except StorageFormatError as exc:
-                        pytest.fail(f"double close detached a live lease: {exc}")
-            else:
-                retaining = pool.submit(lease.retain)
+    with (
+        open_writer(tmp_path) as lease,
+        monkeypatch.context() as schedule,
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        # test-contract: seam choose which worker reaches the real registry lock first.
+        schedule.setattr(storage_format, "_REGISTRY_LOCK", ScheduledLock())
+        if race == "double-close":
+            with lease.retain():
+                first = pool.submit(lease.close)
+                second = pool.submit(lease.close)
+                first.result(timeout=10)
+                second.result(timeout=10)
                 try:
-                    assert retain_at_lock.wait(10), "retain did not reach the registry lock"
-                    lease.close()
-                finally:
-                    resume_retain.set()
-                with pytest.raises(StorageFormatError, match="lease is closed"):
-                    stale = retaining.result(timeout=10)
-                    # On the old path the detached descriptor is already invalid.
-                    with suppress(ValueError):
-                        stale.close()
-                    pytest.fail("retain returned a lease after its entry was detached")
+                    asyncio.run(reopen_on_event_loop())
+                except StorageFormatError as exc:
+                    pytest.fail(f"double close detached a live lease: {exc}")
+        else:
+            retaining = pool.submit(lease.retain)
+            try:
+                assert retain_at_lock.wait(10), "retain did not reach the registry lock"
+                lease.close()
+            finally:
+                resume_retain.set()
+            with pytest.raises(StorageFormatError, match="lease is closed"):
+                stale = retaining.result(timeout=10)
+                # On the old path the detached descriptor is already invalid.
+                with suppress(ValueError):
+                    stale.close()
+                pytest.fail("retain returned a lease after its entry was detached")
 
 
 Validator = Callable[[dict[str, object]], object]
