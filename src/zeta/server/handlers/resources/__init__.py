@@ -9,6 +9,7 @@ from . import (
     library,
     library_writes,
     mcp_management,
+    process_status,
     project_init,
     project_writes,
     session_read,
@@ -26,4 +27,5 @@ FAMILIES = (
     project_writes,
     project_init,
     interaction,
+    process_status,
 )

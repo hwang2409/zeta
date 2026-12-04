@@ -319,7 +319,10 @@ def build_parser() -> argparse.ArgumentParser:
     bridge_parser.set_defaults(_hidden=True)
     bridge_parser.add_argument("bridge_action", choices=("list", "attach"))
     bridge_parser.add_argument("descriptor", nargs="?")
-    proxy = commands.add_parser("subscription-proxy", help="run the local subscription proxy")
+    proxy = commands.add_parser(
+        "subscription-proxy", help="run the local subscription proxy",
+        epilog="Codex: zeta subscription-proxy codex --account codex:<name> -- [USER_ARGS]",
+    )
     proxy.add_argument("--port", type=int, default=0, metavar="PORT")
 
     login_parser = commands.add_parser(
@@ -1152,6 +1155,10 @@ async def _run_tui(app: object, args: argparse.Namespace) -> tuple[bool, bool]:
 def _main(argv: list[str] | None = None) -> int:
     original_argv = list(sys.argv[1:] if argv is None else argv)
     entrypoint = sys.argv[0]
+    if original_argv[:2] == ["subscription-proxy", "codex"]:
+        from ..subscription_proxy.codex_command import run_codex
+
+        return asyncio.run(run_codex(original_argv[2:]))
     parser = build_parser()
     args = parser.parse_args(original_argv)
     if args.command == "relay":

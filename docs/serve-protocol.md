@@ -3107,6 +3107,20 @@ registry; `-32000` when project storage is invalid or unavailable or the
 project limit is reached. An unnegotiated method returns `-32601`. Registry
 I/O and the Git check run off the event loop.
 
+### process status
+
+`process_status` takes `{}`. controllers and observers get the same live process snapshot:
+
+```json
+{"scope":"subscription_proxy_process","label":"subscription proxy","items":[{"kind":"codex_token_save","text":"saving Codex token, up to 37s","remaining_seconds":37,"owner_pid":123,"owner_start_nonce":"0123456789abcdef0123456789abcdef"}]}
+```
+
+`items` is empty when no live proxy reports a save; otherwise it contains the nearest deadline, with PID and start nonce breaking ties. clients can read on connect and poll no more than once per second. there is no push, session status, history, or replay. this method cannot stop a proxy. clients without `process_status_v1` can ignore it.
+
+| method | since | feature | access |
+|---|---|---|---|
+| `process_status` | `1.0` | `process_status_v1` | `read` |
+
 ## errors
 
 Error responses use standard JSON-RPC codes where applicable. Each emitted variant selects one registered descriptor.
@@ -3987,6 +4001,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `session_history_fidelity` | preserves bounded tool arguments and structured results in live tool events and `session_history`; adds dropped-steer `delivery_status` events, terminal steer history rows, and tool-result image metadata stubs |
 | `tool_approval_origin` | adds `approval_origin: "automatic" | "user"` to live `tool_start` calls and replayed history `tool_use` calls |
 | `telemetry_read_v1` | enables the read-only `telemetry_status`, `telemetry_sessions`, `telemetry_trace`, `telemetry_overview`, `telemetry_models`, `telemetry_tools`, `telemetry_errors`, `telemetry_series`, and `telemetry_agent_tree` methods |
+| `process_status_v1` | enables the independent live `process_status` snapshot |
 | `state_read_v1` | enables `state_catalog`, `state_projects`, `state_memory`, `state_memory_detail`, `state_inbox`, `state_inbox_detail`, `state_attention`, `state_sessions`, `state_session`, `state_agents`, `state_background_tasks`, `state_settings`, `state_accounts`, `state_storage`, and `state_retention` |
 | `session_replay_seq` | enables the atomic `session_history_and_subscribe` join; its result includes `replay.stream_id` and `replay.history_seq`, visible live events include `stream_id` and `seq`, an ended stream gets one `replay_stream_ended` event, and it implies `session_history_fidelity`, `session_history_backward`, and `user_message_event` (so a replay client receives the live `user_message` echo its history already includes) |
 | `child_recovery` | exposes suspended status and the child recovery notice; requires `child_runs` |

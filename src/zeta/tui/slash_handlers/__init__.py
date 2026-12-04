@@ -175,6 +175,7 @@ class SlashHandlerMixin:
             transcript_session_id=viewed_path.name,
             otel_status=self._otel_status(),
             otel_receiver=self._otel_receiver(),
+            codex_proxy_configured=self._codex_proxy_configured,
         )
 
     def _otel_status(self) -> str:

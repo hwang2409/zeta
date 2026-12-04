@@ -1,0 +1,65 @@
+{
+  "model": "codex:fixture/gpt-5.6-luna",
+  "stream": true,
+  "input": [
+    {
+      "type": "message",
+      "role": "developer",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "fixture base instructions"
+        }
+      ],
+      "id": "msg_6ac6dccd-c967-5bce-82a6-84461ee696dc"
+    },
+    {
+      "type": "message",
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "Add fixture.txt with one line: ok"
+        }
+      ],
+      "id": "msg_55555555-5555-4555-8555-555555555555",
+      "internal_chat_message_metadata_passthrough": {
+        "turn_id": "33333333-3333-4333-8333-333333333333",
+        "create_time": 1764800000.125
+      }
+    }
+  ],
+  "tools": [
+    {
+      "type": "custom",
+      "name": "apply_patch",
+      "description": "The `apply_patch` tool can be used to edit files. This is a FREEFORM tool, so do not wrap the patch in JSON.",
+      "format": {
+        "type": "grammar",
+        "syntax": "lark",
+        "definition": "start: begin_patch hunk+ end_patch\nbegin_patch: \"*** Begin Patch\" LF\nend_patch: \"*** End Patch\" LF?\n\nhunk: add_hunk | delete_hunk | update_hunk\nadd_hunk: \"*** Add File: \" filename LF add_line+\ndelete_hunk: \"*** Delete File: \" filename LF\nupdate_hunk: \"*** Update File: \" filename LF change_move? change?\nfilename: /(.+)/\nadd_line: \"+\" /(.*)/ LF -> line\n\nchange_move: \"*** Move to: \" filename LF\nchange: (change_context | change_line)+ eof_line?\nchange_context: (\"@@\" | \"@@ \" /(.+)/) LF\nchange_line: (\"+\" | \"-\" | \" \") /(.*)/ LF\neof_line: \"*** End of File\" LF\n\n%import common.LF"
+      }
+    }
+  ],
+  "tool_choice": "auto",
+  "parallel_tool_calls": true,
+  "reasoning": {
+    "effort": "medium"
+  },
+  "store": false,
+  "include": [
+    "reasoning.encrypted_content"
+  ],
+  "prompt_cache_key": "22222222-2222-4222-8222-222222222222",
+  "text": {
+    "verbosity": "low"
+  },
+  "client_metadata": {
+    "x-codex-installation-id": "fixture-installation",
+    "session_id": "22222222-2222-4222-8222-222222222222",
+    "thread_id": "11111111-1111-4111-8111-111111111111",
+    "x-codex-window-id": "fixture-window",
+    "turn_id": "33333333-3333-4333-8333-333333333333",
+    "x-codex-turn-metadata": "{\"installation_id\":\"fixture-installation\",\"session_id\":\"22222222-2222-4222-8222-222222222222\",\"thread_id\":\"11111111-1111-4111-8111-111111111111\",\"turn_id\":\"33333333-3333-4333-8333-333333333333\",\"window_id\":\"fixture-window\",\"request_kind\":\"turn\"}"
+  }
+}

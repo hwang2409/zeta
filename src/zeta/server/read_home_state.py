@@ -42,6 +42,7 @@ def _settings(home, collection):
     settings = home_settings.read_settings(home)
     telemetry = home_settings.telemetry_projection(settings)
     summary = {
+        "codex_proxy": home_settings.codex_proxy_projection(settings),
         "model": settings.model,
         "provider": settings.provider,
         "approval_mode": None if settings.yolo is None else "allow" if settings.yolo else "ask",

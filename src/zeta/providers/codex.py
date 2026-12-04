@@ -50,6 +50,7 @@ from .codex_payload import (
 from .stream_diagnostics import StreamDiagnostics
 from .stream_errors import decode_stream_error
 from .transport import (
+    CodexResponsesTransport,
     HTTPClientLease,
     SSEEventAccumulator,
     StreamProgressDiagnostics,
@@ -308,9 +309,9 @@ class CodexBackend(CompletionBackend):
             if not self.model.startswith("gpt-5.6-"):
                 payload["prompt_cache_key"] = cache_key
             headers = self.token_store.auth_headers(access_token)
-            headers["session-id"] = cache_key
-            stream_context = client.stream(
-                "POST", self.base_url, headers=headers, json=payload
+            stream_context = CodexResponsesTransport.stream(
+                client, self.base_url, headers, cache_key,
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8"),
             )
             response = await stream_context.__aenter__()
             entered = True

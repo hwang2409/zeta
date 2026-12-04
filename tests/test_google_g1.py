@@ -333,16 +333,20 @@ async def test_stream_grammar_failure_before_commit(fake, body):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tail", [b"", _DONE, record(native()), record(native()) + _DONE + b"trailing",
-                                  record(native()) + record(native()) + _DONE,
-                                  record(native(finish="FUNCTION_CALL")) + _DONE,
-                                  delta({"text": "x"}) * 8192],
-                         ids=["missing-terminal", "early-done", "missing-done", "trailing", "extra-terminal", "bad-finish", "count"])
-async def test_stream_grammar_failure_after_commit_closes_without_retry(fake, tail):
+@pytest.mark.parametrize("tail, timeout", [
+    (b"", 5),
+    (_DONE, 5),
+    (record(native()), 5),
+    (record(native()) + _DONE + b"trailing", 5),
+    (record(native()) + record(native()) + _DONE, 5),
+    (record(native(finish="FUNCTION_CALL")) + _DONE, 5),
+    (delta({"text": "x"}) * 8192, 30),
+], ids=["missing-terminal", "early-done", "missing-done", "trailing", "extra-terminal", "bad-finish", "count"])
+async def test_stream_grammar_failure_after_commit_closes_without_retry(fake, tail, timeout):
     _, transport, _, _ = fake
     transport.ready()
     transport.stream(delta({"text": "partial"}) + tail)
-    async with launched(fake) as desc, connection(desc) as (reader, writer):
+    async with launched(fake) as desc, connection(desc, timeout=timeout) as (reader, writer):
         writer.write(chat_wire(desc, {**_BASIC, "stream": True}))
         frames = await read_stream(reader)
     assert frames and all(isinstance(frame, dict) and frame["choices"][0]["finish_reason"] is None for frame in frames)
