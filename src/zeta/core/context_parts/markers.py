@@ -33,6 +33,8 @@ class ContextMarkerMixin:
         if entry.data.get("kind") == EVICTION_KIND:
             view = entry.data["view"]
             valid = valid_eviction_view(entry, active_source_seqs)
+            pinned_message = None
+            pinned_seq = None
             if valid:
                 pinned = entry.data.get("pinned_message")
                 pinned_message = None if pinned is None else Message.from_dict(pinned)
@@ -42,16 +44,15 @@ class ContextMarkerMixin:
                         pinned_seq = ContextMarkerMixin._legacy_pinned_seq(
                             entry, pinned_message, source_entries
                         )
-                    if pinned_seq is not None:
-                        pinned_message = replace(
-                            pinned_message,
-                            metadata={**pinned_message.metadata, "source_seq": pinned_seq},
-                        )
+                    stored_seq = pinned_message.metadata.pop("source_seq", None)
+                    if pinned_seq is None and type(stored_seq) is int:
+                        pinned_seq = stored_seq
                 messages = ContextMarkerMixin._eviction_view_messages(
                     view,
                     pinned_message,
                     _fact_floor.projected_fact_floor(entry.data.get("fact_floor")),
                     sources,
+                    pinned_seq=pinned_seq,
                 )
             else:
                 messages = [
@@ -71,7 +72,10 @@ class ContextMarkerMixin:
                     for message in [Message.from_dict(item["message"])]
                 ]
             items = [
-                _ContextItem(entry, message, count_source=sources.get(id(message)))
+                _ContextItem(
+                    entry, message, count_source=sources.get(id(message)),
+                    pinned_source_seq=pinned_seq if message is pinned_message else None,
+                )
                 for message in messages
             ]
         else:
@@ -116,9 +120,10 @@ class ContextMarkerMixin:
         pinned: Message | None = None,
         floor: Sequence[Message] = (),
         sources: dict[int, Mapping[str, Any]] | None = None,
+        *,
+        pinned_seq: int | None = None,
     ) -> list[Message]:
         """Project every evicted message once, at its source sequence."""
-        pinned_seq = None if pinned is None else pinned.metadata.get("source_seq")
         messages: list[Message] = []
         pin_index: int | None = None
         for index, item in enumerate(view):

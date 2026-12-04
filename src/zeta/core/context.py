@@ -985,22 +985,26 @@ class ContextAssembler(ContextMarkerMixin):
             )
         view = eviction_view(records, result)
         pinned_message = None
+        pinned_seq = None
+        pin_projection = None
         if latest_user_item is not None:
-            pinned_message = Message(
-                latest_user_item.message.role,
-                list(latest_user_item.message.content),
-                tool_result=latest_user_item.message.tool_result,
-                metadata={
-                    **latest_user_item.message.metadata,
-                    "source_seq": latest_user_item.message.metadata.get(
-                        "source_seq", latest_user_item.entry.seq
-                    ),
-                },
+            pinned_seq = latest_user_item.message.metadata.get(
+                "source_seq",
+                latest_user_item.pinned_source_seq
+                if latest_user_item.pinned_source_seq is not None
+                else latest_user_item.entry.seq,
+            )
+            pin_metadata = dict(latest_user_item.message.metadata)
+            pin_metadata.pop("source_seq", None)
+            pin_projection = replace(latest_user_item.message, metadata=pin_metadata)
+            pinned_message = replace(
+                pin_projection, metadata={**pin_metadata, "source_seq": pinned_seq}
             )
         view_messages = self._eviction_view_messages(
             view,
-            pinned_message,
+            pin_projection,
             ([] if floor_plan.message is None else [floor_plan.message]),
+            pinned_seq=pinned_seq,
         )
         result_seqs = {
             id(m): int(m.metadata["source_seq"])
