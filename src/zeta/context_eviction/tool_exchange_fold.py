@@ -54,7 +54,7 @@ def fold_consumed_tool_exchanges(
             count=count,
         )
         candidate_tokens = sum(count(message) for _, message in candidate)
-        if candidate_tokens >= original_tokens:
+        if candidate_tokens >= best_tokens:
             continue
         best = candidate
         best_tokens = candidate_tokens
