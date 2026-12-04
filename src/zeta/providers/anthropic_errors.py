@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Mapping
 from typing import Any
 
 from ..accounts.exhaustion import classify_subscription_limit
 from ..oauth import error_body_excerpt
-from .transport import retry_after_seconds
+from .transport import http_error_detail, retry_after_seconds
 
 _ANTHROPIC_PROMPT_TOKENS = re.compile(
     r"\bprompt is too long:\s*([0-9][0-9,]*) tokens?\s*>\s*"
@@ -107,53 +106,32 @@ def http_error(
     message = error_body_excerpt(body) or "request failed"
     error_type = AnthropicAuthError if status_code in {401, 403} else AnthropicHTTPError
     retry_after = retry_after_seconds(headers)
-    retryable = _is_overloaded_body(body)
     if error_type is AnthropicAuthError:
         return error_type(
             f"Anthropic HTTP {status_code}: {message}", status_code=status_code
         )
+    detail = http_error_detail(body)
     error = error_type(
         f"Anthropic HTTP {status_code}: {message}",
         status_code=status_code,
         retry_after=retry_after,
-        retryable=retryable,
+        retryable=detail is not None and detail.get("type") == "overloaded_error",
         response_body=body,
     )
     if account is not None:
         limit = classify_subscription_limit("anthropic", account, error)
         if limit is not None:
             error.subscription_limit = limit
-    if status_code == 400 and _is_context_overflow_body(body):
-        error.code = "context_length_exceeded"
-        error.provider_prompt_tokens = _provider_prompt_tokens(message)
+    if status_code == 400 and detail is not None:
+        detail_message = detail.get("message")
+        if (
+            detail.get("type") == "invalid_request_error"
+            and type(detail_message) is str
+            and "prompt is too long" in detail_message.lower()
+        ):
+            error.code = "context_length_exceeded"
+            error.provider_prompt_tokens = _provider_prompt_tokens(message)
     return error
-
-
-def _is_context_overflow_body(body: bytes) -> bool:
-    try:
-        payload: Any = json.loads(body)
-    except (json.JSONDecodeError, TypeError):
-        return False
-    if not isinstance(payload, Mapping):
-        return False
-    detail = payload.get("error")
-    return (
-        isinstance(detail, Mapping)
-        and detail.get("type") == "invalid_request_error"
-        and type(detail.get("message")) is str
-        and "prompt is too long" in detail["message"].lower()
-    )
-
-
-def _is_overloaded_body(body: bytes) -> bool:
-    try:
-        payload: Any = json.loads(body)
-    except (json.JSONDecodeError, TypeError):
-        return False
-    if not isinstance(payload, Mapping):
-        return False
-    detail = payload.get("error")
-    return isinstance(detail, Mapping) and detail.get("type") == "overloaded_error"
 
 
 __all__ = [

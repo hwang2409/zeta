@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..agent.receipt import MIN_AGENT_RECEIPT_BYTES
-from ..config.tool_policy import ToolPolicy, parse_tool_selector
+from ..config.tool_policy import MCP_TOOL_SEPARATOR, ToolPolicy, parse_tool_selector
 from ..core.abort import AbortGenerationRegistry
 from ..core.abort import AbortSignal as ToolAbortSignal
 from ..core.approval import (
@@ -30,7 +30,9 @@ from ..core.approval import (
     ApprovalPolicy,
     ApprovalRequest,
     ApprovalRule,
+    ApprovedExecution,
     ApprovedPathExecution,
+    BashApprovalBatch,
     parse_approval_rule,
 )
 from ..core.approval import canceled_result as _canceled_result
@@ -514,6 +516,8 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
     ) -> ToolDefinition:
         if type(name) is not str or not name:
             raise ValueError("tool name must be a nonempty string")
+        if MCP_TOOL_SEPARATOR in name and name in self._tools:
+            raise ValueError(f"tool {name!r} is already registered")
         if binding not in {"loop", "shared"}:
             raise ValueError("tool binding must be 'loop' or 'shared'")
         if not callable(handler):
@@ -977,16 +981,18 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         except (KeyError, UnknownToolAction, InvalidActionArguments, TypeError, ValueError):
             await self.abort_approval(tool_call)
             return None
-        if not self.enforce_approvals and (
-            not capability.requires_approval or self.is_code_mode_call(tool_call.name)
-        ):
-            return None
         if definition.validate_arguments:
             try:
                 _validate_arguments(tool_call.arguments, definition.parameters)
             except (AttributeError, KeyError, TypeError, ValueError):
                 await self.abort_approval(tool_call)
                 return None
+        if not self.enforce_approvals and (
+            not capability.requires_approval or self.is_code_mode_call(tool_call.name)
+        ):
+            if await self.approval_policy.matches_explicit_deny(capability):
+                self.discard_prepared_approval(tool_call.id)
+            return None
         return await self.approval_policy.prepare(
             tool_call,
             capability=capability,
@@ -1026,6 +1032,105 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             return _error_result(f"invalid arguments: {exc}", kind="invalid_arguments")
         return definition, capability, arguments
 
+    async def prepare_inline_shell_batch(
+        self,
+        commands: tuple[str, ...],
+        *,
+        timeout: float,
+        output_limit: int,
+        abort_signal: ToolAbortSignal,
+        lifecycle: Callable[[str, ToolCall], None],
+        host_environment: Mapping[str, str],
+    ) -> StructuredToolResult | Callable[[float], Awaitable[StructuredToolResult]]:
+        """Approve one batch, then hand out its exact spans in order."""
+        batch = ToolCall(f"inline-{uuid.uuid4().hex}", "bash", {"command": "\n".join(commands)})
+        if abort_signal.is_set():
+            return _legacy_result(_canceled_result(batch.id))
+        if self._execution_guard is not None:
+            rejection = self._execution_guard(batch.name)
+            if rejection is not None:
+                return _error_result(rejection, kind="terminal_transition")
+        if not self.tool_is_allowed(batch.name):
+            return _error_result("tool not allowed by session tool policy: bash", kind="tool_not_allowed")
+        if not commands:
+            raise ValueError("inline shell batch is empty")
+        spans: list[tuple[ToolCall, ResolvedCapability]] = []
+        for command in commands:
+            call = ToolCall(f"inline-{uuid.uuid4().hex}", "bash", {
+                "command": command, "timeout": timeout, "max_output": output_limit,
+            })
+            current = self._current_execution(call)
+            if isinstance(current, dict):
+                return current
+            definition, capability, _ = current
+            spans.append((call, capability))
+        capability = replace(
+            capability, subject_value=BashApprovalBatch(tuple(
+                resolved.subject_value if isinstance(resolved.subject_value, str) else None
+                for _, resolved in spans
+            )), arguments=batch.arguments,
+        )
+        policy = self.approval_policy
+        token = uuid.uuid4().hex
+        try:
+            outcome = await self._approval_gate.authorize(
+                batch, abort_signal, lambda _: abort_signal,
+                lambda kind: lifecycle(kind, batch),
+                skip_approval=not self.enforce_approvals and not capability.requires_approval,
+                persist_request=False, execution_token=token, capability=capability,
+            )
+            if outcome.result is not None:
+                return _legacy_result(outcome.result)
+            binding = policy.consume_execution_binding(token) if policy is not None else None
+        finally:
+            if policy is not None:
+                policy.cleanup_execution_binding(token)
+                policy.forget_ephemeral(batch.id)
+
+        remaining = iter(spans)
+
+        async def execute_next(span_timeout: float) -> StructuredToolResult:
+            span = next(remaining, None)
+            if span is None:
+                raise ValueError("inline shell batch is exhausted")
+            call, approved = span
+            call = replace(call, arguments={**call.arguments, "timeout": min(timeout, span_timeout)})
+            if self._execution_guard is not None:
+                rejection = self._execution_guard(call.name)
+                if rejection is not None:
+                    return _error_result(rejection, kind="terminal_transition")
+            if abort_signal.is_set():
+                return _legacy_result(_canceled_result(call.id))
+            current = self._current_execution(call)
+            if isinstance(current, dict):
+                return current
+            current_definition, resolved, arguments = current
+
+            def still_authorized() -> bool:
+                return (
+                    self._tools.get(call.name) is current_definition is definition
+                    and self.approval_policy is policy
+                    and resolved.subject_value == approved.subject_value
+                    and self.tool_is_allowed(call.name)
+                    and self.tool_policy.allows_call(resolved)
+                )
+
+            if not still_authorized():
+                return _error_result("tool execution denied: bash authorization changed", kind="denied")
+            hook_error = await self._approval_gate.run_hook(call, dict(arguments), abort_signal)
+            if hook_error is not None:
+                return _legacy_result(hook_error)
+            if not still_authorized():
+                return _error_result("tool execution denied: bash authorization changed", kind="denied")
+            lifecycle("execution_start", call)
+            result = await self._run_tool_handler(
+                call, definition, arguments, abort_signal, binding,
+                _host_environment=host_environment, _capture_output=True,
+            )
+            return await self._finalize_result(call, result)
+
+        return execute_next
+
     async def execute(
         self,
         tool_call: ToolCall,
@@ -1059,30 +1164,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         check_expected()
 
         async def finalize(result: StructuredToolResult) -> StructuredToolResult:
-            structured = result.get("structuredContent")
-            terminal_agent = (
-                tool_call.name.casefold() == "agent"
-                and not (
-                    isinstance(structured, Mapping)
-                    and structured.get("status") == "running"
-                )
-            )
-            output_limit = (
-                max(self.max_output_chars, MIN_AGENT_RECEIPT_BYTES)
-                if terminal_agent
-                else max(self.max_output_chars, 65536) if _nested_tool_executor is not None
-                else self.max_output_chars
-            )
-            normalized = await _normalize_result_async(
-                result,
-                output_limit,
-                spill=lambda texts: self.spills.awrite_text_group(
-                    tool_call.name,
-                    tool_call.id,
-                    texts,
-                ),
-            )
-            return _apply_error_governance(normalized, tool_call.name)
+            return await self._finalize_result(tool_call, result, nested=_nested_tool_executor is not None)
 
         if self._execution_guard is not None:
             rejection = self._execution_guard(tool_call.name)
@@ -1211,6 +1293,56 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             )
         elif _lifecycle_sink is not None:
             _lifecycle_sink("execution_start")
+        result = await self._run_tool_handler(
+            tool_call, definition, arguments, execution_signal, approved_execution,
+            _stream_sink, _lifecycle_sink, _host_environment, _nested_tool_executor,
+            _log_path, _background, _capture_output,
+        )
+        return await finalize(result)
+
+    async def _finalize_result(
+        self, tool_call: ToolCall, result: StructuredToolResult, *, nested: bool = False,
+    ) -> StructuredToolResult:
+        structured = result.get("structuredContent")
+        terminal_agent = (
+            tool_call.name.casefold() == "agent"
+            and not (
+                isinstance(structured, Mapping)
+                and structured.get("status") == "running"
+            )
+        )
+        output_limit = (
+            max(self.max_output_chars, MIN_AGENT_RECEIPT_BYTES)
+            if terminal_agent
+            else max(self.max_output_chars, 65536) if nested
+            else self.max_output_chars
+        )
+        normalized = await _normalize_result_async(
+            result,
+            output_limit,
+            spill=lambda texts: self.spills.awrite_text_group(
+                tool_call.name,
+                tool_call.id,
+                texts,
+            ),
+        )
+        return _apply_error_governance(normalized, tool_call.name)
+
+    async def _run_tool_handler(
+        self,
+        tool_call: ToolCall,
+        definition: ToolDefinition,
+        arguments: dict[str, Any],
+        execution_signal: ToolAbortSignal,
+        approved_execution: ApprovedExecution | None,
+        _stream_sink: ToolStreamSink | None = None,
+        _lifecycle_sink: ToolLifecycleSink | None = None,
+        _host_environment: Mapping[str, str] | None = None,
+        _nested_tool_executor: NestedToolExecutor | None = None,
+        _log_path: str | Path | None = None,
+        _background: bool = False,
+        _capture_output: bool = False,
+    ) -> StructuredToolResult:
         stream_publisher = (
             _ToolCallStreamPublisher(tool_call, execution_signal, _stream_sink)
             if _stream_sink is not None
@@ -1271,7 +1403,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
                 "invalid tool handler result: expected str or structured tool result",
                 kind="invalid_result",
             )
-        return await finalize(normalized_result)
+        return normalized_result
 
     def peek_approval_origin(self, tool_call_id: str) -> str | None:
         return self._approval_origins.get(tool_call_id)

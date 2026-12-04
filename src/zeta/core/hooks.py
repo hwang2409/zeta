@@ -245,61 +245,54 @@ class HookManager:
         environment = await asyncio.to_thread(
             subprocess_env, {"ZETA_SESSION_ID": self.session_id, HOOK_ACTIVE_ENV: "1"}
         )
-        process: asyncio.subprocess.Process | None = None
-        stderr_task: asyncio.Task[str] | None = None
-        creation_task: asyncio.Task[asyncio.subprocess.Process] | None = None
-        process_group_id: int | None = None
-        try:
-            output = _event_payload(event)
-            creation_task = asyncio.create_task(
-                asyncio.create_subprocess_exec(
-                    "sh",
-                    "-c",
-                    hook.command,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.PIPE,
-                    env=environment,
-                    start_new_session=True,
-                )
+        output = _event_payload(event)
+        creation_task = asyncio.create_task(
+            asyncio.create_subprocess_exec(
+                "sh",
+                "-c",
+                hook.command,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+                env=environment,
+                start_new_session=True,
             )
+        )
+        stderr_task: asyncio.Task[str] | None = None
+        completed = False
+        try:
             process = await asyncio.shield(creation_task)
-            # start_new_session makes the child its own group leader. Asking
-            # getpgid() races a fast exit: a reaped child raises
-            # ProcessLookupError, which turned a deny into a fail-open error.
-            process_group_id = process.pid
-            assert process.stderr is not None
+            assert process.stdin is not None and process.stderr is not None
             stderr_task = asyncio.create_task(_read_stderr(process.stderr))
             try:
-                returncode, stderr = await asyncio.wait_for(
-                    _finish_process(process, output, stderr_task),
-                    timeout=hook.timeout_seconds,
-                )
-            except asyncio.TimeoutError:
-                await _cleanup_process(process, stderr_task, process_group_id)
+                async with asyncio.timeout(hook.timeout_seconds):
+                    try:
+                        process.stdin.write(output)
+                        await process.stdin.drain()
+                    except (BrokenPipeError, ConnectionResetError):
+                        # A hook may exit without reading stdin; its exit status still decides.
+                        pass
+                    finally:
+                        process.stdin.close()
+                    result = _CommandResult(await process.wait(), await stderr_task)
+            except TimeoutError:
                 return _CommandResult(None, "", timed_out=True)
-            return _CommandResult(returncode, stderr)
-        except asyncio.CancelledError:
-            if process is None and creation_task is not None:
-                try:
-                    process = await asyncio.shield(creation_task)
-                except BaseException:
-                    process = None
-            if process is not None:
-                cleanup = asyncio.create_task(
-                    _cleanup_process(process, stderr_task, process_group_id)
-                )
-                try:
-                    await asyncio.shield(cleanup)
-                except asyncio.CancelledError:
-                    await cleanup
-            raise
-        except BaseException as exc:
-            if process is not None:
-                await _cleanup_process(process, stderr_task, process_group_id)
-            if isinstance(exc, OSError):
-                return _CommandResult(None, _sanitize_text(str(exc)))
-            raise
+            completed = True
+            return result
+        except OSError as exc:
+            return _CommandResult(None, _sanitize_text(str(exc)))
+        finally:
+            if not completed:
+                cleanup = asyncio.create_task(_stop_process(creation_task, stderr_task))
+                cancelled = None
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError as exc:
+                        cancelled = exc
+                cleanup.result()
+                if cancelled is not None:
+                    raise cancelled
 
     def _notice(self, message: str) -> None:
         if self.notice_sink is not None:
@@ -313,16 +306,6 @@ class HookManager:
             detail = f": {result.stderr}" if result.stderr else ""
             return f"hook {event} failed to start{detail}"
         return f"hook {event} failed with exit {result.returncode}"
-
-
-def _kill_process_group(pid: int, process_group_id: int | None = None) -> None:
-    try:
-        os.killpg(
-            process_group_id if process_group_id is not None else os.getpgid(pid),
-            signal.SIGKILL,
-        )
-    except ProcessLookupError:
-        pass
 
 
 def _bound_event(event: Mapping[str, Any]) -> dict[str, Any]:
@@ -457,39 +440,29 @@ async def _read_stderr(stream: asyncio.StreamReader) -> str:
     return _sanitize_text(output.decode(errors="replace"), truncated=truncated)
 
 
-async def _finish_process(
-    process: asyncio.subprocess.Process,
-    output: bytes,
-    stderr_task: asyncio.Task[str],
-) -> tuple[int | None, str]:
-    try:
-        assert process.stdin is not None
-        process.stdin.write(output)
-        await process.stdin.drain()
-    except (BrokenPipeError, ConnectionResetError):
-        # The hook exited (or closed stdin) before reading its payload. That
-        # is valid; its exit status still decides, so do not fail open here.
-        pass
-    finally:
-        if process.stdin is not None:
-            process.stdin.close()
-    returncode = await process.wait()
-    stderr = await asyncio.shield(stderr_task)
-    return returncode, stderr
-
-
-async def _cleanup_process(
-    process: asyncio.subprocess.Process,
+async def _stop_process(
+    creation_task: asyncio.Task[asyncio.subprocess.Process],
     stderr_task: asyncio.Task[str] | None,
-    process_group_id: int | None,
 ) -> None:
-    _kill_process_group(process.pid, process_group_id)
     try:
-        process.kill()
+        process = await creation_task
+    except Exception:
+        # The spawn failure is reported by the runner; there is no child to stop.
+        return
+    try:
+        # start_new_session makes the child PID the group ID even after the child exits.
+        os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
-    wait_task = asyncio.create_task(process.wait())
-    if stderr_task is None:
-        await wait_task
+    # Detached descendants can keep pipes open after the whole group is gone.
+    assert process.stdin is not None
+    if process.stdin.transport.get_write_buffer_size():
+        process.stdin.transport.abort()
     else:
-        await asyncio.gather(wait_task, stderr_task, return_exceptions=True)
+        process.stdin.close()
+    if pipe := process._transport.get_pipe_transport(2):
+        pipe.close()
+    if stderr_task is not None:
+        stderr_task.cancel()
+        await asyncio.gather(stderr_task, return_exceptions=True)
+    await process.wait()

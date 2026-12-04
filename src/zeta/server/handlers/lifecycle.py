@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from ...config.home_settings import HomeSettingsError
 from ...core.session_execution import SessionOwnedError
 from ...core.session_files import SessionIdAmbiguousError, SessionNotFoundError
 from ...mcp.config import (
@@ -26,6 +27,7 @@ from ..host_commands import SessionHostCommands
 from ..protocol import MAX_FRAME_BYTES, ErrorDescriptor, ProtocolError
 from ..session_visibility import ListedSessions, list_scope, require_stored_visible
 from . import validation
+from .resources.home_settings import home_settings_error
 from .telemetry import live_view
 
 if TYPE_CHECKING:
@@ -203,12 +205,19 @@ async def _new_session(
             if "cwd" in params:
                 validation.require_feature(self, "session_cwd", "cwd")
                 cwd = validation.directory(params, "cwd")
+            try:
+                home_settings = await self.server.refresh_home_settings()
+                if home_settings["settings_malformed"]:
+                    raise HomeSettingsError("settings_malformed")
+            except HomeSettingsError as exc:
+                raise home_settings_error(exc) from None
             if incoming is None:
                 await controller.control._terminate_pending_approvals()
             await (incoming.control if incoming is not None else controller.control).runtime.create_session(
                 provider=validation.optional_string(params, "provider"),
                 model=initial_model,
                 cwd=cwd,
+                home_yolo=home_settings["home_yolo"],
             )
             if incoming is not None:
                 if self.server.controllers.controller_mode == "multi":

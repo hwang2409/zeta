@@ -160,6 +160,7 @@ class RuntimeCloseMixin:
                 attempt(foreground_event_publisher.close)
             attempt(lambda: self.loop.set_background_wake_callback(None))
             attempt(self._detach_ui_notice_sinks)
+            await attempt_async(self._transcript.drain_final_tails)
             attempt(lambda: self.loop.set_mcp_prompt_refresh(None))
             attempt(
                 lambda: self.loop.tool_registry.background_tasks.set_notice_sink(None)

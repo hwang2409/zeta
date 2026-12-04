@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
+from ..config.tool_policy import MCP_TOOL_SEPARATOR
 from ..core.process_env import credential_env_passthrough, is_credential_env_name
 from ..core.session import env_home, login_home
 from .filename import encode_mcp_filename
@@ -30,9 +31,6 @@ RESERVED_AUTHORIZATION_PARAMS = frozenset(
         "resource",
     }
 )
-
-
-MCP_TOOL_SEPARATOR = "__"
 
 
 def tool_prefix(server: str) -> str:

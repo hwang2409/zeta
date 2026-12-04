@@ -19,6 +19,7 @@ from ...agent.receipt import (
     terminal_state,
 )
 from ...core.child_questions import answer_question_id, reply_prefix
+from ...protocol.terminal_error import read_terminal_error
 from ...protocol.types import StreamEvent, ToolCall
 from .. import theme
 from .agent import AGENT_TOOL_NAME
@@ -329,6 +330,8 @@ def _agent_status_row(
             fields.append(value)
     row = " · ".join(fields)
     reason = child.get("reason")
+    if (error := read_terminal_error(child.get("terminal_error"))) is not None:
+        reason = error["message"]
     if child.get("suspension_reason") == "provider_unavailable":
         reason = _provider_retry_text(child)
     if isinstance(reason, str) and reason:

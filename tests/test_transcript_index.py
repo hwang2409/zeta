@@ -1702,6 +1702,7 @@ async def test_failed_durable_append_refresh_stays_degraded_until_retry(
     from zeta.protocol.types import Message, MessageRole, TextContent
 
     projects_root = tmp_path / "projects"
+    registry = ProjectRegistry(projects_root)
     store = ConversationStore(tmp_path / "sessions", session_id="one")
     store.enable_persisted_append_tracking()
     metadata = {"project_id": PROJECT_A}
@@ -1741,7 +1742,7 @@ async def test_failed_durable_append_refresh_stays_degraded_until_retry(
     monkeypatch.setattr(refresh_module, "_refresh_sources", fail_once)
     with pytest.raises(index_module.TranscriptIndexError, match="disk full"):
         await refresh_transcript_index(
-            ProjectRegistry(projects_root),
+            registry,
             PROJECT_A,
             store.session_id,
             store.session_dir,
@@ -1757,7 +1758,7 @@ async def test_failed_durable_append_refresh_stays_degraded_until_retry(
     assert index.search("first indexed question")
     assert index.search("durableretrycanary") == ()
     failure = transcript_index_refresh_failure(
-        projects_root, PROJECT_A, store.session_id
+        registry, PROJECT_A, store.session_id
     )
     assert failure == (
         "disk full; pending changes will retry after the next transcript refresh"
@@ -1773,7 +1774,7 @@ async def test_failed_durable_append_refresh_stays_degraded_until_retry(
     assert refresh_calls == 2
     assert len(index.search("durableretrycanary")) == 1
     assert (
-        transcript_index_refresh_failure(projects_root, PROJECT_A, store.session_id)
+        transcript_index_refresh_failure(registry, PROJECT_A, store.session_id)
         is None
     )
 

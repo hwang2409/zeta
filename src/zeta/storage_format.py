@@ -1198,7 +1198,7 @@ def _apply_record_mutations(
 
 
 class WriterLease:
-    """A retained shared lock that is the sole authoritative publication seam."""
+    """A retained shared lock with thread-safe retain and close operations."""
 
     __slots__ = ("_closed", "_entry", "home")
 
@@ -1215,11 +1215,11 @@ class WriterLease:
         return self._entry.epoch
 
     def retain(self) -> WriterLease:
-        if self._closed:
-            raise StorageFormatError("stored-format lease is closed")
         with _REGISTRY_LOCK:
+            if self._closed:
+                raise StorageFormatError("stored-format lease is closed")
             self._entry.references += 1
-        return WriterLease(self.home, self._entry)
+            return WriterLease(self.home, self._entry)
 
     def publish_json(
         self,
@@ -1336,10 +1336,10 @@ class WriterLease:
         publish()
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
         with _REGISTRY_LOCK:
+            if self._closed:
+                return
+            self._closed = True
             self._entry.references -= 1
             if self._entry.references:
                 return

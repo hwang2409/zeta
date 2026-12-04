@@ -109,6 +109,8 @@ def _error_info(error: BaseException, *, provider_error: bool = False) -> ErrorI
         message,
         status_code=getattr(error, "status_code", None),
         provider_error=provider_error,
+        # A locally raised connection exception is not a provider stream payload.
+        local_connection_failure=isinstance(error, ConnectionError) and code == "transport_error",
     )
 
 

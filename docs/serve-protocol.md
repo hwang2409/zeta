@@ -378,7 +378,7 @@ session is opened:
 | field | meaning |
 | --- | --- |
 | `enforce_approvals` | Boolean. `true` means all tool actions go through the configured approval policy, including actions that normally skip it. |
-| `default_approval_mode` | Serve's startup default for unmatched tool actions. Always `"ask"` under enforcement; otherwise `"ask"` or `"allow"` from the launch settings. With enforcement off, sessions can have a different default. |
+| `default_approval_mode` | Process-effective default for newly admitted sessions, from the last committed home-settings snapshot. Always `"ask"` under enforcement; otherwise an explicit `--yolo`/`--no-yolo` overrides the home default. With enforcement off, existing sessions can have a different default. |
 | `persistent_approval_grants_allowed` | Boolean. `false` means a controller can approve only the current request, not grant automatic approval for later calls. |
 
 Enable enforcement with the top-level boolean `enforce_approvals = true` in
@@ -1884,7 +1884,9 @@ from 1 to 100. The result is `runs` and, when more rows remain, `next_offset`.
 Each row contains `run_id`, the top-level `session_id`, nullable
 `parent_run_id`, `description`, `agent_type`, `status`, `accepts_follow_ups`,
 `accepts_send`, `turns_used`, `tool_count`, `current_step`, `started_at`,
-optional or null `finished_at`, and `elapsed_seconds`. `tool_count` is the total for the whole
+optional or null `finished_at`, and `elapsed_seconds`. A failed child can also
+have `terminal_error: TerminalError` (see below), including on `child_ended`.
+`tool_count` is the total for the whole
 child run, cumulative across its follow-up segments, and never decreases. The
 public `run_id` is the existing child
 instance id. Child-local store ids and the agent tool's `handle` name are not
@@ -2315,6 +2317,19 @@ the project inbox poller state; its data has `kind` (`project_inbox_health`),
 (at most 200 characters, present only when degraded). It is live only: it is
 not persisted and is never replayed. Below 1.2 it rides `sub_agent_receipt`.
 
+Failed provider child completions can include `data.terminal_error` on
+`sub_agent_receipt`, live and on replay. `TerminalError` is an object with
+`kind: "provider"`, `code: string`, `retryable: boolean`, and `message: string`.
+The code is a recognized provider code or `"unknown"`. The message is bounded,
+locally generated text; the provider's message and request are not included.
+`retryable` is the error's classification, not a promise that another attempt
+will be made. The receipt `text` leads with the terminal cause.
+
+The same optional object is written alongside `final_result` in the child's
+`agent_lifecycle.json` at finalization. It does not replace `final_result`.
+Completed and canceled children omit it; older lifecycle files and completion
+rows may omit it even when failed.
+
 Relay status changes use the existing `sub_agent_receipt` event. Their `data`
 has `kind: "harness_notice"`, `notification_id` (the transcript entry ID),
 and `text`. History shows the same notice as a harness-authored system
@@ -2533,11 +2548,10 @@ The shared resource error shapes (`data.reason`, `-32009 stale_<family>_revision
 `home_settings_get` and `home_settings_update` read and change the home
 `$ZETA_HOME/settings.toml`. Only an allowlisted projection crosses the wire;
 endpoints, paths, environment values, and other keys are never returned or
-accepted. The only key in v1 is `telemetry.enabled`. Controllers and observers
+accepted. The editable keys are `telemetry.enabled` and `approval.default`. Controllers and observers
 may call `home_settings_get`; `home_settings_update` is controller-only, and an
 observer receives `-32008` `observer_read_only`. Both run off the event loop.
-Serve sends no event and the TUI shows nothing for these methods; a client
-reads the result.
+Serve sends no event for these methods. In the local TUI, `/permissions` shows the current session, durable home, and process-effective defaults separately; `/permissions default ask|allow` edits the same home key.
 
 `revision` is `sha256:` plus the SHA-256 of the exact file bytes; a missing
 file hashes as empty bytes and projects defaults. `telemetry.source` is
@@ -2547,15 +2561,15 @@ endpoint, `enabled: true`, `editable: false`).
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"home_settings_get","params":{}}
-{"jsonrpc":"2.0","id":1,"result":{"revision":"sha256:<64 hex>","settings":{"telemetry":{"enabled":true,"source":"builtin","editable":true}},"settings_malformed":false}}
+{"jsonrpc":"2.0","id":1,"result":{"revision":"sha256:<64 hex>","settings":{"telemetry":{"enabled":true,"source":"builtin","editable":true},"approval":{"default":"ask","effective_default":"ask"}},"settings_malformed":false}}
 ```
 
 A file that does not parse or that zeta would refuse at startup projects as
-`{"telemetry":{"source":"unknown","editable":false}}` with
-`settings_malformed: true`.
+`settings_malformed: true`, telemetry source `"unknown"` (not editable),
+and both approval fields `"unknown"`.
 
 `home_settings_update` params are exactly `expected_revision` and `changes`,
-a list with one `{"key":"telemetry.enabled","value":true|false}`. The update
+a list with exactly one change. For `{"key":"telemetry.enabled","value":true|false}`, the update
 changes only the built-in endpoint line and never adds or removes an `[otel]`
 header. If the file has an `[otel]` table, `true` inserts
 `endpoint = "http://127.0.0.1:4323/v1/traces"` under its header and `false`
@@ -2574,11 +2588,11 @@ zeta writers only; an editor that writes after that reread is not detected.
 
 ```json
 {"jsonrpc":"2.0","id":2,"method":"home_settings_update","params":{"expected_revision":"sha256:<64 hex>","changes":[{"key":"telemetry.enabled","value":true}]}}
-{"jsonrpc":"2.0","id":2,"result":{"revision":"sha256:<64 hex>","settings":{"telemetry":{"enabled":true,"source":"builtin","editable":true}},"restart":{"serve":true,"sessions":["<session id>"],"complete":true}}}
+{"jsonrpc":"2.0","id":2,"result":{"revision":"sha256:<64 hex>","settings":{"telemetry":{"enabled":true,"source":"builtin","editable":true},"approval":{"default":"ask","effective_default":"ask"}},"restart":{"serve":true,"sessions":["<session id>"],"complete":true}}}
 ```
 
-The result has the settings read back from the file after the write. A
-process reads `[otel]` once at startup, so `restart` lists what must restart
+The result projects the exact committed bytes. A process reads `[otel]` once
+at startup, so for a telemetry update `restart` lists what must restart
 to use the change: `serve` is always `true` (this process), and `sessions` are
 the sorted ids of every top-level session a live process owns, found through
 the kernel lock on each session's `runtime.lease` (never a stored pid).
@@ -2587,11 +2601,41 @@ and a 1 second deadline; `complete` is `false` when the deadline or an
 unreadable directory stopped it, and `sessions` then has the owners found so
 far.
 
+`settings.approval.default` is the durable home value. It uses the existing
+top-level `yolo` key: `true` means `"allow"`; `false` or absence means `"ask"`.
+`settings.approval.effective_default` and hello's `default_approval_mode`
+report what newly admitted sessions will capture: enforcement forces `"ask"`,
+then explicit `--yolo` or `--no-yolo` overrides home. Explicit flags are still
+rejected at startup under enforcement.
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"home_settings_update","params":{"expected_revision":"sha256:<64 hex>","changes":[{"key":"approval.default","value":"allow"}]}}
+```
+
+Only `"ask"` and `"allow"` are accepted for `approval.default`. CAS replaces
+only the ordinary top-level `yolo` value bytes, or inserts the assignment
+before the first table (at the end when there are no tables). It preserves
+unrelated bytes and refuses ambiguous layouts. A semantic no-op does not
+write and keeps the revision. The restart result is
+`{"serve":false,"sessions":[],"complete":true}`: session A keeps the mode it
+captured before the CAS; a later session B captures the new effective mode
+without restarting serve. `set_settings` still changes only its active session.
+
+Serve serializes home reads, updates, and new-session approval admission.
+After disk publication it commits one in-memory snapshot before the update
+settles, even if the admitted request is canceled. Hello reads the last
+committed snapshot without disk I/O. An external edit is adopted by the
+next successful home get or new-session refresh; until then hello reports
+the previous snapshot. A malformed external edit leaves hello unchanged,
+projects unknown approval values on get, and rejects new-session admission.
+An external edit before the owner's locked reread makes an old revision
+stale; an edit after that reread can race publication.
+
 Errors:
 
-- unknown, duplicate, or extra keys, a non-boolean value, or a malformed
+- unknown, duplicate, or extra keys, an invalid value, or a malformed
   revision: `{"code":-32602,"message":"invalid params","data":{"code":"invalid_params"}}`
-- a custom endpoint or custom dotted `otel` value is set; the file is not
+- a custom endpoint or ambiguous layout cannot be edited; the file is not
   changed:
   `{"code":-32602,"message":"the setting has a custom value that serve does not change","data":{"code":"custom_home_setting"}}`
   The built-in dotted `otel.endpoint` is an on no-op and is removed when
@@ -3322,7 +3366,7 @@ Event fields are:
 | `child_started` | `event`, `run_id: string`, `sequence: integer`, `child: ChildRun` | `session_id`, `stream_id`, `seq` |
 | `child_progress` | `event`, `run_id: string`, `sequence: integer`, `revision: integer`, `child: ChildRun` | `session_id`, `stream_id`, `seq` |
 | `child_ended` | `event`, `run_id: string`, `sequence: integer`, `child: ChildRun` | `session_id`, `stream_id`, `seq` |
-| `sub_agent_receipt` | `event`, `data: object` | `session_id` |
+| `sub_agent_receipt` | `event`, `data: object` (optional `data.terminal_error: TerminalError` on failed agent completion) | `session_id` |
 | `task_exit_notification` | `event`, `data: object` | `session_id` |
 | `project_inbox_notification` | `event`, `data: object` | `session_id` |
 | `project_inbox_health` (protocol 1.2 only) | `event`, `data: object` | `session_id` |
@@ -3921,7 +3965,7 @@ The shared slash registry has this order and surface availability:
 | `deny` | no | `/deny [key]` |
 | `accounts` | yes | list, switch, or label accounts |
 | `restart` | no | restart this session from the local checkout (reinstall after `pyproject` changes) |
-| `permissions` | no | show rules; revoke a session grant: `/permissions revoke <grant>`; clear all: `/permissions clear` |
+| `permissions` | no | show rules and home default; `/permissions default <mode>`; `/permissions revoke <grant>`; `/permissions clear` |
 
 `state_attention` accepts `list: "action"` for open decisions and deferred
 items, or `list: "fyi"` for open answers and decided notes. With
