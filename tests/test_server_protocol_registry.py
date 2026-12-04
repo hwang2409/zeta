@@ -1277,6 +1277,12 @@ def test_static_gate_rejects_committed_bypass_mutations(source: str) -> None:
 
 STRUCTURED_ERROR_FIXTURES = (
     (
+        ErrorDescriptor.APPROVAL_MODE_ENFORCED,
+        "approval_mode is fixed by enforce_approvals",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"approval_mode is fixed by enforce_approvals","data":{"code":"approval_mode_enforced"}}}\n',
+    ),
+    (
         ErrorDescriptor.SESSION_CONTROLLED,
         "the requested session is controlled by another client; the connection stays open",
         {

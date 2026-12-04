@@ -326,6 +326,7 @@ STREAM_EVENT_WIRE_EVENTS = {
     StreamEventType.TOOL_EXECUTION_END: EventDescriptor.TOOL_END,
     StreamEventType.AGENT_NOTIFICATION: EventDescriptor.SUB_AGENT_RECEIPT,
     StreamEventType.CONFIG_CHANGED: EventDescriptor.CONFIG_CHANGED,
+    StreamEventType.SESSION_SETTINGS_CHANGED: EventDescriptor.SESSION_SETTINGS_CHANGED,
     StreamEventType.CHILD_MESSAGE_DELIVERED: EventDescriptor.CHILD_MESSAGE_DELIVERED,
     StreamEventType.ACCOUNT_LIMIT: EventDescriptor.ACCOUNT_LIMIT,
     StreamEventType.ACCOUNT_STATE_UNKNOWN: EventDescriptor.ACCOUNT_STATE_UNKNOWN,
