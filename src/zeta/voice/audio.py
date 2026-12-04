@@ -80,18 +80,19 @@ class MicrophoneSource:
         # -t 125 caps media time (120 s accepted plus margin); it is not a wall clock
         argv += ["-t", "125", "-ac", "1", "-ar", "16000", "-f", "s16le", "-"]
         try:
-            self._process = await OwnedProcess.spawn(argv, stdout_sink=writer)
+            process = await OwnedProcess.spawn(argv, stdout_sink=writer)
         except OSError:
             await asyncio.to_thread(writer.close)
             raise
+        self._process = process
         await ready
         if not writer.received:
             await self.close()
-            raise RuntimeError("voice capture ended before audio arrived: " + self._error())
+            raise RuntimeError("voice capture ended before audio arrived: " + self._error(process))
 
-    def _error(self) -> str:
-        process = self._process
-        tail = bytes(process.stderr).decode(errors="replace").strip() if process else ""
+    @staticmethod
+    def _error(process: OwnedProcess) -> str:
+        tail = bytes(process.stderr).decode(errors="replace").strip()
         return tail[-300:] or "no microphone input"
 
     async def stop(self) -> None:
@@ -100,7 +101,7 @@ class MicrophoneSource:
             return
         code = await process.request_stop(b"q", _STOP_GRACE)
         if code not in (0, 255, -signal.SIGTERM):
-            raise RuntimeError(f"ffmpeg failed ({code}): {self._error()}")
+            raise RuntimeError(f"ffmpeg failed ({code}): {self._error(process)}")
         await self.close()
 
     async def close(self) -> None:
