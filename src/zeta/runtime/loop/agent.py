@@ -142,6 +142,11 @@ _PROVIDER_REPLAY_PROGRESS_EVENT_TYPES = frozenset({
     StreamEventType.MESSAGE_UPDATE,
     StreamEventType.MESSAGE_END,
 })
+_LIFECYCLE_EVENT_TYPES = {
+    "approval_start": StreamEventType.TOOL_APPROVAL_START,
+    "approval_end": StreamEventType.TOOL_APPROVAL_END,
+    "execution_start": StreamEventType.TOOL_EXECUTION_START,
+}
 
 
 class AgentLoop(
@@ -208,6 +213,7 @@ class AgentLoop(
             )
         self.backend = backend
         self.configured_model = configured_model
+        self._active_tool_schemas_cache: tuple[tuple[Any, ...], tuple[ToolSchema, ...]] | None = None
         self._pre_dispatch_clock = pre_dispatch_clock or MonotonicDeadlineClock()
         self._set_pre_dispatch_step: Callable[[str], None] = lambda _step: None
         self._report_pre_dispatch_stall: Callable[[str, str], None] = lambda _step, _error: None
@@ -371,10 +377,29 @@ class AgentLoop(
         )
 
     def _active_tool_schemas(self) -> list[ToolSchema]:
+        registry = self.tool_registry
+        cache_key: tuple[Any, ...] | None = None
+        if not self._provided_tool_schemas and type(registry) is ToolRegistry and not registry.is_code_mode_call():
+            cache_key = (
+                tuple((k, id(v)) for k, v in registry._tools.items()),
+                frozenset(registry._mcp_hidden),
+                registry.tool_policy,
+                self._plan_mode,
+                self._plan_mode_policy,
+                id(self.backend) if self._plan_mode else None,
+                self.agent_depth,
+                self.max_agent_depth,
+                self.configured_model,
+                getattr(self.backend, "model", None),
+                self.allowed_child_models() if "agent" in registry._tools else None,
+            )
+            cached = self._active_tool_schemas_cache
+            if cached is not None and cached[0] == cache_key:
+                return list(cached[1])
         schemas = (
-            self.tool_registry.schemas
+            registry.schemas
             if not self._provided_tool_schemas
-            else self.tool_registry.allowed_schemas(self.tool_schemas)
+            else registry.allowed_schemas(self.tool_schemas)
         )
         if self._plan_mode:
             schemas = plan_mode_tool_schemas(
@@ -383,7 +408,7 @@ class AgentLoop(
         if not agent_tool_available(self.agent_depth, self.max_agent_depth):
             schemas = [schema for schema in schemas if schema.get("name") != "agent"]
         # The registered schema is context-free; the active backend can change mid-session.
-        definition = self.tool_registry.definition_reference("agent")
+        definition = registry.definition_reference("agent")
         if definition is not None and definition.origin is ToolOrigin.PACKAGED_BUILTIN:
             for schema in schemas:
                 if schema["name"] != "agent":
@@ -396,7 +421,10 @@ class AgentLoop(
                         model["enum"] = list(allowed)
                     properties["model"] = model
                 break
-        return canonical_tool_schemas(schemas)
+        result = canonical_tool_schemas(schemas)
+        if cache_key is not None:
+            self._active_tool_schemas_cache = (cache_key, tuple(result))
+        return result
     def _account_safe_context(self, messages: list[Message]) -> list[Message]:
         account_context = getattr(self, "account_context", None)
         provider = account_context.active_provider if account_context is not None else None
@@ -699,11 +727,7 @@ class AgentLoop(
         def lifecycle(kind: str, data: dict[str, object] | None = None) -> None:
             if event_sink is None:
                 return
-            event_type = {
-                "approval_start": StreamEventType.TOOL_APPROVAL_START,
-                "approval_end": StreamEventType.TOOL_APPROVAL_END,
-                "execution_start": StreamEventType.TOOL_EXECUTION_START,
-            }.get(kind)
+            event_type = _LIFECYCLE_EVENT_TYPES.get(kind)
             if event_type is not None:
                 event_sink(
                     StreamEvent(

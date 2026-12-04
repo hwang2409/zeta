@@ -23,32 +23,40 @@ class AccountDisplay:
 def catalog_display(value: Mapping[str, Any]) -> list[AccountDisplay]:
     from .store import AccountId
 
-    return [
-        AccountDisplay(
-            AccountId(*key.split(":", 1)),
-            value["labels"].get(key, key.split(":", 1)[1]),
-        )
-        for key in value["accounts"]
-    ]
+    labels = value["labels"]
+    labels_get = labels.get
+    result: list[AccountDisplay] = []
+    append = result.append
+    for key in value["accounts"]:
+        provider, name = key.split(":", 1)
+        append(AccountDisplay(AccountId(provider, name), labels_get(key, name)))
+    return result
 
 
 def list_display(store: AccountStore) -> list[AccountDisplay]:
     from .store import _listed_tokens
     from .usage import read_usage
 
-    result = []
+    result: list[AccountDisplay] = []
+    append = result.append
     catalog = store.list_catalog()
     with store._home() as home_fd:
         for item in catalog:
             tokens = _listed_tokens(home_fd, item.account)
-            details = (
-                tuple(filter(None, (tokens.email, tokens.workspace))) if tokens else ()
-            )
-            result.append(
+            if tokens:
+                email = tokens.email
+                workspace = tokens.workspace
+                if email and workspace:
+                    detail: str | None = f"{email} · {workspace}"
+                else:
+                    detail = email or workspace or None
+            else:
+                detail = None
+            append(
                 AccountDisplay(
                     item.account,
                     item.label,
-                    " · ".join(details) or None,
+                    detail,
                     read_usage(store, item.account),
                     tokens is not None,
                 )

@@ -286,10 +286,10 @@ class ProjectInboxNotificationMixin:
     async def _check_project_inbox(self) -> None:
         """Signal the sole supervisor to poll; poll once if none runs yet."""
         if (
-            "inbox" not in self.tool_registry.registered_names
+            self.agent_depth > 0
             or self.tool_registry.project_registry is None
             or self.tool_registry.project_id is None
-            or self.agent_depth > 0
+            or "inbox" not in self.tool_registry.registered_names
         ):
             return
         event = getattr(self, "_project_inbox_publication_event", None)

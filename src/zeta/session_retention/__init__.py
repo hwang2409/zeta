@@ -1152,23 +1152,24 @@ class RetentionPlanner:
         """Walk one bounded step; True once a walk finished and still matches."""
         walk = flight.walk
         root_entries = 0
+        entries_per_root = self.bounds.entries_per_root
+        charge_entry = budget.charge_entry
         while not walk.done:
             if walk.listing is None:
                 walk.listing = _walk_directory(flight, walk, budget)
             comps, entries = walk.listing
-            with _descend(flight.root_fd, comps) as dfd:
-                while root_entries < self.bounds.entries_per_root:
-                    entries.charge = budget.charge_entry
-                    try:
-                        entry = next(entries)
-                    except StopIteration:
-                        entries.close()
-                        walk.listing = None
-                        break
-                    _visit(flight, dfd, comps, entry)
-                    root_entries += 1
-                else:
-                    return False
+            entries.charge = charge_entry
+            while root_entries < entries_per_root:
+                try:
+                    entry = next(entries)
+                except StopIteration:
+                    entries.close()
+                    walk.listing = None
+                    break
+                _visit(flight, None, comps, entry)
+                root_entries += 1
+            else:
+                return False
         if _fingerprints_intact(flight):
             return True
         if flight.rewalked:
@@ -1262,21 +1263,22 @@ class _ClosureAuthority:
             if comps:
                 child_parts = [part for part in comps if part != _AGENTS_DIRNAME]
                 ids.add(root_id + ":" + ":".join(child_parts))
-        checks = (
-            lambda: "session is being deleted" if _reservation_present(self.home_fd, root_id, self.scan) else None,
-            lambda: _authority_store_reason(self.flight, self.scan),
-            lambda: _authority_transcript_recovery_reason(
-                self.flight, self._names_by_store()
-            ),
-            lambda: _authority_memory_reconciliation_reason(
-                self.flight, self._names_by_store()
-            ),
-            lambda: self.planner._authority_sent_reason(self.flight, self.scan),
-            lambda: "pinned" if self.planner._pinned(self.sessions_fd, self.flight.root_fd, root_id, self.scan) else None,
-            lambda: _authority_inbox_reason(self.home_fd, ids, self.scan),
-            lambda: _authority_dependents(self.sessions_fd, root_id, self.scan),
-        )
-        if (reason := next((item for check in checks if (item := check()) is not None), None)) is not None:
+        if _reservation_present(self.home_fd, root_id, self.scan):
+            return "session is being deleted"
+        if (reason := _authority_store_reason(self.flight, self.scan)) is not None:
+            return reason
+        stores = self._names_by_store()
+        if (reason := _authority_transcript_recovery_reason(self.flight, stores)) is not None:
+            return reason
+        if (reason := _authority_memory_reconciliation_reason(self.flight, stores)) is not None:
+            return reason
+        if (reason := self.planner._authority_sent_reason(self.flight, self.scan)) is not None:
+            return reason
+        if self.planner._pinned(self.sessions_fd, self.flight.root_fd, root_id, self.scan):
+            return "pinned"
+        if (reason := _authority_inbox_reason(self.home_fd, ids, self.scan)) is not None:
+            return reason
+        if (reason := _authority_dependents(self.sessions_fd, root_id, self.scan)) is not None:
             return reason
         if min(self.flight.walk.max_activity, self.sweep.anchor) >= self.sweep.cutoff_ns:
             return "not old enough"

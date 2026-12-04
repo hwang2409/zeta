@@ -80,22 +80,32 @@ class _OutputCapture:
         self._tail.extend(chunk)
         if len(self._tail) > 1_024:
             del self._tail[:-1_024]
-        self._append_text(self._decoder.decode(chunk, final=False))
+        if not self.truncated:
+            self._append_text(self._decoder.decode(chunk, final=False))
 
     def finish(self) -> None:
-        self._append_text(self._decoder.decode(b"", final=True))
+        if not self.truncated:
+            self._append_text(self._decoder.decode(b"", final=True))
         self._full.flush()
 
     def close(self) -> None:
         self._full.close()
 
     def _append_text(self, text: str) -> None:
-        for character in text:
-            encoded = character.encode("utf-8")
-            if len(self._data) + len(encoded) > self.limit:
-                self.truncated = True
-                break
+        if not text or self.truncated:
+            return
+        remaining = self.limit - len(self._data)
+        encoded = text.encode("utf-8")
+        if len(encoded) <= remaining:
             self._data.extend(encoded)
+            return
+        self.truncated = True
+        if remaining <= 0:
+            return
+        end = remaining
+        while end > 0 and (encoded[end] & 0xC0) == 0x80:
+            end -= 1
+        self._data.extend(encoded[:end])
 
 
 def _shell_env_overrides(
@@ -123,17 +133,17 @@ def _result_hint(
 ) -> str | None:
     """Return one plain-meaning hint for known result shapes."""
 
-    sleeps = (
-        float(n) * {"": 1, "s": 1, "m": 60, "h": 3600}[unit]
-        for n, unit in _SLEEP.findall(command)
-    )
     blocked = timed_out or elapsed >= _LONG_SLEEP_SECONDS
-    waits = any(s >= _LONG_SLEEP_SECONDS for s in sleeps) or _CI_WATCH.search(command)
-    if blocked and waits:
-        return (
-            f"this blocked your turn for {math.ceil(elapsed)}s; start it with "
-            "run_background and end your turn; its exit wakes you"
+    if blocked:
+        sleeps = (
+            float(n) * _DURATION_UNITS[unit]
+            for n, unit in _SLEEP.findall(command)
         )
+        if any(s >= _LONG_SLEEP_SECONDS for s in sleeps) or _CI_WATCH.search(command):
+            return (
+                f"this blocked your turn for {math.ceil(elapsed)}s; start it with "
+                "run_background and end your turn; its exit wakes you"
+            )
     if exit_code == 127 and "rg: command not found" in stderr:
         return "rg is not installed; use `git grep -n` or `grep -rn`"
     if exit_code == 1 and not stdout and not stderr:
@@ -187,6 +197,8 @@ def _effective_timeout(arguments: BashArguments, command: str) -> float:
 
     if "timeout" in arguments:
         return arguments["timeout"]
+    if "timeout" not in command:
+        return _DEFAULT_TIMEOUT_SECONDS
     try:
         lexer = shlex.shlex(
             command.replace("\n", ";"), posix=True, punctuation_chars=True

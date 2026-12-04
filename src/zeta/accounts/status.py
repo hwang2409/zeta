@@ -29,19 +29,30 @@ def account_status(
     displays: Sequence[AccountDisplay], account: AccountId, *, held: bool = False
 ) -> AccountStatus:
     now = datetime.now(UTC)
+    provider = account.provider
     alternatives = 0
     used_percent = None
     for item in displays:
         usage = item.usage
-        if item.account.provider != account.provider or usage is None:
+        if item.account.provider != provider or usage is None:
             continue
         if item.account != account:
-            alternatives += _has_headroom(item, now)
+            if _has_headroom(item, now):
+                alternatives += 1
             continue
         if usage.known_exhausted(now):
             used_percent = 100.0
-        if (windows := _live_windows(usage, now)) and usage.freshness == "now":
-            used_percent = max(windows)
+        if usage.freshness == "now":
+            snapshot = usage.snapshot
+            if snapshot is not None:
+                max_used = None
+                for window in snapshot.windows:
+                    if window.resets_at > now and (
+                        max_used is None or window.used_percent > max_used
+                    ):
+                        max_used = window.used_percent
+                if max_used is not None:
+                    used_percent = max_used
     return {
         "account": str(account),
         "held": held,
@@ -86,22 +97,24 @@ def spawn_hold_refusal(
     )
 
 
-def _live_windows(usage: UsageState, now: datetime) -> list[float]:
+def _has_live_window(usage: UsageState, now: datetime) -> bool:
     snapshot = usage.snapshot
     if snapshot is None:
-        return []
-    return [
-        window.used_percent for window in snapshot.windows if window.resets_at > now
-    ]
+        return False
+    for window in snapshot.windows:
+        if window.resets_at > now:
+            return True
+    return False
 
 
 def _has_headroom(item: AccountDisplay, now: datetime) -> bool:
+    if not item.available:
+        return False
     usage = item.usage
-    return bool(
-        item.available
-        and usage is not None
+    return (
+        usage is not None
         and usage.freshness == "now"
-        and _live_windows(usage, now)
+        and _has_live_window(usage, now)
         and not usage.known_exhausted(now)
     )
 
@@ -111,7 +124,8 @@ def account_status_text(status: Mapping[str, object]) -> str:
     provider = str(account).partition(":")[0]
     count = status["usable_alternatives"]
     used = status["cached_used_percent"]
-    usage = f"{used:g}% used" if type(used) in {int, float} else "usage unknown"
+    used_type = type(used)
+    usage = f"{used:g}% used" if (used_type is int or used_type is float) else "usage unknown"
     held = " held" if status["held"] else ""
     noun = "account" if count == 1 else "accounts"
     return f"{account}{held} (cached: {usage}; {count} other {provider} {noun} with headroom)"
@@ -129,8 +143,10 @@ def project_account_status(value: object) -> AccountStatus | None:
         or type(count) is not int or count < 0
     ):
         return None
-    if used is not None and (type(used) not in {int, float} or not 0 <= used <= 100):
-        return None
+    if used is not None:
+        used_type = type(used)
+        if (used_type is not int and used_type is not float) or not 0 <= used <= 100:
+            return None
     try:
         canonical = AccountId(*account.split(":", 1))
     except (TypeError, ValueError):

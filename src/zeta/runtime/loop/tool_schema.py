@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from operator import itemgetter
 
 from ...protocol.types import ToolSchema
+
+_SCHEMA_NAME = itemgetter("name")
 
 
 def canonical_tool_schemas(schemas: Sequence[ToolSchema]) -> list[ToolSchema]:
@@ -18,4 +21,4 @@ def canonical_tool_schemas(schemas: Sequence[ToolSchema]) -> list[ToolSchema]:
         if name in seen:
             raise ValueError("duplicate provider-visible tool schema name")
         seen.add(name)
-    return sorted(schemas, key=lambda schema: schema["name"])
+    return sorted(schemas, key=_SCHEMA_NAME)

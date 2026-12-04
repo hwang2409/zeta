@@ -1344,7 +1344,7 @@ class ProjectInbox:
         invalid: list[dict[str, str]],
     ) -> None:
         del done_fd
-        for name in list(os.listdir(claimed_fd)):
+        for name in os.listdir(claimed_fd):
             try:
                 record = self._read_record(
                     claimed_fd, name, bodies_fd, resolve_body=False
@@ -1382,15 +1382,14 @@ class ProjectInbox:
                 self._report_invalid(invalid, done_fd, "done", name, exc)
                 continue
             valid_names.append(name)
-        names = sorted(
-            valid_names,
-            key=lambda name: (
-                os.stat(name, dir_fd=done_fd, follow_symlinks=False).st_mtime_ns
-            ),
-            reverse=True,
-        )
-        for name in names[DONE_HISTORY_LIMIT:]:
+        if len(valid_names) <= DONE_HISTORY_LIMIT:
+            return
+        dated: list[tuple[int, str, os.stat_result]] = []
+        for name in valid_names:
             info = os.stat(name, dir_fd=done_fd, follow_symlinks=False)
+            dated.append((info.st_mtime_ns, name, info))
+        dated.sort(key=lambda item: item[0], reverse=True)
+        for _mtime, name, info in dated[DONE_HISTORY_LIMIT:]:
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise InboxError("unsafe done history file")
             os.unlink(name, dir_fd=done_fd)

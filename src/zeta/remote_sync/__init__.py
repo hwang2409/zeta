@@ -496,40 +496,56 @@ def _git_metadata(cwd: Path) -> dict[str, str | None]:
     }
 
 
+def _scan_regular_files(root: Path) -> list[tuple[tuple[str, ...], str, str]]:
+    """Walk regular non-excluded files under root, sorted by relative path parts."""
+    found: list[tuple[tuple[str, ...], str, str]] = []
+    stack: list[tuple[str, tuple[str, ...]]] = [(os.fspath(root), ())]
+    while stack:
+        current_dir, prefix = stack.pop()
+        with os.scandir(current_dir) as it:
+            for entry in it:
+                if entry.is_symlink():
+                    continue
+                name = entry.name
+                parts = (*prefix, name)
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append((entry.path, parts))
+                elif entry.is_file(follow_symlinks=False) and name not in _EXCLUDED_NAMES:
+                    found.append((parts, entry.path, name))
+    found.sort(key=lambda item: item[0])
+    return found
+
+
 def _directory_digest(root: Path) -> str:
     digest = hashlib.sha256()
     if not root.exists():
         return "missing"
-    for path in sorted(root.rglob("*")):
-        if not path.is_file() or path.is_symlink() or path.name in _EXCLUDED_NAMES:
-            continue
-        digest.update(path.relative_to(root).as_posix().encode("utf-8") + b"\0")
-        _stream_file(path, digest)
+    for parts, full_path, _name in _scan_regular_files(root):
+        digest.update("/".join(parts).encode("utf-8") + b"\0")
+        _stream_file(full_path, digest)
     return digest.hexdigest()
 
 
 def _tree_state(root: Path) -> tuple[int, str]:
     digest = hashlib.sha256()
     last_seq = 0
-    for path in sorted(root.rglob("*")):
-        if not path.is_file() or path.is_symlink() or path.name in _EXCLUDED_NAMES:
+    for parts, full_path, name in _scan_regular_files(root):
+        if len(parts) == 1 and name == "transfer.json":
             continue
-        relative = path.relative_to(root).as_posix()
-        if relative == "transfer.json":
-            continue
-        digest.update(relative.encode("utf-8") + b"\0")
-        lines = _stream_file(
-            path, digest, count_lines=path.name == "conversation.jsonl"
-        )
-        if path.name == "conversation.jsonl":
+        digest.update("/".join(parts).encode("utf-8") + b"\0")
+        is_conv = name == "conversation.jsonl"
+        lines = _stream_file(full_path, digest, count_lines=is_conv)
+        if is_conv:
             last_seq += max(0, lines - 1)
     return last_seq, digest.hexdigest()
 
 
-def _stream_file(path: Path, digest: _Digest, *, count_lines: bool = False) -> int:
+def _stream_file(
+    path: Path | str, digest: _Digest, *, count_lines: bool = False
+) -> int:
     lines = 0
     last = b""
-    with path.open("rb") as stream:
+    with open(path, "rb") as stream:
         while chunk := stream.read(1024 * 1024):
             digest.update(chunk)
             if count_lines:
@@ -727,7 +743,7 @@ def _result(manifest: dict[str, object]) -> SessionTransferResult:
 
 def _fsync_file(path: Path) -> None:
     try:
-        with path.open("rb") as stream:
+        with open(path, "rb") as stream:
             os.fsync(stream.fileno())
     except OSError as exc:
         raise RemoteSyncError(f"cannot fsync file: {path}") from exc

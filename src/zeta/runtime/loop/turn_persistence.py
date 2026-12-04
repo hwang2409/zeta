@@ -68,27 +68,22 @@ class TurnPersistenceMixin:
             stop_reason=self._turn_stop_reason,
             output_tokens=self._turn_output_tokens,
         )
-        metadata = dict(annotated.metadata)
         model = getattr(self.backend, "model", None)
-        if model:
-            metadata["model"] = model
         account_context = getattr(self, "account_context", None)
-        if account_context is not None and account_context.active_provider is not None:
-            metadata["account_provider"] = account_context.active_provider
-            metadata["account_switch_sequence"] = account_context.switch_sequence
-        if metadata != annotated.metadata:
-            annotated = Message(
-                annotated.role,
-                annotated.content,
-                tool_result=annotated.tool_result,
-                metadata=metadata,
-            )
-        if not self._turn_provider_retry_records:
+        active_provider = (
+            account_context.active_provider if account_context is not None else None
+        )
+        retries = self._turn_provider_retry_records
+        if not model and active_provider is None and not retries:
             return annotated
         metadata = dict(annotated.metadata)
-        metadata["provider_retries"] = [
-            dict(record) for record in self._turn_provider_retry_records
-        ]
+        if model:
+            metadata["model"] = model
+        if active_provider is not None:
+            metadata["account_provider"] = active_provider
+            metadata["account_switch_sequence"] = account_context.switch_sequence
+        if retries:
+            metadata["provider_retries"] = [dict(record) for record in retries]
         return Message(
             annotated.role,
             annotated.content,

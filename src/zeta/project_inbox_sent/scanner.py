@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -48,6 +49,11 @@ class ProjectInboxScanner:
         self._fingerprint: tuple[tuple[int, int, int, int] | None, ...] | None = None
         self._signature: _Signature | None = None
         self._recovery_warning: str | None = None
+        inbox_dir = os.path.join(os.fspath(registry.root), project_id, "inbox")
+        self._fingerprint_dirs: tuple[str, str] = (
+            os.path.join(inbox_dir, "new"),
+            os.path.join(inbox_dir, "claimed"),
+        )
 
     @property
     def recovery_warning(self) -> str | None:
@@ -87,14 +93,13 @@ class ProjectInboxScanner:
         return message_ids, sent
 
     def _generation_signature(self) -> _Signature:
-        own = self.inbox.generation.project_generation(self.project_id)
         targets = (
-            self.tracker.tracked_targets() if self.tracker is not None else set()
+            sorted(self.tracker.tracked_targets()) if self.tracker is not None else []
         )
-        return own, tuple(
-            (target, self.inbox.generation.project_generation(target))
-            for target in sorted(targets)
-        )
+        if not targets:
+            return self.inbox.generation.project_generation(self.project_id), ()
+        gens = self.inbox.generation.project_generations([self.project_id, *targets])
+        return gens[0], tuple(zip(targets, gens[1:], strict=True))
 
     def scan(self) -> tuple[str, ...] | None:
         current = self._directory_fingerprint()
@@ -121,7 +126,7 @@ class ProjectInboxScanner:
         return tuple(
             item
             for item in outcome.result
-            if "done" not in item.get("reported", [])
+            if "done" not in item.get("reported", ())
         )
 
     def mark_reported(self, statuses: Iterator[tuple[str, str]]) -> None:
@@ -129,11 +134,10 @@ class ProjectInboxScanner:
             self.tracker.mark_reported(statuses)
 
     def _directory_fingerprint(self) -> tuple[tuple[int, int, int, int] | None, ...]:
-        inbox = self.inbox.registry.root / self.project_id / "inbox"
         result: list[tuple[int, int, int, int] | None] = []
-        for name in ("new", "claimed"):
+        for path in self._fingerprint_dirs:
             try:
-                info = (inbox / name).stat(follow_symlinks=False)
+                info = os.lstat(path)
             except FileNotFoundError:
                 result.append(None)
             else:
