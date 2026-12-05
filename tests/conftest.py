@@ -11,6 +11,7 @@ import weakref
 from collections import Counter
 from collections.abc import Generator
 from functools import wraps
+from importlib import import_module
 from pathlib import Path
 from statistics import median
 
@@ -50,6 +51,8 @@ def reset_process_update_monitor(monkeypatch: pytest.MonkeyPatch) -> None:
 def pytest_sessionstart(session: pytest.Session) -> None:
     global _OWNER_COUNTS
     if not _IS_REPOSITORY_TESTS:
+        # Probe conftests inherit the outer isolation, but still measure FDs.
+        import_module("zeta.server.approval_settlement.owner")
         return
     import zeta
 
@@ -61,6 +64,8 @@ def pytest_sessionstart(session: pytest.Session) -> None:
             f"run uv run pytest from the worktree root or set PYTHONPATH={source}",
             returncode=2,
         )
+    # Load the approval fixture's dependencies after isolation and before FD accounting.
+    import_module("zeta.server.approval_settlement.owner")
     is_xdist_controller = (
         bool(getattr(session.config.option, "numprocesses", None))
         and not hasattr(session.config, "workerinput")
