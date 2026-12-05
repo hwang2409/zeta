@@ -5,7 +5,6 @@ import os
 import sys
 import wave
 from collections.abc import Callable
-from io import BytesIO
 from pathlib import Path
 
 import pytest
@@ -110,21 +109,10 @@ def _voice_files(home: Path) -> list[str]:
 async def test_microphone_start_failure_reports_stderr_and_clears_process(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    class ExitedProcess:
-        stdin = None
-
-        def __init__(self, *args: object, **kwargs: object) -> None:
-            self.stdout = BytesIO()
-            self.stderr = BytesIO(b"device denied\n")
-
-        def poll(self) -> int:
-            return 1
-
-        def wait(self) -> int:
-            return 1
-
-    monkeypatch.setattr("zeta.voice.audio.shutil.which", lambda _: "/fake/ffmpeg")
-    monkeypatch.setattr("zeta.voice.process.subprocess.Popen", ExitedProcess)
+    ffmpeg = tmp_path / "ffmpeg"
+    ffmpeg.write_text("#!/bin/sh\nprintf 'device denied\\n' >&2\nexit 1\n")
+    ffmpeg.chmod(0o755)
+    monkeypatch.setattr("zeta.voice.audio.shutil.which", lambda _: str(ffmpeg))
     source = MicrophoneSource()
     with pytest.raises(RuntimeError) as exc:
         await asyncio.wait_for(source.start(tmp_path / "capture.wav"), 10)
