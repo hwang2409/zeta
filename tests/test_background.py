@@ -3361,35 +3361,39 @@ async def test_close_cancelled_midway_still_terminates_all_groups(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     tasks = BackgroundTaskRegistry(term_grace=0.25)
-    task_ids = [
-        await tasks.start(
-            _python("import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"),
-            tmp_path,
-        )
-        for _ in range(3)
-    ]
-    term_sent = asyncio.Event()
+    # Make the worker the leader so group teardown does not depend on PID 1 reaping.
+    command = "exec " + _python("import time; time.sleep(30)")
+    for _ in range(3):
+        await tasks.start(command, tmp_path)
+    term_groups: set[int] = set()
+    killed_groups: set[int] = set()
     real_killpg = os.killpg
     owned = {record.pid for record in tasks.records}
 
     def signal_group(pgid: int, signum: signal.Signals) -> None:
         if pgid in owned and signum == signal.SIGTERM:
-            term_sent.set()
+            if not term_groups:
+                closing.cancel()
+            term_groups.add(pgid)
             return
         real_killpg(pgid, signum)
+        if pgid in owned and signum == signal.SIGKILL:
+            killed_groups.add(pgid)
 
-    # test-contract: seam cancellation immediately after the owned stop reached TERM.
+    # test-contract: seam cancel close synchronously at the first owned TERM.
     monkeypatch.setattr(os, "killpg", signal_group)
     try:
         closing = asyncio.create_task(tasks.close())
-        await asyncio.wait_for(term_sent.wait(), 10)
-        closing.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(closing, 10)
 
-        assert all(not _group_exists(record.pid) for record in tasks.records)
+        assert term_groups == killed_groups == owned
+        assert all(
+            not record.running and record.exit_code == -signal.SIGKILL
+            for record in tasks.records
+        )
+        assert all(not _group_exists(pgid) for pgid in owned)
         assert await tasks.close() == ()
-        assert len(task_ids) == 3
     finally:
         for record in tasks.records:
             kill_group_if_present(record.pid)
