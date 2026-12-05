@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Collection, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
+from ...runtime.cleanup import DeferredCancellation
 from .tool_spawn import ToolProcess, create_tool_subprocess_shell
 
 
@@ -41,7 +42,7 @@ async def _terminate_process(
     term_grace: float,
     close_stdin: Callable[[], Awaitable[object]] | None = None,
 ) -> None:
-    cancellation = _DeferredCancellation()
+    cancellation = DeferredCancellation()
     if close_stdin is not None:
         await cancellation.finish(close_stdin())
     await _terminate_processes(
@@ -49,22 +50,6 @@ async def _terminate_process(
     )
     if cancellation.cancelled:
         raise asyncio.CancelledError
-
-
-class _DeferredCancellation:
-    """Record caller cancellation without canceling work that still owns a child."""
-
-    def __init__(self) -> None:
-        self.cancelled = False
-
-    async def finish(self, awaitable: Awaitable[Any]) -> Any:
-        task = asyncio.ensure_future(awaitable)
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                self.cancelled = True
-        return task.result()
 
 
 class BackgroundSpawnCleanupError(RuntimeError):
@@ -84,7 +69,7 @@ async def spawn_background(
 ) -> ToolProcess:
     """Finish creation even when the caller cancels, then accept or reap it."""
 
-    cancellation = _DeferredCancellation()
+    cancellation = DeferredCancellation()
     process = await cancellation.finish(spawn)
     try:
         if cancellation.cancelled:
@@ -94,7 +79,7 @@ async def spawn_background(
         # Keep ownership through repeated caller cancellation. Event-loop
         # teardown can cancel the cleanup task itself; retry its idempotent
         # cleanup rather than releasing the registry's pending-start token.
-        cleanup = _DeferredCancellation()
+        cleanup = DeferredCancellation()
         while True:
             try:
                 await cleanup.finish(
@@ -147,18 +132,9 @@ async def _terminate_unregistered(
 async def _kill_and_reap(
     process: ToolProcess,
     process_tasks: Sequence[asyncio.Task[object]],
-    *,
-    close_pipes: Collection[int] = (),
 ) -> None:
-    cancellation = _DeferredCancellation()
+    cancellation = DeferredCancellation()
     await cancellation.finish(process.stop(0.1))
-    # A descendant outside the process group can keep the parent's pipes open.
-    if 0 in close_pipes and process.stdin is not None and not process.stdin.is_closing():
-        process.stdin.transport.abort()
-    for fd in close_pipes:
-        pipe = process._transport.get_pipe_transport(fd) if fd else None
-        if pipe is not None and not pipe.is_closing():
-            pipe.close()
     for task in process_tasks:
         if not task.done():
             task.cancel()

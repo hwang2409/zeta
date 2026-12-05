@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -36,6 +36,22 @@ async def close_session(
                         await asyncio.to_thread(snapshots.close)
                 finally:
                     await asyncio.to_thread(loop.store.close)
+
+
+class DeferredCancellation:
+    """Record caller cancellation without canceling the cleanup it is waiting for."""
+
+    def __init__(self) -> None:
+        self.cancelled = False
+
+    async def finish(self, awaitable: Awaitable[Any]) -> Any:
+        task = asyncio.ensure_future(awaitable)
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                self.cancelled = True
+        return task.result()
 
 
 class CloseOnce:

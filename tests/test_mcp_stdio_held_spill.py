@@ -263,8 +263,8 @@ def _exit_after_reply_client(size: int, mode: str, monkeypatch) -> tuple[StdioMC
         seen["process"], seen["exited"] = await real_create(*args, **kwargs)
         return seen["process"], seen["exited"]
 
-    async def kill(process, tasks):
-        await real_kill(process, tasks)
+    async def kill(process):
+        await real_kill(process)
         seen["reaped"].set()
 
     # test-contract: seam the exit signal and the reap are the moments the race needs.
