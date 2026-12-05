@@ -2,17 +2,19 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import os
 import queue
 import shlex
 import signal
+import subprocess
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from ..core.process.child_exit import observe_child_exit
 from ..core.process_env import subprocess_env
-from ..runtime.cleanup import CloseOnce
+from ..runtime.cleanup import CloseOnce, DeferredCancellation
+from .wire import RemoteWireError
 
 MAX_QUEUE = 256
 
@@ -94,8 +96,12 @@ class RemoteTransport:
             callback(item)
 
     def _run(self, command: str) -> None:
-        status = asyncio.run(self._main(command))
-        self._publish(TransportItem("exit", str(status).encode()))
+        try:
+            status = asyncio.run(self._main(command))
+        except RemoteWireError as error:
+            self._publish(TransportItem("error", str(error).encode()))
+        else:
+            self._publish(TransportItem("exit", str(status).encode()))
 
     async def _main(self, command: str) -> int:
         loop = asyncio.get_running_loop()
@@ -111,21 +117,28 @@ class RemoteTransport:
                 self._wakes = None
 
     async def _run_ssh(self, command: str, input_ready: asyncio.Event, stop: asyncio.Event) -> int:
+        # BatchMode: never prompt inside the TUI; ConnectTimeout: a sleeping host fails fast.
+        args = [self.ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                *(["-p", str(self.port)] if self.port else []), "--", self.host, command]
+        cancellation = DeferredCancellation()
         try:
-            # BatchMode: never prompt inside the TUI; ConnectTimeout: a sleeping host fails fast.
-            process = await asyncio.create_subprocess_exec(
-                self.ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-                *(["-p", str(self.port)] if self.port else []), "--", self.host, command,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                env=subprocess_env(),
-                start_new_session=True,
-            )
+            # Popen is kept by this owner and never registered with asyncio's child watcher.
+            process = await cancellation.finish(asyncio.to_thread(
+                subprocess.Popen, args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, bufsize=0, env=subprocess_env(), start_new_session=True,
+            ))
         except OSError as exc:
             self._publish(TransportItem("stderr", str(exc).encode()))
             return 255
         stdin, stdout, stderr = process.stdin, process.stdout, process.stderr
         assert stdin is not None and stdout is not None and stderr is not None
+
+        loop = asyncio.get_running_loop()
+        sources: list[asyncio.ReadTransport] = []
+        sink: asyncio.WriteTransport | None = None
+        readers: list[asyncio.Task[None]] = []
+        tasks: list[asyncio.Task[None | bool]] = []
+        exited = asyncio.create_task(asyncio.to_thread(observe_child_exit, process.pid))
 
         async def read(name: str, stream: asyncio.StreamReader) -> None:
             while chunk := await stream.read(65536):
@@ -139,33 +152,74 @@ class RemoteTransport:
                     await input_ready.wait()
                     input_ready.clear()
                 else:
-                    stdin.write(data)
-                    await stdin.drain()
+                    writer.write(data)
+                    await writer.drain()
 
-        readers = [asyncio.create_task(read("stdout", stdout)), asyncio.create_task(read("stderr", stderr))]
-        writer = asyncio.create_task(write())
-        waiter = asyncio.create_task(process.wait())
-        stop_waiter = asyncio.create_task(stop.wait())
-        tasks = [*readers, writer, waiter, stop_waiter]
-        try:
-            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            writer.cancel()
-            stop_waiter.cancel()
+        def needs_termination() -> bool:
+            if not exited.done():
+                return True
+            error = exited.exception()
+            # A failed observer does not mean the child exited. ECHILD is the
+            # exception: it means we no longer own a child to signal.
+            return error is not None and not isinstance(error, ChildProcessError)
+
+        def signal_group(sig: signal.Signals) -> None:
+            # The leader is still ours until the final waitpid. Darwin may report
+            # EPERM instead of ESRCH if the group exited before the signal.
             try:
-                if process.returncode is None:
-                    # Darwin can answer EPERM for an exited group before the child watcher reaps it.
-                    with contextlib.suppress(ProcessLookupError, PermissionError):
-                        os.killpg(process.pid, signal.SIGTERM)
-                    done, _ = await asyncio.wait((waiter,), timeout=1)
-                    if not done:
-                        with contextlib.suppress(ProcessLookupError, PermissionError):
-                            os.killpg(process.pid, signal.SIGKILL)
-                await asyncio.wait(readers, timeout=1)
+                os.killpg(process.pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+        try:
+            if cancellation.cancelled:
+                raise asyncio.CancelledError
+            for name, pipe in (("stdout", stdout), ("stderr", stderr)):
+                stream = asyncio.StreamReader()
+                protocol = asyncio.StreamReaderProtocol(stream)
+                transport, _ = await loop.connect_read_pipe(lambda protocol=protocol: protocol, pipe)
+                sources.append(transport)
+                readers.append(asyncio.create_task(read(name, stream)))
+            sink, protocol = await loop.connect_write_pipe(asyncio.streams.FlowControlMixin, stdin)
+            writer = asyncio.StreamWriter(sink, protocol, None, loop)
+            tasks.extend((asyncio.create_task(write()), asyncio.create_task(stop.wait())))
+            # Pipe EOF alone does not mean SSH exited, and the reverse is also true.
+            await asyncio.wait([exited, *tasks], return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                task.cancel()
+            try:
+                if needs_termination():
+                    signal_group(signal.SIGTERM)
+                    deadline = loop.time() + 1
+                    await asyncio.wait((exited,), timeout=1)
+                    if needs_termination():
+                        # An observer error can end the wait early, not the TERM grace period.
+                        if (remaining := deadline - loop.time()) > 0:
+                            await asyncio.sleep(remaining)
+                        signal_group(signal.SIGKILL)
+                if readers:
+                    await asyncio.wait(readers, timeout=1)
             finally:
-                # An inherited pipe can outlive SSH and keep the process waiter pending.
-                process._transport.close()
-                for task in readers:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-        return waiter.result()
+                # Inherited pipes need not reach EOF. Unregister and close our
+                # ends before releasing the process identity.
+                try:
+                    if sink is not None and not sink.is_closing():
+                        sink.abort()
+                    for source in sources:
+                        source.close()
+                    for task in readers:
+                        task.cancel()
+                    await asyncio.wait([*tasks, *readers, exited])
+                    # Pipe relays can fail when we close their ends; exit observation cannot.
+                    for task in (*tasks, *readers):
+                        if not task.cancelled():
+                            task.exception()
+                finally:
+                    stdin.close()
+                    stdout.close()
+                    stderr.close()
+                    status = await asyncio.to_thread(process.wait)
+            if (error := exited.exception()) is not None:
+                raise RemoteWireError(f"ssh exit observation failed: {error}") from error
+        return status
