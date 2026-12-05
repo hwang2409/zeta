@@ -10,6 +10,7 @@ from dataclasses import replace
 from enum import Enum, auto
 from typing import IO, TYPE_CHECKING, Literal
 
+from ...core.process.shell import ToolProcess
 from ...core.thread_call import run_must_complete_thread_call
 from . import process_output
 from .background_log_writer import _OrderedLogWriter
@@ -18,7 +19,6 @@ from .background_task_types import (
     BackgroundTaskNotice,
     _BackgroundRecord,
 )
-from .tool_spawn import ToolProcess
 
 if TYPE_CHECKING:
     from .process import BackgroundTaskRegistry

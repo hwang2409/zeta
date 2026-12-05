@@ -6,8 +6,8 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
+from ...core.process.shell import ToolProcess, create_tool_subprocess_shell
 from ...runtime.cleanup import DeferredCancellation
-from .tool_spawn import ToolProcess, create_tool_subprocess_shell
 
 
 async def create_subprocess_shell_in_fd(

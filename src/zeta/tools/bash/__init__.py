@@ -14,6 +14,7 @@ import uuid
 from pathlib import Path
 from typing import Any, BinaryIO, TypedDict
 
+from ...core.process.shell import ToolProcess, create_tool_subprocess_shell
 from ...core.abort import AbortSignal
 from ...core.approval import ApprovedCwdExecution
 from ...protocol.types import StructuredToolResult
@@ -27,7 +28,6 @@ from .._shared.process import (
     tool_subprocess_env,
 )
 from .._shared.shell_cwd import bind_shell_cwd_async
-from .._shared.tool_spawn import ToolProcess, create_tool_subprocess_shell
 from ..registry import (
     ToolExecutionContext,
     ToolRegistry,
