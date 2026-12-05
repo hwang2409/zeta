@@ -118,7 +118,16 @@ class _SpawnedProcess:
 
     def _observed_exit(self) -> None:
         self._exit_observed = True
-        if self._force is None:
+        self._reap_if_finished()
+
+    def _reap_if_finished(self) -> None:
+        # Inherited output keeps the task live and its original group stoppable.
+        if (
+            self._exit_observed
+            and self.returncode is None
+            and self._force is None
+            and (self._killed or self._transport.output_disconnected())
+        ):
             self._reap()
 
     def _reap(self, owned: bool = True) -> None:
@@ -164,8 +173,7 @@ class _SpawnedProcess:
             if self._force is not None:
                 self._force.cancel()
                 self._force = None
-            if self._exit_observed:
-                self._reap()
+            self._reap_if_finished()
 
     def _escalate(self) -> None:
         try:
@@ -188,6 +196,14 @@ class ToolProcess(asyncio.subprocess.Process):
 
 
 class _ToolSubprocessTransport(unix_events._UnixSubprocessTransport):  # type: ignore[attr-defined]
+    def output_disconnected(self) -> bool:
+        return all(pipe is not None and pipe.disconnected for fd, pipe in self._pipes.items() if fd != 0)
+
+    def _pipe_connection_lost(self, fd: int, exc: BaseException | None) -> None:
+        super()._pipe_connection_lost(fd, exc)
+        if fd != 0:
+            self.owner._reap_if_finished()
+
     def _start(
         self,
         args: Sequence[str],
