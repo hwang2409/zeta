@@ -162,14 +162,21 @@ def platform_identity() -> str:
     return sys.platform
 
 
-def _terminate(process: subprocess.Popen) -> None:
+def _signal_unreaped_group(pid: int, signum: int) -> None:
     with suppress(ProcessLookupError):
-        os.killpg(process.pid, signal.SIGTERM)
+        try:
+            os.killpg(pid, signum)
+        except PermissionError:
+            # Darwin can reject groups with no live members; the unreaped leader still pins this PID.
+            os.kill(pid, signum)
+
+
+def _terminate(process: subprocess.Popen) -> None:
+    _signal_unreaped_group(process.pid, signal.SIGTERM)
     try:
         process.wait(timeout=1)
     except subprocess.TimeoutExpired:
-        with suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGKILL)
+        _signal_unreaped_group(process.pid, signal.SIGKILL)
         process.wait()
 
 

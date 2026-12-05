@@ -16,6 +16,7 @@ from typing import Any, BinaryIO, TypedDict
 
 from ...core.abort import AbortSignal
 from ...core.approval import ApprovedCwdExecution
+from ...core.process.shell import ToolProcess, create_tool_subprocess_shell
 from ...protocol.types import StructuredToolResult
 from .._results import _spill_preview
 from .._shared import tool_process_record
@@ -27,7 +28,6 @@ from .._shared.process import (
     tool_subprocess_env,
 )
 from .._shared.shell_cwd import bind_shell_cwd_async
-from .._shared.tool_spawn import ToolProcess, create_tool_subprocess_shell
 from ..registry import (
     ToolExecutionContext,
     ToolRegistry,
@@ -418,6 +418,7 @@ async def _bash(
             done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
             aborted = abort_wait in done and abort_signal.is_set()
             if not aborted and all(task.done() for task in process_tasks):
+                process_wait.result()
                 break
             if aborted or timeout_wait in done:
                 timed_out = not aborted
