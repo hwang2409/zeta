@@ -206,10 +206,13 @@ def _observe_ssh_exit(pid: int) -> None:
     if not hasattr(os, "waitid"):
         # Older macOS Python builds do not expose waitid. NOTE_EXIT observes
         # the same child without consuming its status or depending on pipe EOF.
-        with contextlib.closing(select.kqueue()) as kq:
+        kq = select.kqueue()
+        try:
             watch = select.kevent(pid, filter=select.KQ_FILTER_PROC, fflags=select.KQ_NOTE_EXIT)
             with contextlib.suppress(ProcessLookupError):  # already exited, still unreaped
                 kq.control([watch], 1)
+        finally:
+            kq.close()
         return
     while True:
         event = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
