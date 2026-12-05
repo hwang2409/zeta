@@ -405,7 +405,7 @@ class MCPServerActor(MCPDefinitionPublisher):
         try:
             return await asyncio.shield(future)
         except asyncio.CancelledError:
-            if self._task is not None and not self._task.done():
+            if not self.is_terminal:
                 acknowledged: asyncio.Future[None] = (
                     asyncio.get_running_loop().create_future()
                 )
@@ -1447,6 +1447,7 @@ class MCPServerActor(MCPDefinitionPublisher):
             "server close at shutdown",
         )
         self._children.clear()
+        self._drain_queue()
 
     def _drain_queue(self) -> None:
         while True:

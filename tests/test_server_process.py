@@ -3,17 +3,22 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import hashlib
+import json
 import os
 import shutil
 import signal
 import subprocess
 import sys
+import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
 
 from tests.support.server_client import event, request
 from tests.support.sockets import short_socket_path as _socket_path
+from zeta.project_inbox import ProjectInbox
+from zeta.project_registry import ProjectRegistry
 
 pytest_plugins = ("tests.support.socket_fixtures",)
 
@@ -47,19 +52,23 @@ async def _start_server(home: Path, socket_path: Path, cwd: Path):
 
 
 async def _connect_ready(
-    process: asyncio.subprocess.Process, socket_path: Path, default_socket: Path
+    process: asyncio.subprocess.Process, socket_path: Path, default_socket: Path,
+    *, features: tuple[str, ...] = (),
 ):
-    while True:
-        assert not default_socket.exists(), "zeta serve ignored the --socket path"
-        assert process.returncode is None, await _process_output(process)
-        try:
-            reader, writer = await asyncio.open_unix_connection(str(socket_path))
-        except (FileNotFoundError, ConnectionRefusedError):
-            await asyncio.sleep(0)
-            continue
-        break
+    async with asyncio.timeout(30):
+        while True:
+            assert not default_socket.exists(), "zeta serve ignored the --socket path"
+            assert process.returncode is None, await _process_output(process)
+            try:
+                reader, writer = await asyncio.open_unix_connection(str(socket_path))
+            except (FileNotFoundError, ConnectionRefusedError):
+                await asyncio.sleep(0)
+                continue
+            break
     hello = (
-        await request(reader, writer, "hello", "hello", {"protocol_version": "1.2"})
+        await request(reader, writer, "hello", "hello", {
+            "protocol_version": "1.2", "features": list(features),
+        })
     )[-1]
     assert hello["result"]["server"] == "zeta"
     return reader, writer
@@ -85,6 +94,25 @@ async def _stop(process: asyncio.subprocess.Process, socket_path: Path) -> None:
     output = await _process_output(process)
     assert process.returncode == 0, output
     assert not socket_path.exists(), "SIGTERM left the serve socket behind"
+
+
+@asynccontextmanager
+async def _serve_process(home: Path, socket_path: Path, cwd: Path):
+    process = await _start_server(home, socket_path, cwd)
+    try:
+        reader, writer = await _connect_ready(
+            process, socket_path, home / "run" / "serve.sock", features=("served_turn_end",),
+        )
+        try:
+            yield reader, writer
+            await _stop(process, socket_path)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.communicate()
 
 
 def _assert_runtime_lease_released(home: Path, session_id: str) -> None:
@@ -241,3 +269,100 @@ async def test_installed_serve_process_survives_reconnect_and_restart(
         socket_path.unlink(missing_ok=True)
         Path(f"{socket_path}.lock").unlink(missing_ok=True)
         shutil.rmtree(home, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("origin", "torn"), [("relay", False), ("local", False), ("relay", True)])
+async def test_completed_inbox_wake_does_not_repeat_after_sigterm(
+    tmp_path: Path, origin: str, torn: bool,
+) -> None:
+    home = tmp_path / "home"
+    socket_path = _socket_path(tmp_path)
+    registry = ProjectRegistry(home / "projects")
+    message_id = "c" * 32
+    try:
+        project = await asyncio.to_thread(registry.create_project, "project", "wake test", tmp_path)
+        project_id = project.project_id
+        inbox = ProjectInbox(registry, sessions_root=home / "sessions")
+        async with asyncio.timeout(45):
+            async with _serve_process(home, socket_path, tmp_path) as (reader, writer):
+                created = (await request(reader, writer, "new", "new_session"))[-1]
+                sid = created["result"]["session"]["session_id"]
+                if origin == "relay":
+                    envelope = {
+                        "id": message_id,
+                        "from": f"remote/{project_id}/sender",
+                        "from_session_id": "a" * 32,
+                        "to": f"local/{project_id}/receiver",
+                        "to_session_id": sid,
+                        "kind": "info",
+                        "title": "An update",
+                        "body": "Hello from the relay",
+                        "created_at": "2026-12-01T01:00:00Z",
+                        "expires_at": "2026-12-02T01:00:00Z",
+                        "in_reply_to": None,
+                    }
+                    assert await asyncio.to_thread(
+                        inbox.publish_relay_information, envelope,
+                        recipient_project=project_id, recipient_session=sid,
+                    ) == "imported"
+                else:
+                    assert await asyncio.to_thread(
+                        inbox.send_user, from_project=project_id, from_session=sid,
+                        to_project=project_id, to_session=sid, kind="info", title="An update",
+                        body="Hello from the local inbox", message_id=message_id,
+                    ) == message_id
+                start = await event(reader, "turn_start")
+                [cause] = start["data"]["cause"]
+                assert cause["kind"] == "project_inbox"
+                assert [item["message_id"] for item in cause["messages"]] == [message_id]
+                await event(reader, "agent_end")
+
+            transcript = home / "sessions" / sid / "conversation.jsonl"
+            lines = transcript.read_bytes().splitlines(keepends=True)
+            rows = [json.loads(line) for line in lines]
+            assert any(row["type"] == "turn_end" and row["data"] == {
+                "turn_id": start["data"]["turn_id"], "reason": "completed",
+            } for row in rows)
+            assert any(row["type"] == "notification_ack" and row["data"]["notification_id"]
+                       == cause["notification_id"] for row in rows)
+            [unread] = (await asyncio.to_thread(inbox.read, project_id))["new"]
+            assert unread["id"] == message_id
+            if torn:
+                # Simulate a durable prefix of the append: keep the receipt but
+                # lose the final turn_end row. It must not suppress retry.
+                assert rows[-1]["type"] == "turn_end"
+                assert rows[-2]["data"].get("message_ids") == [message_id]
+                transcript.write_bytes(b"".join(lines[:-1]))
+            [claim] = (home / "projects" / project_id / "inbox" / "wake").glob("*.wake")
+            # Expire the real 10-second claim without a wall-clock sleep.
+            expired = time.time() - 11
+            os.utime(claim, (expired, expired))
+
+            async with _serve_process(home, socket_path, tmp_path) as (reader, writer):
+                resumed = (await request(reader, writer, "resume", "resume", {"session_id": sid}))[-1]
+                assert resumed["result"]["session"]["session_id"] == sid
+                if origin == "relay" and not torn:
+                    assert await asyncio.to_thread(
+                        inbox.publish_relay_information, envelope,
+                        recipient_project=project_id, recipient_session=sid,
+                    ) == "duplicate"
+                if torn:
+                    await event(reader, "agent_end")
+                else:
+                    try:
+                        async with asyncio.timeout(1):
+                            await event(reader, "agent_end")
+                    except TimeoutError:
+                        pass
+
+            rows = [json.loads(line) for line in transcript.read_text().splitlines()]
+            notices = [row for row in rows if row["type"] == "notification"
+                       and row["data"].get("message_ids") == [message_id]]
+            if torn:
+                assert len(notices) == 2, "the unfinished inbox wake did not retry"
+            else:
+                assert len(notices) == 1, "direct resume re-notified the completed inbox wake"
+            assert sum(row["type"] == "turn_end" for row in rows) == 1
+    finally:
+        registry._storage_lease.close()

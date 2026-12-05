@@ -358,6 +358,7 @@ async def _bash(
     abort_wait: asyncio.Task[None] | None = None
     timeout_wait: asyncio.Task[None] | None = None
     timed_out = False
+    reaping = False
     started = time.monotonic()
     # The command inherits this record's lock, so recovery can find it if zeta dies mid-call.
     record: tool_process_record.ToolProcessRecord | None = None
@@ -415,14 +416,16 @@ async def _bash(
         pending: set[asyncio.Task[Any]] = set(process_tasks) | {abort_wait, timeout_wait}
         while True:
             done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-            if abort_wait in done and abort_signal.is_set():
-                await _kill_and_reap(process, process_tasks)
-                return _error_result("tool execution canceled")
-            if all(task.done() for task in process_tasks):
+            aborted = abort_wait in done and abort_signal.is_set()
+            if not aborted and all(task.done() for task in process_tasks):
                 break
-            if timeout_wait in done:
-                timed_out = True
+            if aborted or timeout_wait in done:
+                timed_out = not aborted
+                reaping = True
                 await _kill_and_reap(process, process_tasks)
+                reaping = False
+                if aborted:
+                    return _error_result("tool execution canceled")
                 break
 
         reported_cwd = _read_cwd_channel(read_fd, nonce)
@@ -511,7 +514,14 @@ async def _bash(
             "structuredContent": structured_content,
         }
     except asyncio.CancelledError:
-        if process is not None and stdout_reader is not None and stderr_reader is not None and process_wait is not None:
+        # If cancellation came from _kill_and_reap, cleanup already finished.
+        if (
+            not reaping
+            and process is not None
+            and stdout_reader is not None
+            and stderr_reader is not None
+            and process_wait is not None
+        ):
             await _kill_and_reap(process, (process_wait, stdout_reader, stderr_reader))
         raise
     except OSError as exc:

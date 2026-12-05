@@ -22,6 +22,7 @@ from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore, ObserverSnapshotChanged
 from zeta.protocol.types import Message, MessageRole, TextContent, ToolCall
 from zeta.server import ZetaServer
+from zeta.server.handlers import history
 
 
 async def _open(tmp_path: Path, features: list[str]):
@@ -44,6 +45,102 @@ async def _open(tmp_path: Path, features: list[str]):
     assert "result" in new_reply, new_reply
     session_id = new_reply["result"]["session"]["session_id"]
     return server, reader, writer, session_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["child_run_history", "child_run_events", "missing_replacement"])
+async def test_child_reader_survives_replacement(tmp_path, monkeypatch, case):
+    features = ("child_run_history", "child_run_events", "child_runs")
+    server, _, writer, session_id = await _open(tmp_path, list(features))
+    observer = None
+    first_read = None
+    resume_page = threading.Event()
+    try:
+        root = server.controllers.attached().runtime.opened.store
+        for segment in ("1", "2"):
+            with await asyncio.to_thread(
+                ConversationStore, root.session_dir / "agents",
+                session_id=segment, _storage_lease=root._storage_lease,
+            ) as child:
+                child.start_agent_lifecycle(
+                    handle=f"{session_id}:{segment}", started_at="2026-01-01T00:00:00+00:00",
+                    depth=1, agent_type="worker", description=segment,
+                )
+                child.append_message(Message(MessageRole.ASSISTANT, [TextContent(segment)]))
+
+        observer = await connect_replay(server, "unix")
+        await negotiate(observer, observer=True, extra=features, protocol_version="1.2")
+
+        async def read(req_id, segment, method="child_run_history", *, peer=observer):
+            return await peer.request(req_id, method, {
+                "session_id": session_id, "run_id": f"{session_id}:{segment}",
+            })
+
+        def check_page(reply, text):
+            assert "result" in reply, reply
+            assert reply["result"]["messages"][0]["content"][0]["text"] == text
+
+        if case == "missing_replacement":
+            check_page(await read(2, "1"), "1")
+            missing = await read(3, "3")
+            assert missing["error"]["code"] == -32012, missing
+            check_page(await read(4, "1"), "1")
+            return
+
+        other = await connect_replay(server, "unix")
+        try:
+            await negotiate(other, observer=True, extra=features, protocol_version="1.2")
+            in_page = asyncio.Event()
+            loop = asyncio.get_running_loop()
+            first_worker = None
+            read_page = history.history
+            # test-contract: seam observes cache contention without sleeps or changing exclusion.
+            lock = server.connections._child_reader_lock
+
+            class ObservedLock:
+                def __enter__(self):
+                    if first_worker is not None and threading.get_ident() != first_worker:
+                        if lock.acquire(blocking=False):
+                            return
+                        resume_page.set()
+                    lock.acquire()
+
+                def __exit__(self, *_exc):
+                    lock.release()
+                    if first_worker is not None and threading.get_ident() != first_worker:
+                        resume_page.set()
+
+            def gated_page(runtime, *args, **kwargs):
+                nonlocal first_worker
+                store = runtime.opened.store
+                if store.session_id == "1" and first_worker is None:
+                    first_worker = threading.get_ident()
+                    loop.call_soon_threadsafe(in_page.set)
+                    assert resume_page.wait(10), "second worker did not reach the cache"
+                    assert not store.closed, "selected child reader closed before its page read"
+                return read_page(runtime, *args, **kwargs)
+
+            # test-contract: seam uses the real lock to observe the competing worker.
+            monkeypatch.setattr(server.connections, "_child_reader_lock", ObservedLock())
+            # test-contract: seam pauses the real page read after the producer selects the store.
+            monkeypatch.setattr(history, "history", gated_page)
+            first_read = asyncio.create_task(read(2, "1", case))
+            await await_or_fail(in_page.wait(), what="first child selected")
+            check_page(await read(2, "2", peer=other), "2")
+            first = await await_or_fail(first_read, what="first child page")
+            check_page(first, "1")
+            if case == "child_run_events":
+                assert first["result"]["child"]["run_id"] == f"{session_id}:1"
+        finally:
+            resume_page.set()
+            await await_or_fail(other.close(), what="second observer close")
+    finally:
+        if first_read is not None and not first_read.done():
+            first_read.cancel()
+            await await_or_fail(
+                asyncio.gather(first_read, return_exceptions=True), what="first observer read cleanup"
+            )
+        await close_serve(server, writer, *([observer.writer] if observer else []))
 
 
 @pytest.mark.asyncio

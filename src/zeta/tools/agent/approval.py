@@ -118,6 +118,13 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
             return Path(self.child_store.bash_cwd)
         return self.child_cwd
 
+    async def matches_explicit_deny(self, capability: ApprovalCapability) -> bool:
+        return await self.root.matches_explicit_deny(
+            capability, delegated_cwd=(self.rule_cwd, lambda: os.fspath(
+                self._effective_cwd(capability.tool, capability.arguments)
+            )),
+        )
+
     async def prepare(
         self, tool_call: ToolCall, *, capability: ApprovalCapability,
     ) -> ApprovalRequest | None:

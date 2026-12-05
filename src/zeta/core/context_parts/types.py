@@ -25,6 +25,7 @@ class _ContextItem:
     # A resident stored value whose content alone determines `message`, so its
     # token count can be reused on later turns.
     count_source: object | None = None
+    pinned_source_seq: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

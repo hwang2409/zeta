@@ -17,6 +17,7 @@ from ..core.child_questions import reply_prefix
 from ..core.store import MAX_AGENT_NOTIFICATION_TEXT, ConversationStore
 from ..core.store._child_runs import child_run_segments
 from ..core.store._step_delivery import TerminalTargetSealedError
+from ..protocol.terminal_error import read_terminal_error
 from ..protocol.types import StreamEvent, StreamEventType
 from ..providers.rate_limit_hold import caller_outwaited
 from ..runtime.offload import await_joined_offload
@@ -469,6 +470,7 @@ class ConversationChannel:
         parent_store, _parent_id = self._live_parent(child_instance_id)
 
         owner = self._run_owner(child_instance_id)
+        lifecycle = owner.lifecycle() or {}
         data = owner.lifecycle_notice(ConversationStore._agent_notification_data(
             child_instance_id,
             child_session_path=child_session_path,
@@ -480,6 +482,10 @@ class ConversationChannel:
             killed_task_count=killed_task_count,
             killed_task_ids_truncated=killed_task_ids_truncated,
             report=report,
+            terminal_error=(
+                read_terminal_error(lifecycle.get("terminal_error"))
+                if status == "error" else None
+            ),
         ))
 
         def build(store: ConversationStore) -> NotificationInput:

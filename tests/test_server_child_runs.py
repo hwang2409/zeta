@@ -105,6 +105,35 @@ def _finished_child(
     return child
 
 
+@pytest.mark.parametrize(
+    ("run_id", "recorded_path", "expected"),
+    [
+        ("top:1", "sessions/top/agents/1", "agents/1"),
+        ("top:1", "old/sessions/top/agents/1", "agents/1"),
+        ("wrong:1", "sessions/top/agents/1", None),
+        ("top:../1", "sessions/top/agents/1", None),
+    ],
+    ids=("direct", "stale", "wrong-root", "escape"),
+)
+def test_child_receipt_paths_follow_run_identity(tmp_path, run_id, recorded_path, expected):
+    from zeta.core.child_runs import active_agent_receipts
+
+    with ConversationStore(tmp_path / "sessions", session_id="top") as root:
+        for call_id in ("first", "duplicate"):
+            call = ToolCall(call_id, "agent", {"prompt": "work", "description": "work"})
+            root.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+            root.append_message(Message(
+                MessageRole.TOOL_RESULT, [TextContent("done")],
+                tool_result=ToolResult(call_id, "done", structured_content={
+                    "child_instance_id": run_id,
+                    "child_session_path": str(tmp_path / recorded_path),
+                }),
+            ))
+        assert active_agent_receipts(root) == (
+            {run_id: root.session_dir / expected} if expected is not None else {}
+        )
+
+
 def test_child_run_rows_keep_top_level_and_parent_identity(tmp_path: Path) -> None:
     from zeta.core.child_runs import child_run_rows
 

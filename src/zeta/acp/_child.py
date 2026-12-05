@@ -161,7 +161,7 @@ async def _turn(
         control.begin_completion()
     yield StreamEvent(StreamEventType.TURN_START)
     # Delivery already admitted to the vendor must never re-enter the request queue after a crash.
-    publications = await child._acknowledge_step_delivery()
+    publications = await child._acknowledge_step_delivery(flow, set())
     for event in child._delivery_publication_events(publications):
         child._publish_background_event(event)
     result, called = await send_prompt(text)

@@ -36,7 +36,7 @@ from tests.test_server_observers import _controller_event_stream
 from zeta.agent.child_run_owner import ChildRunTransitionOwner
 from zeta.agent.finish_gate import FinishGateState
 from zeta.agent.run_consumer import consume_run
-from zeta.core.store import ConversationStore
+from zeta.core.store import RECENT_ROW_WINDOW, ConversationStore
 from zeta.protocol.types import (
     CompletionBackend,
     Message,
@@ -258,6 +258,52 @@ async def test_receipt_settles_with_frame(monkeypatch, outcome) -> None:
         if attempt is not None:
             await await_or_fail(asyncio.gather(attempt, return_exceptions=True), what="join receipt caller")
         registry.release(connection)
+        await registry.aclose()
+
+
+@pytest.mark.asyncio
+async def test_receipt_window_keeps_in_flight_duplicates_suppressed(monkeypatch) -> None:
+    registry = ConnectionRegistry(asyncio.get_running_loop(), lambda *_: None)
+    slow, fast = _ControllerConnection(), _ControllerConnection()
+    entered, release = asyncio.Event(), asyncio.Event()
+    attempt = None
+
+    async def gated_write(frame):
+        entered.set()
+        await await_or_fail(release.wait(), what="release the slow receipt write")
+        slow.frames.append(frame)
+        return True
+
+    async def publish(connection, session_id, notification_id):
+        return await registry.publish_session(
+            connection, EventDescriptor.SUB_AGENT_RECEIPT, session_id, wait_for_write=True,
+            data={"notification_id": notification_id},
+        ).delivered()
+
+    try:
+        for connection in (slow, fast):
+            registry.register(connection)
+            registry.negotiate_role(connection, "controller", "1.2", frozenset({"multi_controller"}))
+            registry.activate_controller(connection)
+            assert await registry.send(connection, _frame(connection, "hello"))
+        # test-contract: seam keep one physical write in flight while another output drains.
+        monkeypatch.setattr(slow, "_write_physical", gated_write)
+        attempt = asyncio.create_task(publish(slow, "slow", "held-receipt"))
+        await await_or_fail(entered.wait(), what="start the slow receipt write")
+        for index in range(RECENT_ROW_WINDOW + 1):
+            assert await publish(fast, "fast", str(index))
+        assert len(registry._receipts) <= RECENT_ROW_WINDOW + 1, "successful receipt history must be bounded"
+        assert await await_or_fail(publish(slow, "slow", "held-receipt"), what="suppress the in-flight duplicate")
+        assert await publish(fast, "fast", str(RECENT_ROW_WINDOW))
+        assert len(fast.frames) == RECENT_ROW_WINDOW + 2  # hello and one write per unique key
+        release.set()
+        assert await await_or_fail(attempt, what="finish the slow receipt write")
+    finally:
+        release.set()
+        if attempt is not None:
+            await await_or_fail(asyncio.gather(attempt, return_exceptions=True), what="join receipt caller")
+        for connection in (slow, fast):
+            registry.release(connection)
         await registry.aclose()
 
 

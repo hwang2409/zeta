@@ -204,6 +204,7 @@ _LIVE_KINDS = (
     EventDescriptor.TURN_ABORTED,
     EventDescriptor.USAGE,
     EventDescriptor.SESSION_GRANTS_CHANGED,
+    EventDescriptor.SESSION_SETTINGS_CHANGED,
     EventDescriptor.CONFIG_CHANGED,
     EventDescriptor.BACKGROUND_TASK_UPDATED,
     EventDescriptor.TODO_UPDATED,

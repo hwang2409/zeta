@@ -1258,7 +1258,7 @@ async def test_socket_approved_tool_after_turn_end_runs_once(
         await mcp.close()
 
 
-@pytest.mark.parametrize("mcp_has_x", [False, True], ids=["host-prefix", "mcp-replaced"])
+@pytest.mark.parametrize("mcp_has_x", [False, True], ids=["host-prefix", "after-mcp-unregister"])
 @pytest.mark.asyncio
 async def test_reconnect_rebind_runs_only_the_pending_approved_tool(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mcp_has_x: bool
@@ -1310,8 +1310,13 @@ async def test_reconnect_rebind_runs_only_the_pending_approved_tool(
             marker.write_text(marker.read_text() + "run\n" if marker.exists() else "run\n")
             return "ok"
 
-        assert server.controllers.attached().runtime.loop is not None
-        server.controllers.attached().runtime.loop.tool_registry.register("page__x", host_tool)
+        loop = server.controllers.attached().runtime.loop
+        assert loop is not None
+        registry = loop.tool_registry
+        assert registry.is_mcp_tool("page__x") is mcp_has_x
+        if mcp_has_x:
+            registry.unregister("page__x")
+        registry.register("page__x", host_tool)
         await _request(reader, writer, 4, "send", {"text": "run host tool"})
         host_approval = await _event(reader, "approval_request")
         writer.close()

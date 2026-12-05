@@ -260,6 +260,9 @@ class WordWrapWindow(Window):
         erase_bg: bool,
         z_index: int | None,
     ) -> None:
+        self._soft_wrap_mouse_targets: list[
+            tuple[int, int, int, int, int, int, int]
+        ] = []
         super().write_to_screen(
             screen,
             mouse_handlers,
@@ -334,9 +337,6 @@ class WordWrapWindow(Window):
         empty_char = _CHAR_CACHE["", ""]
         visible_line_to_row_col: dict[int, tuple[int, int]] = {}
         rowcol_to_yx: dict[tuple[int, int], tuple[int, int]] = {}
-        self._soft_wrap_mouse_targets: list[
-            tuple[int, int, int, int, int, int, int]
-        ] = []
 
         def copy_line(
             line: StyleAndTextTuples,

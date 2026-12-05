@@ -378,16 +378,16 @@ async def _kill_and_reap(
     *,
     close_pipes: Collection[int] = (),
 ) -> None:
+    cancellation = _DeferredCancellation()
+    grace_cancel = None
     # A descendant that calls setsid creates a new session and can escape this group.
     _signal_group(process, signal.SIGTERM)
     try:
         await asyncio.wait_for(asyncio.shield(process.wait()), timeout=0.1)
     except TimeoutError:
         pass
-    except asyncio.CancelledError:
-        current = asyncio.current_task()
-        if current is not None:
-            current.uncancel()
+    except asyncio.CancelledError as exc:
+        grace_cancel = exc
     _signal_group(process, signal.SIGKILL)
     # A descendant outside the process group can keep the parent's pipes open.
     if 0 in close_pipes and process.stdin is not None and not process.stdin.is_closing():
@@ -397,8 +397,12 @@ async def _kill_and_reap(
         if pipe is not None and not pipe.is_closing():
             pipe.close()
     if process.returncode is None:
-        await process.wait()
+        await cancellation.finish(process.wait())
     for task in process_tasks:
         if not task.done():
             task.cancel()
-    await asyncio.gather(*process_tasks, return_exceptions=True)
+    await cancellation.finish(asyncio.gather(*process_tasks, return_exceptions=True))
+    if grace_cancel is not None:
+        raise grace_cancel
+    if cancellation.cancelled:
+        raise asyncio.CancelledError

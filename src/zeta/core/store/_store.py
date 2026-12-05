@@ -1234,8 +1234,8 @@ class ConversationStore(
     def context_source_seqs(self):
         return self._resident_rows.context_source_seqs()
 
-    def legacy_pinned_source_seq(self, marker_id: str) -> int | None:
-        return self._resident_rows.legacy_pinned_source_seq(marker_id)
+    def pinned_source_seq(self, marker: ConversationEntry) -> int | None:
+        return self._resident_rows.pinned_source_seq(marker)
 
     def last_message_ref(self):
         return self._resident_rows.last_message_ref()

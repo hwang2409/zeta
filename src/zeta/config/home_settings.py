@@ -4,8 +4,8 @@ A client sees an allowlisted projection plus ``revision``, the SHA-256 of the ex
 (an absent file hashes as empty bytes). An update names that revision; it takes the sibling
 ``settings.toml.lock``, rereads the bytes under the lock, and refuses a stale revision, so an edit
 finished before the reread is never lost. The lock serializes zeta writers only; an editor that
-writes after the reread is not stopped. The edit touches only the built-in endpoint line (under
-``[otel]``, or a top-level ``otel.endpoint``), checked against a ``tomlkit`` parse, and a
+writes after the reread is not stopped. The edit touches only top-level ``yolo`` or the built-in telemetry endpoint,
+checked against a ``tomlkit`` parse, and a
 candidate is published only after ``load_settings``'s own validation accepts it. An update that
 turns telemetry on first runs the telemetry start preflight, so it never writes a setting that
 would stop the next start.
@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import tomlkit
-from tomlkit.exceptions import TOMLKitError
+from tomlkit.exceptions import ParseError, TOMLKitError
 
 from ..core.session_files import (
     SessionError,
@@ -46,6 +46,10 @@ _ENDPOINT = re.compile(_KEY)
 _DOTTED = re.compile(rb"""[ \t]*(?:otel|"otel"|'otel')[ \t]*\.""" + _KEY)
 
 
+_YOLO_KEY = re.compile(rb"""[ \t]*(?:yolo|"yolo"|'yolo')[ \t]*=""")
+_YOLO = re.compile(rb"[ \t]*yolo[ \t]*=[ \t]*(true|false)[ \t]*(?:#[^\r\n]*)?\r?\n?\Z")
+
+
 class HomeSettingsError(Exception):
     """A refused read or update; ``code`` is the wire ``data.code``, ``data`` its extra fields."""
 
@@ -59,17 +63,20 @@ def get(home: Path) -> dict[str, Any]:
     """The safe projection of ``home``'s settings and their revision."""
     raw = _read_home(home)
     try:
-        settings = _project(raw, home)
+        settings, home_yolo = _project(raw, home)
     except HomeSettingsError:
-        settings = {"telemetry": {"source": "unknown", "editable": False}}
+        settings = {
+            "telemetry": {"source": "unknown", "editable": False},
+            "approval": {"default": "unknown"},
+        }
         return {"revision": _revision(raw), "settings": settings, "settings_malformed": True}
-    return {"revision": _revision(raw), "settings": settings, "settings_malformed": False}
+    return {"revision": _revision(raw), "settings": settings, "settings_malformed": False, "home_yolo": home_yolo}
 
 
 def update(home: Path, expected_revision: object, changes: object) -> dict[str, Any]:
     """Apply ``changes`` if the file still has ``expected_revision``."""
-    enabled = _parse_changes(expected_revision, changes)
-    if enabled:
+    key, value = parse_changes(expected_revision, changes)
+    if key == "telemetry.enabled" and value:
         _require_telemetry_can_start()
     require_off_loop_lock("home settings")
     home_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
@@ -81,17 +88,31 @@ def update(home: Path, expected_revision: object, changes: object) -> dict[str, 
             raw = _read(home_fd)
             if _revision(raw) != expected_revision:
                 raise HomeSettingsError("stale_revision", current_revision=_revision(raw))
-            current = _project(raw, home)["telemetry"]
-            if current["source"] == "custom":
-                raise HomeSettingsError("custom_home_setting")
-            candidate = raw if current["enabled"] == enabled else _with_telemetry(raw, enabled)
-            _project(candidate, home)  # the same validation load_settings runs, before publication
-            if candidate != raw:
+            try:
+                current, home_yolo = _project(raw, home)
+            except HomeSettingsError:
+                if key == "approval.default" and _duplicate_yolo(raw):
+                    raise HomeSettingsError("custom_home_setting") from None
+                raise
+            if key == "approval.default":
+                candidate = raw if current["approval"]["default"] == value else _with_yolo(raw, value == "allow")
+            else:
+                telemetry = current["telemetry"]
+                if telemetry["source"] == "custom":
+                    raise HomeSettingsError("custom_home_setting")
+                candidate = raw if telemetry["enabled"] == value else _with_telemetry(raw, value is True)
+            changed = candidate != raw
+            if changed:
+                current, home_yolo = _project(candidate, home)
+                if key == "approval.default" and current["approval"]["default"] != value:
+                    raise HomeSettingsError("custom_home_setting")
                 write_session_file(home_fd, SETTINGS_FILENAME, candidate)
-            raw = _read(home_fd)
         finally:
             os.close(lock_fd)  # closing the descriptor releases the lock
-        return {"revision": _revision(raw), "settings": _project(raw, home)}
+        return {
+            "revision": _revision(candidate), "settings": current, "home_yolo": home_yolo,
+            "applied_key": key, "changed": changed,
+        }
     finally:
         os.close(home_fd)
 
@@ -107,20 +128,20 @@ def _require_telemetry_can_start() -> None:
         raise HomeSettingsError("telemetry_unavailable", detail=str(exc)) from None
 
 
-def _parse_changes(expected_revision: object, changes: object) -> bool:
+def parse_changes(expected_revision: object, changes: object) -> tuple[str, bool | str]:
     if type(expected_revision) is not str or _REVISION.fullmatch(expected_revision) is None:
         raise HomeSettingsError("invalid_params")
     if type(changes) is not list or len(changes) != 1:
         raise HomeSettingsError("invalid_params")
     change = changes[0]
-    if (
-        type(change) is not dict
-        or change.keys() != {"key", "value"}
-        or change["key"] != "telemetry.enabled"
-        or type(change["value"]) is not bool
-    ):
+    if type(change) is not dict or change.keys() != {"key", "value"}:
         raise HomeSettingsError("invalid_params")
-    return change["value"]
+    key, value = change["key"], change["value"]
+    if key == "telemetry.enabled" and type(value) is bool:
+        return key, value
+    if key == "approval.default" and type(value) is str and value in ("ask", "allow"):
+        return key, value
+    raise HomeSettingsError("invalid_params")
 
 
 def _revision(raw: bytes) -> str:
@@ -163,11 +184,63 @@ def read_settings(home: Path) -> Settings:
     return validate_home_settings(_read_home(home), home)
 
 
-def _project(raw: bytes, home: Path) -> dict[str, Any]:
+def _project(raw: bytes, home: Path) -> tuple[dict[str, Any], bool | None]:
     try:
-        return {"telemetry": telemetry_projection(validate_home_settings(raw, home))}
+        settings = validate_home_settings(raw, home)
     except (ValueError, TypeError):
         raise HomeSettingsError("settings_malformed") from None
+    return {
+        "telemetry": telemetry_projection(settings),
+        "approval": {"default": "allow" if settings.yolo else "ask"},
+    }, settings.yolo
+
+
+def _duplicate_yolo(raw: bytes) -> bool:
+    """Distinguish an ambiguous top-level assignment from other malformed TOML."""
+    lines = raw.splitlines(keepends=True)
+    try:
+        tomlkit.parse(raw.decode("utf-8"))
+    except ParseError as exc:
+        i = exc.line - 1
+        return (
+            str(exc).startswith('Key "yolo" already exists.')
+            and 0 <= i < _first_table(lines, 0)
+            and _YOLO_KEY.match(lines[i]) is not None
+        )
+    except (TOMLKitError, UnicodeDecodeError):
+        pass
+    return False
+
+
+def _with_yolo(raw: bytes, enabled: bool) -> bytes:
+    expected = _document(raw)
+    newline = b"\r\n" if b"\r\n" in raw else b"\n"
+    lines = raw.splitlines(keepends=True)
+    first_table = _first_table(lines, 0)
+    matches = [(i, m) for i, line in enumerate(lines[:first_table]) if (m := _YOLO.fullmatch(line))]
+    value = b"true" if enabled else b"false"
+    if "yolo" in expected:
+        if len(matches) != 1 or type(expected["yolo"]) is not bool:
+            raise HomeSettingsError("custom_home_setting")
+        i, match = matches[0]
+        lines[i] = lines[i][: match.start(1)] + value + lines[i][match.end(1) :]
+    else:
+        if matches:
+            raise HomeSettingsError("custom_home_setting")
+        assignment = b"yolo = " + value
+        if first_table < len(lines) or raw.endswith(b"\n"):
+            assignment += newline
+        elif raw:
+            assignment = newline + assignment
+        lines.insert(first_table, assignment)
+    candidate = b"".join(lines)
+    expected["yolo"] = enabled
+    try:
+        if _document(candidate) == expected:
+            return candidate
+    except HomeSettingsError:
+        pass
+    raise HomeSettingsError("custom_home_setting")
 
 
 def telemetry_projection(settings: Settings) -> dict[str, Any]:

@@ -142,7 +142,6 @@ class _ToolUnit:
         event: StreamEvent | None = None,
         *,
         compact: bool = True,
-        on_final_tail: Callable[[], None] | None = None,
     ) -> None:
         # Replayed approval cards can learn their code parent only at completion.
         parent = event.data.get("code_parent_id") if event is not None else None
@@ -154,21 +153,6 @@ class _ToolUnit:
             self.card.finish(event, rendered) if compact else self.card.finish(event)
         ) or rendered
         self.revision += 1
-        if self.card.final_tail_pending:
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                return
-            async def publish_final_tail() -> None:
-                terminal = await self.card.finish_tail()
-                if terminal is None:
-                    return
-                self.search_renderable = terminal
-                self.renderable = terminal
-                self.revision += 1
-                if on_final_tail is not None:
-                    on_final_tail()
-            loop.create_task(publish_final_tail())
 
     def toggle(self) -> bool:
         rendered = self.card.toggle()
@@ -207,6 +191,7 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         self._tools: dict[ToolLifecycleKey, _ToolUnit] = {}
         self._background_tools: set[ToolLifecycleKey] = set()
         self._card_units: dict[ToolLifecycleKey, _ToolUnit] = {}
+        self._final_tail_tasks: set[asyncio.Task[None]] = set()
         self._render_cache: dict[int, tuple[int, int, str]] = {}
         self._parsed_cache: OrderedDict[int, list[list[tuple[str, str]]]] = (
             OrderedDict()
@@ -405,7 +390,9 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         """Remove all rendered transcript units and release child sources."""
 
         for unit in self._card_units.values():
-            unit.card.release_transcript_source()
+            # Scheduled final tails close their own sources, even before they start.
+            if not unit.card.final_tail_pending:
+                unit.card.release_transcript_source()
         self._units.clear()
         self._unit_set.clear()
         self._tools.clear()
@@ -521,18 +508,55 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         lifecycle_key = _tool_lifecycle_key(call_id, event)
         unit = self._tools.pop(lifecycle_key, None)
         if unit is not None:
-            unit.finish(
-                rendered,
-                event,
-                on_final_tail=lambda: (
-                    self._bump_revision(), self._prime_search_value(unit)
-                ),
+            unit.finish(rendered, event)
+
+            def publish() -> None:
+                self._bump_revision()
+                self._prime_search_value(unit)
+
+            self._schedule_final_tail(
+                unit, lambda: self._card_units.get(lifecycle_key) is unit, publish,
             )
             self._bump_revision()
             self._prime_search_value(unit)
         else:
             self.append(rendered)
         self._background_tools.discard(lifecycle_key)
+
+    def _schedule_final_tail(
+        self,
+        unit: _ToolUnit,
+        is_resident: Callable[[], bool],
+        invalidate: Callable[[], None],
+    ) -> None:
+        if not unit.card.final_tail_pending:
+            return
+
+        async def publish() -> None:
+            terminal = await unit.card.finish_tail()
+            if terminal is not None and is_resident():
+                unit.search_renderable = terminal
+                unit.renderable = terminal
+                unit.revision += 1
+                invalidate()
+
+        task = asyncio.create_task(publish())
+        self._final_tail_tasks.add(task)
+        task.add_done_callback(self._final_tail_done)
+
+    def _final_tail_done(self, task: asyncio.Task[None]) -> None:
+        self._final_tail_tasks.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            task.get_loop().call_exception_handler({
+                "message": "Transcript final-tail task failed",
+                "exception": error,
+                "task": task,
+            })
+
+    async def drain_final_tails(self) -> None:
+        """Wait for started refreshes and source closes without cancelling them."""
+        while self._final_tail_tasks:
+            await asyncio.wait(tuple(self._final_tail_tasks))
 
     def mark_tool_background(self, call_id: str | ToolLifecycleKey) -> None:
         """Keep a running child card after its parent tool call returns."""

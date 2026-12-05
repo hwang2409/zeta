@@ -186,9 +186,15 @@ class ProjectInboxNotificationMixin:
         self, scanner: ProjectInboxScanner, poll: _PollResult
     ) -> None:
         await ProjectInboxNotificationMixin._record_sent_statuses(self, poll.sent)
-        if not poll.messages:
+        completed = self.store.delivery_fold.completed_inbox_message_ids
+        in_flight = self._inbox_delivery_in_flight or ()
+        messages = tuple(
+            message for message in poll.messages
+            if message["message_id"] not in completed and message["message_id"] not in in_flight
+        )
+        if not messages:
             return
-        message_ids = tuple(message["message_id"] for message in poll.messages)
+        message_ids = tuple(message["message_id"] for message in messages)
         flow = await self._ensure_step_delivery()
         await flow.produce(
             NotificationInput(
@@ -196,7 +202,7 @@ class ProjectInboxNotificationMixin:
                 {
                     "project_id": self.tool_registry.project_id,
                     "message_ids": list(message_ids),
-                    "message_senders": list(poll.messages),
+                    "message_senders": list(messages),
                     "description": "project inbox",
                     "status": "new",
                     "text": NEUTRAL_INBOX_TEXT,
