@@ -1100,7 +1100,7 @@ def test_agent_notification_rejects_invalid_supplied_harness(
     tmp_path: Path, harness: object
 ) -> None:
     with ConversationStore(tmp_path) as store:
-        with pytest.raises(ValueError, match="invalid child notification harness"):
+        with pytest.raises(ValueError, match="invalid recorded child harness"):
             store.append_agent_notification_if_absent({
                 **notification_payloads()["agent_completion"], "harness": harness,
             })
