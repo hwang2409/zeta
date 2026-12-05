@@ -143,18 +143,16 @@ class _SpawnedProcess:
     def _signal(self, signum: int) -> None:
         # The event loop owns both this syscall and waitpid. No other waiter reaps this PID.
         if self.returncode is None:
-            try:
+            with contextlib.suppress(ProcessLookupError):
                 if self.group_ready:
-                    os.killpg(self.pid, signum)
-                else:
-                    os.kill(self.pid, signum)
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                # Darwin may report EPERM for a group with only an exited leader.
-                # Never retry by PID; propagate if the owned leader is still live.
-                if os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
-                    raise
+                    try:
+                        os.killpg(self.pid, signum)
+                        return
+                    except PermissionError:
+                        # Darwin can reject a signal to a group with no live members.
+                        # Only the same unreaped leader is safe as a fallback.
+                        pass
+                os.kill(self.pid, signum)
 
     def kill(self) -> None:
         if self.returncode is not None or self._killed:

@@ -58,7 +58,7 @@ def test_recovery_never_signals_group_reaped_after_holder_scan(tmp_path, monkeyp
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("row", [
-    "natural_exit", "stop", "duplicate", "cancel_stop", "cancel_wait", "restart",
+    "natural_exit", "stop", "duplicate", "cancel_stop", "cancel_wait", "restart", "group_denied",
     "cancel_stdio", "fail_stdio", "cancel_readiness", "fail_readiness", "publish_error",
 ])
 async def test_owned_shell_lifecycle(row, tmp_path, monkeypatch):
@@ -67,7 +67,8 @@ async def test_owned_shell_lifecycle(row, tmp_path, monkeypatch):
     signaled = []
     reaped = []
     published = []
-    killpg, waitpid = os.killpg, os.waitpid
+    killpg, kill, waitpid = os.killpg, os.kill, os.waitpid
+    leader_signals = []
 
     def on_spawn(pid):
         published.append(pid)
@@ -80,9 +81,17 @@ async def test_owned_shell_lifecycle(row, tmp_path, monkeypatch):
         if pgid in published:
             assert pgid not in reaped, "signal was attempted after reaping the leader"
             signaled.append(signum)
+            if row == "group_denied":
+                raise PermissionError
             if signum == signal.SIGTERM and row == "cancel_stop":
                 asyncio.current_task().cancel()
         return killpg(pgid, signum)
+
+    def observe_leader(pid, signum):
+        if pid in published:
+            assert pid not in reaped, "leader signal was attempted after reaping"
+            leader_signals.append(signum)
+        return kill(pid, signum)
 
     def observe_reap(pid, options):
         result = waitpid(pid, options)
@@ -92,6 +101,7 @@ async def test_owned_shell_lifecycle(row, tmp_path, monkeypatch):
 
     # test-contract: seam the OS calls to record ordering without forcing PID reuse.
     monkeypatch.setattr(os, "killpg", observe_group)
+    monkeypatch.setattr(os, "kill", observe_leader)
     monkeypatch.setattr(os, "waitpid", observe_reap)
     command = "exit 7" if row == "natural_exit" else "trap '' TERM; echo ready; exec cat"
     if row in {"fail_stdio", "fail_readiness", "cancel_readiness", "publish_error", "cancel_stdio"}:
@@ -117,6 +127,7 @@ async def test_owned_shell_lifecycle(row, tmp_path, monkeypatch):
             await await_or_fail(create_tool_subprocess_shell(command, on_spawn=on_spawn), what="failed spawn")
         assert reaped == published and len(reaped) == 1
         assert not signaled  # The launcher had not proven an owned process group yet.
+        assert all(sig == signal.SIGKILL for sig in leader_signals)
         return
 
     record = None
@@ -163,6 +174,7 @@ async def test_owned_shell_lifecycle(row, tmp_path, monkeypatch):
         await await_or_fail(process.stop(0), what="duplicate stop after reap")
         assert reaped == published and len(reaped) == 1
         assert signaled == ([] if row == "natural_exit" else [signal.SIGTERM, signal.SIGKILL])
+        assert leader_signals == (signaled if row == "group_denied" else [])
     finally:
         await await_or_fail(process.stop(0), what="cleanup group")
         if process.stdin is not None:
