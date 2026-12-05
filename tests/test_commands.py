@@ -516,7 +516,7 @@ def test_tui_command_loading_skips_host_home_without_configured_home(
             reads.append(path)
         return original_read_text(path, *args, **kwargs)
 
-    monkeypatch.delenv("ZETA_HOME", raising=False)
+    monkeypatch.setenv("ZETA_HOME", str(tmp_path / "isolated-zeta"))
     monkeypatch.setenv("HOME", str(sentinel_home))
     monkeypatch.setattr(Path, "home", lambda: sentinel_home)
     monkeypatch.setattr(Path, "read_text", read_text)

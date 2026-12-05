@@ -9,9 +9,8 @@ from pathlib import Path
 
 
 def _write_event(event: str, args: tuple[object, ...]) -> None:
-    live_home_value = os.environ.get("ZETA_TEST_LIVE_HOME")
     ledger_value = os.environ.get("ZETA_TEST_AUDIT_LEDGER")
-    if not live_home_value or not ledger_value:
+    if not ledger_value:
         return
 
     if event == "open":
@@ -40,13 +39,18 @@ def _write_event(event: str, args: tuple[object, ...]) -> None:
     else:
         return
 
-    live_home = Path(live_home_value).expanduser().resolve()
+    homes = tuple(
+        Path(value)
+        for name in ("ZETA_TEST_LIVE_HOME", "ZETA_TEST_WATCHED_HOME")
+        if (value := os.environ.get(name))
+    )
     for candidate in candidates:
         if not isinstance(candidate, (str, bytes)):
             continue
         try:
             path = Path(candidate).expanduser().resolve()
-            path.relative_to(live_home)
+            if not any(path.is_relative_to(home) for home in homes):
+                continue
         except (OSError, RuntimeError, ValueError):
             continue
         try:
