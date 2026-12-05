@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from enum import Enum, auto
 from pathlib import Path
 from typing import Any, Literal
 
@@ -522,7 +523,6 @@ def _compact_notification_text(value: str, limit: int) -> str:
 # Every stream event is owned by scrollback, another TUI component, or is hidden
 # by design. Keep this exhaustive when adding a StreamEventType member.
 BACKGROUND_EVENTS_RENDERED_IMMEDIATELY = frozenset({
-    StreamEventType.AGENT_NOTIFICATION,
     StreamEventType.CONFIG_CHANGED,
     StreamEventType.CHILD_MESSAGE_DELIVERED,
 })
@@ -556,11 +556,15 @@ STREAM_EVENTS_HANDLED_ELSEWHERE = frozenset({
 STREAM_EVENTS_HIDDEN = frozenset()
 
 
-def render_agent_notification(
+class NotificationDisposition(Enum):
+    SUPPRESSED = auto()
+
+
+def project_agent_notification(
     event: StreamEvent,
     identity_index: AgentIdentityIndex | None = None,
-) -> RenderableType | None:
-    """Render standalone TUI notices, including only waking subagent notifications."""
+) -> RenderableType | NotificationDisposition | None:
+    """Project a card, a cardless settlement, or an already handled/unrenderable notice."""
     if event.data.get("tui_presented") is True:
         return None
     kind = event.data.get("kind", "agent_completion")
@@ -600,11 +604,11 @@ def render_agent_notification(
         return Text(message, style=style, overflow="ellipsis", no_wrap=True)
     if kind != "agent_completion" or event.data.get("background_owner") != "background_macro":
         if kind in ("child_suspended", "child_recovered", "child_question_withdrawn"):
-            return None
+            return NotificationDisposition.SUPPRESSED
         if event.data.get("display_only") is True and kind in (
             "agent_completion", "child_question", "child_idle", "child_hold"
         ):
-            return None
+            return NotificationDisposition.SUPPRESSED
         return render_agent_notification_message(event, identity_index) or _unavailable_notification()
 
     description = event.data.get("description")
@@ -649,6 +653,14 @@ def render_agent_notification(
         overflow="ellipsis",
         no_wrap=True,
     )
+
+
+def render_agent_notification(
+    event: StreamEvent,
+    identity_index: AgentIdentityIndex | None = None,
+) -> RenderableType | None:
+    projected = project_agent_notification(event, identity_index)
+    return None if projected is NotificationDisposition.SUPPRESSED else projected
 
 
 def render_event(

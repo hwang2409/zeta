@@ -338,7 +338,7 @@ async def test_child_without_max_turns_matches_origin_main_snapshot(
             "tool_calls": 0,
             "turns_used": 6,
         },
-        # receipt header leads with type, description and state; stats follow muted.
-        "tui_sha256": "305c931f18622c3226cd0bdef5867e3ce3b1b77851c829833bbd273a9524491d",
+        # root scrollback omits the display-only nested completion mirror.
+        "tui_sha256": "86fe2cfc234e7b3c6fb81e89dfc87e9d7a9bea133db5b9d6d0bb748329a4cf1f",
     }
     assert snapshot == expected

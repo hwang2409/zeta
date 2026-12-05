@@ -22,7 +22,7 @@ from ..cards.agent_message import AgentIdentityIndex
 from ..cards.agent_sync import refresh_agent_cards
 from ..cards.base import compact_tool_card
 from ..layout import CONTENT_MARGIN
-from ..render import render_event
+from ..render import NotificationDisposition, project_agent_notification, render_event
 from .transcript import (
     ToolLifecycleKey,
     TranscriptWidget,
@@ -369,6 +369,12 @@ class TranscriptPresenter:
             unsubscribe()
 
         return stop
+
+    def project_agent_notification(
+        self, event: StreamEvent
+    ) -> RenderableType | NotificationDisposition | None:
+        self._agent_identities.observe(event)
+        return project_agent_notification(event, self._agent_identities)
 
     def render_event(self, event: StreamEvent) -> RenderableType | None:
         self._agent_identities.observe(event)

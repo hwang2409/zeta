@@ -738,13 +738,9 @@ async def test_live_notification_presentation_survives_tui_resume(
     rendered = render_event(event)
     assert rendered is not None
 
-    await app._print_special_event(
-        event,
-        rendered,
-        suppress_errors=False,
-        user_text="",
-        retry_message=Message(MessageRole.USER, [TextContent("")]),
-    )
+    visible, marker = app._present_agent_notification(event, blank_before=True)
+    assert visible and marker is not None
+    await await_or_fail(app._await_notification_presentation(marker), what="present notification")
 
     assert store.agent_notifications()
     assert store.is_agent_notification_presented_to_tui(notification.id)
@@ -811,15 +807,9 @@ async def test_canceled_live_notification_marks_presentation_before_resume(
 
     monkeypatch.setattr(app, "_print_unit", record_print)
     await store._async_write_lock.acquire()
-    presentation = asyncio.create_task(
-        app._print_special_event(
-            event,
-            rendered,
-            suppress_errors=False,
-            user_text="",
-            retry_message=Message(MessageRole.USER, [TextContent("")]),
-        )
-    )
+    visible, marker = app._present_agent_notification(event, blank_before=True)
+    assert visible and marker is not None
+    presentation = asyncio.create_task(app._await_notification_presentation(marker))
     try:
         await await_or_fail(
             rendered_output.wait(), what="notification render output"

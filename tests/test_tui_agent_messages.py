@@ -9,6 +9,7 @@ from rich.console import Console
 from rich.text import Text
 
 from tests.support.fake_backend import FakeBackend
+from zeta.core.checkpoints import ConversationEntry
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
     Message,
@@ -21,6 +22,7 @@ from zeta.protocol.types import (
     ToolUseContent,
 )
 from zeta.runtime.loop import AgentLoop
+from zeta.server.handlers.history_projection import _history_entry_rows
 from zeta.skills import SkillCatalog
 from zeta.tui import theme
 from zeta.tui.render import render_event
@@ -293,9 +295,11 @@ def test_agent_notifications_show_identity_verdict_and_summary(width: int) -> No
         {"kind": "child_question_withdrawn", "question_id": QUESTION_ID},
         {"kind": "child_idle", "display_only": True},
         {"kind": "agent_completion", "display_only": True},
+        {"kind": "child_question", "display_only": True, "question_id": QUESTION_ID},
+        {"kind": "child_hold", "display_only": True, "reason": "rate_limit", "until": "noon"},
         {"display_only": True},  # legacy completion with no kind
     ],
-    ids=["suspended", "legacy-suspended", "recovered", "withdrawn", "idle", "completion", "legacy-completion"],
+    ids=["suspended", "legacy-suspended", "recovered", "withdrawn", "idle", "completion", "question", "hold", "legacy-completion"],
 )
 def test_non_waking_child_notification_leaves_no_scrollback_unit(
     payload: dict[str, object],
@@ -309,6 +313,11 @@ def test_non_waking_child_notification_leaves_no_scrollback_unit(
 
     actual = _render_sequence([before, notice, after], 100)
     assert actual == _render_sequence([before, after], 100), "non-waking notice added to scrollback"
+    entry = ConversationEntry(1, "receipt", None, "main", "notification", notice.data)
+    row, = _history_entry_rows(entry, {}, fidelity=True)
+    assert row["id"] == entry.id
+    assert row["notification"] == notice.data
+    assert row["content"] == [{"type": "text", "text": "non-waking receipt"}]
 
 
 @pytest.mark.parametrize(
@@ -815,8 +824,6 @@ def test_recursive_agent_card_renders_nested_send_and_question_readably(
 def test_replayed_question_uses_description_from_stored_payload(
     tmp_path: Path, width: int
 ) -> None:
-    from zeta.core.store import ConversationStore
-
     store = ConversationStore(tmp_path, session_id="stored-question")
     store._append_row(
         "notification",
