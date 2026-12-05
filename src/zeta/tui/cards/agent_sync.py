@@ -720,9 +720,9 @@ async def refresh_agent_cards(cards: Iterable[Any]) -> list[bool]:
 
     card_list = list(cards)
     eligible = [
-        card
+        (card, source)
         for card in card_list
-        if card.refresh_eligible and card.transcript_source is not None
+        if card.refresh_eligible and (source := card.transcript_source) is not None
     ]
     if not eligible:
         return [False] * len(card_list)
@@ -730,15 +730,15 @@ async def refresh_agent_cards(cards: Iterable[Any]) -> list[bool]:
 
     snapshots = await asyncio.to_thread(
         refresh_agent_transcripts,
-        [(card.transcript_source, True) for card in eligible],
+        [(source, True) for _, source in eligible],
     )
     changes: dict[int, bool] = {}
-    for card, snapshot in zip(eligible, snapshots):
+    for (card, source), snapshot in zip(eligible, snapshots):
+        if card.transcript_source is not source or not card.refresh_eligible:
+            continue
         try:
             changes[id(card)] = card.apply_transcript_snapshot(snapshot)
         except Exception as error:  # noqa: BLE001 - keep later cards refreshing
-            source = card.transcript_source
-            if source is not None:
-                await asyncio.to_thread(source._failed_snapshot, error)
+            await asyncio.to_thread(source._failed_snapshot, error)
             changes[id(card)] = False
     return [changes.get(id(card), False) for card in card_list]
