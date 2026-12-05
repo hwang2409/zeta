@@ -85,7 +85,8 @@ _O, _S, _N, _F = Resolve.OWNED, Resolve.SELECTED, Resolve.NONE, Resolve.OWNED_FI
 _V = Resolve.OBSERVER_VIEW
 _M = MethodDescriptor
 INTERACTION_METHODS = frozenset({
-    _M.SEND, _M.SEND_IMAGES, _M.STEER, _M.CLEAR_STEERING, _M.ABORT, _M.APPROVE, _M.DENY, _M.SET_SETTINGS,
+    _M.SEND, _M.SEND_IMAGES, _M.STEER, _M.CLEAR_STEERING, _M.ABORT, _M.APPROVE, _M.DENY,
+    _M.SET_SETTINGS, _M.SESSION_SETTINGS, _M.STATUS,
 })
 RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     _M.LIST_SESSIONS: _N,
@@ -309,6 +310,8 @@ async def status(client, request_id, params, controller):
         if runtime.opened is None:
             snapshot.pop("project_context_health", None)
     else:
+        if controller.interaction_is_current is not None or "session_id" in params:
+            validation.active(runtime, params)
         snapshot = await lifecycle.status(
             client,
             include_connection_setup_counts=(

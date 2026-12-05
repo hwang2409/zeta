@@ -13,10 +13,10 @@ from typing import Any, Literal
 
 from ..agent.child_stream import subscribe_child_stream
 from ..core.agent_progress import register_child_run_sink
+from ..core.child_runs import child_run_path
 from ..core.session_files import descend_directory
 from ..core.store import ConversationStore, ObserverSnapshotChanged, TranscriptLoadError
 from ..core.store._child_runs import (
-    child_run_segments,
     parse_child_run_id,
     run_row_identity,
     verify_child_run_directory,
@@ -1279,8 +1279,7 @@ class ConnectionRegistry(ReplayOutput):
     def _child_reader_for_locked(
         self, root_store: ConversationStore, run_id: str, *, allow_stale: bool = False
     ) -> ConversationStore:
-        parse_child_run_id(root_store.session_id, run_id)
-        segments = child_run_segments(root_store.session_id, run_id)
+        path = child_run_path(root_store.session_dir, run_id)
         key = (root_store.session_id, run_id)
         if self._child_reader is not None and self._child_reader[0] == key:
             reader = self._child_reader[1]
@@ -1290,11 +1289,7 @@ class ConnectionRegistry(ReplayOutput):
         self._clear_child_reader_locked()
         with ExitStack() as cleanup:
             directory_fd = root_store.directory_fd
-            components = tuple(
-                component
-                for segment in segments
-                for component in ("agents", str(segment))
-            )
+            components = path.relative_to(root_store.session_dir).parts
             directory_fd = cleanup.enter_context(
                 descend_directory(directory_fd, components)
             )
@@ -1305,13 +1300,10 @@ class ConnectionRegistry(ReplayOutput):
                     ErrorDescriptor.CHILD_RUN_NOT_FOUND,
                     "child run was not found",
                 ) from exc
-        parent = root_store.session_dir
-        for segment in segments[:-1]:
-            parent = parent / "agents" / str(segment)
         try:
             reader = ConversationStore(
-                parent / "agents",
-                session_id=str(segments[-1]),
+                path.parent,
+                session_id=path.name,
                 _read_only=True,
                 _observer_snapshot=True,
                 _must_exist=True,
