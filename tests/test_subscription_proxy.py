@@ -131,7 +131,8 @@ async def test_envelope_and_descriptor(fake_home, monkeypatch):
         assert (await exchange(descriptor, oversized))[0] == 413
         alternate = wire(descriptor, {**BASIC, "stream": True}, changes=[(b"Authorization", None)],
                          extra=[b"x-api-key: " + descriptor["bearer"].encode()])
-        assert (await exchange(descriptor, alternate))[2]["error"]["message"] == "Streaming is not supported."
+        status, _, data = await exchange(descriptor, alternate)
+        assert (status, data["error"]["type"]) == (404, "not_found_error")
     assert not path.exists()
     assert [operation for operation, _ in filesystem_threads] == ["publish", "remove"]
     assert all(thread != loop_thread for _, thread in filesystem_threads)
@@ -215,7 +216,7 @@ async def test_auth_failure_rate_is_shared_before_body(fake_home, monkeypatch):
         status, headers, _ = await exchange(descriptor, wire(descriptor))
         assert (status, headers["retry-after"]) == (429, "1")
         now += request.AUTH_WINDOW
-        assert (await exchange(descriptor, wire(descriptor, {**BASIC, "stream": True})))[0] == 400
+        assert (await exchange(descriptor, wire(descriptor, {**BASIC, "stream": "yes"})))[0] == 400
 
 
 @pytest.mark.asyncio
@@ -288,8 +289,8 @@ async def test_closed_input_before_route_factory_or_credentials(fake_home, monke
         for item in bad:
             status, _, data = await exchange(descriptor, wire(descriptor, item))
             assert (status, data["error"]["type"]) == (400, "invalid_request_error")
-        status, _, data = await exchange(descriptor, wire(descriptor, {**BASIC, "stream": True, "model": "not-a-route"}))
-        assert (status, data["error"]["message"]) == (400, "Streaming is not supported.")
+        status, _, data = await exchange(descriptor, wire(descriptor, {**BASIC, "stream": "yes"}))
+        assert (status, data["error"]["message"]) == (400, "Invalid Messages request.")
 
 
 def sse(content, reason, *, usage=USAGE, sequence=None, truncated=False):
@@ -308,6 +309,127 @@ def sse(content, reason, *, usage=USAGE, sequence=None, truncated=False):
                     "usage": {key: value for key, value in usage.items() if key == "output_tokens"}},
                    {"type": "message_stop"}])
     return "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "tool", "disconnect", "early-error", "late-error"])
+async def test_native_messages_stream(fake_home, monkeypatch, outcome):
+    named_account_credentials(fake_home, "anthropic", "one").save(OAuthTokens("fake", "fake", 4_000_000_000))
+    release = asyncio.Event()
+    waiting = asyncio.Event()
+    cancelled = asyncio.Event()
+    closed = asyncio.Event()
+    attempts = []
+    raw = sse([{"type": "text", "text": "hello"}], "end_turn", usage={**USAGE, "unknown": {"canary": 7}})
+    if outcome == "tool":
+        raw = sse([{"type": "text", "text": "hello"}, {**TOOL, "input": {}}], "tool_use")
+        stop = 'event: content_block_stop\ndata: {"type": "content_block_stop", "index": 1}'
+        raw = raw.replace(stop, 'event: content_block_delta\ndata: ' + json.dumps({
+            "type": "content_block_delta", "index": 1,
+            "delta": {"type": "input_json_delta", "partial_json": json.dumps(TOOL["input"])},
+        }) + "\n\n" + stop)
+    frames = raw.encode().split(b"\n\n")
+    error = b'event: error\ndata: {"type":"error","error":{"type":"api_error","message":"private-canary"}}\n\n'
+
+    class Upstream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            if outcome == "early-error":
+                yield error
+                return
+            yield b"\n\n".join(frames[:3]) + b"\n\n"
+            waiting.set()
+            try:
+                await asyncio.wait_for(release.wait(), 30)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            yield error if outcome == "late-error" else b"\n\n".join(frames[3:]) + b"\n"
+
+        async def aclose(self):
+            closed.set()
+
+    def upstream(req):
+        attempts.append(req.url.path)
+        assert json.loads(req.content)["stream"] is True
+        return httpx.Response(200, stream=Upstream())
+
+    async def event(reader):
+        name, data, empty, tail = (await reader.readuntil(b"\n\n")).split(b"\n")
+        payload = json.loads(data.removeprefix(b"data: "))
+        assert (name, empty, tail) == (b"event: " + payload["type"].encode(), b"", b"")
+        return payload
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+            class Backend(AnthropicBackend):
+                def __init__(self, **kwargs):
+                    super().__init__(**kwargs, client=client, base_url="http://127.0.0.1/fake-messages")
+
+            monkeypatch.setattr(provider_factory, "AnthropicBackend", Backend)
+            owner = runtime.ProxyRuntime(fake_home)
+            async with owner as path:
+                descriptor = json.loads(path.read_text())
+                async with connection(descriptor, timeout=20) as (reader, writer):
+                    body = {**BASIC, "stream": True}
+                    if outcome == "tool":
+                        body["tools"] = [{"name": TOOL["name"], "input_schema": {"type": "object"}}]
+                    writer.write(wire(descriptor, body))
+                    if outcome == "early-error":
+                        status, headers, data = await reply(reader)
+                        assert (status, headers["content-type"]) == (502, "application/json")
+                        assert data.pop("request_id").startswith("req_")
+                        assert data == {"type": "error", "error": {
+                            "type": "api_error", "message": "Provider completion failed.",
+                        }}
+                    else:
+                        headers = await reader.readuntil(b"\r\n\r\n")
+                        assert headers.startswith(b"HTTP/1.1 200 OK\r\n"), "valid stream:true must return HTTP 200"
+                        assert b"\r\ncontent-type: text/event-stream\r\n" in headers.lower()
+                        start = await event(reader)
+                        assert start["message"]["id"].startswith("msg_")
+                        assert {**start, "message": {**start["message"], "id": "synthetic"}} == {
+                            "type": "message_start", "message": {
+                                "id": "synthetic", "type": "message", "role": "assistant", "model": MODEL,
+                                "content": [], "stop_reason": None, "stop_sequence": None,
+                                "usage": {**USAGE, "output_tokens": 0},
+                            },
+                        }
+                        assert await event(reader) == {"type": "content_block_start", "index": 0,
+                                                       "content_block": {"type": "text", "text": ""}}
+                        assert await event(reader) == {"type": "content_block_delta", "index": 0,
+                                                       "delta": {"type": "text_delta", "text": "hello"}}
+                        await await_or_fail(waiting.wait(), what="upstream phase gate")
+                        if outcome == "disconnect":
+                            (handler,) = owner._connections
+                            writer.close()
+                            await await_or_fail(cancelled.wait(), what="upstream producer cancellation")
+                        else:
+                            release.set()
+                            if outcome == "late-error":
+                                assert await event(reader) == {"type": "error", "error": {
+                                    "type": "api_error", "message": "Provider completion failed.",
+                                }}
+                            else:
+                                assert await event(reader) == {"type": "content_block_stop", "index": 0}
+                                if outcome == "tool":
+                                    assert await event(reader) == {"type": "content_block_start", "index": 1,
+                                        "content_block": {**TOOL, "input": {}}}
+                                    assert await event(reader) == {"type": "content_block_delta", "index": 1,
+                                        "delta": {"type": "input_json_delta", "partial_json": json.dumps(TOOL["input"])}}
+                                    assert await event(reader) == {"type": "content_block_stop", "index": 1}
+                                assert await event(reader) == {"type": "message_delta", "usage": USAGE, "delta": {
+                                    "stop_reason": "tool_use" if outcome == "tool" else "end_turn", "stop_sequence": None,
+                                }}
+                                assert await event(reader) == {"type": "message_stop"}
+                            assert await reader.read() == b""
+                await await_or_fail(closed.wait(), what="upstream response close")
+                if outcome == "disconnect":
+                    await await_or_fail(handler, what="disconnected client handler")
+                    assert not owner._admitted and not owner._connections
+            assert not path.exists() and not owner._admitted and not owner._connections
+            assert attempts == ["/fake-messages"]
+    finally:
+        release.set()
 
 
 @pytest.mark.asyncio

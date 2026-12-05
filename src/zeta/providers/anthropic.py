@@ -690,6 +690,7 @@ class AnthropicBackend(CompletionBackend):
                     diagnostics_path=self.diagnostics_path,
                     model=self.model,
                     stream_started_at=stream_started_at,
+                    messages_events=self._registered_account_only,
                 ):
                     completed = is_completion_sentinel(event)
                     if self._registered_account_only and event.type is StreamEventType.MESSAGE_END:
@@ -742,12 +743,20 @@ class AnthropicBackend(CompletionBackend):
         )
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MessagesEvent(StreamEvent):
+    """Decoded wire facts for the standalone Messages proxy, not session events."""
+
+    frame: dict[str, Any]
+
+
 async def _decode_response(
     response: httpx.Response,
     *,
     diagnostics_path: Path | None = None,
     model: str | None = None,
     stream_started_at: float | None = None,
+    messages_events: bool = False,
 ) -> AsyncIterator[StreamEvent]:
     decoder = SSEEventAccumulator("Anthropic", AnthropicStreamError)
     blocks: dict[int, _BlockState] = {}
@@ -823,7 +832,8 @@ async def _decode_response(
         if type(event_type) is str:
             message_state = _advance_message_state(message_state, event_type)
         translated = _translate_event(
-            event, payload, blocks, active_blocks, stopped_blocks, usage
+            event, payload, blocks, active_blocks, stopped_blocks, usage,
+            messages_events=messages_events,
         )
         if (
             translated is not None
@@ -943,6 +953,8 @@ def _translate_event(
     active_blocks: set[int],
     stopped_blocks: set[int],
     usage: dict[str, Any],
+    *,
+    messages_events: bool = False,
 ) -> StreamEvent | None:
     event_type = payload.get("type", event)
     if type(event_type) is not str:
@@ -971,6 +983,8 @@ def _translate_event(
                 usage.update(initial_usage)
             else:
                 raise AnthropicStreamError("Anthropic message usage is invalid")
+            if messages_events:
+                return MessagesEvent(StreamEventType.MESSAGE_START, frame={"usage": normalize_usage(usage)})
             return StreamEvent(
                 StreamEventType.MESSAGE_START,
                 data={key: message[key] for key in ("id", "model", "role") if key in message},
@@ -1016,6 +1030,16 @@ def _translate_event(
         else:
             raise AnthropicStreamError("unsupported Anthropic content block type")
         active_blocks.add(index)
+        if messages_events:
+            block_state = blocks[index]
+            public_block: dict[str, Any] = {"type": block_state.kind}
+            if kind == "text":
+                public_block["text"] = ""
+            elif kind == "tool_use":
+                public_block.update(id=block_state.call_id, name=block_state.name, input=block_state.initial_input or {})
+            return MessagesEvent(StreamEventType.MESSAGE_UPDATE, frame={
+                "type": "content_block_start", "index": index, "content_block": public_block,
+            })
         if kind == "redacted_thinking":
             return StreamEvent(
                 StreamEventType.MESSAGE_UPDATE,
@@ -1047,6 +1071,10 @@ def _translate_event(
                 raise AnthropicStreamError("Anthropic text delta has the wrong block type")
             text = _required_string(delta, "text")
             block.text += text
+            if messages_events:
+                return MessagesEvent(StreamEventType.MESSAGE_UPDATE, delta=text, frame={
+                    "type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": text},
+                })
             return StreamEvent(StreamEventType.MESSAGE_UPDATE, delta=text)
         if kind == "thinking_delta":
             if block.kind != "thinking":
@@ -1077,6 +1105,16 @@ def _translate_event(
             partial = _required_string(delta, "partial_json")
             block.input_json += partial
             call = ToolCall(block.call_id, block.name, {})
+            if messages_events:
+                return MessagesEvent(
+                    StreamEventType.MESSAGE_UPDATE,
+                    tool_call=call,
+                    data={"tool_call_delta": partial, "index": index},
+                    frame={
+                        "type": "content_block_delta", "index": index,
+                        "delta": {"type": "input_json_delta", "partial_json": partial},
+                    },
+                )
             return StreamEvent(
                 StreamEventType.MESSAGE_UPDATE,
                 tool_call=call,
@@ -1096,6 +1134,12 @@ def _translate_event(
         active_blocks.remove(index)
         stopped_blocks.add(index)
         block = blocks[index]
+        if messages_events:
+            return MessagesEvent(
+                StreamEventType.MESSAGE_UPDATE,
+                data={"tool_call_completed": True, "index": index} if block.kind == "tool_use" else {},
+                frame={"type": "content_block_stop", "index": index},
+            )
         if block.kind == "tool_use":
             return StreamEvent(
                 StreamEventType.MESSAGE_UPDATE,
