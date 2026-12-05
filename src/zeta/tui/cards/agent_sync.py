@@ -43,6 +43,29 @@ _REFRESH_UNAVAILABLE = "child transcript unavailable: refresh failed"
 _LOGGER = logging.getLogger(__name__)
 
 
+def _registered_child_path(path: Path, marker: dict[str, Any]) -> Path | None:
+    if "child_instance_id" in marker:
+        try:
+            child_path = child_run_path(path, marker["child_instance_id"])
+        except ValueError:
+            return None
+        return child_path if child_path.parent.parent == path else None
+
+    recorded = marker.get("child_session_path")
+    if not isinstance(recorded, str):
+        return None
+    recorded_path = Path(recorded)
+    segment = recorded_path.name
+    if (
+        not recorded_path.is_absolute() or ".." in recorded_path.parts
+        or not recorded.endswith(f"/agents/{segment}")
+        or not segment.isascii() or not segment.isdecimal() or segment.startswith("0")
+    ):
+        return None
+    # Without a run ID, the registration supplies only the direct child index.
+    return path / "agents" / segment
+
+
 def registered_child_markers(path: Path) -> dict[Path, dict[str, Any]]:
     try:
         state = json.loads((path / "session_state.json").read_bytes())
@@ -57,26 +80,8 @@ def registered_child_markers(path: Path) -> dict[Path, dict[str, Any]]:
     for marker in children.values():
         if not isinstance(marker, dict):
             continue
-        if "child_instance_id" in marker:
-            try:
-                child_path = child_run_path(path, marker["child_instance_id"])
-            except ValueError:
-                continue
-        else:
-            recorded = marker.get("child_session_path")
-            if not isinstance(recorded, str):
-                continue
-            recorded_path = Path(recorded)
-            segment = recorded_path.name
-            if (
-                not recorded_path.is_absolute() or ".." in recorded_path.parts
-                or not recorded.endswith(f"/agents/{segment}")
-                or not segment.isascii() or not segment.isdecimal() or segment.startswith("0")
-            ):
-                continue
-            # Without a run ID, the registration supplies only the direct child index.
-            child_path = path / "agents" / segment
-        if child_path.parent.parent == path:
+        child_path = _registered_child_path(path, marker)
+        if child_path is not None:
             markers[child_path] = marker
     return markers
 
