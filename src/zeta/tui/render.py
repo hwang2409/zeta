@@ -560,7 +560,7 @@ def render_agent_notification(
     event: StreamEvent,
     identity_index: AgentIdentityIndex | None = None,
 ) -> RenderableType | None:
-    """Render durable notifications unless a tool card or prior TUI owns them."""
+    """Render standalone TUI notices, including only waking subagent notifications."""
     if event.data.get("tui_presented") is True:
         return None
     kind = event.data.get("kind", "agent_completion")
@@ -599,6 +599,12 @@ def render_agent_notification(
             message += f" · {note}"
         return Text(message, style=style, overflow="ellipsis", no_wrap=True)
     if kind != "agent_completion" or event.data.get("background_owner") != "background_macro":
+        if kind in ("child_suspended", "child_recovered", "child_question_withdrawn"):
+            return None
+        if event.data.get("display_only") is True and kind in (
+            "agent_completion", "child_question", "child_idle", "child_hold"
+        ):
+            return None
         return render_agent_notification_message(event, identity_index) or _unavailable_notification()
 
     description = event.data.get("description")
