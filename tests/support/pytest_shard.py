@@ -47,4 +47,5 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     for item in items:
         (selected if assignments[item.nodeid] == shard else deselected).append(item)
     config.hook.pytest_deselected(items=deselected)
-    items[:] = sorted(selected, key=lambda item: item.nodeid)
+    # Keep testpaths order: tests/ sets up isolation before in-package tests run.
+    items[:] = selected

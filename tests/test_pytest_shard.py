@@ -6,31 +6,37 @@ from tests.support import pytest_shard
 
 
 def test_shards_partition_the_full_pytest_collection(pytester):
-    pytester.makepyfile(
-        """
-        import pytest
-
-        @pytest.mark.parametrize('case', range(8))
-        def test_case(case):
-            pass
-    """
-    )
+    for folder in ("tests", "src"):
+        (pytester.path / folder).mkdir()
+        (pytester.path / folder / "test_case.py").write_text(
+            "import pytest\n\n"
+            "@pytest.mark.parametrize('case', range(8))\n"
+            "def test_case(case):\n"
+            "    pass\n"
+        )
 
     def collected(*args):
         result = pytester.runpytest_inprocess(
-            "--collect-only", "-q", *args, plugins=[pytest_shard]
+            "--collect-only",
+            "-q",
+            "--import-mode=importlib",
+            *args,
+            "tests",
+            "src",
+            plugins=[pytest_shard],
         )
         assert result.ret == 0
-        return Counter(line for line in result.outlines if "::test_case[" in line)
+        return [line for line in result.outlines if "::test_case[" in line]
 
     full = collected()
-    assert len(full) == 8
+    assert len(full) == 16
     combined = Counter()
     for shard in range(1, 5):
         selected = collected(f"--ci-shard={shard}")
-        assert sum(selected.values()) == 2
+        assert selected == [nodeid for nodeid in full if nodeid in selected]
+        assert len(selected) == 4
         combined.update(selected)
-    assert combined == full
+    assert combined == Counter(full)
 
 
 def test_measured_weights_balance_and_unknown_tests_are_deterministic():
