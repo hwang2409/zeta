@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 import sys
 from contextlib import suppress
@@ -33,14 +34,17 @@ async def test_stop_reaps_a_child_after_natural_exit(monkeypatch: pytest.MonkeyP
                 await asyncio.to_thread(os.waitpid, process.pid, os.WNOHANG)
 
 
+@pytest.mark.parametrize("operation", ["wait", "stop"])
 @pytest.mark.asyncio
-async def test_stop_reports_observation_failure_and_reaps(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_process_reports_observation_failure_and_reaps(
+    monkeypatch: pytest.MonkeyPatch, operation: str,
+) -> None:
     fail_observer = Event()
 
     def fail_observation(pid: int) -> None:
         if not fail_observer.wait(10):
             raise TimeoutError("observer failure gate did not open")
-        raise OSError("exit observer failed")
+        raise OSError(errno.EMFILE, "exit observer failed")
 
     # test-contract: seam fail the observer after the launcher has started the command.
     monkeypatch.setattr(shell, "observe_child_exit", fail_observation)
@@ -48,8 +52,16 @@ async def test_stop_reports_observation_failure_and_reaps(monkeypatch: pytest.Mo
         process = await create_tool_subprocess_shell("exec sleep 30")
     finally:
         fail_observer.set()
-    with pytest.raises(OSError, match="exit observer failed"):
-        await await_or_fail(process.stop(0), what="stop after exit observer failure")
+    try:
+        with pytest.raises(OSError, match="exit observer failed") as caught:
+            if operation == "wait":
+                await await_or_fail(process.wait(), what="wait after exit observer failure")
+            else:
+                await await_or_fail(process.stop(0), what="stop after exit observer failure")
+        assert caught.value.errno == errno.EMFILE
+    finally:
+        with suppress(OSError):
+            await await_or_fail(process.stop(0), what="cleanup after exit observer failure")
     assert process.returncode is not None
     with pytest.raises(ChildProcessError):
         await asyncio.to_thread(os.waitpid, process.pid, os.WNOHANG)

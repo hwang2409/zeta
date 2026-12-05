@@ -134,10 +134,12 @@ async def _kill_and_reap(
     process_tasks: Sequence[asyncio.Task[object]],
 ) -> None:
     cancellation = DeferredCancellation()
-    await cancellation.finish(process.stop(0.1))
-    for task in process_tasks:
-        if not task.done():
-            task.cancel()
-    await cancellation.finish(asyncio.gather(*process_tasks, return_exceptions=True))
+    try:
+        await cancellation.finish(process.stop(0.1))
+    finally:
+        for task in process_tasks:
+            if not task.done():
+                task.cancel()
+        await cancellation.finish(asyncio.gather(*process_tasks, return_exceptions=True))
     if cancellation.cancelled:
         raise asyncio.CancelledError

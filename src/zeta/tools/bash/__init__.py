@@ -418,6 +418,7 @@ async def _bash(
             done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
             aborted = abort_wait in done and abort_signal.is_set()
             if not aborted and all(task.done() for task in process_tasks):
+                process_wait.result()
                 break
             if aborted or timeout_wait in done:
                 timed_out = not aborted

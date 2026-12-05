@@ -139,6 +139,9 @@ class _SpawnedProcess:
             self._force.cancel()
             self._force = None
         self.returncode = os.waitstatus_to_exitcode(status) if status is not None else 255
+        if error is not None:
+            # Close even inherited pipes, after asyncio finishes connecting them.
+            self._transport._call(self._transport.close)
         self._transport._process_exited(self.returncode)
         if not self._exited.done():
             if error is None:
@@ -193,6 +196,10 @@ class _SpawnedProcess:
 
 
 class ToolProcess(asyncio.subprocess.Process):
+    async def wait(self) -> int:
+        await asyncio.shield(self._transport.owner._exited)
+        return await super().wait()
+
     async def stop(self, grace: float) -> None:
         """Signal this owned group and wait for its leader to be reaped."""
         await asyncio.shield(self._transport.owner.begin_stop(grace))

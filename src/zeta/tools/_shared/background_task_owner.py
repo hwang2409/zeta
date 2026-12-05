@@ -112,15 +112,22 @@ class _BackgroundTaskOwner:
         reader = asyncio.create_task(read_output())
         archive_error: BaseException | None = None
 
+        def record_process_error(error: OSError) -> None:
+            _set_terminal_note(self.record, f"background process wait failed: {error}", _NOTE_PRIORITY_CAUSE)
+
         async def finish() -> None:
             nonlocal archive_error
             if cancelled:
-                await process.stop(0)
+                try:
+                    await process.stop(0)
+                except OSError as error:
+                    if process.returncode is None:
+                        raise
+                    record_process_error(error)
             if not reader.done():
                 reader.cancel()
             # test-contract: durability every exit joins the output reader and process
             await asyncio.gather(reader, return_exceptions=True)
-            await process.wait()
             await self.registry._close_stdin(self.record)
             if writer is not None:
                 await writer.close()
@@ -166,6 +173,10 @@ class _BackgroundTaskOwner:
                 await asyncio.gather(drain_finished, return_exceptions=True)
         except asyncio.CancelledError:
             cancelled = True
+        except OSError as error:
+            if process.returncode is None:
+                raise
+            record_process_error(error)
         finally:
             cleanup = asyncio.create_task(finish())
             while True:
