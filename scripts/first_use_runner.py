@@ -238,7 +238,7 @@ class _Evidence:
         _write(self.path / name, data[:CAPTURE])
         _sync_dir(self.path)
 
-    def freeze(self, result: dict[str, Any], interrupted: Callable[[], bool]) -> None:
+    def freeze(self, result: dict[str, Any]) -> None:
         data = _json(result)
         if len(data) > CAPTURE:
             result.update(verdict="FAIL", terminal_reason="evidence_truncated", truncated=True,
@@ -249,12 +249,8 @@ class _Evidence:
         pending, final = self.path / ".result.pending", self.path / "result.json"
         try:
             _write(pending, data)
-            if interrupted():
-                raise RunnerError("interrupted before result freeze")
             os.replace(pending, final)
             _sync_dir(self.path)
-            if interrupted():
-                raise RunnerError("interrupted during result freeze")
         except BaseException:
             pending.unlink(missing_ok=True)
             final.unlink(missing_ok=True)
@@ -505,7 +501,6 @@ class _Runtime:
         self.provider = _Provider(scenario.provider)
         self.owned: list[_Owned] = []
         self.product: _Owned | None = None
-        self.claimed = False
         self.master: int | None = None
         self.shutdown_requested = False
         self.tmux: list[str] = []
@@ -562,7 +557,7 @@ class _Runtime:
         return subprocess.check_output([*self.tmux, *args], cwd=self.cwd, env=self.env,
                                        timeout=2, stderr=subprocess.DEVNULL).decode()
 
-    async def launch(self, surface: Surface, sandbox: list[str]) -> str:
+    async def launch(self, surface: Surface, sandbox: list[str], claim: Callable[[_Owned, bytes], None]) -> None:
         if self.product is not None:
             raise RunnerError("one product launch only")
         args = ["--provider", "ollama", "--model", MODEL, "--yolo", "--tools", "agent,agent_cancel,read"]
@@ -616,12 +611,8 @@ class _Runtime:
                     if self.product.exited():
                         raise RunnerError("product exited before claim")
                     self.product.verify()
-                    _write(self.evidence.path / "claim.json", _json(self.product.describe()))
-                    self.claimed = True
-                    _sync_dir(self.evidence.path)
-                    imported = _import_path(self.root, value.decode().rstrip("\n"))
-                    self.evidence.row("passed", imported=imported, owned=self.identities())
-                    return imported
+                    claim(self.product, value)
+                    return
         finally:
             os.close(read_fd)
             if write_fd != -1:
@@ -1060,18 +1051,100 @@ async def _diagnose(runtime: _Runtime, surface: Surface) -> None:
 class _Attempt:
     scenario: Scenario
     surface: Surface
-    evidence: _Evidence
+    evidence: _Evidence = field(init=False)
+    claimed: bool = False
     runtime: _Runtime | None = None
     context: RunContext | None = None
     sandbox: list[str] = field(default_factory=list)
     imported: str | None = None
     interrupted: tuple[Stage, int] | None = None
-    deferred: bool = False
+    deferred: bool = True
     reason: str = "normal_exit"
     error: dict[str, Any] | None = None
     failures: list[str] = field(default_factory=list)
     before: list[dict[str, Any]] = field(default_factory=list)
     tails: dict[str, str] = field(default_factory=dict)
+
+    async def execute(self, evidence_dir: Path) -> RunResult:
+        task = asyncio.current_task()
+        loop = asyncio.get_running_loop()
+        handlers = {}
+
+        def cancel() -> None:
+            if not self.deferred:
+                task.cancel(signal.Signals(self.interrupted[1]).name)
+
+        def receive(signum, _frame) -> None:
+            if self.interrupted is None:
+                evidence = getattr(self, "evidence", None)
+                self.interrupted = (evidence.stage if evidence else Stage.PREFLIGHT, signum)
+                if not self.deferred:
+                    loop.call_soon_threadsafe(cancel)
+
+        def collect_pending(mask: set[signal.Signals]) -> bool:
+            # A signal the caller kept blocked was never transferred to this attempt.
+            pending = signal.sigpending().intersection(handlers).difference(mask)
+            if pending:
+                receive(min(pending), None)
+            return bool(pending)
+
+        if not _RUN_LOCK.acquire(blocking=False):
+            raise RunnerError("another first-use run already owns this process's signals")
+        try:
+            mask = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+            result = None
+            try:
+                for sig in SIGNALS:
+                    handlers[sig] = signal.signal(sig, receive)
+                collect_pending(mask)
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+                root = Path(__file__).resolve().parents[1]
+                self.evidence = _Evidence(evidence_dir, root, self.scenario.name)
+                await self.run_phases()
+                result = self.freeze_result()
+            finally:
+                self.deferred = True
+                signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+                try:
+                    # Release checkpoint: sample pending signals after all provisional result I/O.
+                    # Signals arriving after this checkpoint belong to the caller.
+                    pending = collect_pending(mask)
+                    late = self.interrupted if self.interrupted and self.interrupted[0] is Stage.FINALIZE else None
+                    if pending or late:
+                        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+                        try:
+                            if result is not None and late:
+                                result = self.freeze_interruption(late[1])
+                        finally:
+                            signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+                    for sig, handler in handlers.items():
+                        signal.signal(sig, handler)
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        finally:
+            _RUN_LOCK.release()
+        assert result is not None
+        return result
+
+    async def run_phases(self) -> None:
+        try:
+            await _launch_and_journey(self)
+        except BaseException as exc:  # noqa: BLE001 - retain any journey failure before teardown
+            self.deferred = True
+            self.fail(exc)
+            if self.runtime:
+                with contextlib.suppress(OSError, RunnerError, subprocess.SubprocessError):
+                    await _diagnose(self.runtime, self.surface)
+        finally:
+            await _cleanup_and_recheck(self)
+
+    def claim(self, product: _Owned, imported: bytes) -> None:
+        # A verified live launch is consumed even if the exclusive claim write fails.
+        self.claimed = True
+        _write(self.evidence.path / "claim.json", _json(product.describe()))
+        _sync_dir(self.evidence.path)
+        self.imported = _import_path(self.evidence.root, imported.decode().rstrip("\n"))
+        self.evidence.row("passed", imported=self.imported, owned=self.identities())
 
     def identities(self) -> list[dict[str, Any]]:
         return self.runtime.identities() if self.runtime else []
@@ -1096,10 +1169,58 @@ class _Attempt:
             self.evidence.row("interrupted" if self.interrupted else "failed", error=error,
                               terminal_reason=why, owned=self.identities())
 
+    def _result(self) -> dict[str, Any]:
+        evidence, runtime = self.evidence, self.runtime
+        table = self.context._required if self.context else dict.fromkeys(self.scenario.required_assertions, "pending")
+        return {
+            "schema": 1, "scenario": self.scenario.name, "surface": self.surface, "revision": evidence.revision,
+            "imported": self.imported, "claim": "created" if self.claimed else "not_created",
+            "verdict": "FAIL" if self.error or self.interrupted else "PASS",
+            "terminal_reason": self.reason, "error": self.error, "assertions": {key.value: val for key, val in table.items()},
+            "stderr_tail": self.tails, "diagnostics": runtime.diagnostics if runtime else [],
+            "owned_before": self.before, "owned_after": self.identities(),
+            "last_sequence": evidence.sequence, "last_completed_stage": evidence.last_completed,
+            "cleanup": {"passed": not self.failures, "errors": self.failures},
+            "truncated": evidence.truncated, "journal_sha256": hashlib.sha256(evidence.journal.read_bytes()).hexdigest(),
+        }
+
+    def freeze_interruption(self, signum: int) -> RunResult:
+        try:
+            # Never leave the provisional PASS behind if publishing the failure also fails.
+            (self.evidence.path / "result.json").unlink(missing_ok=True)
+            _sync_dir(self.evidence.path)
+            self.fail(RunnerError(signal.Signals(signum).name), "evidence_finalize_failed", replace=True)
+            return self._publish_result()
+        except (OSError, ValueError, TypeError, RunnerError) as exc:
+            self.fail(exc, "evidence_finalize_failed", replace=True)
+            return RunResult("FAIL", self.reason, self.claimed)
+
+    def _publish_result(self) -> RunResult:
+        result = self._result()
+        self.evidence.freeze(result)
+        return RunResult(result["verdict"], result["terminal_reason"], self.claimed)
+
+    def freeze_result(self) -> RunResult:
+        evidence = self.evidence
+        try:
+            if self.interrupted and self.error is None:
+                self.fail(RunnerError(signal.Signals(self.interrupted[1]).name))
+            evidence.enter(Stage.FINALIZE)
+            if evidence.truncated:
+                self.fail(RunnerError("bounded evidence was truncated"), "evidence_truncated")
+            if evidence.broken:
+                self.fail(RunnerError("journal append or fsync failed"), "evidence_finalize_failed")
+            return self._publish_result()
+        except (OSError, ValueError, TypeError, RunnerError) as exc:
+            self.fail(exc, "evidence_finalize_failed", replace=True)
+            return RunResult("FAIL", self.reason, self.claimed)
+
 
 async def _launch_and_journey(attempt: _Attempt) -> None:
     evidence, scenario, surface = attempt.evidence, attempt.scenario, attempt.surface
     evidence.enter(Stage.PREFLIGHT)
+    attempt.check_interrupt()
+    attempt.deferred = False
     evidence.revision = _revision(evidence.root)
     private = Path(tempfile.mkdtemp(prefix="zf-", dir="/tmp")).resolve()
     runtime = attempt.runtime = _Runtime(evidence.root, private, evidence, scenario)
@@ -1115,7 +1236,7 @@ async def _launch_and_journey(attempt: _Attempt) -> None:
     attempt.check_interrupt()
     # Resolve whether exec really happened before settling an interrupt.
     attempt.deferred = True
-    attempt.imported = await runtime.launch(surface, attempt.sandbox)
+    await runtime.launch(surface, attempt.sandbox, attempt.claim)
     attempt.deferred = False
     attempt.check_interrupt()
     observer = TuiObserver(runtime) if surface is Surface.TUI else await _connect(runtime, surface)
@@ -1158,37 +1279,6 @@ async def _cleanup_and_recheck(attempt: _Attempt) -> None:
             attempt.fail(exc, why)
 
 
-def _freeze_result(attempt: _Attempt) -> RunResult:
-    evidence, runtime = attempt.evidence, attempt.runtime
-    claimed = bool(runtime and runtime.claimed)
-    existing_signal = attempt.interrupted
-    if existing_signal and attempt.error is None:
-        attempt.fail(RunnerError(signal.Signals(existing_signal[1]).name))
-    try:
-        evidence.enter(Stage.FINALIZE)
-        if evidence.truncated:
-            attempt.fail(RunnerError("bounded evidence was truncated"), "evidence_truncated")
-        if evidence.broken:
-            attempt.fail(RunnerError("journal append or fsync failed"), "evidence_finalize_failed")
-        table = attempt.context._required if attempt.context else dict.fromkeys(attempt.scenario.required_assertions, "pending")
-        result = {
-            "schema": 1, "scenario": attempt.scenario.name, "surface": attempt.surface, "revision": evidence.revision,
-            "imported": attempt.imported, "claim": "created" if claimed else "not_created",
-            "verdict": "FAIL" if attempt.error or attempt.interrupted or evidence.truncated or evidence.broken else "PASS",
-            "terminal_reason": attempt.reason, "error": attempt.error, "assertions": {key.value: val for key, val in table.items()},
-            "stderr_tail": attempt.tails, "diagnostics": runtime.diagnostics if runtime else [],
-            "owned_before": attempt.before, "owned_after": attempt.identities(),
-            "last_sequence": evidence.sequence, "last_completed_stage": evidence.last_completed,
-            "cleanup": {"passed": not attempt.failures, "errors": attempt.failures},
-            "truncated": evidence.truncated, "journal_sha256": hashlib.sha256(evidence.journal.read_bytes()).hexdigest(),
-        }
-        evidence.freeze(result, lambda: attempt.interrupted != existing_signal)
-        return RunResult(result["verdict"], result["terminal_reason"], claimed)
-    except (OSError, ValueError, TypeError, RunnerError) as exc:
-        attempt.fail(exc, "evidence_finalize_failed", replace=True)
-        return RunResult("FAIL", attempt.reason, claimed)
-
-
 async def run(scenario: Scenario, evidence_dir: Path, surface: Surface) -> RunResult:
     """Run once on a clean checkout. A returned PASS has been frozen after cleanup.
 
@@ -1201,41 +1291,7 @@ async def run(scenario: Scenario, evidence_dir: Path, surface: Surface) -> RunRe
     if (not ids or not all(isinstance(key, Enum) and isinstance(key.value, str) for key in ids)
             or len({key.value for key in ids}) != len(ids)):
         raise RunnerError("invalid or duplicate required assertion IDs")
-    if not _RUN_LOCK.acquire(blocking=False):
-        raise RunnerError("another first-use run already owns this process's signals")
-    previous = {}
-    try:
-        root = Path(__file__).resolve().parents[1]
-        attempt = _Attempt(scenario, surface, _Evidence(evidence_dir, root, scenario.name))
-        task, loop = asyncio.current_task(), asyncio.get_running_loop()
-
-        def cancel() -> None:
-            if not attempt.deferred:
-                task.cancel(signal.Signals(attempt.interrupted[1]).name)
-
-        def interrupt(signum, _frame) -> None:
-            if attempt.interrupted is None:
-                attempt.interrupted = (attempt.evidence.stage, signum)
-                if not attempt.deferred:
-                    loop.call_soon_threadsafe(cancel)
-
-        for sig in SIGNALS:
-            previous[sig] = signal.signal(sig, interrupt)
-        try:
-            await _launch_and_journey(attempt)
-        except BaseException as exc:  # noqa: BLE001 - retain any journey failure before teardown
-            attempt.deferred = True
-            attempt.fail(exc)
-            if attempt.runtime:
-                with contextlib.suppress(OSError, RunnerError, subprocess.SubprocessError):
-                    await _diagnose(attempt.runtime, surface)
-        finally:
-            await _cleanup_and_recheck(attempt)
-        return _freeze_result(attempt)
-    finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
-        _RUN_LOCK.release()
+    return await _Attempt(scenario, surface).execute(evidence_dir)
 
 
 class _Native(StrEnum):

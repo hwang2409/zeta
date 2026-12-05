@@ -379,12 +379,11 @@ async def test_interruption_preserves_journal_and_cannot_freeze_pass(peer, monke
     result, final, rows = await exercise(tmp_path, scenario(journey))
     assert result.verdict == "FAIL", final
     assert result.terminal_reason == ("evidence_finalize_failed" if phase == "freeze" else f"{phase}_interrupted")
+    assert final["verdict"] == "FAIL"
+    assert final["cleanup"]["passed"], final
+    assert final["claim"] == ("not_created" if phase == "preflight" else "created")
     if phase == "freeze":
-        assert final is None
-        assert rows[-1]["terminal_reason"] == "evidence_finalize_failed"
-    else:
-        assert final["cleanup"]["passed"], final
-        assert final["claim"] == ("not_created" if phase == "preflight" else "created")
+        assert rows[-1]["terminal_reason"] == result.terminal_reason
 
 
 @pytest.mark.asyncio
@@ -648,6 +647,145 @@ async def test_shutdown_interruption_allows_public_owner_to_finish(peer, monkeyp
     assert final["cleanup"] == {"passed": True, "errors": []}, final
     assert final["owned_after"][0]["returncode"] == 0
     assert "owned peer stderr tail" in final["stderr_tail"]["product"]
+
+
+@pytest.mark.parametrize("boundary, code, reason", [
+    ("takeover-pending", 2, "preflight_interrupted"),
+    ("pre-evidence", 2, "preflight_interrupted"),
+    ("claim-open", 1, "startup_failed"),
+    ("claim-short-write", 1, "startup_failed"),
+    ("claim-fsync", 1, "startup_failed"),
+    ("finalize-journal", 1, "evidence_finalize_failed"),
+    ("result-write", 1, "evidence_finalize_failed"),
+    ("result-file-fsync", 1, "evidence_finalize_failed"),
+    ("result-rename", 1, "evidence_finalize_failed"),
+    ("result-dir-fsync", 1, "evidence_finalize_failed"),
+    ("before-release", 1, "evidence_finalize_failed"),
+    ("release-pending", 1, "evidence_finalize_failed"),
+    ("reentry", 0, "normal_exit"),
+])
+def test_attempt_boundaries(peer, monkeypatch, tmp_path, boundary, code, reason):
+    path = tmp_path.resolve() / "proof"
+    fired = False
+    previous_deliveries = []
+    sig = signal.SIGHUP
+    write, rename, sync = runner._write, os.replace, runner._sync_dir
+    freeze = runner._Evidence.freeze
+    fsync = os.fsync
+    set_handler, set_mask = signal.signal, signal.pthread_sigmask
+
+    def interrupt():
+        nonlocal fired
+        if not fired:
+            fired = True
+            signal.raise_signal(sig)
+
+    def write_at_boundary(destination, data, **kwargs):
+        if destination.name == "claim.json" and boundary.startswith("claim-"):
+            with monkeypatch.context() as patch:
+                if boundary == "claim-open":
+                    def denied(*args):
+                        raise OSError("claim open failed")
+                    patch.setattr(os, "open", denied)
+                elif boundary == "claim-short-write":
+                    patch.setattr(os, "write", lambda fd, raw: 0)
+                else:
+                    def unsynced(fd):
+                        raise OSError("claim fsync failed")
+                    patch.setattr(os, "fsync", unsynced)
+                return write(destination, data, **kwargs)
+        if destination == path / "journal.jsonl":
+            if boundary == "pre-evidence" and not kwargs:
+                interrupt()
+            if boundary == "finalize-journal" and data and json.loads(data)["stage"] == runner.Stage.FINALIZE:
+                interrupt()
+        if boundary == "result-file-fsync" and destination == path / ".result.pending":
+            with monkeypatch.context() as patch:
+                def signal_at_fsync(fd):
+                    fsync(fd)
+                    interrupt()
+                patch.setattr(os, "fsync", signal_at_fsync)
+                return write(destination, data, **kwargs)
+        write(destination, data, **kwargs)
+        if boundary == "result-write" and destination == path / ".result.pending":
+            interrupt()
+
+    def rename_at_boundary(source, destination):
+        rename(source, destination)
+        if boundary == "result-rename" and destination == path / "result.json":
+            interrupt()
+
+    def sync_at_boundary(directory):
+        sync(directory)
+        if boundary == "result-dir-fsync" and directory == path and (path / "result.json").exists():
+            interrupt()
+
+    def freeze_at_boundary(self, *args):
+        freeze(self, *args)
+        if boundary == "before-release":
+            interrupt()
+
+    def handler_at_boundary(signum, handler):
+        if boundary == "takeover-pending" and signum == signal.SIGTERM:
+            interrupt()
+        return set_handler(signum, handler)
+
+    def mask_at_boundary(how, signals):
+        previous = set_mask(how, signals)
+        if boundary == "release-pending" and how == signal.SIG_BLOCK and (path / "result.json").exists():
+            interrupt()
+        return previous
+
+    async def journey(ctx, obs):
+        if boundary == "reentry":
+            with pytest.raises(runner.RunnerError, match="already owns"):
+                await asyncio.wait_for(runner.run(selected, path.with_name("reentry"), runner.Surface.SERVE), 10)
+        ctx.pass_assertion(Check.FIRST, await obs.status())
+
+    selected = scenario(journey)
+    # test-contract: inject only at real publication operations; use synthetic peer through the CLI and public run
+    monkeypatch.setattr(runner, "_write", write_at_boundary)  # test-contract: durability inject claim/result writes
+    monkeypatch.setattr(os, "replace", rename_at_boundary)
+    monkeypatch.setattr(runner, "_sync_dir", sync_at_boundary)  # test-contract: durability inject after actual fsync
+    monkeypatch.setattr(runner._Evidence, "freeze", freeze_at_boundary)
+    monkeypatch.setattr(runner, "native_child_cancel_scenario", lambda: selected)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--scenario", "native-child-cancel",
+                                   "--surface", "serve", "--evidence", str(path)])
+    def caller_handler(signum, _frame):
+        previous_deliveries.append(signum)
+
+    original = signal.signal(sig, caller_handler)
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+    # test-contract: send real signals during the main-thread signal mask transitions
+    monkeypatch.setattr(signal, "signal", handler_at_boundary)
+    monkeypatch.setattr(signal, "pthread_sigmask", mask_at_boundary)
+    try:
+        exit_code = runner.main()
+        final_path = path / "result.json"
+        assert final_path.is_file(), "attempt did not retain a result"
+        final = json.loads(final_path.read_bytes())
+        preflight = code == 2
+        assert final["claim"] == ("not_created" if preflight else "created")
+        assert final["verdict"] == ("PASS" if code == 0 else "FAIL")
+        assert exit_code == code
+        assert final["terminal_reason"] == reason
+        assert final["cleanup"] == {"passed": True, "errors": []}
+        assert not (path / ".result.pending").exists()
+        assert bool(final["owned_after"]) == (not preflight)
+        assert all(item["returncode"] is not None for item in final["owned_after"])
+        if not boundary.startswith("claim-") and boundary != "reentry":
+            assert fired, f"signal boundary was not exercised: {boundary}"
+        assert not previous_deliveries
+        assert signal.getsignal(sig) is caller_handler
+        assert signal.pthread_sigmask(signal.SIG_BLOCK, set()) == mask
+        signal.raise_signal(sig)
+        assert previous_deliveries == [sig]
+        if boundary == "reentry":
+            assert not path.with_name("reentry").exists()
+            assert runner.main() == 2  # exclusive evidence directory, no second attempt
+            assert json.loads(final_path.read_bytes()) == final
+    finally:
+        set_handler(sig, original)
 
 
 @pytest.mark.asyncio
