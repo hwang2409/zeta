@@ -761,7 +761,7 @@ class AgentCard:
                 pass
             finally:
                 await asyncio.to_thread(source.close)
-        return self._terminal_render()
+        return self.terminal_render()
 
     def update(self, rendered: RenderableType, event: StreamEvent | None = None) -> RenderableType | None:
         if not self._supported:
@@ -836,9 +836,9 @@ class AgentCard:
             depth=self._depth,
             lifecycle=self._lifecycle_projection,
         )
-        return self._terminal_render()
+        return self.terminal_render()
 
-    def _terminal_render(self) -> RenderableType | None:
+    def terminal_render(self) -> RenderableType | None:
         receipt = self._receipt
         if self._expanded and self._child_session_path and isinstance(receipt, (Text, _Receipt)):
             header = receipt.header if isinstance(receipt, _Receipt) else receipt
@@ -875,7 +875,7 @@ class AgentCard:
             return self._receipt if self._expanded else compact_tool_card(self._receipt)
         self._expanded = not self._expanded
         if self._finished:
-            return self._terminal_render()
+            return self.terminal_render()
         return self._expanded_render() if self._expanded else self._progress()
 
 
