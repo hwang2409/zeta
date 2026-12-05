@@ -12,8 +12,9 @@ from pathlib import Path
 
 import pytest
 
-from zeta.tools._shared import tool_process_record, tool_spawn
-from zeta.tools._shared.tool_spawn import create_tool_subprocess_shell
+from zeta.core.process import shell as tool_spawn
+from zeta.core.process.shell import create_tool_subprocess_shell
+from zeta.tools._shared import tool_process_record
 
 _SENTINEL = "ATFORK_ESCAPE"
 
@@ -111,30 +112,25 @@ def test_shell_spawn_does_not_leak_atfork_stderr_to_parent_fd2(
 
 
 @pytest.mark.asyncio
-async def test_watcher_registration_failure_leaves_no_process_zombie_or_fd(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    child_pid: int | None = None
+async def test_watcher_start_failure_prevents_spawn(monkeypatch: pytest.MonkeyPatch) -> None:
     baseline_fds = len(os.listdir("/dev/fd"))
 
     class BrokenWatcher:
         def __init__(self, *, target, daemon):
-            nonlocal child_pid
-            child_pid = target.__self__.pid
+            pass
 
         def start(self):
-            raise RuntimeError("registration failed")
+            raise RuntimeError("watcher start failed")
 
-    # test-contract: seam failure to start a watcher after the spawn syscall.
+    def unexpected_spawn(*args, **kwargs):
+        pytest.fail("spawned a child without a watcher")
+
+    # test-contract: seam fail to start the watcher before a child can be created.
     monkeypatch.setattr(tool_spawn, "Thread", BrokenWatcher)
-    with pytest.raises(RuntimeError, match="registration failed"):
+    monkeypatch.setattr(os, "posix_spawn", unexpected_spawn)
+    with pytest.raises(RuntimeError, match="watcher start failed"):
         await create_tool_subprocess_shell("sleep 30", stdin=asyncio.subprocess.DEVNULL)
 
-    assert child_pid is not None
-    with pytest.raises(ProcessLookupError):
-        os.kill(child_pid, 0)
-    with pytest.raises(ChildProcessError):
-        await asyncio.to_thread(os.waitpid, child_pid, os.WNOHANG)
     assert len(os.listdir("/dev/fd")) == baseline_fds
 
 

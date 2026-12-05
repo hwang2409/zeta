@@ -6,8 +6,8 @@ import asyncio
 from dataclasses import dataclass
 from typing import Literal
 
+from ...core.process.shell import ToolProcess
 from .process_output import command_headline
-from .tool_spawn import ToolProcess
 
 
 @dataclass(frozen=True, slots=True)
