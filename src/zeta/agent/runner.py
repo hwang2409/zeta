@@ -817,7 +817,10 @@ async def _run_child(
     )
     account_context = getattr(loop, "account_context", None)
 
-    def start_lifecycle(selected_accounts: dict[str, object]) -> None:
+    def start_lifecycle(
+        selected_accounts: dict[str, object],
+        publish_start: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
         make_publish_child_lifecycle(
             account_context=account_context,
             selected_accounts=selected_accounts,
@@ -828,6 +831,7 @@ async def _run_child(
             description=description,
             child_cwd=child_cwd,
             model=effective_model,
+            publish_start=publish_start,
         )()
 
     async def release_setup_store() -> None:
@@ -935,16 +939,16 @@ async def _run_child(
             _now(),
         )
         child_turn_control = turn_control_for(requested_max_turns, child_path)
-        await run_owner.start(lambda: start_lifecycle(selected_accounts))
-        lifecycle = child_store.agent_lifecycle()
-        assert lifecycle is not None
-        publish_child_started(
-            child_instance_id,
-            entry.seq,
-            entry.data,
-            lifecycle=lifecycle,
-            accepts_follow_ups=follow_up_loop,
-        )
+        def publish_start(lifecycle: dict[str, Any]) -> None:
+            publish_child_started(
+                child_instance_id,
+                entry.seq,
+                entry.data,
+                lifecycle=lifecycle,
+                accepts_follow_ups=follow_up_loop,
+            )
+
+        await run_owner.start(lambda: start_lifecycle(selected_accounts, publish_start))
         child_store.bind_owner_thread()
         store_bound = True
         loop._agent_child_stores[tool_call.id] = child_store

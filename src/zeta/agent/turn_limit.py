@@ -321,6 +321,7 @@ def make_publish_child_lifecycle(
     description: str,
     child_cwd: str,
     model: str,
+    publish_start: Callable[[dict[str, Any]], None] | None,
 ) -> Callable[[], None]:
     def publish_child_lifecycle() -> None:
         account_store = getattr(account_context, "store", None)
@@ -342,6 +343,7 @@ def make_publish_child_lifecycle(
                 agent_type=preset.name,
                 harness=preset.harness,
                 model=model,
+                publish_start=publish_start,
                 description=description,
                 cwd=child_cwd,
                 selected_accounts={

@@ -760,8 +760,9 @@ class AgentStateMixin:
         selected_accounts: dict[str, str] | None = None,
         harness: str | None = None,
         model: str,
+        publish_start: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
-        """Persist the metadata used by the agent status tool."""
+        """Persist initial status, then publish start before the first progress fact."""
 
         _validate_lifecycle_start(
             handle=handle,
@@ -802,6 +803,8 @@ class AgentStateMixin:
             publish_live_agent_lifecycle(
                 self.agent_lifecycle_path, self._agent_lifecycle
             )
+            if publish_start is not None:
+                publish_start(self._agent_lifecycle)
             post_child_progress(self, self._agent_lifecycle)
 
     def update_agent_lifecycle(
