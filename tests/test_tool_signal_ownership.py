@@ -10,8 +10,8 @@ import pytest
 
 from tests.support.owned import await_or_fail
 from zeta.agent.resume_child import repair_interrupted_child
-from zeta.core.process import shell_process
-from zeta.core.process.shell_process import spawn_shell
+from zeta.core.process import shell as tool_spawn
+from zeta.core.process.shell import create_tool_subprocess_shell
 from zeta.tools._shared import tool_process_record
 
 
@@ -119,13 +119,13 @@ async def test_owned_shell_lifecycle(row, tmp_path, monkeypatch):
                 raise OSError("readiness failed")
 
             # test-contract: seam readiness error or cancel after stdio is published.
-            monkeypatch.setattr(shell_process, "_wait_for_launcher", fail_readiness)
+            monkeypatch.setattr(tool_spawn, "_wait_for_launcher", fail_readiness)
         expected = {
             "publish_error": ValueError, "fail_readiness": OSError, "fail_stdio": OSError,
             "cancel_stdio": asyncio.CancelledError, "cancel_readiness": asyncio.CancelledError,
         }
         with pytest.raises(expected[row]):
-            await await_or_fail(spawn_shell(command, on_spawn=on_spawn), what="failed spawn")
+            await await_or_fail(create_tool_subprocess_shell(command, on_spawn=on_spawn), what="failed spawn")
         assert reaped == published and len(reaped) == 1
         assert not signaled  # The launcher had not proven an owned process group yet.
         assert all(sig == signal.SIGKILL for sig in leader_signals)
@@ -141,7 +141,7 @@ async def test_owned_shell_lifecycle(row, tmp_path, monkeypatch):
         if record is not None:
             record.set_pgid(pid)
 
-    process = await spawn_shell(
+    process = await create_tool_subprocess_shell(
         command, stdin=asyncio.subprocess.PIPE, on_spawn=publish,
         pass_fds=() if record is None else (record.fd,),
     )

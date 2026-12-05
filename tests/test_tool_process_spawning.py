@@ -12,8 +12,8 @@ from pathlib import Path
 
 import pytest
 
-from zeta.core.process import shell_process
-from zeta.core.process.shell_process import spawn_shell
+from zeta.core.process import shell as tool_spawn
+from zeta.core.process.shell import create_tool_subprocess_shell
 from zeta.tools._shared import tool_process_record
 
 _SENTINEL = "ATFORK_ESCAPE"
@@ -112,30 +112,25 @@ def test_shell_spawn_does_not_leak_atfork_stderr_to_parent_fd2(
 
 
 @pytest.mark.asyncio
-async def test_watcher_registration_failure_leaves_no_process_zombie_or_fd(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    child_pid: int | None = None
+async def test_watcher_start_failure_prevents_spawn(monkeypatch: pytest.MonkeyPatch) -> None:
     baseline_fds = len(os.listdir("/dev/fd"))
 
     class BrokenWatcher:
         def __init__(self, *, target, daemon):
-            nonlocal child_pid
-            child_pid = target.__self__.pid
+            pass
 
         def start(self):
-            raise RuntimeError("registration failed")
+            raise RuntimeError("watcher start failed")
 
-    # test-contract: seam failure to start a watcher after the spawn syscall.
-    monkeypatch.setattr(shell_process, "Thread", BrokenWatcher)
-    with pytest.raises(RuntimeError, match="registration failed"):
-        await spawn_shell("sleep 30", stdin=asyncio.subprocess.DEVNULL)
+    def unexpected_spawn(*args, **kwargs):
+        pytest.fail("spawned a child without a watcher")
 
-    assert child_pid is not None
-    with pytest.raises(ProcessLookupError):
-        os.kill(child_pid, 0)
-    with pytest.raises(ChildProcessError):
-        await asyncio.to_thread(os.waitpid, child_pid, os.WNOHANG)
+    # test-contract: seam fail to start the watcher before a child can be created.
+    monkeypatch.setattr(tool_spawn, "Thread", BrokenWatcher)
+    monkeypatch.setattr(os, "posix_spawn", unexpected_spawn)
+    with pytest.raises(RuntimeError, match="watcher start failed"):
+        await create_tool_subprocess_shell("sleep 30", stdin=asyncio.subprocess.DEVNULL)
+
     assert len(os.listdir("/dev/fd")) == baseline_fds
 
 
@@ -180,7 +175,7 @@ async def test_tool_spawn_paths_preserve_process_contract(
 
     # test-contract: seam reset the process-wide capability decision between rows
     monkeypatch.setattr(
-        shell_process, "_POSIX_SPAWN_SETSID_SUPPORTED", None, raising=False
+        tool_spawn, "_POSIX_SPAWN_SETSID_SUPPORTED", None, raising=False
     )
     monkeypatch.setattr(os, "posix_spawn", controlled_posix_spawn)
 
@@ -221,7 +216,7 @@ async def test_tool_spawn_paths_preserve_process_contract(
             spawn_error: BaseException | None = None
             try:
                 process = await asyncio.wait_for(
-                    spawn_shell(command, pass_fds=(inherited_read,)),
+                    create_tool_subprocess_shell(command, pass_fds=(inherited_read,)),
                     10,
                 )
             except (NotImplementedError, RuntimeError, TimeoutError) as exc:
@@ -241,11 +236,11 @@ async def test_tool_spawn_paths_preserve_process_contract(
             os.close(inherited_write)
     elif scenario == "launcher_failure":
         # test-contract: seam force failure before the private readiness byte
-        monkeypatch.setattr(shell_process, "_LAUNCHER", "raise SystemExit(1)")
+        monkeypatch.setattr(tool_spawn, "_LAUNCHER", "raise SystemExit(1)")
         spawn_error: BaseException | None = None
         try:
             await asyncio.wait_for(
-                spawn_shell("printf unreachable"), 10
+                create_tool_subprocess_shell("printf unreachable"), 10
             )
         except (NotImplementedError, RuntimeError, TimeoutError) as exc:
             spawn_error = exc
@@ -259,7 +254,7 @@ async def test_tool_spawn_paths_preserve_process_contract(
         marker: asyncio.Task[bytes] | None = None
         # test-contract: seam hold the private launcher at its readiness boundary
         monkeypatch.setattr(
-            shell_process,
+            tool_spawn,
             "_LAUNCHER",
             """
 import os, signal, sys
@@ -270,7 +265,7 @@ signal.pause()
         )
         try:
             operation = asyncio.create_task(
-                spawn_shell(
+                create_tool_subprocess_shell(
                     "printf unreachable", pass_fds=(marker_write,)
                 )
             )
@@ -323,9 +318,9 @@ async def test_launcher_exit_before_failure_preserves_spawn_error(
         raise RuntimeError("tool subprocess launcher failed to start")
 
     # test-contract: seam the readiness failure after the real spawn owner reaps.
-    monkeypatch.setattr(shell_process, "_wait_for_launcher", fail_after_reap)
+    monkeypatch.setattr(tool_spawn, "_wait_for_launcher", fail_after_reap)
     with pytest.raises(RuntimeError, match="tool subprocess launcher failed to start"):
-        await spawn_shell("printf unreachable")
+        await create_tool_subprocess_shell("printf unreachable")
 
 
 @pytest.mark.asyncio
@@ -343,9 +338,9 @@ async def test_launcher_runs_nothing_when_zeta_dies_before_its_go_byte(
         process.ready.close()
 
     # test-contract: seam zeta dies between the launcher's ready byte and its go byte.
-    monkeypatch.setattr(shell_process, "_wait_for_launcher", die_after_ready)
+    monkeypatch.setattr(tool_spawn, "_wait_for_launcher", die_after_ready)
     process = await asyncio.wait_for(
-        spawn_shell(f"echo ran > {shlex.quote(str(marker))}"), 10
+        create_tool_subprocess_shell(f"echo ran > {shlex.quote(str(marker))}"), 10
     )
     try:
         assert await asyncio.wait_for(process.wait(), 10) == 1
@@ -362,7 +357,7 @@ async def test_on_spawn_runs_before_the_go_byte_lets_the_command_run(
 ) -> None:
     marker = tmp_path / "ran"
     events: list[str] = []
-    real_wait = shell_process._wait_for_launcher
+    real_wait = tool_spawn._wait_for_launcher
 
     async def record_go(*, process) -> None:
         events.append("go")
@@ -372,9 +367,9 @@ async def test_on_spawn_runs_before_the_go_byte_lets_the_command_run(
         events.append(f"on_spawn ran={marker.exists()}")
 
     # test-contract: seam record when zeta lets the launcher run the command.
-    monkeypatch.setattr(shell_process, "_wait_for_launcher", record_go)
+    monkeypatch.setattr(tool_spawn, "_wait_for_launcher", record_go)
     process = await asyncio.wait_for(
-        spawn_shell(f"touch {shlex.quote(str(marker))}", on_spawn=on_spawn), 10
+        create_tool_subprocess_shell(f"touch {shlex.quote(str(marker))}", on_spawn=on_spawn), 10
     )
     try:
         assert await asyncio.wait_for(process.wait(), 10) == 0

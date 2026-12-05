@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from ...core.store import ConversationStore
 
 from ...core.checkpoints import load_session_json
-from ...core.process.shell_process import ShellProcess, spawn_shell
+from ...core.process.shell import ToolProcess, create_tool_subprocess_shell
 from ...core.process_env import subprocess_env as tool_subprocess_env
 from ...core.session_files import (
     open_session_file,
@@ -367,7 +367,7 @@ class BackgroundTaskRegistry:
                     "niceness": self.command_niceness,
                 }
                 if cwd_fd is None:
-                    spawn = spawn_shell(
+                    spawn = create_tool_subprocess_shell(
                         command, cwd=cwd, **spawn_kwargs
                     )
                 else:
@@ -667,7 +667,7 @@ class BackgroundTaskRegistry:
 
     async def _terminate_owned(
         self,
-        processes: Sequence[ShellProcess],
+        processes: Sequence[ToolProcess],
         *,
         after_signal: Callable[[], None] | None = None,
     ) -> None:

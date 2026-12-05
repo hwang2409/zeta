@@ -1,1 +1,1 @@
-"""Core subprocess ownership."""
+"""Direct-child process lifecycle."""

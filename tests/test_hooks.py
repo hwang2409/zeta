@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.processes import wait_pid_exited
 from zeta.core.hooks import (
     HOOK_EVENT_PAYLOAD_LIMIT,
     HOOK_EVENT_STRING_LIMIT,
@@ -596,37 +597,38 @@ async def test_hook_never_signals_after_reap_with_detached_stderr(
     loop = asyncio.get_running_loop()
     exited: asyncio.Queue[int] = asyncio.Queue()
     post_reap_signals: list[tuple[int, int]] = []
-    waitid, waitpid = os.waitid, os.waitpid
-    wait_flags = os.WEXITED | os.WNOWAIT | os.WNOHANG
+    reaped: list[int] = []
+    waitid, waitpid = getattr(os, "waitid", None), os.waitpid
 
     def observe_waitpid(target: int, options: int) -> tuple[int, int]:
         result = waitpid(target, options)
         if result[0] > 0:
+            reaped.append(result[0])
             loop.call_soon_threadsafe(exited.put_nowait, result[0])
         return result
 
     def observe_waitid(idtype: int, target: int, options: int):
+        assert waitid is not None
         result = waitid(idtype, target, options)
-        if result is not None:
+        if result is not None and result.si_code != os.CLD_STOPPED:
             loop.call_soon_threadsafe(exited.put_nowait, result.si_pid)
         return result
 
     def guard_signal(send):
         def observe(target: int, signum: int) -> None:
             if target == pid:
-                try:
-                    waitid(os.P_PID, target, wait_flags)
-                except ChildProcessError:
-                    # Never forward a signal that could hit a recycled PID or PGID.
+                # The leader exited and the descendant detached. No signal needs forwarding.
+                if target in reaped:
                     post_reap_signals.append((target, signum))
-                    return
+                return
             send(target, signum)
 
         return observe
 
     # test-contract: gate on asyncio's actual reap or the owner's non-reaping observation.
     monkeypatch.setattr(os, "waitpid", observe_waitpid)
-    monkeypatch.setattr(os, "waitid", observe_waitid)
+    if waitid is not None:
+        monkeypatch.setattr(os, "waitid", observe_waitid)
     monkeypatch.setattr(os, "killpg", guard_signal(os.killpg))
     monkeypatch.setattr(os, "kill", guard_signal(os.kill))
     manager = HookManager((hook,), session_id="session-1")
@@ -636,8 +638,11 @@ async def test_hook_never_signals_after_reap_with_detached_stderr(
         # test-contract: transport fixture socket carries a PID, not serve JSON-RPC.
         pid = int(await asyncio.wait_for(reader.readline(), timeout=10))
         deadline = await asyncio.wait_for(hook_deadline, timeout=10)
-        while await asyncio.wait_for(exited.get(), 10) != pid:
-            pass
+        if waitid is None:
+            await wait_pid_exited(pid)
+        else:
+            while await asyncio.wait_for(exited.get(), 10) != pid:
+                pass
         assert not reader.at_eof()
         if cancel:
             task.cancel()
@@ -650,8 +655,7 @@ async def test_hook_never_signals_after_reap_with_detached_stderr(
                 task.result()
         else:
             assert task.result() == 'hook pre_tool timed out; on_error = "deny"'
-        with pytest.raises(ChildProcessError):
-            waitid(os.P_PID, pid, wait_flags)
+        assert reaped.count(pid) == 1
         assert not reader.at_eof()
         assert post_reap_signals == [], "hook attempted a numeric signal after reaping its leader"
     finally:

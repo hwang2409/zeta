@@ -15,7 +15,7 @@ from typing import Any, Literal
 
 from ..storage_format import reject_unknown_keys
 from .process_env import subprocess_env
-from .process.shell_process import spawn_shell
+from .process.shell import create_tool_subprocess_shell
 
 
 HookEvent = Literal[
@@ -247,7 +247,7 @@ class HookManager:
         )
         output = _event_payload(event)
         try:
-            process = await spawn_shell(
+            process = await create_tool_subprocess_shell(
                 hook.command,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.DEVNULL,
@@ -264,17 +264,15 @@ class HookManager:
 
         async def stop_and_close_pipes() -> None:
             # Stop before closing stderr: its open pipe keeps the group owned.
-            await process.stop(grace=0)
-            if stdin.transport.get_write_buffer_size():
-                stdin.transport.abort()
-            else:
-                stdin.close()
-            # A detached descendant can still hold stderr open after the stop.
-            if pipe := process._transport.get_pipe_transport(2):
-                pipe.close()
+            try:
+                await process.stop(grace=0)
+            except OSError:
+                if process.returncode is None:
+                    raise
+                # The owner already reaped and reported the observation error from wait().
+            process.close_pipes()
             stderr_task.cancel()
             await asyncio.gather(stderr_task, return_exceptions=True)
-            await process.wait()
 
         try:
             try:

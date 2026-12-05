@@ -16,7 +16,7 @@ from typing import Any, BinaryIO, TypedDict
 
 from ...core.abort import AbortSignal
 from ...core.approval import ApprovedCwdExecution
-from ...core.process.shell_process import ShellProcess, spawn_shell
+from ...core.process.shell import ToolProcess, create_tool_subprocess_shell
 from ...protocol.types import StructuredToolResult
 from .._results import _spill_preview
 from .._shared import tool_process_record
@@ -349,7 +349,7 @@ async def _bash(
     command = shlex.join(
         ["bash", "-c", script, "zeta-bash", start_cwd, shell_command]
     )
-    process: ShellProcess | None = None
+    process: ToolProcess | None = None
     stdout_capture = _OutputCapture(output_limit)
     stderr_capture = _OutputCapture(output_limit)
     stdout_reader: asyncio.Task[None] | None = None
@@ -385,7 +385,7 @@ async def _bash(
                     command, cwd_fd, **spawn_kwargs
                 )
             else:
-                spawn = spawn_shell(
+                spawn = create_tool_subprocess_shell(
                     command, cwd_fd=cwd_fd, **spawn_kwargs
                 )
             process = await spawn_background(
@@ -418,6 +418,7 @@ async def _bash(
             done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
             aborted = abort_wait in done and abort_signal.is_set()
             if not aborted and all(task.done() for task in process_tasks):
+                process_wait.result()
                 break
             if aborted or timeout_wait in done:
                 timed_out = not aborted

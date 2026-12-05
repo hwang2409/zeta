@@ -6,23 +6,23 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
-from ...core.process.shell_process import ShellProcess, spawn_shell
+from ...core.process.shell import ToolProcess, create_tool_subprocess_shell
 from ...runtime.cleanup import DeferredCancellation
 
 
 async def create_subprocess_shell_in_fd(
     command: str, directory_fd: int, **kwargs: object
-) -> ShellProcess:
+) -> ToolProcess:
     """Run a shell in an inherited, identity-verified directory."""
 
     kwargs.pop("cwd", None)
-    return await spawn_shell(
+    return await create_tool_subprocess_shell(
         command, cwd_fd=directory_fd, **kwargs
     )
 
 
 async def _terminate_processes(
-    processes: Sequence[ShellProcess],
+    processes: Sequence[ToolProcess],
     term_grace: float,
     *,
     finish: Callable[[Awaitable[Any]], Awaitable[Any]] | None = None,
@@ -38,7 +38,7 @@ async def _terminate_processes(
 
 
 async def _terminate_process(
-    process: ShellProcess,
+    process: ToolProcess,
     term_grace: float,
     close_stdin: Callable[[], Awaitable[object]] | None = None,
 ) -> None:
@@ -61,12 +61,12 @@ class BackgroundSpawnNotAdmittedError(RuntimeError):
 
 
 async def spawn_background(
-    spawn: Awaitable[ShellProcess],
+    spawn: Awaitable[ToolProcess],
     *,
     require_open: Callable[[], None],
     term_grace: float,
     cleanup_timeout: float,
-) -> ShellProcess:
+) -> ToolProcess:
     """Finish creation even when the caller cancels, then accept or reap it."""
 
     cancellation = DeferredCancellation()
@@ -103,7 +103,7 @@ async def spawn_background(
 
 
 async def _terminate_unregistered(
-    process: ShellProcess, term_grace: float, cleanup_timeout: float,
+    process: ToolProcess, term_grace: float, cleanup_timeout: float,
 ) -> None:
     if process.stdin is not None:
         process.stdin.close()
@@ -130,14 +130,16 @@ async def _terminate_unregistered(
 
 
 async def _kill_and_reap(
-    process: ShellProcess,
+    process: ToolProcess,
     process_tasks: Sequence[asyncio.Task[object]],
 ) -> None:
     cancellation = DeferredCancellation()
-    await cancellation.finish(process.stop(0.1))
-    for task in process_tasks:
-        if not task.done():
-            task.cancel()
-    await cancellation.finish(asyncio.gather(*process_tasks, return_exceptions=True))
+    try:
+        await cancellation.finish(process.stop(0.1))
+    finally:
+        for task in process_tasks:
+            if not task.done():
+                task.cancel()
+        await cancellation.finish(asyncio.gather(*process_tasks, return_exceptions=True))
     if cancellation.cancelled:
         raise asyncio.CancelledError

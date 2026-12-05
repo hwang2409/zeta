@@ -1097,6 +1097,77 @@ def test_background_agent_card_survives_parent_tool_completion() -> None:
     assert "completed" in Text.from_ansi(transcript.render(120)).plain
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "label"),
+    [("canceled", "canceled"), ("completed", "completed"), ("error", "failed")],
+)
+async def test_resident_background_agent_card_shows_terminal_state_and_tail(
+    tmp_path: Path, status: str, label: str
+) -> None:
+    from zeta.agent.receipt import receipt_tool_result
+    from zeta.tools.agent import agent_result
+
+    def write_child_tail() -> Path:
+        with ConversationStore(tmp_path / "agents", session_id="1") as child:
+            child.append_message(
+                Message(MessageRole.ASSISTANT, [TextContent("native child tail")])
+            )
+            return child.session_dir
+
+    child_path = await asyncio.to_thread(write_child_tail)
+    call = ToolCall(
+        "background-1",
+        "agent",
+        {"prompt": "inspect", "description": "ordinary native child", "background": True},
+    )
+    transcript = TranscriptWidget()
+    presenter = TranscriptPresenter(
+        transcript,
+        _test_console(),
+        lambda: True,
+        lambda renderable: transcript.append(renderable) if renderable else None,
+    )
+
+    def settle(state: str, text: str) -> None:
+        turns = 0 if state == "running" else 1
+        payload = agent_result(
+            text,
+            error=state in {"error", "canceled"},
+            turns_used=turns,
+            child_session_path=str(child_path),
+            status=state,
+            stats={"turns_used": turns, "elapsed": 1.0, "tool_calls": 0},
+            canceled=state == "canceled",
+        )
+        presenter.handle_tool_event(
+            StreamEvent(
+                StreamEventType.TOOL_EXECUTION_END,
+                tool_call=call,
+                tool_result=receipt_tool_result(call.id, payload),
+            ),
+            aborted=False,
+        )
+
+    presenter.handle_tool_event(
+        StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call),
+        aborted=False,
+    )
+    settle("running", "background agent started")
+    pending = Text.from_ansi(transcript.render(120)).plain
+    settle(status, "background child stopped by user" if status == "canceled" else "result")
+    await await_or_fail(transcript.drain_final_tails(), what="final child tail")
+    final = Text.from_ansi(transcript.render(120)).plain
+
+    assert " · running" in pending
+    assert "assistant: native child tail" in final
+    header = next(line for line in final.splitlines() if "ordinary native child" in line)
+    assert f" · {label}" in header
+    assert " · running" not in header
+    if status == "canceled":
+        assert "background child stopped by user" in final
+
+
 def _contains_background_sgr(value: str) -> bool:
     return any(
         parameter == "48"

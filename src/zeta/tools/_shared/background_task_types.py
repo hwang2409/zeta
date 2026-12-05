@@ -6,7 +6,7 @@ import asyncio
 from dataclasses import dataclass
 from typing import Literal
 
-from ...core.process.shell_process import ShellProcess
+from ...core.process.shell import ToolProcess
 from .process_output import command_headline
 
 
@@ -37,7 +37,7 @@ class _BackgroundRecord:
     task_id: str
     command: str
     pid: int
-    process: ShellProcess | None = None
+    process: ToolProcess | None = None
     stdin: asyncio.StreamWriter | None = None
     stdin_lock: asyncio.Lock | None = None
     stdin_closed: bool = False

@@ -279,13 +279,16 @@ async def test_cli_stop_only_extends_for_durably_visible_saving(tmp_path, monkey
     )
 
 
-@pytest.mark.parametrize(("output", "error", "code"), [
-    (b"codex-cli 0.172.0\n", b"", None),
-    (b"codex-cli 0.172.0\n", b"warning\n", "codex_version_mismatch"),
-    (b"x" * 4097, b"", "codex_version_probe_failed"),
-    (None, b"", None),
-], ids=["exact", "stderr", "overflow", "main-sigterm"])
-def test_child_reaps_fake_probe_and_main_processes(tmp_path, monkeypatch, output, error, code):
+@pytest.mark.parametrize(("output", "error", "code", "denied_signal"), [
+    (b"codex-cli 0.172.0\n", b"", None, None),
+    (b"codex-cli 0.172.0\n", b"warning\n", "codex_version_mismatch", None),
+    (b"x" * 4097, b"", "codex_version_probe_failed", None),
+    (b"x" * 4097, b"", "codex_version_probe_failed", "SIGTERM"),
+    (b"x" * 4097, b"", "codex_version_probe_failed", "SIGKILL"),
+    (None, b"", None, None),
+], ids=["exact", "stderr", "overflow", "term-eperm", "kill-eperm", "main-sigterm"])
+def test_child_reaps_fake_probe_and_main_processes(tmp_path, monkeypatch, output, error, code, denied_signal):
+    import errno
     import os
     import signal
     import subprocess
@@ -315,9 +318,25 @@ def test_child_reaps_fake_probe_and_main_processes(tmp_path, monkeypatch, output
         script = "import signal; signal.pause()" if output is None else (
             f"import os; os.write(1, {output!r}); os.write(2, {error!r})"
         )
+        if denied_signal is not None:
+            script += "; import signal; signal.pause()"
+            if denied_signal == "SIGKILL":
+                script = "import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN); " + script
         process = subprocess.Popen([sys.executable, "-I", "-S", "-c", script], **kwargs)
         processes.append(process)
         return process
+
+    if denied_signal is not None:
+        killpg = os.killpg
+
+        def deny_group_signal(pid, signum):
+            if signum == getattr(signal, denied_signal):
+                assert pid == processes[0].pid
+                raise PermissionError(errno.EPERM, "group signal denied")
+            killpg(pid, signum)
+
+        # test-contract: seam inject Darwin's group error; keep the PID signal and wait real.
+        monkeypatch.setattr(os, "killpg", deny_group_signal)
 
     # test-contract: seam fake only tty syscalls; retain real pipe, process group, and reap.
     monkeypatch.setattr(os, "open", open_tty)
@@ -348,6 +367,8 @@ def test_child_reaps_fake_probe_and_main_processes(tmp_path, monkeypatch, output
         assert len(processes) == 1
         with pytest.raises(ChildProcessError):
             os.waitpid(processes[0].pid, os.WNOHANG)
+        if denied_signal is not None:
+            assert processes[0].returncode == -getattr(signal, denied_signal)
     finally:
         for process in processes:
             if process.poll() is None:
