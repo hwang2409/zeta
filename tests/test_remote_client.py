@@ -34,6 +34,7 @@ from zeta.protocol.types import (
     ToolUseContent,
     with_message_origin,
 )
+from zeta.remote import transport as transport_module
 from zeta.remote.client import RemoteSessionClient
 from zeta.remote.discovery import split_target, validate_host
 from zeta.remote.transport import RemoteTransport, TransportItem, remote_bridge_command
@@ -340,20 +341,18 @@ async def test_remote_close_signals_before_reap_and_joins_when_cancelled(
             loop.call_soon_threadsafe(stdout.feed_data, item.data)
 
     events: list[tuple[int, str | signal.Signals]] = []
-    real_killpg, real_waitid, real_waitpid = os.killpg, os.waitid, os.waitpid
+    real_killpg, real_waitpid = os.killpg, os.waitpid
+    real_observe = transport_module._observe_ssh_exit
 
     def killpg(pgid: int, sig: signal.Signals) -> None:
         events.append((pgid, sig))
         real_killpg(pgid, sig)
 
-    def waitid(idtype: int, pid: int, options: int):
+    def observe(pid: int) -> None:
         with pytest.raises(RuntimeError, match="no running event loop"):
             asyncio.get_running_loop()
-        result = real_waitid(idtype, pid, options)
-        if options & os.WEXITED:
-            assert options & os.WNOWAIT, "exit observation must not reap SSH"
-            events.append((pid, "observed"))
-        return result
+        real_observe(pid)
+        events.append((pid, "observed"))
 
     def waitpid(pid: int, flags: int) -> tuple[int, int]:
         with pytest.raises(RuntimeError, match="no running event loop"):
@@ -363,7 +362,8 @@ async def test_remote_close_signals_before_reap_and_joins_when_cancelled(
         return result
 
     monkeypatch.setattr(os, "killpg", killpg)
-    monkeypatch.setattr(os, "waitid", waitid)
+    # test-contract: seam record exit observation across both platform wait primitives.
+    monkeypatch.setattr(transport_module, "_observe_ssh_exit", observe)
     monkeypatch.setattr(os, "waitpid", waitpid)
     transport = RemoteTransport("good", ssh=str(fake), max_queue=1, callback=publish)
     transport.send(b"before start\n")

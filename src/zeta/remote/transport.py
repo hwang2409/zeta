@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import os
 import queue
+import select
 import shlex
 import signal
 import subprocess
@@ -202,6 +203,14 @@ class RemoteTransport:
 
 def _observe_ssh_exit(pid: int) -> None:
     # Observe on a worker without reaping; only the transport owner may reap.
+    if not hasattr(os, "waitid"):
+        # Older macOS Python builds do not expose waitid. NOTE_EXIT observes
+        # the same child without consuming its status or depending on pipe EOF.
+        with contextlib.closing(select.kqueue()) as kq:
+            watch = select.kevent(pid, filter=select.KQ_FILTER_PROC, fflags=select.KQ_NOTE_EXIT)
+            with contextlib.suppress(ProcessLookupError):  # already exited, still unreaped
+                kq.control([watch], 1)
+        return
     while True:
         event = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
         if event.si_code != os.CLD_STOPPED:
