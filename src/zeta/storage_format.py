@@ -26,7 +26,7 @@ from typing import Any, Final, Self
 from ._unix_permissions import make_private_directory
 from .locking import format_lock, open_created, shape_lock
 
-WRITER_EPOCH: Final = 13
+WRITER_EPOCH: Final = 14
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -46,6 +46,7 @@ class StorageFeature(StrEnum):
     CHILD_RECOVERY = "child_recovery"
     PROVIDER_RECOVERY = "provider_recovery"
     CHILD_QUESTION_HOLD = "child_question_hold"
+    GOOGLE_ACCOUNT = "google_account"
 
 
 FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
@@ -59,6 +60,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.SESSION_RETENTION_ACTIVATION: 11,
     StorageFeature.TRANSCRIPT_TAIL_EVIDENCE: 12,
     StorageFeature.CHILD_RECOVERY: 13,
+    StorageFeature.GOOGLE_ACCOUNT: 14,
     # feature-branch epochs 14 and 15 collapse into main's single +1 epoch.
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
@@ -130,6 +132,10 @@ GATED_HOME_PATHS: Final[tuple[tuple[str, str], ...]] = (
 # Persisted mappings that reject unknown keys.  Names are wire-shape names, not
 # Python type names, so a conditional variant can be compared independently.
 ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
+    "oauth.google": frozenset({
+        "version", "access_mode", "project_id", "paid_tier_id", "region",
+        "api_endpoint", "account_binding",
+    }),
     "child_question_state": frozenset({
         "question_id", "state", "question", "options", "held_at_turn_limit",
         "ancestor_target_ids", "settlement_turn",
@@ -297,7 +303,9 @@ CLOSED_VARIANTS: Final[dict[str, frozenset[object]]] = {
     "child_resume.account_pins": frozenset({"pending", "selected"}),
     "approval.resolution_reason": APPROVAL_RESOLUTION_REASONS,
     "attention.kind": frozenset({"decision", "answer", "decided", "deferred"}),
-    "account.provider": frozenset({"anthropic", "codex"}),
+    "account.provider": frozenset({"anthropic", "codex", "google"}),
+    "oauth.google.version": frozenset({1}),
+    "oauth.google.access_mode": frozenset({"antigravity"}),
     "account_registry.version": frozenset({1}),
     "retention.phase": frozenset({
         "discover", "lease", "walk", "references", "ready", "quarantined", "removing"

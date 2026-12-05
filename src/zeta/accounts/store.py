@@ -13,7 +13,7 @@ import os
 import stat
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import (
     AbstractAsyncContextManager,
     AbstractContextManager,
@@ -23,9 +23,9 @@ from contextlib import (
     contextmanager,
 )
 from contextvars import ContextVar
-from enum import Enum
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, NewType, Protocol
 
 import httpx
 
@@ -35,7 +35,7 @@ from ..core.session_files import (
     read_session_file,
     require_off_loop_lock,
 )
-from ..core.thread_call import run_must_complete_thread_call
+from ..core.thread_call import run_must_complete_thread_call, run_owned_thread_call
 from ..oauth import (
     ACCOUNT_LOCK_TURN_WAIT_SECONDS,
     OAUTH_REFRESH_TIMEOUT_SECONDS,
@@ -47,10 +47,16 @@ from ..oauth import (
     raise_if_unreadable,
 )
 from ..storage_format import (
+    FEATURE_EPOCHS,
     DeleteValue,
     SetValue,
+    StorageFeature,
     open_writer,
 )
+
+if TYPE_CHECKING:
+    from ..providers.google import GoogleCredentialDriver
+
 from . import availability
 from .files import (
     exists as _exists,
@@ -65,7 +71,8 @@ from .files import (
     read_optional_bytes as _read_optional_bytes,
 )
 from .home import _RefreshTasks, home_identity
-from .publication import atomic_publish, publish_mapping
+from .migration_policy import LoginToKeep, UnreadableLogin, choose_login
+from .publication import atomic_publish, discard_credential_temps, publish_mapping
 from .registry import (
     _PROVIDERS,
     _UNSAFE_REGISTRY_WARNINGS,
@@ -135,8 +142,8 @@ class AccountStore(_AccountRegistry):
         self.registry = self.home / "accounts.json"
         self.accounts = self.home / "accounts"
         self._expected_identity: tuple[int, int] | None = None
-        # Only a root's AccountHomes owns refresh tasks; a bare store refreshes in its caller.
-        self._refreshes = refreshes
+        self._refreshes = refreshes if refreshes is not None else _RefreshTasks()
+        self._google_driver: GoogleCredentialDriver | None = None
 
     @contextmanager
     def _home(self) -> Iterator[int]:
@@ -229,10 +236,23 @@ class AccountStore(_AccountRegistry):
             )
             _fsync_directory(account_fd)
 
+    def _require_account_format(self, provider: str) -> None:
+        if provider != "google":
+            return
+        target = FEATURE_EPOCHS[StorageFeature.GOOGLE_ACCOUNT]
+        with open_writer(self.home) as lease:
+            current = lease.observed_epoch
+            if current < target:
+                raise AccountError(
+                    "Google account storage requires an idle home advance: "
+                    f"zeta storage-format advance --expected-epoch {current} --target-epoch {target}"
+                )
+
     @contextmanager
     def provider_login_lock(self, provider: str) -> Iterator[None]:
         if provider not in _PROVIDERS:
             raise ValueError("invalid account provider")
+        self._require_account_format(provider)
         with self._home() as home_fd:
             locks_fd = _mkdir_child_durable(home_fd, "account-locks")
             try:
@@ -251,6 +271,11 @@ class AccountStore(_AccountRegistry):
                 AccountId(*key.split(":", 1))
                 for key in self._read_registry(home_fd)["accounts"]
             ]
+
+    def is_registered(self, account: AccountId) -> bool:
+        """Read the atomic registry snapshot without a credential or registry lock."""
+        with self._home() as home_fd:
+            return str(account) in self._read_registry(home_fd)["accounts"]
 
     def public_identity(self, account: AccountId) -> dict[str, str]:
         """Name an already selected account without credentials or a writer lease."""
@@ -420,8 +445,13 @@ class AccountStore(_AccountRegistry):
                     allowed={"oauth.json", "usage.json", "publish-pending.json"},
                 )
                 remove_account_lock_directory(home_fd, account, remove=True)
+        self._credentials_changed(account)
         suffix = f"; cleared {account.provider} default" if cleared_default else ""
         return f"logged out {account}{suffix}"
+
+    def _credentials_changed(self, account: AccountId) -> None:
+        if account.provider == "google" and self._google_driver is not None:
+            self._google_driver.credentials_changed(account)
 
     def resolve_qualified_reference(self, value: str) -> AccountId:
         try:
@@ -448,6 +478,13 @@ class AccountStore(_AccountRegistry):
         owner = _registry_reference_index(value).get((account.provider, label))
         if owner is not None and owner != account:
             raise AccountError(f"account {account.provider}:{label} already exists")
+
+    def read_credentials(
+        self, account: AccountId, *, lock_timeout: float | None = None
+    ) -> OAuthTokens | None:
+        timeout = credential_wait_timeout_seconds() if lock_timeout is None else lock_timeout
+        with self.lifecycle_guard(account, timeout=timeout) as home_fd:
+            return _read_account_tokens(home_fd, account)
 
     def credential_path(self, account: AccountId) -> Path:
         return self.accounts / account.provider / account.name / "oauth.json"
@@ -546,7 +583,7 @@ class AccountStore(_AccountRegistry):
             with _open_account_directory(home_fd, account) as account_fd:
                 pending = _read_publication_pending(account_fd)
                 if registered:
-                    tokens = _read_optional_tokens(account_fd)
+                    tokens = _read_optional_tokens(account_fd, account)
                     if pending is not None:
                         _delete_publication_pending(account_fd)
                     return tokens
@@ -558,7 +595,8 @@ class AccountStore(_AccountRegistry):
                 ):
                     _delete_publication_pending(account_fd)
                     return None
-                tokens = _tokens_from_bytes(credential)
+                tokens = _account_tokens(account, _tokens_from_bytes(credential))
+                self._require_account_format(account.provider)
                 self._register_account(home_fd, account, value)
                 _delete_publication_pending(account_fd)
                 return tokens
@@ -666,16 +704,16 @@ class AccountStore(_AccountRegistry):
             try:
                 self._recover_account(home_fd, account)
             except AccountError:
-                pass  # an unreadable account file: _keep_token keeps it
+                pass  # an unreadable account file: choose_login keeps it
             try:
                 with _open_account_directory(home_fd, account) as account_fd:
                     account_tokens = _tokens_or_unreadable(account_fd, "oauth.json")
             except FileNotFoundError:
                 account_tokens = None
-            keep = _keep_token(
+            keep = choose_login(
                 account_tokens, _tokens_or_unreadable(home_fd, legacy_name)
             )
-            if keep is _Keep.BOTH:
+            if keep is LoginToKeep.BOTH:
                 warnings.append(
                     f"kept {self.credential_path(account)} and {legacy_path}: "
                     "could not tell which login is newer; delete the one you "
@@ -684,7 +722,7 @@ class AccountStore(_AccountRegistry):
                 logger.warning("%s", warnings[-1])
                 return
             # read before creating the account directory: a failed read leaves no trace
-            tokens = _read_tokens(home_fd, legacy_name) if keep is _Keep.LEGACY else None
+            tokens = _read_tokens(home_fd, legacy_name) if keep is LoginToKeep.LEGACY else None
             with _account_directory(home_fd, account) as account_fd:
                 if tokens is not None:
                     self._stage_account_tokens(account_fd, account, tokens)
@@ -696,10 +734,8 @@ class AccountStore(_AccountRegistry):
     def _stage_account_tokens(
         self, account_fd: int, account: AccountId, tokens: OAuthTokens
     ) -> None:
-        tokens = _effective_tokens(account_fd, tokens)
-        publish_mapping(
-            self.home, account_fd, "oauth.json", tokens.to_dict(), atomic_publish
-        )
+        tokens = _effective_tokens(account_fd, account, tokens)
+        _publish_tokens(self.home, account_fd, tokens)
         credential = _read_optional_bytes(account_fd, "oauth.json")
         if credential is None:
             raise AccountError("OAuth credentials are invalid; login required")
@@ -785,6 +821,33 @@ class _CredentialDriver(Protocol):
     def auth_headers(self, token: str) -> dict[str, str]: ...
 
 
+CredentialGeneration = NewType("CredentialGeneration", bytes)
+
+
+@dataclass(frozen=True, slots=True)
+class ExistingCredentialAttempt:
+    token: str = field(repr=False)
+    generation: CredentialGeneration = field(repr=False)
+
+
+class CredentialGuardLease:
+    """A stack acquired off-loop that can be transferred to publication exactly once."""
+
+    def __init__(self, stack: ExitStack, home_fd: int) -> None:
+        self.home_fd = home_fd
+        self._stack: ExitStack | None = stack
+
+    def transfer(self) -> Callable[[], None]:
+        if self._stack is None:
+            raise RuntimeError("credential guard lease already transferred")
+        stack, self._stack = self._stack, None
+        return stack.close
+
+    async def aclose(self) -> None:
+        if self._stack is not None:
+            await run_must_complete_thread_call(self.transfer())
+
+
 class AccountCredentials:
     """Own one account's credential lifecycle behind a provider-facing seam."""
 
@@ -798,16 +861,18 @@ class AccountCredentials:
         self.auth_error_type = driver.auth_error_type
         self.http_error_type = driver.http_error_type
         self.provider_label = driver.provider_label
-        self._async_lock = asyncio.Lock()
 
     def read(self, *, lock_timeout: float | None = None) -> OAuthTokens | None:
-        with self.store.lifecycle_guard(
-            self.account,
-            timeout=credential_wait_timeout_seconds()
-            if lock_timeout is None
-            else lock_timeout,
-        ) as home_fd:
-            return _read_account_tokens(home_fd, self.account)
+        return self.store.read_credentials(self.account, lock_timeout=lock_timeout)
+
+    @asynccontextmanager
+    async def credential_snapshot(self) -> AsyncIterator[OAuthTokens | None]:
+        async with self._async_guard(
+            registry=False, timeout=credential_wait_timeout_seconds()
+        ) as lease:
+            yield await run_must_complete_thread_call(
+                lambda: _read_account_tokens(lease.home_fd, self.account)
+            )
 
     def save(
         self,
@@ -819,7 +884,17 @@ class AccountCredentials:
         with self.store.credential_guard(self.account, timeout=lock_timeout) as home_fd:
             if cancel_event is not None and cancel_event.is_set():
                 return
-            self._publish(home_fd, tokens)
+            try:
+                self._publish(home_fd, tokens)
+                self.store._refreshes.login_published(self.store, self.account)
+            except RuntimeError as exc:
+                if self._google_login_required(exc):
+                    self._note_google_login_required()
+                raise
+            self.store._credentials_changed(self.account)
+            if self.account.provider == "google":
+                self._clear_google_auth_error()
+                return
         from .usage import clear_auth_error
 
         # after the credential locks: a usage refresh takes usage.lock, then them
@@ -827,6 +902,30 @@ class AccountCredentials:
             clear_auth_error(self.store, self.account)
         except OSError:
             pass  # the login is saved; the next usage refresh rewrites the label
+
+    def _google_login_required(self, exc: RuntimeError) -> bool:
+        return self.account.provider == "google" and getattr(exc, "kind", None) == "login_required"
+
+    def _clear_google_auth_error(self) -> None:
+        from .usage import _clear_auth_error_locked
+
+        try:
+            _clear_auth_error_locked(self.store, self.account)
+        except OSError:
+            pass  # The new credential is already durable.
+
+    def _note_google_login_required(self) -> None:
+        from .usage import _note_google_login_required
+
+        try:
+            _note_google_login_required(self.store, self.account)
+        except OSError:
+            pass  # Keep the original typed refusal if status storage is unavailable.
+
+    async def note_google_login_required(self, expected: OAuthTokens) -> None:
+        async with self.credential_snapshot() as current:
+            if current == expected:
+                await run_must_complete_thread_call(self._note_google_login_required)
 
     def bootstrap(self) -> OAuthTokens | None:
         with self.store.credential_guard(
@@ -852,15 +951,31 @@ class AccountCredentials:
         turn's retry loop pass ``credential_wait_timeout_seconds()``.
         """
         timeout = ACCOUNT_LOCK_TURN_WAIT_SECONDS if lock_timeout is None else lock_timeout
-        return await self._token(client, timeout, refresh=False)
+        return (await self._token(client, timeout)).token
 
     async def refresh_token(self, client: httpx.AsyncClient) -> str:
-        return await self._token(client, ACCOUNT_LOCK_TURN_WAIT_SECONDS, refresh=True)
+        return (await self._token(client, ACCOUNT_LOCK_TURN_WAIT_SECONDS, refresh=True)).token
+
+    async def access_existing_token(self, client: httpx.AsyncClient) -> str:
+        """Use only the selected account; never bootstrap ambient credentials."""
+        return (await self._token(client, ACCOUNT_LOCK_TURN_WAIT_SECONDS, existing=True)).token
 
     async def refresh_existing_token(self, client: httpx.AsyncClient) -> str:
         """Refresh a catalog account without registry lookup or bootstrap."""
+        return (await self._token(client, credential_wait_timeout_seconds(), refresh=True, existing=True)).token
+
+    async def access_existing_attempt(
+        self, client: httpx.AsyncClient, borrow: AbstractAsyncContextManager[httpx.AsyncClient],
+    ) -> ExistingCredentialAttempt:
+        return await self._token(client, ACCOUNT_LOCK_TURN_WAIT_SECONDS, existing=True, borrow=borrow)
+
+    async def refresh_existing_attempt(
+        self, client: httpx.AsyncClient, borrow: AbstractAsyncContextManager[httpx.AsyncClient],
+        failed_generation: CredentialGeneration,
+    ) -> ExistingCredentialAttempt:
         return await self._token(
-            client, credential_wait_timeout_seconds(), refresh=True, existing=True
+            client, credential_wait_timeout_seconds(), refresh=True, existing=True,
+            borrow=borrow, failed_generation=failed_generation,
         )
 
     async def _token(
@@ -868,71 +983,68 @@ class AccountCredentials:
         client: httpx.AsyncClient,
         timeout: float,
         *,
-        refresh: bool,
+        refresh: bool = False,
         existing: bool = False,
-    ) -> str:
+        borrow: AbstractAsyncContextManager[httpx.AsyncClient] | None = None,
+        failed_generation: CredentialGeneration | None = None,
+    ) -> ExistingCredentialAttempt:
         owner = self.store._refreshes
-        if owner is None:
-            async with self._async_lock:
-                return await self._prepare_token(client, timeout, refresh=refresh, existing=existing)
+        bounded = existing and borrow is not None
         async with owner.reserve(self.store, self.account) as task:
             if task is not None:
                 return await owner.observe(task, join=False)
             lending = _refresh_client_borrow.get()
-            borrow = lending[1] if not existing and lending and lending[0] is client else None
-            return await self._prepare_token(
-                client, timeout, refresh=refresh, existing=existing, borrow=borrow
-            )
+            if borrow is None and not existing and lending and lending[0] is client:
+                borrow = lending[1]
+            return await self._prepare_token(client, timeout, refresh, existing, borrow, failed_generation, bounded)
 
     async def _prepare_token(
         self,
         client: httpx.AsyncClient,
         timeout: float,
-        *,
         refresh: bool,
         existing: bool,
-        borrow: AbstractAsyncContextManager[httpx.AsyncClient] | None = None,
-    ) -> str:
+        borrow: AbstractAsyncContextManager[httpx.AsyncClient] | None,
+        failed_generation: CredentialGeneration | None,
+        bounded: bool,
+    ) -> ExistingCredentialAttempt:
         owner = self.store._refreshes
-        observed = await asyncio.to_thread(self._token_snapshot) if owner is not None and refresh else None
+        observed = await asyncio.to_thread(self._token_snapshot) if refresh and failed_generation is None else None
         async with AsyncExitStack() as guard:
-            if not existing and not await asyncio.to_thread(
-                self.store.contains, self.account, timeout=timeout
-            ):
-                async with self._async_guard(registry=True, timeout=timeout) as home_fd:
-                    tokens = await run_must_complete_thread_call(
-                        lambda: self._bootstrap_locked(home_fd)
-                    )
+            if not existing and not await asyncio.to_thread(self.store.contains, self.account, timeout=timeout):
+                async with self._async_guard(registry=True, timeout=timeout) as lease:
+                    tokens = await run_must_complete_thread_call(lambda: self._bootstrap_locked(lease.home_fd))
                     if not refresh and tokens.is_valid():
-                        return tokens.access_token
+                        return await run_must_complete_thread_call(lambda: self._existing_attempt(lease.home_fd))
                 refresh = True  # Preserve the bootstrap path's refresh after reacquiring.
-            home_fd = await guard.enter_async_context(
-                self._async_guard(registry=False, timeout=timeout)
-            )
-            tokens = await run_must_complete_thread_call(
-                lambda: _read_account_tokens(home_fd, self.account)
+            lease = await guard.enter_async_context(self._async_guard(registry=False, timeout=timeout))
+            if owner.requires_login(self.store, self.account):
+                raise self.login_required_error()
+            tokens, generation = await run_must_complete_thread_call(
+                lambda: _read_account_credential(lease.home_fd, self.account)
             )
             if tokens is None:
                 raise self.login_required_error()
-            if not refresh and tokens.is_valid():
-                return tokens.access_token
+            rotated = failed_generation is not None and failed_generation != generation
+            if tokens.is_valid() and (not refresh or rotated or observed is not None and tokens != observed):
+                return ExistingCredentialAttempt(tokens.access_token, generation)
 
-            if owner is None:
-                return await self._refresh_locked(home_fd, tokens, client)
-
-            async def refresh_and_release() -> str:
-                # Publish, then release the guards, then the client borrow.
+            async def refresh_and_release() -> ExistingCredentialAttempt:
                 async with AsyncExitStack() as transport, guard.pop_all():
-                    if observed is not None and tokens != observed and tokens.is_valid():
-                        return tokens.access_token
-                    refresh_client = (
-                        client if borrow is None else await transport.enter_async_context(borrow)
-                    )
-                    return await self._refresh_locked(home_fd, tokens, refresh_client)
+                    refresh_client = client if borrow is None else await transport.enter_async_context(borrow)
+                    return await self._refresh_locked(lease, tokens, refresh_client)
 
-            # Transfer the guards before caller cancellation can unwind this stack.
-            task = owner.start(self.store, self.account, refresh_and_release())
+            task = owner.start(
+                self.store, self.account, refresh_and_release(),
+                bounded=bounded, network_timeout=OAUTH_REFRESH_TIMEOUT_SECONDS,
+            )
             return await owner.observe(task, join=borrow is None)
+
+    def _existing_attempt(self, home_fd: int) -> ExistingCredentialAttempt:
+        tokens, generation = _read_account_credential(home_fd, self.account)
+        if tokens is None:
+            raise self.login_required_error()
+        return ExistingCredentialAttempt(tokens.access_token, generation)
 
     def _token_snapshot(self) -> OAuthTokens | None:
         # Only the read under the credential guard is authoritative.
@@ -963,42 +1075,59 @@ class AccountCredentials:
         return self._driver.beta_header()  # type: ignore[attr-defined, no-any-return]
 
     async def _refresh_locked(
-        self, home_fd: int, tokens: OAuthTokens, client: httpx.AsyncClient
-    ) -> str:
+        self, lease: CredentialGuardLease, tokens: OAuthTokens, client: httpx.AsyncClient
+    ) -> ExistingCredentialAttempt:
+        owner = self.store._refreshes
+        remaining = owner.begin_network()
         try:
-            refreshed = await asyncio.wait_for(
-                self.refresh(tokens.refresh_token, client),
-                timeout=OAUTH_REFRESH_TIMEOUT_SECONDS,
-            )
+            refreshed = await asyncio.wait_for(self.refresh(tokens.refresh_token, client), timeout=remaining)
         except TimeoutError as exc:
+            if self.account.provider == "google":
+                from ..providers.google_wire import GoogleWireError
+
+                raise GoogleWireError("token_refresh", "transient") from None
             outcome = classify_oauth_refresh_failure(exception=exc)
             raise self.http_error_type(
                 f"{self.provider_label} OAuth token refresh stalled",
                 retryable=outcome is OAuthRefreshFailure.TRANSIENT,
             ) from exc
-        await run_must_complete_thread_call(lambda: self._write(home_fd, refreshed))
-        return refreshed.access_token
+        except RuntimeError as exc:
+            if self._google_login_required(exc):
+                await run_must_complete_thread_call(self._note_google_login_required)
+            raise
+        if tokens.provider_state is not None:
+            refreshed = replace(
+                refreshed, email=tokens.email, workspace=tokens.workspace,
+                provider_state=tokens.provider_state,
+            )
+        def write() -> ExistingCredentialAttempt:
+            self._write(lease.home_fd, refreshed)
+            result = self._existing_attempt(lease.home_fd)
+            self.store._credentials_changed(self.account)
+            if tokens.provider_state is not None:
+                self._clear_google_auth_error()
+            return result
+
+        return await owner.publish(write, lease.transfer)
 
     def _write(self, home_fd: int, tokens: OAuthTokens) -> None:
+        self.store._require_account_format(self.account.provider)
         with _account_directory(home_fd, self.account) as account_fd:
-            tokens = _effective_tokens(account_fd, tokens)
-            publish_mapping(
-                self.store.home,
-                account_fd,
-                "oauth.json",
-                tokens.to_dict(),
-                atomic_publish,
-            )
+            discard_credential_temps(account_fd)
+            tokens = _effective_tokens(account_fd, self.account, tokens)
+            _publish_tokens(self.store.home, account_fd, tokens)
             _fsync_directory(account_fd)
             _verify_tokens(account_fd, tokens)
 
     def _publish(self, home_fd: int, tokens: OAuthTokens) -> None:
+        self.store._require_account_format(self.account.provider)
         value = self.store._read_registry(home_fd)
         self.store._check_reference_available(value, self.account, self.account.name)
         registered = str(self.account) in value["accounts"]
         if registered:
             self._write(home_fd, tokens)
             return
+        _account_tokens(self.account, tokens)
         self.store._refuse_orphaning_registration(home_fd, self.account)
         with _account_directory(home_fd, self.account) as account_fd:
             self.store._stage_account_tokens(account_fd, self.account, tokens)
@@ -1013,23 +1142,32 @@ class AccountCredentials:
         )
 
     @asynccontextmanager
-    async def _async_guard(self, *, registry: bool, timeout: float) -> Iterator[int]:
-        stack = ExitStack()
-        guard = (
-            self.store.credential_guard(self.account, timeout=timeout)
-            if registry
-            else self.store.lifecycle_guard(self.account, timeout=timeout)
-        )
-        home_fd = await asyncio.to_thread(stack.enter_context, guard)
-        try:
-            yield home_fd
-        finally:
-            release = asyncio.create_task(asyncio.to_thread(stack.close))
+    async def _async_guard(self, *, registry: bool, timeout: float) -> AsyncIterator[CredentialGuardLease]:
+        guard = self.store.credential_guard if registry else self.store.lifecycle_guard
+
+        def acquire() -> tuple[ExitStack, int]:
+            stack = ExitStack()
+            return stack, stack.enter_context(guard(self.account, wait=False))
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
             try:
-                await asyncio.shield(release)
-            except asyncio.CancelledError:
-                await release
-                raise
+                stack, home_fd = await run_owned_thread_call(
+                    acquire, lambda result: result[0].close(), close_is_thread_safe=True,
+                )
+            except AccountLockBusyError as exc:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise AccountCredentialLockTimeoutError(self.account) from exc
+                await asyncio.sleep(min(0.05, remaining))
+            else:
+                break
+        lease = CredentialGuardLease(stack, home_fd)
+        try:
+            yield lease
+        finally:
+            await lease.aclose()
 
 
 @contextmanager
@@ -1188,17 +1326,46 @@ def _delete_publication_pending(directory_fd: int) -> None:
     _fsync_directory(directory_fd)
 
 
-def _effective_tokens(directory_fd: int, tokens: OAuthTokens) -> OAuthTokens:
-    current = _read_optional_bytes(directory_fd, "oauth.json")
-    if current is None or (tokens.email is not None and tokens.workspace is not None):
-        return tokens
-    previous = _tokens_from_bytes(current)
-    return OAuthTokens(
-        tokens.access_token,
-        tokens.refresh_token,
-        tokens.expires_at,
-        tokens.email or previous.email,
-        tokens.workspace or previous.workspace,
+def _account_tokens(account: AccountId, tokens: OAuthTokens) -> OAuthTokens:
+    if (account.provider == "google") != (tokens.provider_state is not None):
+        raise AccountError("OAuth provider state does not match the account; login required")
+    return tokens
+
+
+def _effective_tokens(directory_fd: int, account: AccountId, tokens: OAuthTokens) -> OAuthTokens:
+    # A complete provider state comes from the credential owner. Do not borrow
+    # identity metadata from a previous account when publishing a new login.
+    if tokens.provider_state is not None:
+        current = _read_optional_bytes(directory_fd, "oauth.json")
+        if current is not None:
+            previous_state = _account_tokens(account, _tokens_from_bytes(current)).provider_state
+            if previous_state is None or previous_state.account_binding != tokens.provider_state.account_binding:
+                from ..providers.google_wire import GoogleWireError
+
+                raise GoogleWireError("identity", "login_required")
+    else:
+        current = _read_optional_bytes(directory_fd, "oauth.json")
+        if current is not None and (
+            tokens.email is None or tokens.workspace is None or account.provider == "google"
+        ):
+            previous = _account_tokens(account, _tokens_from_bytes(current))
+            tokens = replace(
+                tokens,
+                email=tokens.email or previous.email,
+                workspace=tokens.workspace or previous.workspace,
+                provider_state=previous.provider_state,
+            )
+    return _account_tokens(account, tokens)
+
+
+def _publish_tokens(home: Path, directory_fd: int, tokens: OAuthTokens) -> None:
+    payload = tokens.to_dict()
+    if tokens.provider_state is None:
+        publish_mapping(home, directory_fd, "oauth.json", payload, atomic_publish)
+        return
+    publish_mapping(
+        home, directory_fd, "oauth.json", payload, atomic_publish,
+        delete={"email", "workspace"} - payload.keys(), broad=("provider_state",),
     )
 
 
@@ -1208,18 +1375,24 @@ def _verify_tokens(directory_fd: int, expected: OAuthTokens) -> None:
 
 
 def _read_account_tokens(home_fd: int, account: AccountId) -> OAuthTokens | None:
+    return _read_account_credential(home_fd, account)[0]
+
+
+def _read_account_credential(home_fd: int, account: AccountId) -> tuple[OAuthTokens | None, CredentialGeneration]:
     try:
         with _open_account_directory(home_fd, account) as account_fd:
-            if not _exists(account_fd, "oauth.json"):
-                return None
-            return _read_tokens(account_fd, "oauth.json")
+            credential = _read_optional_bytes(account_fd, "oauth.json")
+            if credential is not None:
+                tokens = _account_tokens(account, _tokens_from_bytes(credential))
+                return tokens, CredentialGeneration(hashlib.sha256(credential).digest())
     except FileNotFoundError:
-        return None
+        pass
     except AccountError:
         raise
-    except OSError as exc:
+    except (OSError, ValueError, TypeError) as exc:
         raise_if_unreadable(exc, "OAuth credentials file")
         raise AccountError("OAuth credentials are invalid; login required") from exc
+    return None, CredentialGeneration(b"")
 
 
 def _listed_tokens(home_fd: int, account: AccountId) -> OAuthTokens | None:
@@ -1247,57 +1420,17 @@ def _read_tokens(directory_fd: int, name: str) -> OAuthTokens:
         raise AccountError("OAuth credentials are invalid; login required") from exc
 
 
-class _Unreadable(Enum):
-    TOKENS = "unreadable"
-
-
-class _Keep(Enum):
-    """Which login migration keeps when legacy and account credentials meet."""
-
-    LEGACY = "legacy"
-    ACCOUNT = "account"
-    BOTH = "both"
-
-
 def _tokens_or_unreadable(
     directory_fd: int, name: str
-) -> OAuthTokens | None | _Unreadable:
+) -> OAuthTokens | None | UnreadableLogin:
     try:
         credential = _read_optional_bytes(directory_fd, name)
         return None if credential is None else _tokens_from_bytes(credential)
     except (AccountError, OSError):
-        return _Unreadable.TOKENS
+        return UnreadableLogin.TOKENS
 
 
-def _keep_token(
-    account: OAuthTokens | None | _Unreadable, legacy: OAuthTokens | None | _Unreadable
-) -> _Keep:
-    """Choose between accounts/<p>/default/oauth.json and a legacy <p>-oauth.json.
-
-    The newer login has the later expires_at: every refresh moves it forward.
-    mtime is not used because copying or restoring a home resets mtimes, so an
-    older token can carry the newer mtime. A missing account file lets the
-    legacy login win; anything that cannot prove which is newer (a tie, an
-    unreadable file, a missing expires_at, which reads as 0) keeps both files.
-    """
-
-    if account is None:
-        return _Keep.LEGACY
-    # compare parsed tokens only: two unreadable files are equal sentinels
-    if not isinstance(account, OAuthTokens) or not isinstance(legacy, OAuthTokens):
-        return _Keep.BOTH
-    if account == legacy:
-        return _Keep.ACCOUNT
-    if not min(account.expires_at, legacy.expires_at) > 0:
-        return _Keep.BOTH
-    if legacy.expires_at > account.expires_at:
-        return _Keep.LEGACY
-    if account.expires_at > legacy.expires_at:
-        return _Keep.ACCOUNT
-    return _Keep.BOTH
-
-
-def _read_optional_tokens(directory_fd: int) -> OAuthTokens | None:
+def _read_optional_tokens(directory_fd: int, account: AccountId) -> OAuthTokens | None:
     try:
         credential = _read_optional_bytes(directory_fd, "oauth.json")
     except OSError as exc:
@@ -1305,7 +1438,7 @@ def _read_optional_tokens(directory_fd: int) -> OAuthTokens | None:
         if exc.errno == errno.ELOOP:  # a symlinked login is a bad login, as in _read_tokens
             raise AccountError("OAuth credentials are invalid; login required") from exc
         raise
-    return None if credential is None else _tokens_from_bytes(credential)
+    return None if credential is None else _account_tokens(account, _tokens_from_bytes(credential))
 
 
 def _children(directory: Path) -> list[Path]:
@@ -1334,16 +1467,21 @@ def _failed_path(home: Path, name: str) -> Path:
     )
 
 
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError("duplicate OAuth credential field")
+    return value
+
+
 def _tokens_from_bytes(credential: bytes) -> OAuthTokens:
     try:
-        value = json.loads(credential)
+        value = json.loads(credential, object_pairs_hook=_unique_object)
         if not isinstance(value, Mapping):
             raise TypeError
         return OAuthTokens.from_mapping(value, error_type=AccountError)
-    except AccountError:
+    except (AccountError, ValueError, TypeError, RecursionError, OverflowError):
         raise AccountError("OAuth credentials are invalid; login required") from None
-    except (ValueError, TypeError, json.JSONDecodeError) as exc:
-        raise AccountError("OAuth credentials are invalid; login required") from exc
 
 
 def _exists_regular(directory_fd: int, name: str) -> bool:

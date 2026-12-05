@@ -50,6 +50,7 @@ from zeta.memory import entry_store
 from zeta.memory.entry_history import EntryMemoryHistoryMixin
 from zeta.memory.entry_store import _exact_dict
 from zeta.memory.entry_sync import parse_resolution_candidates
+from zeta.oauth import GoogleAccountState
 from zeta.project_errors import ProjectRegistryError
 from zeta.project_inbox_sent import _v2
 from zeta.project_memory_history import ProjectMemoryHistoryMixin
@@ -578,6 +579,20 @@ def test_strict_production_validators_are_bound_to_registry(tmp_path: Path) -> N
         "held_at_turn_limit": True, "ancestor_target_ids": [None], "settlement_turn": 2,
     }
     cases = [
+        ShapeCase(
+            "oauth.google",
+            GoogleAccountState.from_mapping,
+            {
+                "version": 1,
+                "access_mode": "antigravity",
+                "project_id": "fake-project",
+                "paid_tier_id": "fake-tier",
+                "region": "fake-region",
+                "api_endpoint": "https://fake.googleapis.com",
+                "account_binding": "a" * 64,
+            },
+            frozenset({"version", "access_mode", "project_id", "paid_tier_id", "api_endpoint", "account_binding"}),
+        ),
         ShapeCase("child_question_state", store_entry("child_question_state"), question,
                   frozenset(question) - {"settlement_turn"}),
         ShapeCase("child_resume", validate_child_resume, resume, frozenset(resume)),

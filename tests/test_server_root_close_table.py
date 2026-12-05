@@ -183,7 +183,7 @@ async def mcp_retirement(root: Root, monkeypatch: pytest.MonkeyPatch) -> dict[st
 
 
 async def refresh_publish(root: Root, monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
-    """R4: close freezes homes first and returns only after the rotated token is durable."""
+    """R4: close seals home admission first and returns only after the rotated token is durable."""
     homes = root.server._account_homes
     assert isinstance(homes, AccountHomes)
     path = root.server.home / "account" / "home"
@@ -192,24 +192,29 @@ async def refresh_publish(root: Root, monkeypatch: pytest.MonkeyPatch) -> dict[s
     await asyncio.to_thread(home.adapter().save, OAuthTokens("old-access", "old-refresh", 1))
     closes = []
     real_close = AccountHomes._close
+    real_stop = AccountHomes.begin_stop
+    admission_closed = asyncio.Event()
     joining, joined_receipts = asyncio.Event(), asyncio.Event()
 
-    async def counted(self: AccountHomes) -> None:
+    def observed_stop(self, **kwargs):
+        snapshot = real_stop(self, **kwargs)
+        admission_closed.set()
+        return snapshot
+
+    async def counted(self, snapshot):
         closes.append(self)
         joining.set()
-        await real_close(self)
+        await real_close(self, snapshot)
         joined_receipts.set()
 
-    # test-contract: seam count the homes' one final drain and mark its receipt join.
+    # test-contract: seam observe the root's admission transition and receipt join.
+    monkeypatch.setattr(AccountHomes, "begin_stop", observed_stop)
     monkeypatch.setattr(AccountHomes, "_close", counted)
     try:
         refresh = asyncio.create_task(own_client(home))
         await home.next_exchange()
         closing = asyncio.create_task(root.server.close())
-        async with asyncio.timeout(10):
-            # test-contract: seam the freeze has no public signal before close returns.
-            while homes._drain is None:
-                await asyncio.sleep(0)
+        await await_or_fail(admission_closed.wait(), what="home admission is closed")
         # a waiter that arrives during close joins the refresh already in flight
         joined = asyncio.create_task(own_client(home))
         try:

@@ -16,7 +16,7 @@ import pytest
 from tests.support.owned import await_or_fail
 from tests.support.storage_homes import initialize_storage_home
 from zeta.accounts import AccountError, AccountId
-from zeta.accounts.home import AccountHome, AccountHomes
+from zeta.accounts.home import AccountHome, AccountHomes, keep_request_admission
 from zeta.accounts.store import AccountCredentials
 from zeta.codex import CodexHTTPError
 from zeta.core.abort import AbortSignal
@@ -95,10 +95,9 @@ async def own_client(
 
 
 def closing(home: Home) -> tuple[asyncio.Task[None], int]:
-    """Start final close; report how many in-flight refreshes its frozen drain must join."""
+    """Start final close; report how many in-flight refreshes its stop snapshot must join."""
 
-    home.homes.freeze()
-    draining = sum(not receipt.done() for receipt in home.homes._drain or ())
+    draining = home.homes.begin_stop(close_request_admission=keep_request_admission).pending_count
     close = asyncio.create_task(home.homes.close())
     close.add_done_callback(lambda _done: home.order.append("home closed"))
     return close, draining
@@ -211,7 +210,7 @@ async def backend_close(home: Home) -> dict[str, object]:
     return {"waiters": (waited, after), "read at backend close": at_close.refresh_token}
 
 
-async def server_freeze(home: Home) -> dict[str, object]:
+async def server_stop(home: Home) -> dict[str, object]:
     sweep = on_thread_loop(home, own_client)
     await home.next_exchange()
     close, draining = closing(home)
@@ -221,8 +220,8 @@ async def server_freeze(home: Home) -> dict[str, object]:
     return {"waiters": (result,), "draining": draining, "order": tuple(home.order)}
 
 
-async def refresh_after_freeze(home: Home) -> dict[str, object]:
-    home.homes.freeze()
+async def refresh_after_stop(home: Home) -> dict[str, object]:
+    home.homes.begin_stop(close_request_admission=keep_request_admission)
     home.allow(2)  # lets an unowned refresh finish, so the old base fails at the assertion
     return {"waiters": (await outcome(asyncio.create_task(lent_client(home))),
                         await outcome(asyncio.create_task(own_client(home))))}
@@ -374,10 +373,10 @@ ROWS = {
         "waiters": ("new-access-1", "cancelled")}),
     "backend-close": (backend_close, 1, {
         "waiters": ("cancelled", "new-access-1"), "read at backend close": "new-refresh-1"}),
-    "server-freeze": (server_freeze, 1, {
+    "server-stop": (server_stop, 1, {
         "waiters": ("new-access-1",), "draining": 1,
         "order": ("exchange returned", "home closed")}),
-    "refresh-after-freeze": (refresh_after_freeze, 0, {
+    "refresh-after-stop": (refresh_after_stop, 0, {
         "waiters": ("account home is closing", "account home is closing")}),
     "two-aliased-adapters": (aliased_adapters, 1, {
         "waiters": ("new-access-1", "new-access-1")}),
@@ -427,3 +426,131 @@ async def test_account_home_owns_refresh_and_publish(
         assert await home.durable() == f"new-refresh-{refreshes}", "rotated token is durable"
     else:
         assert await home.durable() == expected.get("durable refresh token", "old-refresh")
+
+
+def test_publication_deadline_does_not_join_daemon_or_accept_late_token(tmp_path, monkeypatch):
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    original = AccountCredentials._write
+    synthetic = OAuthTokens("expired", "fake-refresh", 1)
+    rotated = OAuthTokens("late-access", "late-refresh", 4_000_000_000)
+    path = tmp_path / "home"
+    initialize_storage_home(path)
+
+    def block_publication(credentials, fd, tokens):
+        entered.set()
+        try:
+            assert release.wait(timeout=5), "test must release the fake disk"
+            return original(credentials, fd, tokens)
+        finally:
+            finished.set()
+
+    async def provider_refresh(self, token, client):
+        assert token == synthetic.refresh_token
+        return rotated
+
+    async def run(homes):
+        bound = await asyncio.to_thread(homes.open, path)
+        credentials = bound.credentials("codex", ACCOUNT)
+        await asyncio.to_thread(credentials.save, synthetic)
+        # test-contract: seam make only rotated credential publication block.
+        monkeypatch.setattr(AccountCredentials, "_write", block_publication)
+        monkeypatch.setattr(AccountCredentials, "refresh", provider_refresh)
+        async with _REAL_CLIENT(transport=httpx.MockTransport(lambda _: pytest.fail("network"))) as client:
+            @asynccontextmanager
+            async def borrow():
+                yield client
+
+            with pytest.raises(AccountError, match="token save result unknown; re-login required"):
+                await await_or_fail(credentials.access_existing_attempt(client, borrow()), what="save deadline")
+        await await_or_fail(homes.close(), what="logical receipt joins without the daemon")
+        return credentials
+
+    from zeta.accounts import store as account_store
+
+    # test-contract: seam shorten this fake attempt's admitted deadline.
+    monkeypatch.setattr(account_store, "OAUTH_REFRESH_TIMEOUT_SECONDS", 0.3)
+    homes = AccountHomes()
+    try:
+        credentials = asyncio.run(run(homes))
+        assert entered.is_set()
+        assert not finished.is_set(), "asyncio.run joined a blocked credential write"
+    finally:
+        release.set()
+    assert finished.wait(timeout=5)
+    assert credentials.read(lock_timeout=5) == rotated
+
+    async def refuse_late_token():
+        async with _REAL_CLIENT(transport=httpx.MockTransport(lambda _: pytest.fail("network"))) as client:
+            with pytest.raises(credentials.auth_error_type, match="log in first"):
+                await credentials.access_existing_token(client)
+
+    asyncio.run(refuse_late_token())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("stage", "replaced"), [
+    ("create", False), ("file-fsync", False), ("rename", False),
+    ("directory-fsync", True), ("verify", True), ("notify", True),
+])
+async def test_credential_fault_never_returns_unverified_attempt(tmp_path, monkeypatch, stage, replaced):
+    import os
+    import stat
+
+    from zeta.accounts import publication, store
+
+    path = tmp_path / "home"
+    initialize_storage_home(path)
+    original = OAuthTokens("expired", "old-refresh", 1)
+    rotated = OAuthTokens("not-returned", "new-refresh", 4_000_000_000)
+    hits = []
+    homes = AccountHomes()
+
+    def fail(callback, trigger=lambda *a, **kw: True):
+        def call(*args, **kwargs):
+            if threading.current_thread().name == "credential-publication" and trigger(*args, **kwargs):
+                hits.append(stage)
+                raise OSError("synthetic persistence failure")
+            return callback(*args, **kwargs)
+        return call
+
+    async def refresh(self, token, client):
+        assert token == original.refresh_token
+        return rotated
+
+    try:
+        home = await asyncio.to_thread(homes.open, path)
+        credentials = home.credentials("codex", ACCOUNT)
+        await asyncio.to_thread(credentials.save, original)
+        with monkeypatch.context() as faults:
+            # test-contract: seam inject specific filesystem and publication completion failures.
+            faults.setattr(AccountCredentials, "refresh", refresh)
+            if stage == "create":
+                faults.setattr(publication, "open_session_file", fail(publication.open_session_file, lambda fd, name, flags: flags & os.O_EXCL))
+            elif stage == "file-fsync":
+                faults.setattr(os, "fsync", fail(os.fsync, lambda fd: stat.S_ISREG(os.fstat(fd).st_mode)))
+            elif stage == "rename":
+                faults.setattr(os, "replace", fail(os.replace, lambda src, dest, **kw: dest == "oauth.json"))
+            elif stage == "directory-fsync":
+                # test-contract: seam fail the canonical file directory sync.
+                faults.setattr(store, "_fsync_directory", fail(store._fsync_directory))
+            elif stage == "verify":
+                # test-contract: seam fail the post-rename verification.
+                faults.setattr(store, "_verify_tokens", fail(store._verify_tokens))
+            else:
+                # test-contract: seam fail cache notification after durability.
+                faults.setattr(type(credentials.store), "_credentials_changed", fail(type(credentials.store)._credentials_changed))
+
+            async with _REAL_CLIENT(transport=httpx.MockTransport(lambda _: pytest.fail("network"))) as client:
+                @asynccontextmanager
+                async def borrow():
+                    yield client
+
+                with pytest.raises((AccountError, OSError)):
+                    await await_or_fail(credentials.access_existing_attempt(client, borrow()), what="publication fault")
+                with pytest.raises(credentials.auth_error_type, match="log in first"):
+                    await await_or_fail(credentials.access_existing_attempt(client, borrow()), what="quarantine")
+        assert hits == [stage], "no publication retry or second owner may write"
+        assert await await_or_fail(asyncio.to_thread(credentials.read), what="read canonical credentials") == (rotated if replaced else original)
+        assert not list(path.rglob(".oauth.json.*.tmp"))
+    finally:
+        await homes.close()

@@ -19,6 +19,8 @@ from typing import (
     runtime_checkable,
 )
 
+from ..core.http_privacy import UpstreamResponse
+
 if TYPE_CHECKING:
     from ..providers.completion import CompletionControl, CompletionRun
     from ..runtime._async_close import CloseFailureReporter, CloseOutcome
@@ -900,6 +902,8 @@ class StreamEvent:
     inbox_message_ids: tuple[str, ...] = ()
     # Live-only projection from the credential adapter, never persisted.
     auth_account: dict[str, str] | None = None
+    # Internal completion metadata, never persisted or presented as a session event.
+    upstream_response: UpstreamResponse | None = field(default=None, compare=False, repr=False)
 
     @property
     def kind(self) -> StreamEventType:

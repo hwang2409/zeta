@@ -132,10 +132,12 @@ _PICKER_COMMANDS = frozenset({"/model", "/accounts", "/remote"})
 
 
 def _status_card_lines(
-    status: SlashStatus | None, width: int | None = None
+    status: SlashStatus | None, width: int | None = None, *, process: str | None = None,
 ) -> list[overlay.FragmentLine]:
     # None: the card is open while its status is built.
     formatted = ["loading…"] if status is None else _format_status(status).splitlines()
+    if process is not None:
+        formatted.insert(0, process)
     body = (
         [[overlay.value(line)] for line in formatted]
         if width is None
@@ -222,6 +224,7 @@ class TUIApp(
         observer_host: Any | None = None,
         telemetry: Telemetry | None = None,
         otel_endpoint: str | None = None,
+        codex_proxy_configured: bool = False,
         voice_engine: str = DEFAULT_VOICE_ENGINE,
         voice_model: str = DEFAULT_VOICE_MODEL,
     ) -> None:
@@ -235,6 +238,9 @@ class TUIApp(
         self.observer_host = observer_host
         self.telemetry = telemetry or Telemetry.disabled()
         self._otel_endpoint = otel_endpoint
+        self._codex_proxy_configured = codex_proxy_configured
+        self._proxy_process_status = None
+        self._status_values = None
         self._workspace_snapshot_cap = workspace_snapshot_cap
         self.loop.tool_registry.background_tasks.set_notice_sink(
             lambda message: app._handle_background_notice(message)
@@ -1196,9 +1202,11 @@ class TUIApp(
         self._invalidate_prompt()
 
     def _set_status_card(self, status: SlashStatus | None) -> None:
+        self._status_values = status
+        process = self._proxy_status_text()
         self._status_card.set_lines(
-            _status_card_lines(status),
-            line_factory=lambda width: _status_card_lines(status, width),
+            _status_card_lines(status, process=process),
+            line_factory=lambda width: _status_card_lines(status, width, process=process),
         )
         self._invalidate_prompt()
 

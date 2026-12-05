@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping
 from typing import Any
 
 from ..accounts.exhaustion import classify_subscription_limit
+from ..core.http_privacy import UpstreamResponse
 from ..oauth import error_body_excerpt
-from .transport import http_error_detail, retry_after_seconds
+from .transport import retry_after_seconds
 
 _ANTHROPIC_PROMPT_TOKENS = re.compile(
     r"\bprompt is too long:\s*([0-9][0-9,]*) tokens?\s*>\s*"
@@ -94,6 +96,28 @@ class AnthropicStreamError(AnthropicBackendError):
         )
 
 
+_PUBLIC_ERROR_TYPES = frozenset({
+    "invalid_request_error", "authentication_error", "billing_error", "permission_error",
+    "not_found_error", "request_too_large", "rate_limit_error", "api_error", "overloaded_error",
+})
+
+
+def public_error_type(detail: object) -> str | None:
+    if not isinstance(detail, Mapping):
+        return None
+    kind = detail.get("type")
+    # Unknown strings can contain customer data even when they look like identifiers.
+    if type(kind) is str and kind in _PUBLIC_ERROR_TYPES and type(detail.get("message")) is str:
+        return kind
+    return None
+
+
+def error_body_type(payload: object) -> str | None:
+    if isinstance(payload, Mapping) and payload.get("type") == "error":
+        return public_error_type(payload.get("error"))
+    return None
+
+
 def http_error(
     status_code: int,
     body: bytes,
@@ -106,26 +130,33 @@ def http_error(
     message = error_body_excerpt(body) or "request failed"
     error_type = AnthropicAuthError if status_code in {401, 403} else AnthropicHTTPError
     retry_after = retry_after_seconds(headers)
+    try:
+        payload = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        payload = None
+    detail = payload.get("error") if isinstance(payload, Mapping) else None
+    facts = UpstreamResponse(status_code, error_body_type(payload))
+    kind = detail.get("type") if isinstance(detail, Mapping) else None
     if error_type is AnthropicAuthError:
-        return error_type(
-            f"Anthropic HTTP {status_code}: {message}", status_code=status_code
-        )
-    detail = http_error_detail(body)
+        error = error_type(f"Anthropic HTTP {status_code}: {message}", status_code=status_code)
+        error.upstream_response = facts
+        return error
     error = error_type(
         f"Anthropic HTTP {status_code}: {message}",
         status_code=status_code,
         retry_after=retry_after,
-        retryable=detail is not None and detail.get("type") == "overloaded_error",
+        retryable=kind == "overloaded_error",
         response_body=body,
     )
+    error.upstream_response = facts
     if account is not None:
         limit = classify_subscription_limit("anthropic", account, error)
         if limit is not None:
             error.subscription_limit = limit
-    if status_code == 400 and detail is not None:
+    if status_code == 400 and isinstance(detail, Mapping):
         detail_message = detail.get("message")
         if (
-            detail.get("type") == "invalid_request_error"
+            kind == "invalid_request_error"
             and type(detail_message) is str
             and "prompt is too long" in detail_message.lower()
         ):

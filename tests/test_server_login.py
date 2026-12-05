@@ -161,7 +161,7 @@ async def test_rpc_login_persists_synthetic_exchange_and_reports_presence(tmp_pa
     try:
         assert set(LOGIN_REQUESTS) <= set(hello["capabilities"]["requests"])
         rows = (await rpc(reader, writer, "login_providers"))["result"]["providers"]
-        assert rows == [{"provider": p, "credentials_present": False} for p in ("claude", "codex")]
+        assert rows[:2] == [{"provider": p, "credentials_present": False} for p in ("claude", "codex")]
         params = {"provider": provider, "account": "missing"}
         if reference is not None:
             default = named_account_credentials(server.home, suffix)
@@ -804,5 +804,29 @@ async def test_serve_login_clears_the_accounts_old_auth_error(tmp_path, monkeypa
         assert (await rpc(reader, writer, "login_status", provider=provider))["result"] == {"state": "succeeded"}
         assert await usage_error() is None, "a committed login must clear the old auth error"
         assert AccountId(suffix, "work") in await asyncio.to_thread(named.store.list)
+    finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.parametrize("features", [[], ["account_list_idle_v1"]])
+async def test_google_login_rpc_advertises_warning_and_refuses_before_account_lookup(tmp_path, monkeypatch, features):
+    label = "Google Antigravity (unsupported; account suspension risk)"
+    help_text = "Google Antigravity integration is unavailable until separately provisioned and authorized."
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("unavailable Google login reached storage or listener preparation")
+
+    # test-contract: seam trap account lookup before it reaches the registry
+    monkeypatch.setattr(server_login.Logins, "_resolve_account", forbidden)
+    monkeypatch.setattr(server_login, "run_login", forbidden)
+    server, reader, writer, _ = await connect(tmp_path, features=features)
+    try:
+        rows = (await rpc(reader, writer, "login_providers"))["result"]["providers"]
+        assert rows[-1] == {"provider": "google", "credentials_present": False, "label": label, "help": help_text}
+        response = await rpc(reader, writer, "login_start", provider="google", account="absent")
+        assert response["result"] == {
+            "state": "failed", "error": {"code": "google_integration_unavailable", "message": help_text},
+        }
+        assert (await rpc(reader, writer, "login_status", provider="google"))["error"]["code"] == -32602
     finally:
         await close_serve(server, writer)

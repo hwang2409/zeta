@@ -713,6 +713,7 @@ def _create_app_with_root(
         observer_host=observer_host,
         telemetry=telemetry,
         otel_endpoint=config.otel_endpoint,
+        codex_proxy_configured=config.codex_proxy_configured,
         voice_engine=config.voice_engine,
         voice_model=config.voice_model,
     )

@@ -9721,6 +9721,18 @@ async def test_exit_during_committed_recovery_persists_child_completion_once(
         "zeta.tui.runtime.prompt.start_tui_stall_watchdog", lambda *args, **kwargs: None
     )
 
+    watcher_started = asyncio.Event()
+    watcher = None
+    watch_proxy_status = app._watch_proxy_status
+
+    async def observe_proxy_status():
+        nonlocal watcher
+        watcher = asyncio.current_task()
+        watcher_started.set()
+        await watch_proxy_status()
+
+    # test-contract: seam capture the real watcher's lifetime with the watchdog disabled.
+    monkeypatch.setattr(app, "_watch_proxy_status", observe_proxy_status)
     with create_pipe_input() as pipe:
         session = FullScreenPromptSession(input=pipe, output=DummyOutput())
         run_task = asyncio.create_task(app.run(session))
@@ -9729,11 +9741,16 @@ async def test_exit_during_committed_recovery_persists_child_completion_once(
             "TUI input did not start during activation recovery"
         )
         try:
+            await await_or_fail(watcher_started.wait(), what="proxy status watcher started")
             app.request_exit()
             await asyncio.wait_for(activation_cancelled.wait(), 10)
             recovery_release.set()
             await asyncio.wait_for(run_task, 10)
+            assert watcher is not None and watcher.done(), "proxy status watcher outlived TUI run"
         finally:
+            if watcher is not None and not watcher.done():
+                watcher.cancel()
+                await await_or_fail(asyncio.gather(watcher, return_exceptions=True), what="join proxy status watcher")
             recovery_release.set()
             if not run_task.done():
                 run_task.cancel()
@@ -18415,3 +18432,42 @@ async def test_child_activation_discards_stale_slow_target_and_returns_to_root(
         assert navigation.transcript_control._history_pager.source is app._history_source
         assert "root owner row" in rendered
         assert "first row" not in rendered and "second row" not in rendered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("child", [False, True])
+async def test_codex_proxy_process_status_renders_separately_from_viewed_session(tmp_path, monkeypatch, child):
+    from zeta.subscription_proxy.status import ProcessStatusSnapshot
+    from zeta.tui.runtime import prompt
+
+    monkeypatch.setattr(prompt.time, "monotonic_ns", lambda: 100_000_000_000)
+    app = TUIApp(
+        AgentLoop(FakeBackend([]), ConversationStore(tmp_path / "sessions"), skill_catalog=SkillCatalog.empty()),
+        provider="codex", model="offline", zeta_home=tmp_path, codex_proxy_configured=True,
+    )
+    # test-contract: seam supply the latest process-only reading without filesystem polling.
+    app._proxy_process_status = ProcessStatusSnapshot(4321, "a" * 32, 137_000_000_000)
+    if child:
+        app._agent_navigation.current_path = app._agent_navigation.root_path / "fake-child"
+    session = app._make_session()
+    app._active_session = session
+    app._install_full_screen_layout(session)
+    width, height = 120, 40
+    payload = "subscription proxy (PID 4321): saving Codex token, up to 37s"
+
+    def paint():
+        screen = render_full_screen(session, width, height=height)
+        with set_app(session.app):
+            screen.draw_all_floats()
+        return "\n".join("".join(screen.data_buffer[y][x].char for x in range(width)) for y in range(height))
+
+    try:
+        assert payload in paint()
+        await asyncio.wait_for(app._slash_commands.dispatch_async(app, "/status"), 10)
+        rendered = paint()
+        assert rendered.count(payload) == 2
+        assert ("parent codex_proxy: configured" in rendered) == child
+        assert "codex_proxy: configured" in rendered
+        assert "parent subscription proxy" not in rendered
+    finally:
+        await app.close()
