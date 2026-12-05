@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import os
 import queue
 import re
 import signal
+import sys
 import threading
+from asyncio import unix_events
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -321,7 +322,9 @@ async def test_remote_exit_joins_transport_without_explicit_close(tmp_path: Path
 
 
 @pytest.mark.asyncio
-async def test_remote_close_joins_even_when_cancelled(tmp_path: Path) -> None:
+async def test_remote_close_signals_before_reap_and_joins_when_cancelled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     fake = tmp_path / "ssh"
     fake.write_text(
         "#!/bin/sh\n"
@@ -336,6 +339,32 @@ async def test_remote_close_joins_even_when_cancelled(tmp_path: Path) -> None:
         if item.stream == "stdout":
             loop.call_soon_threadsafe(stdout.feed_data, item.data)
 
+    events: list[tuple[int, str | signal.Signals]] = []
+    real_killpg, real_waitid, real_waitpid = os.killpg, os.waitid, os.waitpid
+
+    def killpg(pgid: int, sig: signal.Signals) -> None:
+        events.append((pgid, sig))
+        real_killpg(pgid, sig)
+
+    def waitid(idtype: int, pid: int, options: int):
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            asyncio.get_running_loop()
+        result = real_waitid(idtype, pid, options)
+        if options & os.WEXITED:
+            assert options & os.WNOWAIT, "exit observation must not reap SSH"
+            events.append((pid, "observed"))
+        return result
+
+    def waitpid(pid: int, flags: int) -> tuple[int, int]:
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            asyncio.get_running_loop()
+        result = real_waitpid(pid, flags)
+        events.append((pid, "reaped"))
+        return result
+
+    monkeypatch.setattr(os, "killpg", killpg)
+    monkeypatch.setattr(os, "waitid", waitid)
+    monkeypatch.setattr(os, "waitpid", waitpid)
     transport = RemoteTransport("good", ssh=str(fake), max_queue=1, callback=publish)
     transport.send(b"before start\n")
     with pytest.raises(queue.Full):
@@ -343,7 +372,6 @@ async def test_remote_close_joins_even_when_cancelled(tmp_path: Path) -> None:
     transport.start("attach")
     thread = transport._thread
     assert thread is not None
-    pid_bytes = b""
     try:
         pid_bytes, _, first = (await asyncio.wait_for(stdout.readline(), 10)).partition(b" ")
         assert first == b"before start\n"
@@ -354,10 +382,9 @@ async def test_remote_close_joins_even_when_cancelled(tmp_path: Path) -> None:
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(closing, 10)
         assert not thread.is_alive(), "close propagated cancellation before joining the transport"
+        pid = int(pid_bytes)
+        assert events == [(pid, signal.SIGTERM), (pid, signal.SIGKILL), (pid, "observed"), (pid, "reaped")]
     finally:
-        if thread.is_alive() and pid_bytes.isdigit():
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(int(pid_bytes), signal.SIGKILL)
         await asyncio.wait_for(transport.close_async(), 10)
 
 
@@ -372,40 +399,60 @@ async def test_ssh_failure_is_reported_not_shown_as_no_sessions(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
-async def test_ssh_exit_is_reported_when_pipes_close_before_the_reap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # forced order: ssh closes its pipes and exits, but asyncio has not reaped it yet when the
-    # transport signals its group. darwin refuses killpg on an unreaped group (EPERM).
-    signalled = threading.Event()
-    real_killpg = os.killpg
+async def test_remote_close_never_signals_a_reaped_ssh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = tmp_path / "ssh"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import os, select\n"
+        "if os.fork() == 0:\n"
+        "    select.select([0], [], [], 15)  # hold both output pipes until stdin closes\n"
+        "os._exit(0)\n"
+    )
+    fake.chmod(0o755)
+    loop = asyncio.get_running_loop()
+    reaped: asyncio.Future[int] = loop.create_future()
+    release_publication = threading.Event()
+    real_waitpid = os.waitpid
+    signals: list[tuple[int, int]] = []
+
+    def waitpid(pid: int, flags: int) -> tuple[int, int]:
+        result = real_waitpid(pid, flags)
+        if result[0] == pid:
+            loop.call_soon_threadsafe(reaped.set_result, pid)
+        return result
+
+    class ReapingWatcherOS:
+        # Select asyncio's threaded reaping path even on Python with WNOWAIT and
+        # Linux with pidfds. Hold the watcher after real reap but before notification.
+        def __getattr__(self, name: str):
+            if name == "waitid":
+                raise AttributeError(name)
+            return getattr(os, name)
+
+        def waitpid(self, pid: int, flags: int) -> tuple[int, int]:
+            result = waitpid(pid, flags)
+            release_publication.wait(15)
+            return result
 
     def killpg(pgid: int, sig: int) -> None:
-        try:
-            real_killpg(pgid, sig)
-        finally:
-            signalled.set()
+        # Never deliver a test signal to a number whose identity may have changed.
+        signals.append((pgid, sig))
+        release_publication.set()
 
-    def held(real):
-        # hold asyncio's child-watcher thread (waitpid on 3.13, waitid on 3.14+); never block a loop.
-        def wait(*args):
-            if asyncio._get_running_loop() is None:
-                signalled.wait(10)
-            return real(*args)
-        return wait
-
+    monkeypatch.setattr(unix_events, "can_use_pidfd", lambda: False)
+    monkeypatch.setattr(unix_events, "os", ReapingWatcherOS())
+    monkeypatch.setattr(os, "waitpid", waitpid)
     monkeypatch.setattr(os, "killpg", killpg)
-    monkeypatch.setattr(os, "waitpid", held(os.waitpid))
-    if hasattr(os, "waitid"):
-        monkeypatch.setattr(os, "waitid", held(os.waitid))
-    client = RemoteSessionClient(tmp_path, ssh=_fake_ssh(tmp_path))
-    task = asyncio.create_task(client.discover(("bad",)))
+    transport = RemoteTransport("good", ssh=str(fake))
+    transport.start("attach")
     try:
-        done, _ = await asyncio.wait({task}, timeout=10)
-        assert done, "the ssh exit was never reported after its pipes closed"
-        with pytest.raises(RemoteWireError, match=r"^ssh to bad failed: Permission denied \(publickey\)\.$"):
-            task.result()
+        await asyncio.wait_for(reaped, 10)
+        assert not release_publication.is_set(), "cleanup ran before close was requested"
+        await asyncio.wait_for(transport.close_async(), 10)
+        assert signals == [], "cleanup attempted a numeric group signal after real reap"
     finally:
-        task.cancel()
-        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 10)
+        release_publication.set()
+        await asyncio.wait_for(transport.close_async(), 10)
 
 
 @pytest.mark.asyncio

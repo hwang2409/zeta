@@ -7,12 +7,13 @@ import os
 import queue
 import shlex
 import signal
+import subprocess
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 
 from ..core.process_env import subprocess_env
-from ..runtime.cleanup import CloseOnce
+from ..runtime.cleanup import CloseOnce, DeferredCancellation
 
 MAX_QUEUE = 256
 
@@ -111,21 +112,28 @@ class RemoteTransport:
                 self._wakes = None
 
     async def _run_ssh(self, command: str, input_ready: asyncio.Event, stop: asyncio.Event) -> int:
+        # BatchMode: never prompt inside the TUI; ConnectTimeout: a sleeping host fails fast.
+        args = [self.ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                *(["-p", str(self.port)] if self.port else []), "--", self.host, command]
+        cancellation = DeferredCancellation()
         try:
-            # BatchMode: never prompt inside the TUI; ConnectTimeout: a sleeping host fails fast.
-            process = await asyncio.create_subprocess_exec(
-                self.ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-                *(["-p", str(self.port)] if self.port else []), "--", self.host, command,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                env=subprocess_env(),
-                start_new_session=True,
-            )
+            # Popen is kept by this owner and never registered with asyncio's child watcher.
+            process = await cancellation.finish(asyncio.to_thread(
+                subprocess.Popen, args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, bufsize=0, env=subprocess_env(), start_new_session=True,
+            ))
         except OSError as exc:
             self._publish(TransportItem("stderr", str(exc).encode()))
             return 255
         stdin, stdout, stderr = process.stdin, process.stdout, process.stderr
         assert stdin is not None and stdout is not None and stderr is not None
+
+        loop = asyncio.get_running_loop()
+        sources: list[asyncio.ReadTransport] = []
+        sink: asyncio.WriteTransport | None = None
+        readers: list[asyncio.Task[None]] = []
+        tasks: list[asyncio.Task[None | bool]] = []
+        exited = asyncio.create_task(asyncio.to_thread(_observe_ssh_exit, process.pid))
 
         async def read(name: str, stream: asyncio.StreamReader) -> None:
             while chunk := await stream.read(65536):
@@ -139,33 +147,64 @@ class RemoteTransport:
                     await input_ready.wait()
                     input_ready.clear()
                 else:
-                    stdin.write(data)
-                    await stdin.drain()
+                    writer.write(data)
+                    await writer.drain()
 
-        readers = [asyncio.create_task(read("stdout", stdout)), asyncio.create_task(read("stderr", stderr))]
-        writer = asyncio.create_task(write())
-        waiter = asyncio.create_task(process.wait())
-        stop_waiter = asyncio.create_task(stop.wait())
-        tasks = [*readers, writer, waiter, stop_waiter]
+        def signal_group(sig: signal.Signals) -> None:
+            # The leader is still ours until the final waitpid. Darwin may report
+            # EPERM instead of ESRCH if the group exited before the signal.
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, sig)
+
         try:
-            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            if cancellation.cancelled:
+                raise asyncio.CancelledError
+            for name, pipe in (("stdout", stdout), ("stderr", stderr)):
+                stream = asyncio.StreamReader()
+                protocol = asyncio.StreamReaderProtocol(stream)
+                transport, _ = await loop.connect_read_pipe(lambda protocol=protocol: protocol, pipe)
+                sources.append(transport)
+                readers.append(asyncio.create_task(read(name, stream)))
+            sink, protocol = await loop.connect_write_pipe(asyncio.streams.FlowControlMixin, stdin)
+            writer = asyncio.StreamWriter(sink, protocol, None, loop)
+            tasks.extend((asyncio.create_task(write()), asyncio.create_task(stop.wait())))
+            # Pipe EOF alone does not mean SSH exited, and the reverse is also true.
+            await asyncio.wait([exited, *tasks], return_when=asyncio.FIRST_COMPLETED)
         finally:
-            writer.cancel()
-            stop_waiter.cancel()
+            for task in tasks:
+                task.cancel()
             try:
-                if process.returncode is None:
-                    # Darwin can answer EPERM for an exited group before the child watcher reaps it.
-                    with contextlib.suppress(ProcessLookupError, PermissionError):
-                        os.killpg(process.pid, signal.SIGTERM)
-                    done, _ = await asyncio.wait((waiter,), timeout=1)
+                if not exited.done():
+                    signal_group(signal.SIGTERM)
+                    done, _ = await asyncio.wait((exited,), timeout=1)
                     if not done:
-                        with contextlib.suppress(ProcessLookupError, PermissionError):
-                            os.killpg(process.pid, signal.SIGKILL)
-                await asyncio.wait(readers, timeout=1)
+                        signal_group(signal.SIGKILL)
+                if readers:
+                    await asyncio.wait(readers, timeout=1)
             finally:
-                # An inherited pipe can outlive SSH and keep the process waiter pending.
-                process._transport.close()
-                for task in readers:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-        return waiter.result()
+                # Inherited pipes need not reach EOF. Unregister and close our
+                # ends before releasing the process identity.
+                try:
+                    if sink is not None and not sink.is_closing():
+                        sink.abort()
+                    for source in sources:
+                        source.close()
+                    for task in readers:
+                        task.cancel()
+                    await asyncio.gather(*tasks, *readers, exited, return_exceptions=True)
+                finally:
+                    stdin.close()
+                    stdout.close()
+                    stderr.close()
+                    status = await asyncio.to_thread(process.wait)
+        return status
+
+
+def _observe_ssh_exit(pid: int) -> None:
+    # Observe on a worker without reaping; only the transport owner may reap.
+    while True:
+        event = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+        if event.si_code != os.CLD_STOPPED:
+            return
+        # Darwin can report stop notifications even with WEXITED.
+        os.waitid(os.P_PID, pid, os.WSTOPPED | os.WNOHANG)
