@@ -8,23 +8,26 @@ import select
 import signal
 import subprocess
 import sys
-import time
+from concurrent.futures import Future, ThreadPoolExecutor
+
+from ..core.process.child_exit import observe_child_exit
 
 _INTERVAL = 0.05
-_WAITABLE = os.WEXITED | os.WNOWAIT | os.WNOHANG
 
 
-def _stop(pid: int, term_grace: float) -> None:
+def _signal(pid: int, sig: int) -> None:
     with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(pid, signal.SIGTERM)
-    deadline = time.monotonic() + term_grace
-    while os.waitid(os.P_PID, pid, _WAITABLE) is None:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(pid, signal.SIGKILL)
-            break
-        time.sleep(min(remaining, _INTERVAL))
+        os.killpg(pid, sig)
+
+
+def _stop(pid: int, term_grace: float, exited: Future[None]) -> None:
+    if exited.done():
+        return
+    _signal(pid, signal.SIGTERM)
+    try:
+        exited.result(timeout=term_grace)
+    except TimeoutError:
+        _signal(pid, signal.SIGKILL)
 
 
 def _supervise(argv: list[str], term_grace: float) -> int:
@@ -33,28 +36,35 @@ def _supervise(argv: list[str], term_grace: float) -> int:
     child = subprocess.Popen(argv, stdin=subprocess.PIPE, start_new_session=True)
     assert child.stdin is not None
     pid = child.pid
-    try:
-        while os.waitid(os.P_PID, pid, _WAITABLE) is None:
-            readable, _, _ = select.select([0], [], [], _INTERVAL)
-            if not readable:
-                continue
-            command = os.read(0, 1)
-            if not command:
-                _stop(pid, term_grace)
-                break
-            if command == b"q" and not child.stdin.closed:
-                with contextlib.suppress(OSError):
-                    child.stdin.write(command)
+    with ThreadPoolExecutor(max_workers=1) as observer:
+        # Observe off-thread so the owner can still service control EOF.
+        exited = observer.submit(observe_child_exit, pid)
+        try:
+            while not exited.done():
+                readable, _, _ = select.select([0], [], [], _INTERVAL)
+                if not readable:
+                    continue
+                command = os.read(0, 1)
+                if not command:
+                    break
+                if command == b"q" and not child.stdin.closed:
+                    with contextlib.suppress(OSError):
+                        child.stdin.write(command)
+                    with contextlib.suppress(OSError):
+                        child.stdin.close()
+        finally:
+            try:
+                _stop(pid, term_grace, exited)
+                exited.result()
+            except OSError as exc:
+                if not isinstance(exc, ChildProcessError):
+                    _signal(pid, signal.SIGKILL)
+                raise
+            finally:
                 with contextlib.suppress(OSError):
                     child.stdin.close()
-    except BaseException:
-        _stop(pid, term_grace)
-        raise
-    finally:
-        _, status = os.waitpid(pid, 0)
-        child.returncode = code = os.waitstatus_to_exitcode(status)
-        with contextlib.suppress(OSError):
-            child.stdin.close()
+                _, status = os.waitpid(pid, 0)
+                child.returncode = code = os.waitstatus_to_exitcode(status)
     return code if code >= 0 else 128 - code
 
 

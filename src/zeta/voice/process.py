@@ -12,9 +12,9 @@ import sys
 import threading
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
-from pathlib import Path
 from typing import Protocol
 
+from ..core.process.child_exit import observe_child_exit
 from ..core.process_env import subprocess_env
 from ..core.thread_call import run_must_complete_thread_call
 
@@ -59,8 +59,7 @@ class OwnedProcess:
     ) -> OwnedProcess:
         launch = list(argv)
         if capture:
-            supervisor = Path(__file__).with_name("_capture_supervisor.py")
-            launch = [sys.executable, "-I", str(supervisor), str(TERMINATE_SECONDS), *launch]
+            launch = [sys.executable, "-I", "-m", "zeta.voice._capture_supervisor", str(TERMINATE_SECONDS), *launch]
         spawn = functools.partial(cls._spawn_blocking, launch, stdout_sink, stdout_limit, stderr_limit, capture)
         return await run_stoppable(lambda _stop: spawn(), cleanup=lambda process: process._kill_blocking())
 
@@ -88,7 +87,7 @@ class OwnedProcess:
 
     def _observe_and_reap(self) -> None:
         try:
-            os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT)
+            observe_child_exit(self.pid)
             with self._ownership:
                 _, status = os.waitpid(self.pid, 0)
                 code = os.waitstatus_to_exitcode(status)

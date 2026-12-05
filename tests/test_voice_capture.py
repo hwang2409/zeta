@@ -16,12 +16,13 @@ import sys
 import threading
 import wave
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 from tests.support.owned import await_or_fail
-from zeta.voice import audio, whisper_cpp
+from zeta.voice import _capture_supervisor, audio, whisper_cpp
 from zeta.voice.audio import (
     MAX_PCM_BYTES,
     MicrophoneSource,
@@ -91,6 +92,84 @@ async def test_capture_supervisor_stops_and_reaps_ffmpeg_on_control_eof(
         assert await asyncio.to_thread(_process_state, child) == "", "supervisor left ffmpeg running or unreaped"
     finally:
         await await_or_fail(source.close(), what="close supervised capture")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", ["transcription", "capture"])
+async def test_voice_owner_can_cancel_after_intermediate_child_status(
+    owner: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    child = await asyncio.to_thread(
+        subprocess.Popen, [sys.executable, "-c", "import os; os.read(0, 1)"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+    )
+    real_waitid, real_waitpid, real_killpg = os.waitid, os.waitpid, os.killpg
+    advanced, control_eof = threading.Event(), threading.Event()
+    stopped = False
+    exited = False
+    reaps = []
+    signals = []
+
+    def waitid(kind: int, pid: int, options: int) -> os.waitid_result | SimpleNamespace | None:
+        nonlocal stopped, exited
+        if pid != child.pid:
+            return real_waitid(kind, pid, options)
+        if not options & os.WEXITED:
+            return None
+        if not stopped:
+            stopped = True
+            return SimpleNamespace(si_code=os.CLD_STOPPED)
+        advanced.set()
+        status = real_waitid(kind, pid, options)
+        exited = status is not None
+        return status
+
+    def waitpid(pid: int, options: int) -> tuple[int, int]:
+        if pid == child.pid:
+            reaps.append(exited)
+            advanced.set()
+        return real_waitpid(pid, options)
+
+    def killpg(pgid: int, sig: int) -> None:
+        if pgid == child.pid:
+            signals.append(sig)
+        real_killpg(pgid, sig)
+
+    with child, monkeypatch.context() as patch:
+        # Inject the status at the OS boundary, keeping real exit, signal and reap.
+        patch.setattr(os, "waitid", waitid)
+        patch.setattr(os, "waitpid", waitpid)
+        patch.setattr(os, "killpg", killpg)
+        patch.setattr(subprocess, "Popen", lambda *args, **kwargs: child)
+        process = supervisor = None
+        try:
+            if owner == "transcription":
+                process = await OwnedProcess.spawn(["unused"])
+            else:
+                patch.setattr(_capture_supervisor, "os", Mock(wraps=os, P_PID=os.P_PID, read=Mock(return_value=b"")))
+                patch.setattr(_capture_supervisor, "select", SimpleNamespace(
+                    select=lambda readable, _w, _x, timeout: (readable if control_eof.wait(timeout) else [], [], []),
+                ))
+                supervisor = asyncio.create_task(asyncio.to_thread(_capture_supervisor._supervise, ["unused"], 1.0))
+            assert await await_or_fail(asyncio.to_thread(advanced.wait, 5), what="owner handles intermediate status")
+            assert not reaps, "voice owner began its final reap before the child had exited"
+            if process is not None:
+                await await_or_fail(process.kill(), what="cancel transcription after intermediate status")
+                assert await await_or_fail(process.wait(), what="transcription exit") == -signal.SIGTERM
+            else:
+                assert supervisor is not None
+                control_eof.set()
+                assert await await_or_fail(asyncio.shield(supervisor), what="cancel capture") == 128 + signal.SIGTERM
+            assert signals == [signal.SIGTERM]
+            assert reaps == [True]
+        finally:
+            # Also release the real child if the assertion catches a premature blocking waitpid.
+            if child.returncode is None and child.stdin is not None:
+                child.stdin.close()
+            if process is not None:
+                await await_or_fail(process.wait(), what="settle transcription owner")
+            if supervisor is not None:
+                await await_or_fail(supervisor, what="settle capture supervisor")
 
 
 def _process_state(pid: int) -> str:
