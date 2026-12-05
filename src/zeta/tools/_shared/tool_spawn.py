@@ -1,18 +1,19 @@
-"""Spawn tool shells without running code in a forked Python child."""
+"""Spawn and own tool processes without running code in a forked Python child."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import signal
 import socket
 import subprocess
 import sys
-import warnings
-from asyncio import events, unix_events
-from collections.abc import Callable, Mapping, Sequence
+from asyncio import unix_events
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
+from threading import Thread
 from typing import IO, Any
 
 from ...core.process_env import subprocess_env
@@ -21,11 +22,12 @@ _LAUNCHER_START_TIMEOUT_SECONDS = 10.0
 _POSIX_SPAWN_SETSID_SUPPORTED: bool | None = None
 
 _LAUNCHER = """
-import os, signal, sys
+import json, os, signal, sys
 try:
     os.setsid()
 except PermissionError:
-    pass
+    if os.getsid(0) != os.getpid() or os.getpgrp() != os.getpid():
+        raise
 cwd_fd = int(sys.argv[1])
 ready_fd = int(sys.argv[2])
 niceness = int(sys.argv[3])
@@ -57,7 +59,8 @@ os.write(ready_fd, b'1')
 if os.read(ready_fd, 1) != b'1':
     os._exit(1)
 os.close(ready_fd)
-os.execvpe('/bin/sh', ['sh', '-c', sys.argv[4]], os.environ)
+executable, *argv = json.loads(sys.argv[4])
+os.execvpe(executable, argv, os.environ)
 """
 
 
@@ -78,38 +81,142 @@ class _SpawnedProcess:
         self.ready = ready
         self.returncode: int | None = None
 
+        self.group_ready = False
+        self._force: asyncio.TimerHandle | None = None
+        self.prepare: Callable[[int], Awaitable[None]] | None = None
+        self._killed = False
+
+    def watch(self, transport: _ToolSubprocessTransport) -> None:
+        self._transport = transport
+        self._loop = asyncio.get_running_loop()
+        self._exited = self._loop.create_future()
+        self.leader_exited = asyncio.Event()
+        try:
+            Thread(target=self._wait_for_exit, daemon=True).start()
+        except RuntimeError:
+            # If no watcher thread could start, the loop still owns the child.
+            self._loop.call_soon(self._poll_exit)
+            raise
+
+    def _poll_exit(self) -> None:
+        try:
+            result = os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+        except ChildProcessError:
+            self._reap(False)
+        else:
+            if result is None:
+                self._loop.call_later(0.01, self._poll_exit)
+            else:
+                self._observed_exit()
+
+    def _wait_for_exit(self) -> None:
+        # Like asyncio's threaded watcher, but only observe exit. Reaping here would
+        # allow PID reuse before the event loop had finished signaling the group.
+        try:
+            os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT)
+        except ChildProcessError:
+            self._loop.call_soon_threadsafe(self._reap, False)
+        else:
+            self._loop.call_soon_threadsafe(self._observed_exit)
+
+    def _observed_exit(self) -> None:
+        self.leader_exited.set()
+        self._reap_if_finished()
+
+    def _reap_if_finished(self) -> None:
+        # Prepared execs also retain their group after EOF, until an explicit stop.
+        if (
+            self.leader_exited.is_set()
+            and self.returncode is None
+            and self._force is None
+            and (self._killed or (self.prepare is None and self._transport.output_disconnected()))
+        ):
+            self._reap()
+
+    def _reap(self, owned: bool = True) -> None:
+        self.leader_exited.set()
+        if self._force is not None:
+            self._force.cancel()
+            self._force = None
+        try:
+            status = os.waitpid(self.pid, 0)[1] if owned else None
+        except ChildProcessError:
+            status = None
+        self.returncode = os.waitstatus_to_exitcode(status) if status is not None else 255
+        self._transport._process_exited(self.returncode)
+        if not self._exited.done():
+            self._exited.set_result(None)
+
+    async def wait_reaped(self) -> None:
+        await _join_cleanup(self._exited)
+
     def poll(self) -> int | None:
         return self.returncode
 
+    def _signal(self, signum: int) -> None:
+        # The event loop owns both this syscall and waitpid. No other waiter reaps this PID.
+        if self.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                if self.group_ready:
+                    try:
+                        os.killpg(self.pid, signum)
+                        return
+                    except PermissionError:
+                        # Darwin can reject a signal to a group with no live members.
+                        # Only the same unreaped leader is safe as a fallback.
+                        pass
+                os.kill(self.pid, signum)
+
     def kill(self) -> None:
-        os.kill(self.pid, signal.SIGKILL)
+        if self.returncode is not None or self._killed:
+            return
+        self._killed = True
+        try:
+            self._signal(signal.SIGKILL)
+        finally:
+            if self._force is not None:
+                self._force.cancel()
+                self._force = None
+            self._reap_if_finished()
+
+    def _escalate(self) -> None:
+        try:
+            self.kill()
+        except OSError as exc:
+            if not self._exited.done():
+                self._exited.set_exception(exc)
+
+    def begin_stop(self, grace: float) -> asyncio.Future[None]:
+        if self.returncode is None and self._force is None and not self._killed:
+            self._signal(signal.SIGTERM)
+            self._force = self._loop.call_later(grace, self._escalate)
+        return self._exited
 
 
-async def _cleanup_unwatched_transport(
-    transport: _ToolSubprocessTransport, waiter: asyncio.Future[None]
-) -> None:
-    process = transport._proc
-    await asyncio.sleep(0)
-    transport.close()
-    await asyncio.sleep(0)
-    if waiter.done():
-        waiter.exception()
-    for stream in (process.stdin, process.stdout, process.stderr, process.ready):
-        if stream is not None:
-            stream.close()
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
-    reap = asyncio.create_task(asyncio.to_thread(os.waitpid, process.pid, 0))
-    try:
-        await asyncio.shield(reap)
-    except BaseException:
-        await asyncio.shield(reap)
-        raise
+class ToolProcess(asyncio.subprocess.Process):
+    async def wait_leader_exit(self) -> None:
+        """Observe exit without releasing ownership of the process group."""
+        await self._transport.owner.leader_exited.wait()
+
+    def close_pipes(self) -> None:
+        if self.returncode is None:
+            raise RuntimeError("tool process must be reaped before closing its transport")
+        self._transport.close()
+
+    async def stop(self, grace: float) -> None:
+        """Signal this owned group and wait for its leader to be reaped."""
+        await asyncio.shield(self._transport.owner.begin_stop(grace))
 
 
 class _ToolSubprocessTransport(unix_events._UnixSubprocessTransport):  # type: ignore[attr-defined]
+    def output_disconnected(self) -> bool:
+        return all(pipe is not None and pipe.disconnected for fd, pipe in self._pipes.items() if fd != 0)
+
+    def _pipe_connection_lost(self, fd: int, exc: BaseException | None) -> None:
+        super()._pipe_connection_lost(fd, exc)
+        if fd != 0:
+            self.owner._reap_if_finished()
+
     def _start(
         self,
         args: Sequence[str],
@@ -121,18 +228,17 @@ class _ToolSubprocessTransport(unix_events._UnixSubprocessTransport):  # type: i
         **kwargs: Any,
     ) -> None:
         del shell, bufsize
-        self._proc = _posix_spawn(args, stdin, stdout, stderr, **kwargs)
+        self.owner = self._proc = _posix_spawn(args, stdin, stdout, stderr, **kwargs)
 
 
-def current_child_watcher(loop: asyncio.AbstractEventLoop) -> Any:
-    watcher = getattr(loop, "_watcher", None)
-    if watcher is None:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DeprecationWarning)
-            watcher = events.get_child_watcher()
-        if not watcher.is_active():
-            raise RuntimeError("asyncio child watcher is not active")
-    return watcher
+async def _join_cleanup(future: asyncio.Future[None]) -> None:
+    while not future.done():
+        try:
+            await asyncio.shield(future)
+        except asyncio.CancelledError:
+            # Startup is already unwinding; don't abandon pipes or the leader.
+            continue
+    future.result()
 
 
 async def create_tool_subprocess_shell(
@@ -147,14 +253,36 @@ async def create_tool_subprocess_shell(
     env: Mapping[str, str] | None = None,
     niceness: int = 0,
     on_spawn: Callable[[int], None] | None = None,
-) -> asyncio.subprocess.Process:
-    """Start a session-owned shell after its stdio and inherited fds are installed.
+) -> ToolProcess:
+    """Start a shell; ``on_spawn`` gets the pid before it may run."""
+    return await _create_tool_subprocess(
+        ("/bin/sh", "sh", "-c", command), cwd=cwd, cwd_fd=cwd_fd, stdin=stdin,
+        stdout=stdout, stderr=stderr, pass_fds=pass_fds, env=env, niceness=niceness, on_spawn=on_spawn,
+    )
 
-    ``on_spawn`` gets the pid before the launcher may run the command.
-    """
 
+async def create_tool_subprocess_exec(
+    argv: Sequence[str], *, cwd: str, env: Mapping[str, str], pass_fds: Sequence[int],
+    prepare: Callable[[int], Awaitable[None]], limit: int,
+) -> ToolProcess:
+    """Commit ownership before exec; caller must explicitly stop the owned group."""
+    return await _create_tool_subprocess(
+        (argv[0], *argv), cwd=cwd, env=env, pass_fds=pass_fds,
+        stdin=asyncio.subprocess.PIPE, prepare=prepare, limit=limit,
+    )
+
+
+async def _create_tool_subprocess(
+    argv: Sequence[str], *, cwd: str | Path | None, env: Mapping[str, str] | None,
+    pass_fds: Sequence[int], cwd_fd: int | None = None, stdin: int,
+    stdout: int = asyncio.subprocess.PIPE, stderr: int = asyncio.subprocess.PIPE,
+    niceness: int = 0, on_spawn: Callable[[int], None] | None = None,
+    prepare: Callable[[int], Awaitable[None]] | None = None, limit: int = asyncio.streams._DEFAULT_LIMIT,
+) -> ToolProcess:
     if env is None:
         env = await asyncio.to_thread(subprocess_env)
+    if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
+        raise OSError("tool subprocesses require reaping; SIGCHLD is ignored")
     if cwd_fd is None:
         directory = os.fspath(cwd if cwd is not None else os.getcwd())
         owned_cwd_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
@@ -163,15 +291,12 @@ async def create_tool_subprocess_shell(
         owned_cwd_fd = None
     try:
         loop = asyncio.get_running_loop()
-        protocol = asyncio.subprocess.SubprocessStreamProtocol(
-            asyncio.streams._DEFAULT_LIMIT, loop
-        )
+        protocol = asyncio.subprocess.SubprocessStreamProtocol(limit, loop)
         waiter = loop.create_future()
-        watcher = current_child_watcher(loop)
         transport = _ToolSubprocessTransport(
             loop,
             protocol,
-            (sys.executable, "-c", _LAUNCHER, str(niceness), command),
+            (sys.executable, "-c", _LAUNCHER, str(niceness), json.dumps(argv)),
             False,
             stdin,
             stdout,
@@ -182,32 +307,23 @@ async def create_tool_subprocess_shell(
             pass_fds=tuple(pass_fds),
             env=dict(env),
         )
+        proc = transport.owner
+        proc.prepare = prepare
         try:
-            watcher.add_child_handler(
-                transport.get_pid(), loop._child_watcher_callback, transport
-            )
-        except BaseException:
-            cleanup = asyncio.create_task(
-                _cleanup_unwatched_transport(transport, waiter)
-            )
-            try:
-                await asyncio.shield(cleanup)
-            except BaseException:
-                await asyncio.shield(cleanup)
-                raise
-            raise
-        proc = transport._proc
-        try:
+            proc.watch(transport)
             if on_spawn is not None:
                 on_spawn(proc.pid)
-            await waiter
+            await asyncio.shield(waiter)
             await _wait_for_launcher(process=proc)
         except BaseException:
             proc.ready.close()
+            # Finish pipe setup before closing; transport.close only closes connected pipes.
+            with contextlib.suppress(Exception):
+                await _join_cleanup(waiter)
             transport.close()
-            await transport._wait()
+            await proc.wait_reaped()
             raise
-        return asyncio.subprocess.Process(transport, protocol, loop)
+        return ToolProcess(transport, protocol, loop)
     finally:
         if owned_cwd_fd is not None:
             os.close(owned_cwd_fd)
@@ -233,6 +349,13 @@ async def _wait_for_launcher(*, process: _SpawnedProcess) -> None:
             raise RuntimeError("tool subprocess launcher failed to start") from None
         if ready_byte != b"1":
             raise RuntimeError("tool subprocess launcher failed to start")
+        process.group_ready = True
+        if process.prepare is not None:
+            if process.returncode is not None:
+                raise RuntimeError("tool subprocess launcher lost ownership before exec")
+            await process.prepare(process.pid)
+            os.write(fd, b"1")
+            return
         with contextlib.suppress(OSError):
             # A launcher that already died reports through its exit status.
             os.write(fd, b"1")
@@ -348,7 +471,7 @@ def _posix_spawn(
             if fd not in unavailable
         )[: len(inherited)]
         spawn_args = (
-            *args[:3],
+            args[0], "-I", "-S", *args[1:3],
             str(child_fds[0]),
             str(child_fds[1]),
             *args[3:],

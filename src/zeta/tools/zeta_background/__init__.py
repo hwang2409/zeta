@@ -217,7 +217,7 @@ def register(registry: ToolRegistry) -> None:
         "task_kill",
         _task_kill,
         binding="shared",
-        description="Terminate a background task process group.",
+        description="Terminate a background task's original process group, not detached descendants.",
         parameters={
             "type": "object",
             "properties": {

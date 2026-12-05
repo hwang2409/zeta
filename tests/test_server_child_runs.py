@@ -740,8 +740,7 @@ async def test_accepts_send_is_false_for_restart_suspended_run_with_blocked_reco
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", [
-    "missing_descriptor", "absent", "birth_reused", "wrong_group", "birth_unavailable", "census_unavailable",
-    "corrupt_record", "escaped", "forbidden_term", "deadline",
+    "lock_only", "checkpoint_only", "both", "corrupt_lock",
 ])
 async def test_external_restart_reports_unproven_once_without_launch(tmp_path, monkeypatch, case):
     from io import StringIO
@@ -750,16 +749,12 @@ async def test_external_restart_reports_unproven_once_without_launch(tmp_path, m
 
     from zeta.core.session import SessionManager
     from zeta.storage_format import ACCEPTED_KEY_SETS
-    from zeta.tools._shared import _external_launcher as platform
-    from zeta.tools._shared import tool_process_record
+    from zeta.tools._shared import _external_identity, tool_process_record
     from zeta.tui.render import render_agent_notification
 
     home = tmp_path / "home"
 
     pid = 1234
-    leader = platform.Identity(pid, pid, pid, (10,), 1, False)
-    signals = []
-    reads = []
 
     def seed():
         opened = SessionManager(home).create(provider="codex", model="offline", cwd=tmp_path)
@@ -783,9 +778,10 @@ async def test_external_restart_reports_unproven_once_without_launch(tmp_path, m
                 })])
             process = {"run_id": run_id, "harness": "agy", "pid": pid, "pgid": pid, "sid": pid, "birth": [10]}
             record = path / "external-process.lock"
-            raw = b"{corrupt" if case == "corrupt_record" else json.dumps(process).encode()
-            record.write_bytes(raw)
-            saved = {"harness": "agy", "process": None if case == "missing_descriptor" else process,
+            raw = b"{corrupt" if case == "corrupt_lock" else json.dumps(process).encode()
+            if case != "checkpoint_only":
+                record.write_bytes(raw)
+            saved = {"harness": "agy", "process": None if case == "lock_only" else process,
                      "cwd": str(tmp_path), "depth": 1, "description": "old external run"}
             saved.update({k: v for k, v in {"session_id": "fake-recovery", "prompt_seq": 0,
                                             "prompt_state": None, "effective_max_turns": None}.items()
@@ -799,47 +795,14 @@ async def test_external_restart_reports_unproven_once_without_launch(tmp_path, m
             )
             return root.session_id, run_id, record, raw
 
-    def identity(queried_pid):
-        reads.append("birth")
-        assert queried_pid == pid
-        if case == "birth_unavailable":
-            raise OSError("birth unavailable")
-        if case == "absent":
-            return None
-        if case == "birth_reused":
-            return leader._replace(birth=(99,))
-        if case == "wrong_group":
-            return leader._replace(pgid=99)
-        return leader
-
-    def census(pgid):
-        assert pgid == pid
-        reads.append("census")
-        if case == "census_unavailable":
-            raise OSError("census unavailable")
-        if case == "escaped":
-            escape = platform.Identity(pid + 1, pid + 1, pid + 1, (11,), pid, False)
-            return {pid: leader, escape.pid: escape}
-        return {pid: leader}
-
-    def signal_group(pgid, sig):
-        assert pgid == pid
-        signals.append(sig.name)
-        if case == "forbidden_term":
-            raise PermissionError("forbidden signal")
-
     def forbidden(*args, **kwargs):
-        pytest.fail("unproven external run attempted KILL or a replacement launch")
+        pytest.fail("recovery attempted a PID query, signal, or replacement launch")
 
-    # test-contract: seam observe owner decisions at the OS boundary, without sending any signals
-    monkeypatch.setattr(platform, "identity", identity)
-    monkeypatch.setattr(platform, "census", census)
-    monkeypatch.setattr(tool_process_record.os, "killpg", signal_group)
+    # test-contract: seam recovery has no process authority, even for matching descriptors
+    monkeypatch.setattr(_external_identity, "identity", forbidden)
+    monkeypatch.setattr(tool_process_record.os, "killpg", forbidden)
     monkeypatch.setattr(tool_process_record.os, "kill", forbidden)
     monkeypatch.setattr(tool_process_record.ExternalLaunch, "__enter__", forbidden)
-    if case == "deadline":
-        # test-contract: seam exhaust the stop allowance after TERM without delaying the suite
-        monkeypatch.setattr(tool_process_record, "_STOP_TIMEOUT_SECONDS", 0.05)
     session_id, run_id, record, raw = await asyncio.to_thread(seed)
     backend = FakeBackend([])
     server = ZetaServer(
@@ -861,11 +824,11 @@ async def test_external_restart_reports_unproven_once_without_launch(tmp_path, m
         notice, = notices
         assert notice["text"].startswith("state_unavailable: external_tree_unproven:")
         assert notice.get("harness") == "agy"
-        assert record.read_bytes() == raw
+        if case == "checkpoint_only":
+            assert not record.exists()
+        else:
+            assert record.read_bytes() == raw
         assert not (tmp_path / "wire.jsonl").exists()
-        assert signals == (["SIGTERM"] if case in {"forbidden_term", "deadline"} else [])
-        if case in {"absent", "birth_reused", "wrong_group", "birth_unavailable"}:
-            assert reads == ["birth"]
         output = StringIO()
         Console(file=output, width=180, color_system=None).print(render_agent_notification(
             StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=notice),
@@ -885,27 +848,18 @@ async def test_external_restart_reports_unproven_once_without_launch(tmp_path, m
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["resume", "load", "invalid", "escape"])
-async def test_external_restart_restores_context_without_replay(tmp_path, scenario, monkeypatch):
-    import os
-    import signal
+@pytest.mark.parametrize("scenario", ["resume", "load", "invalid"])
+async def test_external_restart_restores_context_without_replay(tmp_path, scenario):
     import sys
-    from dataclasses import asdict
 
     from zeta.core.session import SessionManager
     from zeta.storage_format import ACCEPTED_KEY_SETS
-    from zeta.tools._shared import _external_launcher as platform
-    from zeta.tools._shared.tool_process_record import ExternalLaunch
 
     home = tmp_path / "home"
     manager = SessionManager(home)
     fixture = Path(__file__).parent / "fixtures" / "acp_agent.py"
-    tree = fixture.with_name("external_process_tree.py")
-    ready = tmp_path / "old-member"
 
     def seed():
-        import subprocess
-
         with manager.create(provider="codex", model="offline", cwd=tmp_path).store as root:
             run_id = f"{root.session_id}:1"
             with ConversationStore(root.session_dir / "agents", session_id="1") as child:
@@ -919,14 +873,7 @@ async def test_external_restart_restores_context_without_replay(tmp_path, scenar
                         {MESSAGE_ORIGIN_METADATA: MessageOrigin.AGENT_PROMPT.value} if role == MessageRole.USER else {}
                     )))
                 path = child.session_dir
-                with ExternalLaunch(path, run_id, "agy") as launch:
-                    process = subprocess.Popen(
-                        launch.command((sys.executable, str(tree), str(launch.record), str(ready), scenario)),
-                        pass_fds=launch.pass_fds,
-                    )
-                    record = launch.verify(process.pid, 5)
-                    launch.allow_exec()
-            saved = {"harness": "agy", "process": asdict(record), "cwd": str(tmp_path),
+            saved = {"harness": "agy", "process": None, "cwd": str(tmp_path),
                      "depth": 1, "description": "Offline recovery"}
             # Use the exact writer shape on both revisions so the old behavior is reachable.
             saved.update({k: v for k, v in {"session_id": "fake-recovery", "prompt_seq": 2,
@@ -937,31 +884,9 @@ async def test_external_restart_restores_context_without_replay(tmp_path, scenar
                 child_session_path=str(path), child_instance_id=run_id, description="Offline recovery",
                 background=True, agent_type="external-review", accepts_follow_ups=True, turns_used=1, resume=saved,
             )
-            return root.session_id, run_id, path, process, record
+            return root.session_id, run_id, path
 
-    session_id, run_id, path, old_process, record = await asyncio.to_thread(seed)
-    member = None
-    release, killpg = ExternalLaunch.allow_exec, os.killpg
-    observed = []
-
-    def after_term(pgid, sig):
-        killpg(pgid, sig)
-        if pgid == record.pgid:
-            observed.append(sig.name)
-            assert sig == signal.SIGTERM
-            assert old_process.wait(5) == -sig
-
-    def verify_release(launch):
-        assert member is not None
-        assert observed == ["SIGTERM"]
-        assert not any(not row.zombie and (row.sid == record.sid or row.pgid == record.pgid
-                       or (row.pid, row.birth) == (member.pid, member.birth))
-                       for row in platform.census(record.pgid).values())
-        release(launch)
-
-    # test-contract: seam observe actual signals and the replacement release pipe
-    monkeypatch.setattr(os, "killpg", after_term)
-    monkeypatch.setattr(ExternalLaunch, "allow_exec", verify_release)
+    session_id, run_id, path = await asyncio.to_thread(seed)
     (home / "acp.json").write_text(json.dumps({"agents": {
         "agy": {"command": sys.executable, "args": [str(fixture), f"recover-{scenario}"]},
     }}))
@@ -972,32 +897,17 @@ async def test_external_restart_restores_context_without_replay(tmp_path, scenar
                         provider="codex", backend_factory=lambda *_: (backend, "offline"))
     client = None
     try:
-        async with asyncio.timeout(5):
-            while not ready.exists() or not ready.stat().st_size:
-                await asyncio.sleep(0.01)  # test-contract: latency poll for the fake grandchild
-        member = await asyncio.to_thread(platform.identity, int(ready.read_text()))
-        assert member is not None
-        old_lock = (path / "external-process.lock").read_bytes()
         client = await _start_client(server)
         await client.request("hello", "hello", {"protocol_version": "1.2", "features": ["child_runs"]})
         scope = {"session_id": session_id}
         resumed = await client.request("resume", "resume", scope)
         assert "result" in resumed, resumed
         wire = tmp_path / "wire.jsonl"
-        if scenario == "escape":
-            history = await client.request("history", "session_history", scope)
-            completion, = [row["notification"] for row in history["result"]["messages"]
-                           if row.get("notification", {}).get("child_instance_id") == run_id]
-            assert completion["text"].startswith("state_unavailable: external_tree_unproven:")
-            assert not observed and not wire.exists()
-            assert (path / "external-process.lock").read_bytes() == old_lock
-            assert old_process.poll() is None
-            assert await asyncio.to_thread(platform.identity, member.pid) == member
-            return
-        assert wire.exists(), "a proven old tree must release a replacement ACP agent"
-        assert await asyncio.to_thread(old_process.wait, 5) != 0
+        assert wire.exists(), "a clean process checkpoint must permit external session restore"
         assert transcript.read_bytes() == before, "replay and interruption settlement must not rewrite history"
         frames = [frame for line in wire.read_text().splitlines() if (frame := json.loads(line).get("frame"))]
+        if scenario != "invalid":
+            assert frames[2]["params"]["value"] == "gemini-4-neon-high"
         assert [frame["method"] for frame in frames] == [
             "initialize", "session/resume" if scenario == "resume" else "session/load",
             *([] if scenario == "invalid" else ["session/set_config_option"]),
@@ -1033,13 +943,6 @@ async def test_external_restart_restores_context_without_replay(tmp_path, scenar
         if client is not None:
             await client.close()
         await server.close()
-        if old_process.poll() is None:
-            old_process.kill()
-        if (member is not None and (current := await asyncio.to_thread(platform.identity, member.pid)) is not None
-                and current.birth == member.birth and not current.zombie):
-            os.kill(member.pid, signal.SIGKILL)
-        await asyncio.to_thread(old_process.wait, 5)
-
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("scenario", "harness", "boundary", "failure"), [

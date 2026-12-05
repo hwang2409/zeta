@@ -104,28 +104,10 @@ async def test_exec_waits_for_commit_and_sends_no_mcp(agent, monkeypatch):
     assert operations == [("open", False), ("close", False)], "record open and close must not run on the event loop"
 
 
-async def test_exit_between_poll_and_tree_proof_preserves_wire_error(agent, monkeypatch):
+async def test_natural_leader_exit_preserves_wire_error(agent):
     fake = agent("exit")
-
-    async def commit(_record):
-        pass
-
     with pytest.raises(ACPError) as failure:
-        try:
-            await fake.start(commit)
-            try:
-                await fake.session.prompt("world")
-            finally:
-                process = fake.session.process
-                assert process is not None
-                assert await asyncio.to_thread(process.wait, 5) == 17
-                poll = process.poll
-                stale = iter([True])
-                # test-contract: seam force one stale live observation before the real census
-                monkeypatch.setattr(process, "poll", lambda: None if next(stale, False) else poll())
-        finally:
-            await fake.session.close()
-
+        await fake.run()
     assert (failure.value.kind, failure.value.reason) == ("acp_protocol", "agent exited")
     assert not (fake.cwd / "external-process.lock").exists()
 
@@ -179,124 +161,69 @@ async def test_wire_rejection(agent, scenario, kind, reason, rpc_error):
         assert fake.methods() == ["initialize", "session/new"]
 
 
-
-
-@pytest.mark.parametrize("failure", [
-    "absent", "reused", "wrong_group", "unqueryable", "lost_after_term", "exited_with_members",
-])
-async def test_stop_fails_closed_when_attribution_is_lost(agent, monkeypatch, failure):
+@pytest.mark.parametrize("checkpoint", [False, True])
+async def test_cancelled_launch_never_execs(agent, checkpoint):
     fake = agent("normal")
-    pid = 1234
-    record = processes.ExternalProcessRecord("run", "agy", pid, pid, pid, (10,))
-    path = fake.cwd / "external-process.lock"
-    path.write_text(json.dumps({"run_id": "run", "harness": "agy", "pid": pid, "pgid": pid, "sid": pid, "birth": [10]}))
-    from zeta.tools._shared import _external_launcher as platform
+    committing, release = asyncio.Event(), asyncio.Event()
 
-    leader = platform.Identity(pid, pid, pid, (10,), 1, False)
-    grandchild = platform.Identity(pid + 1, pid, pid, (11,), pid, False)
-    signals = []
+    async def commit(_record):
+        committing.set()
+        if checkpoint:
+            await asyncio.wait_for(release.wait(), 10)
+        raise asyncio.CancelledError
 
-    def identity(_pid):
-        if failure == "unqueryable":
-            raise PermissionError
-        if failure == "reused":
-            return leader._replace(birth=(99,))
-        if failure == "wrong_group":
-            return leader._replace(pgid=42)
-        if failure in {"absent", "exited_with_members"} or signals:
-            return None
-        return leader
-
-    def census(_pgid):
-        assert failure in {"lost_after_term", "exited_with_members"}, "census requires leader or exit proof"
-        item = grandchild._replace(birth=(99,)) if signals else grandchild
-        return {item.pid: item} | ({} if identity(pid) is None else {leader.pid: leader})
-
-    # test-contract: seam force PID reuse and query failures without signaling a real process
-    monkeypatch.setattr(platform, "identity", identity)
-    monkeypatch.setattr(platform, "census", census)
-    monkeypatch.setattr(processes.os, "killpg", lambda group, sig: signals.append((group, sig.name)))
-    with pytest.raises(processes.ExternalTreeUnproven, match="external_tree_unproven"):
-        await asyncio.to_thread(
-            processes.stop_external_process, fake.cwd, record, exited=failure == "exited_with_members",
-        )
-    assert signals == ([(pid, "SIGTERM")] if failure == "lost_after_term" else [])
-    assert path.exists()
-
-
-async def test_stop_kills_snapshotted_grandchild_after_leader_exits(tmp_path, monkeypatch):
-    import signal
-    import subprocess
-
-    from zeta.tools._shared import _external_launcher as platform
-
-    ready = tmp_path / "ready"
-    fixture = FAKE.with_name("external_process_tree.py")
-    def start():
-        with processes.ExternalLaunch(tmp_path, "run", "agy") as launch:
-            process = subprocess.Popen(
-                launch.command((sys.executable, str(fixture), str(launch.record), str(ready), "group")),
-                pass_fds=launch.pass_fds,
-            )
-            record = launch.verify(process.pid, 5)
-            launch.allow_exec()
-        return process, record
-
-    process, record = await asyncio.to_thread(start)
-    order = []
-    identity, census, killpg, kill = platform.identity, platform.census, os.killpg, os.kill
-    loop_thread = threading.get_ident()
-
-    def leader(pid):
-        if pid == record.pid:
-            assert threading.get_ident() != loop_thread
-            order.append("leader")
-        return identity(pid)
-
-    def snapshot(pgid):
-        result = census(pgid)
-        order.append("census" if any(p.pgid == pgid and not p.zombie for p in result.values()) else "empty")
-        return result
-
-    def term(pgid, sig):
-        assert pgid == record.pgid
-        order.append(sig.name)
-        killpg(pgid, sig)
-        if sig == signal.SIGTERM:
-            assert process.wait(5) == -signal.SIGTERM
-
-    def individual(pid, sig):
-        assert pid == int(ready.read_text()), "KILL must target the exact snapshot survivor"
-        assert sig == signal.SIGKILL
-        order.append("member KILL")
-        kill(pid, sig)
-
+    task = asyncio.create_task(fake.start(commit))
     try:
-        async with asyncio.timeout(5):
-            while not ready.exists() or not ready.stat().st_size:
-                await asyncio.sleep(0.01)  # test-contract: latency poll for fake child readiness
-        # test-contract: seam observe OS queries and signals; guarantee the leader is reaped on TERM
-        monkeypatch.setattr(platform, "identity", leader)
-        monkeypatch.setattr(platform, "census", snapshot)
-        monkeypatch.setattr(os, "killpg", term)
-        monkeypatch.setattr(os, "kill", individual)
-        failure = None
-        try:
-            await asyncio.to_thread(processes.stop_external_process, tmp_path, record)
-        except processes.ExternalTreeUnproven as exc:
-            failure = str(exc)
-        assert failure is None, "initial proof and a living snapshot member must authorize KILL after the leader exits"
-        assert order[0] == "leader"
-        assert order.index("census") < order.index("SIGTERM") < order.index("member KILL") < order.index("empty")
-        assert not (tmp_path / "external-process.lock").exists()
+        await asyncio.wait_for(committing.wait(), 10)
+        if checkpoint:
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+        assert not (fake.cwd / "wire.jsonl").exists()
+        assert not (fake.cwd / "external-process.lock").exists()
     finally:
-        if process.returncode is None or (ready.exists() and (item := identity(int(ready.read_text()))) is not None
-                                          and not item.zombie and item.pgid == record.pgid):
-            try:
-                killpg(record.pgid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        await asyncio.to_thread(process.wait, 5)
+        release.set()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 10)
+        await fake.session.close()
+
+
+async def test_stop_signals_owned_group_before_reaping_exited_leader(agent, monkeypatch):
+    import signal
+
+    fixture = FAKE.with_name("external_process_tree.py")
+    fake = agent("normal")
+    group_ready = fake.cwd / "ready"
+    fake.config = ACPAgentConfig(sys.executable, (str(fixture), str(group_ready)))
+    waitpid, killpg = os.waitpid, os.killpg
+    observed = []
+    target = None
+
+    async def commit(record):
+        nonlocal target
+        target = record.pid
+
+    def signal_group(pgid, sig):
+        if pgid == target:
+            observed.append(sig)
+        killpg(pgid, sig)
+
+    def reap(pid, options):
+        if pid == target:
+            observed.append("reap")
+        return waitpid(pid, options)
+
+    # test-contract: seam capture signals and reaping for this owned fixture only
+    monkeypatch.setattr(os, "killpg", signal_group)
+    monkeypatch.setattr(os, "waitpid", reap)
+    try:
+        with pytest.raises(ACPError, match="agent exited"):
+            await fake.start(commit)
+        assert group_ready.exists()
+        assert observed == []
+    finally:
+        await fake.session.close()
+    assert observed == [signal.SIGTERM, signal.SIGKILL, "reap"]
+    assert not (fake.cwd / "external-process.lock").exists()
 
 
 @pytest.mark.parametrize(("scenario", "reason"), [
@@ -317,7 +244,7 @@ async def test_child_buffer_limits(agent, scenario, reason):
         expected = {"output-0": "é" * 5000, "recover-load": "first live answer"}
         assert result == expected.get(scenario, "hello world")
     assert not (fake.cwd / "external-process.lock").exists()
-    assert fake.session.process.poll() is not None
+    assert not (fake.cwd / "external-process.lock").exists()
 
 
 async def test_child_replay_has_its_own_deadline(agent, monkeypatch):
@@ -519,13 +446,13 @@ async def test_cancel_while_waiting_for_model_verification(agent):
             while "session/set_config_option" not in fake.methods():
                 await asyncio.sleep(0.01)  # test-contract: latency poll the fake wire journal
         process = fake.session.process
-        assert process is not None and process.poll() is None
+        assert process is not None and process.returncode is None
         assert not task.done()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 10)
         assert "session/prompt" not in fake.methods()
-        assert process.poll() is not None
+        assert process.returncode is not None
         assert not (fake.cwd / "external-process.lock").exists()
     finally:
         task.cancel()

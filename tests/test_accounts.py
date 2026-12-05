@@ -3511,3 +3511,64 @@ def test_login_prompts_for_label_and_rejects_duplicate(
     assert cli_main.main(["accounts", "login", "codex"]) == 1
     assert called == ["work"]
     assert "already exists" in capsys.readouterr().err
+
+
+def test_cli_google_login_and_refresh_refuse_before_resolving_home(monkeypatch, capsys):
+    label = "Google Antigravity (unsupported; account suspension risk)"
+    help_text = "Google Antigravity integration is unavailable until separately provisioned and authorized."
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("unavailable Google command tried to open the account home")
+
+    monkeypatch.setattr(cli_main, "env_home", forbidden)
+    with pytest.raises(SystemExit) as result:
+        cli_main.main(["login", "--help"])
+    assert result.value.code == 0
+    help_output = " ".join(capsys.readouterr().out.split())
+    assert label in help_output and help_text in help_output
+    assert cli_main.main(["login", "google"]) == 1
+    assert capsys.readouterr().err.splitlines() == [label, help_text]
+    assert cli_main.main(["accounts", "login", "google", "fake", "--replace"]) == 1
+    assert capsys.readouterr().err.splitlines() == [label, help_text]
+    assert cli_main.main(["accounts", "status", "google", "--refresh"]) == 1
+    assert capsys.readouterr().err.strip() == help_text
+
+
+@pytest.mark.asyncio
+async def test_tui_renders_google_refusal_before_login_dispatch(tmp_path, monkeypatch):
+    label = "Google Antigravity (unsupported; account suspension risk)"
+    help_text = "Google Antigravity integration is unavailable until separately provisioned and authorized."
+    manager = SessionManager(tmp_path)
+    opened = await asyncio.to_thread(manager.create, provider="codex", model="offline", cwd=tmp_path)
+    loop = AgentLoop(FakeBackend([]), opened.store, skill_catalog=SkillCatalog.empty())
+    loop.account_context = await asyncio.to_thread(SessionAccountContext.load, tmp_path, manager, opened.metadata)
+    rendered = asyncio.Event()
+    running = asyncio.get_running_loop()
+
+    class Output(StringIO):
+        def write(self, text):
+            count = super().write(text)
+            if "separately provisioned and authorized" in self.getvalue():
+                running.call_soon_threadsafe(rendered.set)
+            return count
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("unavailable Google login tried to start a flow")
+
+    from zeta.tui import slash_handlers
+
+    monkeypatch.setattr(slash_handlers, "login_named_account", forbidden)
+    output = Output()
+    app = TUIApp(loop, provider="codex", model="offline", zeta_home=tmp_path,
+                 console=Console(file=output, force_terminal=False, width=240))
+    try:
+        app._submissions.wake()
+        app._submissions.submit("/accounts login google fake", steer=False)
+        await asyncio.wait_for(rendered.wait(), 10)
+        plain = " ".join(Text.from_ansi(output.getvalue()).plain.split())
+        assert label in plain and help_text in plain
+        assert not (tmp_path / "accounts" / "google").exists()
+    finally:
+        await app._submissions.close()
+        await app.close()
+        opened.store.close()

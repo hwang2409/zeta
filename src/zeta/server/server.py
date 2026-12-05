@@ -17,6 +17,7 @@ from types import MappingProxyType, TracebackType
 from typing import Any
 
 from .._unix_permissions import prepare_socket_directory
+from ..accounts.home import keep_request_admission
 from ..config import home_settings
 from ..config.settings import load_settings
 from ..core.session import SessionError
@@ -627,7 +628,7 @@ class ZetaServer:
         self.controllers.freeze()
         self.account_operations.freeze()
         if self._account_homes is not None:
-            self._account_homes.freeze()
+            self._account_homes.begin_stop(close_request_admission=keep_request_admission)
         clients = () if registry is None else registry.clients()
         records = self.controllers.records()
         if registry is not None:

@@ -159,10 +159,10 @@ for line in sys.stdin:
     kill_calls = 0
     real_kill = stdio_module._kill_and_reap
 
-    async def counted_kill(process, tasks) -> None:
+    async def counted_kill(process) -> None:
         nonlocal kill_calls
         kill_calls += 1
-        await real_kill(process, tasks)
+        await real_kill(process)
 
     monkeypatch.setattr(stdio_module, "_kill_and_reap", counted_kill)
     notification_seen = asyncio.Event()
@@ -418,7 +418,7 @@ async def test_simultaneous_stdio_overflows_invalidate_once_and_detach_before_aw
     kill_calls = 0
     detached_before_cleanup: list[bool] = []
 
-    async def checked_kill(process, tasks) -> None:
+    async def checked_kill(process) -> None:
         nonlocal kill_calls
         kill_calls += 1
         detached_before_cleanup.append(
@@ -427,7 +427,7 @@ async def test_simultaneous_stdio_overflows_invalidate_once_and_detach_before_aw
             and client._stderr_task is None
             and getattr(client, "_active_accumulator", None) is None
         )
-        await real_kill(process, tasks)
+        await real_kill(process)
 
     monkeypatch.setattr(stdio_module, "_kill_and_reap", checked_kill)
     # Hold the retired frame's disposal: callers settle first, quota frees after.
@@ -592,10 +592,10 @@ async def test_cancel_during_stdio_invalidation_observes_pending_future_error(
             if args[1].get("method") == "tools/call":
                 request_written.set()
 
-        async def blocked_cleanup(process, tasks) -> None:
+        async def blocked_cleanup(process) -> None:
             cleanup_entered.set()
-            await allow_cleanup.wait()
-            await real_kill(process, tasks)
+            await asyncio.wait_for(allow_cleanup.wait(), 10)
+            await real_kill(process)
 
         client._write_request = observe_write
         stdio_module._kill_and_reap = blocked_cleanup
@@ -603,13 +603,13 @@ async def test_cancel_during_stdio_invalidation_observes_pending_future_error(
             await client.connect()
             signal = AbortSignal()
             call = asyncio.create_task(client.call_tool("echo", {}, signal))
-            await request_written.wait()
+            await asyncio.wait_for(request_written.wait(), 10)
             signal.abort()
-            await cleanup_entered.wait()
+            await asyncio.wait_for(cleanup_entered.wait(), 10)
             call.cancel()
             allow_cleanup.set()
             with pytest.raises(asyncio.CancelledError):
-                await call
+                await asyncio.wait_for(call, 10)
         finally:
             allow_cleanup.set()
             await client.close()
@@ -620,7 +620,7 @@ async def test_cancel_during_stdio_invalidation_observes_pending_future_error(
         await cancel_during_cleanup()
         callbacks_drained = loop.create_future()
         loop.call_soon(callbacks_drained.set_result, None)
-        await callbacks_drained
+        await asyncio.wait_for(callbacks_drained, 10)
         gc.collect()
         assert unhandled == []
     finally:
@@ -652,7 +652,7 @@ async def test_stdio_cleanup_cancellation_releases_transient_quota(
     reap_entered = asyncio.Event()
     allow_reap = asyncio.Event()
 
-    async def blocked_cleanup(_process, _tasks) -> None:
+    async def blocked_cleanup(_process) -> None:
         kill_entered.set()
         await asyncio.wait_for(allow_kill.wait(), 10)
         reap_entered.set()
@@ -701,7 +701,7 @@ async def test_late_old_generation_frame_cannot_resolve_new_request(
         async def wait(self) -> None:
             pass
 
-    async def cleanup(_process, _tasks) -> None:
+    async def cleanup(_process) -> None:
         pass
 
     monkeypatch.setattr(stdio_module, "_kill_and_reap", cleanup)

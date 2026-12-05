@@ -18,17 +18,17 @@ from zeta.tools._shared.tool_spawn import create_tool_subprocess_shell
 _SENTINEL = "ATFORK_ESCAPE"
 
 
-def test_process_recovery_ps_does_not_inherit_credentials(
+def test_process_recovery_lsof_does_not_inherit_credentials(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    ps = tmp_path / "ps"
-    ps.write_text('#!/bin/sh\nif [ "${GH_TOKEN+x}" ]; then echo leaked; else echo zeta-test-process; fi\n')
-    ps.chmod(0o700)
+    lsof = tmp_path / "lsof"
+    lsof.write_text('#!/bin/sh\nif [ "${GH_TOKEN+x}" ]; then echo 1; else echo 123; fi\n')
+    lsof.chmod(0o700)
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setenv("ZETA_HOME", str(tmp_path))
     monkeypatch.setenv("GH_TOKEN", "fake-gh-token")
 
-    assert tool_process_record._executable_name(os.getpid()) == "zeta-test-process"
+    assert tool_process_record._lsof_holders(tmp_path / "record") == {123}
 
 
 @pytest.mark.parametrize("spawn_path", ["bash", "run_background", "approved_cwd"])
@@ -114,17 +114,19 @@ def test_shell_spawn_does_not_leak_atfork_stderr_to_parent_fd2(
 async def test_watcher_registration_failure_leaves_no_process_zombie_or_fd(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    loop = asyncio.get_running_loop()
-    watcher = tool_spawn.current_child_watcher(loop)
     child_pid: int | None = None
     baseline_fds = len(os.listdir("/dev/fd"))
 
-    def fail_registration(pid: int, callback: object, transport: object) -> None:
-        nonlocal child_pid
-        child_pid = pid
-        raise RuntimeError("registration failed")
+    class BrokenWatcher:
+        def __init__(self, *, target, daemon):
+            nonlocal child_pid
+            child_pid = target.__self__.pid
 
-    monkeypatch.setattr(watcher, "add_child_handler", fail_registration)
+        def start(self):
+            raise RuntimeError("registration failed")
+
+    # test-contract: seam failure to start a watcher after the spawn syscall.
+    monkeypatch.setattr(tool_spawn, "Thread", BrokenWatcher)
     with pytest.raises(RuntimeError, match="registration failed"):
         await create_tool_subprocess_shell("sleep 30", stdin=asyncio.subprocess.DEVNULL)
 
@@ -313,68 +315,16 @@ signal.pause()
 async def test_launcher_exit_before_failure_preserves_spawn_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    class ReadyPipe:
-        closed = False
-
-        def close(self) -> None:
-            self.closed = True
-
-    class Process:
-        ready = ReadyPipe()
-
-    class Transport:
-        instance: Transport
-
-        def __init__(
-            self,
-            *args: object,
-            waiter: asyncio.Future[None],
-            **kwargs: object,
-        ) -> None:
-            del args, kwargs
-            self._proc: Process | None = Process()
-            self.closed = False
-            self.waited = False
-            Transport.instance = self
-            waiter.set_result(None)
-
-        def get_pid(self) -> int:
-            return 1
-
-        def _process_exited(self, returncode: int) -> None:
-            assert returncode == 1
-            self._proc = None
-
-        def close(self) -> None:
-            self.closed = True
-
-        async def _wait(self) -> int:
-            self.waited = True
-            return 1
-
-    async def fail_after_process_exit(*, process: Process) -> None:
-        assert Transport.instance._proc is process
-        Transport.instance._process_exited(1)
+    async def fail_after_reap(*, process):
+        process.ready.close()  # EOF ends the gated launcher before the shell can exec.
+        await asyncio.wait_for(process.wait_reaped(), 10)
+        assert process.returncode is not None
         raise RuntimeError("tool subprocess launcher failed to start")
 
-    loop = asyncio.get_running_loop()
-    watcher = getattr(loop, "_watcher", None)
-    if watcher is None:
-        with tool_spawn.warnings.catch_warnings():
-            tool_spawn.warnings.simplefilter("ignore", DeprecationWarning)
-            watcher = tool_spawn.events.get_child_watcher()
-    monkeypatch.setattr(watcher, "add_child_handler", lambda *args: None)
-    # test-contract: seam no public hook can force the transport's process-exit race
-    monkeypatch.setattr(tool_spawn, "_ToolSubprocessTransport", Transport)
-    # test-contract: seam no public hook orders launcher failure after process exit
-    monkeypatch.setattr(tool_spawn, "_wait_for_launcher", fail_after_process_exit)
-
+    # test-contract: seam the readiness failure after the real spawn owner reaps.
+    monkeypatch.setattr(tool_spawn, "_wait_for_launcher", fail_after_reap)
     with pytest.raises(RuntimeError, match="tool subprocess launcher failed to start"):
         await create_tool_subprocess_shell("printf unreachable")
-
-    assert Process.ready.closed
-    assert Transport.instance.closed
-    assert Transport.instance.waited
 
 
 @pytest.mark.asyncio

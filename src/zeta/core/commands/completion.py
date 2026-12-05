@@ -14,7 +14,7 @@ _zeta() {
     local context state line command_index command_name token
     local -a commands session_verbs project_verbs project_index_verbs mcp_verbs original_words
     typeset -A opt_args
-    commands=(login accounts decisions serve session project inbox mcp otel stalls storage-format remote relay completion)
+    commands=(login accounts decisions serve subscription-proxy session project inbox mcp otel stalls storage-format remote relay completion)
     session_verbs=(list rename delete export push pull)
     project_verbs=(create init discover list show memory index)
     project_index_verbs=(status rebuild search)
@@ -78,7 +78,7 @@ _zeta() {
         argument)
             case $command_name in
                 login)
-                    _arguments '--account=[account name]:account:' '--replace[replace existing account]' '1:provider:(anthropic codex)'
+                    _arguments '--account=[account name]:account:' '--replace[replace existing account]' '1:provider:(anthropic codex google)'
                     ;;
                 accounts)
                     _arguments '--json[print JSON]' '--refresh[refresh credentials for status]' '--replace[replace existing account]' '1:action:(default login refresh rename status)' '2:account or provider:' '3:new label:'
@@ -88,6 +88,9 @@ _zeta() {
                     ;;
                 serve)
                     _arguments '--socket=[Unix socket path]:path:' '--port=[localhost TCP port]:port:' '--ws=[WebSocket port]:port:' '--ws-discovery=[WebSocket discovery path]:path:' '*--ws-origin=[allowed browser origin]:URL:' '--provider=[completion provider]:provider:(claude codex ollama)' '--model=[provider model]:model:' '--cwd=[working directory]:directory:_directories' '--approval-reconnect-grace=[approval reconnect grace]:seconds:' '--tools=[tool allowlist]:pattern list:' '--disallowed-tools=[tool denylist]:pattern list:' '--require-tools[fail when exact allowlisted tools are unavailable]' '--allow-hooks[run trusted hooks in restricted sessions]' '--auto-memory[enable automatic project memory]' '--no-auto-memory[disable automatic project memory]'
+                    ;;
+                subscription-proxy)
+                    _arguments '--port=[localhost TCP port]:port:'
                     ;;
                 stalls)
                     _arguments '--top=[top stacks]:count:' '--json[print JSON]'
@@ -208,7 +211,7 @@ def bash_script() -> str:
         verb="${COMP_WORDS[command_index+1]}"
     fi
     local top_flags="-h --help --provider --model --continue -c --resume --no-session --force-provider --verbose --yolo --no-yolo --auto-memory --no-auto-memory --token-budget --tools --disallowed-tools --require-tools --allow-hooks --max-turns --print -p --format --system-prompt --append-system-prompt"
-    local commands="login accounts decisions serve session project inbox mcp otel stalls storage-format remote relay completion"
+    local commands="login accounts decisions serve subscription-proxy session project inbox mcp otel stalls storage-format remote relay completion"
 
     if (( command_index == 0 )); then
         if [[ "$cur" == -* ]]; then
@@ -221,16 +224,19 @@ def bash_script() -> str:
 
     case "$command" in
         login)
-            COMPREPLY=( $(compgen -W "anthropic codex --account --replace" -- "$cur") )
+            COMPREPLY=( $(compgen -W "anthropic codex google --account --replace" -- "$cur") )
             ;;
         accounts)
-            COMPREPLY=( $(compgen -W "--json --refresh --replace default login refresh rename status anthropic codex" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--json --refresh --replace default login refresh rename status anthropic codex google" -- "$cur") )
             ;;
         decisions)
             COMPREPLY=( $(compgen -W "--input --questions --question" -- "$cur") )
             ;;
         serve)
             COMPREPLY=( $(compgen -W "--socket --port --ws --ws-discovery --ws-origin --provider --model --cwd --approval-reconnect-grace --tools --disallowed-tools --require-tools --allow-hooks --auto-memory --no-auto-memory" -- "$cur") )
+            ;;
+        subscription-proxy)
+            COMPREPLY=( $(compgen -W "--port" -- "$cur") )
             ;;
         stalls)
             COMPREPLY=( $(compgen -W "--top --json" -- "$cur") )
