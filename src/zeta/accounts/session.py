@@ -722,17 +722,17 @@ class SessionAccountContext:
 
         def recover(
             directory_fd: int,
-        ) -> tuple[None, Callable[[], None], None]:
+        ) -> tuple[None, Callable[[], Any], None]:
             assert self.manager is not None
             metadata = self.manager._read(
                 previous.session_id, directory_fd=directory_fd
             )
 
-            def apply() -> None:
+            def apply() -> Any:
                 state = self._prepare_from_metadata(
                     loop, previous, metadata, build_backend, None
                 )
-                self._apply(loop, state)
+                return self._apply(loop, state)
 
             return None, apply, None
 
