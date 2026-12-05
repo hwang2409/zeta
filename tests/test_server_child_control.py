@@ -3,20 +3,28 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 
 import pytest
 from rich.console import Console
+from rich.text import Text
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail, close_owned_app
 from tests.support.replay_transport import connect_replay, negotiate, replay_server
+from zeta.acp.session import ACPSession
 from zeta.agent import runner
 from zeta.agent.child_run_owner import ChildRunTransitionOwner
-from zeta.protocol.types import StreamEvent, StreamEventType, TextContent, ToolCall
+from zeta.protocol.types import (
+    MessageOrigin,
+    StreamEvent,
+    StreamEventType,
+    TextContent,
+    ToolCall,
+)
 from zeta.providers.completion import owned_completion
 from zeta.tui.app import TUIApp
 from zeta.tui.fork_session import OwnedApproval, _approval_card
@@ -373,6 +381,80 @@ async def test_external_profile_uses_normal_child_controls_and_terminal_card(tmp
                 os.killpg(pid, 0)
         finally:
             loop.set_background_event_sink(sink)
+            await close_owned_app(tui)
+
+
+@pytest.mark.asyncio
+async def test_external_agent_prompt_progress_matches_serve_and_tui(tmp_path, monkeypatch):
+    profiles = tmp_path / "agents"
+    profiles.mkdir()
+    (profiles / "agy-offline.md").write_text(
+        "---\nname: agy-offline\ndescription: offline external profile\nharness: agy\n---\nOffline fixture.\n"
+    )
+    fixture = Path(__file__).parent / "fixtures" / "acp_agent.py"
+    (tmp_path / "acp.json").write_text(json.dumps({"agents": {
+        "agy": {"command": sys.executable, "args": [str(fixture), "follow_up"]},
+    }}))
+    model = "gemini-4-neon-low"
+    task = "Inspect the offline project"
+    call = ToolCall("external-progress", "agent", {
+        "preset": "agy-offline", "prompt": task, "description": "offline probe",
+        "background": True, "model": model, "cwd": str(tmp_path),
+    })
+    backend = FakeBackend([
+        ScriptedTurn(tool_calls=[call]), ScriptedTurn([TextContent("delegated")]),
+    ])
+    dispatch = asyncio.Event()
+    prompt = ACPSession.prompt
+
+    async def observe_prompt(session, text):
+        dispatch.set()
+        return await prompt(session, text)
+
+    # test-contract: seam synchronize on the production ACP dispatch boundary; the peer holds its reply
+    monkeypatch.setattr(ACPSession, "prompt", observe_prompt)
+    async with _session(tmp_path, backend) as (server, client, session_id):
+        scope = {"session_id": session_id}
+        joined = await client.request(3, "session_history_and_subscribe", scope)
+        assert "result" in joined, joined
+        loop = server.controllers.attached().runtime.loop
+        tui = TUIApp(loop, provider="codex", model="offline", console=Console(file=StringIO(), width=160))
+        # test-contract: seam select the full-screen render target without starting a prompt session
+        monkeypatch.setattr(tui, "_full_screen_active", lambda: True)
+        release = tmp_path / "release-prompt"
+        try:
+            async with aclosing(loop.run_turn("delegate", origin=MessageOrigin.USER)) as events:
+                async for event in events:
+                    tui._handle_tool_event(event)
+            await await_or_fail(dispatch.wait(), what="external prompt dispatch")
+            started = await client.event("child_started")
+            run_id = started["run_id"]
+            assert (started["child"]["status"], started["child"]["current_step"]) == ("running", "starting")
+            listed = await client.request(4, "child_run_list", scope)
+            row, = listed["result"]["runs"]
+            assert (row["run_id"], row["status"], row["model"]) == (run_id, "running", model)
+            assert row["current_step"] == "turn 1: thinking", "serve must advance at external prompt dispatch"
+            progress = await client.event("child_progress", {"run_id": run_id, "child.current_step": row["current_step"]})
+            assert progress["child"]["model"] == model
+            assert row["elapsed_seconds"] > started["child"]["elapsed_seconds"]
+            replay = await client.request(5, "session_history_and_subscribe", scope)
+            [snapshot] = [msg for msg in replay["result"]["messages"] if msg.get("event") == "child_progress"]
+            assert (snapshot["run_id"], snapshot["child"]["current_step"]) == (run_id, row["current_step"])
+            history = await client.request(6, "child_run_history", {**scope, "run_id": run_id})
+            assert task in json.dumps(history["result"]["messages"])
+
+            await tui._presenter.refresh_active_agent_transcripts()
+            rendered = Text.from_ansi(tui._transcript.render(160)).plain
+            assert row["current_step"] in rendered, rendered
+            assert model in rendered
+            assert task in rendered
+
+            release.touch()
+            ended = await client.event("child_ended", {"run_id": run_id})
+            assert ended["child"]["status"] == "completed"
+            assert task in ended["child"]["final_result"]
+        finally:
+            release.touch()
             await close_owned_app(tui)
 
 
