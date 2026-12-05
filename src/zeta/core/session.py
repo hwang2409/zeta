@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import pwd
+import sys
 import uuid
 import weakref
 from collections.abc import Callable
@@ -101,7 +102,12 @@ class SessionPreview:
 def env_home() -> Path:
     """Return zeta's home, honoring the test and local override."""
 
-    return Path(os.environ.get("ZETA_HOME", Path.home() / ".zeta"))
+    value = os.environ.get("ZETA_HOME")
+    if "pytest" in sys.modules and (not value or not os.environ.get("ZETA_TEST_LIVE_HOME")):
+        raise RuntimeError("pytest must set an isolated ZETA_HOME before resolving zeta home")
+    if value is not None:
+        return Path(value)
+    return Path.home() / ".zeta"
 
 
 def login_home() -> Path:
