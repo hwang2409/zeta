@@ -1910,7 +1910,10 @@ public `run_id` is the existing child
 instance id. Child-local store ids and the agent tool's `handle` name are not
 exposed. Every child row, including lifecycle event rows, has
 `execution_kind` (`"native"` or `"external"`) and `harness` (`null` for native
-runs, `"agy"` for the supported external harness). This identity is display
+runs, `"agy"` for the supported external harness), plus `model: string | null`.
+A string is the exact effective model; `null` means the recorded harness used
+its launch-time default selection mode, not a known model slug. Terminal rows
+may include a bounded `final_result` and a structured `terminal_error`. This identity is display
 metadata, not vendor output or the profile name. With `child_recovery`, a
 suspended run has `status: "suspended"`; clients without it receive
 `status: "running"`.
@@ -2283,10 +2286,12 @@ the committed message object with `role` and `content`.
 
 An agent profile with `harness: agy` selects the enabled `agy` entry in the trusted
 home-level `$ZETA_HOME/acp.json`. It runs as a background child and uses the same
-child list, send, cancel, and completion paths as native children. It does not
-accept a zeta model, tools, MCP servers, or explicit finish. The external process
-runs with the local user's authority; ACP does not sandbox it. Interrupted
-external sessions do not resume. ACP permission requests use the durable
+child list, send, cancel, and completion paths as native children. It requires an
+explicit `model`: `gemini-4-neon-low`, `gemini-4-neon-medium`,
+`gemini-4-neon-high`, or `gemini-4-neon-xhigh`. The native child path does not
+accept these models, including as preset or inherited defaults. The external
+child does not accept zeta tools, MCP servers, or explicit finish. The external process
+runs with the local user's authority; ACP does not sandbox it. Recoverable sessions reapply and verify the recorded model before work. ACP permission requests use the durable
 delegated approval flow described below.
 
 When a served session reaches the configured provider-turn limit, the
@@ -2357,7 +2362,9 @@ and turn limit), question and withdrawal, idle and note, hold, suspension, and
 recovery all carry that same stored value in live `data` and in the
 `session_history` `notification` object. Native and historical notifications
 without a stored harness omit the field; it is never inferred during replay.
-Approval requests carry the same child identity in the separate approval flow.
+Completion data also exposes `model: string | null`. A stored completion
+without `model` meant launch-time harness default and projects to `null`; it is
+never rewritten or assigned a guessed model. Approval requests carry the same child identity in the separate approval flow.
 
 On protocol 1.0 and 1.1, `sub_agent_receipt` carries notifications except
 `child_suspended`, which has its own event for clients with `child_recovery`.
@@ -2565,12 +2572,12 @@ Every family returns `-32000` with the fixed message
 | `child_run_spawn` | `1.0` | `child_run_control_v1` | `controller_write` |
 | `child_run_cancel` | `1.0` | `child_run_control_v1` | `controller_write` |
 
-`child_run_spawn {session_id, agent_type, task, cwd?, background?}` starts a
+`child_run_spawn {session_id, agent_type, task, cwd?, background?, model?}` starts a
 background child in the attached session when its parent is idle. `agent_type`
 is a session preset name (up to 256 UTF-8 bytes). `task` is nonblank and at most
 64 KiB of UTF-8. If supplied, `cwd` is an existing absolute directory (up to
-4096 UTF-8 bytes) and `background` must be `true`. No model or tool overrides
-are accepted. The response is `{data: {accepted: true, run_id}}`. `run_id` is
+4096 UTF-8 bytes) and `background` must be `true`. The `model` selector follows the same policy as the `agent` tool; it is
+required for `agy`. No tool overrides are accepted. The response is `{data: {accepted: true, run_id}}`. `run_id` is
 the same handle as in `child_run_list`; the existing `child_started`,
 `child_progress`, and `child_ended` events describe the run when negotiated.
 

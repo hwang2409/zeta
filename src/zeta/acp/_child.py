@@ -42,13 +42,14 @@ type _ExternalTurn = Callable[
 class _ExternalChild:
     harness: str
     config: ACPAgentConfig
+    selected_model: str | None
     session_id: str | None = None
     prompt_seq: int = 0
     ready: asyncio.Future[None] | None = None
 
     @classmethod
     async def select(
-        cls, loop: AgentLoop, harness: str, *, background: bool,
+        cls, loop: AgentLoop, harness: str, *, background: bool, selected_model: str | None,
     ) -> _ExternalChild:
         if not background or loop.plan_mode:
             raise ChildControlError(
@@ -68,7 +69,7 @@ class _ExternalChild:
             raise ChildControlError(
                 "state_unavailable", detail=f"agent error: {harness} is not enabled in home acp.json",
             )
-        return cls(harness, config)
+        return cls(harness, config, selected_model)
 
     def resume_descriptor(self, cwd: str, description: str, depth: int, max_turns: int | None) -> dict[str, object]:
         return {"harness": self.harness, "process": None, "cwd": cwd, "description": description, "depth": depth,
@@ -109,7 +110,7 @@ class _ExternalChild:
             try:
                 await session.start(
                     self.config, str(child_store.cwd), owner.run_id, self.harness, commit_process,
-                    session_id=self.session_id,
+                    session_id=self.session_id, selected_model=self.selected_model,
                 )
             except (OSError, ValueError, ACPError) as exc:
                 if self.ready is not None and not (isinstance(exc, ACPError) and exc.kind in {"acp_limit", "acp_timeout"}):

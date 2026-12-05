@@ -1225,10 +1225,11 @@ class ConnectionRegistry(ReplayOutput):
                 lifecycle, _ = read_child_lifecycle(root_store, reader.session_dir.absolute())
 
             item = lifecycle.value if isinstance(lifecycle, LoadedAgentLifecycle) else None
-            if item is not None:
-                item = {"handle": item.get("handle"), "description": item.get("description", ""), "agent_type": item.get("agent_type", "general"), "state": item.get("state", "running"), "turns_used": item.get("turns_used", 0), "tool_calls": item.get("tool_calls", 0), "current_step": item.get("current_step", ""), "started_at": item.get("started_at"), "finished_at": item.get("finished_at"), "elapsed": item.get("elapsed", 0.0), "account_status": item.get("account_status")}
             row = None
             if item is not None:
+                from ..core.child_runs import project_agent_status
+
+                item = project_agent_status(item, params["run_id"], notifications=())
                 session_id, parent_run_id = run_row_identity(params["run_id"])
                 row = project_child_run_row(item, session_id=session_id, parent_run_id=parent_run_id, accepts_follow_ups=False)
             if row is None:

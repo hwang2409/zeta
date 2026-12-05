@@ -54,7 +54,7 @@ async def test_external_restart_with_pending_approval(tmp_path, monkeypatch):
             joined = await client.request("join", "session_history_and_subscribe", scope)
             assert "result" in joined, joined
             spawned = await client.request("spawn", "child_run_spawn", {
-                **scope, "agent_type": "external-fixture", "task": "interrupted prompt", "cwd": str(tmp_path),
+                **scope, "agent_type": "external-fixture", "model": "gemini-4-neon-high", "task": "interrupted prompt", "cwd": str(tmp_path),
             })
             run_id = spawned["result"]["data"]["run_id"]
             approval = await client.event("approval_request")

@@ -29,7 +29,7 @@ def _running_child(parent: ConversationStore, call: ToolCall, index: str) -> Pat
     child = ConversationStore(parent.session_dir / "agents", session_id=index)
     child.mark_agent_parent(call.id)
     child.start_agent_lifecycle(
-        handle=f"{parent.session_id}:{index}",
+        model="offline", handle=f"{parent.session_id}:{index}",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="general",

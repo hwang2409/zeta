@@ -18,7 +18,7 @@ from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 
 SETUP_POINTS = (
-    "lineage", "append_child_start", "start_lifecycle",
+    "lineage", "append_child_run_started_async", "start_lifecycle",
     "build_child_loop", "base_system_prompt", "refresh_live_config", "step_delivery",
 )
 BEFORE_MARKER = (
@@ -100,8 +100,8 @@ async def test_child_owner_lifetime(tmp_path, monkeypatch, action, point):
             loop.account_context = SimpleNamespace(
                 child_snapshot=child_snapshot, spawn_hold_refusal=lambda provider: None
             )
-        if point == "append_child_start":
-            monkeypatch.setattr(runner, "append_child_start", pause)
+        if point == "append_child_run_started_async":
+            monkeypatch.setattr(store, "append_child_run_started_async", pause)
         if point in {"build_child_loop", "cleanup_cancel"}:
             # test-contract: seam pause loop construction while setup owns the child store.
             monkeypatch.setattr(runner, "_build_child_loop", pause)

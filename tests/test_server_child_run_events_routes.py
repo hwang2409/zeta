@@ -21,7 +21,7 @@ from typing import Any
 import pytest
 
 from tests.support.branch_reads import resident_entries
-from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.fake_backend import FakeBackend, OfflineBackend, ScriptedTurn
 from tests.support.notification_fixtures import seed_completion, seed_completion_once
 from tests.support.owned import await_or_fail
 from tests.support.replay_transport import (
@@ -60,7 +60,7 @@ FEATURES = (
 TERMINAL = {"completed", "failed", "canceled"}
 
 
-class Actors:
+class Actors(OfflineBackend):
     """One scripted backend per actor, chosen by the actor's first prompt.
 
     A gated actor holds its first model call until the test releases it; a failing
@@ -589,7 +589,7 @@ def _seed_child(
     )
     parent.append_child_run_started(run_id, parent_run_id, "general", prompt, NOW)
     child.start_agent_lifecycle(
-        handle=run_id, started_at=NOW, depth=depth, agent_type="general", description=prompt,
+        model="offline", handle=run_id, started_at=NOW, depth=depth, agent_type="general", description=prompt,
     )
     return child
 

@@ -469,7 +469,7 @@ async def test_root_background_rows_arrive_in_order_after_child_view(
         for depth, child_id in enumerate(("1", "2"), start=1):
             with ConversationStore(parent / "agents", session_id=child_id) as child:
                 child.start_agent_lifecycle(
-                    handle=f"{parent.name}:{child_id}", started_at="2026-01-01T00:00:00+00:00",
+                    model="offline", handle=f"{parent.name}:{child_id}", started_at="2026-01-01T00:00:00+00:00",
                     depth=depth, agent_type="worker", description=f"worker {child_id}",
                 )
                 child.append_message(Message(MessageRole.ASSISTANT, [TextContent(f"child {child_id}")]))

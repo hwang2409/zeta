@@ -435,7 +435,7 @@ async def test_provider_owner_transition_table(tmp_path, monkeypatch, phase, wri
 
             try:
                 await owner.start(lambda: child.start_agent_lifecycle(
-                    handle=run_id, started_at=now.isoformat(), depth=1, agent_type="general", description="work",
+                    model="offline", handle=run_id, started_at=now.isoformat(), depth=1, agent_type="general", description="work",
                 ))
                 finalizer = start(finish_background_child(
                     child_task=execution, child_store=child, parent_store=parent, tool_call=ToolCall("tool", "agent", {}),

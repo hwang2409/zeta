@@ -348,7 +348,7 @@ def test_every_session_mapping_writer_preserves_unknown_nested_keys(
     _assert_future(state_path)
 
     store.start_agent_lifecycle(
-        handle="agent-1",
+        model="offline", handle="agent-1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",

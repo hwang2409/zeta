@@ -38,7 +38,7 @@ def _seed_children(root: ConversationStore) -> None:
             )
             child.mark_agent_parent(call.id)
             child.start_agent_lifecycle(
-                handle=handle,
+                model="offline", handle=handle,
                 started_at="2026-11-08T00:00:00+00:00",
                 depth=1,
                 agent_type="general",

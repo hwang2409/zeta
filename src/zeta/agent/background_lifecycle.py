@@ -254,8 +254,6 @@ def _recover_nested_children(
         child_instance_id = marker.get(
             "child_instance_id", f"{store.session_id}:{child_path.name}"
         )
-        if child_store is not None:
-            child_store.restore_child_harness(marker)
         if _recoverable_marker(marker, child_store, store):
             continue
         with nullcontext():
@@ -430,8 +428,6 @@ def _recover_agent_children(
                 busy_child_subtrees.add(child_instance_id)
                 continue
             child_store = recovery_stores.get(child_path)
-            if child_store is not None:
-                child_store.restore_child_harness(marker)
             if _recoverable_marker(marker, child_store, loop.store):
                 busy_child_subtrees.add(child_instance_id)
                 continue

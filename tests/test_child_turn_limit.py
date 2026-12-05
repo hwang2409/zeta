@@ -679,7 +679,7 @@ def test_agent_status_projects_nested_turn_limit_child_path(tmp_path: Path) -> N
         )
         grandchild_store.mark_agent_parent(grandchild_call.id)
         grandchild_store.start_agent_lifecycle(
-            handle="root:1:1",
+            model="offline", handle="root:1:1",
             started_at="2026-01-01T00:00:00+00:00",
             depth=2,
             agent_type="grandchild",
@@ -786,7 +786,7 @@ async def test_turn_limit_finalization_defers_cancel_at_each_await(
     )
     child_store.mark_agent_parent(call.id)
     child_store.start_agent_lifecycle(
-        handle="child-1",
+        model="offline", handle="child-1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -1085,7 +1085,7 @@ async def test_turn_limit_recovery_after_lifecycle_commit_publishes_once(
     )
     child.mark_agent_parent(call.id)
     child.start_agent_lifecycle(
-        handle="root:1",
+        model="offline", handle="root:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -1147,7 +1147,7 @@ def test_nested_turn_limit_recovery_matches_existing_mid_publication_behavior(
     )
     child.mark_agent_parent(call.id)
     child.start_agent_lifecycle(
-        handle="root:1:1",
+        model="gemini-4-neon-high", handle="root:1:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=2,
         agent_type="worker",

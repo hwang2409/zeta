@@ -15,15 +15,24 @@ from acp.schema import (
     AgentMessageChunk,
     AllowedOutcome,
     ClientCapabilities,
+    ClientSessionCapabilities,
     DeniedOutcome,
     Implementation,
+    InitializeResponse,
+    LoadSessionResponse,
     PermissionOption,
     RequestPermissionResponse,
+    ResumeSessionResponse,
+    SessionConfigOptionBoolean,
+    SessionConfigOptionsCapabilities,
+    SessionConfigOptionSelect,
+    SessionConfigSelectGroup,
     TextContentBlock,
     ToolCallProgress,
     ToolCallStart,
     ToolCallUpdate,
 )
+from pydantic import ValidationError
 
 from ..agent.background_lifecycle import _complete_despite_cancellation
 from ..agent.explicit_finish import _wait_for_idle_wake
@@ -66,6 +75,7 @@ class ACPSession:
     async def start(
         self, config: ACPAgentConfig, cwd: str, run_id: str, harness: str,
         commit: Callable[[ExternalProcessRecord], Awaitable[None]], *, session_id: str | None = None,
+        selected_model: str | None = None,
     ) -> None:
         try:
             async with asyncio.timeout(client.STARTUP_SECONDS):
@@ -76,14 +86,16 @@ class ACPSession:
                 loop = asyncio.get_running_loop()
                 pipe, protocol = await loop.connect_write_pipe(asyncio.streams.FlowControlMixin, self.process.stdin)
                 self.pipes.append(pipe)
-                self.transport = BoundedACPTransport(stdout, asyncio.StreamWriter(pipe, protocol, None, loop))
+                self.transport = BoundedACPTransport(
+                    stdout, asyncio.StreamWriter(pipe, protocol, None, loop), select_model=selected_model is not None,
+                )
                 self.tasks = [asyncio.create_task(self._drain_stderr(stderr)),
                               asyncio.create_task(self._watch_exit(self.process))]
                 self.connection = acp.connect_to_agent(cast(acp.Client, self), self.transport)
-                await self._exchange(self._start(cwd, session_id))
+                await self._exchange(self._start(cwd, session_id, selected_model))
         except TimeoutError:
             raise ACPError("acp_timeout") from None
-        except acp.RequestError:
+        except (acp.RequestError, ValidationError):
             raise ACPError("acp_protocol", "session setup failed") from None
 
     async def _spawn(
@@ -186,17 +198,53 @@ class ACPSession:
             raise self.transport.failure
         return work.result()
 
-    async def _start(self, cwd: str, session_id: str | None) -> None:
+    async def _start(self, cwd: str, session_id: str | None, selected_model: str | None) -> None:
         assert self.connection is not None
         hello = await self.connection.initialize(
-            protocol_version=1, client_capabilities=ClientCapabilities(fs=None, auth=None),
+            protocol_version=1, client_capabilities=ClientCapabilities(
+                fs=None, auth=None,
+                session=ClientSessionCapabilities(config_options=SessionConfigOptionsCapabilities())
+                if selected_model is not None else None,
+            ),
             client_info=Implementation(name="zeta", version="1"),
         )
         if hello.protocol_version != 1:
             raise ACPError("acp_protocol", "unsupported protocol version")
         if session_id is None:
-            await self.connection.new_session(cwd=cwd, mcp_servers=[])
-            return
+            response = await self.connection.new_session(cwd=cwd, mcp_servers=[])
+        else:
+            response = await self._restore(hello, cwd, session_id)
+        if selected_model is not None:
+            self._inspect_model(response.config_options, selected_model)
+            selected = await self.connection.set_config_option(
+                config_id="model", session_id=self.transport.session_id, value=selected_model,
+            )
+            if self._inspect_model(selected.config_options, selected_model) != selected_model:
+                raise ACPError("acp_protocol", "model selection not confirmed")
+
+    def _inspect_model(
+        self, options: list[SessionConfigOptionSelect | SessionConfigOptionBoolean] | None, slug: str,
+    ) -> str:
+        shape = tuple(
+            tuple(len(value.options) if isinstance(value, SessionConfigSelectGroup) else -1 for value in option.options)
+            if isinstance(option, SessionConfigOptionSelect) else ()
+            for option in options or ()
+        )
+        models = [option for option in options or () if option.id == "model"]
+        if shape != self.transport.config_shape or len(models) != 1 or not isinstance(models[0], SessionConfigOptionSelect):
+            raise ACPError("acp_protocol", "invalid model configuration")
+        model = models[0]
+        values = [
+            choice.value
+            for option in model.options
+            for choice in (option.options if isinstance(option, SessionConfigSelectGroup) else (option,))
+        ]
+        if values.count(slug) != 1 or model.current_value not in values:
+            raise ACPError("acp_protocol", "model unavailable in session configuration")
+        return model.current_value
+
+    async def _restore(self, hello: InitializeResponse, cwd: str, session_id: str) -> LoadSessionResponse | ResumeSessionResponse:
+        assert self.connection is not None
         capabilities = hello.agent_capabilities
         sessions = capabilities.session_capabilities if capabilities else None
         self.transport.session_id = session_id
@@ -209,7 +257,7 @@ class ACPSession:
         self.transport.restoring = method
         try:
             async with asyncio.timeout(client.REPLAY_SECONDS):
-                await restore(session_id=session_id, cwd=cwd, mcp_servers=[])
+                return await restore(session_id=session_id, cwd=cwd, mcp_servers=[])
         except TimeoutError:
             raise ACPError("acp_timeout", "session restoration") from None
 

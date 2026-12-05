@@ -1001,7 +1001,7 @@ async def test_subtree_status_and_output_render_through_transcript_presenter(
         (child, nested_call, "root:1:1", grandchild, 2),
     ):
         target.start_agent_lifecycle(
-            handle=handle,
+            model="offline", handle=handle,
             started_at=f"2026-11-08T00:00:0{depth}+00:00",
             depth=depth,
             agent_type="general",

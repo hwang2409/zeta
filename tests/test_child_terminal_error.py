@@ -8,7 +8,7 @@ from rich.console import Console
 
 from tests.support.agent_lifecycle import wait_background_owner
 from tests.support.completion import completion_control
-from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.fake_backend import FakeBackend, OfflineBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
 from tests.support.server_client import frames_until_event, open_serve_tcp, request
@@ -64,7 +64,7 @@ async def test_provider_failure_is_persisted_and_rendered_on_the_real_child_path
     parent = FakeBackend([ScriptedTurn(tool_calls=[call]), ScriptedTurn([TextContent("started")])])
     private = "provider echoed a request: example private text\n" * 400
 
-    class Backend:
+    class Backend(OfflineBackend):
         @owned_completion
         async def complete(self, messages, schemas):
             if any(TextContent("child job") in message.content for message in messages):

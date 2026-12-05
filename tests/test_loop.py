@@ -20,7 +20,7 @@ import zeta.providers.codex as codex_module
 import zeta.providers.completion as completion_module
 from tests.support.branch_reads import branch_messages, resident_entries
 from tests.support.completion import completion_control
-from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.fake_backend import FakeBackend, OfflineBackend, ScriptedTurn
 from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail
 from zeta.accounts import AccountCredentialLockTimeoutError
@@ -483,7 +483,7 @@ class AttemptBackend(CompletionBackend):
         raise RetryableProviderFailure()
 
 
-class ParallelChildFailureBackend(CompletionBackend):
+class ParallelChildFailureBackend(OfflineBackend):
     @owned_completion
     async def complete(
         self,
@@ -2996,7 +2996,7 @@ async def test_child_agent_survives_transient_provider_error(tmp_path: Path) -> 
         {"prompt": "child work", "description": "retrying child"},
     )
 
-    class RetryingChildBackend(CompletionBackend):
+    class RetryingChildBackend(OfflineBackend):
         def __init__(self) -> None:
             self.calls = 0
 

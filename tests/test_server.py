@@ -40,7 +40,12 @@ import zeta.server.protocol as protocol_module
 from tests.support.branch_reads import branch_entries, branch_messages, resident_entries
 from tests.support.completion import completion_control
 from tests.support.credentials import named_account_credentials
-from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
+from tests.support.fake_backend import (
+    FakeBackend,
+    OfflineBackend,
+    PerActorFakeBackend,
+    ScriptedTurn,
+)
 from tests.support.notification_fixtures import (
     notification_payloads,
     seed_child_idle,
@@ -862,7 +867,11 @@ async def test_protocol_1_2_client_receives_explicit_notification_events(
             *(NOTIFICATION_WIRE_EVENTS[kind] for kind in NOTIFICATION_KINDS),
             "sub_agent_receipt",
         ]
-        assert [item["data"] for item in notifications] == live_payloads
+        expected_payloads = {**payloads, "agent_completion": {**payloads["agent_completion"], "model": None}}
+        assert [item["data"] for item in notifications] == [
+            {**expected_payloads[kind], "notification_id": entry.id}
+            for kind, entry in zip(NOTIFICATION_KINDS, entries, strict=True)
+        ] + [{"kind": "future_kind"}]
 
         history = (
             await _request(reader, writer, 3, "session_history", {"session_id": session_id})
@@ -871,7 +880,7 @@ async def test_protocol_1_2_client_receives_explicit_notification_events(
         # History intentionally rewrites project inbox text, which is not a child notice.
         for kind, entry in zip(NOTIFICATION_KINDS, entries, strict=True):
             if kind != "project_inbox":
-                assert by_id[entry.id] == payloads[kind]
+                assert by_id[entry.id] == expected_payloads[kind]
     finally:
         await close_serve(server, writer)
 
@@ -1164,7 +1173,7 @@ class BlockingThenCaptureBackend:
         )
 
 
-class DelegatedApprovalBackend:
+class DelegatedApprovalBackend(OfflineBackend):
     def __init__(
         self,
         parent_call: ToolCall,
@@ -1206,7 +1215,7 @@ class DelegatedApprovalBackend:
             yield event
 
 
-class NestedDelegatedApprovalBackend:
+class NestedDelegatedApprovalBackend(OfflineBackend):
     def __init__(self, target: Path) -> None:
         child = ToolCall(
             "child-agent",
@@ -1260,7 +1269,7 @@ class NestedDelegatedApprovalBackend:
             yield event
 
 
-class BackgroundChildAndForegroundToolBackend:
+class BackgroundChildAndForegroundToolBackend(OfflineBackend):
     def __init__(self, command: str) -> None:
         self.command = command
         self.child_started = asyncio.Event()
@@ -13441,7 +13450,7 @@ async def test_serve_maps_real_descendant_status_tool_result(tmp_path: Path) -> 
     ):
         call = ToolCall(f"agent-{depth}", "agent", {"prompt": "inspect"})
         target.start_agent_lifecycle(
-            handle=handle,
+            model="offline", handle=handle,
             started_at=f"2026-11-08T00:00:0{depth}+00:00",
             depth=depth,
             agent_type="general",

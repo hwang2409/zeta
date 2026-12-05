@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from ..accounts.status import project_account_status
+from ..core.child_lifecycle import resolve_recorded_child_model
 from ..protocol.terminal_error import read_terminal_error
 from ..protocol.types import StructuredContentValue, ToolCall, bounded_child_harness
 from .agent_progress import live_agent_lifecycle
@@ -214,6 +215,7 @@ def unreadable_agent_status(
 ) -> dict[str, StructuredContentValue]:
     return {
         "handle": handle,
+        "model": None,
         "state": "failed",
         "started_at": (started_at if type(started_at) is str else "unknown"),
         "finished_at": "unknown",
@@ -286,9 +288,11 @@ def project_agent_status(
     )
     description = _status_text(lifecycle.get("description", _MISSING), "description")
     cwd = _status_text(lifecycle.get("cwd", _MISSING), "cwd", "")
+    identity = resolve_recorded_child_model(lifecycle)
     item: dict[str, StructuredContentValue] = {
         "handle": handle,
-        **({"harness": harness} if (harness := bounded_child_harness(lifecycle.get("harness"))) else {}),
+        "harness": identity.harness,
+        "model": identity.model,
         "state": state,
         "started_at": started_at,
         "finished_at": finished_at,
@@ -428,6 +432,7 @@ def project_child_run_row(
         "run_id": str(item["handle"]),
         "execution_kind": "external" if harness else "native",
         "harness": harness,
+        "model": item["model"],
         **({"account_status": dict(account)} if account is not None else {}),
         "session_id": session_id,
         "parent_run_id": parent_run_id,
@@ -440,6 +445,7 @@ def project_child_run_row(
         "current_step": _bounded_text(item["current_step"], 3_998),
         **_provider_retry_fields(item),
         **({"terminal_error": item["terminal_error"]} if "terminal_error" in item else {}),
+        **({"final_result": _bounded_text(item["final_result"], 3_998)} if "final_result" in item else {}),
         "started_at": _bounded_text(item["started_at"], 3_998),
         "finished_at": (
             _bounded_text(item["finished_at"], 3_998)
@@ -466,8 +472,6 @@ def child_run_rows(
         run_id = str(item["handle"])
         session_id, parent_run_id = run_row_identity(run_id)
         marker = markers.get(run_id, {})
-        if not item.get("harness"):
-            item["harness"] = bounded_child_harness(marker.get("resume", {}).get("harness"))
         row = project_child_run_row(
             item,
             session_id=session_id,

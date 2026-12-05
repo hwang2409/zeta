@@ -27,7 +27,6 @@ from zeta.server.handlers.history_projection import _history_entry_rows
 from zeta.skills import SkillCatalog
 from zeta.skills.agent_catalog import AgentCatalog
 from zeta.tools import ToolRegistry
-from zeta.tools.agent import _read_agent_status
 from zeta.tui.app import TUIApp
 
 
@@ -174,7 +173,10 @@ async def _unset_child_snapshot(
             assert result is not None
             lifecycle = child.agent_lifecycle()
             assert lifecycle is not None
-            status = _read_agent_status(store, requested_handle=f"{store.session_id}:1")[0]
+            status_result = await loop.tool_registry.execute(ToolCall(
+                "status", "agent_status", {"handle": f"{store.session_id}:1"},
+            ))
+            status, = status_result["structuredContent"]["children"]
             tui_output = StringIO()
             app = TUIApp(
                 AgentLoop(
@@ -193,6 +195,11 @@ async def _unset_child_snapshot(
                 if entry.type in {"message", "notification"}
                 for row in _history_entry_rows(entry, {}, fidelity=True)
             ]
+            assert "model: offline" in rendered
+            assert "0 tool calls · offline" in rendered
+            completion, = (row["notification"] for row in serve_rows if "notification" in row)
+            receipt, = (row["tool_result"] for row in serve_rows if row.get("tool_result"))
+            assert completion["model"] == receipt["structured_content"]["model"] == "offline"
             child_messages = [
                 {
                     "role": message.role.value,
@@ -245,6 +252,7 @@ async def _unset_child_snapshot(
                         "current_step",
                         "depth",
                         "agent_type",
+                        "model",
                         "description",
                         "final_result",
                         "final_result_is_receipt",
@@ -284,7 +292,7 @@ async def _collect(events):
 
 
 @pytest.mark.asyncio
-async def test_child_without_max_turns_matches_origin_main_snapshot(
+async def test_child_without_max_turns_preserves_baseline_with_model_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     snapshot = await _unset_child_snapshot(tmp_path, monkeypatch)
@@ -299,6 +307,7 @@ async def test_child_without_max_turns_matches_origin_main_snapshot(
             "description": "unset child",
             "final_result": "settled final · 6 turns · <ELAPSED> · 0 tool calls · error=false · canceled=false",
             "final_result_is_receipt": True,
+            "model": "offline",
             "state": "completed",
             "tool_calls": 0,
             "turns_used": 6,
@@ -318,7 +327,7 @@ async def test_child_without_max_turns_matches_origin_main_snapshot(
             "system",
             "assistant",
         ],
-        "messages_sha256": "9639cb82c633f775f018a8b3386bbc7e5b09fec96012ddc7f2522a70e17134bf",
+        "messages_sha256": "9eb3d26667b4ca6808272241a4a6b15acb8f7094b64e71af71b338b376b690fe",
         "notice_count": 0,
         "result": {
             "content": "settled final · 6 turns · <ELAPSED> · 0 tool calls · error=false · canceled=false",
@@ -326,10 +335,11 @@ async def test_child_without_max_turns_matches_origin_main_snapshot(
             "structured": {
                 "agent_type": "unset",
                 "child_instance_id": "root:1",
+                "model": "offline",
                 "turns_used": 6,
             },
         },
-        "serve_sha256": "11137fd732b7899222543e2beb7cf1354156765f2aa2f60febe6d5c35d4e8cbb",
+        "serve_sha256": "454db972e1cde533c387dc10cfc754a9f3f963ee12103ccc9d06e8536fd515dd",
         "status": {
             "agent_type": "unset",
             "current_step": "turn 6: thinking",
@@ -341,7 +351,7 @@ async def test_child_without_max_turns_matches_origin_main_snapshot(
             "tool_calls": 0,
             "turns_used": 6,
         },
-        # receipt header leads with type, description and state; stats follow muted.
-        "tui_sha256": "305c931f18622c3226cd0bdef5867e3ce3b1b77851c829833bbd273a9524491d",
+        # receipt header includes model identity after the stats.
+        "tui_sha256": "57a0cee513a7a55b36d8881002d8b3fa9409777c093f9bea930664dd92e84f2d",
     }
     assert snapshot == expected

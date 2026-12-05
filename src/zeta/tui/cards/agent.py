@@ -27,6 +27,7 @@ from ...agent.receipt import (
 )
 from ...core.agent_progress import live_agent_lifecycle
 from ...core.checkpoints import ConversationIntegrityError
+from ...core.child_lifecycle import resolve_recorded_child_model
 from ...core.child_runs import NONTERMINAL_AGENT_STATES, child_run_rows
 from ...protocol.types import MessageOrigin, StreamEvent, StreamEventType, ToolCall
 from ...tools.agent import send_to_run
@@ -643,10 +644,18 @@ class AgentCard:
     def _elapsed(self) -> float:
         return max(0.0, time.monotonic() - self._started_at)
 
+    def _live_call(self) -> ToolCall:
+        if self._child_session_path:
+            lifecycle = live_agent_lifecycle(Path(self._child_session_path) / "agent_lifecycle.json")
+            if lifecycle is not None:
+                model = resolve_recorded_child_model(lifecycle).model or "default"
+                return ToolCall(self.call.id, self.call.name, {**self.call.arguments, "model": model})
+        return self.call
+
     def _progress(self) -> Panel | None:
         live = live_child_text(Path(self._child_session_path)) if self._child_session_path else ""
         return type(self).render_progress(
-            self.call,
+            self._live_call(),
             strip_terminal_controls(live) or "\n".join(self._output),
             elapsed_seconds=self._elapsed(),
             turns_used=self._turns,
@@ -882,7 +891,7 @@ class AgentCard:
         if live:
             tail = (*tail, _TailLine(live.rsplit("\n", 1)[-1], wrap=True))
         return type(self)._expanded_panel(
-            self.call,
+            self._live_call() if self.active else self.call,
             tail,
             elapsed_seconds=self._elapsed_seconds if self._finished else self._elapsed(),
             turns_used=self._turns,

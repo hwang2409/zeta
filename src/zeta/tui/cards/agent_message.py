@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from rich.console import Group, RenderableType
@@ -18,6 +18,7 @@ from ...agent.receipt import (
     split_killed_task_notice,
     terminal_state,
 )
+from ...core.child_lifecycle import resolve_recorded_child_model
 from ...core.child_questions import answer_question_id, reply_prefix
 from ...protocol.terminal_error import read_terminal_error
 from ...protocol.types import StreamEvent, ToolCall, bounded_child_harness
@@ -324,7 +325,7 @@ def _agent_status_row(
     fields = [identity.label]
     for value in (
         child.get("agent_type") or identity.agent_type,
-        child.get("model") or identity.model,
+        child.get("model") or "default" if "model" in child else identity.model,
         child.get("state"),
     ):
         if isinstance(value, str) and value:
@@ -542,6 +543,8 @@ def _notification_identity(
             return AgentIdentity(_identity_description(description), "")
         return None
     resolved = identities.resolve(handle)
+    if event.data.get("kind", "agent_completion") == "agent_completion":
+        resolved = replace(resolved, model=resolve_recorded_child_model(event.data).model or "default")
     if resolved.description == "child" and isinstance(description, str) and description:
         return AgentIdentity(
             _identity_description(description),
@@ -689,21 +692,23 @@ def _render_child_completion(
     event: StreamEvent,
     identities: AgentIdentityIndex,
 ) -> Panel | Text:
-    identity = _notification_identity(event, identities)
-    if identity is None:
-        return _unavailable_notification()
     try:
+        identity = _notification_identity(event, identities)
+        if identity is None:
+            return _unavailable_notification()
         state, state_conflict = _completion_state(event.data)
     except (TypeError, ValueError):
         return _unavailable_notification()
     header = _notice_header(event, "complete", identity, state)
     for stat in _notification_stats(event.data):
         header.append(f" · {stat}", style=theme.NOTICE)
+    header.append(f"\nmodel: {identity.model}", style=theme.NOTICE)
     text = event.data.get("text")
     if isinstance(text, str) and has_agent_receipt_suffix(text):
         text = text.rsplit(" · ", 5)[0]
     if state in {"failed", "canceled"}:
-        reason = "conflicting completion state" if state_conflict else text
+        error = read_terminal_error(event.data.get("terminal_error"))
+        reason = "conflicting completion state" if state_conflict else error["message"] if error else text
         if isinstance(reason, str):
             reason, stopped = split_killed_task_notice(reason)
             reason = "; ".join(part for part in (reason, stopped) if part)

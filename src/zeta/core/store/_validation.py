@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ...agent.receipt import valid_killed_task_fields
+from ...core.child_lifecycle import resolve_recorded_child_model
 from ...protocol.terminal_error import read_terminal_error
 from ...protocol.types import (
     Message,
@@ -220,7 +221,7 @@ def validate_task_exited_notification_data(data: Mapping[str, Any]) -> None:
 
 def validate_agent_notification_data(data: Mapping[str, Any]) -> None:
     """Apply the shared append/load contract for an agent notification."""
-    _validate_notice_harness(data)
+    resolve_recorded_child_model(data)
 
     if (
         data.get("kind", AGENT_COMPLETION_NOTIFICATION_KIND)
