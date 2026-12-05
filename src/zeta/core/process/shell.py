@@ -70,7 +70,7 @@ class _SpawnedProcess:
         pid: int,
         *,
         stdin: IO[bytes] | None,
-        stdout: IO[bytes],
+        stdout: IO[bytes] | None,
         stderr: IO[bytes] | None,
         ready: IO[bytes],
     ) -> None:
@@ -203,6 +203,17 @@ class ToolProcess(asyncio.subprocess.Process):
     async def stop(self, grace: float) -> None:
         """Signal this owned group and wait for its leader to be reaped."""
         await asyncio.shield(self._transport.owner.begin_stop(grace))
+
+    def close_pipes(self) -> None:
+        """Discard local stdio after stopping, even if descendants hold it open."""
+        if self.stdin is not None:
+            if self.stdin.transport.get_write_buffer_size():
+                self.stdin.transport.abort()
+            else:
+                self.stdin.close()
+        for fd in (1, 2):
+            if pipe := self._transport.get_pipe_transport(fd):
+                pipe.close()
 
 
 class _ToolSubprocessTransport(unix_events._UnixSubprocessTransport):  # type: ignore[attr-defined]
@@ -350,10 +361,10 @@ async def _wait_for_launcher(*, process: _SpawnedProcess) -> None:
 
 
 class _PipeOwner:
-    def __init__(self, stdin: int, stderr: int) -> None:
+    def __init__(self, stdin: int, stdout: int, stderr: int) -> None:
         self.opened: set[int] = set()
         self.parent_stdin: IO[bytes] | None = None
-        self.parent_stdout: IO[bytes]
+        self.parent_stdout: IO[bytes] | None = None
         self.parent_stderr: IO[bytes] | None = None
         # Two-way: the launcher says ready, then waits for zeta's go byte.
         parent_ready, self.child_ready = (end.detach() for end in socket.socketpair())
@@ -370,10 +381,14 @@ class _PipeOwner:
             self.opened.add(child_stdin)
         self.child_stdin = child_stdin
 
-        parent_stdout, self.child_stdout = os.pipe()
-        self.opened.update((parent_stdout, self.child_stdout))
-        self.parent_stdout = os.fdopen(parent_stdout, "rb", buffering=0)
-        self.opened.remove(parent_stdout)
+        if stdout == subprocess.PIPE:
+            parent_stdout, self.child_stdout = os.pipe()
+            self.opened.update((parent_stdout, self.child_stdout))
+            self.parent_stdout = os.fdopen(parent_stdout, "rb", buffering=0)
+            self.opened.remove(parent_stdout)
+        else:
+            self.child_stdout = os.open(os.devnull, os.O_WRONLY)
+            self.opened.add(self.child_stdout)
         if stderr == subprocess.PIPE:
             parent_stderr, self.child_stderr = os.pipe()
             self.opened.update((parent_stderr, self.child_stderr))
@@ -390,7 +405,7 @@ class _PipeOwner:
             stderr=self.parent_stderr,
             ready=self.parent_ready,
         )
-        self.parent_stdin = self.parent_stdout = self.parent_stderr = None  # type: ignore[assignment]
+        self.parent_stdin = self.parent_stdout = self.parent_stderr = None
         self.parent_ready = None  # type: ignore[assignment]
         self.close()
         return process
@@ -440,14 +455,14 @@ def _posix_spawn(
 ) -> _SpawnedProcess:
     if stdin not in (subprocess.PIPE, subprocess.DEVNULL):
         raise ValueError("tool subprocess stdin must be PIPE or DEVNULL")
-    if stdout != subprocess.PIPE:
-        raise ValueError("tool subprocess stdout must be PIPE")
+    if stdout not in (subprocess.PIPE, subprocess.DEVNULL):
+        raise ValueError("tool subprocess stdout must be PIPE or DEVNULL")
     if stderr not in (subprocess.PIPE, subprocess.STDOUT):
         raise ValueError("tool subprocess stderr must be PIPE or STDOUT")
 
     owner: _PipeOwner | None = None
     try:
-        owner = _PipeOwner(stdin, stderr)
+        owner = _PipeOwner(stdin, stdout, stderr)
         inherited = (cwd_fd, owner.child_ready, *pass_fds)
         unavailable = {0, 1, 2, *owner.opened, *inherited}
         child_fds = tuple(
