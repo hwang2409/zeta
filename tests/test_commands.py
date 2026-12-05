@@ -1085,11 +1085,15 @@ async def test_inline_shell_approval_covers_the_complete_batch(
         owner.task(task)
         await asyncio.wait_for(approval_presented.wait(), timeout=10)
         assert len(app.pending_approvals) == 1
+        assert app.pending_approvals[0].tool_call.arguments["command"] == (
+            "printf first\nprintf second"
+        )
+        assert not backend.calls
         assert "printf first" in output.getvalue()
         assert "printf second" in output.getvalue()
         assert policy.approve(app.pending_approvals[0].key)
-        await task
-        await app._active_task
+        await asyncio.wait_for(task, 10)
+        await asyncio.wait_for(app._active_task, 10)
 
         user_message = next(
             message
@@ -1710,6 +1714,31 @@ async def test_inline_shell_denial_prevents_later_commands(tmp_path: Path) -> No
         assert lifecycle_calls
 
 
+async def test_inline_shell_policy_denies_batch_before_execution(tmp_path: Path) -> None:
+    first_marker = tmp_path / "first-ran"
+    later_marker = tmp_path / "later-ran"
+    with ConversationStore(tmp_path / "sessions", cwd=tmp_path) as store:
+        policy = ApprovalPolicy(
+            store=store, default=ApprovalDecision.ALLOW,
+            always_allow={"bash(touch first-ran)"}, always_deny={"bash(touch later-ran)"},
+        )
+        registry = ToolRegistry(tmp_path, approval_policy=policy, skill_catalog=SkillCatalog.empty())
+        try:
+            outputs = await await_or_fail(
+                run_inline_shell_batch(
+                    registry, ("touch first-ran", "touch later-ran"),
+                    lifecycle_sink=lambda _kind, _call: None,
+                ),
+                what="inline shell batch policy denial",
+            )
+        finally:
+            await registry.close()
+
+    assert not later_marker.exists(), "the explicitly denied later span executed"
+    assert not first_marker.exists(), "the first span ran before the whole batch was authorized"
+    assert outputs == ("[inline shell failed: denied]",) * 2
+
+
 async def test_capture_output_does_not_create_file_named_none(tmp_path: Path) -> None:
     registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
 
@@ -1719,6 +1748,26 @@ async def test_capture_output_does_not_create_file_named_none(tmp_path: Path) ->
     )
 
     assert not (tmp_path / "None").exists()
+
+
+async def test_inline_shell_preserves_cwd_and_runs_each_span_hook(tmp_path: Path) -> None:
+    target = tmp_path / "child"
+    target.mkdir()
+    hooked: list[object] = []
+
+    def hook(_tool: str, arguments: dict[str, object]) -> None:
+        hooked.append(arguments["command"])
+
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty(), pre_execute_hook=hook)
+    try:
+        outputs = await run_inline_shell_batch(
+            registry, ("cd child", "pwd"), lifecycle_sink=lambda _kind, _call: None,
+        )
+    finally:
+        await registry.close()
+
+    assert outputs == ("", f"{target.resolve()}\n")
+    assert hooked == ["cd child", "pwd"]
 
 
 async def test_inline_shell_caps_spans_output_and_batch_time(tmp_path: Path) -> None:

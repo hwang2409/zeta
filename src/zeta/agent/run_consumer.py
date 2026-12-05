@@ -97,32 +97,35 @@ def _finalize_result(
 ) -> dict[str, object]:
     if isinstance(result.get("explicitFinishReport"), dict):
         return result
-    if segment_reports and receipt_components is not None:
+    failed = bool(result.get("isError"))
+    if not failed and segment_reports and receipt_components is not None:
         receipt_components["report"] = segment_reports[
             -2 if len(segment_reports) > 1 else -1
         ]
         if len(segment_reports) > 1:
             receipt_components["reply"] = segment_reports[-1]
-    state: TerminalState = "failed" if result.get("isError") else "completed"
+    state: TerminalState = "failed" if failed else "completed"
     raw_text = ""
     content = result.get("content")
     if isinstance(content, list) and content and isinstance(content[0], dict):
         raw_text = str(content[0].get("text", ""))
-    if not segment_reports and raw_text:
+    if not failed and not segment_reports and raw_text:
         segment_reports.append(_without_agent_receipt_suffix(raw_text))
     report = (
         segment_reports[-2 if len(segment_reports) > 1 else -1]
-        if receipt_components is not None
+        if not failed
+        and receipt_components is not None
         and segment_reports
         and (len(segment_reports) > 1 or delivered_follow_up)
         else ""
     )
     reply = (
         segment_reports[-1]
-        if segment_reports and len(segment_reports) > 1
+        if not failed and len(segment_reports) > 1
         else raw_text
     )
-    if folded:
+    # Failed runs show the terminal text, not earlier reports or folded notices.
+    if folded and not failed:
         head, trailer = _fold_text(folded)
         reply = f"{reply}{trailer}" if reply else trailer
         if report:

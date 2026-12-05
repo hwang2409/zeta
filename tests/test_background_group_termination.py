@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import signal
 import sys
@@ -121,3 +122,66 @@ async def test_termination_waits_for_term_ignoring_group_descendant(
         ]
         if pending:
             await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), 10)
+
+
+@pytest.mark.asyncio
+async def test_kill_and_reap_propagates_grace_cancellation_after_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = await asyncio.wait_for(
+        asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "print('ready', flush=True); time.sleep(30)",
+            start_new_session=True,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        ),
+        10,
+    )
+    tasks: list[asyncio.Task[object]] = []
+    try:
+        assert process.stdout is not None and process.stderr is not None
+        assert await asyncio.wait_for(process.stdout.readline(), 10) == b"ready\n"
+        pipes = [process._transport.get_pipe_transport(fd) for fd in (1, 2)]
+        files = [pipe.get_extra_info("pipe") for pipe in pipes]
+        assert all(not file.closed for file in files)
+        process_tasks = [
+            asyncio.create_task(asyncio.wait_for(process.wait(), 10)),
+            asyncio.create_task(process.stdout.read()),
+            asyncio.create_task(process.stderr.read()),
+        ]
+        tasks.extend(process_tasks)
+        signal_group = background_spawn._signal_group
+        loop = asyncio.get_running_loop()
+
+        def cancel_during_grace(target: asyncio.subprocess.Process, sig: int) -> None:
+            signal_group(target, sig)
+            if sig == signal.SIGTERM:
+                # Deliver cancellation on the next loop turn, after the grace await starts.
+                loop.call_soon(cleanup.cancel)
+
+        # test-contract: seam inject caller cancellation immediately after real TERM delivery
+        monkeypatch.setattr(background_spawn, "_signal_group", cancel_during_grace)
+        cleanup = asyncio.create_task(background_spawn._kill_and_reap(process, process_tasks))
+        tasks.append(cleanup)
+        done, _ = await asyncio.wait((cleanup,), timeout=10)
+        assert cleanup in done, "kill/reap did not settle"
+        assert process.returncode == -signal.SIGKILL
+        with pytest.raises(ProcessLookupError):
+            os.kill(process.pid, 0)
+        assert all(task.done() for task in process_tasks)
+        assert all(file.closed for file in files)
+        with pytest.raises(asyncio.CancelledError):
+            cleanup.result()
+    finally:
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+        process._transport.close()
+        await asyncio.wait_for(process.wait(), 10)
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 10)

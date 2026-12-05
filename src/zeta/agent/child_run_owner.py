@@ -17,6 +17,7 @@ from ..core.store._async_writes import (
     _ReserveQuestionSettlementCommand,
 )
 from ..core.store._child_runs import child_run_segments
+from ..protocol.terminal_error import TerminalError
 from ..protocol.types import StreamEvent, StreamEventType
 from ..providers.recovery_probe import recovery_account
 from ..providers.recovery_schedule import RecoverySchedule
@@ -78,6 +79,7 @@ class ChildRunTransitionOwner:
         self._provider_activation_requested = False
         self._retry_window: dict[str, str] = {}
         self._retry_schedule: RecoverySchedule | None = None
+        self._provider_retry_stopped = False
         self._provider_ready: asyncio.Event | None = None
         self._close_admission: Callable[[], None] | None = None
         self._setup_task: asyncio.Task | None = None
@@ -259,11 +261,13 @@ class ChildRunTransitionOwner:
 
         self._retry_schedule = schedule
         next_at = min(datetime.fromisoformat(schedule.probe_at), datetime.fromisoformat(self._retry_window["retry_deadline_at"]))
-        return await self._store._commit_storage_command(_ChildSuspensionCommand(provider_retry={
+        state = await self._store._commit_storage_command(_ChildSuspensionCommand(provider_retry={
             **self._retry_window, "retry_state": "stopped" if stopped else "retrying",
             "retry_probe_at": schedule.probe_at, "retry_step": schedule.step,
             **({} if stopped else {"next_retry_at": next_at.isoformat()}),
         }))
+        self._provider_retry_stopped = stopped
+        return state
 
     async def provider_suspend(self, code: str, elapsed: float) -> None:
         self._provider_phase = "provider_suspending"
@@ -296,13 +300,18 @@ class ChildRunTransitionOwner:
             self._provider_activation_requested = False
             if activate_now:
                 await self._activate_provider(episode)
-            elif not stopped:
-                self._subscribe_provider(episode, deadline, schedule)
+            else:
+                self._subscribe_provider(episode)
         await ready.wait()
         if self._provider_stopping():
             raise asyncio.CancelledError
 
-    def _subscribe_provider(self, episode: int, deadline: str, schedule: RecoverySchedule) -> None:
+    def _subscribe_provider(self, episode: int) -> None:
+        if self._provider_retry_stopped:
+            return  # A send can still activate a child after automatic retry stops.
+        schedule = self._retry_schedule
+        assert schedule is not None
+
         async def activate(next_schedule):
             await self.provider_probe_result(episode, "probe_success", next_schedule)
 
@@ -310,7 +319,8 @@ class ChildRunTransitionOwner:
             await self.provider_probe_result(episode, "deadline" if stop else "probe_failure", next_schedule)
 
         self._recovery.subscribe(
-            self._provider_account, self.run_id, self._provider_backend, deadline=deadline,
+            self._provider_account, self.run_id, self._provider_backend,
+            deadline=self._retry_window["retry_deadline_at"],
             schedule=schedule, activate=activate, update=update,
         )
 
@@ -335,10 +345,12 @@ class ChildRunTransitionOwner:
             schedule = self._retry_schedule
             assert schedule is not None
             committed = await self._commit_activation(self._provider_parent, self._provider_description, episode, schedule)
-            if not committed or self._provider_stopping():
-                return
-            self._recovery.replaying(self._provider_account, self.run_id)
-            self._provider_phase = "running"
+            if not self._provider_stopping():
+                if not committed:
+                    self._subscribe_provider(episode)
+                    return
+                self._recovery.replaying(self._provider_account, self.run_id)
+                self._provider_phase = "running"
             assert self._provider_ready is not None
             self._provider_ready.set()
         finally:
@@ -590,6 +602,7 @@ class ChildRunTransitionOwner:
 
     async def complete_foreground(
         self, state: str, text: str, turns_used: int, *, canonical: bool = False,
+        terminal_error: TerminalError | None = None,
     ) -> None:
         async with self._lock:
             if self._winner == "cancel" or self.suspending:
@@ -599,6 +612,7 @@ class ChildRunTransitionOwner:
                     state=state, final_result=text, turns_used=turns_used,
                     killed_task_ids=None, killed_task_count=None,
                     killed_task_ids_truncated=None, canonical_receipt=canonical, current_step=state,
+                    terminal_error=terminal_error,
                 ))
                 self._winner = "complete"
 

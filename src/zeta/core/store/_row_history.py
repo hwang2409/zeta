@@ -229,11 +229,14 @@ class TurnHistoryMixin:
         return self._snapshot_entry(entry) if entry is not None else None
 
     async def append_turn_end_async(
-        self: ConversationStore, turn_id: str, reason: TurnEndReason
+        self: ConversationStore, turn_id: str, reason: TurnEndReason,
+        *, inbox_message_ids: tuple[str, ...] = (),
     ) -> None:
         data = {"turn_id": turn_id, "reason": reason}
         validate_turn_end_data(data)
-        await self._commit_storage_command(_AppendTurnEndCommand(data=data))
+        await self._commit_storage_command(_AppendTurnEndCommand(
+            data=data, inbox_message_ids=inbox_message_ids if reason == "completed" else (),
+        ))
 
 
 class RecentRowsMixin:

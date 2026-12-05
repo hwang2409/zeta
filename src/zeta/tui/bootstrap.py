@@ -339,13 +339,14 @@ def _create_app_with_root(
     repo_root = discovery.primary_root or discovery.cwd
     settings_root = invocation_cwd if explicit_resume else repo_root
     project_dir = settings_root / ".zeta"
+    cli_yolo = getattr(args, "yolo", None)
     try:
         loaded_settings = _app.load_settings(home=home, project_dir=project_dir)
         config: ResolvedConfig = resolve_settings(
             loaded_settings.settings,
             cli_provider=getattr(args, "provider", None),
             cli_model=getattr(args, "model", None),
-            cli_yolo=getattr(args, "yolo", None),
+            cli_yolo=cli_yolo,
             cli_token_budget=getattr(args, "token_budget", None),
             cli_tools=getattr(args, "tools", None),
             cli_disallowed_tools=getattr(args, "disallowed_tools", None),
@@ -673,6 +674,7 @@ def _create_app_with_root(
             policy=approval_policy,
             project_dir=project_dir,
             repo_root=repo_root,
+            cli_yolo=cli_yolo,
             publisher=foreground_event_publisher,
             name=metadata.name,
             cwd=str(metadata.cwd),
@@ -685,6 +687,8 @@ def _create_app_with_root(
         provider=provider,
         model=selected_model,
         zeta_home=home,
+        cli_yolo=cli_yolo,
+        enforce_approvals=config.enforce_approvals,
         verbose=args.verbose,
         approval_policy=approval_policy,
         context_files=[str(path) for path in project_context.files],

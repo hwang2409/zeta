@@ -29,6 +29,7 @@ from .commands.custom_commands import (
     CustomCommand,
     load_custom_commands,
 )
+from .commands.permissions import PermissionsInput, PermissionsResult, run_permissions
 from .commands.slash_registry import (
     ServeSlash,
     SlashCommand,
@@ -553,6 +554,7 @@ class SlashStatus:
     connection_setup_counts: tuple[Mapping[str, object], ...] = ()
     max_agent_depth: int = 3
     unavailable_accounts: tuple[str, ...] = ()
+    enforce_approvals: bool = False
     otel_status: str = "off"
     otel_receiver: str | None = None
 
@@ -622,7 +624,9 @@ class SlashSession(Protocol):
 
     def slash_restart(self, args: str) -> str: ...
 
-    def slash_permissions(self, args: str) -> str: ...
+    def prepare_slash_permissions(self, args: str) -> PermissionsInput: ...
+
+    def publish_slash_permissions(self, result: PermissionsResult) -> str: ...
 
     async def slash_mcp_prompt(self, name: str, arguments: dict[str, str]) -> str: ...
 
@@ -759,6 +763,7 @@ def _format_status(status: SlashStatus) -> str:
         f"compaction_marker_count: {status.compaction_marker_count}",
         f"checkpoint_count: {status.checkpoint_count}",
         "unavailable_accounts: " + (", ".join(status.unavailable_accounts) or "none"),
+        f"approval enforcement: {'on' if status.enforce_approvals else 'off'}",
         f"live_pending_approvals: {len(status.pending_approvals)} ({pending})",
         status.mcp_summary,
         "usage:",
@@ -1241,11 +1246,12 @@ def _register_builtins(
         )
     )
     registry.register(
-        safe(
+        SlashCommand.worker(
             "permissions",
-            _delegate("slash_permissions"),
-            "show rules; revoke a session grant: /permissions revoke <grant>; clear all: /permissions clear",
-            reason=loop_owned,
+            lambda session, args: session.prepare_slash_permissions(args),
+            run_permissions,
+            lambda session, result: session.publish_slash_permissions(result),
+            "show rules and home default; /permissions default <mode>; /permissions revoke <grant>; /permissions clear",
         )
     )
 

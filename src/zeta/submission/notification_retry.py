@@ -43,14 +43,12 @@ class NotificationRetry:
         wake: Callable[[], None],
         has_notification: Callable[[], bool],
         schedule_history: Callable[[], None],
-        rollback: Callable[[], None],
         report_failure: Callable[[str], None],
         report_stopped: Callable[[str], None],
     ) -> None:
         self._wake = wake
         self._has_notification = has_notification
         self._schedule_history = schedule_history
-        self._rollback = rollback
         self._report_failure = report_failure
         self._report_stopped = report_stopped
         self._call_later = lambda delay, timer_callback: (
@@ -92,7 +90,6 @@ class NotificationRetry:
             self._ready = False
             start_provider()
         except Exception as exc:  # noqa: BLE001
-            self._rollback()
             self._handle_failure(kind, NotificationFailure(exc))
 
     def provider_finished(self, task: asyncio.Task[NotificationOutcome]) -> None:

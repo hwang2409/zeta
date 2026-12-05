@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from ..core.agent_state import _lifecycle_elapsed
+from ..protocol.terminal_error import TerminalError
 from ..protocol.types import ToolResult
 from ..tools.agent import MAX_AGENT_RESULT_BYTES, agent_result
 from .receipt import TerminalState, agent_stats, terminal_state
@@ -72,6 +73,7 @@ class ChildResultPayloadMixin:
         notice: str | None = None,
         notice_items: Sequence[str] | None = None,
         max_bytes: int | None = None,
+        terminal_error: TerminalError | None = None,
     ) -> dict[str, object]:
         child_store = self._agent_child_stores.get(tool_call_id)
         path = (
@@ -123,6 +125,7 @@ class ChildResultPayloadMixin:
             canceled=result_status == "canceled",
             notice=notice,
             notice_items=notice_items,
+            terminal_error=terminal_error,
             max_bytes=(
                 max_bytes
                 if max_bytes is not None

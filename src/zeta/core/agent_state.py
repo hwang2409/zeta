@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from ..agent.receipt import valid_killed_task_fields
 from ..agent.resume_descriptor import validate_child_resume
+from ..protocol.terminal_error import TerminalError, read_terminal_error
 from ..protocol.types import ToolCall, bounded_child_harness
 from ..storage_format import (
     CLOSED_VARIANTS,
@@ -169,6 +170,10 @@ def _validate_status_lifecycle(value: object) -> dict[str, Any]:
         raise ValueError("invalid child metadata elapsed")
     if "final_result" in lifecycle and type(lifecycle["final_result"]) is not str:
         raise ValueError("invalid child final_result")
+    if "terminal_error" in lifecycle and (
+        state != "failed" or read_terminal_error(lifecycle["terminal_error"]) is None
+    ):
+        raise ValueError("invalid child terminal_error")
     return lifecycle
 
 
@@ -950,11 +955,14 @@ class AgentStateMixin:
         killed_task_ids_truncated: bool | None = None,
         canonical_receipt: bool = False,
         current_step: str | None = None,
+        terminal_error: TerminalError | None = None,
     ) -> None:
         """Persist a terminal child state and its final result text."""
 
         if state not in {"completed", "canceled", "failed"} or not final_result:
             raise ValueError("invalid terminal agent lifecycle")
+        if terminal_error is not None and (state != "failed" or read_terminal_error(terminal_error) is None):
+            raise ValueError("invalid child terminal_error")
         if turns_used is not None and (type(turns_used) is not int or turns_used < 0):
             raise ValueError("agent lifecycle turns must be nonnegative")
         killed_task_fields = {
@@ -993,6 +1001,8 @@ class AgentStateMixin:
             _clear_terminal_suspension(self._agent_lifecycle, current_step)
             self._agent_lifecycle["finished_at"] = resolved_finished_at
             self._agent_lifecycle["final_result"] = final_result
+            if terminal_error is not None:
+                self._agent_lifecycle["terminal_error"] = terminal_error
             if canonical_receipt:
                 self._agent_lifecycle["final_result_is_receipt"] = True
             if turns_used is not None:
@@ -1091,6 +1101,7 @@ class AgentStateMixin:
         killed_task_ids_truncated: bool,
         canceled_tool_call_id: str | None = None,
         current_step: str | None = None,
+        terminal_error: TerminalError | None = None,
     ) -> tuple[str, ...]:
         """Transfer direct markers and durably publish one terminal lifecycle."""
 
@@ -1134,6 +1145,7 @@ class AgentStateMixin:
                 killed_task_ids_truncated=killed_task_ids_truncated,
                 canonical_receipt=True,
                 current_step=current_step,
+                terminal_error=terminal_error,
             )
         )
         return tuple(transferred)

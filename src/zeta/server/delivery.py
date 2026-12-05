@@ -35,6 +35,7 @@ from .session_replay.rows import RowFacts
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from ..protocol.types import StreamEvent
     from .control import ServeControl
     from .runtime import SessionState
     from .session_controllers import SessionUse
@@ -329,17 +330,18 @@ class DeliveryRequests:
         state: SessionState,
         turn_id: str,
         outcome: TurnOutcome,
+        *,
+        inbox_message_ids: tuple[str, ...] = (),
     ) -> None:
         """Finish durable lifecycle work despite cancellation of the turn task."""
 
-        owner_task = asyncio.current_task()
         task = asyncio.create_task(
-            self._finalize_turn(
+            self._write_turn_end(
                 session_id,
                 state,
                 turn_id,
                 outcome,
-                owner_task=owner_task,
+                inbox_message_ids=inbox_message_ids,
             )
         )
         while not task.done():
@@ -349,14 +351,14 @@ class DeliveryRequests:
                 pass
         task.result()
 
-    async def _finalize_turn(
+    async def _write_turn_end(
         self,
         session_id: str,
         state: SessionState,
         turn_id: str,
         outcome: TurnOutcome,
         *,
-        owner_task: asyncio.Task[Any] | None,
+        inbox_message_ids: tuple[str, ...],
     ) -> None:
         # a completed turn keeps its unconsumed steering: continue_after_turn
         # starts the next turn with it once turn_end is published.
@@ -374,8 +376,8 @@ class DeliveryRequests:
             TurnOutcome.FAILED: "error",
             TurnOutcome.DISCONNECTED: "disconnect",
         }[outcome]
-        await state.opened.store.append_turn_end_async(turn_id, turn_reason)
-        self._release_turn(state, owner_task)
+        store = state.opened.store
+        await store.append_turn_end_async(turn_id, turn_reason, inbox_message_ids=inbox_message_ids)
 
     async def finalize_or_fail(
         self,
@@ -383,35 +385,41 @@ class DeliveryRequests:
         state: SessionState,
         turn_id: str,
         outcome: TurnOutcome,
+        *,
+        agent_end: StreamEvent | None = None,
     ) -> TurnOutcome:
         """Finalize the turn; if that raises, end it as failed so the client
         still gets an error, turn_end, and agent_end, and no steer stays queued."""
         try:
-            await self.finalize_turn(session_id, state, turn_id, outcome)
-            return outcome
-        except Exception as exc:  # a raise here would wedge the session
-            logger.exception(
-                "serve turn finalization failed: session=%s turn=%s",
+            try:
+                await self.finalize_turn(
+                    session_id, state, turn_id, outcome,
+                    inbox_message_ids=() if agent_end is None else agent_end.inbox_message_ids,
+                )
+                return outcome
+            except Exception as exc:  # a raise here would wedge the session
+                logger.exception(
+                    "serve turn finalization failed: session=%s turn=%s",
+                    session_id,
+                    turn_id,
+                )
+                error = {"code": "server_error", "message": str(exc)}
+            try:
+                await self._drop_steering(session_id, state, "failed")
+            except Exception:  # the turn must still be released
+                logger.exception(
+                    "dropping steering after failed finalization failed: session=%s",
+                    session_id,
+                )
+            await self._control._notify(
+                event_contract.STREAM_EVENT_WIRE_EVENTS[StreamEventType.ERROR],
                 session_id,
-                turn_id,
+                error=error,
+                data={},
             )
-            error = {"code": "server_error", "message": str(exc)}
-        try:
-            await self._drop_steering(session_id, state, "failed")
-        except Exception:  # the turn must still be released
-            logger.exception(
-                "dropping steering after failed finalization failed: session=%s",
-                session_id,
-            )
+            return TurnOutcome.FAILED
         finally:
             self._release_turn(state, asyncio.current_task())
-        await self._control._notify(
-            event_contract.STREAM_EVENT_WIRE_EVENTS[StreamEventType.ERROR],
-            session_id,
-            error=error,
-            data={},
-        )
-        return TurnOutcome.FAILED
 
     def _release_turn(
         self, state: SessionState, owner_task: asyncio.Task[Any] | None

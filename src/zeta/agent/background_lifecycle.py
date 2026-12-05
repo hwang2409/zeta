@@ -14,6 +14,7 @@ from ..core.agent_progress import live_agent_lifecycle, publish_child_ended
 from ..core.checkpoints.mutation import AppendConversationRows, ConversationRow
 from ..core.child_runs import marker_supports_recovery
 from ..core.store import ConversationEntry, ConversationStore
+from ..protocol.terminal_error import read_terminal_error
 from ..protocol.types import (
     ASSISTANT_RESPONSE_STATE,
     ASSISTANT_RESPONSE_SYNTHETIC,
@@ -327,6 +328,10 @@ def _recover_nested_children(
                         text=terminal.text,
                         stats=terminal.stats,
                         report=terminal.report,
+                        terminal_error=(
+                            read_terminal_error((lifecycle or {}).get("terminal_error"))
+                            if terminal.status == "error" else None
+                        ),
                     )
                     if run_owner is not None:
                         run_owner.run_id = child_instance_id
@@ -502,6 +507,10 @@ def _recover_agent_children(
                         killed_task_count=terminal.killed_task_count,
                         killed_task_ids_truncated=terminal.killed_task_ids_truncated,
                         report=terminal.report,
+                        terminal_error=(
+                            read_terminal_error((lifecycle or {}).get("terminal_error"))
+                            if terminal.status == "error" else None
+                        ),
                     )
                     if run_owner is not None:
                         run_owner.run_id = child_instance_id
@@ -678,6 +687,11 @@ async def finish_background_child(
             if killed_tasks
             else None
         )
+        terminal_error = (
+            read_terminal_error(explicit_finish_content.get("terminal_error"))
+            if status == "error" and explicit_finish_report is None and explicit_finish_content is not None
+            else None
+        )
         lifecycle_state = {
             "completed": "completed",
             "canceled": "canceled",
@@ -715,6 +729,8 @@ async def finish_background_child(
                 build_kwargs["stats"] = terminal_stats
             if "notice" in build_parameters:
                 build_kwargs["notice"] = kill_notice
+            if terminal_error is not None and "terminal_error" in build_parameters:
+                build_kwargs["terminal_error"] = terminal_error
             if "notice_items" in build_parameters:
                 build_kwargs["notice_items"] = killed_tasks or None
             if build_kwargs:
@@ -764,6 +780,7 @@ async def finish_background_child(
                 terminal_state=lifecycle_state,
                 current_step=current_step,
                 final_result=persisted_text,
+                terminal_error=terminal_error,
                 turns_used=turns_used,
                 killed_task_ids=killed_task_metadata or None,
                 killed_task_count=killed_task_count or None,

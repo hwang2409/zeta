@@ -54,7 +54,7 @@ def _otel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, files: dict[str, str]
 
 
 def _wire(value: object) -> str:
-    """Key order counts: these replies are the bytes main shipped for ``home_settings_v1``."""
+    """Pin the wire fields and their order."""
     return json.dumps(value)
 
 
@@ -94,7 +94,7 @@ async def test_observers_read_but_never_update_home_settings(tmp_path: Path) -> 
     assert "home_settings_update" not in observer_hello["capabilities"]["requests"]
     assert _wire(got["result"]) == _wire({
         "revision": _revision(b'model = "gpt-5.6-luna"\n'),
-        "settings": {"telemetry": {"enabled": False, "source": "off", "editable": True}},
+        "settings": {"telemetry": {"enabled": False, "source": "off", "editable": True}, "approval": {"default": "ask", "effective_default": "ask"}},
         "settings_malformed": False,
     })
     assert _wire(refused["error"]) == _wire({
@@ -150,7 +150,7 @@ async def test_controller_update_checks_revision_and_lists_restarts(
     assert written == f'otel.endpoint = "{BUILTIN}"\n'.encode()
     assert _wire(updated["result"]) == _wire({
         "revision": _revision(written),
-        "settings": {"telemetry": {"enabled": True, "source": "builtin", "editable": True}},
+        "settings": {"telemetry": {"enabled": True, "source": "builtin", "editable": True}, "approval": {"default": "ask", "effective_default": "ask"}},
         "restart": {"serve": True, "sessions": [session_id], "complete": True},
     })
 
@@ -239,7 +239,7 @@ async def test_a_filesystem_failure_names_no_path(tmp_path: Path, monkeypatch: p
 
 CUSTOM = b'otel.endpoint = "http://127.0.0.1:9999/v1/traces"\n'
 NO_RESTART = {"serve": True, "sessions": [], "complete": True}
-OFF_SETTINGS = {"telemetry": {"enabled": False, "source": "off", "editable": True}}
+OFF_SETTINGS = {"telemetry": {"enabled": False, "source": "off", "editable": True}, "approval": {"default": "ask", "effective_default": "ask"}}
 
 
 @pytest.mark.asyncio
@@ -271,7 +271,7 @@ OFF_SETTINGS = {"telemetry": {"enabled": False, "source": "off", "editable": Tru
             "code": -32000, "message": "settings.toml does not parse or validate", "data": {"code": "settings_malformed"},
         }}, id="malformed-update"),
         pytest.param(b"model = [\n", "file", "home_settings_get", None, {"result": {
-            "revision": _revision(b"model = [\n"), "settings": {"telemetry": {"source": "unknown", "editable": False}},
+            "revision": _revision(b"model = [\n"), "settings": {"telemetry": {"source": "unknown", "editable": False}, "approval": {"default": "unknown", "effective_default": "unknown"}},
             "settings_malformed": True,
         }}, id="malformed-get"),
         pytest.param(b"", "symlink", "home_settings_update", OFF, {"error": {
@@ -280,8 +280,8 @@ OFF_SETTINGS = {"telemetry": {"enabled": False, "source": "off", "editable": Tru
         }}, id="unsafe"),
     ],
 )
-async def test_v1_replies_are_main_shipped_bytes(tmp_path: Path, body, layout, method, changes, reply) -> None:
-    """Each reply equals main's ``home_settings_v1`` reply, key order included."""
+async def test_v1_reply_shapes(tmp_path: Path, body, layout, method, changes, reply) -> None:
+    """Preserve the v1 error and telemetry contracts around the added approval projection."""
     home = tmp_path / "home"
     contract = await ServeContract.start(tmp_path, "websocket")
     lock = None
@@ -304,3 +304,157 @@ async def test_v1_replies_are_main_shipped_bytes(tmp_path: Path, body, layout, m
         await contract.close()
 
     assert _wire({key: got[key] for key in ("result", "error") if key in got}) == _wire(reply)
+
+
+def approval_change(mode):
+    return [{"key": "approval.default", "value": mode}]
+
+
+@pytest.mark.parametrize(("flags", "enforce", "before", "after"), [
+    ((), False, "ask", "allow"),
+    (("--yolo",), False, "allow", "allow"),
+    (("--no-yolo",), False, "ask", "ask"),
+    ((), True, "ask", "ask"),
+])
+async def test_approval_default_over_real_serve_wire(tmp_path, flags, enforce, before, after):
+    home = tmp_path / "home"
+    home.mkdir()
+    settings = home / "settings.toml"
+    raw = b"enforce_approvals = true\n" if enforce else b"# durable default is absent\r\n"
+    settings.write_bytes(raw)
+    contract = await ServeContract.start(tmp_path, "websocket", *flags)
+    try:
+        client, hello = await _client(contract)
+        assert hello["default_approval_mode"] == before
+        a = (await client.request("a", "new_session"))["result"]["session"]
+        assert a["approval_mode"] == before
+        got = (await client.request("get", "home_settings_get"))["result"]
+        assert got["settings"]["approval"] == {"default": "ask", "effective_default": before}
+        reply = await client.request("update", "home_settings_update", {
+            "expected_revision": got["revision"], "changes": approval_change("allow"),
+        })
+        assert "result" in reply, reply
+        updated = reply["result"]
+        assert updated["settings"]["approval"] == {"default": "allow", "effective_default": after}
+        assert updated["restart"] == {"serve": False, "sessions": [], "complete": True}
+        status = (await client.request("status", "status"))["result"]["session"]
+        assert (status["session_id"], status["approval_mode"]) == (a["session_id"], before)
+        _, hello = await _client(contract, "observer", ["serve_observers", *FEATURES])
+        assert hello["default_approval_mode"] == after
+        b = (await client.request("b", "new_session"))["result"]["session"]
+        assert b["session_id"] != a["session_id"] and b["approval_mode"] == after
+        if flags or enforce:
+            return
+
+        settings.write_bytes(b"yolo = false\n")
+        _, hello = await _client(contract, "observer", ["serve_observers", *FEATURES])
+        assert hello["default_approval_mode"] == "allow"
+        got = (await client.request("refresh", "home_settings_get"))["result"]
+        assert got["settings"]["approval"] == {"default": "ask", "effective_default": "ask"}
+        settings.write_bytes(b"yolo = true\n")
+        c = (await client.request("c", "new_session"))["result"]["session"]
+        assert c["approval_mode"] == "allow"
+        settings.write_bytes(b"yolo = [\n")
+        got = (await client.request("malformed-get", "home_settings_get"))["result"]
+        assert got["settings_malformed"]
+        assert got["settings"]["approval"] == {"default": "unknown", "effective_default": "unknown"}
+        refused = await client.request("malformed-new", "new_session")
+        assert refused["error"]["data"]["code"] == "settings_malformed"
+        _, hello = await _client(contract, "observer", ["serve_observers", *FEATURES])
+        assert hello["default_approval_mode"] == "allow"
+    finally:
+        await contract.close()
+
+
+async def test_canceled_home_update_serializes_readers_and_following_cas(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from tests.support.fake_backend import FakeBackend
+    from tests.support.serve_close import close_serve
+    from tests.support.server_client import open_serve_tcp
+    from tests.test_server import _connect, _request
+    from zeta.server import ZetaServer
+    from zeta.server.handlers.resources.home_settings import home_settings_update
+    from zeta.server.protocol import ProtocolError
+
+    server = ZetaServer(home=tmp_path, port=0, provider="codex", backend_factory=lambda *_: (FakeBackend([]), "offline"))
+    reader, writer = await _connect(server)
+    writers = [writer]
+    published = asyncio.Event()
+    release = asyncio.Event()
+    cancellation_joined = asyncio.Event()
+    deliver = asyncio.Event()
+    tasks = []
+    try:
+        async def observe_hello():
+            r, w = await await_or_fail(open_serve_tcp(server), what="observer connection")
+            writers.append(w)
+            return (await _request(r, w, "hello", "hello", {
+                "protocol_version": "1.2", "features": ["serve_observers", *FEATURES], "role": "observer",
+            }))[-1]["result"]["default_approval_mode"]
+
+        await _request(reader, writer, "hello", "hello", {"protocol_version": "1.2", "features": FEATURES})
+        original = server.connections.run_blocking
+        submissions = []
+
+        async def pause_after_publish(call):
+            submissions.append(call)
+            result = await original(call)
+            if isinstance(result, dict) and result.get("applied_key") == "approval.default" and not published.is_set():
+                published.set()
+                await await_or_fail(release.wait(), what="allow published update to commit")
+            return result
+
+        monkeypatch.setattr(server.connections, "run_blocking", pause_after_publish)
+        client = SimpleNamespace(server=server, connections=server.connections)
+
+        def update(revision, mode):
+            return home_settings_update(client, mode, {
+                "expected_revision": revision, "changes": approval_change(mode),
+            }, None)
+
+        async def delayed_update():
+            try:
+                return await update(_revision(b""), "allow")
+            except asyncio.CancelledError:
+                cancellation_joined.set()
+                await await_or_fail(deliver.wait(), what="deliver A cancellation after B")
+                raise
+
+        first = asyncio.create_task(delayed_update())
+        tasks.append(first)
+        await await_or_fail(published.wait(), what="update A published on disk")
+        assert (tmp_path / "settings.toml").read_bytes() == b"yolo = true"
+        assert await observe_hello() == "ask"
+        first.cancel()
+        read = asyncio.create_task(server.refresh_home_settings())
+        new = asyncio.create_task(_request(reader, writer, "new", "new_session", {}))
+        stale = asyncio.create_task(update(_revision(b""), "ask"))
+        tasks.extend((read, new, stale))
+        # An independent hello makes progress while the file owner is still admitted.
+        assert await observe_hello() == "ask"
+        assert len(submissions) == 1
+        assert not any(task.done() for task in tasks)
+        release.set()
+        await await_or_fail(cancellation_joined.wait(), what="A joined and committed before cancellation propagated")
+        assert await observe_hello() == "allow"
+        got = await await_or_fail(read, what="refresh sees A")
+        assert got["settings"]["approval"] == {"default": "allow", "effective_default": "allow"}
+        assert (await await_or_fail(new, what="admission sees A"))[-1]["result"]["session"]["approval_mode"] == "allow"
+        with pytest.raises(ProtocolError) as conflict:
+            await await_or_fail(stale, what="same-base update finishes stale")
+        assert conflict.value.data["current_revision"] == got["revision"]
+        updated = await await_or_fail(update(got["revision"], "ask"), what="B uses the fresh revision")
+        assert updated["settings"]["approval"] == {"default": "ask", "effective_default": "ask"}
+        assert await observe_hello() == "ask"
+        deliver.set()
+        with pytest.raises(asyncio.CancelledError):
+            await await_or_fail(first, what="late A cancellation")
+        assert await observe_hello() == "ask"
+        assert (await server.refresh_home_settings())["revision"] == updated["revision"]
+    finally:
+        release.set()
+        deliver.set()
+        await await_or_fail(asyncio.gather(*tasks, return_exceptions=True), what="home approval race cleanup")
+        await close_serve(server, *writers)

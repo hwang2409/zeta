@@ -713,6 +713,10 @@ class ApprovalLifecycle:
         policy = self._policy()
         if policy is None:
             raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "no active session")
+        if scope == "always_tool" and not policy.persistent_grants_allowed:
+            raise ProtocolError(
+                ErrorDescriptor.INVALID_PARAMS, "persistent approval grants are disabled"
+            )
         self.reject_if_unhealthy()
         core_key = self.core_key(request_id)
         record = await self._record_for_decision(core_key, policy)

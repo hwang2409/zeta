@@ -1631,15 +1631,36 @@ async def test_mcp_command_dispatches_status_and_reconnect() -> None:
 
 
 @pytest.mark.asyncio
-async def test_tui_renders_status_without_calling_the_model(tmp_path: Path) -> None:
+async def test_tui_renders_status_and_dispatches_permissions_off_loop(tmp_path: Path, monkeypatch) -> None:
+    import threading
+
+    from tests.support.owned import await_or_fail
+    from zeta.config import home_settings
+    from zeta.core.commands import permissions
+
+    calls = []
+    loop_thread = threading.get_ident()
+
+    def record(name, call):
+        def checked(*args):
+            calls.append((name, threading.get_ident()))
+            return call(*args)
+        return checked
+
+    monkeypatch.setattr(home_settings, "get", record("get", home_settings.get))
+    monkeypatch.setattr(home_settings, "update", record("update", home_settings.update))
+    monkeypatch.setattr(permissions, "resolve_approval_default", record("resolve", permissions.resolve_approval_default))
     backend = FakeBackend([])
     output = StringIO()
     app = TUIApp(
         AgentLoop(backend, ConversationStore(tmp_path / "sessions"), skill_catalog=SkillCatalog.empty()),
         provider="codex",
         model="offline",
+        zeta_home=tmp_path,
+        cli_yolo=True,
         console=Console(file=output, force_terminal=False),
     )
+    (tmp_path / "settings.toml").write_text("yolo = true\n")
     with create_pipe_input() as pipe:
         prompt = PromptSession(
             input=pipe,
@@ -1658,9 +1679,16 @@ async def test_tui_renders_status_without_calling_the_model(tmp_path: Path) -> N
             if "session_id:" in output.getvalue():
                 break
             await asyncio.sleep(0.01)
+        for command in ("/permissions", "/permissions default ask"):
+            reply = await app._slash_commands.dispatch(app, command)
+            app._handle_slash_output(reply)
         pipe.send_text("\x04")
-        await run_task
+        await await_or_fail(run_task, what="status and permissions TUI exit")
 
     assert "session_id:" in output.getvalue()
     assert "provider: codex" in output.getvalue()
     assert backend.calls == []
+    assert [name for name, _ in calls] == ["get", "resolve", "get", "update", "resolve"]
+    assert all(thread != loop_thread for _, thread in calls)
+    assert "Home approval default changed to ask." in output.getvalue()
+    assert "Effective default for new sessions in this process: allow" in output.getvalue()

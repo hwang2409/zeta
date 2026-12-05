@@ -15,6 +15,7 @@ from ..protocol import (
     Access,
     ApprovalDecision,
     ErrorDescriptor,
+    EventDescriptor,
     MethodDescriptor,
     ProtocolError,
     feature_error,
@@ -85,6 +86,7 @@ _V = Resolve.OBSERVER_VIEW
 _M = MethodDescriptor
 INTERACTION_METHODS = frozenset({
     _M.SEND, _M.SEND_IMAGES, _M.STEER, _M.CLEAR_STEERING, _M.ABORT, _M.APPROVE, _M.DENY,
+    _M.SET_SETTINGS, _M.SESSION_SETTINGS, _M.STATUS,
 })
 RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     _M.LIST_SESSIONS: _N,
@@ -308,6 +310,8 @@ async def status(client, request_id, params, controller):
         if runtime.opened is None:
             snapshot.pop("project_context_health", None)
     else:
+        if controller.interaction_is_current is not None or "session_id" in params:
+            validation.active(runtime, params)
         snapshot = await lifecycle.status(
             client,
             include_connection_setup_counts=(
@@ -418,11 +422,32 @@ async def session_settings(client, request_id, params, controller):
 
 async def set_settings(client, request_id, params, controller):
     runtime, _store = await _mutable_store(controller, params)
-    model = validation.required_string(params, "model")
-    mode = validation.required_string(params, "approval_mode")
+    authorize_commit = controller.interaction_is_current
+    participant = authorize_commit is not None
+    if participant:
+        if params.keys() - {"session_id", "approval_mode"}:
+            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "participants can only set approval_mode")
+        model = None
+        mode = validation.required_string(params, "approval_mode")
+    else:
+        model = validation.required_string(params, "model")
+        mode = validation.approval_mode(runtime, params, required=True)
     model_selection.validate(model, mode)
-    await model_selection.apply_rpc(runtime, model, mode)
-    return settings.settings(runtime, include_relay_authority=False, telemetry=settings.telemetry(client))
+    if participant:
+        if mode == "deny":
+            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "participants can only set ask or allow")
+        if mode == "allow" and runtime.enforce_approvals:
+            error = ErrorDescriptor.APPROVAL_MODE_ENFORCED
+            raise ProtocolError(error, error.meaning)
+    changed = await model_selection.apply_rpc(runtime, model, mode, authorize_commit=authorize_commit)
+    applied = settings.settings(runtime, include_relay_authority=False)
+    if changed:
+        client.server.publish_session_event(
+            controller.control.event_source(runtime.session_id),
+            EventDescriptor.SESSION_SETTINGS_CHANGED, data=applied,
+        )
+    telemetry = settings.telemetry(client)
+    return applied if telemetry is None else {**applied, "telemetry": telemetry}
 
 
 async def set_compaction(client, request_id, params, controller):

@@ -29,6 +29,7 @@ from zeta.tui.fork_session import (
 from zeta.tui.paste_runtime import PasteRuntime
 from zeta.tui.runtime_close import RuntimeCloseMixin
 from zeta.tui.slash_handlers.fork_view import ForkContext, ForkViewMixin
+from zeta.tui.transcript import TranscriptWidget
 
 # -- request_open_fork / request_return_to_main keep the main turn alive -----
 
@@ -687,6 +688,7 @@ def _closing_app(
     app._on_session_close = flush_recency
     app._active_session = app._draft_session = app._session = object()
     app._history = None
+    app._transcript = TranscriptWidget()
     app.stop_decisions_poll = lambda: async_cleanup("poll")
     app._close_finder_workers = fail_finder
     app._close_approval_labels = lambda: async_cleanup("approval labels")

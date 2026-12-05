@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import shutil
 import threading
 from collections.abc import Collection, Sequence
 from contextlib import aclosing
@@ -21,7 +22,7 @@ import pytest
 
 from tests.support.branch_reads import resident_entries
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
-from tests.support.notification_fixtures import seed_completion
+from tests.support.notification_fixtures import seed_completion, seed_completion_once
 from tests.support.owned import await_or_fail
 from tests.support.replay_transport import (
     ReplayClient,
@@ -30,7 +31,9 @@ from tests.support.replay_transport import (
     negotiate,
     replay_server,
 )
+from tests.support.storage_homes import initialize_storage_home
 from zeta.core.checkpoints import load_session_json
+from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
 from zeta.core.store._async_writes import _AppendApprovalHistoryCommand
 from zeta.protocol.types import (
@@ -614,8 +617,6 @@ def _install_receipt(parent: Any, child: Any, route: RecoveredRoute, run_id: str
 
 
 def _seed_crashed_session(home: Path, route: RecoveredRoute) -> tuple[str, Path]:
-    from zeta.core.session import SessionManager
-
     opened = SessionManager(home).create(provider="codex", model="offline", cwd=home)
     top = opened.store
     session_id = top.session_id
@@ -679,6 +680,67 @@ async def _resumed(tmp_path: Path, transport: Transport, session_id: str) -> Ser
         await _close(serve)
         raise
     return serve
+
+
+@pytest.mark.asyncio
+async def test_relocated_session_replays_terminal_child(tmp_path: Path) -> None:
+    source_home = tmp_path / "source"
+    opened = await asyncio.to_thread(
+        SessionManager(source_home).create, provider="codex", model="offline", cwd=tmp_path
+    )
+    root = opened.store
+    session_id = root.session_id
+    run_id = f"{session_id}:1"
+    source = root.session_dir
+    try:
+        child = _seed_child(root, "call", "child work", run_id, None, background=True, depth=1)
+        with child:
+            child.append_message(Message(MessageRole.ASSISTANT, [TextContent("child answer")]))
+            child.finish_agent_lifecycle("completed", final_result="child answer")
+            receipt, appended = seed_completion_once(
+                root, run_id, child_session_path=str(child.session_dir), description="child work",
+                status="completed", text="child answer",
+            )
+            assert appended is True
+            root.acknowledge_agent_notification(receipt.id)
+    finally:
+        root.close()
+
+    def transcripts(tree: Path) -> dict[Path, tuple[bytes, list[str]]]:
+        snapshot = {}
+        for path in sorted(tree.rglob("conversation.jsonl")):
+            data = path.read_bytes()
+            rows = [load_session_json(line) for line in data.splitlines()]
+            snapshot[path.relative_to(tree)] = (data, [row["id"] for row in rows if row["type"] != "header"])
+        return snapshot
+
+    original = transcripts(source)
+    assert len(original) == 2
+    home = initialize_storage_home(tmp_path / "relocated")
+    target = home / "sessions" / session_id
+    assert shutil.disk_usage(tmp_path).free >= 20 * 1024**3
+    shutil.copytree(source, target)
+    offline = source.rename(source.with_name("offline"))
+    assert not source.exists()
+
+    # The serve resume route reopens through SessionManager.open.
+    serve = await _resumed(home, "unix", session_id)
+    try:
+        observer = await serve.observer()
+        internal = (await serve.join(observer, None))["messages"]
+        params = {"session_id": session_id}
+        plain = (await serve.controller.request(10, "session_history", params))["result"]["messages"]
+        runs = (await serve.controller.request(11, "child_run_list", params))["result"]["runs"]
+        assert not any(row.get("event") in {"child_started", "child_ended"} for row in plain)
+        actual = (
+            len(_lifecycle(internal, "child_started", run_id)),
+            len(_lifecycle(internal, "child_ended", run_id)),
+            [(row["run_id"], row["status"]) for row in runs],
+        )
+        assert actual == (1, 1, [(run_id, "completed")]), "expected one start, one end and one terminal run"
+    finally:
+        await _close(serve)
+    assert transcripts(offline) == transcripts(target) == original
 
 
 @pytest.mark.asyncio

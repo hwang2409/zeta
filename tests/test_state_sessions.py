@@ -253,7 +253,7 @@ def test_external_lease_holder_status(tmp_path, surface, expected):
     def statuses():
         listed = read_session_page(home, protocol.MethodDescriptor.STATE_SESSIONS, {}, lambda _: True, {})
         detail = read_session_page(home, protocol.MethodDescriptor.STATE_SESSION, {"session_id": sid, "collection": "agents"},
-                                   lambda _: True, {}, detail=True, scope=ReadScope(None), registry=registry)
+                                   lambda _: True, {}, detail=True, read_scope=lambda: ReadScope(None), registry=registry)
         return [row["status"] for row in listed["items"]], detail["session"]["status"]
 
     holder = subprocess.Popen(
