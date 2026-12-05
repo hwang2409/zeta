@@ -21,9 +21,9 @@ from .request import check_json
 MESSAGES = 1024
 BLOCKS = 1024
 TOOLS = 256
-_USAGE = {
+_USAGE = (
     "input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens",
-}
+)
 _STOPS = ("end_turn", "tool_use", "max_tokens", "pause_turn", "refusal")
 
 
@@ -151,8 +151,10 @@ def project(event: StreamEvent, model: str) -> dict:
         or event.data.get("truncated", False) is not False
         or event.data.get("has_stop_sequence", False) is not False or stop not in _STOPS
         or not isinstance(usage, Mapping) or not {"input_tokens", "output_tokens"} <= usage.keys()
-        or usage.keys() - _USAGE or any(type(value) is not int or value < 0 for value in usage.values())
     ):
+        raise Rejected(Fault.UPSTREAM)
+    public_usage = {key: usage[key] for key in _USAGE if key in usage}
+    if any(type(value) is not int or value < 0 for value in public_usage.values()):
         raise Rejected(Fault.UPSTREAM)
     content = []
     try:
@@ -173,5 +175,5 @@ def project(event: StreamEvent, model: str) -> dict:
     return {
         "id": f"msg_{uuid4().hex}", "type": "message", "role": "assistant",
         "content": content, "model": model, "stop_reason": stop, "stop_sequence": None,
-        "usage": dict(usage),
+        "usage": public_usage,
     }
