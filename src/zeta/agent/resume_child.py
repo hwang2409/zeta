@@ -41,8 +41,8 @@ def _resolve_backend(parent: AgentLoop, saved: dict[str, Any], context: Any) -> 
 
 
 async def repair_interrupted_child(root: ConversationStore, store: ConversationStore, run_id: str) -> None:
-    # Stop leftover tool processes first, so a restart at any point here kills again or finds them gone.
-    notes = await asyncio.to_thread(tool_process_record.stop_orphaned_tool_processes, store)
+    # Refuse to repair the interruption while an unproven tool process may still be running.
+    notes = await asyncio.to_thread(tool_process_record.check_interrupted_tool_processes, store)
     await store._commit_storage_command(_RepairChildInterruptionCommand(notes=notes))
     await asyncio.to_thread(tool_process_record.sweep, store.session_dir)
     for wire_id, tool_call in root.delegated_unmatched_requests(run_id):

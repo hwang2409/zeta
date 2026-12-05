@@ -48,7 +48,7 @@ from .background_task_types import (
 )
 from .log_open import open_log_off_loop
 from .process_output import command_headline, output_tail, utf8_char_chunk, utf8_chunk
-from .tool_spawn import create_tool_subprocess_shell
+from .tool_spawn import ToolProcess, create_tool_subprocess_shell
 
 logger = logging.getLogger(__name__)
 
@@ -667,7 +667,7 @@ class BackgroundTaskRegistry:
 
     async def _terminate_owned(
         self,
-        processes: Sequence[asyncio.subprocess.Process],
+        processes: Sequence[ToolProcess],
         *,
         after_signal: Callable[[], None] | None = None,
     ) -> None:

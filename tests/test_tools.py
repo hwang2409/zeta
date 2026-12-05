@@ -612,7 +612,7 @@ async def test_bash_task_cancellation_kills_process_group(
     child_pid = tmp_path / "cancel-child.pid"
     spawned = asyncio.Event()
     release_spawn = asyncio.Event()
-    spawned_process: asyncio.subprocess.Process | None = None
+    spawned_process: tool_spawn_module.ToolProcess | None = None
     create_subprocess_shell = bash_module.create_tool_subprocess_shell
 
     async def hold_spawn(*args, **kwargs):
@@ -647,23 +647,24 @@ async def test_bash_task_cancellation_kills_process_group(
 
 @pytest.mark.asyncio
 async def test_terminate_unregistered_drains_stdout_and_stderr() -> None:
-    process = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-c",
-        "import os,time; os.write(1, b'ready\\n'); os.write(2, b'ready\\n'); os.write(2, b'x' * 262144); os.write(1, b'x' * 262144); time.sleep(30)",
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        start_new_session=True,
+    process = await tool_spawn_module.create_tool_subprocess_shell(
+        "exec " + _python_command(
+            "import os,time; os.write(1, b'ready\\n'); os.write(2, b'ready\\n'); "
+            "os.write(2, b'x' * 262144); os.write(1, b'x' * 262144); time.sleep(30)"
+        )
     )
-
-    assert await process.stdout.readexactly(6) == b"ready\n"
-    assert await process.stderr.readexactly(6) == b"ready\n"
-    await asyncio.wait_for(
-        background_spawn._terminate_unregistered(process, 0.01, 2), timeout=10
-    )
-    assert process.returncode is not None
-    assert await process.stdout.read() == b""
-    assert await process.stderr.read() == b""
+    try:
+        assert process.stdout is not None and process.stderr is not None
+        assert await await_or_fail(process.stdout.readexactly(6), what="stdout ready") == b"ready\n"
+        assert await await_or_fail(process.stderr.readexactly(6), what="stderr ready") == b"ready\n"
+        await asyncio.wait_for(
+            background_spawn._terminate_unregistered(process, 0.01, 2), timeout=10
+        )
+        assert process.returncode is not None
+        assert await await_or_fail(process.stdout.read(), what="stdout drained") == b""
+        assert await await_or_fail(process.stderr.read(), what="stderr drained") == b""
+    finally:
+        await await_or_fail(process.stop(0), what="reap the test process")
 
 
 @pytest.mark.asyncio
@@ -2862,38 +2863,65 @@ async def test_user_shell_macro_keeps_tmux_but_model_tool_isolates(
     assert "TMUX=/private/tmp/tmux-501/default,7,0" in macro.structured_content["stdout"]
 
 
+@pytest.mark.parametrize("escaped", [False, True], ids=["same-group", "escaped"])
 @pytest.mark.asyncio
-async def test_task_kill_terminates_descendant_in_new_process_group(
-    tmp_path: Path,
+async def test_task_kill_after_leader_exit_targets_only_owned_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, escaped: bool,
 ) -> None:
-    escaped_pid = tmp_path / "escaped.pid"
+    observed = asyncio.Event()
+    observe_exit = tool_spawn_module._SpawnedProcess._observed_exit
+
+    def observe(process):
+        observe_exit(process)
+        observed.set()
+
+    # test-contract: seam wait for the owner's direct-child exit observation before task_kill.
+    monkeypatch.setattr(tool_spawn_module._SpawnedProcess, "_observed_exit", observe)
+    pid_file = tmp_path / "child.pid"
+    release = tmp_path / "release"
+    released = tmp_path / "released"
     child = (
-        "import os,pathlib,time; os.setsid(); "
-        f"pathlib.Path({str(escaped_pid)!r}).write_text(str(os.getpid())); time.sleep(30)"
+        "import os,pathlib,time; "
+        + ("os.setsid(); " if escaped else "")
+        + f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+        + "deadline = time.monotonic() + 30\n"
+        + f"while not pathlib.Path({str(release)!r}).exists():\n"
+        + "    if time.monotonic() >= deadline: raise SystemExit(1)\n"
+        + "    time.sleep(0.01)\n"
+        + f"pathlib.Path({str(released)!r}).touch()"
     )
-    command = _python_command(
-        "import subprocess,sys,time; "
-        f"subprocess.Popen([sys.executable, '-c', {child!r}]); time.sleep(30)"
+    command = "exec " + _python_command(
+        f"import subprocess,sys; subprocess.Popen([sys.executable, '-c', {child!r}])"
     )
     registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    pid = None
     try:
         started = await registry.execute(
-            ToolCall("bg-escaped", "run_background", {"command": command})
+            ToolCall("bg-orphan", "run_background", {"command": command})
         )
         task_id = started["structuredContent"]["task_id"]
-        escaped = await read_pid_file(escaped_pid)
+        pid = await read_pid_file(pid_file)
+        await await_or_fail(observed.wait(), what="observe the leader exit")
 
-        result = await asyncio.wait_for(
-            registry.execute(
-                ToolCall("kill-escaped", "task_kill", {"task_id": task_id})
-            ),
-            timeout=10,
+        result = await await_or_fail(
+            registry.execute(ToolCall("kill-orphan", "task_kill", {"task_id": task_id})),
+            what="settle task kill with inherited output still open",
         )
-
-        assert result["structuredContent"]["running"] is False
-        await wait_pid_exited(escaped)
+        status = result["structuredContent"]
+        assert status["running"] is False
+        assert status["exit_code"] == 0
+        if escaped:
+            assert "background output was cut off" in status["note"]
+            release.touch()
+        await wait_pid_exited(pid)
+        assert released.exists() is escaped
     finally:
-        await registry.close()
+        release.touch()
+        try:
+            await registry.close()
+        finally:
+            if pid is not None:
+                await wait_pid_exited(pid)
 
 
 @pytest.mark.asyncio
