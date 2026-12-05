@@ -114,7 +114,7 @@ from zeta.skills.agent_catalog import AgentCatalog, discover_session_agents
 from zeta.storage_format import WRITER_EPOCH
 from zeta.tools import ToolRegistry
 from zeta.tools._action_metadata import ApprovalBinding, ResolvedCapability
-from zeta.tools.agent import ChildApprovalPolicy, send_to_run
+from zeta.tools.agent import ChildApprovalPolicy, agent_model_policy, send_to_run
 from zeta.tools.ask_parent import register_ask_parent
 from zeta.tools.registry import _register_discovered_tools
 from zeta.tui.agent_card import AgentRunCommandMixin
@@ -9975,7 +9975,7 @@ async def test_agent_model_override_policy(
         call.arguments["model"] = model
     child_backend = FakeBackend([ScriptedTurn([TextContent("child done")])])
     requested = _stub_backend_factory(monkeypatch, child_backend)
-    backend = FakeBackend([ScriptedTurn(tool_calls=[call])])
+    backend = FakeBackend([ScriptedTurn(tool_calls=[call]), ScriptedTurn([TextContent("child done")])])
     backend.model = "claude-sonnet-4-6"
     with ConversationStore(tmp_path) as store:
         kwargs = {"configured_model": configured_model} if configured_model else {}
@@ -9997,11 +9997,53 @@ async def test_agent_model_override_policy(
                 assert f"allowed models: {', '.join(sorted(allowed))}" in result.content
             else:
                 assert result.content.startswith("child done")
-                assert [name for _, name in requested] == [expected_model]
+                assert result.structured_content["model"] == expected_model
+                assert [name for _, name in requested] == ([] if expected_model == backend.model else [expected_model])
             schema = next(schema for schema in backend.calls[0][1] if schema["name"] == "agent")
-            assert schema["parameters"]["properties"]["model"]["enum"] == sorted(allowed)
+            condition = next(
+                clause for clause in schema["parameters"]["allOf"]
+                if {"required": ["preset"], "properties": {"preset": {"const": preset.name}}}
+                in clause.get("if", {}).get("anyOf", [])
+            )
+            assert condition["then"]["properties"]["model"]["enum"] == sorted(allowed)
         finally:
             await loop.close()
+
+
+@pytest.mark.parametrize(
+    ("harness", "models", "arguments", "error"),
+    [
+        (None, {}, {"model": "gemini-4-neon-high"}, "Neon models require an agy preset"),
+        (None, {"preset": "gemini-4-neon-high"}, {}, "no allowed native default model"),
+        (None, {"configured_model": "gemini-4-neon-high"}, {"model": "gemini-4-neon-high"}, "Neon models require an agy preset"),
+        (None, {"inherited_model": "gemini-4-neon-high"}, {}, "no allowed native default model"),
+        ("agy", {}, {}, "agy requires an explicit Neon model"),
+        ("agy", {}, {"model": None}, "model must be a nonempty bounded string"),
+        ("agy", {}, {"model": ""}, "model must be a nonempty bounded string"),
+        ("agy", {}, {"model": 7}, "model must be a nonempty bounded string"),
+        ("agy", {}, {"model": "gemini-4-neon-high "}, "model must be a nonempty bounded string"),
+        ("agy", {}, {"model": "gemini-4-neon-ultra"}, "model override is not allowed"),
+        ("agy", {}, {"model": "gpt-5.4"}, "model override is not allowed"),
+    ],
+)
+def test_agent_model_policy_rejects_invalid_selection(harness, models, arguments, error):
+    preset = replace(GENERAL_PRESET, harness=harness, model=models.get("preset"), source="user")
+    policy = agent_model_policy(
+        AgentCatalog((preset,)),
+        configured_model=models.get("configured_model"),
+        inherited_model=models.get("inherited_model", "gpt-5.4"),
+    )
+    admission = policy.admit(arguments)
+    assert admission.effective_model is None
+    assert error in admission.error
+    condition = next(clause["then"] for clause in policy.provider_parameters["allOf"] if "if" in clause)
+    if harness is None:
+        model_schema = condition["properties"]["model"]
+        expected = {"not": {}} if "inherited_model" in models else {"enum": ["gpt-5.4"]}
+        assert model_schema == expected
+        assert ("model" in condition.get("required", [])) == ("preset" in models or "inherited_model" in models)
+    else:
+        assert "model" in condition["required"]
 
 
 @pytest.mark.asyncio

@@ -509,3 +509,24 @@ async def test_model_verification_fails_closed_before_prompt(agent, scenario):
     assert 'session/prompt' not in fake.methods()
     assert ('session/set_config_option' in fake.methods()) == (scenario == 'model-mismatch')
     assert not (fake.cwd / 'external-process.lock').exists()
+
+
+async def test_cancel_while_waiting_for_model_verification(agent):
+    fake = agent("model-stall")
+    task = asyncio.create_task(fake.run(selected_model="gemini-4-neon-high"))
+    try:
+        async with asyncio.timeout(10):
+            while "session/set_config_option" not in fake.methods():
+                await asyncio.sleep(0.01)  # test-contract: latency poll the fake wire journal
+        process = fake.session.process
+        assert process is not None and process.poll() is None
+        assert not task.done()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+        assert "session/prompt" not in fake.methods()
+        assert process.poll() is not None
+        assert not (fake.cwd / "external-process.lock").exists()
+    finally:
+        task.cancel()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 10)
