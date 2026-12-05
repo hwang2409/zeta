@@ -617,6 +617,40 @@ async def test_interruption_at_owned_process_transitions(peer, monkeypatch, tmp_
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin returns EPERM for a zombie-only group")
+async def test_shutdown_interruption_allows_public_owner_to_finish(peer, monkeypatch, tmp_path):
+    from zeta.core.process.child_exit import observe_child_exit
+
+    wait_eof = runner._Owned.wait_stderr_eof
+    interrupted = False
+
+    async def interrupt_after_exit(owner):
+        nonlocal interrupted
+        await wait_eof(owner)
+        if not interrupted:
+            interrupted = True
+            await asyncio.wait_for(asyncio.to_thread(observe_child_exit, owner.process.pid), 10)
+            os.kill(os.getpid(), signal.SIGHUP)
+            # Let the runner's signal callback execute before the direct reap.
+            checkpoint = asyncio.Event()
+            asyncio.get_running_loop().call_soon(checkpoint.set)
+            await asyncio.wait_for(checkpoint.wait(), 10)
+
+    # test-contract: deliver a real interruption while the exited leader is still unreaped
+    monkeypatch.setattr(runner._Owned, "wait_stderr_eof", interrupt_after_exit)
+
+    async def journey(ctx, obs):
+        ctx.pass_assertion(Check.FIRST, await obs.status())
+
+    result, final, _ = await exercise(tmp_path, scenario(journey))
+    assert result.verdict == "FAIL"
+    assert result.terminal_reason == "shutdown_interrupted"
+    assert final["cleanup"] == {"passed": True, "errors": []}, final
+    assert final["owned_after"][0]["returncode"] == 0
+    assert "owned peer stderr tail" in final["stderr_tail"]["product"]
+
+
+@pytest.mark.asyncio
 async def test_interrupted_journal_append_cannot_freeze_pass(peer, monkeypatch, tmp_path):
     write = runner._write  # test-contract: durability inject real journal write failure after a passed row
 

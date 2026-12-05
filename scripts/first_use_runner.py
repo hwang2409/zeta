@@ -1122,6 +1122,8 @@ async def _launch_and_journey(attempt: _Attempt) -> None:
     await scenario.journey(context, observer)
     if any(value != "passed" for value in context._required.values()):
         raise RunnerError("not all required production assertions passed")
+    # Let public shutdown settle before an interrupt can force group cleanup.
+    attempt.deferred = True
     evidence.enter(Stage.SHUTDOWN)
     if runtime.peer:
         runtime.peer.close()
@@ -1129,6 +1131,7 @@ async def _launch_and_journey(attempt: _Attempt) -> None:
     if code != 0:
         raise RunnerError(f"product exited with status {code}")
     evidence.row("passed", owned=attempt.identities())
+    attempt.check_interrupt()
 
 
 async def _cleanup_and_recheck(attempt: _Attempt) -> None:
