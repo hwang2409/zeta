@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 from contextlib import suppress
@@ -24,12 +25,12 @@ async def test_stop_reaps_a_child_after_natural_exit(monkeypatch: pytest.MonkeyP
         await await_or_fail(process.stop(0), what="stop after natural child exit")
         assert process.returncode == 23
         with pytest.raises(ChildProcessError):
-            os.waitpid(process.pid, os.WNOHANG)
+            await asyncio.to_thread(os.waitpid, process.pid, os.WNOHANG)
     finally:
         if process.returncode is None:
             # Reap the known-exited child if the watcher regresses.
             with suppress(ChildProcessError):
-                os.waitpid(process.pid, os.WNOHANG)
+                await asyncio.to_thread(os.waitpid, process.pid, os.WNOHANG)
 
 
 @pytest.mark.asyncio
@@ -51,4 +52,4 @@ async def test_stop_reports_observation_failure_and_reaps(monkeypatch: pytest.Mo
         await await_or_fail(process.stop(0), what="stop after exit observer failure")
     assert process.returncode is not None
     with pytest.raises(ChildProcessError):
-        os.waitpid(process.pid, os.WNOHANG)
+        await asyncio.to_thread(os.waitpid, process.pid, os.WNOHANG)

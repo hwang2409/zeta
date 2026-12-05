@@ -17,8 +17,8 @@ from pathlib import Path
 
 import pytest
 
-import zeta.tools._shared.sandbox as sandbox_module
 import zeta.core.process.shell as tool_spawn_module
+import zeta.tools._shared.sandbox as sandbox_module
 import zeta.tools.bash as bash_module
 import zeta.tools.read as read_module
 import zeta.tools.write as write_module
