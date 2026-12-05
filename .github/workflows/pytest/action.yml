@@ -37,7 +37,25 @@ runs:
       shell: bash
       env:
         ZETA_OWNER_COUNTS: ${{ runner.temp }}/owner-counts.txt
-      run: uv run ${{ inputs.python-version != '' && format('--python "{0}" ', inputs.python-version) || '' }}--frozen --extra otel --extra code pytest -q -n 4 --dist worksteal --durations=25
+      run: |
+        suite=(pytest -q -n 4 --dist worksteal --durations=25)
+        if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/ci-speed/measure ]]; then
+          export ZETA_CI_MEASURE_DIR="$RUNNER_TEMP/ci-speed-measure"
+          mkdir -p "$ZETA_CI_MEASURE_DIR"
+          suite=(bash -c 'printf "uv_command_start %s\n" "$EPOCHREALTIME"; exec "$@"' _
+                 "${suite[@]}" -o pythonpath=.github/workflows/pytest -p zeta_ci_measure)
+          printf 'uv_start %s\n' "$EPOCHREALTIME"
+        fi
+        time uv run ${{ inputs.python-version != '' && format('--python "{0}" ', inputs.python-version) || '' }}--frozen --extra otel --extra code "${suite[@]}"
+
+    - name: Archive suite measurements
+      if: ${{ always() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/ci-speed/measure' }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: ci-speed-measure-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/ci-speed-measure/*.jsonl
+        if-no-files-found: error
+        retention-days: 7
 
     # Observed unclosed-owner counts; feed to scripts/refresh_owner_leak_baseline.py.
     - name: Archive owner counts
