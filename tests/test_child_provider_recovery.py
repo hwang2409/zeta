@@ -101,12 +101,10 @@ class _RecoveryBackend(_AttemptBackend):
 @pytest.mark.parametrize("scenario", ["false-positive", "send", "restart", "shutdown-suspension", "activation-crash"])
 async def test_retained_provider_episode_controls_replay(tmp_path, monkeypatch, scenario):
     from datetime import UTC, datetime, timedelta
-    from io import StringIO
-
-    from rich.console import Console
 
     from zeta.agent.pending_delivery import send_to_run
     from zeta.agent.recovery_lease import activate_agent_children
+    from zeta.core.child_runs import child_run_rows
     from zeta.core.store._async_writes import (
         _AppendChildRecoveredCommand,
         _ChildSuspensionCommand,
@@ -216,10 +214,13 @@ async def test_retained_provider_episode_controls_replay(tmp_path, monkeypatch, 
                     assert state["turns_used"] == 0
                     assert state["next_retry_at"] == (epoch + timedelta(seconds=5)).isoformat()
                     deadline = state["retry_deadline_at"]
-                    output = StringIO()
-                    Console(file=output, width=120).print(render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=notice)))
-                    assert "suspended: provider unavailable, retrying" in output.getvalue()
-                    assert state["next_retry_at"] in output.getvalue()
+                    event = StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=notice)
+                    assert render_event(event) is None
+                    status, = child_run_rows(store)
+                    assert status["run_id"] == run_id
+                    assert status["status"] == "suspended"
+                    assert status["suspension_reason"] == "provider_unavailable"
+                    assert status["next_retry_at"] == state["next_retry_at"]
                     if scenario == "activation-crash":
                         with pytest.raises(OSError, match="injected loss before notice append"):
                             await await_or_fail(send_to_run(store, run_id, "queued", owner=tree, channel=tree.conversation_channel), what="interrupt after activation commit")
