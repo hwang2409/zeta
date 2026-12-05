@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import pwd
 import stat
 import uuid
 from collections.abc import Callable
@@ -241,9 +242,18 @@ def pytest_configure(config: pytest.Config) -> None:
     scratch = Path(
         cleanup.enter_context(TemporaryDirectory(prefix="zeta-test-", dir="/tmp"))
     ).resolve()
-    live_home, zeta_home, tmux_home = (scratch / name for name in ("home", "zeta", "tmux"))
-    for directory in (live_home, zeta_home, tmux_home):
+    homes = {
+        "HOME": (scratch / "home").resolve(),
+        "ZETA_HOME": (scratch / "zeta").resolve(),
+        "TMUX_TMPDIR": (scratch / "tmux").resolve(),
+    }
+    login_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
+    for name, directory in homes.items():
+        if directory.is_relative_to(login_home):
+            raise pytest.UsageError(f"{name} resolves inside the login home")
+    for directory in homes.values():
         directory.mkdir(mode=0o700)
+    live_home, zeta_home = homes["HOME"], homes["ZETA_HOME"]
     guard = LiveHomeWriteGuard(live_home, scratch / "audit.jsonl", uuid.uuid4().hex)
     config.stash[_HOME_GUARD] = guard
     config.stash[_ISOLATED_HOME] = zeta_home
@@ -267,9 +277,7 @@ def pytest_configure(config: pytest.Config) -> None:
 
     # Toolchain caches belong outside the sentinel, as do all intended writes.
     for name, value in {
-        "HOME": live_home,
-        "ZETA_HOME": zeta_home,
-        "TMUX_TMPDIR": tmux_home,
+        **homes,
         "RUSTUP_HOME": scratch / "rustup",
         "CARGO_HOME": scratch / "cargo",
         "ZETA_TEST_PARENT_PID": os.getpid(),

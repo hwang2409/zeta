@@ -45,24 +45,27 @@ def _write_event(event: str, args: tuple[object, ...]) -> None:
         if (value := os.environ.get(name))
     )
     for candidate in candidates:
-        if not isinstance(candidate, (str, bytes)):
-            continue
-        try:
-            path = Path(candidate).expanduser().resolve()
-            if not any(path.is_relative_to(home) for home in homes):
-                continue
-        except (OSError, RuntimeError, ValueError):
-            continue
-        try:
-            record = {
-                "path": str(path),
-                "kind": kind,
-                "ownership_token": os.environ.get("ZETA_TEST_OWNERSHIP_TOKEN"),
-            }
-            with Path(ledger_value).open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps(record) + "\n")
-        except (OSError, ValueError):
-            return
+        _record_candidate(candidate, kind, homes, ledger_value)
+
+
+def _record_candidate(
+    candidate: object, kind: str, homes: tuple[Path, ...], ledger: str
+) -> None:
+    if not isinstance(candidate, (str, bytes)):
+        return
+    try:
+        path = Path(candidate).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return
+    if not any(path.is_relative_to(home) for home in homes):
+        return
+    record = {
+        "path": str(path),
+        "kind": kind,
+        "ownership_token": os.environ.get("ZETA_TEST_OWNERSHIP_TOKEN"),
+    }
+    with Path(ledger).open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(record) + "\n")
 
 
 def _audit(event: str, args: tuple[object, ...]) -> None:

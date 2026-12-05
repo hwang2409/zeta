@@ -31,13 +31,89 @@ def test_teardown_guard_defaults_to_collection_home(live_home_write_guard) -> No
     assert Path.home() == COLLECTION_HOME
 
 
-@pytest.mark.parametrize("phase", [None, "collection", "nested-watch"])
-def test_source_only_session_guards_the_collection_home(tmp_path: Path, phase: str | None) -> None:
+@pytest.mark.parametrize(
+    ("name", "directory", "inside"),
+    [("HOME", "home", True), ("ZETA_HOME", "zeta", False), ("TMUX_TMPDIR", "tmux", True)],
+)
+def test_root_pytest_refuses_bootstrap_home_inside_passwd_home(
+    tmp_path: Path, name: str, directory: str, inside: bool
+) -> None:
+    login = tmp_path / "login"
+    login.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    alias = scratch / directory
+    target = login / "child" if inside else login
+    if inside:
+        target.mkdir()
+    alias.symlink_to(target, target_is_directory=True)
+    repo = Path(__file__).resolve().parents[1]
+    (tmp_path / "conftest.py").write_text(
+        (repo / "conftest.py").read_text(encoding="utf-8")
+        + "\nfrom contextlib import nullcontext\n"
+        "from types import SimpleNamespace\n"
+        "import pwd\n"
+        "pytest.register_assert_rewrite('tests.support.home_guard')\n"
+        "from tests.support import home_guard\n"
+        f"pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir={str(login)!r})\n"
+        f"home_guard.TemporaryDirectory = lambda **kw: nullcontext({str(scratch)!r})\n",
+        encoding="utf-8",
+    )
+    probe = tmp_path / "test_probe.py"
+    marker = tmp_path / "collected"
+    probe.write_text(
+        "from pathlib import Path\n"
+        f"Path({str(marker)!r}).touch()\n"
+        "def test_probe():\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "--confcutdir", str(tmp_path), str(probe)],
+        cwd=tmp_path,
+        env=os.environ | {"PYTHONPATH": str(repo), "PYTEST_ADDOPTS": ""},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == pytest.ExitCode.USAGE_ERROR, output
+    assert f"{name} resolves inside the login home" in output, output
+    assert not marker.exists()
+    assert list(login.iterdir()) == ([target] if inside else [])
+    assert not list(target.iterdir())
+    assert list(scratch.iterdir()) == [alias]
+
+
+@pytest.mark.parametrize(
+    "mode", ["clean", "collection", "nested-watch", "ci-shard", "xdist"]
+)
+def test_source_only_session_guards_the_collection_home(tmp_path: Path, mode: str) -> None:
     # The guarded HOME stands in for the operator home; all paths here are temporary.
     source = tmp_path / "src"
     source.mkdir()
     repo = Path(__file__).resolve().parents[1]
-    shutil.copyfile(repo / "conftest.py", tmp_path / "conftest.py")
+    conftest = tmp_path / "conftest.py"
+    shutil.copyfile(repo / "conftest.py", conftest)
+    options = []
+    if mode == "ci-shard":
+        # #1931 is separate; exercise selection at the same pytest hook seam.
+        options = ["-p", "no:tests.support.pytest_shard", "--ci-shard", "1"]
+        with conftest.open("a", encoding="utf-8") as stream:
+            stream.write(
+                "\ndef pytest_addoption(parser):\n"
+                "    parser.addoption('--ci-shard', type=int, choices=range(1, 5))\n"
+                "def pytest_collection_modifyitems(config, items):\n"
+                "    shard = config.getoption('--ci-shard')\n"
+                "    selected = [item for item in items if item.name == 'test_probe']\n"
+                "    rejected = [item for item in items if item not in selected]\n"
+                "    assert shard == 1 and len(selected) == len(rejected) == 1\n"
+                "    config.hook.pytest_deselected(items=rejected)\n"
+                "    items[:] = selected\n"
+            )
+    elif mode == "xdist":
+        options = ["-n", "2", "--dist", "worksteal"]
     ambient = tmp_path / "ambient"
     ambient.mkdir()
     (source / "test_probe.py").write_text(
@@ -50,27 +126,25 @@ def test_source_only_session_guards_the_collection_home(tmp_path: Path, phase: s
         "def plant():\n"
         "    PROTECTED.parent.mkdir(exist_ok=True)\n"
         "    PROTECTED.write_text('temporary planted write')\n"
-        + ("plant()\n" if phase == "collection" else "")
+        + ("plant()\n" if mode == "collection" else "")
         + "def test_probe(request, tmp_path):\n"
         f"    assert HOME != Path({str(ambient)!r})\n"
         f"    assert ZETA_HOME != Path({str(ambient / '.zeta')!r})\n"
         "    assert ZETA_HOME == Path(os.environ['ZETA_HOME'])\n"
         "    assert ZETA_HOME != HOME / '.zeta'\n"
-        + (
-            "    plant()\n"
-            "    request.getfixturevalue('watch_home')(tmp_path)\n"
-            if phase == "nested-watch"
-            else ""
-        ),
+        + ("    plant()\n" if mode in {"nested-watch", "ci-shard", "xdist"} else "")
+        + ("    request.getfixturevalue('watch_home')(tmp_path)\n" if mode == "nested-watch" else "")
+        + ("def test_other_shard():\n    raise AssertionError('not deselected')\n" if mode == "ci-shard" else ""),
         encoding="utf-8",
     )
     environment = os.environ | {
         "HOME": str(ambient),
         "ZETA_HOME": str(ambient / ".zeta"),
         "PYTHONPATH": str(repo),
+        "PYTEST_ADDOPTS": "",
     }
     result = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "--confcutdir", str(tmp_path), str(source)],
+        [sys.executable, "-m", "pytest", "-q", "--confcutdir", str(tmp_path), *options, str(source)],
         cwd=tmp_path,
         env=environment,
         capture_output=True,
@@ -79,9 +153,9 @@ def test_source_only_session_guards_the_collection_home(tmp_path: Path, phase: s
         check=False,
     )
     output = result.stdout + result.stderr
-    assert result.returncode == (0 if phase is None else 1), output
+    assert result.returncode == (0 if mode == "clean" else 1), output
     assert "1 passed" in output, output
-    if phase is not None:
+    if mode != "clean":
         assert "tests wrote to live zeta home" in output, output
         assert ".zeta/storage-format.json" in output, output
     assert not list(ambient.iterdir())
