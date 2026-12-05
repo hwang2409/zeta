@@ -141,7 +141,7 @@ class ServeContract:
         self._clients: list[ServeClient] = []
 
     @classmethod
-    async def start(cls, root: Path, transport: Transport) -> ServeContract:
+    async def start(cls, root: Path, transport: Transport, *flags: str) -> ServeContract:
         socket_path = short_socket_path(root)
         home = root / "home"
         environment = os.environ.copy()
@@ -153,6 +153,8 @@ class ServeContract:
         )
         process = await asyncio.create_subprocess_exec(
             entrypoint,
+            *flags,
+
             "serve",
             "--socket",
             str(socket_path),

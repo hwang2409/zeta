@@ -212,8 +212,9 @@ along with `multi_controller` and `session_replay_seq`. The server echoes it
 only when both prerequisites are negotiated. Observer hello replies can echo
 the feature, but omit `session_interaction_join` from `capabilities.requests`;
 an explicit observer invocation returns `-32008` (read-only). Observers cannot
-use any of the interaction methods. A controller that has not negotiated the
-feature gets `-32601` for the join request.
+join as participants; their read methods keep their existing observer rules.
+A controller that has not negotiated the feature gets `-32601` for the join
+request.
 
 Use the existing controller credential and the exact full session ID. No
 per-client authorization or scoped token is added. On a separate admitted
@@ -233,16 +234,33 @@ acquiring a session gets `-32004`.
 The result is the usual `session_history_and_subscribe` history, status, and
 replay baseline plus `"interaction":{"session_id":"<exact full id>","role":"participant"}`.
 The join replaces the connection's prior replay selection. While joined, exactly
-`send`, `send_images`, `steer`, `clear_steering`, `abort`, `approve`, and `deny`
-route to the resident session. Each method still requires its usual features
-and parameters. Both connections share one turn and one approval lifecycle.
+`send`, `send_images`, `steer`, `clear_steering`, `abort`, `approve`, `deny`,
+the approval-mode form of `set_settings`, `session_settings`, and `status` route
+to the resident session.
+Each method still requires its usual features and parameters. All controllers
+share one turn and one approval lifecycle.
 Competing deliveries keep the usual busy response. One approval decision wins;
 a competing decision gets `-32006`. Concurrent aborts for the same turn share
 one result and emit one event.
 Ordinary history subscriptions do not grant interaction authority.
 
-Lifecycle and configuration stay on the resident controller. A participant
-cannot `new_session` or `resume`. An owner cannot park, close, or replace the
+A joined participant may send `set_settings` with exactly `session_id` (the
+joined session's full ID) and `approval_mode` (`"ask"` or `"allow"`). No
+other fields are accepted, including `model`; invalid modes and extra fields
+return `-32602`. When `enforce_approvals` is true, `"ask"` remains available
+and `"allow"` returns `-32602` with `data.code: "approval_mode_enforced"`.
+The same idle-session checks, persistence and response apply as for the owner.
+Explicit tool deny rules still win under `"allow"`.
+
+A joined participant may also call `session_settings` and `status` with the
+joined session's full `session_id`. Both use the owner's authorization and
+return the same result for the same parameters and negotiated features. A
+missing or malformed ID returns `-32602`. An ID other than the joined session,
+or a targeted read after the interaction ends, returns `-32003`
+(`no_active_session`). These reads do not broadcast events.
+
+Lifecycle and all other configuration stay on the resident controller.
+A participant cannot `new_session` or `resume`. An owner cannot park, close, or replace the
 shared session while a participant or an acquisition is present. These
 operations return `-32004` with `data.reason: "session_interaction_active"`.
 Closing the participant connection or ending or replacing its replay selection
@@ -372,6 +390,29 @@ reason. Project features are disabled for the server process, so `projects` and
 `projects-memory-v2` are not echoed in `capabilities.features`. A missing
 registry is a normal fresh-install state and does not add a notice.
 
+Every successful `hello` reports three top-level result fields before any
+session is opened:
+
+| field | meaning |
+| --- | --- |
+| `enforce_approvals` | Boolean. `true` means all tool actions go through the configured approval policy, including actions that normally skip it. |
+| `default_approval_mode` | Process-effective default for newly admitted sessions, from the last committed home-settings snapshot. Always `"ask"` under enforcement; otherwise an explicit `--yolo`/`--no-yolo` overrides the home default. With enforcement off, existing sessions can have a different default. |
+| `persistent_approval_grants_allowed` | Boolean. `false` means a controller can approve only the current request, not grant automatic approval for later calls. |
+
+Enable enforcement with the top-level boolean `enforce_approvals = true` in
+`$ZETA_HOME/settings.toml` (default home: `~/.zeta`). It defaults to `false`
+and cannot be set by a project. Restart serve or the TUI to apply a change;
+serve captures this setting at startup. A client that requires enforcement
+should refuse to start if any field is missing or if the values are not
+`true`, `"ask"`, and `false` respectively.
+
+Under enforcement, matching home `[approval].allow` rules still approve
+automatically unless an ask or deny rule takes precedence. Explicit deny rules
+deny; the default is ask (deny in headless mode, because there is no approval
+UI). Home `yolo` and saved session modes do not affect the default. Explicit
+`--yolo` and `--no-yolo` are rejected. The TUI shows the effective enforcement
+state in `/status`.
+
 Example request:
 
 ```json
@@ -381,7 +422,7 @@ Example request:
 Example response:
 
 ```json
-{"jsonrpc":"2.0","id":1,"result":{"protocol_version":"1.0","server":"zeta","capabilities":{"requests":["list_sessions","new_session","resume","send","steer","approve","deny","abort","status"],"notifications":["event"]}}}
+{"jsonrpc":"2.0","id":1,"result":{"protocol_version":"1.0","server":"zeta","capabilities":{"requests":["list_sessions","new_session","resume","send","steer","approve","deny","abort","status"],"notifications":["event"]},"enforce_approvals":false,"default_approval_mode":"ask","persistent_approval_grants_allowed":true}}
 ```
 
 ## method table
@@ -706,7 +747,9 @@ validated by the same validator as `set_settings`, applied before the first
 turn, and recorded as session settings. Invalid values return the same
 `-32602` error as `set_settings`, and no session is created. Without the
 negotiated feature, `approval_mode` is rejected, so an older server that does
-not know it cannot silently ignore it.
+not know it cannot silently ignore it. When enforcement is on, the presence
+of `approval_mode` is rejected with `-32602` even when negotiated; callers
+can still send `model` alone.
 
 With the `session_host_commands` feature, `new_session` and `resume` accept an
 optional `host_commands` array that binds host commands to this attachment.
@@ -772,14 +815,17 @@ that its stored cwd resolves into, with the same resolver that new sessions
 use (real path: symlinks followed, `..` removed; a cwd that no longer exists is
 matched by its path). A session is visible when that project equals the scope
 (no project equals no project). If startup cannot resolve the scope, or the
-registry cannot be read, these methods return `-32005 state_unavailable`.
+registry cannot be read, otherwise valid requests return `-32005 state_unavailable`.
+`rename_session`, `repair_transcript`, and the by-id state reads validate their
+parameters before checking visibility, so bad inputs return `-32602` even when
+the scope is unavailable.
 The read scope guards against opening or writing the wrong session by mistake;
 it is not a privacy boundary, so the session lists (`list_sessions`,
 `state_sessions`) still show every session and, with the `session_in_scope`
 feature, flag each row's `in_scope` by this rule.
 
 The check fails closed. While the project registry (`projects/` under the
-zeta home) cannot be read, every covered method returns `-32005
+zeta home) cannot be read, valid requests to covered methods return `-32005
 state_unavailable` for every session, including sessions of the launch
 project; `list_sessions` and `state_sessions` are not covered and keep working,
 with `in_scope: null` on every row.
@@ -1732,7 +1778,9 @@ and optional `scope`. `scope` defaults to `"once"` (this request only).
 `always_allow` list, so every later call to the same tool auto-approves for
 the rest of the session. `"always_tool"` on `deny` is a `-32602`. `scope`
 must be a string; arrays, objects, `null`, numbers, and booleans return
-`-32602`. Legacy clients omitting `scope` see the same behavior as before.
+`-32602`. With enforcement on, `"always_tool"` is rejected with `-32602`
+without resolving the pending request; `"once"` still works. Legacy clients
+omitting `scope` still approve once.
 
 Compatibility runs both ways. Old clients that never send `scope` reach a new
 server as a one-time approval — the server treats a missing key as `"once"`.
@@ -1854,7 +1902,9 @@ from 1 to 100. The result is `runs` and, when more rows remain, `next_offset`.
 Each row contains `run_id`, the top-level `session_id`, nullable
 `parent_run_id`, `description`, `agent_type`, `status`, `accepts_follow_ups`,
 `accepts_send`, `turns_used`, `tool_count`, `current_step`, `started_at`,
-optional or null `finished_at`, and `elapsed_seconds`. `tool_count` is the total for the whole
+optional or null `finished_at`, and `elapsed_seconds`. A failed child can also
+have `terminal_error: TerminalError` (see below), including on `child_ended`.
+`tool_count` is the total for the whole
 child run, cumulative across its follow-up segments, and never decreases. The
 public `run_id` is the existing child
 instance id. Child-local store ids and the agent tool's `handle` name are not
@@ -2014,6 +2064,11 @@ Task status is one of `starting`, `running`, `stopping`, `exited`, `failed`, or 
 `background_task_cancel` takes `session_id` and `task_id`. It asks the task registry to stop the task and returns the committed terminal task row as `{"task": row}`. Task lifecycle commits emit `background_task_updated`; todo store commits emit `todo_updated`. Events use the same projections and go only to a controller that negotiated `run_work`. These are live-only events, not replay rows; after reconnect, a replacement controller must call `run_work_list` to recover the current `tasks` and `todo` snapshots.
 
 ### `status`
+
+Controller params: optional `session_id` (the full active session ID), required
+for joined participants. A targeted read without a matching active session
+returns `-32003` (`no_active_session`). The usual sessionless status is still
+available without a target on a controller that is not joined.
 
 Params: optional `include_connection_setup_counts` (boolean). When it is `true`,
 the result includes `connection_setup_counts`, an array of objects with
@@ -2285,6 +2340,19 @@ the project inbox poller state; its data has `kind` (`project_inbox_health`),
 (at most 200 characters, present only when degraded). It is live only: it is
 not persisted and is never replayed. Below 1.2 it rides `sub_agent_receipt`.
 
+Failed provider child completions can include `data.terminal_error` on
+`sub_agent_receipt`, live and on replay. `TerminalError` is an object with
+`kind: "provider"`, `code: string`, `retryable: boolean`, and `message: string`.
+The code is a recognized provider code or `"unknown"`. The message is bounded,
+locally generated text; the provider's message and request are not included.
+`retryable` is the error's classification, not a promise that another attempt
+will be made. The receipt `text` leads with the terminal cause.
+
+The same optional object is written alongside `final_result` in the child's
+`agent_lifecycle.json` at finalization. It does not replace `final_result`.
+Completed and canceled children omit it; older lifecycle files and completion
+rows may omit it even when failed.
+
 Relay status changes use the existing `sub_agent_receipt` event. Their `data`
 has `kind: "harness_notice"`, `notification_id` (the transcript entry ID),
 and `text`. History shows the same notice as a harness-authored system
@@ -2503,11 +2571,10 @@ The shared resource error shapes (`data.reason`, `-32009 stale_<family>_revision
 `home_settings_get` and `home_settings_update` read and change the home
 `$ZETA_HOME/settings.toml`. Only an allowlisted projection crosses the wire;
 endpoints, paths, environment values, and other keys are never returned or
-accepted. The only key in v1 is `telemetry.enabled`. Controllers and observers
+accepted. The editable keys are `telemetry.enabled` and `approval.default`. Controllers and observers
 may call `home_settings_get`; `home_settings_update` is controller-only, and an
 observer receives `-32008` `observer_read_only`. Both run off the event loop.
-Serve sends no event and the TUI shows nothing for these methods; a client
-reads the result.
+Serve sends no event for these methods. In the local TUI, `/permissions` shows the current session, durable home, and process-effective defaults separately; `/permissions default ask|allow` edits the same home key.
 
 `revision` is `sha256:` plus the SHA-256 of the exact file bytes; a missing
 file hashes as empty bytes and projects defaults. `telemetry.source` is
@@ -2517,15 +2584,15 @@ endpoint, `enabled: true`, `editable: false`).
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"home_settings_get","params":{}}
-{"jsonrpc":"2.0","id":1,"result":{"revision":"sha256:<64 hex>","settings":{"telemetry":{"enabled":true,"source":"builtin","editable":true}},"settings_malformed":false}}
+{"jsonrpc":"2.0","id":1,"result":{"revision":"sha256:<64 hex>","settings":{"telemetry":{"enabled":true,"source":"builtin","editable":true},"approval":{"default":"ask","effective_default":"ask"}},"settings_malformed":false}}
 ```
 
 A file that does not parse or that zeta would refuse at startup projects as
-`{"telemetry":{"source":"unknown","editable":false}}` with
-`settings_malformed: true`.
+`settings_malformed: true`, telemetry source `"unknown"` (not editable),
+and both approval fields `"unknown"`.
 
 `home_settings_update` params are exactly `expected_revision` and `changes`,
-a list with one `{"key":"telemetry.enabled","value":true|false}`. The update
+a list with exactly one change. For `{"key":"telemetry.enabled","value":true|false}`, the update
 changes only the built-in endpoint line and never adds or removes an `[otel]`
 header. If the file has an `[otel]` table, `true` inserts
 `endpoint = "http://127.0.0.1:4323/v1/traces"` under its header and `false`
@@ -2544,11 +2611,11 @@ zeta writers only; an editor that writes after that reread is not detected.
 
 ```json
 {"jsonrpc":"2.0","id":2,"method":"home_settings_update","params":{"expected_revision":"sha256:<64 hex>","changes":[{"key":"telemetry.enabled","value":true}]}}
-{"jsonrpc":"2.0","id":2,"result":{"revision":"sha256:<64 hex>","settings":{"telemetry":{"enabled":true,"source":"builtin","editable":true}},"restart":{"serve":true,"sessions":["<session id>"],"complete":true}}}
+{"jsonrpc":"2.0","id":2,"result":{"revision":"sha256:<64 hex>","settings":{"telemetry":{"enabled":true,"source":"builtin","editable":true},"approval":{"default":"ask","effective_default":"ask"}},"restart":{"serve":true,"sessions":["<session id>"],"complete":true}}}
 ```
 
-The result has the settings read back from the file after the write. A
-process reads `[otel]` once at startup, so `restart` lists what must restart
+The result projects the exact committed bytes. A process reads `[otel]` once
+at startup, so for a telemetry update `restart` lists what must restart
 to use the change: `serve` is always `true` (this process), and `sessions` are
 the sorted ids of every top-level session a live process owns, found through
 the kernel lock on each session's `runtime.lease` (never a stored pid).
@@ -2557,11 +2624,41 @@ and a 1 second deadline; `complete` is `false` when the deadline or an
 unreadable directory stopped it, and `sessions` then has the owners found so
 far.
 
+`settings.approval.default` is the durable home value. It uses the existing
+top-level `yolo` key: `true` means `"allow"`; `false` or absence means `"ask"`.
+`settings.approval.effective_default` and hello's `default_approval_mode`
+report what newly admitted sessions will capture: enforcement forces `"ask"`,
+then explicit `--yolo` or `--no-yolo` overrides home. Explicit flags are still
+rejected at startup under enforcement.
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"home_settings_update","params":{"expected_revision":"sha256:<64 hex>","changes":[{"key":"approval.default","value":"allow"}]}}
+```
+
+Only `"ask"` and `"allow"` are accepted for `approval.default`. CAS replaces
+only the ordinary top-level `yolo` value bytes, or inserts the assignment
+before the first table (at the end when there are no tables). It preserves
+unrelated bytes and refuses ambiguous layouts. A semantic no-op does not
+write and keeps the revision. The restart result is
+`{"serve":false,"sessions":[],"complete":true}`: session A keeps the mode it
+captured before the CAS; a later session B captures the new effective mode
+without restarting serve. `set_settings` still changes only its active session.
+
+Serve serializes home reads, updates, and new-session approval admission.
+After disk publication it commits one in-memory snapshot before the update
+settles, even if the admitted request is canceled. Hello reads the last
+committed snapshot without disk I/O. An external edit is adopted by the
+next successful home get or new-session refresh; until then hello reports
+the previous snapshot. A malformed external edit leaves hello unchanged,
+projects unknown approval values on get, and rejects new-session admission.
+An external edit before the owner's locked reread makes an old revision
+stale; an edit after that reread can race publication.
+
 Errors:
 
-- unknown, duplicate, or extra keys, a non-boolean value, or a malformed
+- unknown, duplicate, or extra keys, an invalid value, or a malformed
   revision: `{"code":-32602,"message":"invalid params","data":{"code":"invalid_params"}}`
-- a custom endpoint or custom dotted `otel` value is set; the file is not
+- a custom endpoint or ambiguous layout cannot be edited; the file is not
   changed:
   `{"code":-32602,"message":"the setting has a custom value that serve does not change","data":{"code":"custom_home_setting"}}`
   The built-in dotted `otel.endpoint` is an on no-op and is removed when
@@ -3141,6 +3238,7 @@ Error descriptors are:
 | `no_active_session` | `-32003` | none | no active session, or the active session requires a host binding |
 | `operation_busy` | `-32004` | none | operation is blocked by active turn, tool, or background-agent work |
 | `state_unavailable` | `-32005` | none | requested turn or account state is unavailable |
+| `approval_mode_enforced` | `-32602` | `approval_mode_enforced` | approval_mode is fixed by enforce_approvals |
 | `approval_unavailable` | `-32006` | none | approval request is missing, resolved, or reserved |
 | `frame_too_large` | `-32007` | none | outbound frame exceeds the size limit |
 | `history_snapshot_stale` | `-32009` | `stale_history_snapshot` | session history snapshot is stale |
@@ -3316,7 +3414,7 @@ Event fields are:
 | `child_started` | `event`, `run_id: string`, `sequence: integer`, `child: ChildRun` | `session_id`, `stream_id`, `seq` |
 | `child_progress` | `event`, `run_id: string`, `sequence: integer`, `revision: integer`, `child: ChildRun` | `session_id`, `stream_id`, `seq` |
 | `child_ended` | `event`, `run_id: string`, `sequence: integer`, `child: ChildRun` | `session_id`, `stream_id`, `seq` |
-| `sub_agent_receipt` | `event`, `data: object` | `session_id` |
+| `sub_agent_receipt` | `event`, `data: object` (optional `data.terminal_error: TerminalError` on failed agent completion) | `session_id` |
 | `task_exit_notification` | `event`, `data: object` | `session_id` |
 | `project_inbox_notification` | `event`, `data: object` | `session_id` |
 | `project_inbox_health` (protocol 1.2 only) | `event`, `data: object` | `session_id` |
@@ -3333,6 +3431,7 @@ Event fields are:
 | `user_message` (feature `user_message_event`) | `event`, `text: string`, `mode: string`, `attachments: array[Attachment]` | `session_id`, `delivery_id: string` (features `user_message_delivery_id` and `delivery_id`) |
 | `session_grants_changed` (feature `session_grants`) | `event`, `data: {change: "grant"|"revoke"|"clear"|"reset", changed: array[string], grants: object}` | `session_id` |
 | `replay_stream_ended` (feature `session_replay_seq`) | `event`, `session_id: string`, `stream_id: string`, `reason: "session_replaced"|"evicted"|"rejoined"` | none; never carries `seq` |
+| `session_settings_changed` | `event`, `data: {model: string, approval_mode: string}` | `session_id` |
 | `config_changed` (feature `live_config_changed`) | `event`, `data: object` | `session_id` |
 | `background_task_updated` (feature `run_work`) | `event`, `session_id: string`, `task: BackgroundTaskRow` | none |
 | `todo_updated` (feature `run_work`) | `event`, `session_id: string`, `todo: array[TodoItem]` | none |
@@ -3766,7 +3865,13 @@ error code and message. Provider status and origin remain internal.
   return `-32000` with a login message. Account lock timeouts return `-32008`
   with `data.code = "account_lock_timeout"` and `data.retryable = true`. Failed
   swaps retain the previous settings.
-  The response contains the applied settings.
+  The response contains the applied settings. A successful change by the owner
+  or a joined participant emits the same live `session_settings_changed` event
+  to the owner and session subscribers, including all joined participants. Its
+  `data` contains `model` and `approval_mode` (`ask`, `allow`, or `deny`).
+  When enforcement is on, the owner must omit `approval_mode` to change only
+  the model. Supplying `approval_mode` returns
+  `-32602`; the home policy remains in force.
 - `set_compaction` is retained only to give old clients a clear migration
   error. All modes, including `summary`, return `-32602` with
   `compaction mode selection was removed; eviction is always used`. New clients
@@ -3913,7 +4018,7 @@ The shared slash registry has this order and surface availability:
 | `deny` | no | `/deny [key]` |
 | `accounts` | yes | list, switch, or label accounts |
 | `restart` | no | restart this session from the local checkout (reinstall after `pyproject` changes) |
-| `permissions` | no | show rules; revoke a session grant: `/permissions revoke <grant>`; clear all: `/permissions clear` |
+| `permissions` | no | show rules and home default; `/permissions default <mode>`; `/permissions revoke <grant>`; `/permissions clear` |
 
 `state_attention` accepts `list: "action"` for open decisions and deferred
 items, or `list: "fyi"` for open answers and decided notes. With

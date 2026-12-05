@@ -17,6 +17,7 @@ from tests.test_server_approval_reservation import (
 )
 from tests.test_server_delivery_session_guard import PNG
 from tests.test_server_in_flight_replay import HOLD, GatedBackend
+from zeta.accounts.session import SessionAccountContext
 from zeta.protocol.types import (
     Message,
     MessageRole,
@@ -57,6 +58,199 @@ async def shared(home, *, transport="unix", backend=None, owner_extra=("approval
         for client in reversed(clients):
             await client.close()
         await server.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["unix", "websocket"])
+async def test_participant_changes_only_approval_mode_and_explicit_deny_wins(tmp_path, transport):
+    (tmp_path / "settings.toml").write_text('[approval]\ndeny = ["write"]\n')
+    destination = tmp_path / "denied.txt"
+    call = ToolCall("denied-write", "write", {"path": str(destination), "content": "no"})
+    backend = FakeBackend([ScriptedTurn(tool_calls=[call]), ScriptedTurn(content=[TextContent("done")])])
+    async with shared(tmp_path, transport=transport, backend=backend) as (_, owner, _, client, _, sid, connect):
+        target = {"session_id": sid}
+        initial = (await owner.request(3, "session_settings", target))["result"]
+        allow = {**target, "approval_mode": "allow"}
+        assert (await client.request(2, "set_settings", allow))["error"]["code"] == -32003
+        assert "result" in await client.request(3, JOIN, target)
+        other, _, _ = await connect(extra=FEATURES)
+        assert "result" in await other.request(2, JOIN, target)
+
+        changed = await client.request(4, "set_settings", allow)
+        expected = {"model": initial["model"], "approval_mode": "allow"}
+        assert changed.get("result") == expected, "joined participant must be able to set allow"
+        for receiver in (owner, client, other):
+            assert (await receiver.event("session_settings_changed", target))["data"] == expected
+
+        for extra in ({"model": initial["model"]}, {"plan_mode": True}):
+            assert (await client.request(5, "set_settings", {**allow, **extra}))["error"]["code"] == -32602
+        for invalid in (None, "", True, "invalid"):
+            from_owner = (await owner.request(4, "set_settings", {
+                **target, "model": initial["model"], "approval_mode": invalid,
+            }))["error"]
+            assert (await client.request(5, "set_settings", {**target, "approval_mode": invalid}))["error"] == from_owner
+        assert (await client.request(5, "set_settings", {**target, "approval_mode": "deny"}))["error"]["code"] == -32602
+        assert (await client.request(5, "set_settings", {**allow, "session_id": "another"}))["error"]["code"] == -32003
+
+        assert (await client.request(6, "send", {**target, "text": "try writing"}))["result"]["accepted"]
+        tool_end = await client.event("tool_end", {"tool_call.id": call.id})
+        assert tool_end["tool_result"]["is_error"] is True
+        assert "tool execution denied" in tool_end["tool_result"]["content"]
+        assert not destination.exists()
+        await client.event("agent_end")
+
+        ask = {"model": initial["model"], "approval_mode": "ask"}
+        assert (await client.request(7, "set_settings", {**target, "approval_mode": "ask"}))["result"] == ask
+        for receiver in (owner, client, other):
+            assert (await receiver.event("session_settings_changed", target))["data"] == ask
+        deny = {"model": initial["model"], "approval_mode": "deny"}
+        assert (await owner.request(5, "set_settings", {**target, **deny}))["result"] == deny
+        for receiver in (owner, client, other):
+            assert (await receiver.event("session_settings_changed", target))["data"] == deny
+
+        assert "result" in await client.request(8, "session_history_and_subscribe", target)
+        assert (await client.request(9, "set_settings", allow))["error"]["code"] == -32003
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["unix", "websocket"])
+@pytest.mark.parametrize("method", ["session_settings", "status"])
+async def test_participant_reads_only_its_joined_session(tmp_path, transport, method):
+    async with shared(tmp_path, transport=transport, owner_extra=()) as (server, owner, _, client, _, sid, connect):
+        target = {"session_id": sid}
+        other, _, _ = await connect(extra=FEATURES)
+        other_id = (await other.request(2, "new_session", {}))["result"]["session"]["session_id"]
+        assert "result" in await client.request(2, JOIN, target)
+
+        expected = (await owner.request(3, method, target))["result"]
+        reply = await client.request(3, method, target)
+        assert reply.get("result") == expected, "participant read must match the owner's"
+        for params, code in (({"session_id": other_id}, -32003), ({}, -32602)):
+            assert (await client.request(4, method, params))["error"]["code"] == code
+
+        server.connections.invalidate_replay_scope(ReplayScopeId.top(sid), "evicted")
+        assert (await client.request(5, method, target))["error"]["code"] == -32003
+        assert (await owner.request(4, method, target))["result"] == expected
+
+
+@pytest.mark.asyncio
+async def test_participant_status_refuses_in_flight_read_after_eviction(tmp_path, monkeypatch):
+    async with shared(tmp_path) as (server, _, _, client, _, sid, _):
+        target = {"session_id": sid}
+        assert "result" in await client.request(2, JOIN, target)
+        read_status = server.connections.read_status
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def held_read_status(*args):
+            entered.set()
+            await await_or_fail(release.wait(), what="release participant status read")
+            return await read_status(*args)
+
+        # test-contract: seam pause status after it captures the snapshot but before it returns it.
+        monkeypatch.setattr(server.connections, "read_status", held_read_status)
+        pending = asyncio.create_task(client.request(3, "status", target))
+        try:
+            await await_or_fail(entered.wait(), what="participant status captures its snapshot")
+            server.connections.invalidate_replay_scope(ReplayScopeId.top(sid), "evicted")
+        finally:
+            release.set()
+            reply = await await_or_fail(pending, what="participant status reply")
+        assert reply.get("error", {}).get("code") == -32003, "revoked status must not return a snapshot"
+
+
+@pytest.mark.asyncio
+async def test_shared_settings_refuses_commit_without_authority(tmp_path, monkeypatch):
+    switch_model = SessionAccountContext.switch_model
+    refused = Mock(return_value=False)
+
+    async def switch_with_refused_authority(context, loop, *, authorize_commit, **kwargs):
+        if authorize_commit is not None:
+            assert authorize_commit()
+            authorize_commit = refused
+        return await switch_model(context, loop, authorize_commit=authorize_commit, **kwargs)
+
+    # test-contract: seam inject a refused commit decision without changing serve admission
+    monkeypatch.setattr(SessionAccountContext, "switch_model", switch_with_refused_authority)
+    async with shared(tmp_path) as (server, owner, owner_peer, client, _, sid, _):
+        target = {"session_id": sid}
+        assert "result" in await client.request(2, JOIN, target)
+        runtime = server.controllers.session_of(owner_peer).runtime
+        initial = await asyncio.to_thread(runtime.manager.read_metadata, sid)
+        policy = runtime.policy.default
+
+        reply = await client.request(3, "set_settings", {**target, "approval_mode": "allow"})
+        assert reply["error"]["code"] == -32003
+        # test-contract: seam distinguish commit refusal from an admission error.
+        refused.assert_called_once_with()
+        persisted = await asyncio.to_thread(runtime.manager.read_metadata, sid)
+        assert persisted.to_storage_dict() == initial.to_storage_dict()
+        assert runtime.policy.default == policy
+        # The owner's next response drains any change event already sent to it.
+        assert "result" in await owner.request(3, "session_settings", target)
+        for receiver in (owner, client):
+            assert not any(
+                frame.get("params", {}).get("event") == "session_settings_changed"
+                for frame in receiver.wire_received
+            )
+
+        # A rejected write must not poison the shared transaction for the owner.
+        expected = {"model": initial.model, "approval_mode": "allow"}
+        assert (await owner.request(4, "set_settings", {**target, **expected}))["result"] == expected
+        assert (await client.event("session_settings_changed", target))["data"] == expected
+
+
+@pytest.mark.asyncio
+async def test_participant_settings_ended_mid_request_do_not_commit(tmp_path, monkeypatch):
+    switch_model = SessionAccountContext.switch_model
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def held_switch(context, loop, *args, **kwargs):
+        entered.set()
+        await await_or_fail(release.wait(), what="test releases the held settings request")
+        return await switch_model(context, loop, *args, **kwargs)
+
+    # test-contract: seam hold an admitted settings request so its interaction can end before commit.
+    monkeypatch.setattr(SessionAccountContext, "switch_model", held_switch)
+    async with shared(tmp_path) as (server, owner, owner_peer, client, _, sid, _):
+        target = {"session_id": sid}
+        assert "result" in await client.request(2, JOIN, target)
+        runtime = server.controllers.session_of(owner_peer).runtime
+        initial = await asyncio.to_thread(runtime.manager.read_metadata, sid)
+        policy = runtime.policy.default
+        assert initial.approval_mode != "allow"
+
+        pending = asyncio.create_task(client.request(3, "set_settings", {**target, "approval_mode": "allow"}))
+        await await_or_fail(entered.wait(), what="participant settings request enters the transaction")
+        server.connections.invalidate_replay_scope(ReplayScopeId.top(sid), "evicted")
+        release.set()
+        reply = await await_or_fail(pending, what="participant settings reply")
+
+        persisted = await asyncio.to_thread(runtime.manager.read_metadata, sid)
+        assert persisted.to_storage_dict() == initial.to_storage_dict()
+        assert runtime.policy.default == policy
+        assert "error" in reply, reply
+        # The owner's next response drains any change event already sent to it.
+        assert "result" in await owner.request(3, "session_settings", target)
+        assert not any(
+            frame.get("params", {}).get("event") == "session_settings_changed"
+            for frame in owner.wire_received
+        )
+
+
+@pytest.mark.asyncio
+async def test_participant_cannot_set_allow_under_enforcement(tmp_path):
+    (tmp_path / "settings.toml").write_text("enforce_approvals = true\n")
+    async with shared(tmp_path) as (_, owner, _, client, _, sid, _):
+        target = {"session_id": sid}
+        initial = (await owner.request(3, "session_settings", target))["result"]
+        assert "result" in await client.request(2, JOIN, target)
+        reply = await client.request(3, "set_settings", {**target, "approval_mode": "allow"})
+        assert reply.get("error", {}).get("data", {}).get("code") == "approval_mode_enforced"
+        assert reply["error"]["code"] == -32602
+        assert (await client.request(4, "set_settings", {**target, "approval_mode": "ask"}))["result"] == {
+            "model": initial["model"], "approval_mode": "ask",
+        }
+        assert (await owner.request(4, "session_settings", target))["result"] == initial
 
 
 @pytest.mark.asyncio
@@ -116,7 +310,7 @@ async def test_exact_join_and_read_only_negotiation(tmp_path, transport):
             assert (await client.request(6, method, params))["error"] == busy
         settings = {"session_id": sid, "model": "offline", "approval_mode": "deny"}
         refused = await client.request(7, "set_settings", settings)
-        assert refused["error"]["code"] == -32003, "a participant cannot configure its resident session"
+        assert refused["error"]["code"] == -32602, "a participant cannot configure the resident model"
         branch = await client.request(10, "switch_branch", {"session_id": sid, "head_id": "bogus"})
         assert branch.get("error", {}).get("code") == -32003, branch
         replacement = (await client.request(8, "session_history_and_subscribe", {"session_id": sid}))["result"]
@@ -388,9 +582,12 @@ async def test_join_failure_only_completes_its_own_generation(tmp_path, monkeypa
         try:
             await await_or_fail(entered.wait(), what="join A installs pending replay before history I/O")
             if replacement:
-                newer = (await client.request(3, JOIN, {"session_id": sid}))["result"]
-                controllers.complete_interaction_generation(peer, old_generation)
-                stream = newer["replay"]["stream_id"]
+                with controllers.interaction_use(peer) as old_use:
+                    assert old_use.interaction_is_current()
+                    newer = (await client.request(3, JOIN, {"session_id": sid}))["result"]
+                    controllers.complete_interaction_generation(peer, old_generation)
+                    assert not old_use.interaction_is_current()
+                    stream = newer["replay"]["stream_id"]
             else:
                 await owner_peer.close()
                 # test-contract: seam a pending replay still keeps the control attached.
@@ -403,6 +600,7 @@ async def test_join_failure_only_completes_its_own_generation(tmp_path, monkeypa
             if replacement:
                 assert connections.replay.stream_id(peer) == stream
                 with controllers.interaction_use(peer) as use:
+                    assert use.interaction_is_current()
                     assert use.runtime.session_id == sid
             else:
                 assert connections.replay.scope_for(peer) is None

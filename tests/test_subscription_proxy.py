@@ -745,14 +745,14 @@ async def test_stop_rejects_refresh_prepared_by_an_admitted_request(fake_home, m
     (500, b'{"type":"error","error":{"type":"api_error","message":[]}}', 502, None),
     (500, b'{"error":{"type":"api_error","message":"message-canary"}}', 502, None),
     (500, b'<html>body-canary</html>', 502, None),
-    (500, b'\xffbody-canary', 500, None),
+    (500, b'\xffbody-canary', 502, None),
     (500, b'[' * 1200 + b']' * 1200, 500, None),
     (200, b'data: {"type":"error","error":{"type":"invalid_request_error","status_code":400,"message":"message-canary"}}\n\n',
      502, "invalid_request_error"),
     (200, b'data: {"bad":' + b'[' * 1200 + b']' * 1200 + b'}\n\n', 502, None),
     (200, b'not an SSE event', 502, None),
 ], ids=["http-500", "auth", "hold", "unknown-type", "wrong-message-type", "missing-envelope-type", "html",
-        "invalid-encoding-500", "nested-http-500", "sse-error", "nested-sse", "invalid-sse"])
+        "invalid-encoding-502", "nested-http-500", "sse-error", "nested-sse", "invalid-sse"])
 async def test_claude_failure_diagnostics(fake_home, monkeypatch, capsys,
                                          upstream_status, content, proxy_status, error_type):
     named_account_credentials(fake_home, "anthropic", "one").save(OAuthTokens("access-canary", "refresh-canary", 4_000_000_000))

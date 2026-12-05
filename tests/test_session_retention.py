@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import errno
 import hashlib
 import inspect
 import json
@@ -275,6 +276,54 @@ def test_retention_history_trims_oldest_row(tmp_path):
     assert len(rows) == 128
     assert rows[0]["timestamp"] == "1"
     assert rows[-1]["timestamp"] == "128"
+
+
+@pytest.mark.parametrize("owner", ["transaction", "pin"])
+@pytest.mark.parametrize("failure", [OSError, BaseException])
+def test_retention_scan_closes_fd_when_scandir_fails(tmp_path, monkeypatch, owner, failure):
+    from zeta.session_retention import pin, transaction
+
+    module = transaction if owner == "transaction" else pin
+    real_open = os.open
+    scan_fds = []
+
+    with _directory(tmp_path / "session") as directory_fd:
+        def open_scan_fd(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if path == "." and kwargs.get("dir_fd") == directory_fd:
+                scan_fds.append(fd)
+            return fd
+
+        def fail_scandir(fd):
+            assert scan_fds == [fd]
+            raise failure("injected scandir failure")
+
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(module.os, "open", open_scan_fd)
+                patch.setattr(module.os, "scandir", fail_scandir)
+                if owner == "transaction":
+                    error = transaction.TransactionError if failure is OSError else failure
+                    with pytest.raises(error, match="unsafe retention directory|injected scandir failure"):
+                        transaction._ChargedScan(directory_fd, lambda _size: None)
+                elif failure is OSError:
+                    assert is_retention_pinned(directory_fd)
+                else:
+                    with pytest.raises(failure, match="injected scandir failure"):
+                        is_retention_pinned(directory_fd)
+
+            (scan_fd,) = scan_fds
+            with pytest.raises(OSError) as exc:
+                os.fstat(scan_fd)
+            assert exc.value.errno == errno.EBADF
+        finally:
+            # Close any descriptor leaked by the unfixed constructor.
+            for fd in scan_fds:
+                try:
+                    os.close(fd)
+                except OSError as exc:
+                    if exc.errno != errno.EBADF:
+                        raise
 
 
 def test_pin_round_trip_and_idempotent_unpin(tmp_path):

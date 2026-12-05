@@ -549,6 +549,44 @@ async def test_tool_call_and_result_force_tail_extension(context_root: Path) -> 
 
 
 @pytest.mark.asyncio
+async def test_retained_tail_keeps_call_before_interleaved_delivery(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    call = ToolCall("call-a", "read", {"path": "a"})
+    try:
+        store.append_message(text(MessageRole.USER, "old " * 100))
+        store.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+        store.append_client_delivery(
+            "delivery-1", "send", "delivered",
+            {"accepted": True, "session_id": store.session_id},
+            message=text(MessageRole.USER, "interleaved"),
+        )
+        store.append_message(
+            Message(MessageRole.TOOL_RESULT, tool_result=ToolResult(call.id, "result"))
+        )
+        store.append_message(text(MessageRole.USER, "tail"))
+        backend = FakeBackend([ScriptedTurn([TextContent("summary")])])
+        context = await ContextAssembler(
+            store, token_budget=2000, retained_tail=3, token_counter=count, backend=backend
+        ).assemble_context(force=True)
+
+        assert context.compacted
+        preceding_calls: set[str] = set()
+        results: set[str] = set()
+        for message in context.messages:
+            if message.tool_result is not None:
+                call_id = message.tool_result.tool_call_id
+                assert call_id in preceding_calls, f"orphan tool result: {call_id}"
+                results.add(call_id)
+            preceding_calls.update(
+                block.tool_call.id for block in message.content
+                if isinstance(block, ToolUseContent)
+            )
+        assert call.id in results
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
 async def test_parallel_mixed_tool_results_keep_flags_and_pairing_when_truncated(
     tmp_path: Path,
 ) -> None:

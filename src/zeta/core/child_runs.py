@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from ..accounts.status import project_account_status
+from ..protocol.terminal_error import read_terminal_error
 from ..protocol.types import StructuredContentValue, ToolCall
 from .agent_progress import live_agent_lifecycle
 from .agent_state import (
@@ -26,7 +27,7 @@ from .child_lifecycle import select_legacy_child_lifecycle
 from .session_execution import execution_owner_state
 from .session_files import child_directory, read_session_file
 from .store import ConversationStore
-from .store._child_runs import parse_child_run_id, run_row_identity
+from .store._child_runs import child_run_segments, parse_child_run_id, run_row_identity
 
 TERMINAL_AGENT_STATES = frozenset({"completed", "failed", "canceled"})
 NONTERMINAL_AGENT_STATES = frozenset({"running", "idle", "finishing", "suspended"})
@@ -100,24 +101,18 @@ def _sanitize_status_reason(value: object) -> str:
     return _bounded_text(sanitized or _STATUS_REASON_FALLBACK, _STATUS_REASON_MAX_BYTES)
 
 
-def _canonical_child_path(session_dir: Path, value: object) -> Path | None:
-    if type(value) is not str or not value:
-        return None
-    try:
-        session_root = session_dir.absolute()
-        child_path = Path(value).absolute()
-        relative = child_path.relative_to(session_root)
-    except (OSError, RuntimeError, ValueError):
-        return None
-    parts = relative.parts
-    if (
-        len(parts) < 2
-        or len(parts) % 2
-        or any(parts[index] != "agents" for index in range(0, len(parts), 2))
-        or any(not parts[index].isdigit() for index in range(1, len(parts), 2))
-    ):
-        return None
-    return child_path
+def child_run_path(session_dir: Path, run_id: str) -> Path:
+    """Locate a durable descendant ID within the currently opened session directory."""
+    session_dir = session_dir.absolute()
+    root = session_dir
+    while root.parent.name == "agents":
+        root = root.parent.parent
+    path = root
+    for segment in child_run_segments(root.name, run_id):
+        path = path / "agents" / str(segment)
+    if path == session_dir or not path.is_relative_to(session_dir):
+        raise ValueError("run id is not a descendant of this session")
+    return path
 
 
 def active_agent_receipts(store: object) -> dict[str, Path]:
@@ -127,15 +122,16 @@ def active_agent_receipts(store: object) -> dict[str, Path]:
         raise TypeError("agent status is unavailable outside an agent session")
     receipts: dict[str, Path] = {}
 
-    def add_receipt(handle: object, child_path: object) -> None:
-        if type(handle) is not str or not handle:
+    def add_receipt(handle: object) -> None:
+        if type(handle) is not str or handle in receipts:
             return
-        canonical_path = _canonical_child_path(session_dir, child_path)
-        if canonical_path is not None:
-            receipts.setdefault(handle, canonical_path)
+        try:
+            receipts[handle] = child_run_path(session_dir, handle)
+        except ValueError:
+            pass
 
-    for handle, child_path in receipt_data():
-        add_receipt(handle, child_path)
+    for handle, _ in receipt_data():
+        add_receipt(handle)
 
     agent_children = getattr(store, "agent_children", None)
     if callable(agent_children):
@@ -151,10 +147,7 @@ def active_agent_receipts(store: object) -> dict[str, Path]:
                 continue
             if tool_call.name.casefold() != "agent":
                 continue
-            add_receipt(
-                marker.get("child_instance_id"),
-                marker.get("child_session_path"),
-            )
+            add_receipt(marker.get("child_instance_id"))
     return receipts
 
 
@@ -312,6 +305,8 @@ def project_agent_status(
         account_status := project_account_status(lifecycle.get("account_status"))
     ) is not None:
         item["account_status"] = dict(account_status)
+    if state == "failed" and (error := read_terminal_error(lifecycle.get("terminal_error"))) is not None:
+        item["terminal_error"] = dict(error)
     if state == "idle":
         idle_since = lifecycle.get("idle_since")
         if type(idle_since) is str:
@@ -440,6 +435,7 @@ def project_child_run_row(
         "tool_count": item["tool_calls"],
         "current_step": _bounded_text(item["current_step"], 3_998),
         **_provider_retry_fields(item),
+        **({"terminal_error": item["terminal_error"]} if "terminal_error" in item else {}),
         "started_at": _bounded_text(item["started_at"], 3_998),
         "finished_at": (
             _bounded_text(item["finished_at"], 3_998)

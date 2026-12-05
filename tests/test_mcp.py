@@ -4331,6 +4331,23 @@ async def test_late_failure_from_removed_client_is_ignored(
     await mount.close()
 
 
+async def test_registry_rejects_duplicate_namespaced_mcp_tool(tmp_path: Path) -> None:
+    registry = ToolRegistry(
+        tmp_path, register_builtin=False, skill_catalog=SkillCatalog.empty()
+    )
+    try:
+        registry.register("srv__echo", lambda args: "original", description="original")
+        registry.register("other__echo", lambda args: "other", description="other")
+
+        with pytest.raises(ValueError, match="tool 'srv__echo' is already registered"):
+            registry.register("srv__echo", lambda args: "duplicate")
+
+        assert registry.definitions_by_name["srv__echo"].description == "original"
+        assert registry.definitions_by_name["other__echo"].description == "other"
+    finally:
+        await registry.close()
+
+
 def test_activation_rejects_foreign_definition_with_same_name(tmp_path: Path) -> None:
     registry = ToolRegistry(
         tmp_path, register_builtin=False, skill_catalog=SkillCatalog.empty()
@@ -4359,9 +4376,10 @@ def test_activation_rejects_foreign_definition_with_same_name(tmp_path: Path) ->
     assert registry.is_mcp_owned("srv__real", owner, 2) is False
     assert registry.is_mcp_owned("srv__real", object(), 1) is False
 
-    # A host replacement becomes the only owner of the current definition.
-    registry.register("srv__real", lambda args: "host")
-    assert registry.is_mcp_owned("srv__real", owner, 1) is False
+    # A host registration cannot replace the live MCP definition.
+    with pytest.raises(ValueError, match="tool 'srv__real' is already registered"):
+        registry.register("srv__real", lambda args: "host")
+    assert registry.is_mcp_owned("srv__real", owner, 1) is True
     registry.unregister("srv__real")
     assert (
         registry.register_mcp("srv__real", handler, owner=owner, generation=2) is True

@@ -197,7 +197,7 @@ async def test_code_tool_identity(tmp_path, enabled, name, builtin):
         if builtin:
             # The builtin cannot run even this script without its nested executor.
             assert result.content == '"builtin result"'
-            assert asks == []
+            assert asks == ["subject"]
         else:
             assert result.content == "custom result"
             assert sorted(asks) == ["peer", "subject"]

@@ -18,6 +18,7 @@ from typing import Any
 
 from .._unix_permissions import prepare_socket_directory
 from ..accounts.home import keep_request_admission
+from ..config import home_settings
 from ..config.settings import load_settings
 from ..core.session import SessionError
 from ..locking import socket_lock
@@ -50,6 +51,7 @@ from .handlers.projects import ProjectRequests
 from .handlers.registry import dispatch as _dispatch_request
 from .handlers.registry import state_read_available
 from .handlers.request_errors import request_error_frame
+from .handlers.resources._home_approval import HomeApproval
 from .handlers.resources._mcp_auth import MCPAuth, MCPAuthConnection
 from .parking import ParkedPairs
 from .protocol import (
@@ -281,6 +283,8 @@ class ZetaServer:
             max_turns=max_turns,
             backend_factory=backend_factory,
         )
+        self._enforce_approvals = runtime.enforce_approvals
+        self._home_approval = HomeApproval(runtime.cli_yolo, runtime.enforce_approvals)
         self._mcp_auth = MCPAuth()
         self._max_role = max_role
         self._foreground_event_publisher = foreground_event_publisher
@@ -520,6 +524,13 @@ class ZetaServer:
             return f"127.0.0.1:{self.port}"
         return str(self.socket_path)
 
+    async def commit_home_settings(self, call: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+        assert self.connections is not None
+        return await self._home_approval.commit(self.connections, call)
+
+    async def refresh_home_settings(self) -> dict[str, Any]:
+        return await self.commit_home_settings(lambda: home_settings.get(self.home))
+
     async def start(self) -> None:
         if self.port is None and self._prebound_socket is None:
             # Account migration can chmod ZETA_HOME; prove privacy before that side effect.
@@ -546,6 +557,8 @@ class ZetaServer:
         self.connections = ConnectionRegistry(
             asyncio.get_running_loop(), self._publish_child_event
         )
+        if (await self.refresh_home_settings())["settings_malformed"]:
+            raise SessionError("settings.toml is malformed")
         if self.port is None:
             if self._prebound_socket is not None:
                 self._server = await asyncio.start_unix_server(
@@ -1457,6 +1470,12 @@ class _Client:
             hello.protocol_version,
             capabilities,
             unavailable.warning if unavailable is not None else None,
+        )
+        snapshot = self.server._home_approval.snapshot
+        result.update(
+            enforce_approvals=self.server._enforce_approvals,
+            default_approval_mode=snapshot.effective_default,
+            persistent_approval_grants_allowed=not self.server._enforce_approvals,
         )
         if self.server._account_warnings:
             notices = result.setdefault("notices", [])

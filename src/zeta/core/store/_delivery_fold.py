@@ -32,12 +32,14 @@ class DeliveryFold:
     """Resident notification/prompt/receipt relations for one active branch."""
 
     __slots__ = (
+        "_inbox_delivery",
         "_validated_message",
         "active_notifications",
         "active_prompts",
         "agent_call_ids",
         "agent_receipts",
         "child_questions",
+        "completed_inbox_message_ids",
         "completions_by_child",
         "delivery_message",
         "last_message",
@@ -75,6 +77,8 @@ class DeliveryFold:
         self.delivery_message: Message | None = None
         self.last_message: Message | None = None
         self.last_turn_end: ConversationEntry | None = None
+        self.completed_inbox_message_ids: frozenset[str] = frozenset()
+        self._inbox_delivery: ConversationEntry | None = None
         self.last_terminal_transition: ConversationEntry | None = None
         self._validated_message: Message | None = None
 
@@ -124,6 +128,8 @@ class DeliveryFold:
         new.delivery_message = self.delivery_message
         new.last_message = self.last_message
         new.last_turn_end = self.last_turn_end
+        new.completed_inbox_message_ids = self.completed_inbox_message_ids
+        new._inbox_delivery = self._inbox_delivery
         new.last_terminal_transition = self.last_terminal_transition
         new._validated_message = None
         return new
@@ -143,7 +149,9 @@ class DeliveryFold:
             approvals.record(entry)
         entry_type = entry.type
         if entry_type == "turn_end":
-            self.last_turn_end = entry
+            self._apply_turn_end(entry)
+        elif entry_type == "warning" and entry.data.get("kind") == "turn_inbox_delivery":
+            self._inbox_delivery = entry
         elif entry_type == "message":
             self._apply_message(entry)
         elif entry_type in {"approval_request", "approval_resolution"}:
@@ -205,6 +213,20 @@ class DeliveryFold:
             self.apply(entry, approvals)
         finally:
             self._validated_message = None
+
+    def _apply_turn_end(self, entry: ConversationEntry) -> None:
+        self.last_turn_end = entry
+        delivery, self._inbox_delivery = self._inbox_delivery, None
+        # A torn append can retain the delivery row, but not commit it.
+        if (
+            delivery is not None and entry.parent_id == delivery.id
+            and entry.data["reason"] == "completed"
+            and entry.data["turn_id"] == delivery.data.get("turn_id")
+            and isinstance(ids := delivery.data.get("message_ids"), list)
+        ):
+            self.completed_inbox_message_ids |= frozenset(
+                message_id for message_id in ids if isinstance(message_id, str)
+            )
 
     def _apply_message(self, entry: ConversationEntry) -> None:
         message = self._validated_message or Message.from_dict(entry.data["message"])

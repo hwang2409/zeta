@@ -46,6 +46,7 @@ from zeta.oauth import OAuthTokens
 from zeta.protocol.types import MessageOrigin, MessageRole, StreamEventType, TextContent
 from zeta.providers.codex import CodexBackend
 from zeta.providers.completion import CompletionRetryBudget
+from zeta.runtime._async_close import CloseFailureReporter, CloseOutcome
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 from zeta.storage_format import advance
@@ -865,6 +866,59 @@ async def test_unknown_recovery_holds_lock_through_apply(
     await context.ensure_account_state(_switch_loop(object()))
     assert await asyncio.to_thread(writer_finished.wait, 1)
     opened.store.close()
+
+
+@pytest.mark.asyncio
+async def test_unknown_recovery_closes_retired_backend_before_return(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class OwnedFakeBackend(FakeBackend):
+        provider = "ollama"
+        model = "qwen3:4b"
+        connection_setup_count = 0
+        retired = False
+
+        def retire(self) -> None:
+            self.retired = True
+
+        async def aclose(
+            self, *, report_failure: CloseFailureReporter | None = None
+        ) -> CloseOutcome:
+            return CloseOutcome(())
+
+    home = tmp_path / "home"
+    await asyncio.to_thread(advance, home, expected_epoch=0)
+    manager = SessionManager(home)
+    opened = await asyncio.to_thread(
+        manager.create, provider="ollama", model="qwen3:4b", cwd=tmp_path
+    )
+    try:
+        context = SessionAccountContext(home, AccountStore(home), manager, opened.metadata)
+        first, second = OwnedFakeBackend([]), OwnedFakeBackend([])
+        loop = AgentLoop(first, opened.store, skill_catalog=SkillCatalog.empty())
+        close_backend = loop.close_backend
+        completed_closes: list[tuple[object, str]] = []
+
+        async def record_close(backend: OwnedFakeBackend, *, stage: str) -> None:
+            await close_backend(backend, stage=stage)
+            completed_closes.append((backend, stage))
+
+        try:
+            monkeypatch.setattr(loop, "close_backend", record_close)
+            assert loop._backend_owners == [first]
+            context._mark_unknown(lambda _metadata: second)
+
+            await context.ensure_account_state(loop)
+
+            assert not context.account_state_unknown
+            assert loop.backend is second
+            assert first.retired
+            assert completed_closes == [(first, "replacement")]
+            assert loop._backend_owners == [second]
+        finally:
+            await loop.close()
+    finally:
+        opened.store.close()
 
 
 @pytest.mark.asyncio

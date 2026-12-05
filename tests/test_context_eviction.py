@@ -21,6 +21,7 @@ from zeta.context_eviction import (
     eviction_view,
     recall_history,
 )
+from zeta.context_eviction.tool_exchange_fold import fold_consumed_tool_exchanges
 from zeta.core.context import CompactionPolicy, ContextAssembler
 from zeta.core.context_parts.tool_results import truncate_tool_results
 from zeta.core.store import ConversationEntry, ConversationStore
@@ -189,6 +190,63 @@ async def test_reopened_legacy_marker_matches_delivered_user_source(tmp_path: Pa
         reopened.close()
 
 
+@pytest.mark.asyncio
+async def test_reopened_eviction_repairs_marker_seq_pin(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    try:
+        before = store.append_message(text(MessageRole.ASSISTANT, "before"))
+        request = text(MessageRole.USER, "request")
+        original = store.append_message(request)
+        after = store.append_message(text(MessageRole.ASSISTANT, "after"))
+        view = [{"seq": row.seq, "message": row.data["message"]} for row in (before, after)]
+        pin = Message(request.role, request.content, metadata={**request.metadata, "source_seq": original.seq})
+        first = store.append_compaction_marker(
+            "summary", before.seq, after.seq, kind="evict", view=view, pinned_message=pin,
+        )
+        later = store.append_message(text(MessageRole.ASSISTANT, "later"))
+        wrong_pin = Message(request.role, request.content, metadata={**request.metadata, "source_seq": first.seq})
+        store.append_compaction_marker(
+            "summary", before.seq, later.seq, kind="evict", replaces=[first.id],
+            pinned_message=wrong_pin,
+            view=[*view, {"seq": later.seq, "message": later.data["message"]}],
+        )
+    finally:
+        store.close()
+
+    reopened = ConversationStore(tmp_path, session_id=store.session_id, _must_exist=True)
+    try:
+        context = await ContextAssembler(reopened, token_budget=100_000).assemble_context()
+        assert [message.content[0].text for message in context.messages] == [
+            "before", "request", "after", "later",
+        ]
+    finally:
+        reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_repeated_eviction_keeps_original_pin_seq(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    try:
+        store.append_message(text(MessageRole.USER, "old request"))
+        for message in tool_pair("read", "old-read", "old output\n" * 3000):
+            store.append_message(message)
+        original = store.append_message(text(MessageRole.USER, "latest request"))
+        assembler = ContextAssembler(store, token_budget=1000, retained_tail=8)
+        for cycle in range(2):
+            for message in tool_pair("read", f"read-{cycle}", "output\n" * 3000):
+                store.append_message(message)
+            store.append_message(text(MessageRole.ASSISTANT, "done"))
+            context = await assembler.assemble_context(force=True, bypass_eviction_hysteresis=True)
+            assert context.compacted
+        markers = [entry for entry in branch_entries(store) if entry.type == "compaction"]
+        assert len(markers) == 2
+        assert all(marker.data["kind"] == "evict" for marker in markers)
+        assert markers[0].data["pinned_message"]["metadata"]["source_seq"] == original.seq
+        assert markers[1].data["pinned_message"]["metadata"]["source_seq"] == original.seq
+    finally:
+        store.close()
+
+
 def test_view_seq_is_authoritative_over_metadata_source_seq() -> None:
     message = Message(
         MessageRole.ASSISTANT,
@@ -227,6 +285,58 @@ def tool_pair(
         tool_result=ToolResult(call_id, output, is_error=error),
     )
     return call, result
+
+
+@pytest.mark.parametrize("second_range_tokens", [40, 5])
+def test_fold_consumed_tool_exchanges_keeps_best_candidate(
+    second_range_tokens: int,
+) -> None:
+    records = list(enumerate([
+        message
+        for i in range(3)
+        for message in tool_pair("read", f"read-{i}", "consumed output")
+    ], start=1))
+    range_costs: list[int] = []
+
+    def count(message: Message) -> int:
+        if message.metadata.get("eviction_range"):
+            end = message.metadata["range_seq_end"]
+            cost = second_range_tokens if end == 4 else 70
+            range_costs.append(cost)
+            return cost
+        if message.metadata.get("context_evicted"):
+            return 5 if message.metadata["source_seq"] <= 2 else 20
+        if message.tool_result is not None:
+            call_id = message.tool_result.tool_call_id
+        else:
+            block = message.content[0]
+            assert isinstance(block, ToolUseContent)
+            call_id = block.tool_call.id
+        return {"read-0": 25, "read-1": 5, "read-2": 20}[call_id]
+
+    first, first_seqs = fold_consumed_tool_exchanges(
+        records, allows=lambda _: True, token_counter=count, target_tokens=60,
+    )
+    assert first_seqs == {1, 2}
+    assert first[2:] == records[2:]
+    assert range_costs == []
+
+    folded, converted_source_seqs = fold_consumed_tool_exchanges(
+        records, allows=lambda _: True, token_counter=count, target_tokens=50,
+    )
+    tokens_after = sum(count(message) for _, message in folded)
+    if second_range_tokens == 40:
+        # Total candidates: 100 original, then 60, 80, 70.
+        assert tokens_after == 60
+        assert folded == first
+        assert converted_source_seqs == first_seqs
+        assert set(range_costs) == {40, 70}
+    else:
+        assert tokens_after == 45
+        assert folded[1:] == records[4:]
+        assert folded[0][1].metadata["range_seq_end"] == 4
+        assert converted_source_seqs == {1, 2, 3, 4}
+        assert set(range_costs) == {5}
 
 
 def persisted_tool_result(
@@ -2121,6 +2231,7 @@ async def test_branch_change_during_reuse_or_fallback_plan_replans(
         store,
         token_budget=700,
         retained_tail=1,
+        system_prompt="base host rule",
         compaction_policy=policy,
     )
     if outcome == "reuse":
@@ -2150,15 +2261,22 @@ async def test_branch_change_during_reuse_or_fallback_plan_replans(
         store.append_message(with_message_origin(text(MessageRole.USER, "durable while planning"), MessageOrigin.USER))
         branch_changed.set()
 
+    sentinel = "request-local host rule"
     changer = threading.Thread(target=change_branch)
     changer.start()
-    with patch.object(assembler, planner_name, side_effect=paused_plan):
-        context = await assembler.assemble_context(force=True)
-    changer.join(timeout=2)
-
+    try:
+        with patch.object(assembler, planner_name, side_effect=paused_plan):
+            context = await assembler.assemble_context(force=True, system_append=sentinel)
+        assert calls >= 2
+        assert "durable while planning" in rendered_text(context.messages)
+        system_messages = [m for m in context.messages if m.role is MessageRole.SYSTEM]
+        assert rendered_text(system_messages).count(sentinel) == 1
+    finally:
+        planning_started.set()
+        branch_changed.set()
+        changer.join(timeout=2)
+        store.close()
     assert not changer.is_alive()
-    assert calls >= 2
-    assert "durable while planning" in rendered_text(context.messages)
 
 
 @pytest.mark.asyncio

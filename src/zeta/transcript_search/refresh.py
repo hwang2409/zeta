@@ -39,15 +39,14 @@ _REFRESH_STATES: weakref.WeakKeyDictionary[
 
 
 def transcript_index_refresh_failure(
-    projects_root: Path, project_id: str, session_id: str
+    registry: ProjectRegistry, project_id: str, session_id: str
 ) -> str | None:
     """Return this loop's refresh failure for one indexed session."""
     try:
         states = _REFRESH_STATES.get(asyncio.get_running_loop(), {})
     except RuntimeError:
         return None
-    key = (Path(projects_root), project_id)
-    state = states.get(key)
+    state = states.get((registry.writer_root, project_id))
     if state is None or session_id not in state.pending:
         return None
     return state.failure
@@ -63,8 +62,7 @@ async def refresh_transcript_index(
     """Coalesce project refreshes and perform every filesystem operation off-loop."""
 
     loop = asyncio.get_running_loop()
-    projects_root = registry.root
-    key = (Path(projects_root).resolve(), project_id)
+    key = (registry.writer_root, project_id)
     states = _REFRESH_STATES.setdefault(loop, {})
     state = states.setdefault(key, _RefreshState())
     state.registry = registry

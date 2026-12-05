@@ -33,8 +33,10 @@ from ...accounts.login import (
 from ...accounts.store import rename_account_command
 from ...config.settings import load_settings
 from ...core.approval import ApprovalDecision
+from ...core.commands.permissions import PermissionsInput, PermissionsResult
 from ...core.commands.plan_commands import run_implement_command, run_plan_command
 from ...core.commands.slash_registry import SlashLock, waiting_message
+from ...core.permission_grants import permission_snapshot
 from ...core.project_context import project_command_view
 from ...core.session import (
     SessionError,
@@ -68,7 +70,7 @@ from ..models import known_models, match_models, validate_model_name
 from ..render import render_event
 from .accounts_picker import AccountsPicker
 from .model_picker import ModelPicker
-from .permissions import format_permissions, revoke_permissions
+from .permissions import publish_permissions
 
 
 def _validate_model_name(provider: str, model: str) -> None:
@@ -104,18 +106,19 @@ class SlashHandlerMixin:
         )
         return ""
 
-    def slash_permissions(self, args: str) -> str:
-        """Inspect the active policy or explicitly revoke session grants."""
-
+    def prepare_slash_permissions(self, args: str) -> PermissionsInput:
         registry = self.loop.tool_registry
-        if args.strip():
-            return revoke_permissions(registry.approval_policy, args)
-        return format_permissions(
-            registry.approval_policy,
-            registry.tool_policy,
-            settings_path=(self._zeta_home or env_home()) / "settings.toml",
-            plan_mode=self.loop.plan_mode,
+        policy = registry.approval_policy
+        return PermissionsInput(
+            args.strip(), self._zeta_home or env_home(),
+            permission_snapshot(policy) if policy is not None else None,
+            policy.notices if policy is not None else (),
+            registry.tool_policy, self.loop.plan_mode,
+            self._cli_yolo, self._enforce_approvals,
         )
+
+    def publish_slash_permissions(self, result: PermissionsResult) -> str:
+        return publish_permissions(result, self.loop.tool_registry.approval_policy)
 
     async def slash_deny(self, args: str) -> str:
         """Deny the first pending request, or the request with this key."""

@@ -227,7 +227,7 @@ _OWNER_FAILURE_CASES = {
     "session_interaction_join": ("zeta.server.session_replay.join_interaction", {"session_id": "session"}),
     "home_settings_get": ("zeta.config.home_settings.get", {}),
     "home_settings_update": ("zeta.config.home_settings.update", {
-        "expected_revision": f"sha256:{_REVISION}", "changes": {"telemetry": {"enabled": True}},
+        "expected_revision": f"sha256:{_REVISION}", "changes": [{"key": "telemetry.enabled", "value": True}],
     }),
     "agent_run_catalog": ("zeta.server.handlers.resources._agent_run_catalog.read_page", {}),
     "child_run_spawn": ("zeta.agent.runner.spawn_child", {
@@ -297,6 +297,11 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
     async def run_read(_client, call, _controller, *, fence):
         return await run_blocking(call)
 
+    async def refresh_home_settings():
+        from zeta.config import home_settings
+
+        return await run_blocking(lambda: home_settings.get(tmp_path))
+
     registry = ProjectRegistry.for_state_read(tmp_path / "projects", 0)
     manager = SimpleNamespace(project_registry=registry)
     client = SimpleNamespace(
@@ -306,6 +311,7 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
         mcp_auth_owner=None,
         server=SimpleNamespace(
             home=tmp_path, _mcp_auth=MCPAuth(),
+            refresh_home_settings=refresh_home_settings, commit_home_settings=run_blocking,
             projects=ProjectRequests(home=tmp_path, manager=manager, registry=registry),
         ),
     )
@@ -1271,6 +1277,12 @@ def test_static_gate_rejects_committed_bypass_mutations(source: str) -> None:
 
 
 STRUCTURED_ERROR_FIXTURES = (
+    (
+        ErrorDescriptor.APPROVAL_MODE_ENFORCED,
+        "approval_mode is fixed by enforce_approvals",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"approval_mode is fixed by enforce_approvals","data":{"code":"approval_mode_enforced"}}}\n',
+    ),
     (
         ErrorDescriptor.SESSION_CONTROLLED,
         "the requested session is controlled by another client; the connection stays open",
