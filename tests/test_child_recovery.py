@@ -6,12 +6,10 @@ import json
 import os
 import shutil
 import threading
-from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from rich.console import Console
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
@@ -25,8 +23,10 @@ from zeta.core.store import ConversationStore
 from zeta.protocol.types import StreamEvent, StreamEventType, TextContent, ToolCall
 from zeta.providers.completion import owned_completion
 from zeta.runtime.loop import AgentLoop
+from zeta.server.handlers.history_projection import _history_entry_rows
 from zeta.skills import SkillCatalog
 from zeta.skills.agent_catalog import AgentCatalog
+from zeta.tools.agent import _read_agent_status
 from zeta.tui.render import render_event
 
 
@@ -163,9 +163,13 @@ async def test_recovery_preserves_activated_episode_across_notice_interruption(t
                 f"child-recovered:{run_id}:1", f"child-recovered:{run_id}:2",
             ]
             assert not store.agent_completion_notifications_by_child()
-            output = StringIO()
-            Console(file=output, width=100).print(render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=notices[0].data)))
-            assert "recovered" in output.getvalue()
+            status, = _read_agent_status(store, requested_handle=run_id)
+            assert status["state"] == "running"
+            for notice in notices:
+                assert render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=notice.data)) is None
+                row, = _history_entry_rows(notice, {}, fidelity=True)
+                assert row["notification"]["logical_id"] == notice.data["logical_id"]
+                assert "recovered" in row["content"][0]["text"]
         finally:
             await await_or_fail(loop.close(), what="close recovered runtime")
 
