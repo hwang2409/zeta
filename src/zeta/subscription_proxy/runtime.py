@@ -9,6 +9,7 @@ import stat
 import time
 from collections import deque
 from concurrent.futures import Future
+from contextlib import suppress
 from http import HTTPStatus
 from ipaddress import ip_address
 from pathlib import Path
@@ -73,16 +74,20 @@ class _Connection(asyncio.StreamReaderProtocol):
         super().connection_lost(exc)
 
 
-class _ChatStream:
+class _SSEStream:
     def __init__(self, writer, projection) -> None:
         self._writer = writer
         self._projection = projection
         self.started = False
 
     async def _write(self, frame: bytes) -> None:
-        self._writer.write(frame)
-        async with asyncio.timeout(request.IDLE_SECONDS):
-            await self._writer.drain()
+        try:
+            self._writer.write(frame)
+            async with asyncio.timeout(request.IDLE_SECONDS):
+                await self._writer.drain()
+        except (OSError, TimeoutError):
+            self._writer.transport.abort()
+            raise
 
     async def send(self, run, event) -> None:
         frame = self._projection.delta(event)
@@ -91,17 +96,24 @@ class _ChatStream:
         if not self.started:
             run.commit()
             self.started = True
-            await self._write(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
-                + self._projection.chunk({"role": "assistant"}),
-            )
+            headers = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            if isinstance(self._projection, chat.Response):
+                headers += self._projection.chunk({"role": "assistant"})
+            frame = headers + frame
         await self._write(frame)
 
     async def finish(self, event) -> None:
         if not self.started:
             raise Rejected(Fault.UPSTREAM)
-        await self._write(self._projection.chunk({}, event.data["stop_reason"]))
-        await self._write(b"data: [DONE]\n\n")
+        if isinstance(self._projection, anthropic.Stream):
+            await self._write(self._projection.finish(event))
+        else:
+            await self._write(self._projection.chunk({}, event.data["stop_reason"]) + b"data: [DONE]\n\n")
+
+    async def failure(self, fault: Fault) -> None:
+        if isinstance(self._projection, anthropic.Stream) and not self._writer.is_closing():
+            with suppress(OSError, TimeoutError):
+                await self._write(self._projection.failure(fault))
 
 
 async def _terminal(run, output):
@@ -432,9 +444,9 @@ class ProxyRuntime:
         backend: OwnedCompletionBackend | None = None
         run = None
         terminal = None
-        stream = isinstance(item, chat.ChatRequest) and item.stream
+        stream = isinstance(item, (chat.ChatRequest, anthropic.MessagesRequest)) and item.stream
         projection = chat.Response(item.model) if isinstance(item, chat.ChatRequest) else None
-        output = _ChatStream(writer, projection) if stream else None
+        output = _SSEStream(writer, projection or anthropic.Stream(item.model)) if stream else None
         with private_http_io("zeta.providers.", "zeta.oauth", "zeta.accounts."):
             try:
                 async with asyncio.timeout(COMPLETION_SECONDS):
@@ -465,7 +477,10 @@ class ProxyRuntime:
                 upstream = True if run is not None and fault in (Fault.UPSTREAM, Fault.LIMITED) else None
                 response = response_from_error(exc) or (terminal.upstream_response if terminal is not None else None)
                 record_failure(response, upstream=upstream)
-                return None if output is not None and output.started else fault
+                if output is not None and output.started:
+                    await output.failure(fault)
+                    return None
+                return fault
             finally:
                 try:
                     if run is not None:

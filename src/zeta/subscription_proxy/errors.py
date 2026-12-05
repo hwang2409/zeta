@@ -24,7 +24,6 @@ from ..providers.google_unavailable import GoogleIntegrationUnavailable
 
 class Fault(Enum):
     INVALID = 400, "invalid_request_error", "Invalid Messages request."
-    STREAM = 400, "invalid_request_error", "Streaming is not supported."
     AUTH = 401, "authentication_error", "Local authentication failed."
     LOGIN = 401, "authentication_error", "Provider authentication failed."
     NOT_FOUND = 404, "not_found_error", "Account or model not found."

@@ -1,5 +1,6 @@
-"""The text and client-tool subset of non-stream Anthropic Messages."""
+"""The text and client-tool subset of Anthropic Messages."""
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from uuid import uuid4
@@ -9,12 +10,14 @@ from ..protocol.types import (
     Message,
     MessageRole,
     StreamEvent,
+    StreamEventType,
     TextContent,
     ToolCall,
     ToolResult,
     ToolSchema,
     ToolUseContent,
 )
+from ..providers.anthropic import MessagesEvent
 from .errors import Fault, Rejected
 from .request import check_json
 
@@ -33,6 +36,7 @@ class MessagesRequest:
     max_tokens: int
     messages: tuple[Message, ...]
     tools: tuple[ToolSchema, ...]
+    stream: bool
 
 
 def _object(value: object, required: set[str], optional: tuple[str, ...] = ()) -> dict:
@@ -78,8 +82,6 @@ def parse(body: object) -> MessagesRequest:
     stream = data.get("stream", False)
     if type(stream) is not bool:
         raise Rejected()
-    if stream:
-        raise Rejected(Fault.STREAM)
     model = _id(data["model"], 512)
     max_tokens = data["max_tokens"]
     if type(max_tokens) is not int or max_tokens < 1:
@@ -139,23 +141,45 @@ def parse(body: object) -> MessagesRequest:
         if "description" in tool:
             _text(tool["description"])
         tools.append(tool)
-    return MessagesRequest(model, max_tokens, tuple(messages), tuple(tools))
+    return MessagesRequest(model, max_tokens, tuple(messages), tuple(tools), stream)
+
+
+def _usage(usage: object, *, initial: bool = False) -> dict:
+    if not isinstance(usage, Mapping) or "input_tokens" not in usage or (not initial and "output_tokens" not in usage):
+        raise Rejected(Fault.UPSTREAM)
+    public = {key: usage[key] for key in _USAGE if key in usage}
+    if any(type(value) is not int or value < 0 for value in public.values()):
+        raise Rejected(Fault.UPSTREAM)
+    if initial:
+        public.setdefault("output_tokens", 0)
+    return public
+
+
+def _tool(id_: object, name: object, arguments: object) -> dict:
+    if not isinstance(arguments, dict):
+        raise Rejected()
+    check_json(arguments)
+    return {"type": "tool_use", "id": _id(id_), "name": _id(name), "input": arguments}
+
+
+def _message(model: str, content: list, stop: str | None, usage: dict) -> dict:
+    return {
+        "id": f"msg_{uuid4().hex}", "type": "message", "role": "assistant",
+        "content": content, "model": model, "stop_reason": stop, "stop_sequence": None,
+        "usage": usage,
+    }
 
 
 def project(event: StreamEvent, model: str) -> dict:
     message = event.message
-    usage = event.data.get("usage")
     stop = event.data.get("stop_reason")
     if (
         not isinstance(message, Message) or message.role is not MessageRole.ASSISTANT
         or event.data.get("truncated", False) is not False
         or event.data.get("has_stop_sequence", False) is not False or stop not in _STOPS
-        or not isinstance(usage, Mapping) or not {"input_tokens", "output_tokens"} <= usage.keys()
     ):
         raise Rejected(Fault.UPSTREAM)
-    public_usage = {key: usage[key] for key in _USAGE if key in usage}
-    if any(type(value) is not int or value < 0 for value in public_usage.values()):
-        raise Rejected(Fault.UPSTREAM)
+    usage = _usage(event.data.get("usage"))
     content = []
     try:
         for block in message.content:
@@ -164,16 +188,63 @@ def project(event: StreamEvent, model: str) -> dict:
                 content.append({"type": "text", "text": block.text})
             elif isinstance(block, ToolUseContent) and isinstance(block.tool_call, ToolCall):
                 call = block.tool_call
-                if not isinstance(call.arguments, dict):
-                    raise Rejected()
-                check_json(call.arguments)
-                content.append({"type": "tool_use", "id": _id(call.id), "name": _id(call.name), "input": call.arguments})
+                content.append(_tool(call.id, call.name, call.arguments))
             else:
                 raise Rejected()
     except (Rejected, TypeError, ValueError):
         raise Rejected(Fault.UPSTREAM) from None
-    return {
-        "id": f"msg_{uuid4().hex}", "type": "message", "role": "assistant",
-        "content": content, "model": model, "stop_reason": stop, "stop_sequence": None,
-        "usage": public_usage,
-    }
+    return _message(model, content, stop, usage)
+
+
+def _sse(payload: dict) -> bytes:
+    data = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    return f"event: {payload['type']}\ndata: {data}\n\n".encode()
+
+
+class Stream:
+    def __init__(self, model: str) -> None:
+        self._model = model
+        self._next_index = 0
+        self._block_open = False
+
+    def delta(self, event: StreamEvent) -> bytes | None:
+        if not isinstance(event, MessagesEvent):
+            return None
+        frame = event.frame
+        try:
+            if event.type is StreamEventType.MESSAGE_START:
+                usage = _usage(frame["usage"], initial=True)
+                return _sse({"type": "message_start", "message": _message(self._model, [], None, usage)})
+            if frame["index"] != self._next_index:
+                raise Rejected()
+            kind = frame["type"]
+            if kind == "content_block_start":
+                if self._block_open:
+                    raise Rejected()
+                block = frame["content_block"]
+                if block["type"] == "tool_use":
+                    _tool(block["id"], block["name"], block["input"])
+                elif block["type"] != "text":
+                    raise Rejected()
+                self._block_open = True
+            elif not self._block_open:
+                raise Rejected()
+            elif kind == "content_block_stop":
+                self._block_open = False
+                self._next_index += 1
+            return _sse(frame)
+        except (Rejected, TypeError, ValueError, RecursionError):
+            raise Rejected(Fault.UPSTREAM) from None
+
+    def finish(self, event: StreamEvent) -> bytes:
+        if self._block_open:
+            raise Rejected(Fault.UPSTREAM)
+        message = project(event, self._model)
+        return _sse({"type": "message_delta", "delta": {
+            "stop_reason": message["stop_reason"], "stop_sequence": None,
+        }, "usage": message["usage"]}) + _sse({"type": "message_stop"})
+
+    @staticmethod
+    def failure(fault: Fault) -> bytes:
+        _, kind, message = fault.value
+        return _sse({"type": "error", "error": {"type": kind, "message": message}})
