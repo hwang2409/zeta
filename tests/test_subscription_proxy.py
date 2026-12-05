@@ -442,9 +442,13 @@ async def test_two_account_real_backend_round_trip_and_no_leak(fake_home, monkey
             stop = "unavailable"
             assert (await exchange(descriptor, wire(descriptor)))[0] == 502
             stop = "end_turn"
+            final = {"usage": {**USAGE, "cache_creation": {"ephemeral_5m_input_tokens": 3}}}
+            status, _, data = await exchange(descriptor, wire(descriptor))
+            assert status == 200
+            assert data["usage"] == USAGE
             for bad_final in [
                 {"usage": {"input_tokens": 0}}, {"usage": {**USAGE, "output_tokens": True}},
-                {"usage": {**USAGE, "output_tokens": -1}}, {"usage": {**USAGE, "unknown": 1}},
+                {"usage": {**USAGE, "output_tokens": -1}},
                 {"sequence": "stop-sequence-canary"}, {"truncated": True},
             ]:
                 final = bad_final
