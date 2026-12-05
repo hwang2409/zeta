@@ -313,11 +313,13 @@ class AgentCard:
         elapsed_seconds: float = 0.0,
         turns_used: int | None = None,
         depth: int = 1,
+        current_step: str | None = None,
     ) -> Panel | None:
         if call.name.casefold() != "agent":
             return None
         turns = cls._turns_from_content(content) if turns_used is None else turns_used
-        body = Text(cls._step(content), style=theme.BODY, no_wrap=True, overflow="ellipsis")
+        step = cls._step(content) if current_step is None else strip_terminal_controls(current_step)
+        body = Text(step, style=theme.BODY, no_wrap=True, overflow="ellipsis")
         return Panel(
             Group(
                 cls._header(
@@ -443,6 +445,7 @@ class AgentCard:
         elapsed_seconds: float,
         turns_used: int,
         depth: int,
+        current_step: str | None = None,
     ) -> Panel | None:
         if call.name.casefold() != "agent":
             return None
@@ -451,6 +454,11 @@ class AgentCard:
             if tail
             else Text("child transcript unavailable", style=theme.DIM)
         )
+        if current_step is not None:
+            step = Text(
+                strip_terminal_controls(current_step), style=theme.BODY, no_wrap=True, overflow="ellipsis"
+            )
+            body = Group(step, body)
         return Panel(
             Group(
                 cls._header(
@@ -631,11 +639,17 @@ class AgentCard:
             call,
             "",
             depth=depth if type(depth) is int and depth >= 1 else 1,
+            current_step="starting",
         )
 
     def start(self, event: StreamEvent) -> None:
         if event.type is not StreamEventType.TOOL_EXECUTION_START:
             return
+        path = event.data.get("child_session_path")
+        if isinstance(path, str) and path:
+            lifecycle = live_agent_lifecycle(Path(path) / "agent_lifecycle.json")
+            if lifecycle is not None and resolve_recorded_child_model(lifecycle).harness is not None:
+                self.set_child_session_path(path)
         depth = event.data.get("depth")
         if type(depth) is int and depth >= 1:
             self._depth = depth
@@ -644,22 +658,29 @@ class AgentCard:
     def _elapsed(self) -> float:
         return max(0.0, time.monotonic() - self._started_at)
 
-    def _live_call(self) -> ToolCall:
+    def _live_presentation(self) -> tuple[ToolCall, str | None]:
         if self._child_session_path:
             lifecycle = live_agent_lifecycle(Path(self._child_session_path) / "agent_lifecycle.json")
             if lifecycle is not None:
-                model = resolve_recorded_child_model(lifecycle).model or "default"
-                return ToolCall(self.call.id, self.call.name, {**self.call.arguments, "model": model})
-        return self.call
+                identity = resolve_recorded_child_model(lifecycle)
+                model = identity.model or "default"
+                call = ToolCall(self.call.id, self.call.name, {**self.call.arguments, "model": model})
+                return call, lifecycle["current_step"] if identity.harness is not None else None
+        return self.call, None
 
     def _progress(self) -> Panel | None:
-        live = live_child_text(Path(self._child_session_path)) if self._child_session_path else ""
+        call, step = self._live_presentation()
+        content = ""
+        if step is None:
+            live = live_child_text(Path(self._child_session_path)) if self._child_session_path else ""
+            content = strip_terminal_controls(live) or "\n".join(self._output)
         return type(self).render_progress(
-            self._live_call(),
-            strip_terminal_controls(live) or "\n".join(self._output),
+            call,
+            content,
             elapsed_seconds=self._elapsed(),
             turns_used=self._turns,
             depth=self._depth,
+            current_step=step,
         )
 
     def current(self) -> RenderableType | None:
@@ -890,12 +911,14 @@ class AgentCard:
         )
         if live:
             tail = (*tail, _TailLine(live.rsplit("\n", 1)[-1], wrap=True))
+        call, step = self._live_presentation() if self.active else (self.call, None)
         return type(self)._expanded_panel(
-            self._live_call() if self.active else self.call,
+            call,
             tail,
             elapsed_seconds=self._elapsed_seconds if self._finished else self._elapsed(),
             turns_used=self._turns,
             depth=self._depth,
+            current_step=step,
         )
 
     def toggle(self) -> RenderableType | None:

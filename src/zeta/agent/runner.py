@@ -21,6 +21,7 @@ from ..core.checkpoints import _now
 from ..core.store import MAX_AGENT_NOTIFICATION_TEXT, ConversationStore
 from ..core.store._async_writes import (
     _AllocateAgentIndexCommand,
+    _ChildActivityCommand,
     _RegisterAgentChildCommand,
 )
 from ..media.image_policy import image_policy_for_provider
@@ -198,6 +199,12 @@ async def consume_child(
                     status += f"; {account_text}"
                 update_step(status)
                 publish(status)
+            elif event.type is StreamEventType.TURN_START and _external_turn is not None:
+                status = f"turn {child_turns() + 1}: thinking"
+                await child_loop.store._commit_storage_command(
+                    _ChildActivityCommand(current_step=status)
+                )
+                publish(status, step=True)
             elif event.type is StreamEventType.TOOL_APPROVAL_START:
                 name = event.tool_call.name if event.tool_call is not None else "tool"
                 status = f"turn {child_turns() + 1}: approval pending: {name}"
