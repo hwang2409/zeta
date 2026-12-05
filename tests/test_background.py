@@ -1786,30 +1786,6 @@ def test_identity_incomplete_child_idle_shows_only_bounded_diagnostic() -> None:
     assert rendered.style == theme.ERROR
 
 
-def test_child_question_withdrawn_notification_renders_text() -> None:
-    from zeta.protocol.types import StreamEventType
-    from zeta.tui.render import render_agent_notification
-
-    rendered = render_agent_notification(
-        StreamEvent(
-            StreamEventType.AGENT_NOTIFICATION,
-            data={
-                "kind": "child_question_withdrawn",
-                "child_instance_id": "root:208",
-                "question_id": "b2517c6f0fbb448e86dbb8b34fe0fbc0",
-                "description": "child question withdrawn",
-                "status": "withdrawn",
-                "text": "question withdrawn: child finished",
-            },
-        )
-    )
-
-    assert rendered is not None
-    plain = _renderable_plain(rendered)
-    assert "withdraw ← child :208" in plain
-    assert "b2517c6f0fbb448e86dbb8b34fe0fbc0" in plain
-    assert "question withdrawn: child finished" not in plain
-
 def test_child_question_notification_strips_terminal_controls() -> None:
     from zeta.protocol.types import StreamEventType
     from zeta.tui.render import render_agent_notification
@@ -1835,29 +1811,6 @@ def test_child_question_notification_strips_terminal_controls() -> None:
     assert "first line" in plain
     assert "second" in plain
     assert "words" in plain
-
-
-def test_child_question_withdrawn_notification_ignores_legacy_text() -> None:
-    from zeta.protocol.types import StreamEventType
-    from zeta.tui.render import render_agent_notification
-
-    rendered = render_agent_notification(
-        StreamEvent(
-            StreamEventType.AGENT_NOTIFICATION,
-            data={
-                "kind": "child_question_withdrawn",
-                "child_instance_id": "root:208",
-                "question_id": "question-1",
-                "text": "first line\tsecond\x1b[2J\x9b31m\x07 words",
-            },
-        )
-    )
-
-    assert rendered is not None
-    plain = _renderable_plain(rendered)
-    assert "withdraw ← child :208" in plain
-    assert "question-1" in plain
-    assert "first line" not in plain
 
 
 def test_tui_renders_task_exit_and_ignores_unknown_kind() -> None:

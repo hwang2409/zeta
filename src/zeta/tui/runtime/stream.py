@@ -100,17 +100,15 @@ class StreamEventMixin:
     def _handle_background_event_now(self, event: StreamEvent) -> None:
         """Render child progress while keeping completion notices at turn boundaries."""
         self._refresh_decisions_for_event(event)
+        if event.type is StreamEventType.AGENT_NOTIFICATION:
+            visible, _ = self._present_agent_notification(event, blank_before=False)
+            if visible:
+                self._invalidate_background_prompt()
+            return
         if event.type in render.BACKGROUND_EVENTS_RENDERED_IMMEDIATELY:
             rendered = self._presenter.render_event(event)
             if rendered is not None:
-                receipt_id = (
-                    event.data.get("notification_id")
-                    if event.type is StreamEventType.AGENT_NOTIFICATION
-                    else None
-                )
-                self._root_notices.publish(
-                    rendered, receipt_id=receipt_id if isinstance(receipt_id, str) else None
-                )
+                self._root_notices.publish(rendered)
                 self._invalidate_background_prompt()
             return
         if event.type in {
