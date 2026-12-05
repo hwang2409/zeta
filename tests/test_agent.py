@@ -36,7 +36,12 @@ from tests.support.agent_lifecycle import (
 )
 from tests.support.branch_reads import branch_entries, branch_messages, resident_entries
 from tests.support.completion import completion_control
-from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
+from tests.support.fake_backend import (
+    FakeBackend,
+    OfflineBackend,
+    PerActorFakeBackend,
+    ScriptedTurn,
+)
 from tests.support.notification_fixtures import (
     bind_notice_owner,
     seed_child_idle,
@@ -1343,7 +1348,7 @@ def _agent_call(call_id: str = "agent-1", agent_type: str | None = None) -> Tool
     )
 
 
-class ParallelChildrenBackend(CompletionBackend):
+class ParallelChildrenBackend(OfflineBackend):
     def __init__(self, calls: Sequence[ToolCall]) -> None:
         self.parent_calls = list(calls)
         self.call_count = 0
@@ -1392,7 +1397,7 @@ class ParallelChildrenBackend(CompletionBackend):
         )
 
 
-class ParallelApprovalBackend(CompletionBackend):
+class ParallelApprovalBackend(OfflineBackend):
     def __init__(self, calls: Sequence[ToolCall]) -> None:
         self.parent_calls = list(calls)
         self.call_count = 0
@@ -1441,7 +1446,7 @@ def _parallel_agent_calls() -> list[ToolCall]:
     ]
 
 
-class BackgroundBackend(CompletionBackend):
+class BackgroundBackend(OfflineBackend):
     def __init__(self, calls: Sequence[ToolCall]) -> None:
         self.calls = list(calls)
         self.child_text = "child complete"
@@ -1517,7 +1522,7 @@ class NotificationWakeBackend(CompletionBackend):
         )
 
 
-class NestedBlockingBackend(CompletionBackend):
+class NestedBlockingBackend(OfflineBackend):
     def __init__(self) -> None:
         self.call_count = 0
         self.grandchild_started = asyncio.Event()
@@ -1548,7 +1553,7 @@ class NestedBlockingBackend(CompletionBackend):
         )
 
 
-class NestedBackgroundBackend(CompletionBackend):
+class NestedBackgroundBackend(OfflineBackend):
     def __init__(self) -> None:
         self.call_count = 0
         self.grandchild_started = asyncio.Event()
@@ -1579,7 +1584,7 @@ class NestedBackgroundBackend(CompletionBackend):
         )
 
 
-class IdleParentRoutingBackend(CompletionBackend):
+class IdleParentRoutingBackend(OfflineBackend):
     def __init__(self) -> None:
         self.calls = {"root": 0, "lead": 0, "worker": 0}
         self.release_worker_question = asyncio.Event()
@@ -1721,7 +1726,7 @@ class IdleParentRoutingBackend(CompletionBackend):
         )
 
 
-class CancelIdleTreeBackend(CompletionBackend):
+class CancelIdleTreeBackend(OfflineBackend):
     def __init__(self, *, with_grandchild: bool) -> None:
         self.with_grandchild = with_grandchild
         self.calls = {"root": 0, "child": 0, "grandchild": 0}
@@ -1823,7 +1828,7 @@ class CancelIdleTreeBackend(CompletionBackend):
         )
 
 
-class ForegroundNestedBackgroundBackend(CompletionBackend):
+class ForegroundNestedBackgroundBackend(OfflineBackend):
     def __init__(self, *, background_child: bool = False) -> None:
         self.background_child = background_child
         self.child_nested = False
@@ -1886,7 +1891,7 @@ class ForegroundNestedBackgroundBackend(CompletionBackend):
         )
 
 
-class FinishGateBackend(CompletionBackend):
+class FinishGateBackend(OfflineBackend):
     def __init__(
         self,
         gate_action: str,
@@ -2082,7 +2087,7 @@ class FinishGateBackend(CompletionBackend):
         )
 
 
-class PostCapBudgetBackend(CompletionBackend):
+class PostCapBudgetBackend(OfflineBackend):
     def __init__(self) -> None:
         self.release_grandchild = asyncio.Event()
         self.hold_post_cap = False
@@ -2187,7 +2192,7 @@ class PostCapBudgetBackend(CompletionBackend):
         )
 
 
-class FollowUpFinishGateBackend(CompletionBackend):
+class FollowUpFinishGateBackend(OfflineBackend):
     def __init__(self) -> None:
         self.gate_started = asyncio.Event()
         self.release_gate_turn = asyncio.Event()
@@ -2294,7 +2299,7 @@ class FollowUpFinishGateBackend(CompletionBackend):
         )
 
 
-class ConversationFinishGateBackend(CompletionBackend):
+class ConversationFinishGateBackend(OfflineBackend):
     def __init__(self) -> None:
         self.gate_seen = asyncio.Event()
         self.question_published = asyncio.Event()
@@ -2432,7 +2437,7 @@ class ConversationFinishGateBackend(CompletionBackend):
         )
 
 
-class ParallelNestedReadBackend(CompletionBackend):
+class ParallelNestedReadBackend(OfflineBackend):
     def __init__(self, count: int) -> None:
         self.calls = []
         for index in range(count):
@@ -8166,7 +8171,7 @@ async def test_session_handler_binding_is_required(tmp_path: Path) -> None:
             )
 
 
-class NestedLoopBoundHandlerBackend(CompletionBackend):
+class NestedLoopBoundHandlerBackend(OfflineBackend):
     def __init__(self, *, child_a_profile: str) -> None:
         self.child_a_profile = child_a_profile
         self.lead_schemas: set[str] = set()
@@ -9252,6 +9257,7 @@ async def test_parent_abort_cancels_child(tmp_path: Path) -> None:
         "turns_used": 0,
         "child_session_path": str(store.session_dir / "agents" / "1"),
         "child_instance_id": f"{store.session_id}:1",
+        "model": "offline",
     }
     rendered = render_event(
         next(
@@ -9308,6 +9314,7 @@ async def test_parent_abort_after_child_turn_reports_completed_turns(
         "turns_used": 1,
         "child_session_path": str(store.session_dir / "agents" / "1"),
         "child_instance_id": f"{store.session_id}:1",
+        "model": "offline",
     }
 
 
@@ -9826,7 +9833,7 @@ class _FakeCredentials:
 
 def _stub_backend_factory(
     monkeypatch: pytest.MonkeyPatch,
-    child_backend: CompletionBackend,
+    child_backend: OfflineBackend,
     *,
     tokens: object | None = None,
 ) -> list[tuple[str, str | None]]:
@@ -9837,7 +9844,9 @@ def _stub_backend_factory(
     def build(provider: str, model: str | None, **kwargs: object):
         del kwargs
         requested.append((provider, model))
-        return child_backend, model or ""
+        if model is not None:
+            child_backend.model = model
+        return child_backend, child_backend.model
 
     monkeypatch.setattr("zeta.agent.child_context.build_backend", build)
     monkeypatch.setattr(
@@ -9947,10 +9956,7 @@ async def test_agent_with_a_model_runs_the_child_on_that_provider(
     # The child talked to the substitute, never to the parent's backend.
     assert len(child_backend.calls) == 1
     assert len(parent_backend.calls) == 1
-    schema = next(schema for schema in parent_backend.calls[0][1] if schema["name"] == "agent")
-    model_parameter = schema["parameters"]["properties"]["model"]
-    assert "enum" not in model_parameter
-    assert "gpt-5.4" in model_parameter["description"]
+    assert result.structured_content["model"] == "gpt-5.4"
 
 
 @pytest.mark.asyncio
@@ -10044,6 +10050,7 @@ def test_agent_model_policy_rejects_invalid_selection(harness, models, arguments
         assert ("model" in condition.get("required", [])) == ("preset" in models or "inherited_model" in models)
     else:
         assert "model" in condition["required"]
+        assert arguments.get("model") not in condition["properties"]["model"]["enum"]
 
 
 @pytest.mark.asyncio
@@ -10382,7 +10389,7 @@ async def test_delegated_turn_count_stays_accurate_without_a_denominator(
     assert result.content.startswith("child done")
 
 
-class TerminalSendBackend(CompletionBackend):
+class TerminalSendBackend(OfflineBackend):
     def __init__(self, outcome: str) -> None:
         self.outcome = outcome
         self.child_started = asyncio.Event()
@@ -10424,7 +10431,7 @@ class TerminalSendBackend(CompletionBackend):
         )
 
 
-class RunBackend(CompletionBackend):
+class RunBackend(OfflineBackend):
     """Drive a long run whose first turn can be held open mid-flight."""
 
     def __init__(self) -> None:
@@ -10470,7 +10477,7 @@ class RunBackend(CompletionBackend):
         )
 
 
-class FollowUpFinishBackend(CompletionBackend):
+class FollowUpFinishBackend(OfflineBackend):
     def __init__(self) -> None:
         self.child_started = asyncio.Event()
         self.release_child = asyncio.Event()
@@ -10548,7 +10555,7 @@ class FollowUpFinishBackend(CompletionBackend):
         )
 
 
-class AskParentFinishBackend(CompletionBackend):
+class AskParentFinishBackend(OfflineBackend):
     def __init__(self) -> None:
         self.child_started = asyncio.Event()
         self.release_child = asyncio.Event()
@@ -14242,7 +14249,7 @@ async def _completion_after_publication(
             return completed[-1]
 
 
-class _TaskOwningChildBackend(CompletionBackend):
+class _TaskOwningChildBackend(OfflineBackend):
     """Root spawns a background child; the child starts a long task then completes."""
 
     def __init__(self, command: str) -> None:
@@ -14305,7 +14312,7 @@ class _TaskOwningChildBackend(CompletionBackend):
         )
 
 
-class _TaskFinishGateBackend(CompletionBackend):
+class _TaskFinishGateBackend(OfflineBackend):
     def __init__(
         self,
         command: str,
@@ -15528,7 +15535,7 @@ def _pending_tool_result(messages: Sequence[Message]) -> Message | None:
     return None
 
 
-class ChildCwdBackend(CompletionBackend):
+class ChildCwdBackend(OfflineBackend):
     """Drive one child (and optionally a grandchild) that runs a single tool.
 
     The child inherits the parent's backend, so one instance serves the parent
@@ -15854,7 +15861,7 @@ async def test_grandchild_inherits_child_cwd(tmp_path: Path) -> None:
     await loop.close()
 
 
-class ChildToolSequenceBackend(CompletionBackend):
+class ChildToolSequenceBackend(OfflineBackend):
     """Drive one child that issues a fixed sequence of tool calls, one per turn."""
 
     def __init__(
@@ -16011,7 +16018,7 @@ async def test_agent_cwd_applies_to_read_and_edit(tmp_path: Path) -> None:
     await loop.close()
 
 
-class ChildRunBackgroundBackend(CompletionBackend):
+class ChildRunBackgroundBackend(OfflineBackend):
     """Drive a child that starts a run_background task, then reads its output.
 
     Using task_output before the child finishes keeps the assertion off the
@@ -17002,7 +17009,7 @@ def test_finish_tool_description_and_child_prompt_say_finish_ends_the_run(
     assert "summary" in description
 
 
-class _ParentTaskExplicitFinishBackend(CompletionBackend):
+class _ParentTaskExplicitFinishBackend(OfflineBackend):
     def __init__(self, command: str) -> None:
         self.command = command
 
@@ -17441,7 +17448,7 @@ async def test_child_finishes_during_notification_turn_that_woke_it(
     monkeypatch: pytest.MonkeyPatch,
     wake_kind: str,
 ) -> None:
-    class Backend(CompletionBackend):
+    class Backend(OfflineBackend):
         def __init__(self) -> None:
             self.child_replied = asyncio.Event()
             self.finish_sent = False
@@ -21524,7 +21531,7 @@ async def test_refused_finish_keeps_idle_parent_live_for_every_delivery_path(
             store.close()
 
 
-class _QuietReplyChildBackend(CompletionBackend):
+class _QuietReplyChildBackend(OfflineBackend):
     """Root starts one explicit-finish child; the child answers a follow-up quietly."""
 
     def __init__(self, follow_up_reply: list[TextContent]) -> None:
@@ -21815,7 +21822,7 @@ async def test_unread_follow_up_still_blocks_finish(
     await loop.close()
 
 
-class FinishDraftBackend(CompletionBackend):
+class FinishDraftBackend(OfflineBackend):
     """Child finishes twice while a follow-up is queued, then with no summary."""
 
     report = "long report " * 40
@@ -24002,7 +24009,7 @@ async def test_child_run_owner_cancels_setup_before_runtime_attaches(tmp_path: P
             cancel_entered.set()
             await await_or_fail(release_cancel.wait(), what="release setup cancellation")
             await asyncio.to_thread(
-                child.start_agent_lifecycle, handle=handle,
+                child.start_agent_lifecycle, handle=handle, model="offline",
                 started_at="2026-01-01T00:00:00+00:00", depth=1,
                 agent_type="general", description="setup",
             )

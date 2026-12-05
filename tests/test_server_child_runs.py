@@ -418,8 +418,7 @@ async def test_child_run_list_and_safe_point_send_over_real_transport(
 @pytest.mark.asyncio
 async def test_suspension_projection_and_recovered_notice_over_serve(tmp_path: Path) -> None:
     from zeta.agent.child_run_owner import ChildRunTransitionOwner
-    from zeta.agent.turn_limit import append_child_start
-    from zeta.core.agent_progress import post_child_progress
+    from zeta.core.agent_progress import post_child_progress, publish_child_started
     from zeta.protocol.types import StreamEvent, StreamEventType
 
     server = ZetaServer(
@@ -462,9 +461,10 @@ async def test_suspension_projection_and_recovered_notice_over_serve(tmp_path: P
                     child.transition_agent_suspension(provider_retry=retry)
                 else:
                     child.transition_agent_suspension(reason="normal_exit")
-                return str(child.session_dir)
+                return str(child.session_dir), child.agent_lifecycle()
 
-        path = await asyncio.to_thread(seed_child)
+        path, lifecycle = await asyncio.to_thread(seed_child)
+        assert lifecycle is not None
         from zeta.core.store._async_writes import (
             _AppendChildRecoveredCommand,
             _RegisterAgentChildCommand,
@@ -475,7 +475,10 @@ async def test_suspension_projection_and_recovered_notice_over_serve(tmp_path: P
             child_session_path=path, child_instance_id=run_id, description="work", background=True,
             agent_type="general", accepts_follow_ups=False, explicit_finish=False, turns_used=0,
         ))
-        await append_child_start(root, run_id, None, "general", "work", accepts_follow_ups=False, lifecycle={})
+        entry = await root.append_child_run_started_async(
+            run_id, None, "general", "work", "2026-11-08T00:00:00+00:00"
+        )
+        publish_child_started(run_id, entry.seq, entry.data, lifecycle=lifecycle, accepts_follow_ups=False)
         peers = [(observer, "running"), (client, "suspended")]
         for peer, expected in peers:
             listed = await peer.request("list", "child_run_list", {"session_id": session_id})

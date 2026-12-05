@@ -16,6 +16,8 @@ from uuid import uuid4
 
 from ..acp._child import _ExternalChild
 from ..core.abort import AbortSignal as ToolAbortSignal
+from ..core.agent_progress import publish_child_started
+from ..core.checkpoints import _now
 from ..core.store import MAX_AGENT_NOTIFICATION_TEXT, ConversationStore
 from ..core.store._async_writes import (
     _AllocateAgentIndexCommand,
@@ -98,7 +100,6 @@ from .resume_descriptor import preset_snapshot
 from .tool_results import validated_tool_result
 from .turn_limit import (
     ChildTurnControl,
-    append_child_start,
     build_turn_limit_result,
     finalize_exhausted_child,
     forward_nested_agent_start,
@@ -926,18 +927,23 @@ async def _run_child(
                 await await_joined_offload(loop._child_lineage_publisher.publish, link)
             except (ProjectRegistryError, OSError, ValueError) as exc:
                 logger.warning("could not record child project lineage: %s", exc)
-        child_turn_control = turn_control_for(requested_max_turns, child_path)
-        await run_owner.start(lambda: start_lifecycle(selected_accounts))
-        lifecycle = child_store.agent_lifecycle()
-        assert lifecycle is not None
-        await append_child_start(
-            loop.store,
+        entry = await loop.store.append_child_run_started_async(
             child_instance_id,
             parent_identity if loop.agent_instance_id is not None else None,
             stored_agent_type,
             description,
-            accepts_follow_ups=follow_up_loop,
+            _now(),
+        )
+        child_turn_control = turn_control_for(requested_max_turns, child_path)
+        await run_owner.start(lambda: start_lifecycle(selected_accounts))
+        lifecycle = child_store.agent_lifecycle()
+        assert lifecycle is not None
+        publish_child_started(
+            child_instance_id,
+            entry.seq,
+            entry.data,
             lifecycle=lifecycle,
+            accepts_follow_ups=follow_up_loop,
         )
         child_store.bind_owner_thread()
         store_bound = True

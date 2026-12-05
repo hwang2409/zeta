@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from ..core.store import ConversationStore
     from ..runtime.loop import AgentLoop
 
-from ..core.agent_progress import live_agent_lifecycle, publish_child_started
+from ..core.agent_progress import live_agent_lifecycle
 from ..core.checkpoints import _now
 from ..core.store._async_writes import _EnsureTurnLimitHandoffCommand
 from ..project_inbox_sent.notifications import project_inbox_notification
@@ -111,29 +111,6 @@ def forward_nested_agent_start(child_loop: AgentLoop, event: StreamEvent) -> Non
                 data={"agent_instance_id": child_loop.agent_instance_id},
             )
         )
-
-
-async def append_child_start(
-    store: ConversationStore,
-    run_id: str,
-    parent_run_id: str | None,
-    agent_type: str,
-    description: str,
-    *,
-    accepts_follow_ups: bool,
-    lifecycle: dict[str, Any],
-) -> None:
-    """Publish a child start only after its immediate parent stores it."""
-    entry = await store.append_child_run_started_async(
-        run_id, parent_run_id, agent_type, description, _now()
-    )
-    publish_child_started(
-        run_id,
-        entry.seq,
-        entry.data,
-        lifecycle=lifecycle,
-        accepts_follow_ups=accepts_follow_ups,
-    )
 
 
 def handoff_path(child_session_path: str | Path) -> str:
