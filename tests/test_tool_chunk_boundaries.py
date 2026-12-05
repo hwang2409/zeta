@@ -6,7 +6,6 @@ import pytest
 from zeta.protocol.types import ToolCall
 from zeta.skills import SkillCatalog
 from zeta.tools import ToolRegistry
-
 from zeta.tools.bash import _OutputCapture
 
 
