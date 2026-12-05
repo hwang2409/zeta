@@ -207,7 +207,10 @@ class ToolProcess(asyncio.subprocess.Process):
     def close_pipes(self) -> None:
         """Discard local stdio after stopping, even if descendants hold it open."""
         if self.stdin is not None:
-            self.stdin.transport.abort()
+            if self.stdin.transport.get_write_buffer_size():
+                self.stdin.transport.abort()
+            else:
+                self.stdin.close()
         for fd in (1, 2):
             if pipe := self._transport.get_pipe_transport(fd):
                 pipe.close()
