@@ -929,13 +929,9 @@ def test_recursive_agent_send_is_bounded_after_wrapping(
         ),
     )
     panel = AgentCard._expanded_panel(
-        ToolCall("lead", "agent", {"description": "storage lead"}),
+        Text("storage lead"),
         AgentCard._tail_lines(snapshot, root, MAX_TAIL_LINES),
-        elapsed_seconds=1.0,
-        turns_used=1,
-        depth=1,
     )
-    assert panel is not None
     output = StringIO()
     Console(
         file=output,

@@ -11,11 +11,13 @@ import subprocess
 import sys
 from asyncio import unix_events
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future
 from pathlib import Path
 from threading import Thread
 from typing import IO, Any
 
-from ...core.process_env import subprocess_env
+from ..process_env import subprocess_env
+from .child_exit import observe_child_exit
 
 _LAUNCHER_START_TIMEOUT_SECONDS = 10.0
 _POSIX_SPAWN_SETSID_SUPPORTED: bool | None = None
@@ -88,33 +90,26 @@ class _SpawnedProcess:
         self._transport = transport
         self._loop = asyncio.get_running_loop()
         self._exited = self._loop.create_future()
-        try:
-            Thread(target=self._wait_for_exit, daemon=True).start()
-        except RuntimeError:
-            # If no watcher thread could start, the loop still owns the child.
-            self._loop.call_soon(self._poll_exit)
-            raise
-
-    def _poll_exit(self) -> None:
-        try:
-            result = os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
-        except ChildProcessError:
-            self._reap(False)
-        else:
-            if result is None:
-                self._loop.call_later(0.01, self._poll_exit)
-            else:
-                self._observed_exit()
 
     def _wait_for_exit(self) -> None:
-        # Like asyncio's threaded watcher, but only observe exit. Reaping here would
-        # allow PID reuse before the event loop had finished signaling the group.
         try:
-            os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT)
+            observe_child_exit(self.pid)
         except ChildProcessError:
-            self._loop.call_soon_threadsafe(self._reap, False)
+            self._loop.call_soon_threadsafe(self._finish_reap, None)
+        except OSError as error:
+            # Retire event-loop signaling before the worker reaps on observer failure.
+            retired: Future[None] = Future()
+            self._loop.call_soon_threadsafe(self._retire_signaling, retired)
+            retired.result()
+            self._loop.call_soon_threadsafe(self._finish_reap, self._wait_status(), error)
         else:
             self._loop.call_soon_threadsafe(self._observed_exit)
+
+    def _retire_signaling(self, retired: Future[None]) -> None:
+        try:
+            self.kill()
+        finally:
+            retired.set_result(None)
 
     def _observed_exit(self) -> None:
         self._exit_observed = True
@@ -130,18 +125,29 @@ class _SpawnedProcess:
         ):
             self._reap()
 
-    def _reap(self, owned: bool = True) -> None:
+    def _wait_status(self) -> int | None:
+        try:
+            return os.waitpid(self.pid, 0)[1]
+        except ChildProcessError:
+            return None
+
+    def _reap(self) -> None:
+        self._finish_reap(self._wait_status())
+
+    def _finish_reap(self, status: int | None, error: OSError | None = None) -> None:
         if self._force is not None:
             self._force.cancel()
             self._force = None
-        try:
-            status = os.waitpid(self.pid, 0)[1] if owned else None
-        except ChildProcessError:
-            status = None
         self.returncode = os.waitstatus_to_exitcode(status) if status is not None else 255
+        if error is not None:
+            # Close even inherited pipes, after asyncio finishes connecting them.
+            self._transport._call(self._transport.close)
         self._transport._process_exited(self.returncode)
         if not self._exited.done():
-            self._exited.set_result(None)
+            if error is None:
+                self._exited.set_result(None)
+            else:
+                self._exited.set_exception(error)
 
     async def wait_reaped(self) -> None:
         await _join_cleanup(self._exited)
@@ -150,7 +156,7 @@ class _SpawnedProcess:
         return self.returncode
 
     def _signal(self, signum: int) -> None:
-        # The event loop owns both this syscall and waitpid. No other waiter reaps this PID.
+        # Only the loop signals. Reaping cannot begin until signaling is retired.
         if self.returncode is None:
             with contextlib.suppress(ProcessLookupError):
                 if self.group_ready:
@@ -190,6 +196,10 @@ class _SpawnedProcess:
 
 
 class ToolProcess(asyncio.subprocess.Process):
+    async def wait(self) -> int:
+        await asyncio.shield(self._transport.owner._exited)
+        return await super().wait()
+
     async def stop(self, grace: float) -> None:
         """Signal this owned group and wait for its leader to be reaped."""
         await asyncio.shield(self._transport.owner.begin_stop(grace))
@@ -262,23 +272,36 @@ async def create_tool_subprocess_shell(
             asyncio.streams._DEFAULT_LIMIT, loop
         )
         waiter = loop.create_future()
-        transport = _ToolSubprocessTransport(
-            loop,
-            protocol,
-            (sys.executable, "-c", _LAUNCHER, str(niceness), command),
-            False,
-            stdin,
-            stdout,
-            stderr,
-            0,
-            waiter=waiter,
-            cwd_fd=cwd_fd,
-            pass_fds=tuple(pass_fds),
-            env=dict(env),
-        )
-        proc = transport.owner
+        child: Future[_SpawnedProcess | None] = Future()
+
+        def watch_child() -> None:
+            if (process := child.result()) is not None:
+                process._wait_for_exit()
+
+        # Fail before spawning if there is no thread to observe the child.
+        Thread(target=watch_child, daemon=True).start()
         try:
+            transport = _ToolSubprocessTransport(
+                loop,
+                protocol,
+                (sys.executable, "-c", _LAUNCHER, str(niceness), command),
+                False,
+                stdin,
+                stdout,
+                stderr,
+                0,
+                waiter=waiter,
+                cwd_fd=cwd_fd,
+                pass_fds=tuple(pass_fds),
+                env=dict(env),
+            )
+            proc = transport.owner
             proc.watch(transport)
+        except BaseException:
+            child.set_result(None)
+            raise
+        child.set_result(proc)
+        try:
             if on_spawn is not None:
                 on_spawn(proc.pid)
             await asyncio.shield(waiter)
