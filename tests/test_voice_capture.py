@@ -22,6 +22,7 @@ from unittest.mock import Mock
 import pytest
 
 from tests.support.owned import await_or_fail
+from zeta.core.process.child_exit import observe_child_exit
 from zeta.voice import _capture_supervisor, audio, whisper_cpp
 from zeta.voice.audio import (
     MAX_PCM_BYTES,
@@ -95,6 +96,7 @@ async def test_capture_supervisor_stops_and_reaps_ffmpeg_on_control_eof(
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(not hasattr(os, "waitid"), reason="requires os.waitid to inject an intermediate status")
 @pytest.mark.parametrize("owner", ["transcription", "capture"])
 async def test_voice_owner_can_cancel_after_intermediate_child_status(
     owner: str, monkeypatch: pytest.MonkeyPatch,
@@ -377,7 +379,6 @@ async def test_spawned_cancel_never_signals_after_wait_worker_reaps(monkeypatch:
     reaped = threading.Event()
     signals_after_reap = []
     real_waitpid = os.waitpid
-    real_waitid = os.waitid
     real_killpg = os.killpg
     real_poll = subprocess.Popen.poll
     release_r, release_w = os.pipe()
@@ -397,10 +398,10 @@ async def test_spawned_cancel_never_signals_after_wait_worker_reaps(monkeypatch:
                     reaped.set()
                 return result
 
-            def waitid(kind: int, pid: int, options: int) -> os.waitid_result | None:
+            def observe(pid: int) -> None:
                 if pid == child.pid:
                     waiting.set()
-                return real_waitid(kind, pid, options)
+                observe_child_exit(pid)
 
             def poll(popen: subprocess.Popen[bytes]) -> int | None:
                 status = real_poll(popen)
@@ -417,15 +418,15 @@ async def test_spawned_cancel_never_signals_after_wait_worker_reaps(monkeypatch:
                     signals_after_reap.append(sig)
                 else:
                     os.write(release_w, b"x")
-                    real_waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+                    observe_child_exit(pid)
                     assert not reaped.is_set(), "owner reaped before its group signal finished"
 
             with monkeypatch.context() as patch:
                 patch.setattr(os, "waitpid", waitpid)
-                patch.setattr(os, "waitid", waitid)
+                patch.setattr("zeta.voice.process.observe_child_exit", observe)
                 patch.setattr(os, "killpg", killpg)
                 # Keep the real spawn and pipe readers; supply the gated leader at Popen.
-                patch.setattr("zeta.voice.process.subprocess.Popen", lambda *args, **kwargs: child)
+                patch.setattr(subprocess, "Popen", lambda *args, **kwargs: child)
                 patch.setattr(child, "poll", lambda: poll(child))
                 process = await OwnedProcess.spawn(["unused"])
                 waiter = asyncio.create_task(asyncio.wait_for(process.wait(), 10))
