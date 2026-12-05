@@ -6,7 +6,6 @@ import asyncio
 import json
 import os
 import shlex
-import signal
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -431,7 +430,8 @@ async def test_hook_subprocess_scrubs_credentials_and_keeps_session_env(
         "'zeta_home': os.environ.get('ZETA_HOME'),"
         "'tokenizers': os.environ.get('TOKENIZERS_PARALLELISM'),"
         "'session': os.environ.get('ZETA_SESSION_ID'),"
-        "'active': os.environ.get('ZETA_HOOK_ACTIVE')}))"
+        "'active': os.environ.get('ZETA_HOOK_ACTIVE'),"
+        "'stdout_discarded': os.path.samestat(os.fstat(1), os.stat(os.devnull))}))"
     )
 
     result = await HookManager((), session_id="session-1")._run(
@@ -445,6 +445,7 @@ async def test_hook_subprocess_scrubs_credentials_and_keeps_session_env(
     assert environment["tokenizers"] == "true"
     assert environment["session"] == "session-1"
     assert environment["active"] == "1"
+    assert environment["stdout_discarded"] is True
 
 
 @pytest.mark.asyncio
@@ -474,12 +475,9 @@ async def test_tool_filter_and_event_payload(tmp_path: Path) -> None:
 
 
 @pytest.fixture
-async def hook_process_group(
-    monkeypatch: pytest.MonkeyPatch,
-) -> AsyncIterator[tuple[str, asyncio.Future[asyncio.StreamReader]]]:
+async def hook_process_group() -> AsyncIterator[tuple[str, asyncio.Future[asyncio.StreamReader]]]:
     connected: asyncio.Future[asyncio.StreamReader] = asyncio.get_running_loop().create_future()
     writers: list[asyncio.StreamWriter] = []
-    processes: list[asyncio.subprocess.Process] = []
 
     def accept(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         writers.append(writer)
@@ -490,8 +488,8 @@ async def hook_process_group(
     # The child holds its socket open until killed. EOF proves termination;
     # an absent delayed marker could pass before a surviving child ran.
     child = (
-        "import socket; "
-        f"s = socket.create_connection(('127.0.0.1', {port})); "
+        "import signal,socket; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        f"s = socket.create_connection(('127.0.0.1', {port}), timeout=30); "
         "s.recv(1)"
     )
     parent = (
@@ -499,31 +497,12 @@ async def hook_process_group(
         f"subprocess.Popen([sys.executable, '-c', {child!r}], "
         "stderr=subprocess.DEVNULL).wait()"
     )
-    create_process = asyncio.create_subprocess_exec
-
-    async def create_ready_process(*args: str, **kwargs: object) -> asyncio.subprocess.Process:
-        process = await create_process(*args, **kwargs)
-        processes.append(process)
-        # Start the hook's timeout only after its child exists. Keep the real
-        # subprocess, timeout, cancellation, and process-group cleanup paths.
-        await asyncio.wait_for(asyncio.shield(connected), timeout=10)
-        return process
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_ready_process)
     try:
         yield "exec " + _python_command(parent), connected
     finally:
-        # Clean up survivors even when a regression makes the EOF assertion fail.
-        for process in processes:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except (PermissionError, ProcessLookupError):
-                pass
         for writer in writers:
             writer.close()
         server.close()
-        for process in processes:
-            await asyncio.wait_for(process.wait(), timeout=10)
         for writer in writers:
             await asyncio.wait_for(writer.wait_closed(), timeout=10)
         await asyncio.wait_for(server.wait_closed(), timeout=10)
@@ -532,16 +511,21 @@ async def hook_process_group(
 @pytest.mark.asyncio
 async def test_timeout_kills_hook_process_group(
     hook_process_group: tuple[str, asyncio.Future[asyncio.StreamReader]],
+    hook_deadline: asyncio.Future[asyncio.Timeout],
 ) -> None:
     command, connected = hook_process_group
     manager = HookManager((), session_id="session-1")
-    result = await manager._run(
-        Hook("session_start", command, timeout_seconds=0.05), {},
-    )
-
-    assert result.timed_out is True
-    reader = connected.result()
-    assert await asyncio.wait_for(reader.read(), timeout=10) == b""
+    task = asyncio.create_task(manager._run(Hook("session_start", command, timeout_seconds=60), {}))
+    try:
+        reader = await asyncio.wait_for(asyncio.shield(connected), timeout=10)
+        deadline = await asyncio.wait_for(hook_deadline, timeout=10)
+        deadline.reschedule(asyncio.get_running_loop().time())
+        result = await asyncio.wait_for(task, timeout=10)
+        assert result.timed_out is True
+        assert await asyncio.wait_for(reader.read(), timeout=10) == b""
+    finally:
+        task.cancel()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=10)
 
 
 @pytest.mark.asyncio
@@ -557,16 +541,35 @@ async def test_cancellation_kills_hook_process_group(
         reader = await asyncio.wait_for(asyncio.shield(connected), timeout=10)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await task
+            await asyncio.wait_for(task, timeout=10)
         assert await asyncio.wait_for(reader.read(), timeout=10) == b""
     finally:
         task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=10)
+
+
+@pytest.fixture
+async def hook_deadline(monkeypatch: pytest.MonkeyPatch) -> asyncio.Future[asyncio.Timeout]:
+    entered = asyncio.get_running_loop().create_future()
+    timeout = asyncio.timeout
+
+    def capture(delay: float | None) -> asyncio.Timeout:
+        deadline = timeout(delay)
+        if delay == 60:
+            entered.set_result(deadline)
+        return deadline
+
+    monkeypatch.setattr(asyncio, "timeout", capture)
+    return entered
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel", [False, True], ids=["timeout", "cancel"])
-async def test_hook_settles_with_detached_stderr(cancel: bool) -> None:
+async def test_hook_never_signals_after_reap_with_detached_stderr(
+    cancel: bool,
+    hook_deadline: asyncio.Future[asyncio.Timeout],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     connected: asyncio.Future[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = (
         asyncio.get_running_loop().create_future()
     )
@@ -577,27 +580,69 @@ async def test_hook_settles_with_detached_stderr(cancel: bool) -> None:
     # The socket proves the descendant is alive and lets the test release it
     # even when the runner hangs. The socket timeout is a backup watchdog.
     child = (
-        "import os,socket; "
+        "import socket,sys; "
         f"s = socket.create_connection(('127.0.0.1', {port}), timeout=30); "
-        "s.sendall(str(os.getppid()).encode() + b'\\n'); s.recv(1)"
+        "s.sendall(sys.argv[1].encode() + b'\\n'); s.recv(1)"
     )
     parent = (
-        "import subprocess,sys; "
-        f"subprocess.Popen([sys.executable, '-c', {child!r}, 'zeta-hook-stderr-regression'], "
-        "start_new_session=True).wait()"
+        "import os,subprocess,sys; "
+        f"subprocess.Popen([sys.executable, '-c', {child!r}, str(os.getpid())], "
+        "start_new_session=True)"
     )
     hook = Hook(
-        "pre_tool", "exec " + _python_command(parent),
-        timeout_seconds=30 if cancel else 2, on_error="deny",
+        "pre_tool", "exec " + _python_command(parent), timeout_seconds=60, on_error="deny",
     )
+    pid = None
+    loop = asyncio.get_running_loop()
+    exited: asyncio.Queue[int] = asyncio.Queue()
+    post_reap_signals: list[tuple[int, int]] = []
+    waitid, waitpid = os.waitid, os.waitpid
+    wait_flags = os.WEXITED | os.WNOWAIT | os.WNOHANG
+
+    def observe_waitpid(target: int, options: int) -> tuple[int, int]:
+        result = waitpid(target, options)
+        if result[0] > 0:
+            loop.call_soon_threadsafe(exited.put_nowait, result[0])
+        return result
+
+    def observe_waitid(idtype: int, target: int, options: int):
+        result = waitid(idtype, target, options)
+        if result is not None:
+            loop.call_soon_threadsafe(exited.put_nowait, result.si_pid)
+        return result
+
+    def guard_signal(send):
+        def observe(target: int, signum: int) -> None:
+            if target == pid:
+                try:
+                    waitid(os.P_PID, target, wait_flags)
+                except ChildProcessError:
+                    # Never forward a signal that could hit a recycled PID or PGID.
+                    post_reap_signals.append((target, signum))
+                    return
+            send(target, signum)
+
+        return observe
+
+    # test-contract: gate on asyncio's actual reap or the owner's non-reaping observation.
+    monkeypatch.setattr(os, "waitpid", observe_waitpid)
+    monkeypatch.setattr(os, "waitid", observe_waitid)
+    monkeypatch.setattr(os, "killpg", guard_signal(os.killpg))
+    monkeypatch.setattr(os, "kill", guard_signal(os.kill))
     manager = HookManager((hook,), session_id="session-1")
     task = asyncio.create_task(manager.pre_tool("bash", {}))
     try:
         reader, _ = await asyncio.wait_for(asyncio.shield(connected), timeout=10)
         # test-contract: transport fixture socket carries a PID, not serve JSON-RPC.
         pid = int(await asyncio.wait_for(reader.readline(), timeout=10))
+        deadline = await asyncio.wait_for(hook_deadline, timeout=10)
+        while await asyncio.wait_for(exited.get(), 10) != pid:
+            pass
+        assert not reader.at_eof()
         if cancel:
             task.cancel()
+        else:
+            deadline.reschedule(loop.time())
         done, _ = await asyncio.wait({task}, timeout=10)
         assert task in done, "hook did not settle while detached stderr was open"
         if cancel:
@@ -605,9 +650,10 @@ async def test_hook_settles_with_detached_stderr(cancel: bool) -> None:
                 task.result()
         else:
             assert task.result() == 'hook pre_tool timed out; on_error = "deny"'
-        with pytest.raises(ProcessLookupError):
-            os.kill(pid, 0)
+        with pytest.raises(ChildProcessError):
+            waitid(os.P_PID, pid, wait_flags)
         assert not reader.at_eof()
+        assert post_reap_signals == [], "hook attempted a numeric signal after reaping its leader"
     finally:
         server.close()
         try:

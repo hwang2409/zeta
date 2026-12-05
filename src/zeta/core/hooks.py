@@ -7,7 +7,6 @@ import json
 import math
 import os
 import re
-import signal
 import tomllib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -15,6 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ..storage_format import reject_unknown_keys
+from ..tools._shared.tool_spawn import create_tool_subprocess_shell
 from .process_env import subprocess_env
 
 
@@ -246,34 +246,47 @@ class HookManager:
             subprocess_env, {"ZETA_SESSION_ID": self.session_id, HOOK_ACTIVE_ENV: "1"}
         )
         output = _event_payload(event)
-        creation_task = asyncio.create_task(
-            asyncio.create_subprocess_exec(
-                "sh",
-                "-c",
+        try:
+            process = await create_tool_subprocess_shell(
                 hook.command,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
                 env=environment,
-                start_new_session=True,
             )
-        )
-        stderr_task: asyncio.Task[str] | None = None
+        except OSError as exc:
+            return _CommandResult(None, _sanitize_text(str(exc)))
+
+        stdin, stderr = process.stdin, process.stderr
+        assert stdin is not None and stderr is not None
+        stderr_task = asyncio.create_task(_read_stderr(stderr))
         completed = False
+
+        async def stop_and_close_pipes() -> None:
+            # Stop before closing stderr: its open pipe keeps the group owned.
+            await process.stop(grace=0)
+            if stdin.transport.get_write_buffer_size():
+                stdin.transport.abort()
+            else:
+                stdin.close()
+            # A detached descendant can still hold stderr open after the stop.
+            if pipe := process._transport.get_pipe_transport(2):
+                pipe.close()
+            stderr_task.cancel()
+            await asyncio.gather(stderr_task, return_exceptions=True)
+            await process.wait()
+
         try:
-            process = await asyncio.shield(creation_task)
-            assert process.stdin is not None and process.stderr is not None
-            stderr_task = asyncio.create_task(_read_stderr(process.stderr))
             try:
                 async with asyncio.timeout(hook.timeout_seconds):
                     try:
-                        process.stdin.write(output)
-                        await process.stdin.drain()
+                        stdin.write(output)
+                        await stdin.drain()
                     except (BrokenPipeError, ConnectionResetError):
                         # A hook may exit without reading stdin; its exit status still decides.
                         pass
                     finally:
-                        process.stdin.close()
+                        stdin.close()
                     result = _CommandResult(await process.wait(), await stderr_task)
             except TimeoutError:
                 return _CommandResult(None, "", timed_out=True)
@@ -283,7 +296,7 @@ class HookManager:
             return _CommandResult(None, _sanitize_text(str(exc)))
         finally:
             if not completed:
-                cleanup = asyncio.create_task(_stop_process(creation_task, stderr_task))
+                cleanup = asyncio.create_task(stop_and_close_pipes())
                 cancelled = None
                 while not cleanup.done():
                     try:
@@ -438,31 +451,3 @@ async def _read_stderr(stream: asyncio.StreamReader) -> str:
         if len(chunk) > remaining:
             truncated = True
     return _sanitize_text(output.decode(errors="replace"), truncated=truncated)
-
-
-async def _stop_process(
-    creation_task: asyncio.Task[asyncio.subprocess.Process],
-    stderr_task: asyncio.Task[str] | None,
-) -> None:
-    try:
-        process = await creation_task
-    except Exception:
-        # The spawn failure is reported by the runner; there is no child to stop.
-        return
-    try:
-        # start_new_session makes the child PID the group ID even after the child exits.
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    # Detached descendants can keep pipes open after the whole group is gone.
-    assert process.stdin is not None
-    if process.stdin.transport.get_write_buffer_size():
-        process.stdin.transport.abort()
-    else:
-        process.stdin.close()
-    if pipe := process._transport.get_pipe_transport(2):
-        pipe.close()
-    if stderr_task is not None:
-        stderr_task.cancel()
-        await asyncio.gather(stderr_task, return_exceptions=True)
-    await process.wait()
