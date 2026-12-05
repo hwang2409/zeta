@@ -3555,7 +3555,7 @@ def test_default_credential_store_bootstraps_codex_auth_without_zeta_home(
         )
     )
 
-    store = credential_store("codex")
+    store = credential_store("codex", home=tmp_path / "zeta")
     assert store is not None
     assert store.bootstrap() == OAuthTokens(
         access_token(), "home-refresh", 4_000_000_000.0

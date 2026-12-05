@@ -76,6 +76,11 @@ def _python(*parts: str) -> str:
     return shlex.join((sys.executable, "-c", *parts))
 
 
+def _direct_python_worker(code: str) -> str:
+    """Run Python as the group leader, with no shell parent to orphan it."""
+    return "exec " + _python(code)
+
+
 def _renderable_plain(renderable: object, *, width: int = 80) -> str:
     output = StringIO()
     Console(file=output, width=width, force_terminal=True).print(renderable)
@@ -1785,30 +1790,6 @@ def test_identity_incomplete_child_idle_shows_only_bounded_diagnostic() -> None:
     assert rendered.style == theme.ERROR
 
 
-def test_child_question_withdrawn_notification_renders_text() -> None:
-    from zeta.protocol.types import StreamEventType
-    from zeta.tui.render import render_agent_notification
-
-    rendered = render_agent_notification(
-        StreamEvent(
-            StreamEventType.AGENT_NOTIFICATION,
-            data={
-                "kind": "child_question_withdrawn",
-                "child_instance_id": "root:208",
-                "question_id": "b2517c6f0fbb448e86dbb8b34fe0fbc0",
-                "description": "child question withdrawn",
-                "status": "withdrawn",
-                "text": "question withdrawn: child finished",
-            },
-        )
-    )
-
-    assert rendered is not None
-    plain = _renderable_plain(rendered)
-    assert "withdraw ← child :208" in plain
-    assert "b2517c6f0fbb448e86dbb8b34fe0fbc0" in plain
-    assert "question withdrawn: child finished" not in plain
-
 def test_child_question_notification_strips_terminal_controls() -> None:
     from zeta.protocol.types import StreamEventType
     from zeta.tui.render import render_agent_notification
@@ -1834,29 +1815,6 @@ def test_child_question_notification_strips_terminal_controls() -> None:
     assert "first line" in plain
     assert "second" in plain
     assert "words" in plain
-
-
-def test_child_question_withdrawn_notification_ignores_legacy_text() -> None:
-    from zeta.protocol.types import StreamEventType
-    from zeta.tui.render import render_agent_notification
-
-    rendered = render_agent_notification(
-        StreamEvent(
-            StreamEventType.AGENT_NOTIFICATION,
-            data={
-                "kind": "child_question_withdrawn",
-                "child_instance_id": "root:208",
-                "question_id": "question-1",
-                "text": "first line\tsecond\x1b[2J\x9b31m\x07 words",
-            },
-        )
-    )
-
-    assert rendered is not None
-    plain = _renderable_plain(rendered)
-    assert "withdraw ← child :208" in plain
-    assert "question-1" in plain
-    assert "first line" not in plain
 
 
 def test_tui_renders_task_exit_and_ignores_unknown_kind() -> None:
@@ -3365,35 +3323,38 @@ async def test_close_cancelled_midway_still_terminates_all_groups(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     tasks = BackgroundTaskRegistry(term_grace=0.25)
-    task_ids = [
-        await tasks.start(
-            _python("import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"),
-            tmp_path,
-        )
-        for _ in range(3)
-    ]
-    term_sent = asyncio.Event()
+    command = _direct_python_worker("import time; time.sleep(30)")
+    for _ in range(3):
+        await tasks.start(command, tmp_path)
+    term_groups: set[int] = set()
+    killed_groups: set[int] = set()
     real_killpg = os.killpg
     owned = {record.pid for record in tasks.records}
 
     def signal_group(pgid: int, signum: signal.Signals) -> None:
         if pgid in owned and signum == signal.SIGTERM:
-            term_sent.set()
+            if not term_groups:
+                closing.cancel()
+            term_groups.add(pgid)
             return
         real_killpg(pgid, signum)
+        if pgid in owned and signum == signal.SIGKILL:
+            killed_groups.add(pgid)
 
-    # test-contract: seam cancellation immediately after the owned stop reached TERM.
+    # test-contract: seam cancel close synchronously at the first owned TERM.
     monkeypatch.setattr(os, "killpg", signal_group)
     try:
         closing = asyncio.create_task(tasks.close())
-        await asyncio.wait_for(term_sent.wait(), 10)
-        closing.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(closing, 10)
 
-        assert all(not _group_exists(record.pid) for record in tasks.records)
+        assert term_groups == killed_groups == owned
+        assert all(
+            not record.running and record.exit_code == -signal.SIGKILL
+            for record in tasks.records
+        )
+        assert all(not _group_exists(pgid) for pgid in owned)
         assert await tasks.close() == ()
-        assert len(task_ids) == 3
     finally:
         for record in tasks.records:
             kill_group_if_present(record.pid)
@@ -3418,7 +3379,9 @@ async def test_close_terminates_many_tasks_in_one_grace_period(
     tasks = BackgroundTaskRegistry(term_grace=0.25)
     task_ids = [
         await tasks.start(
-            _python("import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"),
+            _direct_python_worker(
+                "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"
+            ),
             tmp_path,
         )
         for _ in range(20)
@@ -3429,6 +3392,51 @@ async def test_close_terminates_many_tasks_in_one_grace_period(
     # test-contract: complexity shutdown cost is one batch, not one grace per task
     assert termination_batches == [len(task_ids)]
     assert all(not _group_exists(tasks.records[index].pid) for index in range(len(task_ids)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_caller", [False, True], ids=["normal-close", "caller-cancel"])
+async def test_close_terminates_owned_groups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_caller: bool
+) -> None:
+    tasks = BackgroundTaskRegistry(term_grace=0.25)
+    command = _direct_python_worker("import time; time.sleep(30)")
+    term_groups: set[int] = set()
+    real_killpg = os.killpg
+
+    def signal_group(pgid: int, signum: int) -> None:
+        real_killpg(pgid, signum)
+        if pgid in owned and signum == signal.SIGTERM:
+            if cancel_caller and not term_groups:
+                closing.cancel()
+            term_groups.add(pgid)
+
+    try:
+        for _ in range(2):
+            await tasks.start(command, tmp_path)
+        owned = {record.pid for record in tasks.records}
+        # test-contract: seam cancel the caller at the first real owned TERM.
+        monkeypatch.setattr(os, "killpg", signal_group)
+        closing = asyncio.create_task(tasks.close())
+        if cancel_caller:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(closing, 10)
+        else:
+            assert await asyncio.wait_for(closing, 10) == tuple(
+                record.task_id for record in tasks.records
+            )
+
+        assert term_groups == owned
+        assert all(
+            not record.running and record.exit_code == -signal.SIGTERM
+            for record in tasks.records
+        )
+        assert all(not _group_exists(pgid) for pgid in owned)
+        assert await tasks.close() == ()
+    finally:
+        for record in tasks.records:
+            kill_group_if_present(record.pid)
+        await tasks.close()
 
 
 @pytest.mark.asyncio

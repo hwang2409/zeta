@@ -20,11 +20,14 @@ from zeta.agent.recovery_lease import activate_agent_children
 from zeta.core import agent_progress, agent_state
 from zeta.core.child_runs import LoadedAgentLifecycle, read_child_lifecycle
 from zeta.core.store import ConversationStore
-from zeta.protocol.types import TextContent, ToolCall
+from zeta.protocol.types import StreamEvent, StreamEventType, TextContent, ToolCall
 from zeta.providers.completion import owned_completion
 from zeta.runtime.loop import AgentLoop
+from zeta.server.handlers.history_projection import _history_entry_rows
 from zeta.skills import SkillCatalog
 from zeta.skills.agent_catalog import AgentCatalog
+from zeta.tools.agent import _read_agent_status
+from zeta.tui.render import render_event
 
 
 def _loop(store):
@@ -160,6 +163,13 @@ async def test_recovery_preserves_activated_episode_across_notice_interruption(t
                 f"child-recovered:{run_id}:1", f"child-recovered:{run_id}:2",
             ]
             assert not store.agent_completion_notifications_by_child()
+            status, = _read_agent_status(store, requested_handle=run_id)
+            assert status["state"] == "running"
+            for notice in notices:
+                assert render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=notice.data)) is None
+                row, = _history_entry_rows(notice, {}, fidelity=True)
+                assert row["notification"]["logical_id"] == notice.data["logical_id"]
+                assert "recovered" in row["content"][0]["text"]
         finally:
             await await_or_fail(loop.close(), what="close recovered runtime")
 

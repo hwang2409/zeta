@@ -12,11 +12,13 @@ import subprocess
 import sys
 from asyncio import unix_events
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from concurrent.futures import Future
 from pathlib import Path
 from threading import Thread
 from typing import IO, Any
 
-from ...core.process_env import subprocess_env
+from ..process_env import subprocess_env
+from .child_exit import observe_child_exit
 
 _LAUNCHER_START_TIMEOUT_SECONDS = 10.0
 _POSIX_SPAWN_SETSID_SUPPORTED: bool | None = None
@@ -70,7 +72,7 @@ class _SpawnedProcess:
         pid: int,
         *,
         stdin: IO[bytes] | None,
-        stdout: IO[bytes],
+        stdout: IO[bytes] | None,
         stderr: IO[bytes] | None,
         ready: IO[bytes],
     ) -> None:
@@ -91,33 +93,26 @@ class _SpawnedProcess:
         self._loop = asyncio.get_running_loop()
         self._exited = self._loop.create_future()
         self.leader_exited = asyncio.Event()
-        try:
-            Thread(target=self._wait_for_exit, daemon=True).start()
-        except RuntimeError:
-            # If no watcher thread could start, the loop still owns the child.
-            self._loop.call_soon(self._poll_exit)
-            raise
-
-    def _poll_exit(self) -> None:
-        try:
-            result = os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
-        except ChildProcessError:
-            self._reap(False)
-        else:
-            if result is None:
-                self._loop.call_later(0.01, self._poll_exit)
-            else:
-                self._observed_exit()
 
     def _wait_for_exit(self) -> None:
-        # Like asyncio's threaded watcher, but only observe exit. Reaping here would
-        # allow PID reuse before the event loop had finished signaling the group.
         try:
-            os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT)
+            observe_child_exit(self.pid)
         except ChildProcessError:
-            self._loop.call_soon_threadsafe(self._reap, False)
+            self._loop.call_soon_threadsafe(self._finish_reap, None)
+        except OSError as error:
+            # Retire event-loop signaling before the worker reaps on observer failure.
+            retired: Future[None] = Future()
+            self._loop.call_soon_threadsafe(self._retire_signaling, retired)
+            retired.result()
+            self._loop.call_soon_threadsafe(self._finish_reap, self._wait_status(), error)
         else:
             self._loop.call_soon_threadsafe(self._observed_exit)
+
+    def _retire_signaling(self, retired: Future[None]) -> None:
+        try:
+            self.kill()
+        finally:
+            retired.set_result(None)
 
     def _observed_exit(self) -> None:
         self.leader_exited.set()
@@ -133,19 +128,30 @@ class _SpawnedProcess:
         ):
             self._reap()
 
-    def _reap(self, owned: bool = True) -> None:
+    def _wait_status(self) -> int | None:
+        try:
+            return os.waitpid(self.pid, 0)[1]
+        except ChildProcessError:
+            return None
+
+    def _reap(self) -> None:
+        self._finish_reap(self._wait_status())
+
+    def _finish_reap(self, status: int | None, error: OSError | None = None) -> None:
         self.leader_exited.set()
         if self._force is not None:
             self._force.cancel()
             self._force = None
-        try:
-            status = os.waitpid(self.pid, 0)[1] if owned else None
-        except ChildProcessError:
-            status = None
         self.returncode = os.waitstatus_to_exitcode(status) if status is not None else 255
+        if error is not None:
+            # Close even inherited pipes, after asyncio finishes connecting them.
+            self._transport._call(self._transport.close)
         self._transport._process_exited(self.returncode)
         if not self._exited.done():
-            self._exited.set_result(None)
+            if error is None:
+                self._exited.set_result(None)
+            else:
+                self._exited.set_exception(error)
 
     async def wait_reaped(self) -> None:
         await _join_cleanup(self._exited)
@@ -154,7 +160,7 @@ class _SpawnedProcess:
         return self.returncode
 
     def _signal(self, signum: int) -> None:
-        # The event loop owns both this syscall and waitpid. No other waiter reaps this PID.
+        # Only the loop signals. Reaping cannot begin until signaling is retired.
         if self.returncode is None:
             with contextlib.suppress(ProcessLookupError):
                 if self.group_ready:
@@ -198,14 +204,24 @@ class ToolProcess(asyncio.subprocess.Process):
         """Observe exit without releasing ownership of the process group."""
         await self._transport.owner.leader_exited.wait()
 
-    def close_pipes(self) -> None:
-        if self.returncode is None:
-            raise RuntimeError("tool process must be reaped before closing its transport")
-        self._transport.close()
+    async def wait(self) -> int:
+        await asyncio.shield(self._transport.owner._exited)
+        return await super().wait()
 
     async def stop(self, grace: float) -> None:
         """Signal this owned group and wait for its leader to be reaped."""
         await asyncio.shield(self._transport.owner.begin_stop(grace))
+
+    def close_pipes(self) -> None:
+        """Discard local stdio after stopping, even if descendants hold it open."""
+        if self.stdin is not None:
+            if self.stdin.transport.get_write_buffer_size():
+                self.stdin.transport.abort()
+            else:
+                self.stdin.close()
+        for fd in (1, 2):
+            if pipe := self._transport.get_pipe_transport(fd):
+                pipe.close()
 
 
 class _ToolSubprocessTransport(unix_events._UnixSubprocessTransport):  # type: ignore[attr-defined]
@@ -293,24 +309,37 @@ async def _create_tool_subprocess(
         loop = asyncio.get_running_loop()
         protocol = asyncio.subprocess.SubprocessStreamProtocol(limit, loop)
         waiter = loop.create_future()
-        transport = _ToolSubprocessTransport(
-            loop,
-            protocol,
-            (sys.executable, "-c", _LAUNCHER, str(niceness), json.dumps(argv)),
-            False,
-            stdin,
-            stdout,
-            stderr,
-            0,
-            waiter=waiter,
-            cwd_fd=cwd_fd,
-            pass_fds=tuple(pass_fds),
-            env=dict(env),
-        )
-        proc = transport.owner
-        proc.prepare = prepare
+        child: Future[_SpawnedProcess | None] = Future()
+
+        def watch_child() -> None:
+            if (process := child.result()) is not None:
+                process._wait_for_exit()
+
+        # Fail before spawning if there is no thread to observe the child.
+        Thread(target=watch_child, daemon=True).start()
         try:
+            transport = _ToolSubprocessTransport(
+                loop,
+                protocol,
+                (sys.executable, "-c", _LAUNCHER, str(niceness), json.dumps(argv)),
+                False,
+                stdin,
+                stdout,
+                stderr,
+                0,
+                waiter=waiter,
+                cwd_fd=cwd_fd,
+                pass_fds=tuple(pass_fds),
+                env=dict(env),
+            )
+            proc = transport.owner
+            proc.prepare = prepare
             proc.watch(transport)
+        except BaseException:
+            child.set_result(None)
+            raise
+        child.set_result(proc)
+        try:
             if on_spawn is not None:
                 on_spawn(proc.pid)
             await asyncio.shield(waiter)
@@ -365,10 +394,10 @@ async def _wait_for_launcher(*, process: _SpawnedProcess) -> None:
 
 
 class _PipeOwner:
-    def __init__(self, stdin: int, stderr: int) -> None:
+    def __init__(self, stdin: int, stdout: int, stderr: int) -> None:
         self.opened: set[int] = set()
         self.parent_stdin: IO[bytes] | None = None
-        self.parent_stdout: IO[bytes]
+        self.parent_stdout: IO[bytes] | None = None
         self.parent_stderr: IO[bytes] | None = None
         # Two-way: the launcher says ready, then waits for zeta's go byte.
         parent_ready, self.child_ready = (end.detach() for end in socket.socketpair())
@@ -385,10 +414,14 @@ class _PipeOwner:
             self.opened.add(child_stdin)
         self.child_stdin = child_stdin
 
-        parent_stdout, self.child_stdout = os.pipe()
-        self.opened.update((parent_stdout, self.child_stdout))
-        self.parent_stdout = os.fdopen(parent_stdout, "rb", buffering=0)
-        self.opened.remove(parent_stdout)
+        if stdout == subprocess.PIPE:
+            parent_stdout, self.child_stdout = os.pipe()
+            self.opened.update((parent_stdout, self.child_stdout))
+            self.parent_stdout = os.fdopen(parent_stdout, "rb", buffering=0)
+            self.opened.remove(parent_stdout)
+        else:
+            self.child_stdout = os.open(os.devnull, os.O_WRONLY)
+            self.opened.add(self.child_stdout)
         if stderr == subprocess.PIPE:
             parent_stderr, self.child_stderr = os.pipe()
             self.opened.update((parent_stderr, self.child_stderr))
@@ -405,7 +438,7 @@ class _PipeOwner:
             stderr=self.parent_stderr,
             ready=self.parent_ready,
         )
-        self.parent_stdin = self.parent_stdout = self.parent_stderr = None  # type: ignore[assignment]
+        self.parent_stdin = self.parent_stdout = self.parent_stderr = None
         self.parent_ready = None  # type: ignore[assignment]
         self.close()
         return process
@@ -455,14 +488,14 @@ def _posix_spawn(
 ) -> _SpawnedProcess:
     if stdin not in (subprocess.PIPE, subprocess.DEVNULL):
         raise ValueError("tool subprocess stdin must be PIPE or DEVNULL")
-    if stdout != subprocess.PIPE:
-        raise ValueError("tool subprocess stdout must be PIPE")
+    if stdout not in (subprocess.PIPE, subprocess.DEVNULL):
+        raise ValueError("tool subprocess stdout must be PIPE or DEVNULL")
     if stderr not in (subprocess.PIPE, subprocess.STDOUT):
         raise ValueError("tool subprocess stderr must be PIPE or STDOUT")
 
     owner: _PipeOwner | None = None
     try:
-        owner = _PipeOwner(stdin, stderr)
+        owner = _PipeOwner(stdin, stdout, stderr)
         inherited = (cwd_fd, owner.child_ready, *pass_fds)
         unavailable = {0, 1, 2, *owner.opened, *inherited}
         child_fds = tuple(

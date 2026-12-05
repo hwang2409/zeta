@@ -274,6 +274,7 @@ def _serve_notices(store):
 @pytest.mark.asyncio
 async def test_cancel_closes_acknowledged_question(tmp_path, monkeypatch, observe):
     from zeta.protocol.types import StreamEvent, StreamEventType
+    from zeta.tui.render import render_event
 
     with ConversationStore(tmp_path / "sessions", cwd=tmp_path) as store:
         loop = _loop(store, monkeypatch, [ScriptedTurn(tool_calls=[ASK, _finish("early")])])
@@ -284,7 +285,10 @@ async def test_cancel_closes_acknowledged_question(tmp_path, monkeypatch, observ
             await await_or_fail(reached.wait(), what="hold for answer")
             card, = _cards(store)
             assert "pending" in _tui_text(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=card.data))
+            question_key = (run_id, card.data["question_id"])
+            assert store.delivery_fold.question_cards[question_key].id == card.id
             store.acknowledge_agent_notification(card.id)
+            assert store.delivery_fold.question_cards[question_key].id == card.id
             canceled = await loop.tool_registry.execute(ToolCall("cancel", "agent_cancel", {"handle": run_id}))
             assert not canceled.get("isError"), canceled
             await await_or_fail(loop._background_owner.wait(), what="finish cancellation")
@@ -294,7 +298,8 @@ async def test_cancel_closes_acknowledged_question(tmp_path, monkeypatch, observ
             assert len(close_cards) == 1, "cancel must close the acknowledged question card once"
             close, = close_cards
             assert close.data["question_id"] == card.data["question_id"]
-            assert "withdrawn" in _tui_text(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=close.data))
+            assert question_key not in store.delivery_fold.question_cards
+            assert render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=close.data)) is None
             assert [row["status"] for row in _serve_notices(store)
                     if row.get("kind") == "child_question_withdrawn"] == ["withdrawn"]
         finally:

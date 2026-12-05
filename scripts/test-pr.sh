@@ -35,7 +35,28 @@ if [ -z "$record" ]; then
 fi
 mkdir -p "$(dirname "$record")"
 
-imported=$(uv run python -c 'import zeta; print(zeta.__file__)')
+isolated() (
+    scratch=$(mktemp -d /tmp/zeta-test-pr.XXXXXXXX) || exit $?
+    trap 'rm -rf -- "$scratch"' EXIT
+    trap 'exit 1' HUP INT TERM
+    export HOME="$scratch/home" ZETA_HOME="$scratch/home/.zeta" TMUX_TMPDIR="$scratch/home/tmux"
+    unset TMUX TMUX_PANE
+    mkdir -m 700 "$HOME" "$ZETA_HOME" "$TMUX_TMPDIR" || exit $?
+    # Isolated stdlib only: validate before uv can import project or plugin code.
+    python3 -I -S - <<'PY' || exit $?
+import os
+import pwd
+from pathlib import Path
+
+real_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
+for name in ("HOME", "ZETA_HOME", "TMUX_TMPDIR"):
+    if Path(os.environ[name]).resolve(strict=True).is_relative_to(real_home):
+        raise SystemExit(f"test-pr: refusing: {name} resolves inside the login home")
+PY
+    "$@"
+)
+
+imported=$(isolated uv run python -c 'import zeta; print(zeta.__file__)')
 source=$(cd "$root/src" && pwd -P)
 case "$(realpath "$imported")" in
     "$source"/*) ;;
@@ -84,10 +105,10 @@ fi
 run() {
     label=$1
     shift
-    command="$*"
+    command="isolated $*"
     printf '\ncommand: %s\n' "$command" | tee -a "$record"
     set +e
-    output=$("$@" 2>&1)
+    output=$(isolated "$@" 2>&1)
     status=$?
     set -e
     printf '%s\n' "$output"

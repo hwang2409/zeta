@@ -53,19 +53,19 @@ MAX_RECEIPT_DESCRIPTION = 60
 
 class _Receipt:
     def __init__(self, header: Text, answer: str, note: str = "", footer: str = "") -> None:
-        self._header = header
+        self.header = header
         self._answer = answer
         self._note = note
         self._footer = footer
 
     @property
     def plain(self) -> str:
-        return f"{self._header.plain} · {self._answer}"
+        return f"{self.header.plain} · {self._answer}"
 
     def __rich_console__(
         self, console: Console, options: ConsoleOptions
     ) -> RenderResult:
-        yield self._header
+        yield self.header
         answer = self._answer.removesuffix(self._note).rstrip() if self._note else self._answer
         lines = console.render_lines(render_markdown(answer), options, pad=False)
         if len(lines) > MAX_RECEIPT_LINES:
@@ -216,11 +216,10 @@ class AgentCard:
         self._output: list[str] = []
         self._finished = False
         self._started_at = time.monotonic()
-        self._elapsed_seconds = 0.0
         self._turns = 0
         self._child_session_path = ""
         self._expanded = call.name.casefold() != "code"
-        self._receipt: RenderableType | None = None
+        self._receipt: Text | _Receipt | Panel | None = None
         self._depth = 1
         self._tail: tuple[_TailLine, ...] = ()
         self._tail_loaded = False
@@ -436,19 +435,10 @@ class AgentCard:
                 lines.extend(_TailLine(line, wrap=True) for line in send_lines)
         return _trim_tail(lines, limit)
 
-    @classmethod
+    @staticmethod
     def _expanded_panel(
-        cls,
-        call: ToolCall,
-        tail: Sequence[_TailLine],
-        *,
-        elapsed_seconds: float,
-        turns_used: int,
-        depth: int,
-        current_step: str | None = None,
-    ) -> Panel | None:
-        if call.name.casefold() != "agent":
-            return None
+        header: Text, tail: Sequence[_TailLine], *, current_step: str | None = None
+    ) -> Panel:
         body: RenderableType = (
             _BoundedTail(tail)
             if tail
@@ -460,15 +450,7 @@ class AgentCard:
             )
             body = Group(step, body)
         return Panel(
-            Group(
-                cls._header(
-                    call,
-                    elapsed_seconds=elapsed_seconds,
-                    turns_used=turns_used,
-                    depth=depth,
-                ),
-                body,
-            ),
+            Group(header, body),
             box=box.MINIMAL if theme.AGENT_BG else box.ROUNDED,
             border_style=theme.CARD_BORDER,
             style=theme.AGENT_BG,
@@ -487,7 +469,9 @@ class AgentCard:
         limit: int = MAX_TAIL_LINES,
         depth: int = 1,
     ) -> Panel | None:
-        tail: list[str] = []
+        if call.name.casefold() != "agent":
+            return None
+        tail: list[_TailLine] = []
         if child_session_path:
             source = AgentTranscriptSource(Path(child_session_path))
             try:
@@ -498,11 +482,10 @@ class AgentCard:
             finally:
                 source.close()
         return cls._expanded_panel(
-            call,
+            cls._header(
+                call, elapsed_seconds=elapsed_seconds, turns_used=turns_used, depth=depth
+            ),
             tail,
-            elapsed_seconds=elapsed_seconds,
-            turns_used=turns_used,
-            depth=depth,
         )
 
     @classmethod
@@ -514,7 +497,7 @@ class AgentCard:
         turns_used: int | None = None,
         depth: int | None = None,
         lifecycle: dict[str, Any] | None = None,
-    ) -> RenderableType | None:
+    ) -> Text | _Receipt | None:
         call = event.tool_call
         result = event.tool_result
         if call is None or result is None or call.name.casefold() != "agent":
@@ -701,7 +684,7 @@ class AgentCard:
         return bool(
             self._expanded
             and self._child_session_path
-            and (self.active or self._final_tail_pending)
+            and self.active
         )
 
     def set_child_session_path(self, path: str) -> None:
@@ -849,7 +832,7 @@ class AgentCard:
                 self._receipt if self._expanded else compact_tool_card(rendered)
             )
         self._finished = True
-        self._elapsed_seconds = self._elapsed()
+        elapsed = self._elapsed()
         result = event.tool_result
         structured = result.structured_content if result is not None else None
         turns = structured.get("turns_used") if structured else None
@@ -879,24 +862,19 @@ class AgentCard:
         ) or _read_lifecycle(path if isinstance(path, str) else "")
         self._receipt = type(self).render_receipt(
             event,
-            elapsed_seconds=self._elapsed_seconds,
+            elapsed_seconds=elapsed,
             turns_used=self._turns,
             depth=self._depth,
             lifecycle=self._lifecycle_projection,
         )
-        return (
-            self._progress()
-            if self._final_tail_pending
-            else self.terminal_render()
-        )
+        return self.terminal_render()
 
     def terminal_render(self) -> RenderableType | None:
-        self._final_tail_pending = False
-        return (
-            self._expanded_render()
-            if self._expanded and self._child_session_path
-            else self._receipt
-        )
+        receipt = self._receipt
+        if self._expanded and self._child_session_path and isinstance(receipt, (Text, _Receipt)):
+            header = receipt.header if isinstance(receipt, _Receipt) else receipt
+            return self._expanded_panel(header, self._tail)
+        return receipt
 
     def _active_render(self) -> Panel | None:
         if self._expanded and self._child_session_path:
@@ -905,19 +883,18 @@ class AgentCard:
 
     def _expanded_render(self) -> Panel | None:
         tail = self._tail
-        live = (
-            strip_terminal_controls(live_child_text(Path(self._child_session_path))).strip()
-            if self.active else ""
-        )
+        live = strip_terminal_controls(live_child_text(Path(self._child_session_path))).strip()
         if live:
             tail = (*tail, _TailLine(live.rsplit("\n", 1)[-1], wrap=True))
-        call, step = self._live_presentation() if self.active else (self.call, None)
-        return type(self)._expanded_panel(
-            call,
+        call, step = self._live_presentation()
+        return self._expanded_panel(
+            self._header(
+                call,
+                elapsed_seconds=self._elapsed(),
+                turns_used=self._turns,
+                depth=self._depth,
+            ),
             tail,
-            elapsed_seconds=self._elapsed_seconds if self._finished else self._elapsed(),
-            turns_used=self._turns,
-            depth=self._depth,
             current_step=step,
         )
 
@@ -930,9 +907,9 @@ class AgentCard:
             self._expanded = not self._expanded
             return self._receipt if self._expanded else compact_tool_card(self._receipt)
         self._expanded = not self._expanded
-        if self._expanded:
-            return self._expanded_render()
-        return self._receipt if self._finished else self._progress()
+        if self._finished:
+            return self.terminal_render()
+        return self._expanded_render() if self._expanded else self._progress()
 
 
 def render_agent_progress(

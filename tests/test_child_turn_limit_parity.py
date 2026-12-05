@@ -195,8 +195,8 @@ async def _unset_child_snapshot(
                 if entry.type in {"message", "notification"}
                 for row in _history_entry_rows(entry, {}, fidelity=True)
             ]
-            assert "model: offline" in rendered
             assert "0 tool calls · offline" in rendered
+            assert "nested child" not in rendered
             completion, = (row["notification"] for row in serve_rows if "notification" in row)
             receipt, = (row["tool_result"] for row in serve_rows if row.get("tool_result"))
             assert completion["model"] == receipt["structured_content"]["model"] == "offline"
@@ -351,7 +351,7 @@ async def test_child_without_max_turns_preserves_baseline_with_model_identity(
             "tool_calls": 0,
             "turns_used": 6,
         },
-        # receipt header includes model identity after the stats.
-        "tui_sha256": "57a0cee513a7a55b36d8881002d8b3fa9409777c093f9bea930664dd92e84f2d",
+        # The receipt retains model identity without the display-only nested mirror.
+        "tui_sha256": "5d7b3f8e225e6e87b6f1131a8770de91f537b8b0356296f867f5a8edfaab5bcc",
     }
     assert snapshot == expected

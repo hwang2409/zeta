@@ -167,7 +167,7 @@ def _production_spawn_owner(
     ready: Any,
     release: Any,
 ) -> None:
-    from zeta.tools._shared.tool_spawn import create_tool_subprocess_shell
+    from zeta.core.process.shell import create_tool_subprocess_shell
 
     script = (
         "import os, signal; "

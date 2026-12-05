@@ -1214,6 +1214,7 @@ async def test_large_screenshot_png_returns_pixels(tmp_path: Path) -> None:
     assert len(result["content"]) == 2
     assert result["content"][1]["type"] == "image"
     assert result["structuredContent"]["sent"]["bytes"] > 0
+    assert result["structuredContent"]["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 @pytest.mark.asyncio

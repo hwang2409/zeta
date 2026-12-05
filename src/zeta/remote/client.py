@@ -98,6 +98,9 @@ class RemoteSessionClient:
         def admit(item: TransportItem) -> None:
             if done.done(): return
             if item.stream == "exit": done.set_result(item.data)
+            elif item.stream == "error":
+                reason = item.data.decode("utf-8", "replace")
+                done.set_exception(RemoteWireError(f"ssh to {target.name} failed: {reason}"))
             elif item.stream == "stderr": stderr.extend(item.data[:MAX_DIAGNOSTIC_BYTES - len(stderr)])
             elif len(stdout) + len(item.data) > MAX_LIST_BYTES: done.set_exception(RemoteWireError("remote discovery is too large"))
             else: stdout.extend(item.data)
@@ -152,6 +155,9 @@ class RemoteSessionClient:
                 item = await queue.get()
                 if item is None: return
                 if item is _OVERFLOW: raise RemoteWireError("remote stream overflow")
+                if item.stream == "error":
+                    reason = item.data.decode("utf-8", "replace")
+                    raise RemoteWireError(f"ssh to {display} failed: {reason}")
                 if item.stream == "exit":
                     _check_compatible(item.data, bytes(diagnostics), display)
                     if item.data != b"0": raise _ssh_failure(item.data, bytes(diagnostics), display)

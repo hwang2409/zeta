@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from ...core.store import ConversationStore
 
 from ...core.checkpoints import load_session_json
+from ...core.process.shell import ToolProcess, create_tool_subprocess_shell
 from ...core.process_env import subprocess_env as tool_subprocess_env
 from ...core.session_files import (
     open_session_file,
@@ -48,7 +49,6 @@ from .background_task_types import (
 )
 from .log_open import open_log_off_loop
 from .process_output import command_headline, output_tail, utf8_char_chunk, utf8_chunk
-from .tool_spawn import ToolProcess, create_tool_subprocess_shell
 
 logger = logging.getLogger(__name__)
 

@@ -50,6 +50,7 @@ from ..protocol.types import (
 from . import theme
 from .cards.base import strip_terminal_controls
 from .render import (
+    NotificationDisposition,
     is_retryable_error,
     render_event,
     render_markdown,
@@ -608,19 +609,15 @@ class CheckpointTranscriptMixin:
             self._submit_input(value, internal=internal)
         return True
 
-    def _persist_rendered_notifications(
-        self, rendered_notifications: list[str], *, asynchronous: bool = False
-    ) -> Awaitable[None] | None:
-        if not rendered_notifications:
+    def _settle_tui_notifications(self, notification_ids: list[str]) -> asyncio.Task[None] | None:
+        if not notification_ids:
             return None
-        if asynchronous:
-            return self.loop.store.mark_agent_notifications_presented_to_tui_async(
-                rendered_notifications
-            )
-        self.loop.store.mark_agent_notifications_presented_to_tui(
-            rendered_notifications
+        task = asyncio.create_task(
+            self.loop.store.mark_agent_notifications_presented_to_tui_async(notification_ids)
         )
-        return None
+        self._history_marker_tasks.add(task)
+        task.add_done_callback(self._history_marker_tasks.discard)
+        return task
 
     def _rebuild_transcript(self) -> None:
         """Reset root paging after a branch or repair change."""
@@ -698,7 +695,7 @@ class CheckpointTranscriptMixin:
         self._invalidate_prompt()
 
     def _render_resident_history(self) -> None:
-        rendered_notifications: list[str] = []
+        settled_notifications: list[str] = []
         self._presenter.clear()
         self._failed_turn = None
         pages = self._agent_navigation.transcript_control.history_pager.pages
@@ -718,7 +715,7 @@ class CheckpointTranscriptMixin:
         self._rendering_history = True
         try:
             for _ in self._render_history_entries(
-                entries, rendered_notifications, held_receipts
+                entries, settled_notifications, held_receipts
             ):
                 pass
         finally:
@@ -727,18 +724,12 @@ class CheckpointTranscriptMixin:
             self._transcript.adopt_units(live_values)
         # The root pager is bound again; publish held rows in delivery order.
         self._root_notices.replay()
-        marker_write = self._persist_rendered_notifications(
-            rendered_notifications, asynchronous=True
-        )
-        if marker_write is not None:
-            task = asyncio.create_task(marker_write)
-            self._history_marker_tasks.add(task)
-            task.add_done_callback(self._history_marker_tasks.discard)
+        self._settle_tui_notifications(settled_notifications)
 
     def _render_history_entries(
         self,
         branch: tuple[Any, ...],
-        rendered_notifications: list[str],
+        settled_notifications: list[str],
         held_receipts: Collection[str] = (),
     ) -> Iterator[None]:
         """Render one already bounded, detached history page."""
@@ -812,19 +803,20 @@ class CheckpointTranscriptMixin:
                     ):
                         if entry.id in held_receipts:
                             # The live delivery will paint this receipt in arrival order.
-                            rendered_notifications.append(entry.id)
+                            settled_notifications.append(entry.id)
                             yield
                             continue
                         data = {
                             "notification_id": entry.id,
                             **project_notification_data(entry.data),
                         }
-                        rendered = self._presenter.render_event(
+                        projected = self._presenter.project_agent_notification(
                             StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=data)
                         )
-                        if rendered is not None:
-                            self._print_unit(rendered, blank_before=True)
-                            rendered_notifications.append(entry.id)
+                        if projected is not None:
+                            if projected is not NotificationDisposition.SUPPRESSED:
+                                self._print_unit(projected, blank_before=True)
+                            settled_notifications.append(entry.id)
                     yield
                     continue
                 message = entry.message
