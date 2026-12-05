@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import importlib
 from contextlib import ExitStack
 from io import StringIO
 from pathlib import Path
@@ -10,6 +9,7 @@ from rich.console import Console
 from rich.text import Text
 
 from tests.support.fake_backend import FakeBackend
+from zeta.core.checkpoints import ConversationEntry
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
     Message,
@@ -22,6 +22,7 @@ from zeta.protocol.types import (
     ToolUseContent,
 )
 from zeta.runtime.loop import AgentLoop
+from zeta.server.handlers.history_projection import _history_entry_rows
 from zeta.skills import SkillCatalog
 from zeta.tui import theme
 from zeta.tui.render import render_event
@@ -38,40 +39,7 @@ def _render(
     *,
     markers: dict[str, dict[str, object]] | None = None,
 ) -> str:
-    """Use the shipping event renderer, with the new index when it exists."""
-
-    agent_message = importlib.util.find_spec("zeta.tui.cards.agent_message")
-    transcript = TranscriptWidget()
-    output = StringIO()
-    console = Console(
-        file=output,
-        width=width,
-        force_terminal=True,
-        color_system="truecolor",
-        theme=theme.RICH_THEME,
-    )
-    presenter = (
-        TranscriptPresenter(
-            transcript,
-            console,
-            lambda: True,
-            transcript.append,
-            lambda: markers or {},
-        )
-        if agent_message is not None
-        else TranscriptPresenter(transcript, console, lambda: True, transcript.append)
-    )
-    if event.tool_call is not None and event.tool_result is not None:
-        presenter.replay_tool_result(event)
-    else:
-        rendered = (
-            presenter.render_event(event)
-            if agent_message is not None
-            else render_event(event)
-        )
-        assert rendered is not None
-        presenter.print_unit(rendered)
-    return Text.from_ansi(transcript.render(width)).plain
+    return _render_sequence([event], width, markers=markers)
 
 
 def _render_sequence(
@@ -100,9 +68,7 @@ def _render_sequence(
         if event.tool_call is not None and event.tool_result is not None:
             presenter.replay_tool_result(event)
         else:
-            rendered = presenter.render_event(event)
-            assert rendered is not None
-            presenter.print_unit(rendered)
+            presenter.print_unit(presenter.render_event(event))
     return Text.from_ansi(transcript.render(width)).plain
 
 
@@ -214,20 +180,10 @@ def test_ask_parent_round_trip_is_readable_in_parent_and_child_views(
         StreamEventType.CHILD_MESSAGE_DELIVERED,
         data={"preview": f"Re {QUESTION_ID}: wait for the writer"},
     )
-    withdrawn = StreamEvent(
-        StreamEventType.AGENT_NOTIFICATION,
-        data={
-            "kind": "child_question_withdrawn",
-            "child_instance_id": HANDLE,
-            "question_id": QUESTION_ID,
-        },
-    )
-
     child_output = _render(child_call, width)
     parent_output = _render(parent_question, width, markers=_markers())
     answer_output = _render(answer, width, markers=_markers())
     delivered_output = _render(delivered, width)
-    withdrawn_output = _render(withdrawn, width, markers=_markers())
 
     assert question in child_output
     assert all(option in child_output for option in options)
@@ -242,8 +198,6 @@ def test_ask_parent_round_trip_is_readable_in_parent_and_child_views(
     assert QUESTION_ID in answer_output
     assert "answer to" in delivered_output
     assert QUESTION_ID in delivered_output
-    assert DESCRIPTION in withdrawn_output
-    assert QUESTION_ID in withdrawn_output
 
 
 @pytest.mark.parametrize("message", [
@@ -330,6 +284,63 @@ def test_agent_notifications_show_identity_verdict_and_summary(width: int) -> No
         for value in (DESCRIPTION, ":159", "idle", idle_report)
     )
     assert "{" not in completion_output + failed_output + idle_output
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"kind": "child_suspended", "display_only": True},
+        {"kind": "child_suspended"},  # older live payload without the flag
+        {"kind": "child_recovered", "display_only": True},
+        {"kind": "child_question_withdrawn", "question_id": QUESTION_ID},
+        {"kind": "child_idle", "display_only": True},
+        {"kind": "agent_completion", "display_only": True},
+        {"kind": "child_question", "display_only": True, "question_id": QUESTION_ID},
+        {"kind": "child_hold", "display_only": True, "reason": "rate_limit", "until": "noon"},
+        {"display_only": True},  # legacy completion with no kind
+    ],
+    ids=["suspended", "legacy-suspended", "recovered", "withdrawn", "idle", "completion", "question", "hold", "legacy-completion"],
+)
+def test_non_waking_child_notification_leaves_no_scrollback_unit(
+    payload: dict[str, object],
+) -> None:
+    before = StreamEvent(StreamEventType.AGENT_NOTIFICATION, data={"kind": "harness_notice", "text": "before"})
+    after = StreamEvent(StreamEventType.AGENT_NOTIFICATION, data={"kind": "harness_notice", "text": "after"})
+    notice = StreamEvent(StreamEventType.AGENT_NOTIFICATION, data={
+        "child_instance_id": HANDLE, "description": DESCRIPTION,
+        "text": "non-waking receipt", "status": "completed", **payload,
+    })
+
+    actual = _render_sequence([before, notice, after], 100)
+    assert actual == _render_sequence([before, after], 100), "non-waking notice added to scrollback"
+    entry = ConversationEntry(1, "receipt", None, "main", "notification", notice.data)
+    row, = _history_entry_rows(entry, {}, fidelity=True)
+    assert row["id"] == entry.id
+    assert row["notification"] == notice.data
+    assert row["content"] == [{"type": "text", "text": "non-waking receipt"}]
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        ({"kind": "child_hold", "reason": "rate_limit", "until": "noon"}, "rate limit until noon"),
+        ({"kind": "harness_notice"}, "notification text"),
+        ({"kind": "project_inbox"}, "notification text"),
+        ({"kind": "project_inbox_health", "state": "healthy"}, "project inbox healthy"),
+        ({"kind": "task_exited", "task_id": "t1", "exit_code": 0}, "task t1 exited (0)"),
+        ({"kind": "task_exited", "task_id": "t1", "background_phase": "session_shutdown"}, "background tasks killed on session exit: t1"),
+        ({"kind": "agent_completion", "background_owner": "background_macro"}, f"{DESCRIPTION} · completed"),
+    ],
+)
+def test_waking_hold_and_non_subagent_notices_still_render(
+    payload: dict[str, object], expected: str,
+) -> None:
+    notice = StreamEvent(StreamEventType.AGENT_NOTIFICATION, data={
+        "child_instance_id": HANDLE, "description": DESCRIPTION,
+        "text": "notification text", "status": "completed", **payload,
+    })
+
+    assert expected in _render(notice, 100)
 
 
 @pytest.mark.parametrize("width", [80, 160])
@@ -606,8 +617,9 @@ def test_agent_control_cards_render_named_structured_rows(width: int) -> None:
 
 
 @pytest.mark.parametrize("width", [80, 160])
+@pytest.mark.parametrize("retry_state", ["retrying", "stopped"])
 def test_recursive_agent_card_renders_nested_send_and_question_readably(
-    width: int,
+    width: int, retry_state: str,
 ) -> None:
     from zeta.tui.cards.agent_sync import (
         AgentTailSnapshot,
@@ -736,7 +748,11 @@ def test_recursive_agent_card_renders_nested_send_and_question_readably(
         ),
         (
             {"handle": HANDLE, "state": "running"},
-            {"handle": worker_handle, "state": "suspended", "suspension_reason": "provider_unavailable", "next_retry_at": next_retry},
+            {
+                "handle": worker_handle, "state": "suspended",
+                "suspension_reason": "provider_unavailable", "retry_state": retry_state,
+                **({"next_retry_at": next_retry} if retry_state == "retrying" else {}),
+            },
         ),
     )
     transcript = TranscriptWidget()
@@ -786,8 +802,12 @@ def test_recursive_agent_card_renders_nested_send_and_question_readably(
     output = Text.from_ansi(transcript.render(width)).plain
 
     assert "tool: read path=README.md" in output
-    assert "suspended: provider unavailable, retrying" in output
-    assert next_retry in output
+    if retry_state == "retrying":
+        assert "suspended: provider unavailable, retrying" in output
+        assert next_retry in output
+    else:
+        assert "suspended: provider unavailable, retry stopped" in output
+        assert next_retry not in output
     assert "read: done" in output
     assert f"send → {worker_name} :159:1 · queued" in output
     assert first_line in output
@@ -804,8 +824,6 @@ def test_recursive_agent_card_renders_nested_send_and_question_readably(
 def test_replayed_question_uses_description_from_stored_payload(
     tmp_path: Path, width: int
 ) -> None:
-    from zeta.core.store import ConversationStore
-
     store = ConversationStore(tmp_path, session_id="stored-question")
     store._append_row(
         "notification",
