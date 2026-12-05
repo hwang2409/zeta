@@ -653,7 +653,7 @@ class AgentCard:
         return bool(
             self._expanded
             and self._child_session_path
-            and (self.active or self._final_tail_pending)
+            and self.active
         )
 
     def set_child_session_path(self, path: str) -> None:

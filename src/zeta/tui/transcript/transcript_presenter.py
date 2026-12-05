@@ -5,13 +5,17 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 
 from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
 from rich.live import Live
 from rich.padding import Padding
 from rich.text import Text
 
-from ...agent.child_stream import subscribe_child_stream
+from ...agent.child_stream import (
+    subscribe_child_stream,
+    subscribe_child_transcript_commits,
+)
 from ...core.agent_progress import register_child_run_sink
 from ...protocol.types import StreamEvent, StreamEventType
 from .. import theme
@@ -351,7 +355,7 @@ class TranscriptPresenter:
     def watch_child_activity(
         self, session_id: str, invalidate: Callable[[], None]
     ) -> Callable[[], None]:
-        """Refresh visible child activity using the same feed as serve."""
+        """Refresh visible child activity and committed transcript tails."""
         loop = asyncio.get_running_loop()
         watching = True
 
@@ -393,12 +397,24 @@ class TranscriptPresenter:
             if run_id.startswith(session_id + ":"):
                 loop.call_soon_threadsafe(refresh)
 
+        def refresh_committed(path: Path) -> None:
+            if watching:
+                self.transcript.request_child_tail(path)
+
+        def committed(run_id: str, path: Path) -> None:
+            if run_id.startswith(session_id + ":"):
+                loop.call_soon_threadsafe(refresh_committed, path)
+
+        self.transcript.invalidate_child_tails = invalidate
         unregister = register_child_run_sink(sink)
         unsubscribe = subscribe_child_stream(stream)
+        unsubscribe_commits = subscribe_child_transcript_commits(committed)
 
         def stop() -> None:
             nonlocal watching
             watching = False
+            self.transcript.invalidate_child_tails = None
+            unsubscribe_commits()
             unsubscribe()
             unregister()
             self._suspension_presentations.clear()
