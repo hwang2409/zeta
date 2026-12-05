@@ -314,6 +314,54 @@ async def test_idle_parent_renders_committed_child_tail(tmp_path: Path, path_fir
 
 
 @pytest.mark.asyncio
+async def test_idle_parent_renders_committed_tail_after_reopening_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transcript, presenter = _streaming_transcript()
+    tail = "child tail committed while collapsed"
+    drained = asyncio.Event()
+    refresh = transcript._refresh_child_tails  # test-contract: seam observe when the queue drains
+    ready = asyncio.Event()
+
+    async def observe_drain() -> None:
+        await refresh()
+        drained.set()
+
+    def invalidate() -> None:
+        if tail in Text.from_ansi(transcript.render(100)).plain:
+            ready.set()
+
+    # test-contract: seam signal after the collapsed commit request has been consumed.
+    monkeypatch.setattr(transcript, "_refresh_child_tails", observe_drain)
+    stop = presenter.watch_child_activity("parent", invalidate)
+    with ConversationStore(tmp_path / "agents", session_id="1") as child:
+        stream = ChildStream(str(child.session_dir), "parent:1")
+        try:
+            _attach_background_card(presenter, _start_background_card(presenter, "1"), child)
+            await asyncio.wait_for(drained.wait(), 10)
+            assert "child transcript unavailable" in Text.from_ansi(transcript.render(100)).plain
+            assert transcript.toggle_latest_agent()
+            assert "child transcript unavailable" not in Text.from_ansi(transcript.render(100)).plain
+
+            drained.clear()
+            _commit_child_turn(child, stream, tail)
+            # The queued commit is handled while the card is still collapsed.
+            await asyncio.wait_for(drained.wait(), 10)
+            assert transcript.toggle_latest_agent()
+            try:
+                await asyncio.wait_for(ready.wait(), 10)
+            except TimeoutError:
+                pass  # Report the visible failure on a head that never requests a read.
+            rendered = Text.from_ansi(transcript.render(100)).plain
+            assert tail in rendered, rendered
+            assert "child transcript unavailable" not in rendered
+        finally:
+            stream.close()
+            stop()
+            transcript.clear()
+
+
+@pytest.mark.asyncio
 async def test_child_tail_reads_are_isolated_and_drop_disposed_snapshots(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

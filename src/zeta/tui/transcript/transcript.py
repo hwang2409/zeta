@@ -479,7 +479,7 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         if unit is not None:
             previous = unit.card.transcript_source
             unit.update(rendered, event)
-            self._request_attached_child_tail(unit, previous)
+            self._request_visible_child_tail(unit, previous)
             self._bump_revision()
             self._prime_search_value(unit)
 
@@ -496,14 +496,15 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         if refreshed:
             self._bump_revision()
 
-    def _request_attached_child_tail(
-        self, unit: _ToolUnit, previous: AgentTranscriptSource | None
+    def _request_visible_child_tail(
+        self, unit: _ToolUnit, previous: AgentTranscriptSource | None = None
     ) -> None:
         source = unit.card.transcript_source
         if (
             self.invalidate_child_tails is not None
             and source is not None
             and source is not previous
+            and unit.card.refresh_eligible
         ):
             self.request_child_tail(source.path.absolute())
 
@@ -614,7 +615,7 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         if unit is not None:
             previous = unit.card.transcript_source
             unit.card.set_child_session_path(path)
-            self._request_attached_child_tail(unit, previous)
+            self._request_visible_child_tail(unit, previous)
             unit.refresh()
             self._bump_revision()
             self._prime_search_value(unit)
@@ -672,6 +673,7 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
                 if parent is not None and parent.call.name == "code":
                     unit = parent
             if unit.toggle():
+                self._request_visible_child_tail(unit)
                 self._bump_revision()
                 self._prime_search_value(unit)
                 return True
