@@ -12,8 +12,8 @@ from pathlib import Path
 
 import pytest
 
-from zeta.core import shell_process
-from zeta.core.shell_process import spawn_shell
+from zeta.core.process import shell_process
+from zeta.core.process.shell_process import spawn_shell
 from zeta.tools._shared import tool_process_record
 
 _SENTINEL = "ATFORK_ESCAPE"

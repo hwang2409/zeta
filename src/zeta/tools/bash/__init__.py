@@ -16,7 +16,7 @@ from typing import Any, BinaryIO, TypedDict
 
 from ...core.abort import AbortSignal
 from ...core.approval import ApprovedCwdExecution
-from ...core.shell_process import ShellProcess, spawn_shell
+from ...core.process.shell_process import ShellProcess, spawn_shell
 from ...protocol.types import StructuredToolResult
 from .._results import _spill_preview
 from .._shared import tool_process_record

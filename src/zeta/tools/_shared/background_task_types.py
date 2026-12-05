@@ -6,7 +6,7 @@ import asyncio
 from dataclasses import dataclass
 from typing import Literal
 
-from ...core.shell_process import ShellProcess
+from ...core.process.shell_process import ShellProcess
 from .process_output import command_headline
 
 

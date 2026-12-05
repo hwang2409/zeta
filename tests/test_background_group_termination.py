@@ -7,7 +7,7 @@ import pytest
 
 from tests.support.owned import await_or_fail
 from tests.support.processes import wait_pid_exited
-from zeta.core.shell_process import spawn_shell
+from zeta.core.process.shell_process import spawn_shell
 
 
 @pytest.mark.asyncio

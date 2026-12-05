@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
-from ...core.shell_process import ShellProcess, spawn_shell
+from ...core.process.shell_process import ShellProcess, spawn_shell
 from ...runtime.cleanup import DeferredCancellation
 
 

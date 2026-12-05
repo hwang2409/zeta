@@ -15,7 +15,7 @@ from typing import Any, Literal
 
 from ..storage_format import reject_unknown_keys
 from .process_env import subprocess_env
-from .shell_process import spawn_shell
+from .process.shell_process import spawn_shell
 
 
 HookEvent = Literal[

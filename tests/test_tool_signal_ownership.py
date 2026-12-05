@@ -10,8 +10,8 @@ import pytest
 
 from tests.support.owned import await_or_fail
 from zeta.agent.resume_child import repair_interrupted_child
-from zeta.core import shell_process
-from zeta.core.shell_process import spawn_shell
+from zeta.core.process import shell_process
+from zeta.core.process.shell_process import spawn_shell
 from zeta.tools._shared import tool_process_record
 
 

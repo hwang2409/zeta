@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from ...core.store import ConversationStore
 
 from ...core.checkpoints import load_session_json
+from ...core.process.shell_process import ShellProcess, spawn_shell
 from ...core.process_env import subprocess_env as tool_subprocess_env
 from ...core.session_files import (
     open_session_file,
@@ -26,7 +27,6 @@ from ...core.session_files import (
     session_root,
     write_session_file,
 )
-from ...core.shell_process import ShellProcess, spawn_shell
 from ...core.thread_call import run_owned_thread_call
 from ...storage_format import WriterLease
 from .background_log_writer import _OrderedLogWriter

@@ -10,7 +10,7 @@ from dataclasses import replace
 from enum import Enum, auto
 from typing import IO, TYPE_CHECKING, Literal
 
-from ...core.shell_process import ShellProcess
+from ...core.process.shell_process import ShellProcess
 from ...core.thread_call import run_must_complete_thread_call
 from . import process_output
 from .background_log_writer import _OrderedLogWriter
