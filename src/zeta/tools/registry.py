@@ -44,6 +44,7 @@ from ..protocol.types import (
     ToolResult,
     ToolSchema,
 )
+from ..runtime.cleanup import DeferredCancellation
 from ..runtime.execution import (
     NestedToolExecutor,
     ToolExecutionContext,
@@ -85,7 +86,6 @@ from ._results import (
     _success_result,
     text_block,
 )
-from ._shared.background_spawn import _DeferredCancellation
 from ._shared.cwd_state import (
     SessionCwdRemoved,
     open_session_cwd,
@@ -901,7 +901,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         if self._close_task is None:
             self._closed = True
             self._close_task = asyncio.create_task(self._close(background_task_cause))
-        cancellation = _DeferredCancellation()
+        cancellation = DeferredCancellation()
         close_task = self._close_task
         try:
             killed = await cancellation.finish(close_task)

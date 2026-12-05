@@ -178,6 +178,7 @@ class SlashHandlerMixin:
             transcript_session_id=viewed_path.name,
             otel_status=self._otel_status(),
             otel_receiver=self._otel_receiver(),
+            codex_proxy_configured=self._codex_proxy_configured,
         )
 
     def _otel_status(self) -> str:
@@ -329,6 +330,18 @@ class SlashHandlerMixin:
         return ""
 
     async def _login_account(self, requested: list[str]) -> str:
+        from ...providers.google_unavailable import (
+            GOOGLE_LOGIN_HELP,
+            GOOGLE_LOGIN_LABEL,
+            GoogleIntegrationUnavailable,
+            require_login_available,
+        )
+
+        if len(requested) > 1:
+            try:
+                require_login_available(requested[1])
+            except GoogleIntegrationUnavailable as exc:
+                return f"{GOOGLE_LOGIN_LABEL}. {exc}"
         unavailable = self._accounts_switching_unavailable()
         if unavailable is not None:
             return f"account unchanged: {unavailable}"
@@ -336,7 +349,10 @@ class SlashHandlerMixin:
         if context is None:
             return "accounts unavailable for this session"
         if len(requested) != 3 or requested[1] not in {"anthropic", "codex"}:
-            return "usage: /accounts login <anthropic|codex> <label>"
+            return (
+                "usage: /accounts login <anthropic|codex|google> <label>\n"
+                f"{GOOGLE_LOGIN_LABEL}. {GOOGLE_LOGIN_HELP}"
+            )
         try:
             await asyncio.to_thread(
                 login_named_account, context.home, requested[1], requested[2]

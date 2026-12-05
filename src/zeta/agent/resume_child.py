@@ -48,8 +48,8 @@ def _resolve_backend(parent: AgentLoop, saved: dict[str, Any], context: Any) -> 
 
 
 async def repair_interrupted_child(root: ConversationStore, store: ConversationStore, run_id: str) -> None:
-    # Stop leftover tool processes first, so a restart at any point here kills again or finds them gone.
-    notes = await asyncio.to_thread(tool_process_record.stop_orphaned_tool_processes, store)
+    # Refuse to repair the interruption while an unproven tool process may still be running.
+    notes = await asyncio.to_thread(tool_process_record.check_interrupted_tool_processes, store)
     await store._commit_storage_command(_RepairChildInterruptionCommand(notes=notes))
     await asyncio.to_thread(tool_process_record.sweep, store.session_dir)
     await _close_child_approval_history(root, store, run_id)
@@ -290,7 +290,7 @@ async def _resume_external_child(
                 record = tool_process_record.ExternalProcessRecord.parse(saved["process"])
                 if (record.run_id, record.harness) != (run_id, saved["harness"]):
                     raise tool_process_record.ExternalTreeUnproven()
-            await await_joined_offload(tool_process_record.stop_external_process, store.session_dir, record)
+            await await_joined_offload(tool_process_record.check_interrupted_external_process, store.session_dir, record)
         except tool_process_record.ExternalTreeUnproven as exc:
             await fail(str(exc))
             return

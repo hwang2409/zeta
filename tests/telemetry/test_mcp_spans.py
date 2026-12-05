@@ -274,7 +274,7 @@ def test_real_write_keeps_meta_adds_tracestate_and_never_baggage(tmp_path, trace
         finally:
             await client.close()
 
-    raw = asyncio.run(scenario())
+    raw = asyncio.run(await_or_fail(scenario(), what=f"{transport} MCP write and close"))
     (span,) = memory.get_finished_spans()
     assert f"{span.parent.trace_id:032x}" == REMOTE[3:35]
     assert _meta(raw) == {"progressToken": "p1", "traceparent": _traceparent(span), "tracestate": "zeta=t1"}

@@ -1,8 +1,7 @@
-"""Process identity queries, also used by the isolated pre-exec launcher."""
+"""Process identity for external child launch records."""
 
 import ctypes
 import errno
-import json
 import os
 import sys
 from functools import cache
@@ -70,51 +69,3 @@ def identity(pid: int) -> Identity | None:
     except (FileNotFoundError, ProcessLookupError):
         return None
     raise OSError("unsupported process identity platform")
-
-
-def _list_pids(kind: int, value: int) -> set[int]:
-    proc = _libproc()
-    needed = proc.proc_listpids(kind, value, None, 0)
-    if needed <= 0:
-        raise OSError("process census unavailable")
-    buf = (ctypes.c_int * (needed // ctypes.sizeof(ctypes.c_int) * 2 + 32))()
-    size = proc.proc_listpids(kind, value, buf, ctypes.sizeof(buf))
-    if not 0 <= size < ctypes.sizeof(buf) or size % ctypes.sizeof(ctypes.c_int):
-        raise OSError("incomplete process census")
-    return {pid for pid in buf[:size // ctypes.sizeof(ctypes.c_int)] if pid > 0}
-
-
-def census(pgid: int) -> dict[int, Identity]:
-    if sys.platform == "linux":
-        pids = {int(name) for name in os.listdir("/proc") if name.isdecimal()}
-    elif sys.platform == "darwin":
-        # libproc denies BSDINFO for unrelated privileged processes. The kernel
-        # includes every group member regardless of UID; same-user rows find escapes.
-        pids = _list_pids(2, pgid) | _list_pids(4, os.geteuid())
-    else:
-        raise OSError("unsupported process census platform")
-    return {pid: item for pid in pids if (item := identity(pid)) is not None}
-
-
-def _launch() -> None:
-    record, ready, release = map(int, sys.argv[1:4])
-    run_id, harness, *argv = sys.argv[4:]
-    os.setsid()
-    leader = identity(os.getpid())
-    if leader is None or not leader.pid == leader.pgid == leader.sid:
-        raise OSError("launcher identity unavailable")
-    data = json.dumps({"run_id": run_id, "harness": harness, "pid": leader.pid,
-                       "pgid": leader.pgid, "sid": leader.sid, "birth": leader.birth}).encode()
-    if os.write(record, data) != len(data):
-        raise OSError("short process record write")
-    os.fsync(record)
-    os.write(ready, b"1")
-    os.close(ready)
-    if os.read(release, 1) != b"1":
-        return
-    os.close(release)
-    os.execvpe(argv[0], argv, os.environ)
-
-
-if __name__ == "__main__":
-    _launch()

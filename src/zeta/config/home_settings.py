@@ -34,7 +34,12 @@ from ..core.session_files import (
     write_session_file,
 )
 from ..telemetry.receiver.process import OTLP_URL
-from .settings import SETTINGS_FILENAME, Settings, validate_home_settings
+from .settings import (
+    CODEX_PROXY_VERSION,
+    SETTINGS_FILENAME,
+    Settings,
+    validate_home_settings,
+)
 
 LOCK_NAME = f"{SETTINGS_FILENAME}.lock"
 LOCK_SECONDS = 0.25
@@ -241,6 +246,17 @@ def _with_yolo(raw: bytes, enabled: bool) -> bytes:
     except HomeSettingsError:
         pass
     raise HomeSettingsError("custom_home_setting")
+
+
+def codex_proxy_projection(settings: Settings) -> dict[str, Any]:
+    return {
+        "configured": settings.codex_proxy is not None,
+        "executable_policy": "absolute_path",
+        "integrity_policy": "sha256",
+        "version_policy": f"exact:{CODEX_PROXY_VERSION}",
+        "account_policy": "explicit_per_command",
+        "restart_required": True,
+    }
 
 
 def telemetry_projection(settings: Settings) -> dict[str, Any]:

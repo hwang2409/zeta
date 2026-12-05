@@ -136,7 +136,9 @@ def _wire_content(blocks: Sequence[ContentBlock]) -> list[dict[str, Any]]:
     return result
 
 
-def _wire_tool_result_content(result: ToolResult) -> str | list[dict[str, Any]]:
+def _wire_tool_result_content(
+    result: ToolResult, *, preserve_text_blocks: bool = False,
+) -> str | list[dict[str, Any]]:
     """Encode tool images natively, with text fallback for API limits."""
 
     if result.content_blocks is None:
@@ -167,7 +169,7 @@ def _wire_tool_result_content(result: ToolResult) -> str | list[dict[str, Any]]:
                 "text": image_description(image, detailed=True, reason=reason),
             }
         )
-    if has_native_image:
+    if has_native_image or preserve_text_blocks:
         return wire_blocks
     return "\n".join(block["text"] for block in wire_blocks)
 
@@ -179,9 +181,12 @@ def build_messages_payload(
     model: str,
     max_tokens: int,
     thinking_budget: int = 8_192,
+    normalize_history: bool = True,
 ) -> dict[str, Any]:
     _validate_thinking_parameters(max_tokens, thinking_budget)
-    messages = provider_messages(complete_tool_batches(messages))
+    # The proxy already validates client history; it is not zeta session history.
+    if normalize_history:
+        messages = provider_messages(complete_tool_batches(messages))
     system: list[dict[str, Any]] = []
     wire_messages: list[dict[str, Any]] = []
     system_at_head = True
@@ -190,10 +195,10 @@ def build_messages_payload(
         if message.role is MessageRole.SYSTEM:
             content = _wire_content(message.content)
             if system_at_head and not is_harness_notification(message):
-                if content and any(
+                if not normalize_history or (content and any(
                     block.get("type") != "text" or block.get("text", "").strip()
                     for block in content
-                ):
+                )):
                     system.extend(content)
             elif content:
                 for block in content:
@@ -220,7 +225,9 @@ def build_messages_payload(
                 {
                     "type": "tool_result",
                     "tool_use_id": message.tool_result.tool_call_id,
-                    "content": _wire_tool_result_content(message.tool_result),
+                    "content": _wire_tool_result_content(
+                        message.tool_result, preserve_text_blocks=not normalize_history,
+                    ),
                     "is_error": message.tool_result.is_error,
                 }
             ]
@@ -234,7 +241,7 @@ def build_messages_payload(
             else message.content
         )
         content = _wire_content(blocks)
-        message_was_appended = bool(content or role != "assistant")
+        message_was_appended = bool(content or role != "assistant" or not normalize_history)
         if message_was_appended:
             wire_messages.append({"role": role, "content": content})
         previous_message_was_nudge = (
@@ -251,10 +258,11 @@ def build_messages_payload(
     payload: dict[str, Any] = {
         "model": model,
         "max_tokens": max_tokens,
-        "thinking": {"type": "enabled", "budget_tokens": thinking_budget},
         "messages": wire_messages,
         "stream": True,
     }
+    if thinking_budget:
+        payload["thinking"] = {"type": "enabled", "budget_tokens": thinking_budget}
     if system:
         payload["system"] = system
     if tools:
@@ -303,6 +311,8 @@ def _is_cacheable_block(block: Mapping[str, Any]) -> bool:
 
 
 def _validate_thinking_parameters(max_tokens: int, thinking_budget: int) -> None:
+    if thinking_budget == 0 and max_tokens > 0:
+        return
     if thinking_budget < 1024:
         raise ValueError("thinking_budget must be at least 1024 tokens")
     if thinking_budget >= max_tokens:

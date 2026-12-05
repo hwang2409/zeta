@@ -4054,16 +4054,12 @@ async def test_non_http_stream_exception_is_not_remapped(tmp_path: Path) -> None
             yield ""
             raise ValueError("stream parser bug")
 
-    class Stream:
-        async def __aenter__(self):
-            return Response()
-
-        async def __aexit__(self, exc_type, exc_value, traceback):
+        async def aclose(self):
             return None
 
     class Client:
-        def stream(self, method, url, *, headers, json):
-            return Stream()
+        async def send(self, request, *, auth, stream, follow_redirects):
+            return Response()
 
     with pytest.raises(ValueError, match="stream parser bug"):
         [
@@ -4083,16 +4079,12 @@ async def test_non_http_cleanup_exception_is_typed_diagnostic(tmp_path: Path) ->
             for line in sse(message_stream()).splitlines():
                 yield line
 
-    class Stream:
-        async def __aenter__(self):
-            return Response()
-
-        async def __aexit__(self, exc_type, exc_value, traceback):
+        async def aclose(self):
             raise ValueError("cleanup bug")
 
     class Client:
-        def stream(self, method, url, *, headers, json):
-            return Stream()
+        async def send(self, request, *, auth, stream, follow_redirects):
+            return Response()
 
     diagnostics_path = tmp_path / "diagnostics.jsonl"
     items = [
@@ -4156,24 +4148,18 @@ def test_codex_provider_types_do_not_enter_errors(probe: str) -> None:
     assert marker not in repr(raised.value)
 
 
-class _CleanupStream:
+class _CleanupResponse:
     def __init__(self, events: list[dict[str, object]], cleanup_error: type[BaseException] | None) -> None:
         self.events = events
         self.cleanup_error = cleanup_error
 
-    async def __aenter__(self):
-        events = self.events
+    status_code = 200
 
-        class Response:
-            status_code = 200
+    async def aiter_lines(self):
+        for line in sse(self.events).splitlines():
+            yield line
 
-            async def aiter_lines(response_self):
-                for line in sse(events).splitlines():
-                    yield line
-
-        return Response()
-
-    async def __aexit__(self, exc_type, exc_value, traceback):
+    async def aclose(self):
         if self.cleanup_error is not None:
             raise self.cleanup_error()
 
@@ -4189,8 +4175,8 @@ class _CleanupClient:
         self.stream_error = stream_error
         self.client_error = client_error
 
-    def stream(self, method, url, *, headers, json):
-        return _CleanupStream(self.events, self.stream_error)
+    async def send(self, request, *, auth, stream, follow_redirects):
+        return _CleanupResponse(self.events, self.stream_error)
 
     async def aclose(self):
         if self.client_error is not None:
@@ -4221,7 +4207,7 @@ async def test_cleanup_failure_keeps_primary_outcome_and_is_diagnostic(
     )
     diagnostics_path = tmp_path / "diagnostics.jsonl"
     if scope == "client":
-        monkeypatch.setattr(codex_module.httpx, "AsyncClient", lambda timeout=None: client)
+        monkeypatch.setattr(codex_module.httpx, "AsyncClient", lambda timeout=None, *, trust_env=True: client)
         backend = CodexBackend(
             token_store=store_for(tmp_path / "codex.json"),
             diagnostics_path=diagnostics_path,
@@ -4287,7 +4273,7 @@ async def test_cleanup_control_exception_matrix(
     client_cleanup = cleanup_error if scope == "client" else None
     client = _CleanupClient(events, stream_cleanup, client_cleanup)
     if scope == "client":
-        monkeypatch.setattr(codex_module.httpx, "AsyncClient", lambda timeout=None: client)
+        monkeypatch.setattr(codex_module.httpx, "AsyncClient", lambda timeout=None, *, trust_env=True: client)
         backend = CodexBackend(token_store=store_for(tmp_path / "codex.json"))
     else:
         backend = CodexBackend(
@@ -4339,16 +4325,12 @@ async def test_consumer_aclose_finishes_without_leaking_cleanup(
                 yield line
             await await_or_fail(never.wait(), what="never.wait()")
 
-    class Stream:
-        async def __aenter__(self):
-            return Response()
-
-        async def __aexit__(self, exc_type, exc_value, traceback):
+        async def aclose(self):
             cleanup_finished.set()
 
     class Client:
-        def stream(self, method, url, *, headers, json):
-            return Stream()
+        async def send(self, request, *, auth, stream, follow_redirects):
+            return Response()
 
     iterator = CodexBackend(
         client=Client(), token_store=store_for(tmp_path / "codex.json")
@@ -4372,17 +4354,13 @@ async def test_cancellation_wins_over_failing_cleanup(tmp_path: Path) -> None:
             yield 'data: {"type":"response.unknown"}'
             yield ""
 
-    class Stream:
-        async def __aenter__(self):
-            return Response()
-
-        async def __aexit__(self, exc_type, exc_value, traceback):
+        async def aclose(self):
             cleanup_started.set()
             await await_or_fail(never.wait(), what="never.wait()")
 
     class Client:
-        def stream(self, method, url, *, headers, json):
-            return Stream()
+        async def send(self, request, *, auth, stream, follow_redirects):
+            return Response()
 
     store = store_for(tmp_path / "codex.json")
     async def consume() -> list[StreamEventType]:

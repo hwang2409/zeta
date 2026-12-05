@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import signal
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field
@@ -14,8 +16,7 @@ from typing import Literal
 from ..core.abort import AbortSignal
 from ..core.process_env import subprocess_env
 from ..protocol.types import StructuredToolResult
-from ..runtime.cleanup import CloseOnce
-from ..tools._shared.background_spawn import _kill_and_reap as _reap_process_group
+from ..runtime.cleanup import CloseOnce, DeferredCancellation
 from ..tools._spill import SpillStore
 from .blocking_io import mcp_blocking_io
 from .client import (
@@ -143,8 +144,41 @@ _OUTCOME_ERRORS = {
 }
 
 
-# Stdout is the reader's: retirement closes it unless an eligible reader still drains it.
-_kill_and_reap = partial(_reap_process_group, close_pipes=(0, 2))
+def _signal_group(process: asyncio.subprocess.Process, signal_number: int) -> None:
+    try:
+        os.killpg(process.pid, signal_number)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        if process.returncode is None:
+            process.kill()
+
+
+async def _kill_and_reap(process: asyncio.subprocess.Process) -> None:
+    cancellation = DeferredCancellation()
+    grace_cancel = None
+    # A descendant that calls setsid creates a new session and can escape this group.
+    _signal_group(process, signal.SIGTERM)
+    try:
+        await asyncio.wait_for(asyncio.shield(process.wait()), timeout=0.1)
+    except TimeoutError:
+        pass
+    except asyncio.CancelledError as exc:
+        grace_cancel = exc
+    _signal_group(process, signal.SIGKILL)
+    # A descendant outside the process group can keep the parent's pipes open.
+    if process.stdin is not None and not process.stdin.is_closing():
+        process.stdin.transport.abort()
+    # The retiring reader owns stdout, including any eligible final reply.
+    pipe = process._transport.get_pipe_transport(2)
+    if pipe is not None and not pipe.is_closing():
+        pipe.close()
+    if process.returncode is None:
+        await cancellation.finish(process.wait())
+    if grace_cancel is not None:
+        raise grace_cancel
+    if cancellation.cancelled:
+        raise asyncio.CancelledError
 
 
 def _cancel_reader(task: asyncio.Task[None] | None) -> None:
@@ -623,7 +657,7 @@ class StdioMCPClient(MCPClient):
                 _close_stdout(retired.process)
             # An eligible reader drains to EOF what the dead child already wrote.
             if retired.process is not None:
-                await _kill_and_reap(retired.process, [])
+                await _kill_and_reap(retired.process)
             if retired.final_ids is not None and reader is not None:
                 # The old reader still owns the eligible final reply; nobody else waits for it.
                 self._settle_calls(retired, keep=set(retired.final_ids))

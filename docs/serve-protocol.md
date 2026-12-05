@@ -925,10 +925,19 @@ a message that asks the user to choose Claude, Codex, or Ollama. The error
 preserves the active session and leaves the rejected session's files untouched.
 Real sessions can resume across real providers.
 
-If a tool command from before a crash still runs and recovery cannot stop it,
+If an interrupted tool command may still be running, recovery cannot prove its
+process identity and sends no signal.
 `resume` returns `-32004` with `data: {"session_id": "<id>", "reason": "orphaned_tool_process"}`
-and the session does not open; the message names the pid. A client must not
-retry this automatically: a human must stop that process first.
+and the session does not open. The message names the lock and any observed
+holders. A client must not retry automatically: a human must verify that the
+holder has exited before resuming.
+
+An external ACP child with an interrupted process checkpoint or lock record
+fails with `state_unavailable: external_tree_unproven` and requires manual
+cleanup. Recovery settles its pending approvals but does not signal the old
+process or launch a replacement. External child sessions with a clean process
+checkpoint can restore the recorded ACP session and model without replaying
+the interrupted prompt.
 
 ```json
 {"jsonrpc":"2.0","id":4,"method":"resume","params":{"session_id":"abc123"}}
@@ -2888,6 +2897,16 @@ with `data.code: "invalid_params"`. This read remains controller-only; observers
 receive `-32008` with `data.code` and `data.reason` set to `observer_read_only`
 and `data.method: "account_list"`.
 
+For protocol 1.1 or later, `login_providers` also includes an informational
+row for `google`, with `credentials_present: false`, `label` set to
+`Google Antigravity (unsupported; account suspension risk)`, and `help` set to
+`Google Antigravity integration is unavailable until separately provisioned and authorized.`
+Selecting `google` in `login_start` (with or without the named-account feature)
+returns `state: "failed"`, `error.code: "google_integration_unavailable"`, and
+that same `help` text as `error.message`. No account lookup, callback, browser,
+network call, or login task is started. `login_status` and `login_cancel` do not
+accept `google`, since there can be no Google login task.
+
 The same feature extends the controller-only `login_start` request to
 `{provider, account?}`. `provider` is `claude` or `codex`. `account` is a named
 account's short name, label, or qualified ID (for example `anthropic:work` for
@@ -3231,6 +3250,20 @@ is tried); `-32005 state_unavailable` when serve has no project
 registry; `-32000` when project storage is invalid or unavailable or the
 project limit is reached. An unnegotiated method returns `-32601`. Registry
 I/O and the Git check run off the event loop.
+
+### process status
+
+`process_status` takes `{}`. controllers and observers get the same live process snapshot:
+
+```json
+{"scope":"subscription_proxy_process","label":"subscription proxy","items":[{"kind":"codex_token_save","text":"saving Codex token, up to 37s","remaining_seconds":37,"owner_pid":123,"owner_start_nonce":"0123456789abcdef0123456789abcdef"}]}
+```
+
+`items` is empty when no live proxy reports a save; otherwise it contains the nearest deadline, with PID and start nonce breaking ties. clients can read on connect and poll no more than once per second. there is no push, session status, history, or replay. this method cannot stop a proxy. clients without `process_status_v1` can ignore it.
+
+| method | since | feature | access |
+|---|---|---|---|
+| `process_status` | `1.0` | `process_status_v1` | `read` |
 
 ## errors
 
@@ -4120,6 +4153,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `session_history_fidelity` | preserves bounded tool arguments and structured results in live tool events and `session_history`; adds dropped-steer `delivery_status` events, terminal steer history rows, and tool-result image metadata stubs |
 | `tool_approval_origin` | adds `approval_origin: "automatic" | "user"` to live `tool_start` calls and replayed history `tool_use` calls |
 | `telemetry_read_v1` | enables the read-only `telemetry_status`, `telemetry_sessions`, `telemetry_trace`, `telemetry_overview`, `telemetry_models`, `telemetry_tools`, `telemetry_errors`, `telemetry_series`, and `telemetry_agent_tree` methods |
+| `process_status_v1` | enables the independent live `process_status` snapshot |
 | `state_read_v1` | enables `state_catalog`, `state_projects`, `state_memory`, `state_memory_detail`, `state_inbox`, `state_inbox_detail`, `state_attention`, `state_sessions`, `state_session`, `state_agents`, `state_background_tasks`, `state_settings`, `state_accounts`, `state_storage`, and `state_retention` |
 | `session_replay_seq` | enables the atomic `session_history_and_subscribe` join; its result includes `replay.stream_id` and `replay.history_seq`, visible live events include `stream_id` and `seq`, an ended stream gets one `replay_stream_ended` event, and it implies `session_history_fidelity`, `session_history_backward`, and `user_message_event` (so a replay client receives the live `user_message` echo its history already includes) |
 | `child_recovery` | exposes suspended status and the child recovery notice; requires `child_runs` |

@@ -1,9 +1,10 @@
-"""Suppress HTTP diagnostics for secret-bearing requests without muting other tasks."""
+"""Suppress unsafe HTTP diagnostics and carry redacted response facts."""
 
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 
 _PRIVATE = ContextVar("private_http_io", default=False)
 
@@ -25,3 +26,18 @@ def private_http_io(*extra_prefixes: str) -> Iterator[None]:
         yield
     finally:
         _PRIVATE.reset(token)
+
+
+@dataclass(frozen=True, slots=True)
+class UpstreamResponse:
+    status: int
+    anthropic_error_type: str | None = None
+
+
+def response_from_error(error: object) -> UpstreamResponse | None:
+    while isinstance(error, BaseException):
+        response = getattr(error, "upstream_response", None)
+        if isinstance(response, UpstreamResponse):
+            return response
+        error = error.__cause__
+    return None

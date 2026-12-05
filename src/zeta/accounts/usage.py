@@ -235,13 +235,19 @@ class AccountUsage:
         from .store import AccountCredentialLockTimeoutError
 
         results: dict[AccountId, UsageState] = {}
+        accounts = [
+            account for account in await asyncio.to_thread(self.store.list)
+            if account.provider in {"anthropic", "codex"}
+        ]
+        if not accounts:
+            return results
         timeout = httpx.Timeout(REQUEST_TIMEOUT_SECONDS)
         async with httpx.AsyncClient(
             timeout=timeout,
             transport=self._transport,
             follow_redirects=False,
         ) as client:
-            for account in await asyncio.to_thread(self.store.list):
+            for account in accounts:
                 now = _utc(self._clock())
                 state = read_usage(self.store, account, now=now)
                 if state.freshness == "now":
@@ -320,8 +326,10 @@ class AccountUsage:
     ) -> httpx.Response:
         from ..codex import CodexCredentialDriver
         from ..providers.anthropic import AnthropicCredentialDriver
+        from ..providers.google_unavailable import require_login_available
         from .store import AccountCredentials, credential_wait_timeout_seconds
 
+        require_login_available(account.provider)
         driver = (
             AnthropicCredentialDriver()
             if account.provider == "anthropic"
@@ -406,18 +414,29 @@ def clear_auth_error(store: AccountStore, account: AccountId) -> None:
     """
 
     with store.usage_guard(account):
-        raw = store._read_usage_bytes(account)
-        if raw is None:
-            return
-        try:
-            value = json.loads(raw)
-        except ValueError:  # includes bad UTF-8; read_usage already shows it as invalid
-            return
-        if not isinstance(value, dict) or value.get("last_error") != _AUTH_ERROR:
-            return
-        value["last_error"] = None
-        data = (json.dumps(value, separators=(",", ":"), sort_keys=True) + "\n").encode()
-        store._write_usage_bytes(account, data)
+        _clear_auth_error_locked(store, account)
+
+
+def _clear_auth_error_locked(store: AccountStore, account: AccountId) -> None:
+    raw = store._read_usage_bytes(account)
+    if raw is None:
+        return
+    try:
+        value = json.loads(raw)
+    except ValueError:  # includes bad UTF-8; read_usage already shows it as invalid
+        return
+    if not isinstance(value, dict) or value.get("last_error") != _AUTH_ERROR:
+        return
+    value["last_error"] = None
+    data = (json.dumps(value, separators=(",", ":"), sort_keys=True) + "\n").encode()
+    store._write_usage_bytes(account, data)
+
+
+def _note_google_login_required(store: AccountStore, account: AccountId) -> None:
+    # Google has no usage worker; its credential lifecycle lock also guards this label.
+    now = datetime.now(UTC)
+    state = read_usage(store, account, now=now)
+    AccountUsage(store)._write(account, state.snapshot, now, _AUTH_ERROR, "failed", finished=now)
 
 
 def record_usage_snapshot(

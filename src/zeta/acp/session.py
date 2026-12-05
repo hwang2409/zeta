@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import subprocess
 import unicodedata
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
@@ -39,14 +38,14 @@ from ..agent.explicit_finish import _wait_for_idle_wake
 from ..core.abort import AbortSignal
 from ..core.approval import ApprovalDecision
 from ..core.process_env import external_subprocess_env
+from ..runtime.cleanup import DeferredCancellation
 from ..runtime.offload import await_joined_offload
-from ..tools._shared.background_spawn import _DeferredCancellation
 from ..tools._shared.tool_process_record import (
     ExternalLaunch,
     ExternalProcessRecord,
-    ExternalTreeUnproven,
-    stop_external_process,
+    clear_external_record,
 )
+from ..tools._shared.tool_spawn import ToolProcess, create_tool_subprocess_exec
 from . import client
 from .client import ACPError, BoundedACPTransport
 from .config import ACPAgentConfig
@@ -64,8 +63,7 @@ class ACPSession:
         self.question: str | None = None
         self._mixed_output = False
         self.record: ExternalProcessRecord | None = None
-        self.process: subprocess.Popen | None = None
-        self.pipes: list[asyncio.BaseTransport] = []
+        self.process: ToolProcess | None = None
         self.connection: acp.ClientSideConnection | None = None
         self.text: list[str] = []
         self.remaining = OUTPUT_BYTES
@@ -80,17 +78,13 @@ class ACPSession:
         try:
             async with asyncio.timeout(client.STARTUP_SECONDS):
                 await self._spawn(config, cwd, run_id, harness, commit)
-                assert self.process is not None
-                stdout = await self._reader(self.process.stdout)
-                stderr = await self._reader(self.process.stderr, limit=client.STDERR_CHUNK)
-                loop = asyncio.get_running_loop()
-                pipe, protocol = await loop.connect_write_pipe(asyncio.streams.FlowControlMixin, self.process.stdin)
-                self.pipes.append(pipe)
+                process = self.process
+                assert process is not None and process.stdout and process.stdin and process.stderr
                 self.transport = BoundedACPTransport(
-                    stdout, asyncio.StreamWriter(pipe, protocol, None, loop), select_model=selected_model is not None,
+                    process.stdout, process.stdin, select_model=selected_model is not None,
                 )
-                self.tasks = [asyncio.create_task(self._drain_stderr(stderr)),
-                              asyncio.create_task(self._watch_exit(self.process))]
+                self.tasks = [asyncio.create_task(self._drain_stderr(process.stderr)),
+                              asyncio.create_task(self._watch_exit(process))]
                 self.connection = acp.connect_to_agent(cast(acp.Client, self), self.transport)
                 await self._exchange(self._start(cwd, session_id, selected_model))
         except TimeoutError:
@@ -102,29 +96,29 @@ class ACPSession:
         self, config: ACPAgentConfig, cwd: str, run_id: str, harness: str,
         commit: Callable[[ExternalProcessRecord], Awaitable[None]],
     ) -> None:
-        env = external_subprocess_env()
-        pipe = subprocess.PIPE
         launch = ExternalLaunch(self.directory, run_id, harness)
-        cancellation = _DeferredCancellation()
-        # Join acquisition without losing the resource when the caller cancels.
-        await cancellation.finish(await_joined_offload(launch.__enter__))
+
+        async def prepare(pid: int) -> None:
+            record = await await_joined_offload(launch.record_process, pid)
+            await commit(record)
+            self.record = record
+
+        cancellation = DeferredCancellation()
+        await cancellation.finish(asyncio.to_thread(launch.__enter__))
         try:
             if cancellation.cancelled:
                 raise asyncio.CancelledError
-            # asyncio subprocess transports may kill their Popen on close/GC.
-            # Only the process record owner may signal this process.
-            self.process = await cancellation.finish(await_joined_offload(
-                subprocess.Popen, launch.command((config.command, *config.args)), cwd=cwd,
-                env=env, stdin=pipe, stdout=pipe, stderr=pipe, pass_fds=launch.pass_fds,
-            ))
+            self.process = await create_tool_subprocess_exec(
+                (config.command, *config.args), cwd=cwd, env=external_subprocess_env(),
+                pass_fds=(launch.fd,), prepare=prepare, limit=client.FRAME_BYTES,
+            )
+        finally:
+            await cancellation.finish(asyncio.to_thread(launch.__exit__, None, None, None))
+            if self.process is None:
+                # Startup joined the launcher without releasing it to exec.
+                await cancellation.finish(asyncio.to_thread(clear_external_record, self.directory))
             if cancellation.cancelled:
                 raise asyncio.CancelledError
-            record = await await_joined_offload(launch.verify, self.process.pid, client.STARTUP_SECONDS / 2)
-            await commit(record)
-            self.record = record
-            await await_joined_offload(launch.allow_exec)
-        finally:
-            await await_joined_offload(launch.__exit__, None, None, None)
 
     async def prompt(self, text: str) -> tuple[str, int]:
         assert self.connection is not None
@@ -163,17 +157,8 @@ class ACPSession:
     async def wait_for_idle_wake(self, wake: Callable[[], Awaitable[None]], timeout: float | None) -> bool:
         return await self._exchange(_wait_for_idle_wake(wake, timeout))
 
-    async def _reader(self, file, *, limit: int = client.FRAME_BYTES) -> asyncio.StreamReader:
-        reader = asyncio.StreamReader(limit=limit)
-        pipe, _ = await asyncio.get_running_loop().connect_read_pipe(
-            lambda: asyncio.StreamReaderProtocol(reader), file,
-        )
-        self.pipes.append(pipe)
-        return reader
-
-    async def _watch_exit(self, process: subprocess.Popen) -> None:
-        while await await_joined_offload(process.poll) is None:
-            await asyncio.sleep(0.1)
+    async def _watch_exit(self, process: ToolProcess) -> None:
+        await process.wait_leader_exit()
         self.transport.disconnected()
 
     async def _drain_stderr(self, reader: asyncio.StreamReader) -> None:
@@ -333,52 +318,24 @@ class ACPSession:
 
     terminal_output = release_terminal = wait_for_terminal_exit = kill_terminal = create_terminal
 
-    def _stop_process(self, process: subprocess.Popen, record: ExternalProcessRecord) -> None:
-        if process.poll() is not None:
-            stop_external_process(self.directory, record, exited=True)
-            return
-        try:
-            stop_external_process(self.directory, record)
-        except ExternalTreeUnproven:
-            # Pipe EOF can precede waitpid seeing the exit. Retry only after
-            # reaping the child, and only through the no-signal exit proof.
-            try:
-                process.wait(timeout=0.25)
-            except subprocess.TimeoutExpired:
-                pass
-            else:
-                stop_external_process(self.directory, record, exited=True)
-                return
-            raise
-
     async def close(self) -> None:
         process = self.process
         if process is None:
             return
-        await self._settle_permissions()
-        for task in self.tasks:
-            task.cancel()
-        await asyncio.gather(*self.tasks, return_exceptions=True)
-        stopped = False
+        self.process = None
         try:
-            if self.record is not None:
-                await await_joined_offload(self._stop_process, process, self.record)
-            stopped = True
+            await self._settle_permissions()
+            for task in self.tasks:
+                task.cancel()
+            await asyncio.gather(*self.tasks, return_exceptions=True)
         finally:
+            await process.stop(0.1)
             try:
                 if self.connection is not None:
                     await self.connection.close()
             finally:
-                for pipe in self.pipes:
-                    pipe.close()
-                if stopped:
-                    with suppress(subprocess.TimeoutExpired):
-                        await await_joined_offload(process.wait, 1)
-                # Pipe transports own attached files, but setup may have failed before attaching all three.
-                attached = {pipe.get_extra_info("pipe") for pipe in self.pipes}
-                for file in (process.stdin, process.stdout, process.stderr):
-                    if file is not None and file not in attached:
-                        file.close()
+                process.close_pipes()
+            await await_joined_offload(clear_external_record, self.directory)
 
 
 def _safe_text(text: str) -> str:

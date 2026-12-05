@@ -145,7 +145,7 @@ _EXPECTED_OWNERSHIP = {
         telemetry_trace telemetry_overview telemetry_models telemetry_tools
         telemetry_errors telemetry_series telemetry_agent_tree
         agent_run_catalog_v1:agent_run_catalog home_settings_v1:home_settings_get
-        mcp_management_v1:mcp_auth_status
+        mcp_management_v1:mcp_auth_status process_status_v1:process_status
     """,
 }
 
@@ -271,6 +271,7 @@ _OWNER_FAILURE_CASES = {
     "mcp_auth_cancel": ("zeta.server.handlers.resources._mcp_auth.MCPAuth.cancel", {"name": "test"}),
     "mcp_auth_logout": (f"{_MCP_OWNER}.logout", {"name": "test"}),
     "account_list": ("zeta.accounts.AccountStore.catalog_snapshot", {}),
+    "process_status": ("zeta.server.handlers.resources.process_status.read_process_status", {}),
     "login_start": ("zeta.server.login.Logins.login_start", {"provider": "claude"}),
     "project_memory_update": ("zeta.project_registry.ProjectRegistry.show_project", {
         "project_id": "test-project", "revision": _REVISION,

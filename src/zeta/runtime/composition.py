@@ -113,7 +113,7 @@ def compose_runtime(
 
     if opened is not None:
         # Before anything is built for the session: a refusal stops TUI, -p, and serve resume alike.
-        tool_process_record.stop_orphaned_tool_processes(opened.store)
+        tool_process_record.check_interrupted_tool_processes(opened.store)
         tool_process_record.sweep(opened.store.session_dir)
     with ExitStack() as cleanup:
         resuming = opened is not None

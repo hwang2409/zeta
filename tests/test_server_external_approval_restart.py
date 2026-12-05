@@ -14,7 +14,7 @@ from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail
 from tests.support.replay_transport import connect_replay, negotiate, replay_server
 from tests.support.serve_contract import ServeContract
-from zeta.tools._shared import _external_launcher as platform
+from zeta.tools._shared import _external_identity as platform
 from zeta.tools._shared.tool_process_record import ExternalLaunch
 
 pytest_plugins = ("tests.support.socket_fixtures",)
@@ -80,23 +80,13 @@ async def test_external_restart_with_pending_approval(tmp_path, monkeypatch):
             return [row["data"] for row in _rows(child_log) if row["type"] == "approval_resolution"]
 
         assert resolutions() == []
-        released = []
-        release = ExternalLaunch.allow_exec
+        def forbidden(launch):
+            pytest.fail("recovery launched over an unowned external process")
 
-        def verify_release(launch):
-            # test-contract: seam check the real old group and durable settlement before replacement exec
-            assert not any(
-                not row.zombie and (row.sid == old.sid or row.pgid == old.pgid)
-                for row in platform.census(old.pgid).values()
-            )
-            resolution, = resolutions()
-            assert resolution["request_id"] == approval["tool_call"]["id"]
-            assert (resolution["decision"], resolution["reason"]) == ("abort", "server_restarted")
-            released.append(True)
-            release(launch)
-
-        monkeypatch.setattr(ExternalLaunch, "allow_exec", verify_release)
-        for cycle in range(2):
+        # test-contract: seam reject replacement acquisition before exec
+        monkeypatch.setattr(ExternalLaunch, "__enter__", forbidden)
+        wire_before = (tmp_path / "wire.jsonl").read_bytes()
+        for _ in range(2):
             server = replay_server(home, "unix", lambda *_: (FakeBackend([]), "offline"))
             async with AsyncExitStack() as cleanup:
                 cleanup.push_async_callback(server.close)
@@ -105,22 +95,16 @@ async def test_external_restart_with_pending_approval(tmp_path, monkeypatch):
                 await negotiate(client, extra=_FEATURES, protocol_version="1.2")
                 resumed = await client.request(2, "resume", scope)
                 assert "result" in resumed, resumed
-                assert len(released) == cycle + 1
+                assert (tmp_path / "wire.jsonl").read_bytes() == wire_before
                 history = await client.request(3, "session_history", scope)
                 end, = [row for row in history["result"]["messages"] if row.get("event") == "approval_end"]
                 assert end["request_id"] == approval["request_id"]
                 assert end["data"] == {"decision": "abort", "reason": "server_restarted"}
-                if cycle == 0:
-                    sent = await client.request(4, "child_run_send", {
-                        **scope, "run_id": run_id, "text": "new instruction",
-                    })
-                    assert "result" in sent, sent
-                    async with asyncio.timeout(10):
-                        while b"first live answer" not in child_log.read_bytes():
-                            await asyncio.sleep(0.01)  # test-contract: latency poll for the durable fake response
-                    prompts = [row["frame"]["params"]["prompt"][0]["text"] for row in _rows(tmp_path / "wire.jsonl")
-                               if row.get("frame", {}).get("method") == "session/prompt"]
-                    assert prompts == ["Offline fixture.\n\ninterrupted prompt", "new instruction"]
+                resolution, = resolutions()
+                assert resolution["request_id"] == approval["tool_call"]["id"]
+                assert (resolution["decision"], resolution["reason"]) == ("abort", "server_restarted")
+                current = await asyncio.to_thread(platform.identity, old.pid)
+                assert current is not None and current.birth == old.birth and not current.zombie
     finally:
         if old is not None:
             current = await asyncio.to_thread(platform.identity, old.pid)

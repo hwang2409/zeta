@@ -1,12 +1,7 @@
-"""Find and stop a tool process tree that outlived a killed zeta.
+"""Keep a lock record for interrupted tool calls; never signal recovered processes.
 
-Before a tool command spawns, zeta takes an exclusive ``flock`` on a record file
-and passes that fd to the command. The parent closes its copy after spawn, so
-the lock stays held exactly while some process of the tool tree is alive, also
-after ``kill -9`` of zeta. Recovery probes the lock: free means nothing is left;
-busy means some fd holders are our orphans, found by the file's inode and kept
-to the recorded session, so an unrelated opener of the file is never signalled.
-
+The tool inherits the lock fd. Recovery uses the lock and open file holders
+only to decide whether to block resume, not as proof of signal identity.
 Records live under ``$ZETA_HOME/run/tool-processes``, outside the session tree.
 """
 
@@ -16,26 +11,21 @@ import fcntl
 import hashlib
 import json
 import os
-import select
 import shutil
-import signal
 import subprocess
-import sys
 import time
-from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Self
+from typing import TYPE_CHECKING, Self
 
 from ...core.process_env import subprocess_env
 from ...core.session import env_home
 from ...core.session_files import SessionError
-from . import _external_launcher
+from . import _external_identity
 
 if TYPE_CHECKING:
     from ...core.store import ConversationStore
 
-_STOP_TIMEOUT_SECONDS = 5.0
 # Above the shell's own redirections (the bash tool binds fd 3).
 _MIN_RECORD_FD = 10
 
@@ -113,14 +103,6 @@ def open_record(session_dir: Path, call_id: str) -> ToolProcessRecord:
     return ToolProcessRecord(path, fd, call_id)
 
 
-@dataclass(frozen=True, slots=True)
-class Outcome:
-    kind: Literal["none", "exited", "stopped", "unstoppable"]
-    groups: tuple[int, ...] = ()
-    path: Path | None = None
-    holders: tuple[int, ...] = ()
-
-
 def _proc_holders(fd: int) -> set[int]:
     target = os.fstat(fd)
     found = set()
@@ -163,21 +145,6 @@ def _holders(fd: int, path: Path) -> list[int]:
     return sorted(found - {os.getpid()})
 
 
-def _tree_groups(holders: list[int], pgid: int | None) -> set[int]:
-    """Return the process groups of holders in our tool tree; other openers are never ours to stop."""
-    groups = set()
-    for holder in holders:
-        try:
-            group, session = os.getpgid(holder), os.getsid(holder)
-        except OSError:
-            continue
-        # The tool runs in its own session led by the recorded pid.
-        if pgid is not None and pgid in (group, session):
-            groups.add(group)
-    groups.discard(os.getpgrp())
-    return groups
-
-
 def _try_lock(fd: int) -> bool:
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -186,66 +153,10 @@ def _try_lock(fd: int) -> bool:
     return True
 
 
-def _signal_groups(groups: set[int], signum: int) -> None:
-    for group in groups:
-        try:
-            os.killpg(group, signum)
-        except OSError:
-            pass
-
-
-def _stop_orphan(session_dir: Path, call_id: str) -> Outcome:
-    """Stop what is left of a recorded tool call; only ``stop_orphaned_tool_processes`` calls this."""
-    path = _record_path(session_dir, call_id)
-    try:
-        fd = os.open(path, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
-    except FileNotFoundError:
-        return Outcome("none")
-    try:
-        try:
-            saved = json.loads(os.pread(fd, 4096, 0))
-            pgid = saved["pgid"] if isinstance(saved["pgid"], int) else None
-            stopping = saved["stopping"] is True
-        except (OSError, ValueError, TypeError, KeyError):
-            pgid, stopping = None, False
-        free = _try_lock(fd)
-        # A held fd also counts, because flock on some network homes is not inherited.
-        groups = _tree_groups(_holders(fd, path), pgid)
-        if not groups and not free:
-            # The last holder may have exited between the probe and the scan.
-            free = _try_lock(fd)
-        if not groups:
-            # A free lock means the tree is gone; a busy one held by nobody we may signal cannot be stopped.
-            if free:
-                return Outcome("stopped" if stopping else "exited", (pgid,) if pgid else (), path)
-            return Outcome("unstoppable", (pgid,) if pgid else (), path, tuple(_holders(fd, path)))
-        shown = tuple(sorted(groups))
-        _write(fd, {"call_id": call_id, "pgid": pgid, "stopping": True})
-        _signal_groups(groups, signal.SIGTERM)
-        time.sleep(0.1)
-        # Scan again, so a group that already exited (its id may be reused) is not killed.
-        _signal_groups(_tree_groups(_holders(fd, path), pgid), signal.SIGKILL)
-        deadline = time.monotonic() + _STOP_TIMEOUT_SECONDS
-        while True:
-            free = free or _try_lock(fd)
-            if free and not _tree_groups(_holders(fd, path), pgid):
-                return Outcome("stopped", shown, path)
-            if time.monotonic() >= deadline:
-                return Outcome("unstoppable", shown, path, tuple(_holders(fd, path)))
-            time.sleep(0.05)
-    finally:
-        os.close(fd)
-
-
 class OrphanedToolProcessError(SessionError):
-    """A command from before the crash still runs and could not be stopped, so the session must not run."""
+    """Resume would overlap a command whose process identity cannot be proven."""
 
 
-_STOPPED_NOTE = (
-    "tool execution canceled: zeta crashed while this command ran. recovery stopped its leftover "
-    "processes (process group {groups}) before resuming. the command may have partly run; "
-    "check its effects before you run it again."
-)
 _ENDED_NOTE = (
     "tool execution canceled: zeta crashed while this command ran. the command ended before "
     "recovery, and its output and exit status were lost. it may have finished; check its "
@@ -253,50 +164,37 @@ _ENDED_NOTE = (
 )
 
 
-def _executable_name(pid: int) -> str:
-    # The name only: argv can carry expanded secrets; the pid in the message lets the user inspect the rest.
+def _check_record(path: Path) -> bool:
+    """Return whether the record exists and is clear; refuse an outstanding holder."""
     try:
-        listed = subprocess.run(
-            ["ps", "-o", "comm=", "-p", str(pid)], capture_output=True, text=True, timeout=10, check=False,
-            env=subprocess_env(),
+        fd = os.open(path, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return False
+    try:
+        free = _try_lock(fd)
+        # On some network homes, an inherited fd is visible even if flock is not inherited.
+        holders = _holders(fd, path)
+        if not holders and (free or _try_lock(fd)):
+            return True
+        found = ", ".join(f"pid {pid}" for pid in holders)
+        raise OrphanedToolProcessError(
+            "a command from before the crash could not be stopped: process identity is unproven "
+            f"(lock {path}{'; observed ' + found if found else ''}). "
+            "no signal was sent. verify the holder has exited before resuming."
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return "unknown command"
-    return os.path.basename(listed.stdout.strip()) or "unknown command"
+    finally:
+        os.close(fd)
 
 
-def _refusal(outcome: Outcome) -> str:
-    groups = ", ".join(map(str, outcome.groups)) or "unknown"
-    found = "; ".join(f"pid {pid}: {_executable_name(pid)}" for pid in outcome.holders)
-    how = (
-        f"stop it (kill -9 {' '.join(map(str, outcome.holders))}), then resume again"
-        if outcome.holders else f"find what holds it (lsof {outcome.path}), stop that process, then resume again"
-    )
-    return (
-        "a command from before the crash is still running and could not be stopped "
-        f"(process group {groups}{'; ' + found if found else ''}; lock {outcome.path}). {how}"
-    )
-
-
-def stop_orphaned_tool_processes(store: ConversationStore) -> dict[str, str]:
-    """Stop the leftover processes of the session's interrupted tool calls before it runs again.
-
-    The one owner of orphan stopping: every resume path calls this first. It blocks, so run it off
-    the event loop. Returns a canceled-result note per call id; raises ``OrphanedToolProcessError``
-    when a holder cannot be stopped.
-    """
+def check_interrupted_tool_processes(store: ConversationStore) -> dict[str, str]:
+    """Return canceled-result notes, or block resume while a record may still be held."""
     if not _session_records(store.session_dir).is_dir():
         return {}
-    notes = {}
-    for call_id in store.unresolved_tool_call_ids():
-        outcome = _stop_orphan(store.session_dir, call_id)
-        if outcome.kind == "unstoppable":
-            raise OrphanedToolProcessError(_refusal(outcome))
-        if outcome.kind == "stopped":
-            notes[call_id] = _STOPPED_NOTE.format(groups=", ".join(map(str, outcome.groups)) or "unknown")
-        elif outcome.kind == "exited":
-            notes[call_id] = _ENDED_NOTE
-    return notes
+    return {
+        call_id: _ENDED_NOTE
+        for call_id in store.unresolved_tool_call_ids()
+        if _check_record(_record_path(store.session_dir, call_id))
+    }
 
 
 def sweep(session_dir: Path) -> None:
@@ -351,71 +249,44 @@ class ExternalProcessRecord:
             raise ExternalTreeUnproven()
         return cls(**{**data, "birth": tuple(birth)})
 
-    def matches(self, item: _external_launcher.Identity | None) -> bool:
-        return item is not None and (item.pid, item.pgid, item.sid, item.birth) == (
-            self.pid, self.pgid, self.sid, self.birth,
-        )
-
 
 def _external_record_path(session_dir: Path) -> Path:
     return session_dir / "external-process.lock"
 
 
-def _read_external_record(fd: int) -> ExternalProcessRecord:
-    try:
-        return ExternalProcessRecord.parse(json.loads(os.pread(fd, 4096, 0)))
-    except (OSError, ValueError) as exc:
-        raise ExternalTreeUnproven() from exc
-
-
 class ExternalLaunch:
-    """The release pipe stays exclusively in the parent until the descriptor commits."""
+    """Keep a durable record before releasing the owned ToolProcess launcher."""
 
     def __init__(self, session_dir: Path, run_id: str, harness: str) -> None:
         self.path = _external_record_path(session_dir)
         self.run_id = run_id
         self.harness = harness
-        self._fds = ExitStack()
 
     def __enter__(self) -> Self:
-        if not _external_launcher.supported():
+        if not _external_identity.supported():
             raise ExternalTreeUnproven()
         try:
-            self.record = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-            self._fds.callback(os.close, self.record)
-            fcntl.flock(self.record, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.ready, self.launch_ready = self._pipe()
-            self.release, self.parent_release = self._pipe()
+            self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                os.close(self.fd)
+                raise
         except OSError as exc:
-            self._fds.close()
             raise ExternalTreeUnproven() from exc
         return self
 
-    def _pipe(self) -> tuple[int, int]:
-        read, write = os.pipe()
-        self._fds.callback(os.close, read)
-        self._fds.callback(os.close, write)
-        return read, write
-
     def __exit__(self, *_: object) -> None:
-        self._fds.close()
+        os.close(self.fd)
 
-    def command(self, argv: tuple[str, ...]) -> tuple[str, ...]:
-        return (sys.executable, "-I", "-S", _external_launcher.__file__,
-                *map(str, self.pass_fds), self.run_id, self.harness, *argv)
-
-    @property
-    def pass_fds(self) -> tuple[int, int, int]:
-        return self.record, self.launch_ready, self.release
-
-    def verify(self, pid: int, timeout: float) -> ExternalProcessRecord:
+    def record_process(self, pid: int) -> ExternalProcessRecord:
         try:
-            if not select.select([self.ready], [], [], timeout)[0] or os.read(self.ready, 1) != b"1":
+            leader = _external_identity.identity(pid)
+            if leader is None or leader.zombie or not leader.pid == leader.pgid == leader.sid == pid:
                 raise ExternalTreeUnproven()
-            record = _read_external_record(self.record)
-            if ((record.pid, record.run_id, record.harness) != (pid, self.run_id, self.harness)
-                    or not record.matches(_external_launcher.identity(pid))):
-                raise ExternalTreeUnproven()
+            record = ExternalProcessRecord(self.run_id, self.harness, pid, pid, pid, leader.birth)
+            _write(self.fd, asdict(record))
+            os.fsync(self.fd)
             fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 os.fsync(fd)
@@ -425,88 +296,32 @@ class ExternalLaunch:
         except (OSError, ValueError, IndexError) as exc:
             raise ExternalTreeUnproven() from exc
 
-    def allow_exec(self) -> None:
-        os.write(self.parent_release, b"1")
 
-
-def _group_members(
-    record: ExternalProcessRecord, known: set[tuple[int, tuple[int, ...]]],
-) -> set[tuple[int, tuple[int, ...]]]:
-    processes = _external_launcher.census(record.pgid)
-    members = set()
-    for item in processes.values():
-        if item.zombie:
-            continue
-        key = (item.pid, item.birth)
-        if (item.pgid, item.sid) == (record.pgid, record.sid):
-            members.add(key)
-            continue
-        ancestor = item
-        seen = {item.pid}
-        while ancestor is not None:
-            if ((ancestor.pid, ancestor.birth) in known
-                    or ancestor.sid == record.sid or ancestor.pgid == record.pgid):
-                raise ExternalTreeUnproven()
-            if ancestor.parent in seen:
-                break
-            seen.add(ancestor.parent)
-            ancestor = processes.get(ancestor.parent)
-    return members
-
-
-def stop_external_process(
-    session_dir: Path, record: ExternalProcessRecord | None, *, exited: bool = False,
-) -> None:
-    """Attribute TERM to the leader and KILL only to exact surviving snapshot members."""
+def clear_external_record(session_dir: Path) -> None:
+    """Only the live owner can clear a record after its own shutdown."""
     path = _external_record_path(session_dir)
     try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except FileNotFoundError:
-            if record is None:
-                return  # A clean shutdown cleared the checkpoint and the lock.
-            raise
-        try:
-            if record is None or _read_external_record(fd) != record:
-                raise ExternalTreeUnproven()
-            leader = _external_launcher.identity(record.pid)
-            leader_key = (record.pid, record.birth)
-            if exited:
-                if leader is not None or _group_members(record, {leader_key}):
-                    raise ExternalTreeUnproven()
-                path.unlink()
-                return
-            if not record.matches(leader):
-                raise ExternalTreeUnproven()
-            deadline = time.monotonic() + _STOP_TIMEOUT_SECONDS
-            before = _group_members(record, {leader_key})
-            if (leader_key not in before or not record.matches(_external_launcher.identity(record.pid))
-                    or time.monotonic() >= deadline):
-                raise ExternalTreeUnproven()
-            os.killpg(record.pgid, signal.SIGTERM)
-            time.sleep(0.1)
-            after = _group_members(record, before)
-            if time.monotonic() >= deadline or after and not after & before:
-                raise ExternalTreeUnproven()
-            for pid, birth in sorted(after & before):
-                current = _external_launcher.identity(pid)
-                if current is None or current.zombie or current.birth != birth:
-                    continue
-                if (current.pgid, current.sid) != (record.pgid, record.sid) or time.monotonic() >= deadline:
-                    raise ExternalTreeUnproven()
-                os.kill(pid, signal.SIGKILL)
-            while True:
-                members = _group_members(record, before)
+            deadline = time.monotonic() + 1
+            while not _try_lock(fd):
                 if time.monotonic() >= deadline:
                     raise ExternalTreeUnproven()
-                if not members:
-                    # An fd holder outside the census can disprove exit, never establish it.
-                    if not _try_lock(fd):
-                        raise ExternalTreeUnproven()
-                    break
-                time.sleep(0.05)
+                time.sleep(0.02)
             path.unlink()
         finally:
             os.close(fd)
-    except (OSError, ValueError, IndexError) as exc:
+    except OSError as exc:
         raise ExternalTreeUnproven() from exc
+
+
+def check_interrupted_external_process(session_dir: Path, record: ExternalProcessRecord | None) -> None:
+    """A crash record can prove uncertainty, never authorize signals or relaunch."""
+    try:
+        if record is None:
+            _external_record_path(session_dir).lstat()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise ExternalTreeUnproven() from exc
+    raise ExternalTreeUnproven()

@@ -29,6 +29,7 @@ def capture_slash_status(
     transcript_session_id: str | None = None,
     otel_status: str = "off",
     otel_receiver: str | None = None,
+    codex_proxy_configured: bool | None = None,
 ) -> SlashStatusSnapshot:
     """Capture loop-owned status state without transcript-sized processing."""
 
@@ -101,6 +102,8 @@ def capture_slash_status(
             ),
             otel_status=otel_status,
             otel_receiver=otel_receiver,
+            codex_proxy_configured=codex_proxy_configured,
+            parent_status=transcript_session_id is not None and transcript_session_id != session_id,
         ),
         transcript_entries=transcript_store.transcript_rows(transcript_refs),
         token_counter=context_assembler.token_counter,
