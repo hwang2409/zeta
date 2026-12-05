@@ -1,4 +1,4 @@
-"""Every resume path stops a tool process left by a killed zeta before the session runs again."""
+"""Every resume surface refuses to signal unproven tool processes."""
 
 from __future__ import annotations
 
@@ -26,10 +26,8 @@ from tests.support.serve_close import close_serve
 from tests.support.sockets import short_socket_path
 from tests.test_child_recovery_orphan_tool import (
     _alive,
-    _crash_with_running_bash,
     _owned_groups,
     _records,
-    _resume,
 )
 from tests.test_server import _connect, _request
 from zeta.cli.main import build_parser
@@ -164,24 +162,17 @@ async def _resume_root(path: str, tmp_path, monkeypatch, capsys, session_id, pid
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["child", "tui", "headless", "serve"])
-async def test_running_orphan_is_stopped_before_the_session_runs_again(path, tmp_path, monkeypatch, capsys):
-    if path == "child":
-        session_id, pids = await _crash_with_running_bash(tmp_path, "exec sleep 120", pid_files=("pid",))
-        with _owned_groups(pids):
-            recovered, _ = await _resume(tmp_path, monkeypatch, session_id, pids)
-            assert recovered.alive_at_first_call == [], "the orphan still ran when the child resumed"
-            assert not _records(), "recovery left a record behind"
-        return
+@pytest.mark.parametrize("path", ["tui", "headless", "serve"])
+async def test_running_orphan_refuses_resume_untouched(path, tmp_path, monkeypatch, capsys):
     session_id, pids = await _crash_root(tmp_path, "exec sleep 120")
     with _owned_groups(pids):
         assert _alive(pids[0]), "the orphan must outlive the killed root session"
         opened, text, backend = await _resume_root(path, tmp_path, monkeypatch, capsys, session_id, pids)
-        assert opened, text
-        assert not _alive(pids[0]), f"{path} resume left the root session's orphan running"
-        if path == "headless":
-            assert backend.alive_at_first_call == [], "the orphan still ran when the resumed turn called the model"
-        assert not _records(), "resume left a record behind"
+        assert not opened, text
+        assert "process identity is unproven" in text and "no signal was sent" in text, text
+        assert _alive(pids[0]), f"{path} signaled the root session's orphan"
+        assert backend.calls == []
+        assert _records(), "the unproven record must remain in place"
 
 
 @pytest.mark.asyncio
@@ -201,7 +192,7 @@ async def test_unstoppable_holder_refuses_resume(path, tmp_path, monkeypatch, ca
         await wait_pid_exited(leader)
         opened, text, backend = await _resume_root(path, tmp_path, monkeypatch, capsys, session_id, [held])
         assert not opened, f"{path} resume ran although a holder could not be stopped"
-        assert "could not be stopped" in text and f"pid {held}" in text and f"kill -9 {held}" in text, text
+        assert "could not be stopped" in text and f"pid {held}" in text and "no signal was sent" in text, text
         assert "SECRET" not in text and len(text) < 400 + len(str(tmp_path)), text
         assert backend.calls == [], "the refused session called its model"
         assert _alive(held), "a process outside the tool tree was signalled"
@@ -232,9 +223,9 @@ async def test_ended_orphan_lets_resume_run_and_never_signals_its_old_pid(pgid, 
         await await_or_fail(unrelated.wait(), what="reap unrelated process")
 
 
-def test_orphans_are_stopped_by_one_owner():
-    """`_stop_orphan` runs only inside the owner, and the owner runs only from child repair and resume composition."""
-    calls: dict[str, list[str]] = {"_stop_orphan": [], "stop_orphaned_tool_processes": []}
+def test_interrupted_calls_are_checked_by_one_owner():
+    """`_check_record` runs only inside the owner, and the owner runs only from child repair and resume composition."""
+    calls: dict[str, list[str]] = {"_check_record": [], "check_interrupted_tool_processes": []}
     for path in sorted((ROOT / "src" / "zeta").rglob("*.py")):
         tree = ast.parse(path.read_text())
         for function in ast.walk(tree):
@@ -244,7 +235,7 @@ def test_orphans_are_stopped_by_one_owner():
                 name = getattr(node, "attr", None) or getattr(node, "id", None)
                 if name in calls and isinstance(node, ast.Attribute | ast.Name):
                     calls[name].append(f"{path.relative_to(ROOT / 'src' / 'zeta')}:{function.name}")
-    assert sorted(set(calls["_stop_orphan"])) == ["tools/_shared/tool_process_record.py:stop_orphaned_tool_processes"]
-    assert sorted(set(calls["stop_orphaned_tool_processes"])) == [
+    assert sorted(set(calls["_check_record"])) == ["tools/_shared/tool_process_record.py:check_interrupted_tool_processes"]
+    assert sorted(set(calls["check_interrupted_tool_processes"])) == [
         "agent/resume_child.py:repair_interrupted_child", "runtime/composition.py:compose_runtime",
     ]

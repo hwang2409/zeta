@@ -27,7 +27,7 @@ from .._shared.process import (
     tool_subprocess_env,
 )
 from .._shared.shell_cwd import bind_shell_cwd_async
-from .._shared.tool_spawn import create_tool_subprocess_shell
+from .._shared.tool_spawn import ToolProcess, create_tool_subprocess_shell
 from ..registry import (
     ToolExecutionContext,
     ToolRegistry,
@@ -349,7 +349,7 @@ async def _bash(
     command = shlex.join(
         ["bash", "-c", script, "zeta-bash", start_cwd, shell_command]
     )
-    process: asyncio.subprocess.Process | None = None
+    process: ToolProcess | None = None
     stdout_capture = _OutputCapture(output_limit)
     stderr_capture = _OutputCapture(output_limit)
     stdout_reader: asyncio.Task[None] | None = None
