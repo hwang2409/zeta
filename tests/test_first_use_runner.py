@@ -8,6 +8,7 @@ import os
 import shutil
 import signal
 import socket
+import subprocess
 import sys
 from dataclasses import replace
 from enum import StrEnum
@@ -66,11 +67,13 @@ async def rpc(reader, writer):
                     rows.append(dict(event='child_started', run_id=ID, child=row('running')))
                 if ended:
                     rows.append(dict(event='child_ended', run_id=ID, child=row('canceled')))
+                    rows.append(dict(notification=dict(child_instance_id=ID, status='canceled',
+                                                       text='background child canceled')))
                     rows.append(dict(tool_result=dict(structured_content=dict(handle=ID, status='cancellation_confirmed'))))
                 result = dict(messages=rows)
             elif method == 'child_run_list': result = dict(runs=[row('canceled' if ended else 'running')])
             elif method == 'child_run_events': result = dict(child=row('canceled'), messages=[])
-            elif method == 'child_run_history': result = dict(messages=[dict(role='assistant', content='first-use native child tail')])
+            elif method == 'child_run_history': result = dict(messages=[dict(role='assistant', content=[dict(type='text', text='first-use native child tail')])])
             else: raise AssertionError(method)
             writer.write((json.dumps(dict(jsonrpc='2.0', id=req['id'], result=result))+'\n').encode())
             await writer.drain()
@@ -123,6 +126,14 @@ def peer(monkeypatch):
     monkeypatch.setattr(runner, "_BOOT", PEER)
     # test-contract: seam inject fault or fake process at the real runner seam
     monkeypatch.setattr(runner, "_revision", lambda root: "current-head")
+    async def no_provider_listener(*args, **kwargs):
+        raise AssertionError("tests must not launch an HTTP provider listener")
+
+    async def synthetic_provider_port(self):
+        return 12345  # The synthetic peers never contact a provider.
+
+    monkeypatch.setattr(runner.asyncio, "start_server", no_provider_listener)
+    monkeypatch.setattr(runner._Provider, "start", synthetic_provider_port)
     monkeypatch.setattr(runner, "STARTUP_TIMEOUT", 2.0)
     monkeypatch.setattr(runner, "REQUEST_TIMEOUT", 2.0)
     monkeypatch.setattr(runner, "SHUTDOWN_TIMEOUT", 1.0)
@@ -149,34 +160,54 @@ async def exercise(tmp_path, scenario, surface=runner.Surface.SERVE):
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform != "darwin" or not shutil.which("tmux"), reason="private macOS PTY/tmux")
-@pytest.mark.parametrize("mutant", ("none", "old-start-completed", "missing-composer", "stale-terminal-card"))
-async def test_native_journey_rejects_old_production_signals(peer, monkeypatch, tmp_path, mutant):
-    boot = PEER
-    if mutant == "old-start-completed":
-        boot = boot.replace("child=row('running')", "child=row('completed')")
-    elif mutant == "missing-composer":
-        boot = boot.replace(" › type a message...", "                      ")
-    elif mutant == "stale-terminal-card":
-        boot = boot.replace("draw('canceled')", "draw('canceled running')")
-    # test-contract: seam inject fault or fake process at the real runner seam
-    monkeypatch.setattr(runner, "_BOOT", boot)
-    result, final, _ = await exercise(tmp_path, runner.native_child_cancel_scenario(), runner.Surface.TUI)
+@pytest.mark.parametrize("mutant, pending, error", [
+    ("none", None, None),
+    ("old-start-completed", "started", "child_started expected running"),
+    ("missing-composer", "tui_ready", "visible composer"),
+    ("missing-live-tail", "live_tui", "with tail 'first-use native child tail'"),
+    ("missing-reason", "terminal_serve", "canceled receipt reason 'background child canceled'"),
+    ("empty-child-history", "terminal_serve", "child_run_history exact assistant tail"),
+    ("wrong-child-history", "terminal_serve", "child_run_history exact assistant tail"),
+    ("wrong-child-identity", "terminal_serve", "child 'disposable:1' with status"),
+    ("stale-terminal-card", "terminal_tui", "in state 'canceled'"),
+])
+async def test_native_journey_rejects_old_production_signals(peer, monkeypatch, tmp_path, mutant, pending, error):
+    history = "dict(role='assistant', content=[dict(type='text', text='first-use native child tail')])"
+    changes = {
+        "old-start-completed": ("child=row('running')", "child=row('completed')"),
+        "missing-composer": (" › type a message...", "                      "),
+        "missing-live-tail": ("│ first-use native child tail │", "│ child transcript unavailable │"),
+        "missing-reason": ("text='background child canceled'", "text=''"),
+        "empty-child-history": (history, ""),
+        "wrong-child-history": (history, history.replace("tail'", "tail with extra text'")),
+        "wrong-child-identity": ("child=row('canceled'), messages=[]", "child=dict(row('canceled'), run_id='other:1'), messages=[]"),
+        "stale-terminal-card": ("draw('canceled')", "draw('canceled running')"),
+    }
+    if mutant != "none":
+        # test-contract: seam inject fault or fake process at the real runner seam
+        monkeypatch.setattr(runner, "_BOOT", PEER.replace(*changes[mutant]))
+    result, final, rows = await exercise(tmp_path, runner.native_child_cancel_scenario(), runner.Surface.TUI)
     assert final["cleanup"]["passed"], final
-    if mutant == "none":
-        # No /api/tags (or /api/chat) before readiness: the startup oracle
-        # cannot depend on a fake provider request that never occurs.
-        assert result.verdict == "PASS", final
-        assert all(value == "passed" for value in final["assertions"].values())
-        assert (tmp_path / "proof/tui-live.txt").exists()
-        assert (tmp_path / "proof/tui-terminal.txt").exists()
-    else:
+    if pending is not None:
         assert result.verdict == "FAIL", final
-        if mutant == "old-start-completed":
-            assert "child_started expected running" in final["error"]["message"]
-        elif mutant == "missing-composer":
-            assert "visible composer" in final["error"]["message"]
-        else:
-            assert final["assertions"]["terminal_tui"] == "pending"
+        assert final["assertions"][pending] == "pending"
+        assert error in final["error"]["message"]
+        assert final["error"]["expectation"]
+        assert final["error"]["last_observation"]["value"]
+        assert final["terminal_reason"] != "normal_exit"
+        assert "owned peer stderr tail" in final["stderr_tail"]["product"]
+        assert final["owned_before"][-1]["identity"]
+        if mutant == "missing-live-tail":
+            assert "child transcript unavailable" in final["error"]["last_observation"]["value"]
+        return
+    # The synthetic peer makes no provider requests: readiness is a public TUI signal.
+    assert result.verdict == "PASS", final
+    assert all(value == "passed" for value in final["assertions"].values())
+    assert (tmp_path / "proof/tui-live.txt").exists()
+    assert (tmp_path / "proof/tui-terminal.txt").exists()
+    terminal, = (row["observation"]["value"] for row in rows if row.get("assertion") == "terminal_serve")
+    assert terminal["receipt"]["text"] == "background child canceled"
+    assert terminal["history"]["messages"][0]["content"][0]["text"] == "first-use native child tail"
 
 
 @pytest.mark.asyncio
@@ -246,7 +277,7 @@ async def test_claim_waits_for_actual_exec(peer, monkeypatch, tmp_path, where):
     elif where == "bind":
         async def no_bind(*args, **kwargs):
             refuse()
-        monkeypatch.setattr(runner.asyncio, "start_server", no_bind)
+        monkeypatch.setattr(runner._Provider, "start", no_bind)
     else:
         # test-contract: seam inject fault or fake process at the real runner seam
         monkeypatch.setattr(runner, "_BOOT", "raise SystemExit(17)")
@@ -365,6 +396,13 @@ async def test_cleanup_refuses_changed_identity_without_signaling(peer, monkeypa
     monkeypatch.setattr(runner, "_BOOT", boot)
     original = runner._identity
 
+    def no_signal(*args):
+        pytest.fail(f"sent a signal despite changed identity: {args}")
+
+    # test-contract: fail at the actual direct/group signal seams
+    monkeypatch.setattr(runner.os, "kill", no_signal)
+    monkeypatch.setattr(runner.os, "killpg", no_signal)
+
     async def journey(ctx, obs):
         ctx.pass_assertion(Check.FIRST, await obs.status())
 
@@ -383,59 +421,156 @@ async def test_cleanup_refuses_changed_identity_without_signaling(peer, monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("graceful, has_waitid", [(True, True), (False, True), (False, False)],
+                         ids=("public-owner-close", "exact-group-fallback", "exact-pid-ps-fallback"))
+async def test_product_descendant_cleanup(peer, monkeypatch, tmp_path, graceful, has_waitid):
+    if not has_waitid:
+        # test-contract: exercise Python versions without waitid on macOS
+        monkeypatch.delattr(os, "waitid", raising=False)
+    boot = PEER.replace("    global stop\n", '''    global stop
+    descendant = await asyncio.wait_for(asyncio.create_subprocess_exec(
+        sys.executable, '-c', 'import time; time.sleep(8)', stderr=sys.stderr), 2)
+    assert os.getpgid(descendant.pid) == os.getpid()
+    print(f'descendant {descendant.pid}', file=sys.stderr, flush=True)
+''')
+    if graceful:
+        boot = boot.replace("        server.close()", '''        descendant.terminate()
+        await asyncio.wait_for(descendant.wait(), 2)
+        print('owner reaped descendant', file=sys.stderr, flush=True)
+        server.close()''')
+    else:
+        # Exit on public close without settling the child. Its inherited
+        # stderr holds the group open even after the leader becomes a zombie.
+        boot = boot.replace("    print('owned peer stderr tail', file=sys.stderr)", "    os._exit(0)")
+    # test-contract: seam inject a synthetic owner and record the real group signal
+    monkeypatch.setattr(runner, "_BOOT", boot)
+    original = os.killpg
+    signals = []
+
+    def killpg(group, sig):
+        signals.append((group, sig))
+        original(group, sig)
+
+    monkeypatch.setattr(runner.os, "killpg", killpg)
+
+    async def journey(ctx, obs):
+        ctx.pass_assertion(Check.FIRST, await obs.status())
+
+    result, final, _ = await exercise(tmp_path, scenario(journey))
+    leader, = final["owned_after"]
+    stderr = final["stderr_tail"]["product"]
+    descendant = int(stderr.splitlines()[0].removeprefix("descendant "))
+    if graceful:
+        assert result.verdict == "PASS", final
+        assert "owner reaped descendant" in stderr
+        assert not signals
+    else:
+        assert result.verdict == "FAIL", final
+        assert signals == [(leader["pid"], signal.SIGKILL)]
+    assert final["cleanup"]["passed"], final
+    assert leader["returncode"] is not None
+    # A killed orphan may briefly be a zombie until its OS parent reaps it.
+    observed = await asyncio.wait_for(asyncio.to_thread(
+        subprocess.run, ["/bin/ps", "-p", str(descendant), "-o", "state="],
+        capture_output=True, text=True, timeout=2, check=False), 10)
+    assert not observed.stdout.strip() or observed.stdout.strip().startswith("Z")
+
+
+class MemoryHTTP:
+    def __init__(self):
+        self.body = bytearray()
+
+    def get_extra_info(self, name):
+        assert name == "peername"
+        return "127.0.0.1", 1
+
+    def write(self, data):
+        self.body.extend(data)
+
+    async def drain(self):
+        pass
+
+    def close(self):
+        pass
+
+    async def wait_closed(self):
+        pass
+
+
+def post_chat(body):
+    return (b"POST /api/chat HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: "
+            + str(len(body)).encode() + b"\r\n\r\n" + body)
+
+
+async def exchange(provider, request):
+    reader, writer = asyncio.StreamReader(limit=16384), MemoryHTTP()
+    reader.feed_data(request)
+    reader.feed_eof()
+    await asyncio.wait_for(provider._serve(reader, writer), 10)
+    header, body = bytes(writer.body).split(b"\r\n\r\n", 1)
+    return header.split(b"\r\n")[0], body
+
+
+@pytest.mark.asyncio
 async def test_wire_requests_are_bounded_input_not_proof():
     provider = runner._Provider(lambda chat: runner.Reply(text=chat.messages[-1]["content"], hold=True))
-    port = await asyncio.wait_for(provider.start(), 10)
-
-    async def exchange(request, *, streaming=False):
-        reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), 10)
-        try:
-            writer.write(request)
-            await asyncio.wait_for(writer.drain(), 10)
-            header = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 10)
-            if streaming:
-                # test-contract: transport loopback HTTP NDJSON, not newline JSON-RPC
-                body = await asyncio.wait_for(reader.readline(), 10)
-            else:
-                body = await asyncio.wait_for(reader.read(), 10)
-            return header.split(b"\r\n")[0], body
-        finally:
-            writer.close()
-            await asyncio.wait_for(writer.wait_closed(), 10)
-
-    def post(body):
-        return (b"POST /api/chat HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: "
-                + str(len(body)).encode() + b"\r\n\r\n" + body)
-
     tags = b"GET /api/tags HTTP/1.1\r\n\r\n"
     chat = b'{"model":"qwen3:4b","stream":true,"messages":[{"role":"user","content":"prompt"}]}'
-    try:
-        for request in (tags, post(chat), b"GET /api/show HTTP/1.1\r\n\r\n"):
-            status, _ = await asyncio.wait_for(exchange(request), 10)
-            assert status == b"HTTP/1.1 400 Bad Request"
-        provider.prompt = provider.model_picker = True
-        for request in (post(b"[]"), post(b'{"model":1,"model":2}'), post(b'{"messages":NaN}'),
-                        post(chat.replace(b'"prompt"', b'0')), post(b"x" * 1_048_577)[:100],
-                        b"POST /api/chat HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
-                        b"POST /api/chat HTTP/1.1\r\nX: " + b"x" * 17000 + b"\r\n\r\n"):
-            status, _ = await asyncio.wait_for(exchange(request), 10)
-            assert status == b"HTTP/1.1 400 Bad Request"
-        status, raw = await asyncio.wait_for(exchange(tags), 10)
+    for request in (tags, post_chat(chat), b"GET /api/show HTTP/1.1\r\n\r\n"):
+        status, _ = await exchange(provider, request)
+        assert status == b"HTTP/1.1 400 Bad Request"
+    provider.prompt = provider.model_picker = True
+    for request in (post_chat(b"[]"), post_chat(b'{"model":1,"model":2}'), post_chat(b'{"messages":NaN}'),
+                    post_chat(chat.replace(b'"prompt"', b'0')), post_chat(b"x" * 1_048_577)[:100],
+                    b"POST /api/chat HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+                    b"POST /api/chat HTTP/1.1\r\nX: " + b"x" * 17000 + b"\r\n\r\n"):
+        status, _ = await exchange(provider, request)
+        assert status == b"HTTP/1.1 400 Bad Request"
+    status, raw = await exchange(provider, tags)
+    assert status == b"HTTP/1.1 200 OK"
+    assert json.loads(raw) == {"models": [{"name": "qwen3:4b"}]}
+    status, raw = await exchange(provider, post_chat(chat))
+    assert status == b"HTTP/1.1 200 OK"
+    assert json.loads(raw) == {"done": False, "message": {"content": "prompt", "role": "assistant"}, "model": "qwen3:4b"}
+
+
+@pytest.mark.asyncio
+async def test_native_provider_commits_tail_before_holding_next_child_request():
+    # Model the actual Ollama history ordering without a listener or product.
+    provider = runner._Provider(runner.native_child_cancel_scenario().provider)
+    provider.prompt = True
+
+    async def chat(*messages):
+        request = post_chat(json.dumps({"model": "qwen3:4b", "stream": True, "messages": messages}).encode())
+        status, body = await exchange(provider, request)
         assert status == b"HTTP/1.1 200 OK"
-        assert json.loads(raw) == {"models": [{"name": "qwen3:4b"}]}
-        status, raw = await asyncio.wait_for(exchange(post(chat), streaming=True), 10)
-        assert status == b"HTTP/1.1 200 OK"
-        assert json.loads(raw) == {"done": False, "message": {"content": "prompt", "role": "assistant"}, "model": "qwen3:4b"}
-    finally:
-        await asyncio.wait_for(provider.close(), 10)
-    with pytest.raises(ConnectionRefusedError):
-        await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), 10)
+        frame, = body.splitlines()
+        return json.loads(frame)
+
+    start = await chat({"role": "user", "content": "first-use-native-start"})
+    agent, = start["message"]["tool_calls"]
+    assert agent["function"]["name"] == "agent"
+    child = {"role": "user", "content": agent["function"]["arguments"]["prompt"]}
+    first = await chat(child)
+    assert first["done"] is True
+    assert first["message"]["content"] == "first-use native child tail"
+    read, = first["message"]["tool_calls"]
+    assert read["function"]["name"] == "read"
+    held = await chat(child, first["message"], {"role": "tool", "tool_name": "read", "content": "private input"})
+    assert held == {"done": False, "message": {"role": "assistant", "content": ""}, "model": "qwen3:4b"}
 
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt network rules")
-async def test_sandbox_allows_fake_port_but_not_another_owned_loopback_listener(peer, monkeypatch, tmp_path):
-    with socket.socket() as other:
+async def test_sandbox_allows_assigned_port_but_not_another_owned_loopback_listener(peer, monkeypatch, tmp_path):
+    with socket.socket() as allowed, socket.socket() as other:
+        allowed.bind(("127.0.0.1", 0))
+        allowed.listen()
+
+        async def allowed_port(self):
+            return allowed.getsockname()[1]
+
+        monkeypatch.setattr(runner._Provider, "start", allowed_port)
         other.bind(("127.0.0.1", 0))
         other.listen()
         port = other.getsockname()[1]

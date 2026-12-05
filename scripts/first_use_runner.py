@@ -27,7 +27,7 @@ import threading
 import traceback
 import tty
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum, StrEnum
 from pathlib import Path
@@ -90,6 +90,32 @@ class Observation:
 
     def record(self) -> dict[str, Any]:
         return {"source": self.source, "value": self.value}
+
+
+class _WaitError(RunnerError):
+    def __init__(self, expectation: str, last: Observation | None, cause: BaseException):
+        self.expectation, self.last = expectation, last
+        super().__init__(f"expected {expectation}: {str(cause) or type(cause).__name__}")
+
+
+@dataclass(slots=True)
+class _Wait:
+    last: Observation | None = None
+
+    def seen(self, observation: Observation) -> Observation:
+        self.last = observation
+        return observation
+
+
+@contextlib.asynccontextmanager
+async def _wait(runtime: _Runtime, stage: Stage, expectation: str, timeout: float):
+    wait = _Wait()
+    try:
+        runtime.evidence.enter(stage)
+        async with asyncio.timeout(timeout):
+            yield wait
+    except (asyncio.CancelledError, OSError, ValueError, TypeError, KeyError, RunnerError, subprocess.SubprocessError) as exc:
+        raise _WaitError(expectation, wait.last, exc) from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,7 +196,7 @@ class _Evidence:
         ):
             raise RunnerError("unsafe evidence directory: use a new absolute path outside the repo and ZETA_HOME")
         path.mkdir(mode=0o700)
-        self.path, self.scenario = path, scenario
+        self.path, self.root, self.scenario = path, root, scenario
         self.revision = None
         self.stage = Stage.PREFLIGHT
         self.sequence = self.size = 0
@@ -324,7 +350,6 @@ class _Owned:
             asyncio.get_running_loop().remove_reader(pipe.fileno())
             pipe.close()
 
-
     def describe(self) -> dict[str, Any]:
         return {"role": self.role, "pid": self.process.pid, "identity": self.birth,
                 "argv_sha256": self.digest, "returncode": self.process.returncode}
@@ -334,29 +359,49 @@ class _Owned:
             matches = self.birth is not None and _identity(self.process.pid) == self.birth
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             raise RunnerError(f"cleanup_unproven: cannot verify {self.role} direct PID {self.process.pid}") from exc
-        if not matches:
+        if not matches or self.birth[:2] != (os.getpid(), self.process.pid):
             raise RunnerError(f"cleanup_unproven: {self.role} identity changed for direct PID {self.process.pid}")
 
-    def send(self, sig: signal.Signals) -> None:
-        if self.process.poll() is None:
+    def exited(self) -> bool:
+        if self.process.returncode is not None:
+            return True
+        pid = self.process.pid
+        if hasattr(os, "waitid"):
+            return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None
+        # Older macOS Python lacks waitid. The direct child is not reaped here.
+        state = subprocess.check_output(["/bin/ps", "-p", str(pid), "-o", "state="], timeout=2)
+        return state.strip().startswith(b"Z")
+
+    def request_shutdown(self) -> None:
+        if not self.exited():
             self.verify()
-            self.process.send_signal(sig)
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(self.process.pid, signal.SIGTERM)
 
     async def wait(self, timeout: float) -> int:
         async with asyncio.timeout(timeout):
-            while (code := self.process.poll()) is None:
+            while True:
+                try:
+                    return self.process.wait(timeout=0)
+                except subprocess.TimeoutExpired:
+                    await asyncio.sleep(0.02)
+
+    async def wait_stderr_eof(self) -> None:
+        async with asyncio.timeout(SHUTDOWN_TIMEOUT):
+            while not self.process.stderr.closed:
                 await asyncio.sleep(0.02)
-        return code
 
     async def close(self) -> None:
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            self.send(sig)
+        if self.process.returncode is None:
             try:
-                await self.wait(SHUTDOWN_TIMEOUT / 2)
-                return
-            except TimeoutError:
-                continue
-        raise RunnerError(f"cleanup_unproven: {self.role} did not exit")
+                self.verify()
+                # Public shutdown has had its chance. Kill the exact group before
+                # reaping its leader, which pins the group ID against reuse.
+                os.killpg(self.birth[1], signal.SIGKILL)
+            except ProcessLookupError:
+                pass  # The verified group exited before delivery.
+            await self.wait_stderr_eof()
+        await self.wait(SHUTDOWN_TIMEOUT / 2)
 
 
 class _Provider:
@@ -462,6 +507,7 @@ class _Runtime:
         self.product: _Owned | None = None
         self.claimed = False
         self.master: int | None = None
+        self.shutdown_requested = False
         self.tmux: list[str] = []
         self.sockets: set[Path] = set()
         self.peer: ServeObserver | None = None
@@ -472,7 +518,6 @@ class _Runtime:
 
     def observe(self, source: Source, value: str | dict[str, Any]) -> Observation:
         return Observation(source, value, self.witness)
-
 
     def environment(self, port: int) -> None:
         for name in ("home", "zeta", "tmp", "project"):
@@ -496,7 +541,7 @@ class _Runtime:
         try:
             owned.birth = _identity(owned.process.pid)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            if owned.process.poll() is None:
+            if not owned.exited():
                 raise RunnerError(f"cannot verify direct {role} identity") from exc
         if owned.birth and owned.birth[:2] != (os.getpid(), owned.process.pid):
             raise RunnerError(f"unexpected direct {role} parent/group")
@@ -504,8 +549,8 @@ class _Runtime:
 
     def check(self) -> None:
         for child in self.owned:
-            if (code := child.process.poll()) is not None:
-                raise RunnerError(f"{child.role} exited with status {code}")
+            if child.exited():
+                raise RunnerError(f"direct {child.role} exited during observation")
 
     async def retry(self) -> None:
         self.check()
@@ -568,7 +613,7 @@ class _Runtime:
                         continue
                     if not value or not value.endswith(b"\n"):
                         raise RunnerError("product exec/import handshake did not complete")
-                    if self.product.process.poll() is not None:
+                    if self.product.exited():
                         raise RunnerError("product exited before claim")
                     self.product.verify()
                     _write(self.evidence.path / "claim.json", _json(self.product.describe()))
@@ -584,35 +629,62 @@ class _Runtime:
             if slave is not None:
                 os.close(slave)
 
+    async def shutdown_product(self) -> int:
+        if self.product.exited():
+            raise RunnerError("product exited before public shutdown completed")
+        if not self.shutdown_requested:
+            self.shutdown_requested = True
+            if self.master is not None:
+                os.write(self.master, b"\x04")
+            else:
+                self.product.request_shutdown()
+        # Inherited stderr still open means the owner has not settled all of
+        # its output. Keep the PID reserved for the exact-group fallback.
+        async with asyncio.timeout(SHUTDOWN_TIMEOUT):
+            await self.product.wait_stderr_eof()
+            return await self.product.wait(SHUTDOWN_TIMEOUT)
+
     def identities(self) -> list[dict[str, Any]]:
         return [child.describe() for child in self.owned]
+
+    async def _close_owned(self, child: _Owned, failures: list[str]) -> None:
+        try:
+            if child.role == "tmux" and not child.exited():
+                child.verify()
+                self.tmux_command("kill-server")
+            if child.role != "product":
+                with contextlib.suppress(TimeoutError):
+                    await child.wait(SHUTDOWN_TIMEOUT / 2)
+            await child.close()
+            if child.role == "tmux":
+                (self.private / "tmux.sock").unlink(missing_ok=True)
+        except (OSError, RunnerError, subprocess.SubprocessError, TimeoutError) as exc:
+            failures.append(f"{child.role} cleanup: {exc}")
+            with contextlib.suppress(TimeoutError):
+                await child.wait(SHUTDOWN_TIMEOUT / 2)
 
     async def cleanup(self) -> tuple[list[str], dict[str, str]]:
         failures = []
         if self.peer:
             self.peer.close()
-        if self.master is not None and self.product and self.product.process.poll() is None:
-            with contextlib.suppress(OSError):
-                os.write(self.master, b"\x04")
-            with contextlib.suppress(TimeoutError):
-                await self.product.wait(SHUTDOWN_TIMEOUT)
-        for child in reversed(self.owned):
+        if self.product and not self.shutdown_requested:
             try:
-                if child.role == "tmux" and child.process.poll() is None:
-                    child.verify()
-                    self.tmux_command("kill-server")
-                await child.close()
-                if child.role == "tmux":
-                    (self.private / "tmux.sock").unlink(missing_ok=True)
-            except (OSError, RunnerError, subprocess.SubprocessError, TimeoutError) as exc:
-                failures.append(str(exc))
-                with contextlib.suppress(TimeoutError):
-                    await child.wait(SHUTDOWN_TIMEOUT / 2)
+                if not self.product.exited():
+                    await self.shutdown_product()
+            except TimeoutError:
+                pass  # Exact owned group fallback below.
+            except (OSError, RunnerError, subprocess.SubprocessError) as exc:
+                failures.append(f"public shutdown: {exc}")
+        if self.product:
+            await self._close_owned(self.product, failures)
         if self.master is not None:
             try:
                 os.close(self.master)
             except OSError as exc:
                 failures.append(f"PTY cleanup: {exc!r}")
+        for child in self.owned:
+            if child is not self.product:
+                await self._close_owned(child, failures)
         try:
             await self.provider.close()
         except (OSError, TimeoutError) as exc:
@@ -649,40 +721,37 @@ class TuiObserver:
         return self._runtime.observe(Source.TUI, text)
 
     async def wait_ready(self) -> Observation:
-        self._runtime.evidence.enter(Stage.TUI)
-        try:
-            async with asyncio.timeout(STARTUP_TIMEOUT):
-                while True:
-                    obs = self.capture()
-                    lines = str(obs.value).rstrip().splitlines()
-                    if (lines and re.search(rf"^\s*(?:INSERT\s+)?ollama/{re.escape(MODEL)}\s+.*\bidle\b", lines[-1])
-                            and any(re.fullmatch(r"\s*›\s+type a message\.\.\.\s*", line) for line in lines[-5:-1])):
-                        return obs
-                    await self._runtime.retry()
-        except TimeoutError as exc:
-            raise RunnerError("TUI readiness: expected visible composer, exact model, and idle footer") from exc
+        expected = f"TUI visible composer, exact model ollama/{MODEL}, and idle footer"
+        async with _wait(self._runtime, Stage.TUI, expected, STARTUP_TIMEOUT) as wait:
+            while True:
+                obs = wait.seen(self.capture())
+                lines = str(obs.value).rstrip().splitlines()
+                if (lines and re.search(rf"^\s*(?:INSERT\s+)?ollama/{re.escape(MODEL)}\s+.*\bidle\b", lines[-1])
+                        and any(re.fullmatch(r"\s*›\s+type a message\.\.\.\s*", line) for line in lines[-5:-1])):
+                    return obs
+                await self._runtime.retry()
 
     async def wait_contains(self, text: str) -> Observation:
-        self._runtime.evidence.enter(Stage.TUI)
-        async with asyncio.timeout(REQUEST_TIMEOUT):
+        async with _wait(self._runtime, Stage.TUI, f"TUI text {text!r}", REQUEST_TIMEOUT) as wait:
             while True:
-                obs = self.capture()
+                obs = wait.seen(self.capture())
                 if text in str(obs.value):
                     return obs
                 await self._runtime.retry()
 
     async def wait_card(self, name: str, state: str, tail: str) -> Observation:
-        self._runtime.evidence.enter(Stage.TUI)
-        async with asyncio.timeout(REQUEST_TIMEOUT):
+        expected = f"TUI card {name!r} in state {state!r} with tail {tail!r}"
+        async with _wait(self._runtime, Stage.TUI, expected, REQUEST_TIMEOUT) as wait:
             while True:
-                obs = self.capture()
+                obs = wait.seen(self.capture())
                 # Expanded prompt-toolkit panels have visible box borders.
                 cards = re.findall(r"(?ms)^\s*╭[^\n]*\n(.*?)^\s*╰[^\n]*", str(obs.value))
                 for card in cards:
                     lines = card.splitlines()
-                    if (lines and name in lines[0] and re.search(rf"\b{state}\b", lines[0])
+                    if (lines and lines[0].strip(" │").partition(" · ")[0] == name
+                            and re.search(rf"\b{re.escape(state)}\b", lines[0])
                             and (state == "running" or not re.search(r"\brunning\b", lines[0]))
-                            and tail in card):
+                            and any(line.strip(" │") in (tail, f"assistant: {tail}") for line in lines[1:])):
                         return obs
                 await self._runtime.retry()
 
@@ -697,7 +766,6 @@ class ServeObserver:
         self._session = session
         self._lock = asyncio.Lock()
         self._seq = 0
-        self._run_id: str | None = None
 
     async def _rpc(self, method: str, **params: Any) -> dict[str, Any]:
         async with asyncio.timeout(REQUEST_TIMEOUT), self._lock:
@@ -736,66 +804,80 @@ class ServeObserver:
     async def child_history(self, run_id: str) -> Observation:
         return self._runtime.observe(Source.CHILD_HISTORY, await self._rpc("child_run_history", session_id=self._session, run_id=run_id))
 
-    async def _list(self) -> list[dict[str, Any]]:
-        return _rows(await self._rpc("child_run_list", session_id=self._session), "runs")
+    async def _list(self) -> Observation:
+        return self._runtime.observe(Source.CHILD_LIST, await self._rpc("child_run_list", session_id=self._session))
 
     async def wait_started(self, task: str) -> Observation:
-        self._runtime.evidence.enter(Stage.SERVE)
-        async with asyncio.timeout(REQUEST_TIMEOUT):
+        expected = f"child_started for {task!r} with status 'running' and matching run identity"
+        async with _wait(self._runtime, Stage.SERVE, expected, REQUEST_TIMEOUT) as wait:
             while True:
-                history = await self.session_history()
+                history = wait.seen(await self.session_history())
                 for row in _rows(history.value, "messages"):
-                    if row.get("event") == "child_started" and row.get("child", {}).get("description") == task:
-                        child = _lifecycle(row, "child_started", "running")
-                        self._run_id = child["run_id"]
-                        return self._runtime.observe(history.source, child)
+                    child = row.get("child")
+                    if row.get("event") == "child_started" and isinstance(child, dict) and child.get("description") == task:
+                        return self._runtime.observe(history.source, _lifecycle(row, "child_started", "running"))
                 await self._runtime.retry()
 
     async def wait_running(self, run_id: str) -> Observation:
-        self._runtime.evidence.enter(Stage.SERVE)
-        async with asyncio.timeout(REQUEST_TIMEOUT):
+        expected = f"child_run_list status 'running' for {run_id!r}"
+        async with _wait(self._runtime, Stage.SERVE, expected, REQUEST_TIMEOUT) as wait:
             while True:
-                for child in await self._list():
-                    if child.get("run_id") == run_id:
-                        if child.get("status") != "running":
-                            raise RunnerError(f"child list expected running: {child}")
-                        return self._runtime.observe(Source.CHILD_LIST, child)
+                runs = wait.seen(await self._list())
+                child = _run_row(_rows(runs.value, "runs"), run_id)
+                if child is not None:
+                    return self._runtime.observe(runs.source, _require_state(child, run_id, "running"))
                 await self._runtime.retry()
 
     async def wait_terminal(self, run_id: str, state: Terminal) -> Observation:
-        self._runtime.evidence.enter(Stage.CANCEL)
-        if not isinstance(state, Terminal):
-            raise RunnerError("expected a terminal lifecycle state")
-        async with asyncio.timeout(REQUEST_TIMEOUT):
+        expected = f"child_ended/list/events status {state!r} and child_run_history for {run_id!r}"
+        async with _wait(self._runtime, Stage.CANCEL, expected, REQUEST_TIMEOUT) as wait:
+            if not isinstance(state, Terminal):
+                raise RunnerError("expected a terminal lifecycle state")
             while True:
-                history = await self.session_history()
-                for row in _rows(history.value, "messages"):
-                    if row.get("event") == "child_ended" and row.get("run_id") == run_id:
-                        child = _lifecycle(row, "child_ended", state)
-                        listed = [r for r in await self._list() if r.get("run_id") == run_id and r.get("status") == state]
-                        events = await self._rpc("child_run_events", session_id=self._session, run_id=run_id)
-                        if not listed or events.get("child", {}).get("status") != state or events["child"].get("run_id") != run_id:
-                            raise RunnerError(f"child list/events expected {state} for {run_id}")
-                        detail = await self.child_history(run_id)
-                        _rows(detail.value, "messages")
-                        return self._runtime.observe(Source.CHILD_EVENTS, {"ended": child, "listed": listed[0],
-                                                                    "events": events["child"], "history": detail.value})
+                history = wait.seen(await self.session_history())
+                rows = _rows(history.value, "messages")
+                ended = next((row for row in rows if row.get("event") == "child_ended" and row.get("run_id") == run_id), None)
+                if ended is not None:
+                    return await self._terminal_snapshot(wait, _lifecycle(ended, "child_ended", state), rows)
                 await self._runtime.retry()
 
+    async def _terminal_snapshot(self, wait: _Wait, ended: dict, rows: list[dict]) -> Observation:
+        run_id, state = ended["run_id"], ended["status"]
+        runs = wait.seen(await self._list())
+        listed = _require_state(_run_row(_rows(runs.value, "runs"), run_id), run_id, state)
+        events = await self._rpc("child_run_events", session_id=self._session, run_id=run_id)
+        wait.seen(self._runtime.observe(Source.CHILD_EVENTS, events))
+        child = _require_state(events.get("child"), run_id, state)
+        detail = wait.seen(await self.child_history(run_id))
+        _rows(detail.value, "messages")
+        receipt = next((n for row in rows if isinstance(n := row.get("notification"), dict)
+                        and n.get("child_instance_id") == run_id and n.get("status") == state), None)
+        return self._runtime.observe(Source.CHILD_EVENTS, {"ended": ended, "listed": listed,
+                                                           "events": child, "history": detail.value, "receipt": receipt})
+
     async def wait_cancel_result(self, run_id: str) -> Observation:
-        self._runtime.evidence.enter(Stage.CANCEL)
-        async with asyncio.timeout(REQUEST_TIMEOUT):
+        expected = f"agent_cancel result 'cancellation_confirmed' for {run_id!r}"
+        async with _wait(self._runtime, Stage.CANCEL, expected, REQUEST_TIMEOUT) as wait:
             while True:
-                history = await self.session_history()
+                history = wait.seen(await self.session_history())
                 for row in _rows(history.value, "messages"):
                     result = row.get("tool_result")
-                    if isinstance(result, dict):
-                        structured = result.get("structured_content")
-                        if isinstance(structured, dict) and structured.get("handle") == run_id:
-                            if structured.get("status") != "cancellation_confirmed":
-                                raise RunnerError(f"agent_cancel result: {structured}")
-                            return self._runtime.observe(history.source, structured)
+                    content = result.get("structured_content") if isinstance(result, dict) else None
+                    if isinstance(content, dict) and content.get("handle") == run_id:
+                        if content.get("status") != "cancellation_confirmed":
+                            raise RunnerError(f"agent_cancel result: {content}")
+                        return self._runtime.observe(history.source, content)
                 await self._runtime.retry()
+
+
+def _run_row(rows: list[dict], run_id: str) -> dict | None:
+    return next((row for row in rows if row.get("run_id") == run_id), None)
+
+
+def _require_state(child: Any, run_id: str, state: str) -> dict:
+    if not isinstance(child, dict) or child.get("run_id") != run_id or child.get("status") != state:
+        raise RunnerError(f"expected child {run_id!r} with status {state!r}: {child}")
+    return child
 
 
 def _rows(value: Any, key: str) -> list[dict[str, Any]]:
@@ -808,64 +890,67 @@ def _rows(value: Any, key: str) -> list[dict[str, Any]]:
 def _lifecycle(row: dict[str, Any], event: str, status: str) -> dict[str, Any]:
     child = row.get("child")
     if (not isinstance(child, dict) or child.get("status") != status
-            or not isinstance(row.get("run_id"), str) or child.get("run_id") != row["run_id"]):
+            or not isinstance(row.get("run_id"), str) or not row["run_id"] or child.get("run_id") != row["run_id"]):
         raise RunnerError(f"{event} expected {status} and matching run identity: {row}")
     return child
 
 
-async def _connect(runtime: _Runtime, surface: Surface) -> ServeObserver:
+def _observer_endpoint(runtime: _Runtime) -> tuple[str, Path] | None:
     from zeta.remote.descriptor import Descriptor, descriptor_dir, socket_path
 
-    runtime.evidence.enter(Stage.SERVE)
-    session = None
-    async with asyncio.timeout(STARTUP_TIMEOUT):
+    home = Path(runtime.env["ZETA_HOME"])
+    paths = list(descriptor_dir(home).glob("*.json"))
+    if len(paths) > 1:
+        raise RunnerError("expected one TUI-owned observer descriptor")
+    if not paths:
+        return None
+    descriptor_path = paths[0]
+    fd = os.open(descriptor_path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        metadata = os.fstat(stream.fileno())
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or stat.S_IMODE(metadata.st_mode) != 0o600:
+            raise RunnerError("unsafe observer descriptor")
+        desc = Descriptor.decode(stream.read(8193))
+    path = socket_path(home, desc.session_id)
+    if desc.pid != runtime.product.process.pid or Path(desc.socket) != path or descriptor_path.stem != desc.session_id:
+        raise RunnerError("observer descriptor is not for the direct TUI process")
+    runtime.product.verify()
+    runtime.sockets.add(path)
+    return desc.session_id, path
+
+
+async def _connect(runtime: _Runtime, surface: Surface) -> ServeObserver:
+    expected = f"{surface} production socket and negotiated {_FEATURES[1:]} for ollama/{MODEL}"
+    async with _wait(runtime, Stage.SERVE, expected, STARTUP_TIMEOUT) as wait:
         while True:
-            if surface is Surface.TUI:
-                paths = list(descriptor_dir(Path(runtime.env["ZETA_HOME"])).glob("*.json"))
-                if len(paths) > 1:
-                    raise RunnerError("expected one TUI-owned observer descriptor")
-                if not paths:
-                    await runtime.retry()
-                    continue
-                descriptor_path = paths[0]
-                fd = os.open(descriptor_path, os.O_RDONLY | os.O_NOFOLLOW)
-                with os.fdopen(fd, "rb") as stream:
-                    metadata = os.fstat(stream.fileno())
-                    if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or stat.S_IMODE(metadata.st_mode) != 0o600:
-                        raise RunnerError("unsafe observer descriptor")
-                    desc = Descriptor.decode(stream.read(8193))
-                session = desc.session_id
-                path = socket_path(Path(runtime.env["ZETA_HOME"]), session)
-                if desc.pid != runtime.product.process.pid or Path(desc.socket) != path or descriptor_path.stem != session:
-                    raise RunnerError("observer descriptor is not for the direct TUI process")
-                runtime.product.verify()
-                runtime.sockets.add(path)
-            else:
-                path = runtime.private / "serve.sock"
-            try:
-                status = path.lstat()
-                if not stat.S_ISSOCK(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o077:
-                    raise RunnerError("unsafe production socket")
-                reader, writer = await asyncio.open_unix_connection(path, limit=JOURNAL)
-                break
-            except (FileNotFoundError, ConnectionRefusedError):
-                await runtime.retry()
-    peer = runtime.peer = ServeObserver(runtime, reader, writer, session)
-    hello = await peer._rpc("hello", protocol_version="1.2", features=_FEATURES,
-                            role="observer" if surface is Surface.TUI else "controller")
-    if not set(_FEATURES[1:]).issubset(hello.get("capabilities", {}).get("features", [])):
-        raise RunnerError("production hello did not negotiate child observation features")
-    if surface is Surface.SERVE:
-        created = await peer._rpc("new_session", provider="ollama", model=MODEL)
-        peer._session = created["session"]["session_id"]
-    status = await peer.status()
-    session_status = status.value.get("session") or {}
-    if not peer._session or session_status.get("session_id") != peer._session or session_status.get("provider") != "ollama" or session_status.get("model") != MODEL:
-        raise RunnerError(f"unexpected production status session/model: {session_status}")
-    runtime.evidence.row("passed", observation={"source": status.source, "value": {
-        "session_id": peer._session, "provider": "ollama", "model": MODEL, "state": status.value.get("state"),
-    }})
-    return peer
+            endpoint = _observer_endpoint(runtime) if surface is Surface.TUI else (None, runtime.private / "serve.sock")
+            if endpoint is not None:
+                session, path = endpoint
+                try:
+                    status = path.lstat()
+                    if not stat.S_ISSOCK(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o077:
+                        raise RunnerError("unsafe production socket")
+                    reader, writer = await asyncio.open_unix_connection(path, limit=JOURNAL)
+                    break
+                except (FileNotFoundError, ConnectionRefusedError):
+                    pass
+            await runtime.retry()
+        peer = runtime.peer = ServeObserver(runtime, reader, writer, session)
+        hello = await peer._rpc("hello", protocol_version="1.2", features=_FEATURES,
+                               role="observer" if surface is Surface.TUI else "controller")
+        if not set(_FEATURES[1:]).issubset(hello.get("capabilities", {}).get("features", [])):
+            raise RunnerError(f"production hello did not negotiate child observation features: {hello}")
+        if surface is Surface.SERVE:
+            created = await peer._rpc("new_session", provider="ollama", model=MODEL)
+            peer._session = created["session"]["session_id"]
+        status = wait.seen(await peer.status())
+        session_status = status.value.get("session") or {}
+        if not peer._session or session_status.get("session_id") != peer._session or session_status.get("provider") != "ollama" or session_status.get("model") != MODEL:
+            raise RunnerError(f"unexpected production status session/model: {session_status}")
+        runtime.evidence.row("passed", observation={"source": status.source, "value": {
+            "session_id": peer._session, "provider": "ollama", "model": MODEL, "state": status.value.get("state"),
+        }})
+        return peer
 
 
 class RunContext:
@@ -937,18 +1022,25 @@ class RunContext:
         self._required[assertion] = "passed"
 
 
-def _error(exc: BaseException, evidence: _Evidence) -> dict[str, str]:
+def _error(exc: BaseException, evidence: _Evidence) -> dict[str, Any]:
     def limit(text: str) -> str:
         data = text.encode(errors="replace")
         evidence.truncated |= len(data) > TAIL
         return data[:TAIL].decode(errors="replace")
 
-    return {"type": type(exc).__name__, "message": limit(str(exc)),
-            "traceback": limit("".join(traceback.format_exception(exc)))}
+    result = {"type": type(exc).__name__, "message": limit(str(exc)),
+              "traceback": limit("".join(traceback.format_exception(exc)))}
+    if isinstance(exc, _WaitError):
+        last = exc.last.record() if exc.last else None
+        if last and len(raw := _json(last)) > TAIL // 2:
+            last = {"source": exc.last.source, "truncated": True, "preview": raw[:TAIL // 4].decode(errors="replace")}
+            evidence.truncated = True
+        result.update(expectation=limit(exc.expectation), last_observation=last)
+    return result
 
 
 async def _diagnose(runtime: _Runtime, surface: Surface) -> None:
-    if runtime.product is None or runtime.product.process.poll() is not None:
+    if runtime.product is None or runtime.product.exited():
         return
     if surface is Surface.TUI:
         with contextlib.suppress(Exception):
@@ -964,6 +1056,136 @@ async def _diagnose(runtime: _Runtime, surface: Surface) -> None:
                 break
 
 
+@dataclass(slots=True)
+class _Attempt:
+    scenario: Scenario
+    surface: Surface
+    evidence: _Evidence
+    runtime: _Runtime | None = None
+    context: RunContext | None = None
+    sandbox: list[str] = field(default_factory=list)
+    imported: str | None = None
+    interrupted: tuple[Stage, int] | None = None
+    deferred: bool = False
+    reason: str = "normal_exit"
+    error: dict[str, Any] | None = None
+    failures: list[str] = field(default_factory=list)
+    before: list[dict[str, Any]] = field(default_factory=list)
+    tails: dict[str, str] = field(default_factory=dict)
+
+    def identities(self) -> list[dict[str, Any]]:
+        return self.runtime.identities() if self.runtime else []
+
+    def check_interrupt(self) -> None:
+        if self.interrupted:
+            raise RunnerError(signal.Signals(self.interrupted[1]).name)
+
+    def fail(self, exc: BaseException, why: str | None = None, *, replace: bool = False) -> None:
+        if why is None:
+            tag = str(exc).partition(":")[0]
+            if self.interrupted:
+                why = f"{self.interrupted[0]}_interrupted"
+            elif tag in {"revision_changed", "wrong_import", "cleanup_unproven"}:
+                why = tag
+            else:
+                why = f"{self.evidence.stage}_failed"
+        error = _error(exc, self.evidence)
+        if self.error is None or replace:
+            self.reason, self.error = why, error
+        with contextlib.suppress(Exception):
+            self.evidence.row("interrupted" if self.interrupted else "failed", error=error,
+                              terminal_reason=why, owned=self.identities())
+
+
+async def _launch_and_journey(attempt: _Attempt) -> None:
+    evidence, scenario, surface = attempt.evidence, attempt.scenario, attempt.surface
+    evidence.enter(Stage.PREFLIGHT)
+    evidence.revision = _revision(evidence.root)
+    private = Path(tempfile.mkdtemp(prefix="zf-", dir="/tmp")).resolve()
+    runtime = attempt.runtime = _Runtime(evidence.root, private, evidence, scenario)
+    port = await runtime.provider.start()
+    runtime.environment(port)
+    attempt.sandbox = _sandbox(port, private, Path(f"/tmp/zeta-{os.getuid()}"))
+    context = attempt.context = RunContext(runtime, scenario)
+    if scenario.prepare:
+        scenario.prepare(context)
+    context._preparing = False
+    evidence.row("passed", provider="literal loopback listener bound")
+    evidence.enter(Stage.STARTUP)
+    attempt.check_interrupt()
+    # Resolve whether exec really happened before settling an interrupt.
+    attempt.deferred = True
+    attempt.imported = await runtime.launch(surface, attempt.sandbox)
+    attempt.deferred = False
+    attempt.check_interrupt()
+    observer = TuiObserver(runtime) if surface is Surface.TUI else await _connect(runtime, surface)
+    await scenario.journey(context, observer)
+    if any(value != "passed" for value in context._required.values()):
+        raise RunnerError("not all required production assertions passed")
+    evidence.enter(Stage.SHUTDOWN)
+    if runtime.peer:
+        runtime.peer.close()
+    code = await runtime.shutdown_product()
+    if code != 0:
+        raise RunnerError(f"product exited with status {code}")
+    evidence.row("passed", owned=attempt.identities())
+
+
+async def _cleanup_and_recheck(attempt: _Attempt) -> None:
+    evidence, runtime = attempt.evidence, attempt.runtime
+    attempt.deferred = True
+    attempt.before = attempt.identities()
+    with contextlib.suppress(Exception):
+        evidence.enter(Stage.CLEANUP)
+    if runtime:
+        attempt.failures, attempt.tails = await runtime.cleanup()
+    with contextlib.suppress(Exception):
+        evidence.row("failed" if attempt.failures else "passed", cleanup=attempt.failures, owned=attempt.identities())
+    if attempt.failures:
+        attempt.fail(RunnerError("; ".join(attempt.failures)), "cleanup_unproven")
+    if attempt.imported is not None:
+        try:
+            if _revision(evidence.root) != evidence.revision:
+                raise RunnerError("revision_changed: HEAD differs from launch")
+            observed = (await asyncio.to_thread(subprocess.check_output, [*attempt.sandbox, sys.executable, "-c", _IMPORT],
+                                                cwd=evidence.root, env=runtime.env, timeout=REQUEST_TIMEOUT)).decode().strip()
+            _import_path(evidence.root, observed)
+        except (OSError, ValueError, RunnerError, subprocess.SubprocessError) as exc:
+            why = "wrong_import" if str(exc).startswith("wrong_import:") else "revision_changed"
+            attempt.fail(exc, why)
+
+
+def _freeze_result(attempt: _Attempt) -> RunResult:
+    evidence, runtime = attempt.evidence, attempt.runtime
+    claimed = bool(runtime and runtime.claimed)
+    existing_signal = attempt.interrupted
+    if existing_signal and attempt.error is None:
+        attempt.fail(RunnerError(signal.Signals(existing_signal[1]).name))
+    try:
+        evidence.enter(Stage.FINALIZE)
+        if evidence.truncated:
+            attempt.fail(RunnerError("bounded evidence was truncated"), "evidence_truncated")
+        if evidence.broken:
+            attempt.fail(RunnerError("journal append or fsync failed"), "evidence_finalize_failed")
+        table = attempt.context._required if attempt.context else dict.fromkeys(attempt.scenario.required_assertions, "pending")
+        result = {
+            "schema": 1, "scenario": attempt.scenario.name, "surface": attempt.surface, "revision": evidence.revision,
+            "imported": attempt.imported, "claim": "created" if claimed else "not_created",
+            "verdict": "FAIL" if attempt.error or attempt.interrupted or evidence.truncated or evidence.broken else "PASS",
+            "terminal_reason": attempt.reason, "error": attempt.error, "assertions": {key.value: val for key, val in table.items()},
+            "stderr_tail": attempt.tails, "diagnostics": runtime.diagnostics if runtime else [],
+            "owned_before": attempt.before, "owned_after": attempt.identities(),
+            "last_sequence": evidence.sequence, "last_completed_stage": evidence.last_completed,
+            "cleanup": {"passed": not attempt.failures, "errors": attempt.failures},
+            "truncated": evidence.truncated, "journal_sha256": hashlib.sha256(evidence.journal.read_bytes()).hexdigest(),
+        }
+        evidence.freeze(result, lambda: attempt.interrupted != existing_signal)
+        return RunResult(result["verdict"], result["terminal_reason"], claimed)
+    except (OSError, ValueError, TypeError, RunnerError) as exc:
+        attempt.fail(exc, "evidence_finalize_failed", replace=True)
+        return RunResult("FAIL", attempt.reason, claimed)
+
+
 async def run(scenario: Scenario, evidence_dir: Path, surface: Surface) -> RunResult:
     """Run once on a clean checkout. A returned PASS has been frozen after cleanup.
 
@@ -976,147 +1198,37 @@ async def run(scenario: Scenario, evidence_dir: Path, surface: Surface) -> RunRe
     if (not ids or not all(isinstance(key, Enum) and isinstance(key.value, str) for key in ids)
             or len({key.value for key in ids}) != len(ids)):
         raise RunnerError("invalid or duplicate required assertion IDs")
-    root = Path(__file__).resolve().parents[1]
     if not _RUN_LOCK.acquire(blocking=False):
         raise RunnerError("another first-use run already owns this process's signals")
-    try:
-        evidence = _Evidence(evidence_dir, root, scenario.name)
-    except BaseException:
-        _RUN_LOCK.release()
-        raise
-    task = asyncio.current_task()
-    loop = asyncio.get_running_loop()
-    interrupted: tuple[Stage, int] | None = None
-    deferred = False
     previous = {}
-    runtime = None
-    context = None
-    imported = None
-    error = None
-    failures = []
-    before = []
-    tails = {}
-    reason = "normal_exit"
-
-    def interrupt(signum, _frame):
-        nonlocal interrupted
-        if interrupted is None:
-            interrupted = (evidence.stage, signum)
-            if not deferred:
-                loop.call_soon_threadsafe(cancel)
-
-    def cancel():
-        if not deferred:
-            task.cancel(signal.Signals(interrupted[1]).name)
-
-    def failure(exc: BaseException, why: str) -> None:
-        nonlocal reason, error
-        reason = why
-        error = _error(exc, evidence)
-        with contextlib.suppress(Exception):
-            evidence.row("interrupted" if interrupted else "failed", error=error, terminal_reason=reason,
-                         owned=runtime.identities() if runtime else [])
-
     try:
+        root = Path(__file__).resolve().parents[1]
+        attempt = _Attempt(scenario, surface, _Evidence(evidence_dir, root, scenario.name))
+        task, loop = asyncio.current_task(), asyncio.get_running_loop()
+
+        def cancel() -> None:
+            if not attempt.deferred:
+                task.cancel(signal.Signals(attempt.interrupted[1]).name)
+
+        def interrupt(signum, _frame) -> None:
+            if attempt.interrupted is None:
+                attempt.interrupted = (attempt.evidence.stage, signum)
+                if not attempt.deferred:
+                    loop.call_soon_threadsafe(cancel)
+
         for sig in SIGNALS:
             previous[sig] = signal.signal(sig, interrupt)
         try:
-            evidence.enter(Stage.PREFLIGHT)
-            evidence.revision = _revision(root)
-            private = Path(tempfile.mkdtemp(prefix="zf-", dir="/tmp")).resolve()
-            runtime = _Runtime(root, private, evidence, scenario)
-            port = await runtime.provider.start()
-            runtime.environment(port)
-            sandbox = _sandbox(port, private, Path(f"/tmp/zeta-{os.getuid()}"))
-            context = RunContext(runtime, scenario)
-            if scenario.prepare:
-                scenario.prepare(context)
-            context._preparing = False
-            evidence.row("passed", provider="literal loopback listener bound")
-            evidence.enter(Stage.STARTUP)
-            if interrupted:
-                raise RunnerError(signal.Signals(interrupted[1]).name)
-            # Resolve whether exec really happened before settling an interrupt.
-            deferred = True
-            imported = await runtime.launch(surface, sandbox)
-            deferred = False
-            if interrupted:
-                raise RunnerError(signal.Signals(interrupted[1]).name)
-            observer = TuiObserver(runtime) if surface is Surface.TUI else await _connect(runtime, surface)
-            await scenario.journey(context, observer)
-            if any(value != "passed" for value in context._required.values()):
-                raise RunnerError("not all required production assertions passed")
-            evidence.enter(Stage.SHUTDOWN)
-            if runtime.peer:
-                runtime.peer.close()
-            if surface is Surface.TUI:
-                os.write(runtime.master, b"\x04")
-            else:
-                runtime.product.send(signal.SIGTERM)  # public serve shutdown
-            code = await runtime.product.wait(SHUTDOWN_TIMEOUT)
-            if code != 0:
-                raise RunnerError(f"product exited with status {code}")
-            evidence.row("passed", owned=runtime.identities())
+            await _launch_and_journey(attempt)
         except BaseException as exc:  # noqa: BLE001 - retain any journey failure before teardown
-            deferred = True
-            why = str(exc).partition(":")[0]
-            if interrupted:
-                why = f"{interrupted[0]}_interrupted"
-            elif why not in {"revision_changed", "wrong_import", "cleanup_unproven"}:
-                why = f"{evidence.stage}_failed"
-            failure(exc, why)
-            if runtime:
-                await _diagnose(runtime, surface)
+            attempt.deferred = True
+            attempt.fail(exc)
+            if attempt.runtime:
+                with contextlib.suppress(OSError, RunnerError, subprocess.SubprocessError):
+                    await _diagnose(attempt.runtime, surface)
         finally:
-            deferred = True
-            before = runtime.identities() if runtime else []
-            with contextlib.suppress(Exception):
-                evidence.enter(Stage.CLEANUP)
-            if runtime:
-                failures, tails = await runtime.cleanup()
-            with contextlib.suppress(Exception):
-                evidence.row("failed" if failures else "passed", cleanup=failures, owned=runtime.identities() if runtime else [])
-        if failures and error is None:
-            failure(RunnerError("; ".join(failures)), "cleanup_unproven")
-        if imported is not None:
-            try:
-                if _revision(root) != evidence.revision:
-                    raise RunnerError("revision_changed: HEAD differs from launch")
-                observed = (await asyncio.to_thread(subprocess.check_output, [*sandbox, sys.executable, "-c", _IMPORT],
-                                                    cwd=root, env=runtime.env, timeout=REQUEST_TIMEOUT)).decode().strip()
-                _import_path(root, observed)
-            except (OSError, ValueError, RunnerError, subprocess.SubprocessError) as exc:
-                why = "wrong_import" if str(exc).startswith("wrong_import:") else "revision_changed"
-                if error is None:
-                    failure(exc, why)
-                else:
-                    with contextlib.suppress(Exception):
-                        evidence.row("failed", error=_error(exc, evidence), terminal_reason=why)
-        if interrupted and error is None:
-            failure(RunnerError(signal.Signals(interrupted[1]).name), f"{interrupted[0]}_interrupted")
-        try:
-            evidence.enter(Stage.FINALIZE)
-            if evidence.truncated and error is None:
-                failure(RunnerError("bounded evidence was truncated"), "evidence_truncated")
-            if evidence.broken and error is None:
-                failure(RunnerError("journal append or fsync failed"), "evidence_finalize_failed")
-            table = context._required if context else dict.fromkeys(ids, "pending")
-            result = {
-                "schema": 1, "scenario": scenario.name, "surface": surface, "revision": evidence.revision,
-                "imported": imported, "claim": "created" if runtime and runtime.claimed else "not_created",
-                "verdict": "FAIL" if error or interrupted or failures or evidence.truncated or evidence.broken else "PASS",
-                "terminal_reason": reason, "error": error, "assertions": {key.value: val for key, val in table.items()},
-                "stderr_tail": tails, "diagnostics": runtime.diagnostics if runtime else [],
-                "owned_before": before, "owned_after": runtime.identities() if runtime else [],
-                "last_sequence": evidence.sequence, "last_completed_stage": evidence.last_completed, "cleanup": {"passed": not failures, "errors": failures},
-                "truncated": evidence.truncated, "journal_sha256": hashlib.sha256(evidence.journal.read_bytes()).hexdigest(),
-            }
-            existing_signal = interrupted
-            evidence.freeze(result, lambda: interrupted != existing_signal)
-            return RunResult(result["verdict"], result["terminal_reason"], result["claim"] == "created")
-        except (OSError, ValueError, TypeError, RunnerError) as exc:
-            failure(exc, "evidence_finalize_failed")
-            return RunResult("FAIL", reason, bool(runtime and runtime.claimed))
+            await _cleanup_and_recheck(attempt)
+        return _freeze_result(attempt)
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
@@ -1131,6 +1243,24 @@ class _Native(StrEnum):
     CANCEL = "cancel_result"
     TERMINAL = "terminal_serve"
     TERMINAL_TUI = "terminal_tui"
+
+
+def _require_native_terminal(terminal: Observation, run_id: str, tail: str) -> None:
+    from zeta.agent.receipt import has_agent_receipt_suffix
+
+    reason = "background child canceled"
+    receipt = terminal.value["receipt"] or {}
+    text = receipt.get("text")
+    if isinstance(text, str) and has_agent_receipt_suffix(text):
+        text = text.rsplit(" · ", 5)[0]
+    if text != reason:
+        raise _WaitError(f"canceled receipt reason {reason!r} for {run_id!r}", terminal,
+                         RunnerError(f"received {text!r}"))
+    messages = _rows(terminal.value["history"], "messages")
+    if not any(row.get("role") == "assistant" and {"type": "text", "text": tail} in (row.get("content") or [])
+               for row in messages):
+        raise _WaitError(f"child_run_history exact assistant tail {tail!r} for {run_id!r}", terminal,
+                         RunnerError("no matching assistant text block"))
 
 
 def native_child_cancel_scenario() -> Scenario:
@@ -1170,7 +1300,9 @@ def native_child_cancel_scenario() -> Scenario:
         await tui.wait_ready()
         await ctx.submit_tui(cancel)
         ctx.pass_assertion(_Native.CANCEL, await serve.wait_cancel_result(handle))
-        ctx.pass_assertion(_Native.TERMINAL, await serve.wait_terminal(handle, Terminal.CANCELED))
+        terminal = await serve.wait_terminal(handle, Terminal.CANCELED)
+        _require_native_terminal(terminal, handle, tail)
+        ctx.pass_assertion(_Native.TERMINAL, terminal)
         ctx.pass_assertion(_Native.TERMINAL_TUI, await tui.wait_card(task, "canceled", tail))
         await tui.wait_ready()
 
