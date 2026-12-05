@@ -13,9 +13,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from ..agent.model_identity import resolve_recorded_child_model
 from ..agent.receipt import valid_killed_task_fields
 from ..agent.resume_descriptor import validate_child_resume
+from ..core.child_lifecycle import resolve_recorded_child_model
 from ..protocol.terminal_error import TerminalError, read_terminal_error
 from ..protocol.types import ToolCall
 from ..storage_format import (

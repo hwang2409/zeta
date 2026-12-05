@@ -19,7 +19,6 @@ from rich.text import Text
 from ...agent.child_stream import live_child_text
 from ...agent.conversation_channel import has_follow_up_loop
 from ...agent.explicit_finish import format_idle_resource_usage, idle_resource_usage
-from ...agent.model_identity import resolve_recorded_child_model
 from ...agent.receipt import (
     finish_report_truncation_note,
     has_agent_receipt_suffix,
@@ -28,6 +27,7 @@ from ...agent.receipt import (
 )
 from ...core.agent_progress import live_agent_lifecycle
 from ...core.checkpoints import ConversationIntegrityError
+from ...core.child_lifecycle import resolve_recorded_child_model
 from ...core.child_runs import NONTERMINAL_AGENT_STATES, child_run_rows
 from ...protocol.types import MessageOrigin, StreamEvent, StreamEventType, ToolCall
 from ...tools.agent import send_to_run

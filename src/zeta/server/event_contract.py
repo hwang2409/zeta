@@ -3,8 +3,8 @@
 from collections.abc import Mapping
 from enum import Enum, auto
 
-from ..agent.model_identity import resolve_recorded_child_model
 from ..core.checkpoints import ConversationEntry
+from ..core.child_lifecycle import resolve_recorded_child_model
 from ..protocol.types import Message, StreamEvent, StreamEventType
 from .handlers.resources.account_list import FEATURE as ACCOUNT_FEATURE
 from .protocol import TOOL_OUTPUT_MAX_BYTES, EventDescriptor, bounded

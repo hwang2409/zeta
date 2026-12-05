@@ -12,6 +12,7 @@ from ..accounts.session import account_provider, api_key_mode
 from ..acp._child import _ExternalChild
 from ..core.abort import AbortSignal
 from ..core.checkpoints import _now
+from ..core.child_lifecycle import resolve_recorded_child_model
 from ..core.store._async_writes import (
     _CheckpointExternalChildCommand,
     _ChildActivityCommand,
@@ -27,7 +28,6 @@ from ..tools._shared.tool_process_record import OrphanedToolProcessError
 from .background_lifecycle import _recoverable_marker, finish_background_child
 from .child_context import resolve_child_backend
 from .child_run_owner import ChildControlError
-from .model_identity import resolve_recorded_child_model
 from .presets import AgentPreset
 from .recovery_lease import acquire_recovery_subtree
 from .resume_descriptor import restore_preset

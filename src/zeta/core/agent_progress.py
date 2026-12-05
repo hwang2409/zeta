@@ -10,7 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ..agent.model_identity import resolve_recorded_child_model
+from ..core.child_lifecycle import resolve_recorded_child_model
 from .checkpoints import load_session_json
 from .child_lifecycle import select_legacy_child_lifecycle
 

@@ -10,8 +10,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from ...agent.model_identity import resolve_recorded_child_model
 from ...agent.receipt import valid_killed_task_fields
+from ...core.child_lifecycle import resolve_recorded_child_model
 from ...protocol.terminal_error import read_terminal_error
 from ...protocol.types import (
     Message,

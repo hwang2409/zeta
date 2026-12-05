@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..core.agent_state import LoadedAgentLifecycle, MissingAgentLifecycle
+from ..core.child_lifecycle import resolve_recorded_child_model
 from ..core.child_runs import TERMINAL_AGENT_STATES, read_child_lifecycle
 from ..core.store import ConversationStore
 from ..core.store._async_writes import (
@@ -22,7 +23,6 @@ from ..protocol.types import StreamEvent, StreamEventType
 from ..providers.recovery_probe import recovery_account
 from ..providers.recovery_schedule import RecoverySchedule
 from ..runtime.offload import await_joined_offload
-from .model_identity import resolve_recorded_child_model
 
 if TYPE_CHECKING:
     from ..runtime.loop import AgentLoop

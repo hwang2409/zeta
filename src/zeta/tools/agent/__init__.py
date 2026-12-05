@@ -24,7 +24,6 @@ from ...agent.explicit_finish import (
     format_idle_resource_usage,
     idle_resource_usage,
 )
-from ...agent.model_identity import NEON_MODELS, valid_child_model
 from ...agent.presets import (
     GENERAL_PRESET,
     AgentPreset,
@@ -52,7 +51,11 @@ from ...core.checkpoints import (
     ConversationIntegrityError,
     load_session_json,
 )
-from ...core.child_lifecycle import select_legacy_child_lifecycle
+from ...core.child_lifecycle import (
+    NEON_MODELS,
+    select_legacy_child_lifecycle,
+    valid_child_model,
+)
 from ...core.child_runs import read_child_lifecycle
 from ...core.session_files import (
     child_directory,

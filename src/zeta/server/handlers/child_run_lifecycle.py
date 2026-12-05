@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any
 
-from ...agent.model_identity import resolve_recorded_child_model
+from ...core.child_lifecycle import resolve_recorded_child_model
 from ...core.child_runs import (
     child_run_path,
     project_child_run_row,

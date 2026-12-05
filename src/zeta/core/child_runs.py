@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from ..accounts.status import project_account_status
-from ..agent.model_identity import resolve_recorded_child_model
+from ..core.child_lifecycle import resolve_recorded_child_model
 from ..protocol.terminal_error import read_terminal_error
 from ..protocol.types import StructuredContentValue, ToolCall, bounded_child_harness
 from .agent_progress import live_agent_lifecycle

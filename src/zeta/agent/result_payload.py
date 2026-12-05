@@ -6,10 +6,10 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from ..core.agent_state import _lifecycle_elapsed
+from ..core.child_lifecycle import resolve_recorded_child_model
 from ..protocol.terminal_error import TerminalError
 from ..protocol.types import ToolResult
 from ..tools.agent import MAX_AGENT_RESULT_BYTES, agent_result
-from .model_identity import resolve_recorded_child_model
 from .receipt import TerminalState, agent_stats, terminal_state
 from .tool_results import validated_tool_result
 

@@ -22,9 +22,9 @@ from rich.console import Console
 from rich.text import Text
 
 from ..agent.child_stream import live_child_text
-from ..agent.model_identity import resolve_recorded_child_model
 from ..core.agent_progress import live_agent_lifecycle, overlay_agent_progress
 from ..core.checkpoints import ConversationIntegrityError
+from ..core.child_lifecycle import resolve_recorded_child_model
 from ..core.session_files import SessionError
 from ..core.store import ConversationStore
 from ..protocol.terminal_error import read_terminal_error
