@@ -524,6 +524,7 @@ def _notice_loop(home, registry, project_id, session_id, wakes):
         agent_depth=0,
         _turn_active=False,
         _inbox_message_ids=(),
+        _inbox_delivery_in_flight=None,
         _inbox_scanner=ProjectInboxScanner(
             registry, project_id, sessions_root=home / "sessions"
         ),
@@ -1430,6 +1431,7 @@ async def test_session_notices_new_message_at_idle_or_tool_boundary(tmp_path: Pa
         agent_depth=0,
         _turn_active=False,
         _inbox_message_ids=(),
+        _inbox_delivery_in_flight=None,
         _inbox_scanner=ProjectInboxScanner(
             registry, project_b.project_id, sessions_root=home / "sessions"
         ),

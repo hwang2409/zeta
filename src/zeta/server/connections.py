@@ -13,10 +13,10 @@ from typing import Any, Literal
 
 from ..agent.child_stream import subscribe_child_stream
 from ..core.agent_progress import register_child_run_sink
+from ..core.child_runs import child_run_path
 from ..core.session_files import descend_directory
 from ..core.store import ConversationStore, ObserverSnapshotChanged, TranscriptLoadError
 from ..core.store._child_runs import (
-    child_run_segments,
     parse_child_run_id,
     run_row_identity,
     verify_child_run_directory,
@@ -40,6 +40,7 @@ from .session_replay import (
     DeferredFrame,
     ReplayScopeId,
     SessionReplay,
+    _ReceiptLedger,
     history_features,
     image_echo_handles,
 )
@@ -129,6 +130,7 @@ EVENT_FEATURES = {
     EventDescriptor.USER_MESSAGE: _EventRoute(frozenset({"user_message_event"})),
     EventDescriptor.SESSION_GRANTS_CHANGED: _EventRoute(frozenset({"session_grants"}), legacy_observers=True),
     EventDescriptor.REPLAY_STREAM_ENDED: _EventRoute(destination="connection"),
+    EventDescriptor.SESSION_SETTINGS_CHANGED: _EventRoute(legacy_observers=True),
     EventDescriptor.CONFIG_CHANGED: _EventRoute(frozenset({"live_config_changed"})),
     EventDescriptor.BACKGROUND_TASK_UPDATED: _EventRoute(frozenset({"run_work"})),
     EventDescriptor.SESSION_RETENTION: _EventRoute(frozenset({"session_retention"}), legacy_observers=True),
@@ -214,7 +216,7 @@ class ConnectionRegistry(ReplayOutput):
     ) -> None:
         self.loop = loop
         self._connections: dict[Any, _Connection] = {}
-        self._receipts: set[tuple[str, str]] = set()
+        self._receipts = _ReceiptLedger()
         # Writers of unregistered clients, held until they finish so shutdown can join them.
         self._retired_writers: set[asyncio.Task[None]] = set()
         # Rate-limit state for the contended-slot refusal log: the holder a
@@ -232,6 +234,7 @@ class ConnectionRegistry(ReplayOutput):
         self._unregister_child_run_sink = register_child_run_sink(self.child_runs.sink)
         self._unsubscribe_child_stream = subscribe_child_stream(self.child_runs.stream)
         self._child_reader: tuple[tuple[str, str], ConversationStore] | None = None
+        # The observer store is mutable: refresh, read, and eviction share this lock.
         self._child_reader_lock = threading.Lock()
         self._reads = ThreadCallWorkers(loop, workers=2, name="zeta-read")
         self.state_reader = ReadCatalog(self.run_blocking)
@@ -743,8 +746,7 @@ class ConnectionRegistry(ReplayOutput):
         self, output: _OutputState, frame: _OutputFrame, *, wake: bool = True
     ) -> None:
         output.drained.clear()
-        if frame.receipt is not None:
-            self._receipts.add(frame.receipt)
+        self._receipts.hold(frame.receipt)
         output.queue.append(frame)
         self._charge(output, frame)
         if wake:
@@ -977,8 +979,7 @@ class ConnectionRegistry(ReplayOutput):
     def _finish_frame_accounting(
         self, output: _OutputState, item: _OutputFrame, *, written: bool = False,
     ) -> None:
-        if not written and item.receipt is not None:
-            self._receipts.discard(item.receipt)
+        self._receipts.settle(item.receipt, written=written)
         output.retained_bytes -= len(item.payload)
         output.retained_frames -= 1
         assert output.retained_bytes >= 0
@@ -1187,18 +1188,17 @@ class ConnectionRegistry(ReplayOutput):
             if runtime.opened is None or params["session_id"] != runtime.session_id:
                 raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "session is not active")
             features = self._connections[connection].features
-            target = (runtime.session_id, runtime.opened.store)
-            result = await self.run_read(
-                connection,
-                lambda: perform_child_history_read(
-                    target,
-                    params,
-                    registry=self,
-                    fidelity="session_history_fidelity" in features,
-                    approval_origin="tool_approval_origin" in features,
-                ),
-                selected,
-            )
+            root_store = runtime.opened.store
+
+            def read():
+                with self._child_reader_lock:
+                    return self._read_child_history_locked(
+                        root_store, params,
+                        fidelity="session_history_fidelity" in features,
+                        approval_origin="tool_approval_origin" in features,
+                    )
+
+            result = await self.run_read(connection, read, selected)
         return self._shape_history_for_features(connection, result)
 
     async def read_child_run_events(
@@ -1209,19 +1209,21 @@ class ConnectionRegistry(ReplayOutput):
         if runtime.opened is None or params["session_id"] != runtime.session_id:
             raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "session is not active")
         features = self._connections[connection].features
-        target = (runtime.session_id, runtime.opened.store)
+        root_store = runtime.opened.store
+
+        from ..core.agent_state import LoadedAgentLifecycle
+        from ..core.child_runs import project_child_run_row, read_child_lifecycle
+
         def read():
-            result = perform_child_history_read(
-                target,
-                params,
-                registry=self,
-                fidelity="session_history_fidelity" in features,
-                approval_origin="tool_approval_origin" in features,
-            )
-            from ..core.agent_state import LoadedAgentLifecycle
-            from ..core.child_runs import project_child_run_row, read_child_lifecycle
-            reader = self._child_reader_for(target[1], params["run_id"])
-            lifecycle, _ = read_child_lifecycle(target[1], reader.session_dir.absolute())
+            with self._child_reader_lock:
+                result = self._read_child_history_locked(
+                    root_store, params,
+                    fidelity="session_history_fidelity" in features,
+                    approval_origin="tool_approval_origin" in features,
+                )
+                reader = self._child_reader_for_locked(root_store, params["run_id"])
+                lifecycle, _ = read_child_lifecycle(root_store, reader.session_dir.absolute())
+
             item = lifecycle.value if isinstance(lifecycle, LoadedAgentLifecycle) else None
             if item is not None:
                 item = {"handle": item.get("handle"), "description": item.get("description", ""), "agent_type": item.get("agent_type", "general"), "state": item.get("state", "running"), "turns_used": item.get("turns_used", 0), "tool_calls": item.get("tool_calls", 0), "current_step": item.get("current_step", ""), "started_at": item.get("started_at"), "finished_at": item.get("finished_at"), "elapsed": item.get("elapsed", 0.0), "account_status": item.get("account_status")}
@@ -1232,64 +1234,96 @@ class ConnectionRegistry(ReplayOutput):
             if row is None:
                 raise ProtocolError(ErrorDescriptor.CHILD_RUN_NOT_FOUND, "child run was not found")
             return result, row
+
         result = await self.run_read(connection, read, controller)
         return result[0], 0, result[1]
 
-    def _child_reader_for(
+    def _read_child_history_locked(
+        self,
+        root_store: ConversationStore,
+        params: dict[str, Any],
+        *,
+        fidelity: bool,
+        approval_origin: bool,
+    ) -> dict:
+        try:
+            parse_child_run_id(root_store.session_id, params["run_id"])
+        except ValueError as exc:
+            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "invalid child run id") from exc
+        history_params = {key: value for key, value in params.items() if key != "run_id"}
+        history_params.setdefault("before", None)
+
+        def produce(final: bool) -> object:
+            try:
+                return self._child_reader_for_locked(
+                    root_store, params["run_id"], allow_stale=final
+                )
+            except (FileNotFoundError, OSError) as exc:
+                raise ProtocolError(
+                    ErrorDescriptor.CHILD_RUN_NOT_FOUND, "child run was not found"
+                ) from exc
+
+        try:
+            return history.child_history(
+                produce,
+                history_params,
+                fidelity=fidelity,
+                approval_origin=approval_origin,
+            )
+        except ObserverSnapshotChanged as exc:
+            raise ProtocolError(
+                ErrorDescriptor.HISTORY_SNAPSHOT_STALE,
+                "child history source changed during read",
+            ) from exc
+
+    def _child_reader_for_locked(
         self, root_store: ConversationStore, run_id: str, *, allow_stale: bool = False
     ) -> ConversationStore:
-        parse_child_run_id(root_store.session_id, run_id)
-        segments = child_run_segments(root_store.session_id, run_id)
+        path = child_run_path(root_store.session_dir, run_id)
         key = (root_store.session_id, run_id)
-        with self._child_reader_lock:
-            if self._child_reader is not None and self._child_reader[0] == key:
-                reader = self._child_reader[1]
-                if not allow_stale:
-                    reader.refresh()
-                return reader
-            if self._child_reader is not None:
-                self._child_reader[1].close()
-            with ExitStack() as cleanup:
-                directory_fd = root_store.directory_fd
-                components = tuple(
-                    component
-                    for segment in segments
-                    for component in ("agents", str(segment))
-                )
-                directory_fd = cleanup.enter_context(
-                    descend_directory(directory_fd, components)
-                )
-                try:
-                    verify_child_run_directory(directory_fd, run_id)
-                except (FileNotFoundError, OSError, ValueError) as exc:
-                    raise ProtocolError(
-                        ErrorDescriptor.CHILD_RUN_NOT_FOUND,
-                        "child run was not found",
-                    ) from exc
-            parent = root_store.session_dir
-            for segment in segments[:-1]:
-                parent = parent / "agents" / str(segment)
-            try:
-                reader = ConversationStore(
-                    parent / "agents",
-                    session_id=str(segments[-1]),
-                    _read_only=True,
-                    _observer_snapshot=True,
-                    _must_exist=True,
-                    _storage_lease=root_store._storage_lease,
-                )
-            except TranscriptLoadError as exc:
-                exc.session_id = root_store.session_id
-                raise
-            reader._child_history_reader = True
-            self._child_reader = (key, reader)
+        if self._child_reader is not None and self._child_reader[0] == key:
+            reader = self._child_reader[1]
+            if not allow_stale:
+                reader.refresh()
             return reader
+        self._clear_child_reader_locked()
+        with ExitStack() as cleanup:
+            directory_fd = root_store.directory_fd
+            components = path.relative_to(root_store.session_dir).parts
+            directory_fd = cleanup.enter_context(
+                descend_directory(directory_fd, components)
+            )
+            try:
+                verify_child_run_directory(directory_fd, run_id)
+            except (FileNotFoundError, OSError, ValueError) as exc:
+                raise ProtocolError(
+                    ErrorDescriptor.CHILD_RUN_NOT_FOUND,
+                    "child run was not found",
+                ) from exc
+        try:
+            reader = ConversationStore(
+                path.parent,
+                session_id=path.name,
+                _read_only=True,
+                _observer_snapshot=True,
+                _must_exist=True,
+                _storage_lease=root_store._storage_lease,
+            )
+        except TranscriptLoadError as exc:
+            exc.session_id = root_store.session_id
+            raise
+        reader._child_history_reader = True
+        self._child_reader = (key, reader)
+        return reader
+
+    def _clear_child_reader_locked(self) -> None:
+        cached, self._child_reader = self._child_reader, None
+        if cached is not None:
+            cached[1].close()
 
     def close_child_reader(self) -> None:
         with self._child_reader_lock:
-            if self._child_reader is not None:
-                self._child_reader[1].close()
-                self._child_reader = None
+            self._clear_child_reader_locked()
 
     # merge-resolution: src/zeta/server/connections.py pr-lines ConnectionRegistry.read_status@9bb4d2bb8ef9 -> keep the shared status method after adding child history reads
     async def read_status(
@@ -1371,47 +1405,6 @@ class ConnectionRegistry(ReplayOutput):
                 await self.stop_reads()
             finally:
                 await self.stop_workers(self.clients())
-
-
-def perform_child_history_read(
-    target: tuple[str | None, object],
-    params: dict[str, Any],
-    *,
-    registry: ConnectionRegistry,
-    fidelity: bool,
-    approval_origin: bool,
-) -> object:
-    root_store = target[1]
-    try:
-        parse_child_run_id(root_store.session_id, params["run_id"])
-    except ValueError as exc:
-        raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "invalid child run id") from exc
-    history_params = {key: value for key, value in params.items() if key != "run_id"}
-    history_params.setdefault("before", None)
-
-    def produce(final: bool) -> object:
-        try:
-            return registry._child_reader_for(
-                root_store, params["run_id"], allow_stale=final
-            )
-        except (FileNotFoundError, OSError) as exc:
-            raise ProtocolError(
-                ErrorDescriptor.CHILD_RUN_NOT_FOUND, "child run was not found"
-            ) from exc
-
-    try:
-        return history.child_history(
-            produce,
-            history_params,
-            fidelity=fidelity,
-            approval_origin=approval_origin,
-        )
-    except ObserverSnapshotChanged as exc:
-        raise ProtocolError(
-            ErrorDescriptor.HISTORY_SNAPSHOT_STALE,
-            "child history source changed during read",
-        ) from exc
-
 
 def project_status(target: object, *, served_turn_end: bool = False) -> dict[str, Any]:
     status = dict(target)

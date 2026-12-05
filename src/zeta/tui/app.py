@@ -199,6 +199,8 @@ class TUIApp(
         session: PromptSession[str] | None = None,
         draft_path: str | Path | None = None,
         approval_policy: ApprovalPolicy | None = None,
+        cli_yolo: bool | None = None,
+        enforce_approvals: bool = False,
         context_files: Sequence[str] = (),
         on_model_change: Callable[[str], Awaitable[SessionMetadata]] | None = None,
         vim_mode: bool = True,
@@ -228,6 +230,8 @@ class TUIApp(
     ) -> None:
         app = weakref.proxy(self)
         self.loop = loop
+        self._cli_yolo = cli_yolo
+        self._enforce_approvals = enforce_approvals
         self.foreground_event_publisher = (
             foreground_event_publisher or ForegroundEventPublisher()
         )

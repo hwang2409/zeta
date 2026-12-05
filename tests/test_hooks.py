@@ -565,6 +565,66 @@ async def test_cancellation_kills_hook_process_group(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True], ids=["timeout", "cancel"])
+async def test_hook_settles_with_detached_stderr(cancel: bool) -> None:
+    connected: asyncio.Future[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = (
+        asyncio.get_running_loop().create_future()
+    )
+    server = await asyncio.start_server(
+        lambda reader, writer: connected.set_result((reader, writer)), "127.0.0.1", 0
+    )
+    port = server.sockets[0].getsockname()[1]
+    # The socket proves the descendant is alive and lets the test release it
+    # even when the runner hangs. The socket timeout is a backup watchdog.
+    child = (
+        "import os,socket; "
+        f"s = socket.create_connection(('127.0.0.1', {port}), timeout=30); "
+        "s.sendall(str(os.getppid()).encode() + b'\\n'); s.recv(1)"
+    )
+    parent = (
+        "import subprocess,sys; "
+        f"subprocess.Popen([sys.executable, '-c', {child!r}, 'zeta-hook-stderr-regression'], "
+        "start_new_session=True).wait()"
+    )
+    hook = Hook(
+        "pre_tool", "exec " + _python_command(parent),
+        timeout_seconds=30 if cancel else 2, on_error="deny",
+    )
+    manager = HookManager((hook,), session_id="session-1")
+    task = asyncio.create_task(manager.pre_tool("bash", {}))
+    try:
+        reader, _ = await asyncio.wait_for(asyncio.shield(connected), timeout=10)
+        # test-contract: transport fixture socket carries a PID, not serve JSON-RPC.
+        pid = int(await asyncio.wait_for(reader.readline(), timeout=10))
+        if cancel:
+            task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=10)
+        assert task in done, "hook did not settle while detached stderr was open"
+        if cancel:
+            with pytest.raises(asyncio.CancelledError):
+                task.result()
+        else:
+            assert task.result() == 'hook pre_tool timed out; on_error = "deny"'
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+        assert not reader.at_eof()
+    finally:
+        server.close()
+        try:
+            if connected.done():
+                reader, writer = connected.result()
+                try:
+                    writer.write_eof()
+                    assert await asyncio.wait_for(reader.read(), timeout=10) == b""
+                finally:
+                    writer.close()
+                    await asyncio.wait_for(writer.wait_closed(), timeout=10)
+        finally:
+            await asyncio.wait_for(server.wait_closed(), timeout=10)
+            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=10)
+
+
+@pytest.mark.asyncio
 async def test_hook_subprocess_disables_nested_hook_loading(tmp_path: Path) -> None:
     marker = tmp_path / "nested-hooks"
     command = _python_command(

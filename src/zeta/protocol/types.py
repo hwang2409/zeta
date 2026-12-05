@@ -845,6 +845,7 @@ class StreamEventType(StrEnum):
     TOOL_EXECUTION_END = "tool_execution_end"
     AGENT_NOTIFICATION = "agent_notification"
     CONFIG_CHANGED = "config_changed"
+    SESSION_SETTINGS_CHANGED = "session_settings_changed"
     CHILD_MESSAGE_DELIVERED = "child_message_delivered"
     ACCOUNT_LIMIT = "account_limit"
     ACCOUNT_STATE_UNKNOWN = "account_state_unknown"
@@ -861,6 +862,7 @@ class ErrorInfo:
     status_code: int | None = None
     provider_error: bool = False
     retryable: bool = field(default=False, compare=False, repr=False)
+    local_connection_failure: bool = field(default=False, compare=False, repr=False)
 
     @property
     def provider_auth_failure(self) -> bool:
@@ -896,6 +898,8 @@ class StreamEvent:
     data: dict[str, Any] = field(default_factory=dict)
     # seq of the committed history row this event presents; serve-internal, never sent
     row_seq: int | None = None
+    # Consumed inbox messages on AGENT_END, for the served turn finalizer.
+    inbox_message_ids: tuple[str, ...] = ()
     # Live-only projection from the credential adapter, never persisted.
     auth_account: dict[str, str] | None = None
     # Internal completion metadata, never persisted or presented as a session event.

@@ -330,7 +330,7 @@ def history_projection(
     approval_origins = _approval_origins(branch)
     accepted_messages: dict[str, dict[str, object]] = {}
     entries: list[list[Any]] = [[]]
-    runs: dict[str, str] = {}
+    runs: set[str] = set()
     started_entries: list[Any] = []
     ended_run_ids: set[str] = set()
     for entry in branch:

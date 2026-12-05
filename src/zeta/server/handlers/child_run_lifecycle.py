@@ -2,22 +2,21 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from pathlib import Path
 from typing import Any
 
 from ...core.child_runs import (
+    child_run_path,
     project_child_run_row,
     read_child_lifecycle,
     run_row_identity,
 )
-from ...core.store._child_runs import child_run_segments
 
 BASELINE_ROW_RESERVE = 4_096
 
 
-def started_entry(store: Any, entry: Any, runs: dict[str, str]) -> Any:
+def started_entry(store: Any, entry: Any, runs: set[str]) -> Any:
     run_id = entry.data["run_id"]
-    runs[run_id.rsplit(":", 1)[1]] = run_id
+    runs.add(run_id)
     marker = store.agent_children().get(run_id) or {}
     session_id, parent_run_id = run_row_identity(run_id)
     row = project_child_run_row(
@@ -40,37 +39,38 @@ def started_entry(store: Any, entry: Any, runs: dict[str, str]) -> Any:
     return replace(entry, data={**entry.data, "_row": row})
 
 
-def _receipt_run(entry: Any, runs: dict[str, str]) -> tuple[str, str | None] | None:
+def _receipt_run(entry: Any) -> str | None:
     data = entry.data
     if entry.type == "notification":
         if data.get("kind", "agent_completion") != "agent_completion" or data.get("display_only"):
             return None
         run_id = data.get("child_instance_id")
-        path = data.get("child_session_path")
     else:
         result = data["message"].get("tool_result")
         structured = result.get("structured_content") if isinstance(result, dict) else None
         if not isinstance(structured, dict) or structured.get("status") == "running":
             return None
         run_id = structured.get("child_instance_id")
-        path = structured.get("child_session_path")
-        if type(run_id) is not str:
-            run_id = runs.get(Path(path).name) if type(path) is str else None
-    if run_id not in runs.values():
-        return None
-    return run_id, path if type(path) is str else None
+    return run_id if type(run_id) is str else None
 
 
-def _ended_row(store: Any, run_id: str, path: Path) -> dict[str, Any] | None:
-    """Read the grandchild lifecycle at ``path`` and project a finished row, or
+def _ended_row(store: Any, run_id: str) -> dict[str, Any] | None:
+    """Read the direct child lifecycle and project a finished row, or
     None when it is unreadable or has not finished yet."""
     try:
+        path = child_run_path(store.session_dir, run_id)
+        if path.parent.parent != store.session_dir:
+            return None
         lifecycle, _ = read_child_lifecycle(store, path)
     except (OSError, ValueError):
         return None
     if not isinstance(lifecycle, dict):
         lifecycle = getattr(lifecycle, "value", None)
-    if not isinstance(lifecycle, dict) or lifecycle.get("finished_at") is None:
+    if (
+        not isinstance(lifecycle, dict)
+        or lifecycle.get("handle") != run_id
+        or lifecycle.get("finished_at") is None
+    ):
         return None
     session_id, parent_run_id = run_row_identity(run_id)
     return project_child_run_row(
@@ -81,23 +81,13 @@ def _ended_row(store: Any, run_id: str, path: Path) -> dict[str, Any] | None:
     )
 
 
-def ended_entry(store: Any, entry: Any, runs: dict[str, str]) -> Any | None:
+def ended_entry(store: Any, entry: Any, runs: set[str]) -> Any | None:
     if entry.type not in {"message", "notification"}:
         return None
-    receipt = _receipt_run(entry, runs)
-    if receipt is None:
+    run_id = _receipt_run(entry)
+    if run_id is None or run_id not in runs:
         return None
-    run_id, receipt_path = receipt
-    marker = store.agent_children().get(run_id) or {}
-    path = receipt_path or marker.get("child_session_path")
-    if type(path) is not str:
-        try:
-            path = store.session_dir.joinpath(
-                *(component for segment in child_run_segments(store.session_id, run_id) for component in ("agents", str(segment)))
-            )
-        except (OSError, ValueError):
-            return None
-    row = _ended_row(store, run_id, Path(path))
+    row = _ended_row(store, run_id)
     if row is None:
         return None
     return replace(entry, id=f"{entry.id}:child_ended", type="child_ended", data={"run_id": run_id, "_row": row})
@@ -128,8 +118,7 @@ def orphan_ended_entries(
         run_id = started.data["run_id"]
         if run_id in ended_run_ids:
             continue
-        leaf = run_id.rsplit(":", 1)[1]
-        row = _ended_row(store, run_id, store.session_dir / "agents" / leaf)
+        row = _ended_row(store, run_id)
         if row is None:
             has_unended = True
             continue

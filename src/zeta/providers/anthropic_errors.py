@@ -132,12 +132,11 @@ def http_error(
     retry_after = retry_after_seconds(headers)
     try:
         payload = json.loads(body)
-    except (json.JSONDecodeError, TypeError):
+    except (UnicodeDecodeError, json.JSONDecodeError):
         payload = None
     detail = payload.get("error") if isinstance(payload, Mapping) else None
     facts = UpstreamResponse(status_code, error_body_type(payload))
     kind = detail.get("type") if isinstance(detail, Mapping) else None
-    retryable = kind == "overloaded_error"
     if error_type is AnthropicAuthError:
         error = error_type(f"Anthropic HTTP {status_code}: {message}", status_code=status_code)
         error.upstream_response = facts
@@ -146,7 +145,7 @@ def http_error(
         f"Anthropic HTTP {status_code}: {message}",
         status_code=status_code,
         retry_after=retry_after,
-        retryable=retryable,
+        retryable=kind == "overloaded_error",
         response_body=body,
     )
     error.upstream_response = facts
@@ -154,12 +153,15 @@ def http_error(
         limit = classify_subscription_limit("anthropic", account, error)
         if limit is not None:
             error.subscription_limit = limit
-    if (
-        status_code == 400 and kind == "invalid_request_error" and isinstance(detail, Mapping)
-        and type(detail.get("message")) is str and "prompt is too long" in detail["message"].lower()
-    ):
-        error.code = "context_length_exceeded"
-        error.provider_prompt_tokens = _provider_prompt_tokens(message)
+    if status_code == 400 and isinstance(detail, Mapping):
+        detail_message = detail.get("message")
+        if (
+            kind == "invalid_request_error"
+            and type(detail_message) is str
+            and "prompt is too long" in detail_message.lower()
+        ):
+            error.code = "context_length_exceeded"
+            error.provider_prompt_tokens = _provider_prompt_tokens(message)
     return error
 
 

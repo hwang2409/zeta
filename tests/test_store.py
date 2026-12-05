@@ -497,6 +497,63 @@ def _index_answers(store: ConversationStore) -> tuple[object, ...]:
     )
 
 
+@pytest.mark.parametrize(
+    ("method", "args"),
+    [
+        ("tui_history_index_page", ({"offset": 0, "end": 1},)),
+        ("tui_history_search", ("needle",)),
+        ("tui_user_dependency", (10_000,)),
+        ("tui_tool_call_dependency", ("call-1", 10_000)),
+    ],
+    ids=["page", "search", "user-dependency", "tool-call-dependency"],
+)
+@pytest.mark.parametrize("failure", ["sqlite", "os", "decode"])
+def test_tui_index_recovers_from_read_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, args: tuple, failure: str
+) -> None:
+    store = ConversationStore(tmp_path, session_id="tui-index-recovery")
+    try:
+        store.append_message(message(MessageRole.USER, "needle"))
+        call = ToolCall("call-1", "read", {"path": "needle.txt"})
+        store.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+        store.append_message(
+            Message(MessageRole.TOOL_RESULT, [], tool_result=ToolResult("call-1", "body"))
+        )
+        read = getattr(store, method)
+        expected = read(*args)
+        assert expected
+
+        if failure == "os":
+            connect = sqlite3.connect
+            needs_writer = True
+
+            def connect_after_write(database, **kwargs):
+                nonlocal needs_writer
+                if kwargs.get("uri") and needs_writer:
+                    raise OSError("index read open failed")
+                needs_writer = False
+                return connect(database, **kwargs)
+
+            monkeypatch.setattr(sqlite3, "connect", connect_after_write)
+        else:
+            connection = sqlite3.connect(tmp_path / store.session_id / "history-index.sqlite3")
+            try:
+                with connection:
+                    connection.execute(
+                        "DROP TABLE meta" if failure == "sqlite"
+                        else "UPDATE meta SET value='{' WHERE key='facts'"
+                    )
+            finally:
+                connection.close()
+
+        try:
+            assert read(*args) == expected
+        except (sqlite3.Error, OSError, json.JSONDecodeError) as exc:
+            pytest.fail(f"{method} leaked {type(exc).__name__}: {exc}")
+    finally:
+        store.close()
+
+
 async def _assert_matches_full_rebuild(tmp_path: Path, session_id: str) -> None:
     def read(rebuild: bool) -> tuple[object, ...]:
         if rebuild:

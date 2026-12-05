@@ -62,21 +62,18 @@ class SkillCatalog:
         ]
         if not entries:
             return "\n".join(prefix + ["- none"] + suffix)
-        selected = entries[:]
-        while True:
-            omitted = len(entries) - len(selected)
-            lines = prefix + selected
-            if omitted:
-                lines.append(f"- ...{omitted} more skills omitted")
-            lines.extend(suffix)
-            rendered = "\n".join(lines)
-            if len(rendered.encode("utf-8")) <= SKILL_INDEX_BYTE_LIMIT:
-                return rendered
-            if not selected:
-                return "\n".join(
-                    prefix + [f"- ...{len(entries)} more skills omitted"] + suffix
-                )
-            selected.pop()
+        rendered = "\n".join(prefix + entries + suffix)
+        size = len(rendered.encode("utf-8"))
+        if size <= SKILL_INDEX_BYTE_LIMIT:
+            return rendered
+
+        for omitted, entry in enumerate(reversed(entries), 1):
+            size -= len(entry.encode("utf-8")) + 1
+            footer = f"- ...{omitted} more skills omitted"
+            if size + len(footer) + 1 <= SKILL_INDEX_BYTE_LIMIT:
+                break
+        # Keep the omission notice even when the cap cannot fit it.
+        return "\n".join(prefix + entries[:-omitted] + [footer] + suffix)
 
     def find(self, name: str) -> SkillMeta:
         for skill in self.skills:

@@ -42,7 +42,7 @@ from zeta.transcript_search.render import (
 )
 
 SCHEMA_VERSION = 5
-SANITIZER_VERSION = 2
+SANITIZER_VERSION = 3
 INDEX_FILENAME = f"transcript-index-v{SCHEMA_VERSION}.sqlite3"
 MAX_ACTIVE_TAIL_BYTES = 1024 * 1024
 MAX_META_BYTES = 1024 * 1024
@@ -186,9 +186,8 @@ class TranscriptIndex:
             self.project_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             with self._write_guard():
                 if not self.path.exists():
-                    with self._temporary_database() as temporary_path:
-                        self._initialize(temporary_path)
-                        self._publish(temporary_path)
+                    with self._replacement_database(generation=0):
+                        pass
         except (OSError, sqlite3.Error) as exc:
             raise TranscriptIndexError(
                 f"could not initialize transcript index: {exc}"
@@ -233,9 +232,8 @@ class TranscriptIndex:
                 ):
                     return
             elif not sources:
-                with self._temporary_database() as temporary_path:
-                    self._initialize(temporary_path)
-                    self._publish(temporary_path)
+                with self._replacement_database(generation=0):
+                    pass
                 return
             self.building_path.touch(mode=0o600)
             try:
@@ -254,23 +252,29 @@ class TranscriptIndex:
         generation = self._generation_best_effort() + 1
         skipped: list[str] = []
         try:
-            with self._temporary_database() as temporary_path:
-                replacement = self._reference(temporary_path, self.project_id)
-                replacement.path = temporary_path
-                replacement._initialize(temporary_path)
-                with closing(replacement._connect()) as connection:
-                    connection.execute(
-                        "UPDATE metadata SET value = ? WHERE key = 'generation'",
-                        (str(generation),),
-                    )
-                    connection.commit()
+            with self._replacement_database(generation) as connection:
+                empty_snapshot = _CursorSnapshot(expected=None, read_from=None)
                 for source in sources:
                     try:
-                        replacement._append_locked(source, force_full=True)
+                        for _ in range(_MAX_APPEND_PREPARE_ATTEMPTS):
+                            prepared = self._prepare_append(
+                                source, empty_snapshot, force_full=True
+                            )
+                            if not self._source_is_bound(source):
+                                break
+                            if self._source_matches_prepared(prepared):
+                                self._replace_units(
+                                    connection, source.session_id, prepared.units
+                                )
+                                self._upsert_cursor(connection, prepared)
+                                break
+                        else:
+                            raise TranscriptIndexError(
+                                "transcript changed during index refresh; retry required"
+                            )
                     except TranscriptLoadError as corrupt:
                         skipped.append(_skip_message(source.session_id, corrupt))
-                self._publish(temporary_path)
-                return replace(self._status(), skipped=tuple(skipped))
+            return replace(self._status(), skipped=tuple(skipped))
         except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
             raise TranscriptIndexError(
                 f"could not rebuild transcript index: {exc}"
@@ -440,21 +444,6 @@ class TranscriptIndex:
             detail=detail,
         )
 
-    def _append_locked(
-        self, source: TranscriptSource, *, force_full: bool = False
-    ) -> IndexStatus:
-        """Append while an outer exclusive guard is already held (rebuild only)."""
-
-        for _ in range(_MAX_APPEND_PREPARE_ATTEMPTS):
-            snapshot = self._cursor_snapshot_locked(source.session_id)
-            prepared = self._prepare_append(source, snapshot, force_full=force_full)
-            status = self._commit_prepared_locked(prepared)
-            if status is not None:
-                return status
-        raise TranscriptIndexError(
-            "transcript changed during index refresh; retry required"
-        )
-
     def _cursor_snapshot(self, session_id: str) -> _CursorSnapshot:
         with self._read_guard():
             self._require_ready()
@@ -565,41 +554,7 @@ class TranscriptIndex:
                     )
                 else:
                     self._upsert_units(connection, prepared.units)
-                cursor = prepared.next_cursor
-                connection.execute(
-                    """INSERT INTO session_cursors(
-                        session_id, byte_offset, last_seq, source_device,
-                        source_inode, source_mtime_ns, source_ctime_ns,
-                        source_size, incremental_ready, last_entry_id, active_tail_json,
-                        prefix_digest
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(session_id) DO UPDATE SET
-                        byte_offset=excluded.byte_offset,
-                        last_seq=excluded.last_seq,
-                        source_device=excluded.source_device,
-                        source_inode=excluded.source_inode,
-                        source_mtime_ns=excluded.source_mtime_ns,
-                        source_ctime_ns=excluded.source_ctime_ns,
-                        source_size=excluded.source_size,
-                        incremental_ready=excluded.incremental_ready,
-                        last_entry_id=excluded.last_entry_id,
-                        active_tail_json=excluded.active_tail_json,
-                        prefix_digest=excluded.prefix_digest""",
-                    (
-                        prepared.source.session_id,
-                        cursor.byte_offset,
-                        cursor.last_seq,
-                        cursor.source_device,
-                        cursor.source_inode,
-                        cursor.source_mtime_ns,
-                        cursor.source_ctime_ns,
-                        cursor.source_size,
-                        cursor.incremental_ready,
-                        cursor.last_entry_id,
-                        cursor.active_tail_json,
-                        cursor.prefix_digest,
-                    ),
-                )
+                self._upsert_cursor(connection, prepared)
                 if not self._source_matches_prepared(prepared):
                     connection.rollback()
                     return None
@@ -609,6 +564,44 @@ class TranscriptIndex:
             raise TranscriptIndexError(
                 f"could not refresh transcript index: {exc}"
             ) from exc
+
+    @staticmethod
+    def _upsert_cursor(connection: sqlite3.Connection, prepared: _PreparedAppend) -> None:
+        cursor = prepared.next_cursor
+        connection.execute(
+            """INSERT INTO session_cursors(
+                session_id, byte_offset, last_seq, source_device,
+                source_inode, source_mtime_ns, source_ctime_ns,
+                source_size, incremental_ready, last_entry_id, active_tail_json,
+                prefix_digest
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(session_id) DO UPDATE SET
+                byte_offset=excluded.byte_offset,
+                last_seq=excluded.last_seq,
+                source_device=excluded.source_device,
+                source_inode=excluded.source_inode,
+                source_mtime_ns=excluded.source_mtime_ns,
+                source_ctime_ns=excluded.source_ctime_ns,
+                source_size=excluded.source_size,
+                incremental_ready=excluded.incremental_ready,
+                last_entry_id=excluded.last_entry_id,
+                active_tail_json=excluded.active_tail_json,
+                prefix_digest=excluded.prefix_digest""",
+            (
+                prepared.source.session_id,
+                cursor.byte_offset,
+                cursor.last_seq,
+                cursor.source_device,
+                cursor.source_inode,
+                cursor.source_mtime_ns,
+                cursor.source_ctime_ns,
+                cursor.source_size,
+                cursor.incremental_ready,
+                cursor.last_entry_id,
+                cursor.active_tail_json,
+                cursor.prefix_digest,
+            ),
+        )
 
     @staticmethod
     def _safe_open_flags() -> int | None:
@@ -806,50 +799,33 @@ class TranscriptIndex:
         return connection
 
     @contextmanager
-    def _temporary_database(self) -> Iterator[Path]:
+    def _replacement_database(self, generation: int) -> Iterator[sqlite3.Connection]:
         fd, temporary = tempfile.mkstemp(
             dir=self.project_dir, prefix=".transcript-index.", suffix=".sqlite3"
         )
         os.close(fd)
         path = Path(temporary)
-        path.unlink()
         try:
-            yield path
+            with closing(sqlite3.connect(path)) as connection:
+                connection.executescript(_SCHEMA)
+                connection.executemany(
+                    "INSERT INTO metadata(key, value) VALUES (?, ?)",
+                    (
+                        ("schema_version", str(SCHEMA_VERSION)),
+                        ("sanitizer_version", str(SANITIZER_VERSION)),
+                        ("generation", str(generation)),
+                    ),
+                )
+                yield connection
+                connection.commit()
+                # Enable WAL only after the build so publication moves one file.
+                connection.execute("PRAGMA journal_mode=WAL").fetchone()
+            _remove_sqlite_sidecars(self.path)
+            os.replace(path, self.path)
         finally:
             path.unlink(missing_ok=True)
+            Path(f"{path}-journal").unlink(missing_ok=True)
             _remove_sqlite_sidecars(path)
-
-    def _prepare_publication(self, temporary_path: Path) -> None:
-        with closing(sqlite3.connect(temporary_path)) as connection:
-            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-        with closing(sqlite3.connect(temporary_path)) as connection:
-            connection.execute("PRAGMA journal_mode=DELETE").fetchone()
-        os.chmod(temporary_path, 0o600)
-
-    def _publish(self, temporary_path: Path) -> None:
-        self._prepare_publication(temporary_path)
-        _remove_sqlite_sidecars(self.path)
-        os.replace(temporary_path, self.path)
-        with closing(self._connect()) as connection:
-            connection.execute("PRAGMA journal_mode=WAL")
-
-    @staticmethod
-    def _initialize(path: Path) -> None:
-        connection = sqlite3.connect(path)
-        try:
-            connection.executescript(_SCHEMA)
-            connection.executemany(
-                "INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)",
-                (
-                    ("schema_version", str(SCHEMA_VERSION)),
-                    ("sanitizer_version", str(SANITIZER_VERSION)),
-                    ("generation", "0"),
-                ),
-            )
-            connection.commit()
-        finally:
-            connection.close()
-        os.chmod(path, 0o600)
 
     def _version_state(self) -> tuple[int, int, int, str | None]:
         try:
@@ -1053,8 +1029,8 @@ def _quote(term: str) -> str:
 
 
 _SCHEMA = """
-PRAGMA journal_mode=WAL;
 PRAGMA synchronous=FULL;
+BEGIN IMMEDIATE;
 CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE session_cursors (
     session_id TEXT PRIMARY KEY,
