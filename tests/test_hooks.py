@@ -703,7 +703,6 @@ def test_status_lists_hooks_and_fake_default_is_off(tmp_path: Path, monkeypatch:
     app = create_app(build_parser().parse_args(["--provider", "codex"]))
     assert "stop:" in "\n".join(app.slash_status().hooks)
 
-    monkeypatch.delenv("ZETA_HOME")
-    monkeypatch.setenv("HOME", str(tmp_path / "plain-home"))
+    monkeypatch.setenv("ZETA_HOME", str(tmp_path / "plain-home"))
     plain_app = create_app(build_parser().parse_args(["--provider", "codex"]))
     assert plain_app.slash_status().hooks == ()

@@ -2121,7 +2121,7 @@ def test_default_claude_store_discovers_credentials_without_zeta_home(
         }
     }))
 
-    store = credential_store("claude")
+    store = credential_store("claude", home=tmp_path / "zeta")
     assert store is not None
     assert store.bootstrap() == OAuthTokens(
         "file-access", "file-refresh", 4_000_000_000
@@ -2144,7 +2144,7 @@ def test_claude_config_dir_is_authoritative_without_zeta_home(
         }
     }))
 
-    store = credential_store("claude")
+    store = credential_store("claude", home=tmp_path / "zeta")
     assert store is not None
     assert store.bootstrap() == OAuthTokens(
         "config-access", "config-refresh", 4_000_000_000
@@ -2176,7 +2176,7 @@ def test_nonempty_claude_config_dir_does_not_fall_back_to_ambient_credentials(
         lambda: pytest.fail("keychain should not be queried"),
     )
 
-    store = credential_store("claude")
+    store = credential_store("claude", home=tmp_path / "zeta")
     assert store is not None
     assert store.bootstrap() is None
 
@@ -2200,7 +2200,7 @@ def test_claude_keychain_bootstrap_reads_oauth_json(
     monkeypatch.setattr(anthropic_module.Path, "home", lambda: tmp_path)
     monkeypatch.setattr(anthropic_module.sys, "platform", "darwin")
     monkeypatch.setattr(anthropic_module.subprocess, "run", run)
-    store = credential_store("claude")
+    store = credential_store("claude", home=tmp_path / "zeta")
     assert store is not None
     tokens = store.bootstrap()
 
