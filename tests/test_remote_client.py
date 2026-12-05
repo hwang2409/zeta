@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import queue
@@ -386,6 +387,50 @@ async def test_remote_close_signals_before_reap_and_joins_when_cancelled(
         assert events == [(pid, signal.SIGTERM), (pid, signal.SIGKILL), (pid, "observed"), (pid, "reaped")]
     finally:
         await asyncio.wait_for(transport.close_async(), 10)
+
+
+@pytest.mark.parametrize("operation", ["discover", "attach"])
+@pytest.mark.asyncio
+async def test_remote_observer_failure_is_reported_after_reap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str,
+) -> None:
+    fake = tmp_path / "ssh"
+    fake.write_text("#!/bin/sh\nexec cat >/dev/null\n")
+    fake.chmod(0o755)
+    pids: list[int] = []
+    reaps: list[tuple[int, int]] = []
+    real_waitpid = os.waitpid
+
+    def waitpid(pid: int, flags: int) -> tuple[int, int]:
+        result = real_waitpid(pid, flags)
+        if result[0] == pid:
+            reaps.append(result)
+        return result
+
+    def fail_observation(pid: int) -> None:
+        pids.append(pid)
+        raise OSError(errno.EMFILE, "test observer exhausted file descriptors")
+
+    # test-contract: seam fail the shared observer after the real SSH child is spawned.
+    monkeypatch.setattr(transport_module, "observe_child_exit", fail_observation)
+    monkeypatch.setattr(os, "waitpid", waitpid)
+    client = RemoteSessionClient(tmp_path, ssh=str(fake))
+    try:
+        reason = "ssh exit observation failed:.*test observer exhausted file descriptors"
+        if operation == "discover":
+            with pytest.raises(RemoteWireError, match=reason):
+                await asyncio.wait_for(client.discover(("good",)), 10)
+        else:
+            await client.attach("good", "abc123")
+            event = await asyncio.wait_for(client.next_event(), 10)
+            assert isinstance(event, str) and re.search(reason, event) and event.startswith("fatal: "), event
+        (pid,) = pids
+        ((reaped_pid, status),) = reaps
+        assert reaped_pid == pid and os.WIFSIGNALED(status), reaps
+        with pytest.raises(ChildProcessError):
+            real_waitpid(pid, os.WNOHANG)
+    finally:
+        await asyncio.wait_for(client.detach(), 10)
 
 
 @pytest.mark.asyncio

@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from ..core.process.child_exit import observe_child_exit
 from ..core.process_env import subprocess_env
 from ..runtime.cleanup import CloseOnce, DeferredCancellation
+from .wire import RemoteWireError
 
 MAX_QUEUE = 256
 
@@ -95,8 +96,12 @@ class RemoteTransport:
             callback(item)
 
     def _run(self, command: str) -> None:
-        status = asyncio.run(self._main(command))
-        self._publish(TransportItem("exit", str(status).encode()))
+        try:
+            status = asyncio.run(self._main(command))
+        except RemoteWireError as error:
+            self._publish(TransportItem("error", str(error).encode()))
+        else:
+            self._publish(TransportItem("exit", str(status).encode()))
 
     async def _main(self, command: str) -> int:
         loop = asyncio.get_running_loop()
@@ -150,6 +155,14 @@ class RemoteTransport:
                     writer.write(data)
                     await writer.drain()
 
+        def needs_termination() -> bool:
+            if not exited.done():
+                return True
+            error = exited.exception()
+            # A failed observer does not mean the child exited. ECHILD is the
+            # exception: it means we no longer own a child to signal.
+            return error is not None and not isinstance(error, ChildProcessError)
+
         def signal_group(sig: signal.Signals) -> None:
             # The leader is still ours until the final waitpid. Darwin may report
             # EPERM instead of ESRCH if the group exited before the signal.
@@ -176,10 +189,14 @@ class RemoteTransport:
             for task in tasks:
                 task.cancel()
             try:
-                if not exited.done():
+                if needs_termination():
                     signal_group(signal.SIGTERM)
-                    done, _ = await asyncio.wait((exited,), timeout=1)
-                    if not done:
+                    deadline = loop.time() + 1
+                    await asyncio.wait((exited,), timeout=1)
+                    if needs_termination():
+                        # An observer error can end the wait early, not the TERM grace period.
+                        if (remaining := deadline - loop.time()) > 0:
+                            await asyncio.sleep(remaining)
                         signal_group(signal.SIGKILL)
                 if readers:
                     await asyncio.wait(readers, timeout=1)
@@ -193,10 +210,16 @@ class RemoteTransport:
                         source.close()
                     for task in readers:
                         task.cancel()
-                    await asyncio.gather(*tasks, *readers, exited, return_exceptions=True)
+                    await asyncio.wait([*tasks, *readers, exited])
+                    # Pipe relays can fail when we close their ends; exit observation cannot.
+                    for task in (*tasks, *readers):
+                        if not task.cancelled():
+                            task.exception()
                 finally:
                     stdin.close()
                     stdout.close()
                     stderr.close()
                     status = await asyncio.to_thread(process.wait)
+            if (error := exited.exception()) is not None:
+                raise RemoteWireError(f"ssh exit observation failed: {error}") from error
         return status
