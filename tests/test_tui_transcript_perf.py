@@ -27,6 +27,7 @@ from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.text import Text
 
+from zeta.agent.child_stream import ChildStream, live_child_text
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
     Message,
@@ -229,6 +230,154 @@ def test_repaints_do_not_rescan_terminal_agent_sessions(
         assert not navigation.list_visible
 
     assert metadata.call_count == 0
+
+
+def _start_background_card(presenter: TranscriptPresenter, handle: str) -> ToolCall:
+    call = ToolCall(f"agent-{handle}", "agent", {"prompt": "inspect", "description": handle})
+    presenter.handle_tool_event(
+        StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call), aborted=False
+    )
+    return call
+
+
+def _attach_background_card(
+    presenter: TranscriptPresenter, call: ToolCall, child: ConversationStore
+) -> None:
+    presenter.handle_tool_event(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=call,
+            tool_result=ToolResult(
+                call.id, "started", structured_content={
+                    "status": "running", "child_session_path": str(child.session_dir),
+                },
+            ),
+        ),
+        aborted=False,
+    )
+
+
+def _commit_child_turn(child: ConversationStore, stream: ChildStream, tail: str) -> None:
+    tool = ToolCall("read-1", "read", {"path": "example"})
+    message = Message(MessageRole.ASSISTANT, [TextContent(tail), ToolUseContent(tool)])
+    stream.observe(StreamEvent(StreamEventType.MESSAGE_UPDATE, delta=tail))
+    stream.observe(StreamEvent(StreamEventType.MESSAGE_UPDATE, tool_call=tool))
+    stream.observe(StreamEvent(StreamEventType.MESSAGE_END, message=message))
+    assert not live_child_text(child.session_dir)
+    child.append_message(message)
+    child.append_message(Message(MessageRole.TOOL_RESULT, tool_result=ToolResult(tool.id, "read")))
+    stream.observe(StreamEvent(StreamEventType.TURN_END, message=message))
+    stream.observe(StreamEvent(StreamEventType.TURN_START, data={"turn": 2}))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path_first", [True, False], ids=["path-first", "turn-first"])
+async def test_idle_parent_renders_committed_child_tail(tmp_path: Path, path_first: bool) -> None:
+    transcript, presenter = _streaming_transcript()
+    tail = "first-use native child tail"
+    painted = asyncio.Event()
+    ready = asyncio.Event()
+
+    def invalidate() -> None:
+        painted.set()
+        if tail in Text.from_ansi(transcript.render(100)).plain:
+            ready.set()
+
+    stop = presenter.watch_child_activity("parent", invalidate)
+    with ConversationStore(tmp_path / "agents", session_id="1") as child:
+        stream = ChildStream(str(child.session_dir), "parent:1")
+        try:
+            call = _start_background_card(presenter, "1")
+            if path_first:
+                _attach_background_card(presenter, call, child)
+                # Let the initial empty read finish before committing the first turn.
+                try:
+                    await asyncio.wait_for(painted.wait(), 10)
+                except TimeoutError:
+                    pass  # On base there is no initial read; still assert the final render.
+            _commit_child_turn(child, stream, tail)
+            if not path_first:
+                # Let the child notification reach the presenter before attaching the path.
+                await asyncio.wait_for(painted.wait(), 10)
+                _attach_background_card(presenter, call, child)
+            try:
+                await asyncio.wait_for(ready.wait(), 10)
+            except TimeoutError:
+                pass  # Assert the visible failure, not a missing wake-up.
+            rendered = Text.from_ansi(transcript.render(100)).plain
+            assert tail in rendered, rendered
+            assert "child transcript unavailable" not in rendered
+        finally:
+            stream.close()
+            stop()
+            transcript.clear()
+
+
+@pytest.mark.asyncio
+async def test_child_tail_reads_are_isolated_and_drop_disposed_snapshots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transcript, presenter = _streaming_transcript()
+    real_to_thread = asyncio.to_thread
+    reads: asyncio.Queue[tuple[list[Path], asyncio.Event]] = asyncio.Queue()
+    gates: list[asyncio.Event] = []
+    tasks: set[asyncio.Task[object]] = set()
+    rendered = ""
+
+    async def hold_snapshot(func, /, *args, **kwargs):
+        result = await real_to_thread(func, *args, **kwargs)
+        if func is agent_sync_module.refresh_agent_transcripts:
+            gate = asyncio.Event()
+            gates.append(gate)
+            task = asyncio.current_task()
+            assert task is not None
+            tasks.add(task)
+            reads.put_nowait(([source.path for source, _ in args[0]], gate))
+            await asyncio.wait_for(gate.wait(), 10)
+        return result
+
+    def invalidate() -> None:
+        nonlocal rendered
+        rendered = Text.from_ansi(transcript.render(100)).plain
+
+    monkeypatch.setattr(asyncio, "to_thread", hold_snapshot)
+    stop = presenter.watch_child_activity("parent", invalidate)
+    with (
+        ConversationStore(tmp_path / "agents", session_id="1") as first,
+        ConversationStore(tmp_path / "agents", session_id="2") as second,
+    ):
+        first_stream = ChildStream(str(first.session_dir), "parent:1")
+        second_stream = ChildStream(str(second.session_dir), "parent:2")
+        try:
+            _attach_background_card(presenter, _start_background_card(presenter, "1"), first)
+            _attach_background_card(presenter, _start_background_card(presenter, "2"), second)
+            paths, attached = await asyncio.wait_for(reads.get(), 10)
+            assert paths == [first.session_dir, second.session_dir]
+            attached.set()
+
+            _commit_child_turn(first, first_stream, "first durable tail")
+            paths, first_read = await asyncio.wait_for(reads.get(), 10)
+            assert paths == [first.session_dir]
+            _commit_child_turn(second, second_stream, "second durable tail")
+            first_read.set()
+            paths, second_read = await asyncio.wait_for(reads.get(), 10)
+            assert paths == [second.session_dir]
+            assert "first durable tail" in rendered
+            assert "second durable tail" not in rendered
+
+            transcript.clear()
+            rendered = ""  # A late publication would call invalidate and replace this.
+            second_read.set()
+            await asyncio.wait_for(asyncio.gather(*tasks), 10)
+            assert rendered == ""
+        finally:
+            first_stream.close()
+            second_stream.close()
+            stop()
+            transcript.clear()
+            for gate in gates:
+                gate.set()
+            await asyncio.wait_for(asyncio.gather(*tasks), 10)
 
 
 @pytest.mark.asyncio

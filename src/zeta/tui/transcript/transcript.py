@@ -7,6 +7,7 @@ import re
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from io import StringIO
+from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
 from prompt_toolkit.data_structures import Point
@@ -28,7 +29,7 @@ from ...protocol.types import (
 )
 from .. import theme
 from ..agent_card import AgentCard
-from ..cards.agent_sync import refresh_agent_cards
+from ..cards.agent_sync import AgentTranscriptSource, refresh_agent_cards
 from ..render import render_tool_progress
 from ..theme import RICH_THEME
 from ..user import mark_band, mark_bands
@@ -191,6 +192,9 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         self._tools: dict[ToolLifecycleKey, _ToolUnit] = {}
         self._background_tools: set[ToolLifecycleKey] = set()
         self._card_units: dict[ToolLifecycleKey, _ToolUnit] = {}
+        self.invalidate_child_tails: Callable[[], None] | None = None
+        self._pending_child_tails: set[Path | None] = set()
+        self._child_tail_task: asyncio.Task[None] | None = None
         self._final_tail_tasks: set[asyncio.Task[None]] = set()
         self._render_cache: dict[int, tuple[int, int, str]] = {}
         self._parsed_cache: OrderedDict[int, list[list[tuple[str, str]]]] = (
@@ -393,6 +397,7 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
             # Scheduled final tails close their own sources, even before they start.
             if not unit.card.final_tail_pending:
                 unit.card.release_transcript_source()
+        self._pending_child_tails.clear()
         self._units.clear()
         self._unit_set.clear()
         self._tools.clear()
@@ -472,7 +477,9 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
     ) -> None:
         unit = self._tools.get(_tool_lifecycle_key(call_id, event))
         if unit is not None:
+            previous = unit.card.transcript_source
             unit.update(rendered, event)
+            self._request_attached_child_tail(unit, previous)
             self._bump_revision()
             self._prime_search_value(unit)
 
@@ -489,15 +496,50 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         if refreshed:
             self._bump_revision()
 
+    def _request_attached_child_tail(
+        self, unit: _ToolUnit, previous: AgentTranscriptSource | None
+    ) -> None:
+        source = unit.card.transcript_source
+        if (
+            self.invalidate_child_tails is not None
+            and source is not None
+            and source is not previous
+        ):
+            self.request_child_tail(source.path.absolute())
+
+    def request_child_tail(self, path: Path | None) -> asyncio.Task[None]:
+        """Coalesce child refreshes; None requests the periodic fallback for all cards."""
+        self._pending_child_tails.add(path)
+        if self._child_tail_task is None:
+            self._child_tail_task = asyncio.create_task(self._refresh_child_tails())
+        return self._child_tail_task
+
     async def refresh_agent_transcripts(self) -> None:
-        """Read active expanded child tails off-loop, then invalidate once."""
-        units = list(self._tools.values())
-        refreshed = await refresh_agent_cards(unit.card for unit in units)
-        for unit, changed in zip(units, refreshed):
-            if changed:
-                unit.refresh()
-        if any(refreshed):
-            self._bump_revision()
+        """Run the periodic fallback without cancelling shared reads when the spinner stops."""
+        await asyncio.shield(self.request_child_tail(None))
+
+    async def _refresh_child_tails(self) -> None:
+        try:
+            while self._pending_child_tails:
+                # A commit during an in-flight read needs a later snapshot.
+                paths, self._pending_child_tails = self._pending_child_tails, set()
+                units = [
+                    unit for unit in self._tools.values()
+                    if None in paths or (
+                        (source := unit.card.transcript_source) is not None
+                        and source.path.absolute() in paths
+                    )
+                ]
+                refreshed = await refresh_agent_cards(unit.card for unit in units)
+                if any(refreshed):
+                    for unit, changed in zip(units, refreshed):
+                        if changed:
+                            unit.refresh()
+                    self._bump_revision()
+                    if self.invalidate_child_tails is not None:
+                        self.invalidate_child_tails()
+        finally:
+            self._child_tail_task = None
 
     def finish_tool(
         self,
@@ -570,7 +612,9 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
     ) -> None:
         unit = self._tools.get(_tool_lifecycle_key(call_id))
         if unit is not None:
+            previous = unit.card.transcript_source
             unit.card.set_child_session_path(path)
+            self._request_attached_child_tail(unit, previous)
             unit.refresh()
             self._bump_revision()
             self._prime_search_value(unit)
