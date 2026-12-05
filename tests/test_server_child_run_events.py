@@ -125,6 +125,8 @@ async def test_child_run_events_returns_real_join_over_both_transports(
             "run_id": f"{session_id}:1",
             "execution_kind": "native",
             "harness": None,
+            "model": "offline",
+
             "session_id": session_id,
             "parent_run_id": None,
             "description": "child",
