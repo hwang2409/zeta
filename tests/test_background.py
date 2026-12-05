@@ -72,6 +72,11 @@ def _python(*parts: str) -> str:
     return shlex.join((sys.executable, "-c", *parts))
 
 
+def _direct_python_worker(code: str) -> str:
+    """Run Python as the group leader, with no shell parent to orphan it."""
+    return "exec " + _python(code)
+
+
 def _renderable_plain(renderable: object, *, width: int = 80) -> str:
     output = StringIO()
     Console(file=output, width=width, force_terminal=True).print(renderable)
@@ -3361,8 +3366,7 @@ async def test_close_cancelled_midway_still_terminates_all_groups(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     tasks = BackgroundTaskRegistry(term_grace=0.25)
-    # Make the worker the leader so group teardown does not depend on PID 1 reaping.
-    command = "exec " + _python("import time; time.sleep(30)")
+    command = _direct_python_worker("import time; time.sleep(30)")
     for _ in range(3):
         await tasks.start(command, tmp_path)
     term_groups: set[int] = set()
