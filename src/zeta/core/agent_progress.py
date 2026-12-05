@@ -10,6 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..agent.model_identity import resolve_recorded_child_model
 from .checkpoints import load_session_json
 from .child_lifecycle import select_legacy_child_lifecycle
 
@@ -51,7 +52,7 @@ def post_child_progress(store: ConversationStore, lifecycle: dict[str, Any]) -> 
         return
     run_id = str(lifecycle["handle"])
     session_id, parent_run_id = run_row_identity(run_id)
-    row = project_child_run_row(lifecycle, session_id=session_id, parent_run_id=parent_run_id, accepts_follow_ups=store.accepts_follow_ups)
+    row = project_child_run_row({**lifecycle, "model": resolve_recorded_child_model(lifecycle).model}, session_id=session_id, parent_run_id=parent_run_id, accepts_follow_ups=store.accepts_follow_ups)
     with _lock:
         _revision += 1
         # posted under the lock, so sinks see revisions in order
@@ -60,14 +61,15 @@ def post_child_progress(store: ConversationStore, lifecycle: dict[str, Any]) -> 
 
 
 def publish_child_started(
-    run_id: str, sequence: int, data: dict[str, Any], *, accepts_follow_ups: bool
+    run_id: str, sequence: int, data: dict[str, Any], *, lifecycle: dict[str, Any], accepts_follow_ups: bool
 ) -> None:
     """Publish a durable start row installed in the immediate parent's store."""
     from .child_runs import project_child_run_row, run_row_identity
 
     run_id = str(data["run_id"])
     session_id, parent_run_id = run_row_identity(run_id)
-    row = project_child_run_row({"handle": run_id, "harness": data.get("harness"), "description": data.get("task"), "agent_type": data.get("name") or "general", "state": "running", "turns_used": 0, "tool_calls": 0, "current_step": "starting", "started_at": data.get("started_at"), "finished_at": None, "elapsed": 0.0}, session_id=session_id, parent_run_id=parent_run_id, accepts_follow_ups=accepts_follow_ups)
+    identity = resolve_recorded_child_model(lifecycle)
+    row = project_child_run_row({"handle": run_id, "harness": identity.harness, "model": identity.model, "description": data.get("task"), "agent_type": data.get("name") or "general", "state": "running", "turns_used": 0, "tool_calls": 0, "current_step": "starting", "started_at": data.get("started_at"), "finished_at": None, "elapsed": 0.0}, session_id=session_id, parent_run_id=parent_run_id, accepts_follow_ups=accepts_follow_ups)
     with _lock:
         for sink in tuple(_sinks):
             sink("started", run_id, row, sequence, None)
@@ -86,7 +88,7 @@ def publish_child_ended(run_id: str, receipt_sequence: int, lifecycle: object) -
         _LOGGER.error("child_ended for %s before its lifecycle is final", run_id)
         return
     session_id, parent_run_id = run_row_identity(run_id)
-    row = project_child_run_row(lifecycle, session_id=session_id, parent_run_id=parent_run_id, accepts_follow_ups=False)
+    row = project_child_run_row({**lifecycle, "model": resolve_recorded_child_model(lifecycle).model}, session_id=session_id, parent_run_id=parent_run_id, accepts_follow_ups=False)
     with _lock:
         for sink in tuple(_sinks):
             sink("ended", run_id, row, receipt_sequence, None)

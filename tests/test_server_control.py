@@ -895,7 +895,7 @@ async def test_display_only_idle_reaches_serve_without_parent_turn(
         child_loop.explicit_finish = True
         child_loop.set_background_event_sink(root_loop._publish_background_event)
         child_store.start_agent_lifecycle(
-            handle=child_instance_id,
+            model="offline", handle=child_instance_id,
             started_at="2026-01-01T00:00:00+00:00",
             depth=child_instance_id.count(":"),
             agent_type="worker",
@@ -988,7 +988,7 @@ async def test_held_input_notice_reaches_serve_as_display_only_child_idle(
         root_loop = server.controllers.attached().runtime.loop
         assert root_loop is not None
         child_store.start_agent_lifecycle(
-            handle="root:1",
+            model="offline", handle="root:1",
             started_at="2026-01-01T00:00:00+00:00",
             depth=1,
             agent_type="worker",

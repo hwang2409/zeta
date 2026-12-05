@@ -63,7 +63,7 @@ async def test_child_reader_survives_replacement(tmp_path, monkeypatch, case):
                 session_id=segment, _storage_lease=root._storage_lease,
             ) as child:
                 child.start_agent_lifecycle(
-                    handle=f"{session_id}:{segment}", started_at="2026-01-01T00:00:00+00:00",
+                    model="offline", handle=f"{session_id}:{segment}", started_at="2026-01-01T00:00:00+00:00",
                     depth=1, agent_type="worker", description=segment,
                 )
                 child.append_message(Message(MessageRole.ASSISTANT, [TextContent(segment)]))
@@ -154,7 +154,7 @@ async def test_child_history_is_available_to_negotiated_observer(tmp_path: Path)
         _storage_lease=server.controllers.attached().runtime.opened.store._storage_lease,
     )
     child.start_agent_lifecycle(
-        handle=f"{session_id}:1",
+        model="offline", handle=f"{session_id}:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -218,7 +218,7 @@ async def test_history_validator_contract_is_shared_by_all_serve_history_methods
         _storage_lease=server.controllers.attached().runtime.opened.store._storage_lease,
     )
     child.start_agent_lifecycle(
-        handle=f"{session_id}:1",
+        model="offline", handle=f"{session_id}:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -334,7 +334,7 @@ async def test_child_history_reads_newest_and_continuation_over_unix_socket(
         _storage_lease=server.controllers.attached().runtime.opened.store._storage_lease,
     )
     child.start_agent_lifecycle(
-        handle=f"{session_id}:1",
+        model="offline", handle=f"{session_id}:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -350,7 +350,7 @@ async def test_child_history_reads_newest_and_continuation_over_unix_socket(
         _storage_lease=server.controllers.attached().runtime.opened.store._storage_lease,
     )
     nested.start_agent_lifecycle(
-        handle=f"{session_id}:1:1",
+        model="offline", handle=f"{session_id}:1:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=2,
         agent_type="worker",
@@ -435,7 +435,7 @@ async def test_child_history_reads_closed_child_after_serve_restart(tmp_path: Pa
         _storage_lease=server.controllers.attached().runtime.opened.store._storage_lease,
     )
     child.start_agent_lifecycle(
-        handle=f"{session_id}:1", started_at="2026-01-01T00:00:00+00:00", depth=1,
+        model="offline", handle=f"{session_id}:1", started_at="2026-01-01T00:00:00+00:00", depth=1,
         agent_type="worker", description="child",
     )
     child.append_message(Message(MessageRole.ASSISTANT, [TextContent("after-restart")]))
@@ -494,7 +494,7 @@ async def test_child_history_reports_cached_stable_torn_tail_with_repair_offer(
         _storage_lease=server.controllers.attached().runtime.opened.store._storage_lease,
     )
     child.start_agent_lifecycle(
-        handle=f"{session_id}:1",
+        model="offline", handle=f"{session_id}:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -540,7 +540,7 @@ async def test_child_history_preserves_corrupt_child_diagnosis_over_unix_socket(
         _storage_lease=server.controllers.attached().runtime.opened.store._storage_lease,
     )
     child.start_agent_lifecycle(
-        handle=f"{session_id}:1",
+        model="offline", handle=f"{session_id}:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -580,7 +580,7 @@ async def test_child_history_discards_obsolete_corruption_diagnosis(
         _storage_lease=server.controllers.attached().runtime.opened.store._storage_lease,
     )
     child.start_agent_lifecycle(
-        handle=f"{session_id}:1",
+        model="offline", handle=f"{session_id}:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -634,7 +634,7 @@ async def test_child_history_bounds_persistent_source_change(
         _storage_lease=server.controllers.attached().runtime.opened.store._storage_lease,
     )
     child.start_agent_lifecycle(
-        handle=f"{session_id}:1",
+        model="offline", handle=f"{session_id}:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -682,7 +682,7 @@ async def test_child_history_warm_reader_serves_snapshot_when_every_refresh_chan
         _storage_lease=server.controllers.attached().runtime.opened.store._storage_lease,
     )
     child.start_agent_lifecycle(
-        handle=f"{session_id}:1",
+        model="offline", handle=f"{session_id}:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -728,7 +728,7 @@ async def test_child_history_rejects_replacement_during_continuation(
         _storage_lease=server.controllers.attached().runtime.opened.store._storage_lease,
     )
     child.start_agent_lifecycle(
-        handle=f"{session_id}:1",
+        model="offline", handle=f"{session_id}:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -785,7 +785,7 @@ async def test_child_history_writer_after_idle_probe_does_not_offer_repair(
         _storage_lease=server.controllers.attached().runtime.opened.store._storage_lease,
     )
     child.start_agent_lifecycle(
-        handle=f"{session_id}:1",
+        model="offline", handle=f"{session_id}:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -875,7 +875,7 @@ async def test_child_history_unix_ignores_production_partial_append(
         _storage_lease=server.controllers.attached().runtime.opened.store._storage_lease,
     )
     child.start_agent_lifecycle(
-        handle=f"{session_id}:1",
+        model="offline", handle=f"{session_id}:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -952,13 +952,13 @@ async def _seed_nested(root: ConversationStore, session_id: str, number: str, *,
     shared = {"_storage_lease": lease} if lease is not None else {"cwd": root.cwd}
     child = await asyncio.to_thread(ConversationStore, root.session_dir / "agents", session_id=number, **shared)
     child.start_agent_lifecycle(
-        handle=f"{session_id}:{number}", started_at=_NOW, depth=1,
+        model="offline", handle=f"{session_id}:{number}", started_at=_NOW, depth=1,
         agent_type="worker", description="child",
     )
     gc_shared = {"_storage_lease": lease} if lease is not None else {"cwd": child.cwd}
     grandchild = await asyncio.to_thread(ConversationStore, child.session_dir / "agents", session_id="1", **gc_shared)
     grandchild.start_agent_lifecycle(
-        handle=f"{session_id}:{number}:1", started_at=_NOW, depth=2,
+        model="offline", handle=f"{session_id}:{number}:1", started_at=_NOW, depth=2,
         agent_type="worker", description="grandchild",
     )
     child_id = f"{session_id}:{number}"

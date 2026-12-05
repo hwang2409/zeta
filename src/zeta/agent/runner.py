@@ -616,7 +616,7 @@ async def run_agent_tool(
 
 
 async def spawn_child(
-    loop: AgentLoop, *, agent_type: str, task: str, cwd: str | None,
+    loop: AgentLoop, *, agent_type: str, task: str, cwd: str | None, model: str | None = None,
 ) -> str:
     arguments = {
         "preset": agent_type,
@@ -624,6 +624,7 @@ async def spawn_child(
         "description": delivery_preview(task),
         "background": True,
         "cwd": cwd,
+        **({"model": model} if model is not None else {}),
     }
     # A disconnected controller must not interrupt the durable start sequence.
     launch = loop._background_owner.start_child_setup(lambda: _run_child(
@@ -660,20 +661,6 @@ async def _run_child(
 
     prompt = arguments.get("prompt")
     description = arguments.get("description")
-    requested_preset = arguments.get("preset")
-    legacy_agent_type = arguments.get("agent_type")
-    if requested_preset is not None and legacy_agent_type is not None:
-        return failure(
-            "agent error: pass only one of preset and agent_type",
-        )
-    agent_type = (
-        requested_preset
-        if requested_preset is not None
-        else legacy_agent_type
-        if legacy_agent_type is not None
-        else GENERAL_PRESET.name
-    )
-    model = arguments.get("model")
     if type(prompt) is not str or not prompt.strip():
         return failure(
             "agent error: prompt must be a nonempty string",
@@ -682,18 +669,12 @@ async def _run_child(
         return failure(
             "agent error: description must be a nonempty string",
         )
-    catalog = loop.tool_registry.agent_catalog
-    if type(agent_type) is not str:
-        return failure(
-            f"agent error: preset must be one of: {', '.join(catalog.names())}",
-        )
-    try:
-        preset = catalog.find(agent_type)
-    except ValueError:
-        return failure(
-            f"agent error: unknown agent_type/preset {agent_type!r}; expected one of: "
-            f"{', '.join(catalog.names())}",
-        )
+    admission = loop.child_model_policy().admit(arguments)
+    if admission.error is not None:
+        return failure(f"agent error: {admission.error}", public_detail=True)
+    preset = admission.preset
+    effective_model = admission.effective_model
+    assert preset is not None and effective_model is not None
     if (
         loop.plan_mode
         and preset.source == "packaged"
@@ -708,15 +689,6 @@ async def _run_child(
         return failure(
             "agent error: max_turns must be a positive integer",
         )
-    if preset.harness is not None and model is not None:
-        return failure("agent error: harness and model are mutually exclusive", public_detail=True)
-    if model is not None:
-        allowed = loop.allowed_child_models()
-        if allowed is not None and model not in allowed:
-            return failure(
-                "agent error: model override is not allowed; allowed models: "
-                + (", ".join(allowed) or "none"),
-            )
     raw_cwd = arguments.get("cwd")
     if raw_cwd is None and preset.requires_cwd:
         return failure(
@@ -744,13 +716,12 @@ async def _run_child(
             child_cwd = cwd_override = await asyncio.to_thread(resolve_cwd)
         except (OSError, RuntimeError, ValueError) as exc:
             return failure(f"agent error: {exc}")
-    effective_model = model if model is not None else preset.model
     # The long kinds default to background -- a run on someone else's model, or
     # one sized for a big task. Waiting on either blocks the orchestrator for
     # the whole thing. An explicit background argument still wins.
     background = arguments.get(
         "background",
-        preset.harness is not None or effective_model is not None
+        preset.harness is not None or admission.requested_model is not None or preset.model is not None
         or (preset.source == "packaged" and preset.name == RUN_PRESET.name),
     )
     if type(background) is not bool:
@@ -771,7 +742,7 @@ async def _run_child(
     external_child = None
     if preset.harness is not None:
         try:
-            external_child = await _ExternalChild.select(loop, preset.harness, background=background)
+            external_child = await _ExternalChild.select(loop, preset.harness, background=background, selected_model=effective_model)
         except ChildControlError as exc:
             assert exc.detail is not None
             return failure(exc.detail, code=exc.code, public_detail=True)
@@ -855,6 +826,7 @@ async def _run_child(
             preset=preset,
             description=description,
             child_cwd=child_cwd,
+            model=effective_model,
         )()
 
     async def release_setup_store() -> None:
@@ -903,10 +875,9 @@ async def _run_child(
         resume = external_child.resume_descriptor(child_cwd, description, child_depth, requested_max_turns)
     elif background and loop.store.child_recovery_enabled:
         provider = getattr(child_backend, "provider", None)
-        resolved_model, _ = _child_model_and_budget(loop, child_backend, provider, model)
         resume = {
-            "preset": preset_snapshot(preset), "requested_model": model,
-            "model": resolved_model, "provider": provider or "unconfigured",
+            "preset": preset_snapshot(preset), "requested_model": admission.requested_model,
+            "model": effective_model, "provider": provider or "unconfigured",
             "requested_max_turns": arguments.get("max_turns"),
             "effective_max_turns": requested_max_turns, "depth": child_depth,
             "cwd": child_cwd, "description": description, "background": background,
@@ -955,6 +926,10 @@ async def _run_child(
                 await await_joined_offload(loop._child_lineage_publisher.publish, link)
             except (ProjectRegistryError, OSError, ValueError) as exc:
                 logger.warning("could not record child project lineage: %s", exc)
+        child_turn_control = turn_control_for(requested_max_turns, child_path)
+        await run_owner.start(lambda: start_lifecycle(selected_accounts))
+        lifecycle = child_store.agent_lifecycle()
+        assert lifecycle is not None
         await append_child_start(
             loop.store,
             child_instance_id,
@@ -962,10 +937,8 @@ async def _run_child(
             stored_agent_type,
             description,
             accepts_follow_ups=follow_up_loop,
-            harness=preset.harness,
+            lifecycle=lifecycle,
         )
-        child_turn_control = turn_control_for(requested_max_turns, child_path)
-        await run_owner.start(lambda: start_lifecycle(selected_accounts))
         child_store.bind_owner_thread()
         store_bound = True
         loop._agent_child_stores[tool_call.id] = child_store
@@ -982,7 +955,7 @@ async def _run_child(
             child_instance_id=child_instance_id,
             child_depth=child_depth,
             preset=preset,
-            model=model,
+            model=effective_model,
             cwd_override=cwd_override,
             follow_up_loop=follow_up_loop,
             description=description,

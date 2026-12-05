@@ -72,6 +72,33 @@ def overflow_after_release():
     sys.stderr.buffer.flush()
 
 
+
+NEON = ["gemini-4-neon-" + size for size in ("low", "medium", "high", "xhigh")]
+
+
+def config_options(current, *, grouped=False):
+    options = [{"value": slug, "name": slug} for slug in NEON]
+    if grouped:
+        options = [{"group": "neon", "name": "Neon", "options": options}]
+    return [{"id": "model", "name": "Model", "type": "select", "currentValue": current, "options": options}]
+
+
+def select_model(request_id, result, enabled, *, grouped=False):
+    if enabled:
+        result["configOptions"] = config_options(NEON[0], grouped=grouped)
+        if SCENARIO == "model-skipped":
+            result["configOptions"][0]["options"].append({"value": "malformed"})
+    send(id=request_id, result=result)
+    if enabled and SCENARIO != "model-skipped":
+        frame = request("session/set_config_option")
+        params = frame["params"]
+        assert params["configId"] == "model" and params["sessionId"] == SID
+        assert params["value"] in NEON
+        if SCENARIO == "model-stall":
+            signal.pause()
+        value = NEON[0] if SCENARIO == "model-mismatch" else params["value"]
+        send(id=frame["id"], result={"configOptions": config_options(value, grouped=grouped)})
+
 def run():
     signal.alarm(25)
     if SCENARIO in {"utf8", "json", "batch", "envelope", "id", "permission_schema"}:
@@ -79,7 +106,9 @@ def run():
     record(pid=os.getpid(), cwd=os.getcwd(), sid=SID, scrubbed="ZETA_HOME" not in os.environ)
     init = request("initialize")
     assert init["params"]["protocolVersion"] == 1
-    assert init["params"]["clientCapabilities"] == {}
+    capabilities = init["params"]["clientCapabilities"]
+    assert capabilities in ({}, {"session": {"configOptions": {}}})
+    selecting = bool(capabilities)
     assert init["params"]["clientInfo"]["name"] == "zeta"
     if SCENARIO.startswith("stderr-"):
         sys.stderr.buffer.write(b"x" * ((256 << 10) + int(SCENARIO.split("-")[1])))
@@ -116,7 +145,7 @@ def run():
                 signal.pause()
             if SCENARIO == "recover-invalid":
                 update(content={"type": "text", "badField": SECRET})
-        send(id=new["id"], result={})
+        select_model(new["id"], {}, selecting, grouped=True)
         record(restored=True)
         while (frame := receive()) is not None:
             if frame["method"] == "session/prompt":
@@ -130,7 +159,7 @@ def run():
         send(method="session/update", params={"sessionId": SID, "update": {
             "sessionUpdate": "available_commands_update", "availableCommands": [],
         }})
-    send(id=new["id"], result={"sessionId": SECRET if SCENARIO == "early_commands_mismatch" else SID})
+    select_model(new["id"], {"sessionId": SECRET if SCENARIO == "early_commands_mismatch" else SID}, selecting)
     prompt = request("session/prompt")
     assert prompt["params"]["sessionId"] == SID
     assert prompt["params"]["prompt"] == [{"type": "text", "text": prompt["params"]["prompt"][0]["text"]}]

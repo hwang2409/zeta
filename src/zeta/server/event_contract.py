@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from enum import Enum, auto
 
+from ..agent.model_identity import resolve_recorded_child_model
 from ..core.checkpoints import ConversationEntry
 from ..protocol.types import Message, StreamEvent, StreamEventType
 from .handlers.resources.account_list import FEATURE as ACCOUNT_FEATURE
@@ -141,7 +142,10 @@ def notification_wire_event(kind: object, protocol_version: str) -> EventDescrip
 def notification_payload(notification: Mapping[str, object]) -> dict[str, object]:
     """Preserve additive durable notification fields on the serve wire."""
 
-    return dict(notification)
+    data = dict(notification)
+    if data.get("kind", "agent_completion") == "agent_completion":
+        data["model"] = resolve_recorded_child_model(data).model
+    return data
 
 
 class AuxiliaryEvent(Enum):

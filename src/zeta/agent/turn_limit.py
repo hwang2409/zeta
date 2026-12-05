@@ -121,7 +121,7 @@ async def append_child_start(
     description: str,
     *,
     accepts_follow_ups: bool,
-    harness: str | None = None,
+    lifecycle: dict[str, Any],
 ) -> None:
     """Publish a child start only after its immediate parent stores it."""
     entry = await store.append_child_run_started_async(
@@ -130,7 +130,8 @@ async def append_child_start(
     publish_child_started(
         run_id,
         entry.seq,
-        {**entry.data, "harness": harness},
+        entry.data,
+        lifecycle=lifecycle,
         accepts_follow_ups=accepts_follow_ups,
     )
 
@@ -342,6 +343,7 @@ def make_publish_child_lifecycle(
     preset: Any,
     description: str,
     child_cwd: str,
+    model: str,
 ) -> Callable[[], None]:
     def publish_child_lifecycle() -> None:
         account_store = getattr(account_context, "store", None)
@@ -362,6 +364,7 @@ def make_publish_child_lifecycle(
                 depth=child_depth,
                 agent_type=preset.name,
                 harness=preset.harness,
+                model=model,
                 description=description,
                 cwd=child_cwd,
                 selected_accounts={

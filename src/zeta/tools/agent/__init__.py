@@ -7,11 +7,13 @@ import json
 import math
 import os
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
+from copy import deepcopy
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ...accounts.status import (
     AccountStatus,
@@ -22,8 +24,10 @@ from ...agent.explicit_finish import (
     format_idle_resource_usage,
     idle_resource_usage,
 )
+from ...agent.model_identity import NEON_MODELS, valid_child_model
 from ...agent.presets import (
     GENERAL_PRESET,
+    AgentPreset,
     AgentType,
 )
 from ...agent.receipt import (
@@ -57,7 +61,6 @@ from ...core.session_files import (
     session_root,
 )
 from ...core.store import ConversationStore
-from ...models.catalog import known_model_names
 from ...protocol.terminal_error import TerminalError, read_terminal_error
 from ...protocol.types import (
     Message,
@@ -1026,26 +1029,92 @@ async def _agent(
     )
 
 
-def agent_model_parameter(
-    allowed_models: tuple[str, ...] | None,
-) -> dict[str, object]:
-    choices = (
-        "Known model names include: " + ", ".join(known_model_names()) + ". "
-        if allowed_models is None
-        else "Allowed models: " + (", ".join(allowed_models) or "none") + ". "
-    )
-    return {
-        "type": "string",
-        "description": choices + (
-            "Override the profile's model (or the inherited parent model if the profile "
-            "does not set one). The provider follows from the model. Implies background "
-            "unless background is passed explicitly; --print runs children synchronously."
-        ),
-    }
+@dataclass(frozen=True, slots=True)
+class PresetModelPolicy:
+    preset: AgentPreset
+    rule: Literal["native", "agy_neon", "model_forbidden"]
+    explicit_models: tuple[str, ...] | None
+    implicit_model: str | None
+    implicit_allowed: bool
+
+    def provider_condition(self) -> dict[str, object]:
+        selection = [
+            {"required": [key], "properties": {key: {"const": self.preset.name}}}
+            for key in ("preset", "agent_type")
+        ]
+        if self.preset.name == GENERAL_PRESET.name:
+            selection.append({"not": {"anyOf": [{"required": [key]} for key in ("preset", "agent_type")]}})
+        model: dict[str, object] = {}
+        if self.explicit_models is None:
+            model["not"] = {"enum": list(NEON_MODELS)}
+        elif self.explicit_models:
+            model["enum"] = list(self.explicit_models)
+        else:
+            model = {"not": {}}
+        then: dict[str, object] = {"properties": {"model": model}}
+        if not self.implicit_allowed:
+            then["required"] = ["model"]
+        return {"if": {"anyOf": selection}, "then": then}
 
 
-def agent_tool_schema(catalog: AgentCatalog) -> tuple[str, dict[str, object]]:
-    """Build the catalog-dependent agent tool schema without registry state."""
+@dataclass(frozen=True, slots=True)
+class AgentModelAdmission:
+    preset: AgentPreset | None
+    requested_model: str | None = None
+    effective_model: str | None = None
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AgentModelPolicy:
+    registered_description: str
+    registered_parameters: dict[str, object]
+    provider_description: str
+    provider_parameters: dict[str, object]
+    presets: tuple[PresetModelPolicy, ...]
+
+    def admit(self, arguments: Mapping[str, object]) -> AgentModelAdmission:
+        if "preset" in arguments and "agent_type" in arguments:
+            return AgentModelAdmission(None, error="pass only one of preset and agent_type")
+        name = arguments.get("preset", arguments.get("agent_type", GENERAL_PRESET.name))
+        selected = next((entry for entry in self.presets if entry.preset.name == name), None)
+        if selected is None:
+            names = ", ".join(entry.preset.name for entry in self.presets)
+            return AgentModelAdmission(None, error=f"unknown agent_type/preset; expected one of: {names}")
+        model = arguments.get("model")
+        if "model" not in arguments:
+            if selected.implicit_allowed:
+                return AgentModelAdmission(selected.preset, effective_model=selected.implicit_model)
+            error = "agy requires an explicit Neon model" if selected.rule == "agy_neon" else "no allowed native default model; pass an explicit model"
+        elif not isinstance(model, str) or not valid_child_model(model):
+            error = "model must be a nonempty bounded string"
+        elif selected.rule == "model_forbidden":
+            error = "this harness does not accept a model selector"
+        elif selected.rule == "native" and model in NEON_MODELS:
+            error = "Neon models require an agy preset"
+        elif selected.explicit_models is None or model in selected.explicit_models:
+            return AgentModelAdmission(selected.preset, model, model)
+        else:
+            error = "model override is not allowed; allowed models: " + (", ".join(selected.explicit_models) or "none")
+        return AgentModelAdmission(selected.preset, error=error)
+
+
+def agent_model_policy(
+    catalog: AgentCatalog, *, configured_model: str | None = None, inherited_model: str | None = None,
+) -> AgentModelPolicy:
+    """Build the registered and provider views from the same admission rules."""
+    domain = catalog.allowed_model_names(configured_model, inherited_model)
+    native = None if domain is None else tuple(model for model in domain if model not in NEON_MODELS)
+    rules = []
+    for preset in catalog.agents:
+        implicit = preset.model if preset.model is not None else inherited_model
+        if preset.harness == "agy":
+            rule = PresetModelPolicy(preset, "agy_neon", NEON_MODELS, None, False)
+        elif preset.harness is not None:
+            rule = PresetModelPolicy(preset, "model_forbidden", (), None, True)
+        else:
+            rule = PresetModelPolicy(preset, "native", native, implicit, valid_child_model(implicit) and implicit not in NEON_MODELS)
+        rules.append(rule)
 
     agent_names = catalog.names()
     agent_description = catalog.description()
@@ -1083,7 +1152,17 @@ def agent_tool_schema(catalog: AgentCatalog) -> tuple[str, dict[str, object]]:
                     "Alias for agent_type. Select a preset from the session catalog."
                 ),
             },
-            "model": agent_model_parameter(catalog.allowed_model_names(None, None)),
+            "model": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "description": (
+                    "Native: override the preset or inherited model; Neon is excluded. "
+                    "An agy preset requires one explicit model: " + ", ".join(NEON_MODELS) + ". "
+                    "Other harnesses do not accept model. An explicit model implies background "
+                    "unless background is set; --print runs native children synchronously."
+                ),
+            },
             "cwd": {
                 "type": "string",
                 "description": (
@@ -1109,17 +1188,22 @@ def agent_tool_schema(catalog: AgentCatalog) -> tuple[str, dict[str, object]]:
         "required": ["prompt", "description"],
         "additionalProperties": False,
     }
-    return description, parameters
+    provider = deepcopy(parameters)
+    provider["allOf"] = [
+        {"not": {"required": ["preset", "agent_type"]}},
+        *(rule.provider_condition() for rule in rules),
+    ]
+    return AgentModelPolicy(description, parameters, description, provider, tuple(rules))
 
 
 def register(registry: ToolRegistry) -> None:
-    description, parameters = agent_tool_schema(registry.agent_catalog)
+    policy = agent_model_policy(registry.agent_catalog)
     registry.register_session_tool(
         "agent",
         _agent,
         binding="shared",
-        description=description,
-        parameters=parameters,
+        description=policy.registered_description,
+        parameters=policy.registered_parameters,
         requires_approval=False,
         parallel_safe=True,
     )

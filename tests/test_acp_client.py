@@ -499,3 +499,13 @@ async def test_active_request_boundary(acp_transport, extra):
     for request_id in tuple(transport.incoming):
         await transport.send({**reply, "id": request_id})
     assert not transport.incoming and transport.incoming_idle.is_set()
+
+
+@pytest.mark.parametrize('scenario', ['model-skipped', 'model-mismatch'])
+async def test_model_verification_fails_closed_before_prompt(agent, scenario):
+    fake = agent(scenario)
+    with pytest.raises(ACPError, match='acp_protocol'):
+        await fake.run(selected_model='gemini-4-neon-high')
+    assert 'session/prompt' not in fake.methods()
+    assert ('session/set_config_option' in fake.methods()) == (scenario == 'model-mismatch')
+    assert not (fake.cwd / 'external-process.lock').exists()

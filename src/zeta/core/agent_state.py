@@ -13,10 +13,11 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from ..agent.model_identity import resolve_recorded_child_model
 from ..agent.receipt import valid_killed_task_fields
 from ..agent.resume_descriptor import validate_child_resume
 from ..protocol.terminal_error import TerminalError, read_terminal_error
-from ..protocol.types import ToolCall, bounded_child_harness
+from ..protocol.types import ToolCall
 from ..storage_format import (
     CLOSED_VARIANTS,
     DeleteValue,
@@ -116,6 +117,7 @@ def _validate_status_lifecycle(value: object) -> dict[str, Any]:
     if type(value) is not dict:
         raise ValueError("lifecycle data is not an object")
     lifecycle = value
+    resolve_recorded_child_model(lifecycle)
     state = lifecycle.get("state")
     finished_at = lifecycle.get("finished_at")
     if state not in _AGENT_STATES:
@@ -757,6 +759,7 @@ class AgentStateMixin:
         cwd: str | None = None,
         selected_accounts: dict[str, str] | None = None,
         harness: str | None = None,
+        model: str,
     ) -> None:
         """Persist the metadata used by the agent status tool."""
 
@@ -768,7 +771,8 @@ class AgentStateMixin:
             description=description,
             selected_accounts=selected_accounts,
         )
-        harness = bounded_child_harness(harness)
+        identity = {"model": model, **({"harness": harness} if harness is not None else {})}
+        resolve_recorded_child_model(identity)
         with self._append_lock():
             self._load()
             self._load_session_state()
@@ -787,7 +791,7 @@ class AgentStateMixin:
                 "agent_type": agent_type,
                 "description": description,
                 "cwd": cwd if cwd else self.cwd,
-                **({"harness": harness} if harness else {}),
+                **identity,
                 **(
                     {"selected_accounts": selected_accounts}
                     if selected_accounts
@@ -799,20 +803,6 @@ class AgentStateMixin:
                 self.agent_lifecycle_path, self._agent_lifecycle
             )
             post_child_progress(self, self._agent_lifecycle)
-
-    def child_harness(self) -> str | None:
-        return bounded_child_harness((self._agent_lifecycle or {}).get("harness"))
-
-    def restore_child_harness(self, marker: dict[str, Any]) -> None:
-        # Preserve the name before recovery can retire the parent resume marker.
-        harness = bounded_child_harness(marker.get("resume", {}).get("harness"))
-        lifecycle = self._agent_lifecycle
-        if not harness or lifecycle is None or lifecycle.get("handle") != marker.get("child_instance_id"):
-            return
-        if lifecycle.get("harness") != harness:
-            with self._append_lock():
-                lifecycle["harness"] = harness
-                self._write_agent_lifecycle()
 
     def update_agent_lifecycle(
         self,

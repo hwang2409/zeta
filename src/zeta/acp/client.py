@@ -85,10 +85,37 @@ def _valid_envelope(message: Any) -> bool:
     )
 
 
+def _config_shape(result: object) -> tuple[tuple[int, ...], ...]:
+    """Retain counts so SDK-skipped entries cannot look like complete configuration."""
+    options = result.get("configOptions") if isinstance(result, dict) else None
+    if not isinstance(options, list):
+        raise TypeError("invalid config options")
+    shape = []
+    for option in options:
+        if not isinstance(option, dict):
+            raise TypeError("invalid config option")
+        if option.get("type") == "boolean":
+            shape.append(())
+            continue
+        values = option.get("options")
+        if option.get("type") != "select" or not isinstance(values, list):
+            raise ValueError("invalid config option")
+        groups = []
+        for value in values:
+            if not isinstance(value, dict):
+                raise TypeError("invalid config value")
+            nested = value.get("options")
+            groups.append(len(nested) if isinstance(nested, list) else -1)
+        shape.append(tuple(groups))
+    return tuple(shape)
+
+
 class BoundedACPTransport:
-    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *, select_model: bool = False) -> None:
         self.reader = reader
         self.writer = writer
+        self.select_model = select_model
+        self.config_shape: tuple[tuple[int, ...], ...] = ()
         self.failure: ACPError | None = None
         self.failed = asyncio.Event()
         self.closing = False
@@ -260,6 +287,14 @@ class BoundedACPTransport:
                 self.fail("acp_protocol", "invalid recovery response")
         if "result" in message:
             result = message["result"]
+            if self.select_model and request_method in {
+                "session/new", "session/load", "session/resume", "session/set_config_option",
+            }:
+                try:
+                    self.config_shape = _config_shape(result)
+                except (TypeError, ValueError):
+                    self.fail("acp_protocol", "invalid model configuration")
+                    return False
             if request_method == "initialize":
                 if not isinstance(result, dict) or type(result.get("protocolVersion")) is not int:
                     self.fail("acp_protocol", "invalid protocol version")

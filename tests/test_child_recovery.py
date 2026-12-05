@@ -286,7 +286,7 @@ async def test_resume_reconstructs_saved_model_accounts_and_lifetime_budget(tmp_
         session_id = store.session_id
         run_id = f"{session_id}:1"
         with ConversationStore(store.session_dir / "agents", session_id="1") as child:
-            child.start_agent_lifecycle(handle=run_id, started_at="2026-11-08T00:00:00+00:00", depth=1, agent_type="general", description="saved work")
+            child.start_agent_lifecycle(model="offline", handle=run_id, started_at="2026-11-08T00:00:00+00:00", depth=1, agent_type="general", description="saved work")
             path = child.session_dir
         store.register_agent_child(
             ToolCall("saved-call", "agent", {"model": model, "max_turns": 4}),
@@ -732,7 +732,7 @@ async def test_tool_call_counted_while_progress_saves_is_kept(tmp_path, monkeypa
     monkeypatch.setattr(agent_state, "live_agent_lifecycle", held)
     with ConversationStore(tmp_path / "child") as store:
         store.start_agent_lifecycle(
-            handle="child-1", started_at="2026-01-01T00:00:00+00:00", depth=1, agent_type="worker", description="work",
+            model="offline", handle="child-1", started_at="2026-01-01T00:00:00+00:00", depth=1, agent_type="worker", description="work",
         )
         *_, save_progress = turn_limit.make_child_progress_callbacks(
             loop=None, child_store=store, child_marker_key="child-1", child_tool_call_id="call", recoverable=True,
@@ -760,7 +760,7 @@ async def test_progress_save_queued_behind_a_rest_does_not_write(tmp_path, monke
     writes = _record_lifecycle_writes(monkeypatch)
     with ConversationStore(tmp_path / "child") as store:
         store.start_agent_lifecycle(
-            handle="child-1", started_at="2026-01-01T00:00:00+00:00", depth=1, agent_type="worker", description="work",
+            model="offline", handle="child-1", started_at="2026-01-01T00:00:00+00:00", depth=1, agent_type="worker", description="work",
         )
         commit, queued, release, saved = store._commit_storage_command, asyncio.Event(), asyncio.Event(), asyncio.Event()
 
@@ -814,7 +814,7 @@ async def test_canceled_progress_save_keeps_tool_call_counted_meanwhile(tmp_path
     monkeypatch.setattr(agent_state, "live_agent_lifecycle", held)
     with ConversationStore(tmp_path / "child") as store:
         store.start_agent_lifecycle(
-            handle="child-1", started_at="2026-01-01T00:00:00+00:00", depth=1, agent_type="worker", description="work",
+            model="offline", handle="child-1", started_at="2026-01-01T00:00:00+00:00", depth=1, agent_type="worker", description="work",
         )
         *_, save_progress = turn_limit.make_child_progress_callbacks(
             loop=None, child_store=store, child_marker_key="child-1", child_tool_call_id="call", recoverable=True,
@@ -841,7 +841,7 @@ async def test_failed_progress_save_logs_and_next_interval_saves(tmp_path, monke
     _fast_progress_saves(monkeypatch)
     with ConversationStore(tmp_path / "child") as store:
         store.start_agent_lifecycle(
-            handle="child-1", started_at="2026-01-01T00:00:00+00:00", depth=1, agent_type="worker", description="work",
+            model="offline", handle="child-1", started_at="2026-01-01T00:00:00+00:00", depth=1, agent_type="worker", description="work",
         )
         commit, saved = store._commit_storage_command, asyncio.Event()
         calls = []

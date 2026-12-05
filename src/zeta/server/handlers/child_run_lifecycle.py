@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any
 
+from ...agent.model_identity import resolve_recorded_child_model
 from ...core.child_runs import (
     child_run_path,
     project_child_run_row,
@@ -18,24 +19,23 @@ def started_entry(store: Any, entry: Any, runs: set[str]) -> Any:
     run_id = entry.data["run_id"]
     runs.add(run_id)
     marker = store.agent_children().get(run_id) or {}
-    harness = marker.get("resume", {}).get("harness")
-    if not marker:
-        try:
-            path = child_run_path(store.session_dir, run_id)
-            if path.parent.parent == store.session_dir.absolute():
-                lifecycle, _ = read_child_lifecycle(store, path)
-            else:
-                lifecycle = None
-        except (OSError, ValueError):
-            pass
-        else:
-            if getattr(lifecycle, "value", {}).get("handle") == run_id:
-                harness = lifecycle.value.get("harness")
+    record = {}
+    try:
+        path = child_run_path(store.session_dir, run_id)
+        if path.parent.parent == store.session_dir.absolute():
+            lifecycle, _ = read_child_lifecycle(store, path)
+            value = getattr(lifecycle, "value", {})
+            if value.get("handle") == run_id:
+                record = value
+    except (OSError, ValueError):
+        pass
+    identity = resolve_recorded_child_model(record)
     session_id, parent_run_id = run_row_identity(run_id)
     row = project_child_run_row(
         {
             "handle": run_id,
-            "harness": harness,
+            "harness": identity.harness,
+            "model": identity.model,
             "description": entry.data.get("task", ""),
             "agent_type": entry.data.get("name") or "general",
             "state": "running",
@@ -88,7 +88,7 @@ def _ended_row(store: Any, run_id: str) -> dict[str, Any] | None:
         return None
     session_id, parent_run_id = run_row_identity(run_id)
     return project_child_run_row(
-        lifecycle,
+        {**lifecycle, "model": resolve_recorded_child_model(lifecycle).model},
         session_id=session_id,
         parent_run_id=parent_run_id,
         accepts_follow_ups=False,

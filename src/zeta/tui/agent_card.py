@@ -22,6 +22,7 @@ from rich.console import Console
 from rich.text import Text
 
 from ..agent.child_stream import live_child_text
+from ..agent.model_identity import resolve_recorded_child_model
 from ..core.agent_progress import live_agent_lifecycle, overlay_agent_progress
 from ..core.checkpoints import ConversationIntegrityError
 from ..core.session_files import SessionError
@@ -1373,11 +1374,13 @@ class AgentNavigation:
         entries.extend(children)
         if path == self.root_path and not children and len(entries) == 1:
             entries.clear()
-        terminal_error = (
-            read_terminal_error(_durable_agent_metadata(path).get("terminal_error"))
-            if path != self.root_path else None
-        )
-        return _PreparedNavigation(tuple(entries), terminal_error["message"] if terminal_error else None)
+        metadata = _durable_agent_metadata(path) if path != self.root_path else {}
+        terminal_error = read_terminal_error(metadata.get("terminal_error"))
+        try:
+            model = (resolve_recorded_child_model(metadata).model or "default") if metadata else None
+        except ValueError:
+            model = "unavailable"
+        return _PreparedNavigation(tuple(entries), terminal_error["message"] if terminal_error else None, model)
 
     def _commit_view_path(
         self, path: Path, prepared: _PreparedNavigation, generation: int
@@ -1399,6 +1402,8 @@ class AgentNavigation:
             )
             self._path_stack.append(path)
             self._breadcrumb_labels.append(label)
+        if prepared.model is not None:
+            self._breadcrumb_labels[-1] = self._breadcrumb_labels[-1].partition(" · model: ")[0] + f" · model: {prepared.model}"
         # A refresh keeps the selected row; a return to root selects the child left.
         selected = (
             self.entries[previous_index].path

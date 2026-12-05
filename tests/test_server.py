@@ -13441,7 +13441,7 @@ async def test_serve_maps_real_descendant_status_tool_result(tmp_path: Path) -> 
     ):
         call = ToolCall(f"agent-{depth}", "agent", {"prompt": "inspect"})
         target.start_agent_lifecycle(
-            handle=handle,
+            model="offline", handle=handle,
             started_at=f"2026-11-08T00:00:0{depth}+00:00",
             depth=depth,
             agent_type="general",

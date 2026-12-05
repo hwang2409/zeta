@@ -88,7 +88,7 @@ from ...skills.agent_catalog import AgentCatalog
 from ...telemetry import Telemetry
 from ...tools import ToolHandler, ToolRegistry, ToolStreamPublisher
 from ...tools._shared.process import TaskExitInput
-from ...tools.agent import agent_model_parameter
+from ...tools.agent import AgentModelPolicy, agent_model_policy
 from ...tools.registry import (
     ToolExecutionContext,
     ToolOrigin,
@@ -357,9 +357,10 @@ class AgentLoop(
             if record.running
         )
         return self._background_owner.active_descriptions + process_work
-    def allowed_child_models(self) -> tuple[str, ...] | None:
-        return self.tool_registry.agent_catalog.allowed_model_names(
-            self.configured_model, getattr(self.backend, "model", None),
+    def child_model_policy(self) -> AgentModelPolicy:
+        return agent_model_policy(
+            self.tool_registry.agent_catalog, configured_model=self.configured_model,
+            inherited_model=getattr(self.backend, "model", None),
         )
 
     def _active_tool_schemas(self) -> list[ToolSchema]:
@@ -380,13 +381,9 @@ class AgentLoop(
             for schema in schemas:
                 if schema["name"] != "agent":
                     continue
-                properties = schema.get("parameters", {}).get("properties", {})
-                if "model" in properties:
-                    allowed = self.allowed_child_models()
-                    model = agent_model_parameter(allowed)
-                    if allowed:
-                        model["enum"] = list(allowed)
-                    properties["model"] = model
+                policy = self.child_model_policy()
+                schema["description"] = policy.provider_description
+                schema["parameters"] = policy.provider_parameters
                 break
         return canonical_tool_schemas(schemas)
     def _account_safe_context(self, messages: list[Message]) -> list[Message]:

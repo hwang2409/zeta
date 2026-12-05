@@ -69,7 +69,7 @@ def _finished_child(
 ) -> ConversationStore:
     child = ConversationStore(path, session_id=local_id)
     child.start_agent_lifecycle(
-        handle=run_id,
+        model="offline", handle=run_id,
         started_at="2026-11-08T00:00:00+00:00",
         depth=depth,
         agent_type="general",
@@ -173,7 +173,7 @@ def test_child_run_tool_count_is_cumulative_across_follow_up_segments(
     root = ConversationStore(tmp_path / "sessions", session_id="top")
     child = ConversationStore(root.session_dir / "agents", session_id="1")
     child.start_agent_lifecycle(
-        handle="top:1",
+        model="offline", handle="top:1",
         started_at="2026-11-08T00:00:00+00:00",
         depth=1,
         agent_type="general",
@@ -457,7 +457,7 @@ async def test_suspension_projection_and_recovered_notice_over_serve(tmp_path: P
 
         def seed_child():
             with ConversationStore(root.session_dir / "agents", session_id="1", _storage_lease=root._storage_lease) as child:
-                child.start_agent_lifecycle(handle=run_id, started_at="2026-11-08T00:00:00+00:00", depth=1, agent_type="general", description="work")
+                child.start_agent_lifecycle(model="offline", handle=run_id, started_at="2026-11-08T00:00:00+00:00", depth=1, agent_type="general", description="work")
                 if getattr(child, "provider_recovery_enabled", False):
                     child.transition_agent_suspension(provider_retry=retry)
                 else:
@@ -475,7 +475,7 @@ async def test_suspension_projection_and_recovered_notice_over_serve(tmp_path: P
             child_session_path=path, child_instance_id=run_id, description="work", background=True,
             agent_type="general", accepts_follow_ups=False, explicit_finish=False, turns_used=0,
         ))
-        await append_child_start(root, run_id, None, "general", "work", accepts_follow_ups=False)
+        await append_child_start(root, run_id, None, "general", "work", accepts_follow_ups=False, lifecycle={})
         peers = [(observer, "running"), (client, "suspended")]
         for peer, expected in peers:
             listed = await peer.request("list", "child_run_list", {"session_id": session_id})
@@ -556,6 +556,8 @@ async def _send_agrees_with_row(
 
 
 class _GatedChild:
+    model = "offline"
+
     def __init__(self) -> None:
         self.started = asyncio.Event()
         self.release = asyncio.Event()
@@ -690,7 +692,7 @@ async def test_accepts_send_is_false_for_restart_suspended_run_with_blocked_reco
         with ConversationStore(root_dir, session_id=session_id, cwd=tmp_path) as store:
             with ConversationStore(store.session_dir / "agents", session_id="1") as child:
                 child.start_agent_lifecycle(
-                    handle=run_id, started_at="2026-11-08T00:00:00+00:00", depth=1,
+                    model="offline", handle=run_id, started_at="2026-11-08T00:00:00+00:00", depth=1,
                     agent_type="general", description="saved work",
                 )
                 path = child.session_dir
@@ -762,7 +764,7 @@ async def test_external_restart_reports_unproven_once_without_launch(tmp_path, m
             run_id = f"{root.session_id}:1"
             with ConversationStore(root.session_dir / "agents", session_id="1") as child:
                 child.start_agent_lifecycle(
-                    handle=run_id, started_at="2026-11-08T00:00:00+00:00", depth=1,
+                    model="gemini-4-neon-high", harness="agy", handle=run_id, started_at="2026-11-08T00:00:00+00:00", depth=1,
                     agent_type="external-review", description="old external run",
                 )
                 path = child.session_dir
@@ -905,7 +907,7 @@ async def test_external_restart_restores_context_without_replay(tmp_path, scenar
             run_id = f"{root.session_id}:1"
             with ConversationStore(root.session_dir / "agents", session_id="1") as child:
                 child.start_agent_lifecycle(
-                    handle=run_id, started_at="2026-11-08T00:00:00+00:00", depth=1,
+                    model="gemini-4-neon-high", harness="agy", handle=run_id, started_at="2026-11-08T00:00:00+00:00", depth=1,
                     agent_type="external-review", description="Offline recovery",
                 )
                 for role, text in [(MessageRole.USER, "durable prompt"), (MessageRole.ASSISTANT, "durable answer"),
@@ -995,6 +997,7 @@ async def test_external_restart_restores_context_without_replay(tmp_path, scenar
         frames = [frame for line in wire.read_text().splitlines() if (frame := json.loads(line).get("frame"))]
         assert [frame["method"] for frame in frames] == [
             "initialize", "session/resume" if scenario == "resume" else "session/load",
+            *([] if scenario == "invalid" else ["session/set_config_option"]),
         ], "never resend the pending prompt"
         listed = await client.request("list", "child_run_list", scope)
         row, = listed["result"]["runs"]
@@ -1095,7 +1098,7 @@ async def test_child_lifecycle_notice_identity(tmp_path, monkeypatch, scenario, 
         def seed():
             child = ConversationStore(root.session_dir / "agents", session_id="1", _storage_lease=root._storage_lease)
             child.start_agent_lifecycle(
-                handle=run_id, started_at="2026-11-08T00:00:00+00:00", depth=1,
+                model="gemini-4-neon-high" if ("agy" if scenario == "historical" else harness) == "agy" else "offline", handle=run_id, started_at="2026-11-08T00:00:00+00:00", depth=1,
                 agent_type="general", description="work", harness="agy" if scenario == "historical" else harness,
             )
             return child

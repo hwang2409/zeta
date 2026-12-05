@@ -27,6 +27,8 @@ _FEATURES = ("child_run_control_v1", "child_run_events", "child_run_history", "c
 
 
 class _GatedChild:
+    model = "offline"
+
     def __init__(self):
         self.started = asyncio.Event()
         self.release = asyncio.Event()
@@ -80,7 +82,7 @@ async def test_child_control_rejects_observer_and_invalid_inputs_before_persiste
         args = {"session_id": session_id, "agent_type": "general", "task": "test spawn"}
         for index, change in enumerate((
             {"agent_type": "unknown-preset"}, {"cwd": str(tmp_path / "missing")},
-            {"model": "override"}, {"tools": []}, {"background": False},
+            {"model": "gemini-4-neon-high"}, {"tools": []}, {"background": False},
         ), 10):
             reply = await controller.request(index, "child_run_spawn", {**args, **change})
             assert reply["error"]["code"] == -32602
@@ -320,7 +322,7 @@ async def test_external_profile_uses_normal_child_controls_and_terminal_card(tmp
             assert "result" in joined, joined
             scope = {"session_id": session_id}
             spawned = await client.request(4, "child_run_spawn", {
-                **scope, "agent_type": "agy-fixture", "task": "initial probe", "cwd": str(tmp_path),
+                **scope, "agent_type": "agy-fixture", "model": "gemini-4-neon-high", "task": "initial probe", "cwd": str(tmp_path),
             })
             assert "result" in spawned, spawned
             run_id = spawned["result"]["data"]["run_id"]
@@ -405,7 +407,7 @@ async def _external_session(tmp_path, scenario, task="offline probe"):
         loop.set_background_event_sink(publish)
         try:
             result = await client.request(4, "child_run_spawn", {
-                **scope, "agent_type": "external-fixture", "task": task, "cwd": str(tmp_path),
+                **scope, "agent_type": "external-fixture", "model": "gemini-4-neon-high", "task": task, "cwd": str(tmp_path),
             })
             assert "result" in result, result
             yield server, client, scope, result["result"]["data"]["run_id"], output
@@ -631,11 +633,20 @@ async def test_external_repeated_resume(tmp_path, monkeypatch):
     fake = FakeBackend([])
     async with _session(tmp_path, fake) as (server, client, sid):
         scope = {'session_id': sid}
-        spawned = await client.request(3, 'child_run_spawn', {
-            **scope, 'agent_type': 'agy-fixture', 'task': 'offline start', 'cwd': str(tmp_path),
-        })
-        run_id = spawned['result']['data']['run_id']
+        loop = server.controllers.attached().runtime.loop
+        args = {
+            "preset": "agy-fixture", "prompt": "offline start", "description": "offline start",
+            "cwd": str(tmp_path), "background": True, "model": "gemini-4-neon-high",
+        }
+        call = ToolCall("neon-start", "agent", args)
+        receipt = await runner.run_agent_tool(
+            loop, call, args, runner.ToolAbortSignal(), None, runner.validated_tool_result, str,
+        )
+        run_id = receipt.get("structuredContent", {}).get("child_instance_id")
+        assert run_id, "the normal agent tool must start the selected Neon child"
         folder = server.controllers.attached().runtime.loop.store.session_dir / 'agents' / run_id.split(':')[-1]
+        lifecycle = folder / "agent_lifecycle.json"
+        assert json.loads(lifecycle.read_bytes())["model"] == args["model"]
         log = folder / 'conversation.jsonl'
         async with asyncio.timeout(10):
             while not log.exists() or len(log.read_bytes().splitlines()) < 3:
@@ -644,7 +655,7 @@ async def test_external_repeated_resume(tmp_path, monkeypatch):
     assert not (folder / 'external-process.lock').exists()
     config('recover-load')
     journal = tmp_path / 'wire.jsonl'
-    for _ in range(3):
+    for attempt in range(3):
         journal.unlink(missing_ok=True)
         server = replay_server(tmp_path, 'unix', lambda *_: (fake, 'offline'))
         await server.start()
@@ -673,9 +684,28 @@ async def test_external_repeated_resume(tmp_path, monkeypatch):
                 records = sum(1 for _ in folder.rglob('external-process.lock'))
                 pager = nav.transcript_control.history_pager
                 units = len(app._viewed_transcript().units)
-                assert [x['method'] for x in frames] == ['initialize', 'session/load']
-                assert log.read_bytes() == source
-                assert records == 1 and fake.calls == []
+                assert [x['method'] for x in frames] == ['initialize', 'session/load', 'session/set_config_option']
+                assert frames[-1]['params']['value'] == args['model']
+                if attempt == 2:
+                    await client.request(4, 'session_history_and_subscribe', scope)
+                    result = await client.request(5, 'child_run_cancel', {**scope, 'run_id': run_id})
+                    assert 'result' in result
+                    ended = await client.event('child_ended', {'run_id': run_id})
+                    assert (ended['child']['status'], ended['child']['model']) == ('canceled', args['model'])
+                    assert run_id not in loop.store.agent_children()
+                    history = await client.request(6, 'session_history', scope)
+                    completion, = [row['notification'] for row in history['result']['messages']
+                                   if row.get('notification', {}).get('child_instance_id') == run_id
+                                   and row['notification'].get('kind') == 'agent_completion']
+                    assert completion['model'] == args['model']
+                    rendered = StringIO()
+                    Console(file=rendered, width=160).print(render_event(StreamEvent(
+                        StreamEventType.AGENT_NOTIFICATION, data=completion,
+                    )))
+                    assert rendered.getvalue().count(args['model']) == 1
+                if attempt < 2:
+                    assert log.read_bytes() == source
+                assert records == 1 and not fake.calls
                 assert 0 < units <= pager.max_segment_rows and len(pager.pages) == 1
             finally:
                 await close_owned_app(app)
@@ -683,3 +713,31 @@ async def test_external_repeated_resume(tmp_path, monkeypatch):
             await client.close()
             await server.close()
         assert not (folder / 'external-process.lock').exists()
+
+
+def test_absent_child_model_opens_and_replays_as_harness_default(tmp_path):
+    from zeta.core.child_runs import project_agent_status
+    from zeta.core.store import ConversationStore
+
+    handle = 'root:1'
+    with ConversationStore(tmp_path, session_id='root') as root:
+        root.append_agent_notification_if_absent({
+            'kind': 'agent_completion', 'child_instance_id': handle,
+            'child_session_path': str(tmp_path / '1'), 'description': 'Offline child',
+            'status': 'completed', 'text': 'Offline result',
+        })
+        path = root.session_dir / 'conversation.jsonl'
+        original = path.read_bytes()
+    lifecycle = {
+        'handle': handle, 'state': 'completed', 'started_at': '2026-12-01T00:00:00Z',
+        'finished_at': '2026-12-01T00:00:01Z', 'turns_used': 1, 'tool_calls': 0,
+        'depth': 1, 'current_step': 'finished', 'agent_type': 'general', 'description': 'Offline child',
+    }
+    with ConversationStore(tmp_path, session_id='root') as root:
+        notice, = root.agent_notifications(pending_only=False)
+        row = project_agent_status(lifecycle, handle, notifications=[notice])
+        assert 'model' in row and row['model'] is None, 'old absent model projects as harness default'
+        output = StringIO()
+        Console(file=output).print(render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=notice.data)))
+        assert 'default' in output.getvalue() and 'Offline result' in output.getvalue()
+    assert path.read_bytes() == original

@@ -22,6 +22,7 @@ from ..protocol.types import StreamEvent, StreamEventType
 from ..providers.recovery_probe import recovery_account
 from ..providers.recovery_schedule import RecoverySchedule
 from ..runtime.offload import await_joined_offload
+from .model_identity import resolve_recorded_child_model
 
 if TYPE_CHECKING:
     from ..runtime.loop import AgentLoop
@@ -152,10 +153,14 @@ class ChildRunTransitionOwner:
 
     def lifecycle_notice(self, data: Mapping[str, Any]) -> dict[str, Any]:
         """Snapshot execution identity before publishing a notice for this run."""
-        if not self.run_id or data.get("child_instance_id") != self.run_id or {"harness", "execution_kind"} & data.keys():
+        if not self.run_id or data.get("child_instance_id") != self.run_id or {"harness", "execution_kind", "model"} & data.keys():
             raise ValueError("invalid child lifecycle notice identity")
-        harness = self._store.child_harness()
-        return {**data, **({"harness": harness} if harness else {})}
+        identity = resolve_recorded_child_model(self._store.agent_lifecycle() or {})
+        return {
+            **data,
+            **({"harness": identity.harness} if identity.harness is not None else {}),
+            **({"model": identity.model} if data.get("kind") == "agent_completion" and identity.model is not None else {}),
+        }
 
     def lifecycle(self) -> dict[str, Any] | None:
         return self._store.agent_lifecycle()

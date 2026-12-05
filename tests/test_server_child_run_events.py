@@ -109,7 +109,7 @@ async def test_child_run_events_returns_real_join_over_both_transports(
             _storage_lease=server.controllers.attached().runtime.opened.store._storage_lease,
         )
         child.start_agent_lifecycle(
-            handle=f"{session_id}:1", started_at="2026-01-01T00:00:00+00:00",
+            model="offline", handle=f"{session_id}:1", started_at="2026-01-01T00:00:00+00:00",
             depth=1, agent_type="worker", description="child",
         )
         child.close()
@@ -175,7 +175,7 @@ async def test_late_unknown_child_join_activates_no_stream(
             _storage_lease=server.controllers.attached().runtime.opened.store._storage_lease,
         )
         child.start_agent_lifecycle(
-            handle=run_id,
+            model="offline", handle=run_id,
             started_at="2026-01-01T00:00:00+00:00",
             depth=1,
             agent_type="worker",

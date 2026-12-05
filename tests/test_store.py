@@ -1213,7 +1213,7 @@ def test_append_rejects_non_boolean_display_only(tmp_path: Path, value: object) 
 
 def _start_agent_lifecycle(store: ConversationStore) -> None:
     store.start_agent_lifecycle(
-        handle="parent:1",
+        model="offline", handle="parent:1",
         started_at="2026-09-30T00:00:00+00:00",
         depth=1,
         agent_type="agent",
@@ -2462,7 +2462,7 @@ async def test_durable_publish_preserves_newer_owner_state(
             store.mark_agent_parent("owner-parent", agent_type="worker")
         else:
             store.start_agent_lifecycle(
-                handle="root:1",
+                model="offline", handle="root:1",
                 started_at="2026-01-01T00:00:00+00:00",
                 depth=1,
                 agent_type="worker",
@@ -2521,7 +2521,7 @@ async def test_off_loop_refresh_preserves_newer_owner_state(
             store.mark_agent_parent("owner-parent", agent_type="worker")
         else:
             store.start_agent_lifecycle(
-                handle="root:1",
+                model="offline", handle="root:1",
                 started_at="2026-01-01T00:00:00+00:00",
                 depth=1,
                 agent_type="worker",

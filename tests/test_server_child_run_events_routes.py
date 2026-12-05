@@ -589,7 +589,7 @@ def _seed_child(
     )
     parent.append_child_run_started(run_id, parent_run_id, "general", prompt, NOW)
     child.start_agent_lifecycle(
-        handle=run_id, started_at=NOW, depth=depth, agent_type="general", description=prompt,
+        model="offline", handle=run_id, started_at=NOW, depth=depth, agent_type="general", description=prompt,
     )
     return child
 

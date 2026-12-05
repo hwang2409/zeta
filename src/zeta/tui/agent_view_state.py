@@ -52,6 +52,7 @@ class InactiveViewState:
 class PreparedNavigation:
     entries: tuple[AgentEntry, ...]
     terminal_error_message: str | None = None
+    model: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -45,7 +45,7 @@ async def test_corrupt_child_stays_unavailable_until_tui_repair_then_reopens(
         root.session_dir / "agents", session_id="1", cwd=tmp_path
     )
     child.start_agent_lifecycle(
-        handle=f"{root.session_id}:1", started_at="2026-01-01T00:00:00+00:00",
+        model="gemini-4-neon-high", handle=f"{root.session_id}:1", started_at="2026-01-01T00:00:00+00:00",
         depth=1, agent_type="worker", description="worker", harness="agy",
     )
     child.append_message(

@@ -442,7 +442,7 @@ def _new_finished_child(
     child = ConversationStore(store.session_dir / "agents", session_id=str(index))
     handle = f"{store.session_id}:{index}"
     child.start_agent_lifecycle(
-        handle=handle,
+        model="offline", handle=handle,
         started_at="2026-09-04T10:00:00+00:00",
         depth=1,
         agent_type="general",
@@ -467,7 +467,7 @@ def _new_live_child(
     child = ConversationStore(store.session_dir / "agents", session_id=str(index))
     handle = f"{store.session_id}:{index}"
     child.start_agent_lifecycle(
-        handle=handle,
+        model="offline", handle=handle,
         started_at=f"2026-09-04T10:00:{index:02d}+00:00",
         depth=1,
         agent_type="general",
@@ -714,7 +714,7 @@ async def test_terminal_durable_record_wins_over_stale_live_progress_in_status_a
 def test_terminal_lifecycle_write_is_immutable_after_resume(tmp_path: Path) -> None:
     child = ConversationStore(tmp_path, session_id="child")
     child.start_agent_lifecycle(
-        handle="parent:1",
+        model="offline", handle="parent:1",
         started_at="2026-09-04T10:00:00+00:00",
         depth=1,
         agent_type="general",

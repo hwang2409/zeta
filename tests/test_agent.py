@@ -938,7 +938,7 @@ async def test_finalization_cancel_completes_commit_adopt_publish_once(
         child_instance_id="grandchild-1",
     )
     child_store.start_agent_lifecycle(
-        handle="child-1",
+        model="offline", handle="child-1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -1078,7 +1078,7 @@ async def _assert_failed_child_waits_for_owned_descendant(
         child_instance_id="grandchild-1",
     )
     child_store.start_agent_lifecycle(
-        handle="child-1",
+        model="offline", handle="child-1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -5717,7 +5717,7 @@ async def test_resume_recovers_killed_task_provenance_from_terminal_lifecycle(
     call = _background_agent_call("recover-receipt")
     child = ConversationStore(store.session_dir / "agents", session_id="1")
     child.start_agent_lifecycle(
-        handle="parent:1",
+        model="offline", handle="parent:1",
         started_at="2026-09-30T00:00:00Z",
         depth=1,
         agent_type="agent",
@@ -5759,7 +5759,7 @@ async def test_resume_drops_corrupt_lifecycle_killed_task_metadata(
     call = _background_agent_call("recover-corrupt-receipt")
     child = ConversationStore(store.session_dir / "agents", session_id="1")
     child.start_agent_lifecycle(
-        handle="parent:1",
+        model="offline", handle="parent:1",
         started_at="2026-09-30T00:00:00Z",
         depth=1,
         agent_type="agent",
@@ -5867,7 +5867,7 @@ async def test_child_marker_registration_defaults_match_transfer_paths(
         if path == "finalize":
             child.mark_agent_parent(call.id)
             child.start_agent_lifecycle(
-                handle="child",
+                model="offline", handle="child",
                 started_at="2026-01-01T00:00:00+00:00",
                 depth=1,
                 agent_type="worker",
@@ -8547,7 +8547,7 @@ def test_legacy_tree_budget_fields_are_tolerated(tmp_path: Path) -> None:
     """Old lifecycle markers remain readable after the budget API is removed."""
     store = ConversationStore(tmp_path)
     store.start_agent_lifecycle(
-        handle="parent:child",
+        model="offline", handle="parent:child",
         started_at="2026-09-08T00:00:00+00:00",
         depth=1,
         agent_type="general",
@@ -9601,7 +9601,7 @@ async def test_newer_cancel_wins_over_persisted_setup_failure_receipt(
     call = _agent_call("cancel-after-setup-failure")
     child = ConversationStore(tmp_path / "child", session_id="1")
     child.start_agent_lifecycle(
-        handle="parent:1",
+        model="offline", handle="parent:1",
         started_at="2026-09-30T00:00:00Z",
         depth=1,
         agent_type="agent",
@@ -10135,20 +10135,13 @@ def test_resolve_child_backend_guards_bad_models(tmp_path: Path) -> None:
         parent_backend, ConversationStore(tmp_path), skill_catalog=SkillCatalog.empty()
     )
 
-    # No model at all keeps the parent's backend.
-    assert resolve_child_backend(loop, None) == (parent_backend, None)
+    # The admitted inherited model keeps the parent's backend.
+    assert resolve_child_backend(loop, parent_backend.model) == (parent_backend, None)
 
     backend, error = resolve_child_backend(loop, "not-a-model")
     assert backend is None
     assert error is not None and "unknown model" in error
 
-    backend, error = resolve_child_backend(loop, "")
-    assert backend is None
-    assert error is not None and "nonempty string" in error
-
-    backend, error = resolve_child_backend(loop, 7)
-    assert backend is None
-    assert error is not None and "nonempty string" in error
 
 
 @pytest.mark.asyncio
@@ -12889,7 +12882,7 @@ async def test_restart_keeps_run_lifecycle_open_for_an_in_flight_prompt(
 
     child_store = ConversationStore(tmp_path, session_id="run")
     child_store.start_agent_lifecycle(
-        handle="parent:run",
+        model="offline", handle="parent:run",
         started_at="2026-09-08T00:00:00+00:00",
         depth=1,
         agent_type="run",
@@ -17588,7 +17581,7 @@ def _reminder_loop(
 ) -> tuple[ConversationStore, ToolRegistry, _ExplicitFinishLoop]:
     store, registry, loop = _explicit_finish_registry(tmp_path)
     store.start_agent_lifecycle(
-        handle="root:1",
+        model="offline", handle="root:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -17632,7 +17625,7 @@ async def _idle_notice_fixture(
         explicit_finish=True,
     )
     child.start_agent_lifecycle(
-        handle="root:1",
+        model="offline", handle="root:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -17761,7 +17754,7 @@ async def test_idle_with_open_work_does_not_notify_parent(
                 explicit_finish=True,
             )
             owned_child_store.start_agent_lifecycle(
-                handle="root:1:1",
+                model="offline", handle="root:1:1",
                 started_at="2026-01-01T00:00:00+00:00",
                 depth=2,
                 agent_type="worker",
@@ -18711,7 +18704,7 @@ async def test_explicit_finish_child_ending_with_text_gets_one_immediate_reminde
     calls = 0
     store = ConversationStore(tmp_path)
     store.start_agent_lifecycle(
-        handle="root:1",
+        model="offline", handle="root:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -18781,7 +18774,7 @@ async def test_idle_child_is_running_during_wake_turn(
         explicit_finish=True,
     )
     child_store.start_agent_lifecycle(
-        handle="parent:1",
+        model="offline", handle="parent:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="run",
@@ -18918,7 +18911,7 @@ async def test_account_lock_exhaustion_keeps_child_alive_for_follow_up(
 
     store = ConversationStore(tmp_path)
     store.start_agent_lifecycle(
-        handle="root:1",
+        model="offline", handle="root:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -19055,7 +19048,7 @@ async def test_idle_child_wakes_for_task_and_child_completion_only(
 ) -> None:
     store = ConversationStore(tmp_path)
     store.start_agent_lifecycle(
-        handle="root:1",
+        model="offline", handle="root:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -19165,7 +19158,7 @@ async def test_idle_task_safety_window_starts_with_each_running_task_period(
 ) -> None:
     store = ConversationStore(tmp_path)
     store.start_agent_lifecycle(
-        handle="root:1",
+        model="offline", handle="root:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -19293,7 +19286,7 @@ async def test_task_completion_turn_rearms_full_safety_window(
 ) -> None:
     store = ConversationStore(tmp_path)
     store.start_agent_lifecycle(
-        handle="root:1",
+        model="offline", handle="root:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -19441,7 +19434,7 @@ async def _idle_nudge_run(
 ):
     store = ConversationStore(tmp_path)
     store.start_agent_lifecycle(
-        handle="root:1",
+        model="offline", handle="root:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -20009,7 +20002,7 @@ def _seed_recoverable_child(
     parent.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
     child.mark_agent_parent(call.id, agent_type="worker")
     child.start_agent_lifecycle(
-        handle=f"{parent_handle}:{number}",
+        model="offline", handle=f"{parent_handle}:{number}",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -20287,7 +20280,7 @@ async def test_idle_child_restart_recovers_as_canceled(tmp_path: Path) -> None:
     )
     child.mark_agent_parent(call.id, agent_type="worker")
     child.start_agent_lifecycle(
-        handle="root:1",
+        model="offline", handle="root:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -22807,7 +22800,7 @@ async def test_finish_recovery_after_durable_acceptance_publishes_report_once(
         explicit_finish=True,
     )
     child.start_agent_lifecycle(
-        handle="root:1",
+        model="offline", handle="root:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -23570,7 +23563,7 @@ async def test_done_registered_watcher_cannot_send_or_cancel(
         child_instance_id="root:1",
     )
     child.start_agent_lifecycle(
-        handle="root:1",
+        model="offline", handle="root:1",
         started_at="2026-11-08T00:00:00+00:00",
         depth=1,
         agent_type="general",
@@ -23690,7 +23683,7 @@ async def test_agent_cancel_preserves_already_finished_for_direct_terminal_child
     child = ConversationStore(root.session_dir / "agents", session_id="1")
     call = ToolCall("terminal-direct", "agent", {"prompt": "work"})
     child.start_agent_lifecycle(
-        handle="root:1",
+        model="offline", handle="root:1",
         started_at="2026-11-08T00:00:00+00:00",
         depth=1,
         agent_type="general",

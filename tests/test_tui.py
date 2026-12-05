@@ -5857,7 +5857,7 @@ async def test_held_input_notice_renders_on_root_transcript(tmp_path: Path) -> N
     app = _test_tui_app(ConversationStore(tmp_path / "root"), output)
     child_store = ConversationStore(tmp_path / "child")
     child_store.start_agent_lifecycle(
-        handle="root:1",
+        model="offline", handle="root:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -5914,7 +5914,7 @@ async def test_held_input_notice_renders_on_root_transcript(tmp_path: Path) -> N
 def test_agent_card_reads_process_local_progress(tmp_path: Path) -> None:
     child = ConversationStore(tmp_path, session_id="child")
     child.start_agent_lifecycle(
-        handle="parent:child",
+        model="offline", handle="parent:child",
         started_at="2026-10-12T00:00:00+00:00",
         depth=1,
         agent_type="general",
@@ -9666,7 +9666,7 @@ async def test_exit_during_committed_recovery_persists_child_completion_once(
         )
         child.mark_agent_parent(call.id, agent_type="worker")
         child.start_agent_lifecycle(
-            handle=f"{root.session_id}:{number}",
+            model="offline", handle=f"{root.session_id}:{number}",
             started_at="2026-01-01T00:00:00+00:00",
             depth=1,
             agent_type="worker",

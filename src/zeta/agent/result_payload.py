@@ -9,6 +9,7 @@ from ..core.agent_state import _lifecycle_elapsed
 from ..protocol.terminal_error import TerminalError
 from ..protocol.types import ToolResult
 from ..tools.agent import MAX_AGENT_RESULT_BYTES, agent_result
+from .model_identity import resolve_recorded_child_model
 from .receipt import TerminalState, agent_stats, terminal_state
 from .tool_results import validated_tool_result
 
@@ -100,16 +101,15 @@ class ChildResultPayloadMixin:
                 status=status,
             )
         )
+        lifecycle = child_store.agent_lifecycle() if child_store is not None else None
         resolved_stats = agent_stats(
             stats
             if stats is not None
-            else child_store.agent_lifecycle()
-            if child_store is not None
-            else {},
+            else lifecycle or {},
             status=result_status,
             turns_used=turns,
         )
-        return agent_result(
+        result = agent_result(
             content,
             tool_call_id=tool_call_id,
             error=result_status == "failed",
@@ -136,3 +136,6 @@ class ChildResultPayloadMixin:
                 )
             ),
         )
+        if lifecycle is not None:
+            result["structuredContent"]["model"] = resolve_recorded_child_model(lifecycle).model
+        return result

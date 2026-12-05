@@ -27,6 +27,7 @@ from ..tools._shared.tool_process_record import OrphanedToolProcessError
 from .background_lifecycle import _recoverable_marker, finish_background_child
 from .child_context import resolve_child_backend
 from .child_run_owner import ChildControlError
+from .model_identity import resolve_recorded_child_model
 from .presets import AgentPreset
 from .recovery_lease import acquire_recovery_subtree
 from .resume_descriptor import restore_preset
@@ -107,7 +108,7 @@ async def _resume_child(
         if store.agent_lifecycle() is None:
             await store._to_thread_store(lambda: store.start_agent_lifecycle(
                 handle=run_id, started_at=_now(), depth=saved["depth"], agent_type=preset.name,
-                description=description, cwd=saved["cwd"], selected_accounts=pins or None,
+                description=description, cwd=saved["cwd"], selected_accounts=pins or None, model=saved["model"],
             ))
 
     task = asyncio.current_task()
@@ -222,18 +223,15 @@ async def _resume_external_child(
     description = saved["description"]
     call = ToolCall.from_dict(marker["tool_call"])
     tree = parent._background_owner
-    turns = max(marker["turns_used"], (store.agent_lifecycle() or {}).get("turns_used", 0))
-
+    lifecycle = store.agent_lifecycle()
+    turns = max(marker["turns_used"], (lifecycle or {}).get("turns_used", 0))
     control = turn_control_for(saved["effective_max_turns"], str(store.session_dir))
     if control is not None:
         control.restore_used(turns)
 
     async def initialize() -> None:
-        if store.agent_lifecycle() is None:
-            await store._to_thread_store(lambda: store.start_agent_lifecycle(
-                handle=run_id, started_at=_now(), depth=saved["depth"], agent_type=marker["agent_type"],
-                description=description, cwd=saved["cwd"], harness=saved["harness"],
-            ))
+        # Recovery cannot manufacture launch identity.
+        pass
 
     def build_result(text: str, error: bool, status: str) -> dict[str, object]:
         return {"content": [{"type": "text", "text": text}], "isError": error}
@@ -268,7 +266,15 @@ async def _resume_external_child(
     activation = asyncio.Event()
     installed = False
     try:
-        await store._to_thread_store(lambda: store.restore_child_harness(marker))
+        try:
+            if lifecycle is None or lifecycle.get("handle") != run_id:
+                raise ValueError("missing child lifecycle identity")
+            identity = resolve_recorded_child_model(lifecycle)
+            if identity.harness != saved["harness"]:
+                raise ValueError("child harness mismatch")
+        except ValueError:
+            await fail("external_session_nonrecoverable")
+            return
         await flow.initialize()
         tree.conversation_channel.register_delivery_flow(run_id, flow)
         state = await owner.persist_suspension("owner_lost")
@@ -298,7 +304,7 @@ async def _resume_external_child(
             await fail("external_session_nonrecoverable")
             return
         try:
-            external = await _ExternalChild.select(parent, saved["harness"], background=True)
+            external = await _ExternalChild.select(parent, saved["harness"], background=True, selected_model=identity.model)
             ready = asyncio.get_running_loop().create_future()
             external = replace(external, session_id=saved["session_id"], prompt_seq=saved["prompt_seq"], ready=ready)
             preset = AgentPreset(marker["agent_type"], frozenset(), "", "", harness=saved["harness"])
@@ -307,7 +313,7 @@ async def _resume_external_child(
             store.bind_owner_thread()
             child, policy = await _build_child_loop(
                 parent, child_backend=None, child_store=store, child_instance_id=run_id,
-                child_depth=saved["depth"], preset=preset, model=None, cwd_override=Path(saved["cwd"]),
+                child_depth=saved["depth"], preset=preset, model=identity.model, cwd_override=Path(saved["cwd"]),
                 follow_up_loop=True, description=description, child_account_context=None, run_owner=owner,
                 child_turn_control=control, recovered_explicit_finish=False,
             )

@@ -68,6 +68,8 @@ def consume_fake_backend_actor_violations() -> list[tuple[str, str]]:
 
 
 class FakeBackend(CompletionBackend):
+    model = "offline"
+
     def __init__(
         self,
         turns: Sequence[ScriptedTurn],
@@ -168,6 +170,8 @@ def _public_input_prompt(messages: Sequence[Message], prompts: Collection[str]) 
 
 
 class PerActorFakeBackend:
+    model = "offline"
+
     def __init__(
         self,
         parent_turns: list[ScriptedTurn],

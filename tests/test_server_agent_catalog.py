@@ -141,7 +141,7 @@ async def test_catalog_reads_local_live_progress(formatted_home: Path) -> None:
             with ConversationStore(formatted_home / "sessions" / "root" / "agents", session_id="1") as child:
                 try:
                     child.start_agent_lifecycle(
-                        handle="root:1", started_at="2026-11-19T00:00:00+00:00",
+                        model="offline", handle="root:1", started_at="2026-11-19T00:00:00+00:00",
                         depth=1, agent_type="worker", description="test child",
                     )
                     durable = child.agent_lifecycle_path.read_bytes()
