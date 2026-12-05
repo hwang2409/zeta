@@ -1777,8 +1777,12 @@ def test_task_safety_kill_renders_cause() -> None:
 
 
 @pytest.mark.parametrize("kind", NOTIFICATION_KINDS)
-def test_every_durable_notification_kind_renders_without_payload_dump(kind: str) -> None:
-    _assert_readable_notification(_notification_payloads()[kind])
+def test_durable_notification_kinds_render_only_when_expected(kind: str) -> None:
+    payload = _notification_payloads()[kind]
+    if kind in {"child_recovered", "child_suspended", "child_question_withdrawn"}:
+        assert render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=payload)) is None
+    else:
+        _assert_readable_notification(payload)
 
 
 _COMPLETION = _notification_payloads()["agent_completion"]
@@ -1794,7 +1798,7 @@ _QUESTION = {**_notification_payloads()["child_question"], "agent_description": 
     [
         pytest.param({**_COMPLETION, "stats": _COMPLETION_STATS}, "50 turns", id="normal"),
         pytest.param({
-            **_COMPLETION, "stats": _COMPLETION_STATS, "display_only": True,
+            **_COMPLETION, "stats": _COMPLETION_STATS,
             "report_status": "done", "summary": "checks passed", "verdict": "pass",
             "head_sha": "a" * 40, "killed_task_ids": ["task-1"], "killed_task_count": 1,
         }, "summary: checks passed", id="explicit-finish"),
