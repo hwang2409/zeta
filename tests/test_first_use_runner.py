@@ -594,6 +594,41 @@ except OSError as exc:
 
 
 @pytest.mark.asyncio
+async def test_pre_spawn_signal_prevents_product_launch(peer, monkeypatch, tmp_path):
+    launch = runner._Runtime.launch
+    pipe = os.pipe
+    fired = False
+
+    async def launch_with_signal(self, *args):
+        def pipe_with_signal():
+            nonlocal fired
+            if not fired:
+                fired = True
+                signal.raise_signal(signal.SIGHUP)
+            return pipe()
+
+        # test-contract: seam inject a real signal at direct-launch pipe setup
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "pipe", pipe_with_signal)
+            await launch(self, *args)
+
+    monkeypatch.setattr(runner._Runtime, "launch", launch_with_signal)
+
+    async def journey(ctx, obs):
+        pytest.fail("interrupted launch must not reach the journey")
+
+    result, final, _ = await exercise(tmp_path, scenario(journey))
+    assert fired
+    assert final["owned_after"] == [], final
+    assert final["owned_before"] == []
+    assert result.verdict == "FAIL"
+    assert result.terminal_reason == "preflight_interrupted"
+    assert final["claim"] == "not_created"
+    assert not (tmp_path / "proof/claim.json").exists()
+    assert final["cleanup"] == {"passed": True, "errors": []}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stage", (runner.Stage.STARTUP, runner.Stage.SHUTDOWN))
 async def test_interruption_at_owned_process_transitions(peer, monkeypatch, tmp_path, stage):
     enter = runner._Evidence.enter  # test-contract: seam interrupt real stage entry, not a synthetic verdict
@@ -610,7 +645,8 @@ async def test_interruption_at_owned_process_transitions(peer, monkeypatch, tmp_
 
     result, final, _ = await exercise(tmp_path, scenario(journey))
     assert result.verdict == "FAIL"
-    assert result.terminal_reason == f"{stage}_interrupted"
+    reason = "preflight_interrupted" if stage is runner.Stage.STARTUP else "shutdown_interrupted"
+    assert result.terminal_reason == reason
     assert final["cleanup"]["passed"], final
     assert all(item["returncode"] is not None for item in final["owned_after"])
 

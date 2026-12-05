@@ -14,6 +14,7 @@ import json
 import os
 import pty
 import re
+import select
 import shutil
 import signal
 import socket
@@ -557,7 +558,7 @@ class _Runtime:
         return subprocess.check_output([*self.tmux, *args], cwd=self.cwd, env=self.env,
                                        timeout=2, stderr=subprocess.DEVNULL).decode()
 
-    async def launch(self, surface: Surface, sandbox: list[str], claim: Callable[[_Owned, bytes], None]) -> None:
+    async def launch(self, surface: Surface, commit: Callable[[list[str], int | None], None]) -> None:
         if self.product is not None:
             raise RunnerError("one product launch only")
         args = ["--provider", "ollama", "--model", MODEL, "--yolo", "--tools", "agent,agent_cancel,read"]
@@ -584,7 +585,6 @@ class _Runtime:
             self.tmux_command("split-window", "-d", "-E", "-t", "proof:0.0")
             self.tmux_command("kill-pane", "-t", "proof:0.0")
             self.master, slave = pty.openpty()
-        read_fd, write_fd = os.pipe()
         try:
             if slave is not None:
                 tty.setraw(slave)
@@ -592,31 +592,8 @@ class _Runtime:
                 # tmux only renders direct product PTY output. It never spawns or owns zeta.
                 self.spawn("renderer", [*self.tmux, "display-message", "-I", "-t", "proof"],
                            stdin=self.master, stdout=subprocess.DEVNULL)
-            self.product = self.spawn("product", [*sandbox, sys.executable, "-c", _BOOT, str(write_fd), *args],
-                                      stdin=slave if slave is not None else subprocess.DEVNULL,
-                                      stdout=slave if slave is not None else subprocess.DEVNULL,
-                                      pass_fds=(write_fd,))
-            os.close(write_fd)
-            write_fd = -1
-            os.set_blocking(read_fd, False)
-            async with asyncio.timeout(STARTUP_TIMEOUT):
-                while True:
-                    try:
-                        value = os.read(read_fd, 4096)
-                    except BlockingIOError:
-                        await self.retry()
-                        continue
-                    if not value or not value.endswith(b"\n"):
-                        raise RunnerError("product exec/import handshake did not complete")
-                    if self.product.exited():
-                        raise RunnerError("product exited before claim")
-                    self.product.verify()
-                    claim(self.product, value)
-                    return
+            commit(args, slave)
         finally:
-            os.close(read_fd)
-            if write_fd != -1:
-                os.close(write_fd)
             if slave is not None:
                 os.close(slave)
 
@@ -1075,11 +1052,8 @@ class _Attempt:
                 task.cancel(signal.Signals(self.interrupted[1]).name)
 
         def receive(signum, _frame) -> None:
-            if self.interrupted is None:
-                evidence = getattr(self, "evidence", None)
-                self.interrupted = (evidence.stage if evidence else Stage.PREFLIGHT, signum)
-                if not self.deferred:
-                    loop.call_soon_threadsafe(cancel)
+            if self.record_interrupt(signum) and not self.deferred:
+                loop.call_soon_threadsafe(cancel)
 
         def collect_pending(mask: set[signal.Signals]) -> bool:
             # A signal the caller kept blocked was never transferred to this attempt.
@@ -1138,13 +1112,58 @@ class _Attempt:
         finally:
             await _cleanup_and_recheck(self)
 
-    def claim(self, product: _Owned, imported: bytes) -> None:
-        # A verified live launch is consumed even if the exclusive claim write fails.
-        self.claimed = True
-        _write(self.evidence.path / "claim.json", _json(product.describe()))
-        _sync_dir(self.evidence.path)
-        self.imported = _import_path(self.evidence.root, imported.decode().rstrip("\n"))
-        self.evidence.row("passed", imported=self.imported, owned=self.identities())
+    def record_interrupt(self, signum: int) -> bool:
+        if self.interrupted is not None:
+            return False
+        evidence = getattr(self, "evidence", None)
+        stage = evidence.stage if evidence else Stage.PREFLIGHT
+        if stage is Stage.STARTUP and self.runtime.product is None:
+            stage = Stage.PREFLIGHT
+        self.interrupted = stage, signum
+        return True
+
+    def commit_launch(self, args: list[str], slave: int | None) -> None:
+        runtime, evidence = self.runtime, self.evidence
+        read_fd, write_fd = os.pipe()
+        try:
+            stdio = slave if slave is not None else subprocess.DEVNULL
+            ready = select.poll()
+            ready.register(read_fd, select.POLLIN)
+            evidence.enter(Stage.STARTUP)
+            self.deferred = True
+            mask = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+            try:
+                # The exec'd bootstrap must not inherit the temporary commit mask.
+                boot = f"import signal; signal.pthread_sigmask(signal.SIG_SETMASK, {sorted(map(int, mask))}); " + _BOOT
+                argv = [*self.sandbox, sys.executable, "-c", boot, str(write_fd), *args]
+                pending = signal.sigpending().intersection(SIGNALS).difference(mask)
+                if pending:
+                    self.record_interrupt(min(pending))
+                # This is the launch commit point. Do not yield with the runner thread masked.
+                self.check_interrupt()
+                product = runtime.product = runtime.spawn("product", argv, stdin=stdio, stdout=stdio,
+                                                          pass_fds=(write_fd,))
+                os.close(write_fd)
+                write_fd = -1
+                if not ready.poll(int(1000 * STARTUP_TIMEOUT)):
+                    raise RunnerError("product exec/import handshake timed out")
+                value = os.read(read_fd, 4096)
+                if not value or not value.endswith(b"\n"):
+                    raise RunnerError("product exec/import handshake did not complete")
+                if product.exited():
+                    raise RunnerError("product exited before claim")
+                product.verify()
+                self.claimed = True
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            _write(evidence.path / "claim.json", _json(product.describe()))
+            _sync_dir(evidence.path)
+            self.imported = _import_path(evidence.root, value.decode().rstrip("\n"))
+            evidence.row("passed", imported=self.imported, owned=self.identities())
+        finally:
+            os.close(read_fd)
+            if write_fd != -1:
+                os.close(write_fd)
 
     def identities(self) -> list[dict[str, Any]]:
         return self.runtime.identities() if self.runtime else []
@@ -1232,11 +1251,7 @@ async def _launch_and_journey(attempt: _Attempt) -> None:
         scenario.prepare(context)
     context._preparing = False
     evidence.row("passed", provider="literal loopback listener bound")
-    evidence.enter(Stage.STARTUP)
-    attempt.check_interrupt()
-    # Resolve whether exec really happened before settling an interrupt.
-    attempt.deferred = True
-    await runtime.launch(surface, attempt.sandbox, attempt.claim)
+    await runtime.launch(surface, attempt.commit_launch)
     attempt.deferred = False
     attempt.check_interrupt()
     observer = TuiObserver(runtime) if surface is Surface.TUI else await _connect(runtime, surface)
