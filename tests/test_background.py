@@ -3422,7 +3422,9 @@ async def test_close_terminates_many_tasks_in_one_grace_period(
     tasks = BackgroundTaskRegistry(term_grace=0.25)
     task_ids = [
         await tasks.start(
-            _python("import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"),
+            _direct_python_worker(
+                "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"
+            ),
             tmp_path,
         )
         for _ in range(20)
@@ -3433,6 +3435,50 @@ async def test_close_terminates_many_tasks_in_one_grace_period(
     # test-contract: complexity shutdown cost is one batch, not one grace per task
     assert termination_batches == [len(task_ids)]
     assert all(not _group_exists(tasks.records[index].pid) for index in range(len(task_ids)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_caller", [False, True], ids=["normal-close", "caller-cancel"])
+async def test_close_terminates_owned_groups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_caller: bool
+) -> None:
+    tasks = BackgroundTaskRegistry(term_grace=0.25)
+    command = _direct_python_worker("import time; time.sleep(30)")
+    term_groups: set[int] = set()
+    real_killpg = os.killpg
+
+    def signal_group(pgid: int, signum: int) -> None:
+        real_killpg(pgid, signum)
+        if pgid in owned and signum == signal.SIGTERM:
+            if cancel_caller and not term_groups:
+                closing.cancel()
+            term_groups.add(pgid)
+
+    try:
+        for _ in range(2):
+            await tasks.start(command, tmp_path)
+        owned = {record.pid for record in tasks.records}
+        # test-contract: seam cancel the caller at the first real owned TERM.
+        monkeypatch.setattr(os, "killpg", signal_group)
+        closing = asyncio.create_task(tasks.close())
+        if cancel_caller:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(closing, 10)
+        else:
+            assert await asyncio.wait_for(closing, 10) == tuple(
+                record.task_id for record in tasks.records
+            )
+
+        assert term_groups == owned
+        assert all(
+            not record.running and record.exit_code == -signal.SIGTERM
+            for record in tasks.records
+        )
+        assert all(not _group_exists(pgid) for pgid in owned)
+    finally:
+        for record in tasks.records:
+            kill_group_if_present(record.pid)
+        await tasks.close()
 
 
 @pytest.mark.asyncio
