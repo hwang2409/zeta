@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import os
 import signal
 import subprocess
+import sys
 import threading
 from collections.abc import Callable, Sequence
+from concurrent.futures import Future
+from pathlib import Path
 from typing import Protocol
 
 from ..core.process_env import subprocess_env
@@ -26,19 +30,18 @@ class StdoutSink(Protocol):
 
 
 class OwnedProcess:
-    """A child in its own process group, reaped on exit.
+    """Own the only reap and serialize stop requests for one voice leader."""
 
-    Popen, pipe reads, signals, and waits run on worker threads. The loop only
-    receives bounded results.
-    """
-
-    def __init__(self, popen: subprocess.Popen[bytes], stdout_limit: int, stderr_limit: int) -> None:
+    def __init__(self, popen: subprocess.Popen[bytes], capture: bool) -> None:
         self._popen = popen
+        self._capture = capture
         self.stdout = bytearray()
         self.stderr = bytearray()
         self._readers: list[threading.Thread] = []
-        self._stdout_limit = stdout_limit
-        self._stderr_limit = stderr_limit
+        self._stop_lock = threading.Lock()
+        self._ownership = threading.Lock()
+        self._exited = threading.Event()
+        self._result: Future[int] = Future()
 
     @property
     def pid(self) -> int:
@@ -52,13 +55,18 @@ class OwnedProcess:
         stdout_sink: StdoutSink | None = None,
         stdout_limit: int = 64 * 1024,
         stderr_limit: int = 64 * 1024,
+        capture: bool = False,
     ) -> OwnedProcess:
-        spawn = functools.partial(cls._spawn_blocking, list(argv), stdout_sink, stdout_limit, stderr_limit)
-        return await run_stoppable(lambda _stop: spawn(), cleanup=lambda process: process.kill_blocking())
+        launch = list(argv)
+        if capture:
+            supervisor = Path(__file__).with_name("_capture_supervisor.py")
+            launch = [sys.executable, "-I", str(supervisor), str(TERMINATE_SECONDS), *launch]
+        spawn = functools.partial(cls._spawn_blocking, launch, stdout_sink, stdout_limit, stderr_limit, capture)
+        return await run_stoppable(lambda _stop: spawn(), cleanup=lambda process: process._kill_blocking())
 
     @classmethod
     def _spawn_blocking(
-        cls, argv: list[str], sink: StdoutSink | None, stdout_limit: int, stderr_limit: int
+        cls, argv: list[str], sink: StdoutSink | None, stdout_limit: int, stderr_limit: int, capture: bool
     ) -> OwnedProcess:
         popen = subprocess.Popen(
             argv,
@@ -68,72 +76,90 @@ class OwnedProcess:
             env=subprocess_env(),
             start_new_session=True,
         )
-        process = cls(popen, stdout_limit, stderr_limit)
+        process = cls(popen, capture)
         assert popen.stdout is not None and popen.stderr is not None
         stdout = sink or _BoundedBuffer(process.stdout, stdout_limit)
         for stream, target in ((popen.stdout, stdout), (popen.stderr, _BoundedBuffer(process.stderr, stderr_limit))):
             reader = threading.Thread(target=_pump, args=(stream, target), name="zeta-voice-pipe", daemon=True)
             reader.start()
             process._readers.append(reader)
+        threading.Thread(target=process._observe_and_reap, name="zeta-voice-reap", daemon=True).start()
         return process
 
-    async def wait(self) -> int:
-        """Wait for exit and drained pipes; cancellation leaves the child to ``kill``."""
-        return await asyncio.to_thread(self._wait_blocking)
-
-    def _wait_blocking(self) -> int:
-        code = self._popen.wait()
+    def _observe_and_reap(self) -> None:
+        try:
+            os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT)
+            with self._ownership:
+                _, status = os.waitpid(self.pid, 0)
+                code = os.waitstatus_to_exitcode(status)
+                self._popen.returncode = code
+                self._exited.set()
+                self._close_stdin()
+        except OSError as exc:
+            with self._ownership:
+                self._exited.set()  # no further signals if ownership cannot be proved
+                self._close_stdin()
+            self._result.set_exception(exc)
+            return
         for reader in self._readers:
             reader.join()
-        return code
+        self._result.set_result(code)
+
+    async def wait(self) -> int:
+        """Wait for exit and drained pipes without giving away ownership on cancellation."""
+        return await asyncio.shield(asyncio.wrap_future(self._result))
 
     async def request_stop(self, command: bytes, grace: float) -> int:
-        """Ask the child to finish cleanly, then terminate and kill on deadlines."""
+        """Ask the child to finish cleanly, then stop it on deadline."""
         return await run_must_complete_thread_call(functools.partial(self._stop_blocking, command, grace))
 
     def _stop_blocking(self, command: bytes, grace: float) -> int:
-        stdin = self._popen.stdin
-        if stdin is not None:
-            try:
-                stdin.write(command)
-                stdin.close()
-            except OSError:
-                pass
-        try:
-            self._popen.wait(timeout=grace)
-        except subprocess.TimeoutExpired:
-            self.kill_blocking()
-        return self._wait_blocking()
+        with self._stop_lock:
+            with self._ownership:
+                stdin = self._popen.stdin
+                if not self._exited.is_set() and stdin is not None:
+                    with contextlib.suppress(OSError):
+                        stdin.write(command)
+                        stdin.flush()
+            if not self._exited.wait(grace):
+                self._terminate()
+        return self._result.result()
 
     async def kill(self) -> None:
-        await run_must_complete_thread_call(self.kill_blocking)
+        await run_must_complete_thread_call(self._kill_blocking)
 
-    def kill_blocking(self) -> None:
-        """SIGTERM the group, escalate on timeout, and reap the exited child."""
+    def _kill_blocking(self) -> None:
+        with self._stop_lock:
+            self._terminate()
+        self._result.result()
+
+    def _terminate(self) -> None:
         try:
-            for sig, deadline in ((signal.SIGTERM, TERMINATE_SECONDS), (signal.SIGKILL, KILL_SECONDS)):
-                if self._popen.poll() is not None:
-                    break
-                try:
-                    os.killpg(self.pid, sig)
-                except (ProcessLookupError, PermissionError):
-                    # macOS can stop finding a signalable member before waitpid can reap it.
-                    pass
-                try:
-                    self._popen.wait(timeout=deadline)
-                except subprocess.TimeoutExpired:
-                    continue
-                break
+            if self._capture:
+                # Never kill the supervisor out from under its own child.
+                with self._ownership:
+                    self._close_stdin()
+                if self._exited.wait(TERMINATE_SECONDS + KILL_SECONDS):
+                    return
             else:
-                if self._popen.poll() is None:
-                    raise RuntimeError(f"voice child pid {self.pid} did not exit by the SIGKILL deadline")
-            self._wait_blocking()
+                for sig, deadline in ((signal.SIGTERM, TERMINATE_SECONDS), (signal.SIGKILL, KILL_SECONDS)):
+                    with self._ownership:
+                        if self._exited.is_set():
+                            return
+                        # macOS can stop finding a signalable member before it is reaped.
+                        with contextlib.suppress(ProcessLookupError, PermissionError):
+                            os.killpg(self.pid, sig)
+                    if self._exited.wait(deadline):
+                        return
+            raise RuntimeError(f"voice child pid {self.pid} did not exit by the SIGKILL deadline")
         finally:
-            if self._popen.stdin is not None:
-                try:
-                    self._popen.stdin.close()
-                except OSError:
-                    pass
+            with self._ownership:
+                self._close_stdin()
+
+    def _close_stdin(self) -> None:
+        if self._popen.stdin is not None:
+            with contextlib.suppress(OSError):
+                self._popen.stdin.close()
 
 
 async def run_stoppable[T](
