@@ -31,7 +31,7 @@ from zeta.providers.factory import build_backend
 from zeta.providers.google import GoogleCredentialDriver
 from zeta.providers.google_unavailable import GoogleIntegrationUnavailable
 from zeta.providers.google_wire import GoogleWire
-from zeta.storage_format import advance
+from zeta.storage_format import FEATURE_EPOCHS, StorageFeature, advance
 from zeta.subscription_proxy import request, routing, runtime
 
 _ROUTE = f"google:{_ACCOUNT.name}/{_NEON}"
@@ -91,7 +91,9 @@ class GenerationTransport(httpx.AsyncBaseTransport):
 async def fake(tmp_path, monkeypatch):
     monkeypatch.setenv("ZETA_HOME", str(tmp_path))
     monkeypatch.setenv("ZETA_ACCOUNT_HOME", str(tmp_path))
-    await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=14)
+    await asyncio.to_thread(
+        advance, tmp_path, expected_epoch=0, target_epoch=FEATURE_EPOCHS[StorageFeature.GOOGLE_ACCOUNT]
+    )
     transport = GenerationTransport()
     driver = GoogleCredentialDriver(GoogleWire(_CONFIG, transport))
     credentials = AccountCredentials(AccountStore(tmp_path), _ACCOUNT, driver)

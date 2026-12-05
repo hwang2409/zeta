@@ -26,7 +26,7 @@ from typing import Any, Final, Self
 from ._unix_permissions import make_private_directory
 from .locking import format_lock, open_created, shape_lock
 
-WRITER_EPOCH: Final = 17
+WRITER_EPOCH: Final = 18
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -61,7 +61,8 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.SESSION_RETENTION_ACTIVATION: 11,
     StorageFeature.TRANSCRIPT_TAIL_EVIDENCE: 12,
     StorageFeature.CHILD_RECOVERY: 13,
-    StorageFeature.GOOGLE_ACCOUNT: 14,
+    # Main's epoch 14 overlaps the feature branch's ACP epoch 14.
+    StorageFeature.GOOGLE_ACCOUNT: 18,
     StorageFeature.EXTERNAL_CHILD_PROCESS: 16,
     # Keep feature home epochs on this sync; collapse to main+1 at the port.
     StorageFeature.CHILD_QUESTION_HOLD: 13,
