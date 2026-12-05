@@ -1,4 +1,4 @@
-"""Spawn tool shells without running code in a forked Python child."""
+"""Spawn owned shells without running code in a forked Python child."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from pathlib import Path
 from threading import Thread
 from typing import IO, Any
 
-from ...core.process_env import subprocess_env
+from .process_env import subprocess_env
 
 _LAUNCHER_START_TIMEOUT_SECONDS = 10.0
 _POSIX_SPAWN_SETSID_SUPPORTED: bool | None = None
@@ -84,7 +84,7 @@ class _SpawnedProcess:
         self._exit_observed = False
         self._killed = False
 
-    def watch(self, transport: _ToolSubprocessTransport) -> None:
+    def watch(self, transport: _ShellSubprocessTransport) -> None:
         self._transport = transport
         self._loop = asyncio.get_running_loop()
         self._exited = self._loop.create_future()
@@ -189,13 +189,13 @@ class _SpawnedProcess:
         return self._exited
 
 
-class ToolProcess(asyncio.subprocess.Process):
+class ShellProcess(asyncio.subprocess.Process):
     async def stop(self, grace: float) -> None:
         """Signal this owned group and wait for its leader to be reaped."""
         await asyncio.shield(self._transport.owner.begin_stop(grace))
 
 
-class _ToolSubprocessTransport(unix_events._UnixSubprocessTransport):  # type: ignore[attr-defined]
+class _ShellSubprocessTransport(unix_events._UnixSubprocessTransport):  # type: ignore[attr-defined]
     def output_disconnected(self) -> bool:
         return all(pipe is not None and pipe.disconnected for fd, pipe in self._pipes.items() if fd != 0)
 
@@ -228,7 +228,7 @@ async def _join_cleanup(future: asyncio.Future[None]) -> None:
     future.result()
 
 
-async def create_tool_subprocess_shell(
+async def spawn_shell(
     command: str,
     *,
     cwd: str | Path | None = None,
@@ -240,7 +240,7 @@ async def create_tool_subprocess_shell(
     env: Mapping[str, str] | None = None,
     niceness: int = 0,
     on_spawn: Callable[[int], None] | None = None,
-) -> ToolProcess:
+) -> ShellProcess:
     """Start a session-owned shell after its stdio and inherited fds are installed.
 
     ``on_spawn`` gets the pid before the launcher may run the command.
@@ -249,7 +249,7 @@ async def create_tool_subprocess_shell(
     if env is None:
         env = await asyncio.to_thread(subprocess_env)
     if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
-        raise OSError("tool subprocesses require reaping; SIGCHLD is ignored")
+        raise OSError("owned shells require reaping; SIGCHLD is ignored")
     if cwd_fd is None:
         directory = os.fspath(cwd if cwd is not None else os.getcwd())
         owned_cwd_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
@@ -262,7 +262,7 @@ async def create_tool_subprocess_shell(
             asyncio.streams._DEFAULT_LIMIT, loop
         )
         waiter = loop.create_future()
-        transport = _ToolSubprocessTransport(
+        transport = _ShellSubprocessTransport(
             loop,
             protocol,
             (sys.executable, "-c", _LAUNCHER, str(niceness), command),
@@ -291,7 +291,7 @@ async def create_tool_subprocess_shell(
             transport.close()
             await proc.wait_reaped()
             raise
-        return ToolProcess(transport, protocol, loop)
+        return ShellProcess(transport, protocol, loop)
     finally:
         if owned_cwd_fd is not None:
             os.close(owned_cwd_fd)

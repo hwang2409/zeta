@@ -7,7 +7,7 @@ import pytest
 
 from tests.support.owned import await_or_fail
 from tests.support.processes import wait_pid_exited
-from zeta.tools._shared.tool_spawn import create_tool_subprocess_shell
+from zeta.core.shell_process import spawn_shell
 
 
 @pytest.mark.asyncio
@@ -17,7 +17,7 @@ async def test_owned_group_escalation_stops_term_ignoring_descendant() -> None:
         "print(os.getpid(), flush=True); signal.pause()"
     )
     leader = f"import subprocess,sys; subprocess.call([sys.executable, '-c', {child!r}])"
-    process = await create_tool_subprocess_shell("exec " + shlex.join([sys.executable, "-c", leader]))
+    process = await spawn_shell("exec " + shlex.join([sys.executable, "-c", leader]))
     try:
         assert process.stdout is not None
         pid = int(await await_or_fail(process.stdout.readline(), what="descendant ready"))

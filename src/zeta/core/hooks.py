@@ -14,8 +14,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ..storage_format import reject_unknown_keys
-from ..tools._shared.tool_spawn import create_tool_subprocess_shell
 from .process_env import subprocess_env
+from .shell_process import spawn_shell
 
 
 HookEvent = Literal[
@@ -247,7 +247,7 @@ class HookManager:
         )
         output = _event_payload(event)
         try:
-            process = await create_tool_subprocess_shell(
+            process = await spawn_shell(
                 hook.command,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.DEVNULL,

@@ -26,6 +26,7 @@ from ...core.session_files import (
     session_root,
     write_session_file,
 )
+from ...core.shell_process import ShellProcess, spawn_shell
 from ...core.thread_call import run_owned_thread_call
 from ...storage_format import WriterLease
 from .background_log_writer import _OrderedLogWriter
@@ -48,7 +49,6 @@ from .background_task_types import (
 )
 from .log_open import open_log_off_loop
 from .process_output import command_headline, output_tail, utf8_char_chunk, utf8_chunk
-from .tool_spawn import ToolProcess, create_tool_subprocess_shell
 
 logger = logging.getLogger(__name__)
 
@@ -367,7 +367,7 @@ class BackgroundTaskRegistry:
                     "niceness": self.command_niceness,
                 }
                 if cwd_fd is None:
-                    spawn = create_tool_subprocess_shell(
+                    spawn = spawn_shell(
                         command, cwd=cwd, **spawn_kwargs
                     )
                 else:
@@ -667,7 +667,7 @@ class BackgroundTaskRegistry:
 
     async def _terminate_owned(
         self,
-        processes: Sequence[ToolProcess],
+        processes: Sequence[ShellProcess],
         *,
         after_signal: Callable[[], None] | None = None,
     ) -> None:

@@ -167,7 +167,7 @@ def _production_spawn_owner(
     ready: Any,
     release: Any,
 ) -> None:
-    from zeta.tools._shared.tool_spawn import create_tool_subprocess_shell
+    from zeta.core.shell_process import spawn_shell
 
     script = (
         "import os, signal; "
@@ -179,7 +179,7 @@ def _production_spawn_owner(
     command = f"exec {shlex.quote(sys.executable)} -c {shlex.quote(script)}"
 
     async def start() -> int:
-        process = await create_tool_subprocess_shell(
+        process = await spawn_shell(
             command,
             cwd=cwd,
             stdin=subprocess.DEVNULL,

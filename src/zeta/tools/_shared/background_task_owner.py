@@ -10,6 +10,7 @@ from dataclasses import replace
 from enum import Enum, auto
 from typing import IO, TYPE_CHECKING, Literal
 
+from ...core.shell_process import ShellProcess
 from ...core.thread_call import run_must_complete_thread_call
 from . import process_output
 from .background_log_writer import _OrderedLogWriter
@@ -18,7 +19,6 @@ from .background_task_types import (
     BackgroundTaskNotice,
     _BackgroundRecord,
 )
-from .tool_spawn import ToolProcess
 
 if TYPE_CHECKING:
     from .process import BackgroundTaskRegistry
@@ -60,7 +60,7 @@ class _BackgroundTaskOwner:
         registry: BackgroundTaskRegistry,
         record: _BackgroundRecord,
         *,
-        process: ToolProcess | None = None,
+        process: ShellProcess | None = None,
         log_handle: IO[bytes] | None = None,
     ) -> None:
         self.registry = registry
@@ -281,7 +281,7 @@ class _BackgroundTaskOwner:
         cause: str,
         phase: Literal["task_kill", "session_shutdown"],
         tui_presented: bool,
-    ) -> tuple[ToolProcess | None, bool]:
+    ) -> tuple[ShellProcess | None, bool]:
         async with self.registry._transition_lock:
             process = self.process
             if (
@@ -359,7 +359,7 @@ class _BackgroundTaskOwner:
 
     async def finish_for_close(
         self, cause: str
-    ) -> ToolProcess | None:
+    ) -> ShellProcess | None:
         process, _ = await self._claim_termination(
             cause, self.registry._shutdown_phase, False
         )

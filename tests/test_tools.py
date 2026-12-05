@@ -18,7 +18,6 @@ from pathlib import Path
 import pytest
 
 import zeta.tools._shared.sandbox as sandbox_module
-import zeta.tools._shared.tool_spawn as tool_spawn_module
 import zeta.tools.bash as bash_module
 import zeta.tools.read as read_module
 import zeta.tools.write as write_module
@@ -27,6 +26,7 @@ from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
 from tests.support.processes import read_pid_file, wait_pid_exited
 from zeta.agent.receipt import build_agent_receipt, receipt_message_size
+from zeta.core import shell_process
 from zeta.core.process_env import CREDENTIAL_ENV_NAMES, subprocess_env
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
@@ -612,8 +612,8 @@ async def test_bash_task_cancellation_kills_process_group(
     child_pid = tmp_path / "cancel-child.pid"
     spawned = asyncio.Event()
     release_spawn = asyncio.Event()
-    spawned_process: tool_spawn_module.ToolProcess | None = None
-    create_subprocess_shell = bash_module.create_tool_subprocess_shell
+    spawned_process: shell_process.ShellProcess | None = None
+    create_subprocess_shell = bash_module.spawn_shell
 
     async def hold_spawn(*args, **kwargs):
         nonlocal spawned_process
@@ -623,7 +623,7 @@ async def test_bash_task_cancellation_kills_process_group(
         await asyncio.wait_for(release_spawn.wait(), 10)
         return process
 
-    monkeypatch.setattr(bash_module, "create_tool_subprocess_shell", hold_spawn)
+    monkeypatch.setattr(bash_module, "spawn_shell", hold_spawn)
     registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
     async with _owned_descendant(child_pid):
         task = asyncio.create_task(
@@ -647,7 +647,7 @@ async def test_bash_task_cancellation_kills_process_group(
 
 @pytest.mark.asyncio
 async def test_terminate_unregistered_drains_stdout_and_stderr() -> None:
-    process = await tool_spawn_module.create_tool_subprocess_shell(
+    process = await shell_process.spawn_shell(
         "exec " + _python_command(
             "import os,time; os.write(1, b'ready\\n'); os.write(2, b'ready\\n'); "
             "os.write(2, b'x' * 262144); os.write(1, b'x' * 262144); time.sleep(30)"
@@ -1895,10 +1895,10 @@ async def test_bash_timeout_starts_after_launcher_is_ready(
     launcher_ready = tmp_path / "launcher-ready"
     # test-contract: seam launcher script readiness is controlled by this test
     monkeypatch.setattr(
-        tool_spawn_module,
+        shell_process,
         "_LAUNCHER",
         f"import pathlib; pathlib.Path({str(launcher_ready)!r}).touch()\n"
-        + tool_spawn_module._LAUNCHER,
+        + shell_process._LAUNCHER,
     )
     timeout_started = asyncio.Event()
     release_timeout = asyncio.Event()
@@ -1952,7 +1952,7 @@ async def test_bash_timeout_stops_for_grandchild_holding_stdout_open(
         "import subprocess,sys,time; "
         f"subprocess.Popen([sys.executable, '-c', {child!r}]); time.sleep(30)"
     )
-    original_spawn = bash_module.create_tool_subprocess_shell
+    original_spawn = bash_module.spawn_shell
 
     async def spawn_after_grandchild_started(*args, **kwargs):
         process = await original_spawn(*args, **kwargs)
@@ -1960,7 +1960,7 @@ async def test_bash_timeout_stops_for_grandchild_holding_stdout_open(
         return process
 
     monkeypatch.setattr(
-        bash_module, "create_tool_subprocess_shell", spawn_after_grandchild_started
+        bash_module, "spawn_shell", spawn_after_grandchild_started
     )
     registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
     result = await asyncio.wait_for(
@@ -2869,14 +2869,14 @@ async def test_task_kill_after_leader_exit_targets_only_owned_group(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, escaped: bool,
 ) -> None:
     observed = asyncio.Event()
-    observe_exit = tool_spawn_module._SpawnedProcess._observed_exit
+    observe_exit = shell_process._SpawnedProcess._observed_exit
 
     def observe(process):
         observe_exit(process)
         observed.set()
 
     # test-contract: seam wait for the owner's direct-child exit observation before task_kill.
-    monkeypatch.setattr(tool_spawn_module._SpawnedProcess, "_observed_exit", observe)
+    monkeypatch.setattr(shell_process._SpawnedProcess, "_observed_exit", observe)
     pid_file = tmp_path / "child.pid"
     release = tmp_path / "release"
     released = tmp_path / "released"

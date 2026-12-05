@@ -6,23 +6,23 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
+from ...core.shell_process import ShellProcess, spawn_shell
 from ...runtime.cleanup import DeferredCancellation
-from .tool_spawn import ToolProcess, create_tool_subprocess_shell
 
 
 async def create_subprocess_shell_in_fd(
     command: str, directory_fd: int, **kwargs: object
-) -> ToolProcess:
+) -> ShellProcess:
     """Run a shell in an inherited, identity-verified directory."""
 
     kwargs.pop("cwd", None)
-    return await create_tool_subprocess_shell(
+    return await spawn_shell(
         command, cwd_fd=directory_fd, **kwargs
     )
 
 
 async def _terminate_processes(
-    processes: Sequence[ToolProcess],
+    processes: Sequence[ShellProcess],
     term_grace: float,
     *,
     finish: Callable[[Awaitable[Any]], Awaitable[Any]] | None = None,
@@ -38,7 +38,7 @@ async def _terminate_processes(
 
 
 async def _terminate_process(
-    process: ToolProcess,
+    process: ShellProcess,
     term_grace: float,
     close_stdin: Callable[[], Awaitable[object]] | None = None,
 ) -> None:
@@ -61,12 +61,12 @@ class BackgroundSpawnNotAdmittedError(RuntimeError):
 
 
 async def spawn_background(
-    spawn: Awaitable[ToolProcess],
+    spawn: Awaitable[ShellProcess],
     *,
     require_open: Callable[[], None],
     term_grace: float,
     cleanup_timeout: float,
-) -> ToolProcess:
+) -> ShellProcess:
     """Finish creation even when the caller cancels, then accept or reap it."""
 
     cancellation = DeferredCancellation()
@@ -103,7 +103,7 @@ async def spawn_background(
 
 
 async def _terminate_unregistered(
-    process: ToolProcess, term_grace: float, cleanup_timeout: float,
+    process: ShellProcess, term_grace: float, cleanup_timeout: float,
 ) -> None:
     if process.stdin is not None:
         process.stdin.close()
@@ -130,7 +130,7 @@ async def _terminate_unregistered(
 
 
 async def _kill_and_reap(
-    process: ToolProcess,
+    process: ShellProcess,
     process_tasks: Sequence[asyncio.Task[object]],
 ) -> None:
     cancellation = DeferredCancellation()

@@ -16,6 +16,7 @@ from typing import Any, BinaryIO, TypedDict
 
 from ...core.abort import AbortSignal
 from ...core.approval import ApprovedCwdExecution
+from ...core.shell_process import ShellProcess, spawn_shell
 from ...protocol.types import StructuredToolResult
 from .._results import _spill_preview
 from .._shared import tool_process_record
@@ -27,7 +28,6 @@ from .._shared.process import (
     tool_subprocess_env,
 )
 from .._shared.shell_cwd import bind_shell_cwd_async
-from .._shared.tool_spawn import ToolProcess, create_tool_subprocess_shell
 from ..registry import (
     ToolExecutionContext,
     ToolRegistry,
@@ -349,7 +349,7 @@ async def _bash(
     command = shlex.join(
         ["bash", "-c", script, "zeta-bash", start_cwd, shell_command]
     )
-    process: ToolProcess | None = None
+    process: ShellProcess | None = None
     stdout_capture = _OutputCapture(output_limit)
     stderr_capture = _OutputCapture(output_limit)
     stdout_reader: asyncio.Task[None] | None = None
@@ -385,7 +385,7 @@ async def _bash(
                     command, cwd_fd, **spawn_kwargs
                 )
             else:
-                spawn = create_tool_subprocess_shell(
+                spawn = spawn_shell(
                     command, cwd_fd=cwd_fd, **spawn_kwargs
                 )
             process = await spawn_background(
