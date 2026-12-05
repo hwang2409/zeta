@@ -3475,6 +3475,7 @@ async def test_close_terminates_owned_groups(
             for record in tasks.records
         )
         assert all(not _group_exists(pgid) for pgid in owned)
+        assert await tasks.close() == ()
     finally:
         for record in tasks.records:
             kill_group_if_present(record.pid)
