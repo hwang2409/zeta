@@ -36,11 +36,16 @@ def _policy(raw: str) -> ImagePolicy:
     )
 
 
-def _sha256(handle: BinaryIO) -> str:
-    handle.seek(0)
+def _sha256(file_descriptor: int, file_size: int) -> str:
+    # libvips can move the shared descriptor offset behind the buffered reader.
     digest = hashlib.sha256()
-    while chunk := handle.read(1024 * 1024):
+    offset = 0
+    while offset < file_size:
+        chunk = os.pread(file_descriptor, min(1024 * 1024, file_size - offset), offset)
+        if not chunk:
+            raise EOFError("image input ended before its declared size")
         digest.update(chunk)
+        offset += len(chunk)
     return digest.hexdigest()
 
 
@@ -155,7 +160,7 @@ def _image_payload(
             "sent_width": sent_dimensions[0],
             "sent_height": sent_dimensions[1],
             "sent_format": sent_format,
-            "original_sha256": _sha256(handle),
+            "original_sha256": _sha256(handle.fileno(), file_size),
             "note": note,
         },
     }
@@ -366,7 +371,7 @@ def _run(handle: BinaryIO, file_size: int, policy: ImagePolicy) -> dict[str, obj
                 "sent_width": None,
                 "sent_height": None,
                 "sent_format": None,
-                "original_sha256": _sha256(handle),
+                "original_sha256": _sha256(handle.fileno(), file_size),
                 "note": "Pixels could not be sent because the image exceeds 1 gigapixel; the original remains available at the reported path.",
             },
         }
