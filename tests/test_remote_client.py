@@ -342,7 +342,7 @@ async def test_remote_close_signals_before_reap_and_joins_when_cancelled(
 
     events: list[tuple[int, str | signal.Signals]] = []
     real_killpg, real_waitpid = os.killpg, os.waitpid
-    real_observe = transport_module._observe_ssh_exit
+    real_observe = transport_module.observe_child_exit
 
     def killpg(pgid: int, sig: signal.Signals) -> None:
         events.append((pgid, sig))
@@ -362,8 +362,8 @@ async def test_remote_close_signals_before_reap_and_joins_when_cancelled(
         return result
 
     monkeypatch.setattr(os, "killpg", killpg)
-    # test-contract: seam record exit observation across both platform wait primitives.
-    monkeypatch.setattr(transport_module, "_observe_ssh_exit", observe)
+    # test-contract: seam record when the shared observer returns, before the transport reaps.
+    monkeypatch.setattr(transport_module, "observe_child_exit", observe)
     monkeypatch.setattr(os, "waitpid", waitpid)
     transport = RemoteTransport("good", ssh=str(fake), max_queue=1, callback=publish)
     transport.send(b"before start\n")

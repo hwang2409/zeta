@@ -2,10 +2,8 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import os
 import queue
-import select
 import shlex
 import signal
 import subprocess
@@ -13,6 +11,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from ..core.process.child_exit import observe_child_exit
 from ..core.process_env import subprocess_env
 from ..runtime.cleanup import CloseOnce, DeferredCancellation
 
@@ -134,7 +133,7 @@ class RemoteTransport:
         sink: asyncio.WriteTransport | None = None
         readers: list[asyncio.Task[None]] = []
         tasks: list[asyncio.Task[None | bool]] = []
-        exited = asyncio.create_task(asyncio.to_thread(_observe_ssh_exit, process.pid))
+        exited = asyncio.create_task(asyncio.to_thread(observe_child_exit, process.pid))
 
         async def read(name: str, stream: asyncio.StreamReader) -> None:
             while chunk := await stream.read(65536):
@@ -154,8 +153,10 @@ class RemoteTransport:
         def signal_group(sig: signal.Signals) -> None:
             # The leader is still ours until the final waitpid. Darwin may report
             # EPERM instead of ESRCH if the group exited before the signal.
-            with contextlib.suppress(ProcessLookupError, PermissionError):
+            try:
                 os.killpg(process.pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
 
         try:
             if cancellation.cancelled:
@@ -199,24 +200,3 @@ class RemoteTransport:
                     stderr.close()
                     status = await asyncio.to_thread(process.wait)
         return status
-
-
-def _observe_ssh_exit(pid: int) -> None:
-    # Observe on a worker without reaping; only the transport owner may reap.
-    if not hasattr(os, "waitid"):
-        # Older macOS Python builds do not expose waitid. NOTE_EXIT observes
-        # the same child without consuming its status or depending on pipe EOF.
-        kq = select.kqueue()
-        try:
-            watch = select.kevent(pid, filter=select.KQ_FILTER_PROC, fflags=select.KQ_NOTE_EXIT)
-            with contextlib.suppress(ProcessLookupError):  # already exited, still unreaped
-                kq.control([watch], 1)
-        finally:
-            kq.close()
-        return
-    while True:
-        event = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
-        if event.si_code != os.CLD_STOPPED:
-            return
-        # Darwin can report stop notifications even with WEXITED.
-        os.waitid(os.P_PID, pid, os.WSTOPPED | os.WNOHANG)
