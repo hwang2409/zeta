@@ -93,7 +93,10 @@ class ReceiverSupervisor:
         return False
 
     def stop(self) -> None:
+        """Stop supervising and wait for the in-flight check or launch; the receiver process keeps running."""
         self._stopped.set()
+        if self._thread.is_alive():
+            self._thread.join()
 
     def _run(self) -> None:
         failures = 0
@@ -112,6 +115,8 @@ class ReceiverSupervisor:
                 self._state = ReceiverState("stopped")
                 if self._stopped.wait(min(2.0 ** (failures - 1), MAX_BACKOFF_SECONDS)):
                     return
+            if self._stopped.is_set():  # stopped during the health check: launch nothing
+                return
             self._state = ReceiverState("starting")
             if not self._launch_once():
                 failures += 1
