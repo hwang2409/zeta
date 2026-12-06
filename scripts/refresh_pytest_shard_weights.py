@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 import sys
+from collections import defaultdict
 from pathlib import Path
 from statistics import mean
 
@@ -20,13 +21,20 @@ def main() -> None:
     timings = {row["nodeid"]: float(row["protocol_s"]) for row in rows}
     if len(timings) != len(rows):
         parser.error("timing TSV contains duplicate nodeids")
-    # At 10 s, 63 rows kept the measured shard loads within 2% of the mean.
+    files: dict[str, float] = defaultdict(float)
+    for nodeid, seconds in timings.items():
+        files[nodeid.split("::")[0]] += seconds
+    # A file over a quarter of one shard's load is split per test so its drift spreads over shards.
+    split_s = sum(files.values()) / 4 / 4
     data = {
-        "default_ms": round(1000 * mean(seconds for seconds in timings.values() if seconds < 10)),
-        "tests_ms": {
+        "default_ms": round(1000 * mean(timings.values())),
+        "files_ms": {
+            path: round(1000 * seconds) for path, seconds in files.items() if seconds <= split_s
+        },
+        "split_tests_ms": {
             nodeid: round(1000 * seconds)
             for nodeid, seconds in timings.items()
-            if seconds >= 10
+            if files[nodeid.split("::")[0]] > split_s
         },
     }
     destination = Path(__file__).resolve().parents[1] / "tests/support/pytest_shard_weights.json"
