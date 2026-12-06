@@ -236,6 +236,7 @@ class TUIApp(
             foreground_event_publisher or ForegroundEventPublisher()
         )
         self.observer_host = observer_host
+        self._observer_start: asyncio.Task[None] | None = None
         self.telemetry = telemetry or Telemetry.disabled()
         self._otel_endpoint = otel_endpoint
         self._codex_proxy_configured = codex_proxy_configured

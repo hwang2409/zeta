@@ -130,6 +130,10 @@ class RuntimeCloseMixin:
                 await self._draft.shutdown_pending()
             except Exception:  # noqa: BLE001, S110 - notice already reported
                 pass
+            observer_start = getattr(self, "_observer_start", None)
+            if observer_start is not None:
+                observer_start.cancel()
+                await asyncio.gather(observer_start, return_exceptions=True)
             observer_host = getattr(self, "observer_host", None)
             if observer_host is not None:
                 await attempt_async(observer_host.close)
