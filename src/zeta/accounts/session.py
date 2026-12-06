@@ -722,19 +722,22 @@ class SessionAccountContext:
 
         def recover(
             directory_fd: int,
-        ) -> tuple[None, Callable[[], Any], None]:
+        ) -> tuple[None, Callable[[], Any], Any]:
             assert self.manager is not None
             metadata = self.manager._read(
                 previous.session_id, directory_fd=directory_fd
             )
-
-            def apply() -> Any:
-                state = self._prepare_from_metadata(
-                    loop, previous, metadata, build_backend, None
-                )
-                return self._apply(loop, state)
-
-            return None, apply, None
+            # Backend preparation may probe Ollama; only publication belongs on the loop.
+            state = self._prepare_from_metadata(
+                loop, previous, metadata, build_backend, None
+            )
+            backend = getattr(state.backend_state, "backend", state.backend_state)
+            discard = (
+                backend
+                if backend is not loop.backend and is_owned_completion_backend(backend)
+                else None
+            )
+            return None, lambda: self._apply(loop, state), discard
 
         await self._run_locked_apply(loop, build_backend, recover)
 
