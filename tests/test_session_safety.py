@@ -151,7 +151,7 @@ def test_index_rebuild_skips_linked_session_whose_directory_is_gone(
 @pytest.mark.asyncio
 async def test_serve_delete_reports_index_repair_after_commit(tmp_path, monkeypatch):
     home = tmp_path / "home"
-    _, (sid,) = await asyncio.to_thread(project_sessions, home, tmp_path, 1)
+    project_id, (sid,) = await asyncio.to_thread(project_sessions, home, tmp_path, 1)
     monkeypatch.setattr(TranscriptIndex, "delete_session", locked_index)
     server = ZetaServer(home=home, cwd=tmp_path, port=0, provider="codex")
     await asyncio.wait_for(server.start(), 10)
@@ -162,6 +162,7 @@ async def test_serve_delete_reports_index_repair_after_commit(tmp_path, monkeypa
         assert result["session_id"] == sid
         assert "rebuild" in result["index_repair"]
         assert not (home / "sessions" / sid).exists()
+        assert ProjectRegistry(home / "projects").list_session_links(project_id) == []
         retry = (await request(reader, writer, 3, "delete_session", {"session_id": sid}))[-1]
         assert "not found" in retry["error"]["message"]
     finally:
