@@ -13,7 +13,6 @@ import os
 from pathlib import Path
 
 from ..accounts import (
-    AccountCredentialLockTimeoutError,
     AccountCredentials,
     AccountId,
     AccountStore,
@@ -98,10 +97,7 @@ def child_credential_error(
 ) -> str | None:
     if store is None:
         return None
-    try:
-        tokens = store.read() or store.bootstrap()
-    except AccountCredentialLockTimeoutError:
-        return None
+    tokens = store.read() or store.bootstrap()
     if tokens is None:
         return f"agent error: not logged in to {provider}; run zeta login --provider {provider}"
     return None

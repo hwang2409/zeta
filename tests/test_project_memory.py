@@ -272,9 +272,18 @@ def _update_session_reference(
         registry._update_sessions_locked(project_fd, set(), records)
 
 
-def _seed_pending_link(home: Path, session_id: str) -> Path:
+def _seed_pending_link(home: Path, session_id: str, project_id: str) -> Path:
     pending = home / "sessions" / session_id / "project_link_pending.json"
-    pending.write_text("{}", encoding="utf-8")
+    pending.write_text(
+        json.dumps({
+            "project_id": project_id,
+            "previous_project_id": None,
+            "role": "session",
+            "parent_session_id": None,
+            "transcript_path": str(pending.parent),
+        }),
+        encoding="utf-8",
+    )
     return pending
 
 
@@ -344,7 +353,7 @@ def test_record_session_fast_duplicate_matches_full_reader(
         original = line(target, ending=b"")
 
     use_open = case == "invalid target then valid duplicate"
-    pending = _seed_pending_link(home, session_id) if use_open else None
+    pending = _seed_pending_link(home, session_id, project.project_id) if use_open else None
 
     def run() -> tuple[tuple[str, ...], bytes, bool | None]:
         try:
@@ -376,7 +385,7 @@ def test_record_session_fast_duplicate_matches_full_reader(
 
     links_path.write_bytes(original)
     if pending is not None:
-        pending.write_text("{}", encoding="utf-8")
+        _seed_pending_link(home, session_id, project.project_id)
     actual = run()
 
     if case == "malformed unrelated row with duplicate":
@@ -395,7 +404,7 @@ def test_record_session_fast_duplicate_matches_full_reader(
 def test_linked_session_reopen_decodes_only_matching_registry_row(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    home, _, session_id, links_path = _linked_session_fixture(tmp_path)
+    home, project, session_id, links_path = _linked_session_fixture(tmp_path)
     target = json.loads(links_path.read_text(encoding="utf-8"))
     records = [
         {
@@ -423,6 +432,7 @@ def test_linked_session_reopen_decodes_only_matching_registry_row(
     monkeypatch.setattr(
         ProjectRegistry, "_decode_session_link", staticmethod(count_decode)
     )
+    _seed_pending_link(home, session_id, project.project_id)
     reopened = SessionManager(home).open(session_id)
     reopened.store.close()
 
@@ -432,12 +442,12 @@ def test_linked_session_reopen_decodes_only_matching_registry_row(
 def test_linked_session_reopen_preserves_pending_link_above_record_limit(
     tmp_path: Path,
 ) -> None:
-    home, _, session_id, links_path = _linked_session_fixture(tmp_path)
+    home, project, session_id, links_path = _linked_session_fixture(tmp_path)
     target = links_path.read_bytes()
     decoy = target.replace(session_id.encode(), b"0" * len(session_id))
     original = target + decoy * MAX_SESSION_REFERENCES
     links_path.write_bytes(original)
-    pending = _seed_pending_link(home, session_id)
+    pending = _seed_pending_link(home, session_id, project.project_id)
 
     reopened = SessionManager(home).open(session_id)
     reopened.store.close()
@@ -449,11 +459,11 @@ def test_linked_session_reopen_preserves_pending_link_above_record_limit(
 def test_linked_session_reopen_preserves_pending_link_for_oversize_unrelated_row(
     tmp_path: Path,
 ) -> None:
-    home, _, session_id, links_path = _linked_session_fixture(tmp_path)
+    home, project, session_id, links_path = _linked_session_fixture(tmp_path)
     target = links_path.read_bytes()
     original = target + b"x" * (MAX_SESSION_REFERENCE_SIZE + 1) + b"\n"
     links_path.write_bytes(original)
-    pending = _seed_pending_link(home, session_id)
+    pending = _seed_pending_link(home, session_id, project.project_id)
 
     reopened = SessionManager(home).open(session_id)
     reopened.store.close()
@@ -520,20 +530,23 @@ def test_linked_session_reopen_ignores_unrelated_malformed_registry_row(
     assert links_path.read_bytes() == malformed
 
 
-def test_new_session_link_preserves_registry_validation_and_append(
+def test_pending_root_link_preserves_registry_validation_and_append(
     tmp_path: Path,
 ) -> None:
-    home, _, session_id, links_path = _linked_session_fixture(tmp_path)
+    home, project, session_id, links_path = _linked_session_fixture(tmp_path)
     malformed = b"{not valid json}\n"
     links_path.write_bytes(malformed)
+    pending = _seed_pending_link(home, session_id, project.project_id)
 
     reopened = SessionManager(home).open(session_id)
     reopened.store.close()
     assert links_path.read_bytes() == malformed
+    assert pending.exists()
 
     links_path.write_bytes(b"")
     reopened = SessionManager(home).open(session_id)
     reopened.store.close()
+    assert not pending.exists()
     first_append = links_path.read_bytes()
     records = [json.loads(line) for line in first_append.splitlines()]
     assert [record["session_id"] for record in records] == [session_id]
@@ -884,7 +897,9 @@ def test_root_link_pending_intent_dir_fsync_precedes_record_session(
     "case",
     ["absent", "malformed", "non_dict", "empty", "wrong_types"],
 )
-def test_root_link_reconstructs_from_metadata(tmp_path: Path, case: str) -> None:
+def test_writable_open_does_not_infer_a_missing_or_invalid_root_link(
+    tmp_path: Path, case: str
+) -> None:
     home = tmp_path / ".zeta"
     repository = tmp_path / "repo"
     repository.mkdir()
@@ -924,17 +939,11 @@ def test_root_link_reconstructs_from_metadata(tmp_path: Path, case: str) -> None
             encoding="utf-8",
         )
 
-    # Re-opening the session must reconstruct the link from immutable metadata.
+    before = pending.read_bytes() if pending.exists() else None
     reopened = SessionManager(home)
-    opened = reopened.open(session_id)
-    opened.store.close()
-
-    records = reopened.project_registry.list_session_links(project.project_id)
-    matched = [record for record in records if record["session_id"] == session_id]
-    assert len(matched) == 1
-    assert matched[0]["role"] == "session"
-    assert matched[0]["parent_session_id"] is None
-    assert matched[0]["transcript_path"] == str(session_dir)
+    with reopened.open(session_id).store:
+        assert not links_path.exists(), "writable open fabricated a link without a valid intent"
+        assert (pending.read_bytes() if pending.exists() else None) == before
 
 
 def _agent_call(call_id: str, prompt: str) -> ToolCall:

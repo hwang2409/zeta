@@ -73,8 +73,7 @@ def valid_pending_link(value: object) -> bool:
     """A pending link is authoritative only when structurally complete.
 
     A valid-JSON but semantically wrong document (``{}``, a non-dict, wrong
-    field types) must never be treated as the source of truth; the caller falls
-    back to immutable metadata instead.
+    field types) must never be used to publish registry rows.
     """
 
     if not isinstance(value, dict):

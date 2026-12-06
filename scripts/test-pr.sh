@@ -102,32 +102,50 @@ if [ -z "$targets" ]; then
     exit 0
 fi
 
-run() {
+run() (
     label=$1
     shift
-    command="isolated $*"
-    printf '\ncommand: %s\n' "$command" | tee -a "$record"
-    set +e
-    output=$(isolated "$@" 2>&1)
-    status=$?
-    set -e
-    printf '%s\n' "$output"
-    printf '%s\n' "$output" | tee -a "$record" >/dev/null
-    counts=$(printf '%s\n' "$output" | grep -Eo '[0-9]+ (passed|failed|skipped|xfailed|xpassed|error|errors)' | tr '\n' ' ' || true)
-    printf 'run: %s\ncounts: %s\nexit code: %s\n' "$label" "${counts:-not reported}" "$status" >>"$record"
+    capture=$(mktemp -d /tmp/zeta-test-pr-output.XXXXXXXX)
+    trap 'rm -rf -- "$capture"' EXIT
+    trap 'exit 1' HUP INT TERM
+    printf '\ncommand: isolated %s\n' "$*" | tee -a "$record"
+    # POSIX sh reports tee's status for the pipeline, so save pytest's separately.
+    tee_status=0
+    {
+        status=0
+        isolated "$@" || status=$?
+        printf '%s\n' "$status" >"$capture/status"
+    } 2>&1 | tee -a "$record" "$capture/output" || tee_status=$?
+    if ! IFS= read -r status <"$capture/status" || [ "$tee_status" -ne 0 ]; then
+        echo "test-pr: incomplete capture: $label" >&2
+        [ "${status:-0}" -eq 0 ] || exit "$status"
+        exit 1
+    fi
+    {
+        printf '\nrun: %s\ncounts: ' "$label"
+        grep -Eo '[0-9]+ (passed|failed|skipped|xfailed|xpassed|error|errors)' "$capture/output" |
+            awk '{printf "%s ", $0} END {if (!NR) printf "not reported"; print ""}'
+        printf 'exit code: %s\n' "$status"
+    } >>"$record"
     if [ "$status" -ne 0 ]; then
         echo "test-pr: failed: $label (exit $status)" >&2
         exit "$status"
     fi
-}
+)
 
 set --
 while IFS= read -r target; do
     [ -n "$target" ] || continue
     set -- "$@" "$target"
-    run "file $target" uv run pytest -q "$target"
 done <<EOF
 $targets
 EOF
-run "all changed tests" uv run pytest -q "$@"
+if [ "$#" -eq 1 ]; then
+    run "file $1 (all changed tests)" uv run pytest -q "$1"
+else
+    for target do
+        run "file $target" uv run pytest -q "$target"
+    done
+    run "all changed tests" uv run pytest -q "$@"
+fi
 echo "test-pr: passed"
