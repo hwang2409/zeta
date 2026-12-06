@@ -1,4 +1,4 @@
-"""Serve shutdown flushes stalled peers concurrently under one deadline."""
+"""Serve shutdown flushes stalled peers concurrently: one deadline per flush phase."""
 
 import asyncio
 import time
@@ -13,6 +13,9 @@ from zeta.server.protocol import EventDescriptor
 pytest_plugins = ("tests.support.socket_fixtures",)
 
 STALLED = 3
+OBSERVERS = 2
+# joined peers stall the replay-end phase, plain observers the final pass
+STALLED_PHASES = 2
 
 
 class _ObservedDrain(asyncio.Event):
@@ -42,6 +45,10 @@ async def test_shutdown_waits_one_deadline_for_stalled_peers(tmp_path, monkeypat
         for _ in range(STALLED):
             client, peer, _ = await connect(extra=("multi_controller", "shared_session_interaction"))
             assert "result" in await client.request(2, JOIN, {"session_id": sid})
+            stalled_peers.append(peer)
+        for _ in range(OBSERVERS):
+            # plain observers are flushed only by shutdown's final pass
+            _, peer, _ = await connect(observer=True)
             stalled_peers.append(peer)
         assert "result" in await fast.request(2, JOIN, {"session_id": sid})
         never, fast_gate, flushing = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -89,14 +96,14 @@ async def test_shutdown_waits_one_deadline_for_stalled_peers(tmp_path, monkeypat
             await await_or_fail(closing, what="shutdown settles")
         elapsed = time.monotonic() - started
 
-        # test-contract: latency shutdown waits one flush deadline, not one per stalled peer.
-        assert elapsed < 2 * CONNECTION_FLUSH_DEADLINE_SECONDS, (
-            f"shutdown took {elapsed:.2f}s for {STALLED} stalled peers"
+        # test-contract: latency shutdown waits one deadline per flush phase, not one per stalled peer.
+        assert elapsed < (STALLED_PHASES + 1) * CONNECTION_FLUSH_DEADLINE_SECONDS, (
+            f"shutdown took {elapsed:.2f}s for {len(stalled_peers)} stalled peers"
         )
-        assert [drain.expired for drain in drains] == [1] * STALLED, "a stalled peer was waited on twice"
+        assert [drain.expired for drain in drains] == [1] * len(stalled_peers), "a stalled peer was waited on twice"
         assert all(writer.done() for writer in writers), "an output writer outlived shutdown"
         assert server.connections is None
         while await fast._read_or_eof(what="fast peer reads to close") is not None:
             pass
-        final = f"final-{STALLED}"
+        final = f"final-{len(stalled_peers)}"
         assert final in str(fast.wire_received), "the fast peer lost its final frame"

@@ -721,7 +721,8 @@ class ConnectionRegistry(ReplayOutput):
         try:
             await asyncio.wait_for(state.output.drained.wait(), timeout)
         except TimeoutError:
-            state.output.flush_expired = self._closed
+            if self._closed:
+                state.output.flush_expired = True
 
     async def flush_all(self, connections: Iterable[Any]) -> None:
         """Flush each peer once, concurrently, so stalled peers share one deadline."""
