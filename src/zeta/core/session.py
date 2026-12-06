@@ -18,7 +18,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Mapping
+from typing import IO, Mapping
 
 from ..skills import SkillCatalog
 from ..storage_format import advance, mapping_mutations, open_writer, release_later
@@ -1059,8 +1059,12 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             )
         return matches[0]
 
-    def delete(self, session_id: str) -> None:
-        """Remove a session directory and its contents."""
+    def delete(self, session_id: str) -> str | None:
+        """Remove a session directory; return a derived-index repair warning.
+
+        Removing the directory is the commit point: a later index cleanup
+        failure is returned, not raised, so callers never retry a done delete.
+        """
 
         import shutil
 
@@ -1089,22 +1093,26 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                     shutil.rmtree(full_id, dir_fd=root_fd)
                 finally:
                     os.close(lock_fd)
-            if project_id is not None and self.project_registry is not None:
-                delete_indexed_session(self.project_registry.root, project_id, full_id)
         except SessionInUseError:
             raise
         except (OSError, SessionError) as exc:
             raise SessionError(
                 f"session {full_id} could not be deleted: {exc}"
             ) from exc
+        if project_id is None or self.project_registry is None:
+            return None
+        return delete_indexed_session(self.project_registry.root, project_id, full_id)
 
-    def export(self, session_id: str) -> str:
-        """Return the session as portable JSONL (metadata header + entries)."""
+    def export(self, session_id: str, sink: IO[str]) -> None:
+        """Write the session to ``sink`` as portable JSONL (metadata header + entries).
+
+        Rows stream one at a time; a malformed row raises after earlier rows were written.
+        """
 
         full_id = self.resolve_id(session_id)
         metadata = self._read(full_id)
         header = {"type": "session_export", "metadata": metadata.to_dict()}
-        lines = [json.dumps(header, separators=(",", ":"), sort_keys=True)]
+        sink.write(json.dumps(header, separators=(",", ":"), sort_keys=True) + "\n")
         try:
             with (
                 session_directory(self.sessions_dir, full_id) as (_, directory_fd),
@@ -1116,7 +1124,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                 for line in handle:
                     if line.strip():
                         row = load_session_json(line)
-                        lines.append(json.dumps(row, separators=(",", ":")))
+                        sink.write(json.dumps(row, separators=(",", ":")) + "\n")
         except (ConversationIntegrityError, OSError) as exc:
             try:
                 ConversationStore(
@@ -1137,7 +1145,6 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             except (ConversationIntegrityError, OSError):
                 pass
             raise SessionError(f"session {full_id} could not be exported") from exc
-        return "\n".join(lines) + "\n"
 
     @staticmethod
     def _touch(metadata: SessionMetadata) -> SessionMetadata:

@@ -8,7 +8,12 @@ inputs:
     default: ""
 
   shard:
-    description: CI shard index (1–4); unset runs the full suite
+    description: CI shard index (1..shard-count); unset runs the full suite
+    required: false
+    default: ""
+
+  shard-count:
+    description: Number of CI shards; required with shard
     required: false
     default: ""
 
@@ -43,9 +48,10 @@ runs:
       env:
         ZETA_OWNER_COUNTS: ${{ runner.temp }}/owner-counts.txt
         CI_SHARD: ${{ inputs.shard }}
+        CI_SHARD_COUNT: ${{ inputs.shard-count }}
       run: |
         shard_args=()
-        if [[ -n "$CI_SHARD" ]]; then shard_args=(--ci-shard "$CI_SHARD"); fi
+        if [[ -n "$CI_SHARD" ]]; then shard_args=(--ci-shard "$CI_SHARD/$CI_SHARD_COUNT"); fi
         uv run ${{ inputs.python-version != '' && format('--python "{0}" ', inputs.python-version) || '' }}--frozen --extra otel --extra code pytest -q -n 4 --dist worksteal --durations=25 "${shard_args[@]}"
 
     # Observed unclosed-owner counts; feed to scripts/refresh_owner_leak_baseline.py.

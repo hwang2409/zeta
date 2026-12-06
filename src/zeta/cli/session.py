@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
-from pathlib import Path
+import tempfile
 from typing import IO
 
 from ..core.session import (
@@ -144,11 +145,13 @@ def _run_delete(
             print("aborted", file=out)
             return 1
     try:
-        manager.delete(full_id)
+        index_repair = manager.delete(full_id)
     except SessionError as exc:
         print(f"zeta: {exc}", file=err)
         return 1
     print(f"deleted {full_id}", file=out)
+    if index_repair is not None:
+        print(f"zeta: warning: {index_repair}", file=err)
     return 0
 
 
@@ -158,16 +161,20 @@ def _run_export(
     out: IO[str],
     err: IO[str],
 ) -> int:
-    try:
-        payload = manager.export(args.session_id)
-    except SessionError as exc:
-        print(f"zeta: {exc}", file=err)
-        return 1
-    if args.out is None:
-        out.write(payload)
-        out.flush()
-        return 0
-    Path(args.out).write_text(payload, encoding="utf-8")
+    # Spool to disk so a late malformed row fails before any output, in bounded memory.
+    with tempfile.TemporaryFile("w+", encoding="utf-8") as spool:
+        try:
+            manager.export(args.session_id, spool)
+        except SessionError as exc:
+            print(f"zeta: {exc}", file=err)
+            return 1
+        spool.seek(0)
+        if args.out is None:
+            shutil.copyfileobj(spool, out)
+            out.flush()
+            return 0
+        with open(args.out, "w", encoding="utf-8") as target:
+            shutil.copyfileobj(spool, target)
     print(f"wrote {args.out}", file=out)
     return 0
 

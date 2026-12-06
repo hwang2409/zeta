@@ -617,9 +617,11 @@ async def test_hook_never_signals_after_reap_with_detached_stderr(
     def guard_signal(send):
         def observe(target: int, signum: int) -> None:
             if target == pid:
-                # The leader exited and the descendant detached. No signal needs forwarding.
+                # The leader exited and the descendant detached. Only a signal 0 group probe may follow the reap.
                 if target in reaped:
                     post_reap_signals.append((target, signum))
+                    if signum == 0:
+                        return send(target, signum)
                 return
             send(target, signum)
 
@@ -657,7 +659,9 @@ async def test_hook_never_signals_after_reap_with_detached_stderr(
             assert task.result() == 'hook pre_tool timed out; on_error = "deny"'
         assert reaped.count(pid) == 1
         assert not reader.at_eof()
-        assert post_reap_signals == [], "hook attempted a numeric signal after reaping its leader"
+        assert [signum for _, signum in post_reap_signals if signum != 0] == [], (
+            "hook attempted a delivering signal after reaping its leader"
+        )
     finally:
         server.close()
         try:

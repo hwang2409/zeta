@@ -105,7 +105,7 @@ def _seed_pending(store: ConversationStore) -> None:
 
 def project(store: ConversationStore, entries: list[ConversationEntry]):
     assembler = ContextAssembler(store, token_counter=lambda message: len(message.content))
-    items = assembler._visible_items(entries)
+    items = assembler._visible_items(entries, active_source_seqs={e.seq for e in entries})
     assembler._track_token_counts(items)
     return [item.message.to_dict() for item in items], assembler._count([item.message for item in items])
 
@@ -144,7 +144,7 @@ def test_covered_odd_metadata_keeps_decoder_validation(tmp_path: Path) -> None:
         entry.data["message"]["metadata"] = []
         marker = ConversationEntry(seq=2, id="marker", parent_id=None, lane="main", type="compaction", data={"kind": "evict", "source_seq_start": 1, "source_seq_end": 1, "view": [{"seq": 1, "message": msg(MessageRole.ASSISTANT, "odd").to_dict()}]})
         try:
-            ContextAssembler(store)._visible_items([entry, marker])
+            ContextAssembler(store)._visible_items([entry, marker], active_source_seqs={1, 2})
         except ValueError as exc:
             # test-contract: seam validates malformed persisted metadata
             assert str(exc) == "message metadata must be an object"

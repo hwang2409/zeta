@@ -1621,7 +1621,9 @@ def test_marker_replay_chain_uses_bounded_id_comparisons(
         ConversationStore(context_root), token_budget=10_000, retained_tail=1
     )
 
-    items = assembler._visible_items(entries)
+    items = assembler._visible_items(
+        entries, active_source_seqs={entry.seq for entry in entries}
+    )
 
     assert [item.message.role for item in items] == [
         MessageRole.COMPACTION,

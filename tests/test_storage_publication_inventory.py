@@ -41,6 +41,8 @@ _DURABILITY_CALLBACKS = {
     ("remote_sync/project_publish.py", "_publish_payloads", "atomic_publish_file"),
     ("remote_sync/project_publish.py", "_publish_side_files", "atomic_publish_file"),
     ("runtime/loop/persistence.py", "_persist", "write_json_file"),
+    # Derived-index side file, rebuildable like the index it sits beside.
+    ("transcript_search/index.py", "_write_dirty", "write_json_file"),
 }
 
 # Raw replace/rename sites are classified so a newly named direct writer cannot
@@ -59,6 +61,8 @@ _RAW_PUBLICATION = {
     ("core/session_links.py", "_quarantine_entry", "os.rename"),
     ("core/session_files.py", "write_session_file", "os.replace"),
     ("core/session_files.py", "bump_generation", "os.replace"),
+    # disposable derived sidecar: a rebuild installs its staged copy whole
+    ("core/store/_history_index.py", "_rebuild", "os.replace"),
     # immutable model cache: published only after its pinned sha256 matches
     ("voice/whisper_cpp.py", "download_model", "os.replace"),
     ("core/transcript_recovery/__init__.py", "repair_transcript", "os.replace"),
