@@ -61,8 +61,9 @@ def digest(value):
     return hashlib.sha256(encode(value)).hexdigest()
 
 
-# Random IDs (memory entries, projects, operations) and wall-clock stamps differ on every run.
-VOLATILE = re.compile(rb'\b[a-z]{1,3}_[0-9a-f]{16,}\b|\d{4}-\d\d-\d\d(?:T[\d:.]+(?:Z|[+-]\d\d:\d\d)?)?')
+# Random IDs (row ids and reconciliation keys are bare hex; memory entries and projects carry a
+# prefix) and wall-clock stamps differ on every run.
+VOLATILE = re.compile(rb'(?P<time>\d{4}-\d\d-\d\d(?:T[\d:.]+(?:Z|[+-]\d\d:\d\d)?)?)|\b(?:[a-z]{1,3}_)?[0-9a-f]{16,}\b')
 
 
 def stable_digest(value):
@@ -70,10 +71,9 @@ def stable_digest(value):
     seen = {}
 
     def mask(match):
-        token = match.group()
-        if token[:1].isdigit():
+        if match.group('time'):
             return b'<time>'
-        return b'<id%d>' % seen.setdefault(token, len(seen))
+        return b'<id%d>' % seen.setdefault(match.group(), len(seen))
 
     data = value.encode() if isinstance(value, str) else encode(value)
     return hashlib.sha256(VOLATILE.sub(mask, data)).hexdigest()
@@ -218,6 +218,26 @@ def marker_oracle(store):
             'marker': digest(data), 'summary': digest(data.get('summary')),
             'view_and_receipts': digest(data.get('view')), 'view_bytes': len(encode(data.get('view'))),
             'floor_counts': lengths, 'floor_bytes': len(encode(floor))}
+
+
+def summary_records(store):
+    """Diagnostics only: summary markers covered by the latest eviction, their view records, and recall."""
+    from zeta.context_eviction import EVICTION_KIND, recall_history
+
+    branch = list(store.stream_rows(store.branch_refs()))
+    evictions = [e for e in branch if e.type == 'compaction' and e.data.get('kind') == EVICTION_KIND]
+    if not evictions:
+        return []
+    latest = evictions[-1].data
+    view = [item.get('seq') for item in latest.get('view') or ()]
+    records = []
+    for entry in branch:
+        if (entry.type == 'compaction' and entry.data.get('kind') != EVICTION_KIND
+                and latest['source_seq_start'] <= entry.seq <= latest['source_seq_end']):
+            text = recall_history(store, seq_start=entry.seq, seq_end=entry.seq)
+            # [seq, records in the eviction view, recall renders it, recall chars]
+            records.append([entry.seq, view.count(entry.seq), f'seq {entry.seq}:' in text, len(text)])
+    return records
 
 
 def range_gaps(ranges):
@@ -415,6 +435,7 @@ async def replay(home, session_id, budget):
                     raise ReplayError(f'recomposition did not settle: cycle {cycle}, markers {markers}, after {after}')
                 marker = markers[-1]
                 marker['plans'] = [p for p in plans if p['outcome'] == 'marker']
+                marker['summary_records'] = await asyncio.to_thread(summary_records, store)
                 plans.clear()
                 marker['count'] = store.compaction_marker_count() - marker_count
                 if previous is not None:
@@ -594,11 +615,12 @@ def restore(home, store, initial):
 
 
 def oracle_digest(oracle):
-    """Canonical behavior oracle: eviction-plan diagnostics are excluded, everything else must match."""
+    """Canonical behavior oracle: plan and summary-recall diagnostics are excluded, everything else must match."""
     oracle = json.loads(encode(oracle))
     for cycle in oracle['cycles']:
         for marker in cycle['markers']:
             marker.pop('plans', None)
+            marker.pop('summary_records', None)
     return digest(oracle)
 
 

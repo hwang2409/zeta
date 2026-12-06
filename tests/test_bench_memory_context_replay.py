@@ -136,3 +136,11 @@ def test_restore_returns_the_home_to_its_fresh_copy(tmp_path):
     (session / 'agents' / 'child.jsonl').write_text('changed\n')
     with pytest.raises(replay.ReplayError, match='outside the snapshot'):
         replay.restore(home, store, initial)
+
+
+def test_stable_digest_masks_bare_hex_row_ids_but_keeps_structure():
+    row = '{"id":"%s","replaces":["%s"],"at":"2026-12-06T14:30:44Z"}'
+    assert replay.stable_digest(row % ('c37b7da5d1aa0b11', 'c37b7da5d1aa0b11')) == replay.stable_digest(
+        row % ('1dcb829cba1a0f22', '1dcb829cba1a0f22'))
+    assert replay.stable_digest(row % ('c37b7da5d1aa0b11', 'c37b7da5d1aa0b11')) != replay.stable_digest(
+        row % ('c37b7da5d1aa0b11', '1dcb829cba1a0f22'))
