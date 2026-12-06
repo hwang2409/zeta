@@ -79,7 +79,7 @@ from .session_controllers import (
 )
 from .session_replay import ReplayScopeId
 from .session_visibility import ReadScope, read_scope
-from .transport import TcpDiscovery, WebSocketServer, token_matches
+from .transport import TcpDiscovery, WebSocketServer
 from .turn_context import PendingTurnContexts
 
 logger = logging.getLogger(__name__)
@@ -97,8 +97,6 @@ def _redacted(error: Exception, traceback: TracebackType | None) -> ExcInfo:
 # A GC finalizer only queues a lease release; an idle serve must still run it,
 # or another process stays refused the session until serve's next lease call.
 IDLE_DRAIN_INTERVAL = 1.0
-# TCP sockets that have not sent a valid token; a new one past the cap closes the oldest.
-MAX_TCP_HANDSHAKES = 32
 
 
 async def _drain_released_leases() -> None:
@@ -261,8 +259,6 @@ class ZetaServer:
         self.port = port
         self._tcp_discovery: TcpDiscovery | None = None
         self.hello_timeout = 10.0
-        # Unauthenticated TCP clients, oldest first; the registry admits them only after hello.
-        self._tcp_handshakes: dict[_Client, None] = {}
         self._connection_warnings: dict[str, tuple[float, int]] = {}
         self.approval_reconnect_grace = approval_reconnect_grace
         # deadlines for a controller connection lost mid-request (tests override).
@@ -580,7 +576,7 @@ class ZetaServer:
                     "127.0.0.1", self.port, limit=MAX_FRAME_BYTES + 1, start_serving=False,
                 )
                 self.port = int(self._server.sockets[0].getsockname()[1])
-                self._tcp_discovery = TcpDiscovery(self.home, self.port)
+                self._tcp_discovery = TcpDiscovery(self.home, self.port, self._warn_connection)
                 await self._tcp_discovery.start(self._server)
             except BaseException:
                 await self.close()
@@ -629,8 +625,8 @@ class ZetaServer:
         registry = self.connections
         if registry is not None:
             registry.stop_admission()
-        for pending in self._tcp_handshakes:
-            pending.writer.close()
+        if self._tcp_discovery is not None:
+            self._tcp_discovery.stop_admission()
         self.controllers.freeze()
         self.account_operations.freeze()
         if self._account_homes is not None:
@@ -724,9 +720,9 @@ class ZetaServer:
             return
         client = _Client(self, reader, writer)
         hello = None
-        if tcp:
-            hello = await self._tcp_handshake(client, registry)
-            if hello is None:
+        if tcp:  # the registry admits a TCP client only after its token hello
+            assert self._tcp_discovery is not None
+            if (hello := await self._tcp_discovery.handshake(client, self.hello_timeout)) is None:
                 return
         try:
             registry.register(client)
@@ -737,25 +733,6 @@ class ZetaServer:
                 await writer.wait_closed()
             return
         await client.run(hello)
-
-    async def _tcp_handshake(
-        self, client: _Client, registry: ConnectionRegistry
-    ) -> dict[str, Any] | None:
-        """Own one TCP socket until its hello token is valid; ``None`` means closed."""
-        if registry.frozen:
-            client.writer.close()
-            return None
-        pending = self._tcp_handshakes
-        if len(pending) >= MAX_TCP_HANDSHAKES:
-            oldest = next(iter(pending))
-            del pending[oldest]
-            self._warn_connection("closing serve connection: pending TCP handshake limit reached")
-            oldest.writer.close()
-        pending[client] = None
-        try:
-            return await client.authenticate_tcp()
-        finally:
-            pending.pop(client, None)
 
 
 @dataclass(frozen=True)
@@ -822,48 +799,7 @@ class _Client:
             return self._mcp_auth_connection
         return None
 
-    def _authenticate_tcp_hello(self, line: bytes) -> dict[str, Any]:
-        try:
-            request = self.codec.parse_request(line)
-        except ProtocolError:
-            pass
-        else:
-            discovery = self.server._tcp_discovery
-            if request["method"] == "hello" and discovery is not None and token_matches(
-                request["params"].pop("token", None), discovery.token
-            ):
-                return request
-        raise ProtocolError(
-            ErrorDescriptor.AUTHENTICATION_REQUIRED, "missing or invalid TCP serve token"
-        )
-
-    async def authenticate_tcp(self) -> dict[str, Any] | None:
-        """Read the first frame before registration; close the socket unless it is a valid hello."""
-        try:
-            async with asyncio.timeout(self.server.hello_timeout):
-                line = await self._read_frame()
-        except TimeoutError:
-            self.server._warn_connection("closing serve connection: hello deadline expired")
-            line = None
-        if line:
-            self._last_frame_at = time.monotonic()
-            try:
-                return self._authenticate_tcp_hello(line)
-            except ProtocolError as exc:
-                with contextlib.suppress(OSError):
-                    await self._write_physical(
-                        self.codec.error_response(
-                            exc.request_id, exc.descriptor, exc.message, exc.data
-                        )
-                    )
-        self._cancel_pending_read()
-        self.writer.close()
-        with contextlib.suppress(OSError):
-            await self.writer.wait_closed()
-        return None
-
     async def run(self, hello: dict[str, Any] | None = None) -> None:
-        """Serve requests; ``hello`` is a TCP hello already read and authenticated."""
         graceful = True
         try:
             while not self.connections.frozen and not (

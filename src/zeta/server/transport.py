@@ -18,7 +18,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from functools import partial
 from http import HTTPStatus
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlsplit
 
 from websockets.asyncio.server import Server, ServerConnection, serve
@@ -30,7 +30,7 @@ from websockets.protocol import State
 from ..core.thread_call import run_owned_thread_call
 from ..locking import open_created
 from ..runtime.offload import await_joined_offload
-from .protocol import MAX_FRAME_BYTES
+from .protocol import MAX_FRAME_BYTES, ErrorDescriptor, ProtocolError
 
 if TYPE_CHECKING:
     from .server import ZetaServer
@@ -92,14 +92,71 @@ def _parse_subprotocol_auth(
     return ("bearer", bearers[0])
 
 
-class TcpDiscovery:
-    """Own the per-port lock and publish the token for a bound TCP listener."""
+# TCP sockets that have not sent a valid token; a new one past the cap closes the oldest.
+MAX_TCP_HANDSHAKES = 32
 
-    def __init__(self, home: Path, port: int) -> None:
+
+class TcpDiscovery:
+    """Own the per-port lock, publish the token, and hold sockets until they present it."""
+
+    def __init__(self, home: Path, port: int, warn: Callable[[str], None]) -> None:
         self._path = home / "run" / f"serve.tcp.{port}.json"
         self._port = port
         self._lock_fd: int | None = None
         self.token: str | None = None
+        self._warn = warn
+        # Unauthenticated clients, oldest first; none of them holds a registry slot.
+        self._handshakes: dict[Any, None] = {}
+        self._admitting = True
+
+    def stop_admission(self) -> None:
+        """Close every pending handshake and refuse new ones."""
+        self._admitting = False
+        for client in self._handshakes:
+            client.writer.close()
+
+    async def handshake(self, client: Any, timeout: float) -> dict[str, Any] | None:
+        """Return the client's first frame if it is a hello with this token; else close it."""
+        if not self._admitting:
+            client.writer.close()
+            return None
+        if len(self._handshakes) >= MAX_TCP_HANDSHAKES:
+            oldest = next(iter(self._handshakes))
+            del self._handshakes[oldest]
+            self._warn("closing serve connection: pending TCP handshake limit reached")
+            oldest.writer.close()
+        self._handshakes[client] = None
+        try:
+            return await self._authenticate(client, timeout)
+        finally:
+            self._handshakes.pop(client, None)
+
+    async def _authenticate(self, client: Any, timeout: float) -> dict[str, Any] | None:
+        try:
+            async with asyncio.timeout(timeout):
+                line = await client._read_frame()
+        except TimeoutError:
+            self._warn("closing serve connection: hello deadline expired")
+            line = None
+        if line:
+            client._last_frame_at = time.monotonic()
+            try:
+                request = client.codec.parse_request(line)
+            except ProtocolError:
+                request = None
+            if request is not None and request["method"] == "hello" and token_matches(
+                request["params"].pop("token", None), self.token
+            ):
+                return request
+            with contextlib.suppress(OSError):
+                await client._write_physical(client.codec.error_response(
+                    None, ErrorDescriptor.AUTHENTICATION_REQUIRED, "missing or invalid TCP serve token"
+                ))
+        client._cancel_pending_read()
+        client.writer.close()
+        with contextlib.suppress(OSError):
+            await client.writer.wait_closed()
+        return None
 
     async def start(self, server: asyncio.Server) -> None:
         self._lock_fd = await run_owned_thread_call(

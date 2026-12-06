@@ -102,7 +102,8 @@ async def test_unauthenticated_tcp_sockets_do_not_hold_admitted_capacity(tmp_pat
 
         def accepted() -> int:
             # Barrier only: count stalled sockets wherever this revision keeps them.
-            return len(server.connections.clients()) + len(getattr(server, "_tcp_handshakes", ()))
+            discovery = server._tcp_discovery
+            return len(server.connections.clients()) + len(getattr(discovery, "_handshakes", ()))
 
         async with asyncio.timeout(10):
             while accepted() < MAX_CONNECTIONS:
@@ -121,9 +122,9 @@ async def test_unauthenticated_tcp_sockets_do_not_hold_admitted_capacity(tmp_pat
         assert "result" in json.loads(line)
         assert len(server.connections.clients()) == 1, "an unauthenticated TCP socket entered the registry"
         assert await asyncio.wait_for(sockets[0][0].read(), 10) == b"", "the oldest pending socket stayed open"
-        from zeta.server.server import MAX_TCP_HANDSHAKES
+        from zeta.server.transport import MAX_TCP_HANDSHAKES
 
-        assert len(server._tcp_handshakes) <= MAX_TCP_HANDSHAKES
+        assert len(server._tcp_discovery._handshakes) <= MAX_TCP_HANDSHAKES
 
         await asyncio.wait_for(server.close(), 10)
         # read() returns only at EOF, so finishing proves shutdown closed the admitted client.
