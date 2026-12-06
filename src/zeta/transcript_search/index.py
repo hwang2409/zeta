@@ -283,8 +283,14 @@ class TranscriptIndex:
                             )
                     except TranscriptLoadError as corrupt:
                         skipped.append(_skip_message(source.session_id, corrupt))
-            # The new generation re-read every linked source; older marks are moot.
-            self._write_dirty({})
+            # The new generation re-read these sources; their older marks are moot.
+            # A marked session outside ``sources`` (not linked yet) keeps its mark.
+            rebuilt = {source.session_id for source in sources}
+            dirty = self._read_dirty()
+            if rebuilt & dirty.keys():
+                self._write_dirty(
+                    {key: entry for key, entry in dirty.items() if key not in rebuilt}
+                )
             return replace(self._status(), skipped=tuple(skipped))
         except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
             raise TranscriptIndexError(
@@ -360,31 +366,39 @@ class TranscriptIndex:
                 source = TranscriptSource(
                     session_id, Path(entry["session_dir"]), self.project_id
                 )
-            try:
-                if not source.conversation_path.exists():
-                    # A deleted session has nothing left to index.
-                    self._clear_dirty(session_id, entry["mark"])
-                    continue
-                try:
-                    self.append(source)
-                except TranscriptLoadError as corrupt:
-                    # Retrying cannot fix a corrupt transcript; the first
-                    # refresh after repair marks it again.
-                    failure = failure or corrupt
-                self._clear_dirty(session_id, entry["mark"])
-            except (
-                OSError,
-                sqlite3.Error,
-                TranscriptIndexError,
-                TypeError,
-                ValueError,
-            ) as exc:
-                failure = failure or exc
+            outcome = self._index_marked(source, entry["mark"])
+            failure = failure or outcome
         if isinstance(failure, TranscriptIndexError):
             raise failure
         if failure is not None:
             # Callers add the "could not refresh transcript index" context.
             raise TranscriptIndexError(str(failure)) from failure
+
+    def _index_marked(self, source: TranscriptSource, mark: str) -> Exception | None:
+        """Index one marked source; return its failure instead of raising."""
+
+        try:
+            if not source.conversation_path.exists():
+                # A deleted session has nothing left to index.
+                self._clear_dirty(source.session_id, mark)
+                return None
+            failure: Exception | None = None
+            try:
+                self.append(source)
+            except TranscriptLoadError as corrupt:
+                # Retrying cannot fix a corrupt transcript; the first
+                # refresh after repair marks it again.
+                failure = corrupt
+            self._clear_dirty(source.session_id, mark)
+            return failure
+        except (
+            OSError,
+            sqlite3.Error,
+            TranscriptIndexError,
+            TypeError,
+            ValueError,
+        ) as exc:
+            return exc
 
     def _read_dirty(self) -> dict[str, dict[str, str]]:
         try:

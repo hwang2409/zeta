@@ -1730,9 +1730,13 @@ def test_deleted_marked_session_does_not_fail_later_refreshes(
 
     assert not index.dirty_path.exists(), "deleted session kept its dirty mark"
     assert _result_ids(index, "live")
-    index.mark_dirty([TranscriptSource("unlinked", tmp_path / "sessions" / "x")])
+    index.mark_dirty([live, TranscriptSource("unlinked", tmp_path / "sessions" / "x")])
     index.rebuild([live])
-    assert not index.dirty_path.exists(), "rebuild kept stale dirty marks"
+    # The rebuild did not read "unlinked", so its pending turn must stay marked.
+    marks = json.loads(index.dirty_path.read_bytes()) if index.dirty_path.exists() else {}
+    assert list(marks) == ["unlinked"], (
+        "rebuild cleared marks of sessions it did not re-read"
+    )
 
 
 def test_mark_written_during_refresh_survives_the_refresh(
