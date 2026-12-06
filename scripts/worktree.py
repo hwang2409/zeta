@@ -146,7 +146,7 @@ def prepare(repo: Repo, name: str, branch: str, base: str, owner: str, sync_comm
             raise Refused(f"`{sync_command}` failed (is uv.lock out of date with pyproject.toml?); {orphan}")
         python = path / ".venv" / "bin" / "python"
         probe = subprocess.run(
-            [str(python), "-I", "-c", "import zeta; print(zeta.__file__)"],
+            [str(python), "-I", "-B", "-c", "import zeta; print(zeta.__file__)"],
             cwd=path, env=env, capture_output=True, text=True, timeout=GIT_TIMEOUT, check=False,
         )
         imported = probe.stdout.strip()
@@ -172,10 +172,14 @@ def prepare(repo: Repo, name: str, branch: str, base: str, owner: str, sync_comm
 
 def cleanup(repo: Repo, name: str, owner: str, apply: bool) -> None:
     path = repo.path(name)
+    no_receipt = f"{name} has no receipt; this command does not touch worktrees it did not prepare"
+    # check before the lock so a receipt-less name gets no lock file (list reads lock files as prepare attempts)
+    if repo.read_receipt(name) is None:
+        raise Refused(no_receipt)
     with repo.locked(name):
         receipt = repo.read_receipt(name)
         if receipt is None:
-            raise Refused(f"{name} has no receipt; this command does not touch worktrees it did not prepare")
+            raise Refused(no_receipt)
         if receipt.get("owner") != owner:
             raise Refused(f"{name} is owned by {receipt.get('owner')!r}, not {owner!r}")
         if Path(receipt.get("path", "")) != path:
