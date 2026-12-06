@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import fcntl
 import hmac
 import json
@@ -11,6 +12,7 @@ import logging
 import os
 import secrets
 import signal
+import socket
 import stat
 import sys
 import time
@@ -27,8 +29,9 @@ from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
 from websockets.protocol import State
 
+from .._unix_permissions import prepare_socket_directory
 from ..core.thread_call import run_owned_thread_call
-from ..locking import open_created
+from ..locking import open_created, socket_lock
 from ..runtime.offload import await_joined_offload
 from .protocol import MAX_FRAME_BYTES, ErrorDescriptor, ProtocolError
 
@@ -38,6 +41,104 @@ if TYPE_CHECKING:
 _UPGRADE_TIMEOUT = 5
 _LOGGER = logging.getLogger("zeta.server.websocket")
 _LOGGER.disabled = True
+
+
+class ServerAlreadyListeningError(RuntimeError):
+    def __init__(self, path: Path) -> None:
+        super().__init__(f"a server is already listening on {path}")
+
+
+class _UnixSocketListener:
+    def __init__(
+        self,
+        path: Path,
+        server: asyncio.AbstractServer,
+        lock_fd: int,
+        identity: tuple[int, int],
+    ) -> None:
+        self.path = path
+        self.server = server
+        self._lock_fd = lock_fd
+        self._identity = identity
+
+    @classmethod
+    async def start(
+        cls,
+        path: Path,
+        accept: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]],
+    ) -> _UnixSocketListener:
+        await asyncio.to_thread(prepare_socket_directory, path.parent)
+        lock_fd = os.open(
+            f"{path}.lock",
+            os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW,
+            0o600,
+        )
+        try:
+            try:
+                with socket_lock():
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ServerAlreadyListeningError(path) from exc
+            cls._prepare_path(path)
+            unix_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            identity: tuple[int, int] | None = None
+            try:
+                unix_socket.bind(str(path))
+                socket_stat = path.lstat()
+                identity = (socket_stat.st_dev, socket_stat.st_ino)
+                os.chmod(path, 0o600)
+                server = await asyncio.start_unix_server(
+                    accept, sock=unix_socket, limit=MAX_FRAME_BYTES + 1
+                )
+                return cls(path, server, lock_fd, identity)
+            except BaseException:
+                unix_socket.close()
+                if identity is not None:
+                    cls._unlink_if_owned(path, identity)
+                raise
+        except BaseException:
+            os.close(lock_fd)
+            raise
+
+    async def close(self) -> None:
+        try:
+            self.server.close()
+            await self.server.wait_closed()
+            self._unlink_if_owned(self.path, self._identity)
+        finally:
+            os.close(self._lock_fd)
+
+    @classmethod
+    def _prepare_path(cls, path: Path) -> None:
+        try:
+            path_stat = path.lstat()
+        except FileNotFoundError:
+            return
+        if not stat.S_ISSOCK(path_stat.st_mode):
+            raise RuntimeError(f"refusing to replace non-socket path: {path}")
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            probe.settimeout(0.2)
+            probe.connect(str(path))
+        except OSError as exc:
+            if exc.errno not in {errno.ECONNREFUSED, errno.ENOENT}:
+                raise RuntimeError(f"could not inspect socket: {path}") from exc
+        else:
+            raise ServerAlreadyListeningError(path)
+        finally:
+            probe.close()
+        cls._unlink_if_owned(path, (path_stat.st_dev, path_stat.st_ino))
+
+    @staticmethod
+    def _unlink_if_owned(path: Path, identity: tuple[int, int]) -> None:
+        try:
+            path_stat = path.lstat()
+        except FileNotFoundError:
+            return
+        if (path_stat.st_dev, path_stat.st_ino) == identity:
+            with contextlib.suppress(FileNotFoundError):
+                path.unlink()
+
 
 
 def validate_origins(origins: Sequence[str]) -> tuple[str, ...]:

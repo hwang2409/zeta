@@ -3529,7 +3529,14 @@ fields, as with the other 1.1 extensions. No feature negotiation is required.
 
 1. The server processes complete request lines in order. It parses inbound
    frames and serializes all responses and notifications through one bounded
-   codec and one write lock.
+   codec and one write lock. One exception, the control lane: after `hello`,
+   an `abort`, `approve`, `deny`, or `ping` request that arrives while an
+   earlier request on the same connection is still running starts at once, so
+   its response can come before the earlier response. All other requests
+   (and errors for malformed frames) stay strictly serial in wire order, even
+   when a control request arrives between them. Read-ahead is bounded to one
+   maximum frame size (1 MiB) of queued input; a control request behind more
+   queued input waits for the running request. Match responses by `id`.
 2. The client sends `hello` first. Any rejected first request closes the client
    after its error response. A successful `hello` enables session operations.
 3. `send` returns its acknowledgement before `turn_start`. Stream events keep
@@ -4181,4 +4188,4 @@ observers are limited to `list_sessions`, `status`, `session_tree`, `session_his
 
 observer `list_sessions` returns the same catalog rows, fields, bounded `first_message_preview` values, frame-size handling, and `list_sessions_paging` `offset`/`limit`/`next_offset` behavior as a controller. Both roles use one shared catalog projection. The observer remains read-only; project-filtered catalog requests remain unavailable.
 
-this is serve-only; no tui surface is added. serve owns connection output. each claimed connection has one retained-output bound of 256 frames or 4 MiB. the bound includes the frame being written, queued ordinary frames, and one reserved overflow error. a controller that exceeds the bound receives `-32011` (`controller output overflow`) when output can progress; an observer receives `-32011` (`observer output overflow`). after the error, the connection closes. if output cannot progress within the 1.0-second overflow deadline, serve aborts the transport and closes the connection without promising delivery of the error or a websocket close frame. requests are read and dispatched sequentially.
+this is serve-only; no tui surface is added. serve owns connection output. each claimed connection has one retained-output bound of 256 frames or 4 MiB. the bound includes the frame being written, queued ordinary frames, and one reserved overflow error. a controller that exceeds the bound receives `-32011` (`controller output overflow`) when output can progress; an observer receives `-32011` (`observer output overflow`). after the error, the connection closes. if output cannot progress within the 1.0-second overflow deadline, serve aborts the transport and closes the connection without promising delivery of the error or a websocket close frame. requests are read and dispatched sequentially, except the control lane (see "ordering and lifecycle rules").
