@@ -97,6 +97,8 @@ class Sampler:
     cProfile on 3.12 hooks every thread through one call stack (sys.monitoring), so to_thread
     work corrupts its times. Each tick counts a function once if it is on any working stack
     (cumulative) or is the leaf of one (self). Keys are file and qualname only, never values.
+    A tick lands where the running thread gives up the GIL, so self time leans toward sleep and
+    I/O call sites; read cumulative shares for attribution.
     """
 
     INTERVAL = 0.002
@@ -115,8 +117,15 @@ class Sampler:
 
     def run(self):
         own = threading.get_ident()
+        wall, cpu = time.perf_counter(), time.process_time()
         while not self.stopped.wait(self.INTERVAL):
-            bucket = self.phases.setdefault(self.phase, {'ticks': 0, 'idle': 0, 'cum': {}, 'self': {}})
+            bucket = self.phases.setdefault(self.phase, {'ticks': 0, 'idle': 0, 'wall': 0.0, 'cpu': 0.0,
+                                                         'cum': {}, 'self': {}})
+            # Process CPU next to wall time separates waiting (sleep, I/O) from work per phase.
+            now_wall, now_cpu = time.perf_counter(), time.process_time()
+            bucket['wall'] += now_wall - wall
+            bucket['cpu'] += now_cpu - cpu
+            wall, cpu = now_wall, now_cpu
             bucket['ticks'] += 1
             leaves, seen = set(), set()
             for ident, frame in sys._current_frames().items():
@@ -148,6 +157,7 @@ class Sampler:
             return [[name, count, round(100 * count / ticks, 2)] for name, count in ranked]
 
         return {phase: {'interval_ms': self.INTERVAL * 1000, 'ticks': b['ticks'],
+                        'wall_ms': round(b['wall'] * 1000), 'cpu_ms': round(b['cpu'] * 1000),
                         'idle_pct': round(100 * b['idle'] / b['ticks'], 2),
                         'cumulative': top(b['cum'], b['ticks']), 'self': top(b['self'], b['ticks'])}
                 for phase, b in self.phases.items() if b['ticks']}
@@ -508,7 +518,6 @@ async def replay(home, session_id, budget, sampler=None):
                     raise ReplayError(f'recomposition did not settle: cycle {cycle}, markers {markers}, after {after}')
                 marker = markers[-1]
                 marker['plans'] = [p for p in plans if p['outcome'] == 'marker']
-                marker['summary_records'] = await asyncio.to_thread(summary_records, store)
                 plans.clear()
                 marker['count'] = store.compaction_marker_count() - marker_count
                 if previous is not None:
@@ -532,6 +541,8 @@ async def replay(home, session_id, budget, sampler=None):
                 elapsed.append((time.perf_counter_ns() - start) / 1e6)
                 if sampler:
                     sampler.phase = 'oracle'
+                # Diagnostic recall scan: outside the timed cycle; memory drain does not write the store.
+                marker['summary_records'] = await asyncio.to_thread(summary_records, store)
                 state = reconciler.state
                 # Oversized real rows end as durable terminal receipts; the cursor still has to pass them.
                 terminal = [[r.seq_start, r.seq_end, r.attempt_count, r.validation_summary]
