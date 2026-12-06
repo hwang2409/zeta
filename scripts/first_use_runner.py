@@ -11,6 +11,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import math
 import os
 import pty
 import re
@@ -28,7 +29,7 @@ import threading
 import traceback
 import tty
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum, StrEnum
 from pathlib import Path
@@ -787,9 +788,9 @@ class ServeObserver:
     async def _list(self) -> Observation:
         return self._runtime.observe(Source.CHILD_LIST, await self._rpc("child_run_list", session_id=self._session))
 
-    async def wait_started(self, task: str) -> Observation:
+    async def wait_started(self, task: str, *, timeout: float | None = None) -> Observation:
         expected = f"child_started for {task!r} with status 'running' and matching run identity"
-        async with _wait(self._runtime, Stage.SERVE, expected, REQUEST_TIMEOUT) as wait:
+        async with _wait(self._runtime, Stage.SERVE, expected, REQUEST_TIMEOUT if timeout is None else timeout) as wait:
             while True:
                 history = wait.seen(await self.session_history())
                 for row in _rows(history.value, "messages"):
@@ -808,9 +809,10 @@ class ServeObserver:
                     return self._runtime.observe(runs.source, _require_state(child, run_id, "running"))
                 await self._runtime.retry()
 
-    async def wait_terminal(self, run_id: str, state: Terminal) -> Observation:
+    async def wait_terminal(self, run_id: str, state: Terminal, *, timeout: float | None = None) -> Observation:
         expected = f"child_ended/list/events status {state!r} and child_run_history for {run_id!r}"
-        async with _wait(self._runtime, Stage.CANCEL, expected, REQUEST_TIMEOUT) as wait:
+        stage = Stage.SERVE if state is Terminal.COMPLETED else Stage.CANCEL
+        async with _wait(self._runtime, stage, expected, REQUEST_TIMEOUT if timeout is None else timeout) as wait:
             if not isinstance(state, Terminal):
                 raise RunnerError("expected a terminal lifecycle state")
             while True:
@@ -835,19 +837,40 @@ class ServeObserver:
         return self._runtime.observe(Source.CHILD_EVENTS, {"ended": ended, "listed": listed,
                                                            "events": child, "history": detail.value, "receipt": receipt})
 
-    async def wait_cancel_result(self, run_id: str) -> Observation:
+    async def wait_cancel_result(self, run_id: str, *, timeout: float | None = None,
+                                 exact_tool: bool = False) -> Observation:
         expected = f"agent_cancel result 'cancellation_confirmed' for {run_id!r}"
-        async with _wait(self._runtime, Stage.CANCEL, expected, REQUEST_TIMEOUT) as wait:
+        async with _wait(self._runtime, Stage.CANCEL, expected, REQUEST_TIMEOUT if timeout is None else timeout) as wait:
             while True:
                 history = wait.seen(await self.session_history())
-                for row in _rows(history.value, "messages"):
+                rows = _rows(history.value, "messages")
+                for row in rows:
                     result = row.get("tool_result")
                     content = result.get("structured_content") if isinstance(result, dict) else None
-                    if isinstance(content, dict) and content.get("handle") == run_id:
-                        if content.get("status") != "cancellation_confirmed":
-                            raise RunnerError(f"agent_cancel result: {content}")
-                        return self._runtime.observe(history.source, content)
+                    if not isinstance(content, dict) or content.get("handle") != run_id:
+                        continue
+                    if content.get("status") != "cancellation_confirmed":
+                        raise RunnerError(f"agent_cancel result: {content}")
+                    value = _exact_cancel_confirmation(rows, row, result, run_id) if exact_tool else content
+                    return self._runtime.observe(history.source, value)
                 await self._runtime.retry()
+
+
+def _exact_cancel_confirmation(rows: list[dict[str, Any]], row: dict[str, Any], result: dict[str, Any],
+                               run_id: str) -> dict[str, Any]:
+    call_id = result.get("tool_call_id")
+    if (row.get("role") != "tool" or result.get("is_error") is not False
+            or result.get("is_canceled", False) is not False
+            or result.get("content") != f"agent cancellation confirmed: {run_id}"
+            or not isinstance(call_id, str) or not call_id):
+        raise RunnerError("invalid agent_cancel confirmation")
+    calls = [call for message in rows if message.get("role") == "assistant"
+             and isinstance(blocks := message.get("content"), list)
+             for block in blocks if isinstance(block, dict) and block.get("type") == "tool_use"
+             and isinstance(call := block.get("tool_call"), dict) and call.get("id") == call_id]
+    if len(calls) != 1 or calls[0].get("name") != "agent_cancel" or calls[0].get("arguments") != {"handle": run_id}:
+        raise RunnerError("invalid agent_cancel confirmation")
+    return {"call": calls[0], "result": row}
 
 
 def _run_row(rows: list[dict], run_id: str) -> dict | None:
@@ -899,8 +922,9 @@ def _observer_endpoint(runtime: _Runtime) -> tuple[str, Path] | None:
     return desc.session_id, path
 
 
-async def _connect(runtime: _Runtime, surface: Surface) -> ServeObserver:
-    expected = f"{surface} production socket and negotiated {_FEATURES[1:]} for ollama/{MODEL}"
+async def _connect(runtime: _Runtime, surface: Surface, *, history_fidelity: bool = False) -> ServeObserver:
+    features = [*_FEATURES, "session_history_fidelity"] if history_fidelity else _FEATURES
+    expected = f"{surface} production socket and negotiated {features[1:]} for ollama/{MODEL}"
     async with _wait(runtime, Stage.SERVE, expected, STARTUP_TIMEOUT) as wait:
         while True:
             endpoint = _observer_endpoint(runtime) if surface is Surface.TUI else (None, runtime.private / "serve.sock")
@@ -916,9 +940,9 @@ async def _connect(runtime: _Runtime, surface: Surface) -> ServeObserver:
                     pass
             await runtime.retry()
         peer = runtime.peer = ServeObserver(runtime, reader, writer, session)
-        hello = await peer._rpc("hello", protocol_version="1.2", features=_FEATURES,
+        hello = await peer._rpc("hello", protocol_version="1.2", features=features,
                                role="observer" if surface is Surface.TUI else "controller")
-        if not set(_FEATURES[1:]).issubset(hello.get("capabilities", {}).get("features", [])):
+        if not set(features[1:]).issubset(hello.get("capabilities", {}).get("features", [])):
             raise RunnerError(f"production hello did not negotiate child observation features: {hello}")
         if surface is Surface.SERVE:
             created = await peer._rpc("new_session", provider="ollama", model=MODEL)
@@ -950,10 +974,10 @@ class RunContext:
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         _write(target, text.encode())
 
-    async def serve(self) -> ServeObserver:
+    async def serve(self, *, history_fidelity: bool = False) -> ServeObserver:
         if self._runtime.peer is not None:
             return self._runtime.peer
-        return await _connect(self._runtime, Surface.TUI)
+        return await _connect(self._runtime, Surface.TUI, history_fidelity=history_fidelity)
 
     async def submit_tui(self, text: str) -> None:
         if self._runtime.master is None or not text or any(ord(char) < 32 or ord(char) == 127 for char in text):
@@ -992,8 +1016,7 @@ class RunContext:
         if observation._witness is not self._runtime.witness:
             self._required[assertion] = "failed"
             raise RunnerError("assertion requires an observation from this run's production surface")
-        if type(assertion) is _Native and assertion in (_Native.LIVE, _Native.TERMINAL_TUI):
-            name = "tui-live.txt" if assertion is _Native.LIVE else "tui-terminal.txt"
+        if name := _TUI_CAPTURES.get((type(assertion), assertion)):
             evidence.capture(name, str(observation.value))
             observed = {"source": observation.source, "capture": name}
         else:
@@ -1399,14 +1422,319 @@ def native_child_cancel_scenario() -> Scenario:
                     lambda ctx: ctx.prepare_file("project", "first-use.txt", "private input\n"))
 
 
+class _Agy(StrEnum):
+    READY = "tui_ready"
+    COMPLETE_STARTED = "complete_started_serve"
+    COMPLETE_PROGRESS = "complete_progress_serve"
+    COMPLETE_LIVE = "complete_progress_tui"
+    COMPLETE_TERMINAL = "complete_terminal_serve"
+    COMPLETE_HISTORY = "complete_result_history"
+    COMPLETE_CARD = "complete_terminal_tui"
+    CANCEL_STARTED = "cancel_started_serve"
+    CANCEL_PROGRESS = "cancel_progress_serve"
+    CANCEL_LIVE = "cancel_progress_tui"
+    CANCEL_RESULT = "cancel_result"
+    CANCEL_TERMINAL = "cancel_terminal_serve"
+    CANCEL_HISTORY = "cancel_history_preserved"
+    CANCEL_CARD = "cancel_terminal_tui"
+
+
+_TUI_CAPTURES = {
+    (_Native, _Native.LIVE): "tui-live.txt",
+    (_Native, _Native.TERMINAL_TUI): "tui-terminal.txt",
+    (_Agy, _Agy.COMPLETE_LIVE): "tui-complete-live.txt",
+    (_Agy, _Agy.COMPLETE_CARD): "tui-complete-terminal.txt",
+    (_Agy, _Agy.CANCEL_LIVE): "tui-cancel-live.txt",
+    (_Agy, _Agy.CANCEL_CARD): "tui-cancel-terminal.txt",
+}
+_AGY_MODEL = "gemini-4-neon-high"
+_AGY_PRESET = "agy-first-use"
+_AGY_PROFILE_BODY = "Run the one-shot offline task."
+_AGY_STEP = "turn 1: thinking"
+_AGY_RESULT = "offline agy result"
+_AGY_CANCELED = "background child canceled"
+_AGY_RELEASE = "release-first-use"
+
+
+@dataclass(frozen=True, slots=True)
+class _AgyChild:
+    terminal: Terminal
+    description: str
+    task: str
+
+    @property
+    def initial_prompt(self) -> str:
+        return f"{_AGY_PROFILE_BODY}\n\n{self.task}"
+
+
+_AGY_COMPLETE = _AgyChild(Terminal.COMPLETED, "agy complete", "first-use-agy-complete-task")
+_AGY_CANCEL = _AgyChild(Terminal.CANCELED, "agy cancel", "first-use-agy-cancel-task")
+
+
+def _agy_dict(obs: Observation, source: Source) -> dict[str, Any]:
+    if obs.source is not source or not isinstance(obs.value, dict):
+        raise _WaitError(source, obs, RunnerError("invalid observation source or shape"))
+    return obs.value
+
+
+def _agy_result(value: object, terminal: Terminal) -> bool:
+    from zeta.agent.receipt import has_agent_receipt_suffix
+
+    if not isinstance(value, str):
+        return False
+    if has_agent_receipt_suffix(value):
+        value, _, _, _, error, canceled = value.rsplit(" · ", 5)
+        flag = "true" if terminal is Terminal.CANCELED else "false"
+        if (error, canceled) != ("error=false", f"canceled={flag}"):
+            return False
+    return value == (_AGY_RESULT if terminal is Terminal.COMPLETED else _AGY_CANCELED)
+
+
+def _require_agy_row(obs: Observation, run_id: str, state: str, description: str, *,
+                     result: bool = False) -> tuple[float, str]:
+    from zeta.core.store._child_runs import parse_child_run_id
+
+    try:
+        sources = (Source.SESSION_HISTORY, Source.CHILD_LIST) if state == "running" else (Source.CHILD_EVENTS,)
+        if obs.source not in sources or not isinstance(run_id, str):
+            raise RunnerError("invalid child observation source or run ID")
+        row = _require_state(obs.value, run_id, state)
+        session = run_id.partition(":")[0]
+        _, parent = parse_child_run_id(session, run_id)
+        if (parent is not None or row.get("session_id") != session or row.get("parent_run_id", "missing") is not None
+                or row.get("execution_kind") != "external" or row.get("harness") != "agy"
+                or row.get("model") != _AGY_MODEL or row.get("description") != description
+                or row.get("accepts_follow_ups") is not False):
+            raise RunnerError("invalid external child identity, description, or model")
+        elapsed, step = row.get("elapsed_seconds"), row.get("current_step")
+        if type(elapsed) not in (float, int) or not math.isfinite(elapsed) or elapsed < 0:
+            raise RunnerError("invalid elapsed_seconds")
+        if not isinstance(step, str) or not step.strip() or len(step) > 3998:
+            raise RunnerError("invalid current_step")
+        if any(type(count := row.get(key)) is not int or count < 0 for key in ("turns_used", "tool_count")):
+            raise RunnerError("invalid child counters")
+        finished_at = row.get("finished_at", "missing")
+        finished = isinstance(finished_at, str) and bool(finished_at.strip())
+        if "terminal_error" in row or not (finished_at is None if state == "running" else finished):
+            raise RunnerError("invalid terminal fields")
+        if state == "running":
+            if "final_result" in row or step not in ("starting", _AGY_STEP):
+                raise RunnerError("invalid running progress or final_result")
+        elif (step != state or (result or "final_result" in row)
+              and not _agy_result(row.get("final_result"), Terminal(state))):
+            raise RunnerError("invalid terminal step or final_result")
+        return float(elapsed), step
+    except (ValueError, OverflowError, RunnerError) as exc:
+        raise _WaitError(f"agy {state} row for {description!r}", obs, exc) from exc
+
+
+def _require_agy_history(obs: Observation, child: _AgyChild, *, completed: bool = False) -> str:
+    # The history payload has no run_id. Match the unique submitted task and
+    # preserve the same persisted user message ID across cancellation.
+    page = _agy_dict(obs, Source.CHILD_HISTORY)
+    try:
+        messages = _rows(page, "messages")
+        expected = [("user", child.initial_prompt)]
+        if completed:
+            expected.append(("assistant", _AGY_RESULT))
+        if len(messages) != len(expected):
+            raise RunnerError("unexpected number of first-use child messages")
+        ids: set[str] = set()
+        for row, (role, text) in zip(messages, expected, strict=True):
+            message_id = row.get("id")
+            if (not isinstance(message_id, str) or not message_id.strip() or len(message_id) > 256
+                    or message_id in ids or row.get("role") != role
+                    or row.get("content") != [{"type": "text", "text": text}]):
+                raise RunnerError(f"invalid {role} message identity or exact text block")
+            ids.add(message_id)
+        return messages[0]["id"]
+    except RunnerError as exc:
+        raise _WaitError(f"exact child history for {child.description!r}", obs, exc) from exc
+
+
+def _agy_card(obs: Observation, child: _AgyChild, run_id: str, state: str) -> bool:
+    if obs.source is not Source.TUI or not isinstance(obs.value, str):
+        return False
+    running = state == "running"
+    user = [f"user: {line}".rstrip() for line in child.initial_prompt.splitlines()]
+    title = re.escape(child.description)
+    seconds = r"([0-9]{1,12}\.[0-9])s"
+    if running:
+        header = rf"{title} · {seconds} · [0-9]+ turns · depth 1 · {_AGY_MODEL} · running"
+        body = [_AGY_STEP, *user]
+    else:
+        _, separator, leaf = run_id.partition(":")
+        if not separator or not re.fullmatch(r"[1-9][0-9]*", leaf):
+            return False
+        short = f":{leaf}"
+        header = rf"{title} {short} · {state} · [0-9]+ turns · {seconds} · [0-9]+ tool calls · {_AGY_MODEL}"
+        body = ([*user, f"assistant: {_AGY_RESULT}"] if state == Terminal.COMPLETED else [_AGY_CANCELED, *user])
+    for card in re.findall(r"(?ms)^ *╭[^\n]*╮ *\n(.*?)^ *╰[^\n]*╯ *$", obs.value):
+        lines = card.splitlines()
+        if not all(re.fullmatch(r" *│[^\n]*│ *", line) for line in lines):
+            continue
+        title_line, *tail = [line.strip(" │") for line in lines] or [""]
+        if (match := re.fullmatch(header, title_line)) and (not running or float(match[1]) > 0) and tail == body:
+            return True
+    return False
+
+
+async def _wait_agy_card(tui: TuiObserver, child: _AgyChild, run_id: str, state: str, timeout: float) -> Observation:
+    async with _wait(tui._runtime, Stage.TUI, f"exact agy {state} card for {run_id!r}", timeout) as wait:
+        while True:
+            obs = wait.seen(tui.capture())
+            if _agy_card(obs, child, run_id, state):
+                return obs
+            await tui._runtime.retry()
+
+
+async def _wait_agy_progress(serve: ServeObserver, child: _AgyChild, run_id: str, started: float,
+                             timeout: float) -> Observation:
+    runtime = serve._runtime
+    async with _wait(runtime, Stage.SERVE, f"agy progress and elapsed advance for {run_id!r}", timeout) as wait:
+        while True:
+            obs = wait.seen(await serve._list())
+            rows = _rows(_agy_dict(obs, Source.CHILD_LIST), "runs")
+            matches = [row for row in rows if row.get("run_id") == run_id]
+            if len(matches) != 1:
+                raise RunnerError(f"expected one list row for {run_id!r}")
+            progress = wait.seen(runtime.observe(Source.CHILD_LIST, matches[0]))
+            elapsed, step = _require_agy_row(progress, run_id, "running", child.description)
+            if elapsed > started and step == _AGY_STEP:
+                return progress
+            await runtime.retry()
+
+
+def _prepare_agy(ctx: RunContext) -> None:
+    runtime = ctx._runtime
+    fixture_dir = runtime.root / "tests/fixtures"
+    fixture = fixture_dir / "acp_agent.py"
+    python = Path(sys.executable)
+    python_dir = Path(sys.prefix) / "bin"
+    # A venv launcher may be a symlink to the interpreter that created it.
+    base_python = Path(sys._base_executable).resolve()
+    if (not fixture.is_absolute() or fixture.resolve() != fixture or not fixture.is_file()
+            or not python.is_absolute() or python.parent != python_dir
+            or not python.is_file() or not os.access(python, os.X_OK)
+            or not (python.resolve().is_relative_to(python_dir.resolve()) or python.resolve() == base_python)
+            or runtime.cwd != runtime.cwd.resolve() or not runtime.cwd.is_dir()):
+        raise RunnerError("unsafe agy fixture, Python, or disposable project path")
+    ctx.prepare_file("zeta", f"agents/{_AGY_PRESET}.md", (
+        f"---\nname: {_AGY_PRESET}\ndescription: offline external profile\nharness: agy\n"
+        f"accepts_follow_ups: false\n---\n{_AGY_PROFILE_BODY}\n"
+    ))
+    ctx.prepare_file("zeta", "acp.json", json.dumps({"agents": {
+        "agy": {"command": str(python), "args": [str(fixture), "first-use"]},
+    }}) + "\n")
+
+
+def agy_offline_scenario() -> Scenario:
+    cancel_prompt = "first-use-agy-confirm-cancel"
+    launches = {f"first-use-agy-{child.terminal}": child for child in (_AGY_COMPLETE, _AGY_CANCEL)}
+    cwd: Path | None = None
+    cancel_id: str | None = None
+
+    def prepare(ctx: RunContext) -> None:
+        nonlocal cwd
+        _prepare_agy(ctx)
+        cwd = ctx._runtime.cwd
+
+    def provider(chat: Chat) -> Reply:
+        for index in reversed(range(len(chat.messages))):
+            message = chat.messages[index]
+            if message["role"] != "user":
+                continue
+            text = message["content"]
+            tools = {m.get("tool_name") for m in chat.messages[index + 1:] if m["role"] == "tool"}
+            if text in launches:
+                if "agent" not in tools:
+                    if cwd is None:
+                        raise RunnerError("agy private setup missing")
+                    child = launches[text]
+                    return Reply(tool="agent", arguments={"prompt": child.task, "description": child.description,
+                                 "preset": _AGY_PRESET, "background": True, "model": _AGY_MODEL, "cwd": str(cwd)})
+                break
+            if text == cancel_prompt:
+                if "agent_cancel" not in tools:
+                    if cancel_id is None:
+                        raise RunnerError("agy cancel child not observed")
+                    return Reply(tool="agent_cancel", arguments={"handle": cancel_id})
+                break
+            # The product may wake a parent turn on terminal notifications.
+            break
+        return Reply(text="first-use parent turn complete")
+
+    async def journey(ctx: RunContext, tui: TuiObserver | ServeObserver) -> None:
+        from zeta.acp.client import PROMPT_SECONDS, STARTUP_SECONDS
+
+        nonlocal cancel_id
+        if not isinstance(tui, TuiObserver) or cwd is None:
+            raise RunnerError("agy requires prepared TUI")
+        ctx.pass_assertion(_Agy.READY, await tui.wait_ready())
+        serve = await ctx.serve(history_fidelity=True)
+        seen: set[str] = set()
+        a = _Agy
+        for (prompt, child), ids in zip(launches.items(), (
+            (a.COMPLETE_STARTED, a.COMPLETE_PROGRESS, a.COMPLETE_LIVE, a.COMPLETE_TERMINAL, a.COMPLETE_HISTORY, a.COMPLETE_CARD),
+            (a.CANCEL_STARTED, a.CANCEL_PROGRESS, a.CANCEL_LIVE, a.CANCEL_TERMINAL, a.CANCEL_HISTORY, a.CANCEL_CARD),
+        ), strict=True):
+            start_id, progress_id, live_id, terminal_id, history_id, card_id = ids
+            await ctx.submit_tui(prompt)
+            started = await serve.wait_started(child.description, timeout=STARTUP_SECONDS)
+            run_id = _agy_dict(started, Source.SESSION_HISTORY).get("run_id")
+            elapsed, step = _require_agy_row(started, run_id, "running", child.description)
+            if run_id in seen or run_id.partition(":")[0] != serve._session or step != "starting":
+                raise _WaitError("distinct agy child_started in the observed session", started, RunnerError("invalid start"))
+            seen.add(run_id)
+            ctx._runtime.diagnostics.append({"agy_child": run_id, "description": child.description})
+            ctx.pass_assertion(start_id, started)
+            completed = child.terminal is Terminal.COMPLETED
+            # The start marker precedes the ACP handshake. Progress proves prompt dispatch.
+            ctx.pass_assertion(progress_id, await _wait_agy_progress(serve, child, run_id, elapsed, STARTUP_SECONDS))
+            async with asyncio.timeout(PROMPT_SECONDS):
+                ctx.pass_assertion(live_id, await _wait_agy_card(tui, child, run_id, "running", PROMPT_SECONDS))
+                if completed:
+                    # Control only: the synthetic peer may reply after both live proofs.
+                    if cwd != cwd.resolve():
+                        raise RunnerError("unsafe agy release directory")
+                    _write(cwd / _AGY_RELEASE, b"")
+                else:
+                    async with _wait(ctx._runtime, Stage.CANCEL, "pre-cancel child history", REQUEST_TIMEOUT) as wait:
+                        pre_cancel = wait.seen(await serve.child_history(run_id))
+                        before = _require_agy_history(pre_cancel, child)
+                        ctx._runtime.evidence.row("observed", run_id=run_id, observation=pre_cancel.record())
+                    cancel_id = run_id
+                    await tui.wait_ready()
+                    await ctx.submit_tui(cancel_prompt)
+                    ctx.pass_assertion(a.CANCEL_RESULT, await serve.wait_cancel_result(
+                        run_id, timeout=PROMPT_SECONDS, exact_tool=True,
+                    ))
+                terminal = await serve.wait_terminal(run_id, child.terminal, timeout=PROMPT_SECONDS)
+                snapshot = _agy_dict(terminal, Source.CHILD_EVENTS)
+                for key in ("ended", "listed", "events"):
+                    row = replace(terminal, value=snapshot.get(key))
+                    _require_agy_row(row, run_id, child.terminal, child.description, result=key != "listed")
+                ctx.pass_assertion(terminal_id, terminal)
+                history = ctx._runtime.observe(Source.CHILD_HISTORY, snapshot.get("history"))
+                after = _require_agy_history(history, child, completed=completed)
+                if not completed and after != before:
+                    raise _WaitError("preserved agy cancel transcript", history, RunnerError("user message ID changed"))
+                ctx.pass_assertion(history_id, history)
+                ctx.pass_assertion(card_id, await _wait_agy_card(tui, child, run_id, child.terminal, PROMPT_SECONDS))
+                await tui.wait_ready()
+
+    return Scenario("agy-offline", frozenset({Surface.TUI}), tuple(_Agy), provider, journey, prepare)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--scenario", required=True, choices=("native-child-cancel",))
+    scenarios = {"native-child-cancel": native_child_cancel_scenario, "agy-offline": agy_offline_scenario}
+    parser.add_argument("--scenario", required=True, choices=scenarios)
     parser.add_argument("--evidence", required=True, type=Path)
     parser.add_argument("--surface", choices=list(Surface), type=Surface, default=Surface.TUI)
     args = parser.parse_args()
     try:
-        result = asyncio.run(run(native_child_cancel_scenario(), args.evidence, args.surface))
+        result = asyncio.run(run(scenarios[args.scenario](), args.evidence, args.surface))
     except (RunnerError, OSError) as exc:
         print(str(exc), file=sys.stderr)
         return 2

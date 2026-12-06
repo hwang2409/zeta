@@ -18,6 +18,17 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from zeta.acp import _child
+from zeta.acp import session as acp_session
+from zeta.agent import runner as agent_runner
+from zeta.agent.tool_results import validated_tool_result
+from zeta.core.abort import AbortSignal
+from zeta.core.store import ConversationStore
+from zeta.protocol.types import MESSAGE_ORIGIN_METADATA, MessageOrigin, ToolCall
+from zeta.runtime.loop import AgentLoop
+from zeta.skills import SkillCatalog
+from zeta.skills.agent_catalog import discover_session_agents
+
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/first_use_runner.py"
 SPEC = importlib.util.spec_from_file_location("first_use_runner", SCRIPT)
 runner = importlib.util.module_from_spec(SPEC)
@@ -954,3 +965,428 @@ async def test_native_terminal_card_from_retained_pane(case):
     else:
         assert case in {"retained", "cosmetic"}, f"invalid terminal card accepted: {case}"
         ctx.pass_assertion.assert_any_call(runner._Native.TERMINAL_TUI, runner.Observation(runner.Source.TUI, terminal))
+
+
+def agy_row(child, run_id, state="running", *, elapsed=0.2, step="turn 1: thinking"):
+    row = {"run_id": run_id, "execution_kind": "external", "harness": "agy", "model": "gemini-4-neon-high",
+               "session_id": "disposable", "parent_run_id": None, "description": child.description, "status": state,
+               "accepts_follow_ups": False, "elapsed_seconds": elapsed, "current_step": step,
+               "turns_used": 0, "tool_count": 0, "finished_at": None}
+    if state != "running":
+        canceled = state == "canceled"
+        answer = "background child canceled" if canceled else "offline agy result"
+        row.update(current_step=state, finished_at="2026-12-06T00:00:00Z", turns_used=int(not canceled),
+                   tool_count=int(not canceled), final_result=(
+                       f"{answer} · {int(not canceled)} turns · 0.2s · {int(not canceled)} tool calls"
+                       f" · error=false · canceled={str(canceled).lower()}"
+                   ))
+    return row
+
+
+def agy_history(child, *, completed=False):
+    text = f"Run the one-shot offline task.\n\n{child.task}"
+    messages = [{"id": f"user-{child.terminal}", "role": "user", "content": [{"type": "text", "text": text}]}]
+    if completed:
+        messages.append({"id": "assistant-1", "role": "assistant", "content": [{"type": "text", "text": "offline agy result"}]})
+    return {"messages": messages, "next_offset": None}
+
+
+def agy_card(child, state):
+    description = child.description
+    user = ["user: Run the one-shot offline task.", "user:", f"user: {child.task}"]
+    if state == "running":
+        lines = [f"{description} · 0.2s · 0 turns · depth 1 · gemini-4-neon-high · running",
+                 "turn 1: thinking", *user]
+    elif state == "completed":
+        lines = [f"{description} :1 · completed · 1 turns · 0.2s · 1 tool calls · gemini-4-neon-high",
+                 *user, "assistant: offline agy result"]
+    else:
+        lines = [f"{description} :2 · canceled · 0 turns · 0.2s · 0 tool calls · gemini-4-neon-high",
+                 "background child canceled", *user]
+    return "  ╭─╮\n" + "".join(f"  │ {line} │\n" for line in lines) + "  ╰─╯\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_mutation", [None, "legacy-result-only", "is-error", "wrong-tool", "wrong-call-id"])
+async def test_agy_journey_uses_witnessed_complete_and_independent_cancel(tmp_path, monkeypatch, cancel_mutation):
+    scenario = runner.agy_offline_scenario()
+    root = tmp_path.resolve()
+    evidence = runner._Evidence(root / "proof", SCRIPT.parents[1], scenario.name)
+    runtime = runner._Runtime(SCRIPT.parents[1], root / "private", evidence, scenario)
+    runtime.private.mkdir()
+    runtime.environment(12345)
+    ctx = runner.RunContext(runtime, scenario)
+    scenario.prepare(ctx)
+    tui = runner.TuiObserver(runtime)
+    obs = runtime.observe
+    monkeypatch.setattr(tui, "wait_ready", AsyncMock(return_value=obs(runner.Source.TUI, "ready")))
+    serve = runner.ServeObserver(runtime, None, None, "disposable")
+    runtime.peer = serve
+    complete, cancel = runner._AGY_COMPLETE, runner._AGY_CANCEL
+    first, second = "disposable:1", "disposable:2"
+    child, run_id, state, cancellation = complete, first, "running", False
+    calls = []
+
+    async def submit(text):
+        nonlocal child, run_id, state, cancellation
+        reply = scenario.provider(runner.Chat(({"role": "user", "content": text},)))
+        calls.append(reply.tool)
+        if reply.tool == "agent":
+            child, run_id = (complete, first) if len(calls) == 1 else (cancel, second)
+            assert reply.arguments == {"prompt": child.task, "description": child.description, "cwd": str(runtime.cwd),
+                                           "preset": "agy-first-use", "background": True, "model": "gemini-4-neon-high"}
+            state = "running"
+        else:
+            assert reply.arguments == {"handle": second}
+            cancellation = True
+
+    async def rpc(method, **params):
+        nonlocal state
+        assert params["session_id"] == "disposable"
+        if method == "session_history_and_subscribe":
+            started = agy_row(child, run_id, elapsed=0.0, step="starting")
+            messages = [{"event": "child_started", "run_id": run_id, "child": started}]
+            if cancellation or (child is complete and (runtime.cwd / "release-first-use").exists()):
+                state = child.terminal
+                messages.append({"event": "child_ended", "run_id": run_id, "child": agy_row(child, run_id, state)})
+            if cancellation:
+                structured = {"handle": second, "status": "cancellation_confirmed"}
+                if cancel_mutation == "legacy-result-only":
+                    messages.append({"tool_result": {"structured_content": structured}})
+                else:
+                    call = {"id": "cancel-call", "name": "agent_status" if cancel_mutation == "wrong-tool" else "agent_cancel",
+                            "arguments": {"handle": second}}
+                    result = {"tool_call_id": "other-call" if cancel_mutation == "wrong-call-id" else "cancel-call",
+                              "is_error": cancel_mutation == "is-error", "content": f"agent cancellation confirmed: {second}",
+                              "structured_content": structured}
+                    messages.extend([
+                        {"role": "assistant", "content": [{"type": "tool_use", "tool_call": call}]},
+                        {"role": "tool", "tool_result": result},
+                    ])
+            return {"messages": messages}
+        if method == "child_run_list":
+            row = agy_row(child, run_id, state)
+            row.pop("final_result", None)  # list omits terminal result; events include it
+            return {"runs": [row]}
+        assert params["run_id"] == run_id
+        if method == "child_run_events":
+            return {"child": agy_row(child, run_id, state)}
+        assert method == "child_run_history"
+        return agy_history(child, completed=state == "completed")
+
+    # test-contract: seam feed witnessed captures and RPC replies, with no live runtime
+    monkeypatch.setattr(tui, "capture", lambda: obs(runner.Source.TUI, agy_card(child, state)))
+    monkeypatch.setattr(ctx, "submit_tui", submit)
+    # test-contract: seam feed production-shaped RPC replies without starting serve
+    monkeypatch.setattr(serve, "_rpc", rpc)
+    journey = scenario.journey(ctx, tui)
+    if cancel_mutation is not None:
+        with pytest.raises(runner.RunnerError, match="invalid agent_cancel confirmation"):
+            await asyncio.wait_for(journey, 10)
+    else:
+        await asyncio.wait_for(journey, 10)
+    rows = [json.loads(line) for line in (evidence.path / "journal.jsonl").read_text().splitlines()]
+    passed = [row["assertion"] for row in rows if "assertion" in row]
+    if cancel_mutation is not None:
+        assert runner._Agy.CANCEL_RESULT not in passed
+        return
+    assert passed == list(runner._Agy)
+    assert calls == ["agent", "agent", "agent_cancel"]
+    assert len(list(evidence.path.glob("tui-*.txt"))) == 4
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("run_id", None), ("run_id", "disposable:2"), ("session_id", "stale"), ("execution_kind", "native"),
+    ("harness", "other"), ("model", "gemini-4-neon-low"), ("model", None), ("status", "completed"),
+    ("elapsed_seconds", float("nan")), ("elapsed_seconds", float("inf")), ("elapsed_seconds", -1),
+    ("elapsed_seconds", "0.2"), ("elapsed_seconds", True), ("current_step", "unknown"),
+    ("current_step", " "), ("turns_used", True), ("tool_count", -1), ("tool_count", "0"),
+    ("terminal_error", {}), ("finished_at", 12),
+])
+def test_agy_rejects_invalid_serve_row(key, value):
+    child = runner._AGY_COMPLETE
+    row = agy_row(child, "disposable:1")
+    if value is None:
+        del row[key]
+    else:
+        row[key] = value
+    obs = runner.Observation(runner.Source.CHILD_LIST, row)
+    with pytest.raises(runner._WaitError) as caught:
+        runner._require_agy_row(obs, "disposable:1", "running", child.description)
+    assert caught.value.last is obs
+
+
+@pytest.mark.parametrize("value", [None, "offline agy result stale", "background child canceled",
+                                  "offline agy result · 1 turns · 0.2s · 1 tool calls · error=true · canceled=false"])
+def test_agy_requires_exact_terminal_result(value):
+    child = runner._AGY_COMPLETE
+    row = agy_row(child, "disposable:1", "completed")
+    row.pop("final_result")
+    if value is not None:
+        row["final_result"] = value
+    obs = runner.Observation(runner.Source.CHILD_EVENTS, row)
+    with pytest.raises(runner._WaitError, match="final_result"):
+        runner._require_agy_row(obs, "disposable:1", "completed", child.description, result=True)
+
+
+@pytest.mark.parametrize("mutation", ["role", "block", "text", "duplicate", "missing-id", "stale", "missing-user"])
+def test_agy_rejects_invalid_child_history(mutation):
+    child = runner._AGY_COMPLETE
+    value = agy_history(child, completed=True)
+    user, assistant = value["messages"]
+    if mutation == "role":
+        assistant["role"] = "system"
+    elif mutation == "block":
+        assistant["content"][0]["type"] = "thinking"
+    elif mutation == "text":
+        assistant["content"][0]["text"] += " extra"
+    elif mutation == "duplicate":
+        assistant["id"] = user["id"]
+    elif mutation == "missing-id":
+        del assistant["id"]
+    elif mutation == "stale":
+        child = runner._AGY_CANCEL
+        value["messages"].pop()
+    else:
+        child = runner._AGY_CANCEL
+        value["messages"].clear()
+    obs = runner.Observation(runner.Source.CHILD_HISTORY, value)
+    with pytest.raises(runner._WaitError) as caught:
+        runner._require_agy_history(obs, child, completed=child is runner._AGY_COMPLETE)
+    assert caught.value.last is obs
+
+
+@pytest.mark.parametrize(("state", "old", "new"), [
+    ("running", "gemini-4-neon-high", "gemini-4-neon-low"), ("running", " · gemini-4-neon-high", ""),
+    ("running", " · running", " · not running"), ("running", "0.2s", "0.0s"),
+    ("running", "0.2s", "NaNs"), ("running", " · 0.2s", ""),
+    ("running", "agy complete", "agy complete extra"), ("running", "turn 1: thinking", "starting"),
+    ("running", "first-use-agy-complete-task", "wrong task"), ("running", "╰─╯", "---"),
+    ("completed", " · completed", " · canceled"), ("completed", " :1", " :10"),
+    ("completed", " :1", ""), ("completed", "offline agy result", "offline agy result extra"),
+    ("canceled", "background child canceled", "background child canceled extra"),
+    ("canceled", "first-use-agy-cancel-task", "first-use-agy-complete-task"),
+])
+def test_agy_rejects_invalid_tui_card(state, old, new):
+    child, run_id = (runner._AGY_CANCEL, "disposable:2") if state == "canceled" else (runner._AGY_COMPLETE, "disposable:1")
+    pane = agy_card(child, state)
+    assert old in pane
+    assert not runner._agy_card(runner.Observation(runner.Source.TUI, pane.replace(old, new)), child, run_id, state)
+
+
+@pytest.mark.parametrize("unsafe", [None, "profile", "fixture", "python", "project"])
+def test_agy_preparation_is_disposable(tmp_path, monkeypatch, unsafe):
+    scenario = runner.agy_offline_scenario()
+    root = tmp_path.resolve()
+    checkout = root / "checkout"
+    fixture = checkout / "tests/fixtures/acp_agent.py"
+    fixture.parent.mkdir(parents=True)
+    outside = root / "outside"
+    outside.mkdir()
+    if unsafe == "fixture":
+        fixture.symlink_to(SCRIPT.parents[1] / "tests/fixtures/acp_agent.py")
+    else:
+        fixture.touch()
+    private = root / "private"
+    private.mkdir()
+    runtime = runner._Runtime(checkout, private, None, scenario)
+    runtime.environment(12345)
+    home = private / "zeta"
+    if unsafe == "profile":
+        (home / "agents").symlink_to(outside, target_is_directory=True)
+    if unsafe == "project":
+        runtime.cwd.rmdir()
+        runtime.cwd.symlink_to(outside, target_is_directory=True)
+    if unsafe == "python":
+        monkeypatch.setattr(sys, "executable", "/bin/sh")
+    if unsafe:
+        with pytest.raises(runner.RunnerError, match="unsafe"):
+            scenario.prepare(runner.RunContext(runtime, scenario))
+        assert not list(outside.iterdir())
+        assert not (home / "acp.json").exists()
+        return
+    scenario.prepare(runner.RunContext(runtime, scenario))
+    profile = home / "agents/agy-first-use.md"
+    assert "\nname: agy-first-use\n" in profile.read_text()
+    assert "\nharness: agy\naccepts_follow_ups: false\n" in profile.read_text()
+    config = home / "acp.json"
+    assert json.loads(config.read_text()) == {"agents": {
+        "agy": {"command": sys.executable, "args": [str(fixture), "first-use"]},
+    }}
+    assert all(path.stat().st_mode & 0o777 == 0o600 for path in (profile, config))
+    assert not list(runtime.cwd.iterdir()) and not list((private / "home").iterdir())
+
+
+def test_agy_cli_has_one_canonical_name(tmp_path, monkeypatch, capsys):
+    dispatch = AsyncMock(return_value=SimpleNamespace(verdict="PASS", terminal_reason="synthetic"))
+    # test-contract: seam inspect dispatch without running or claiming a journey
+    monkeypatch.setattr(runner, "run", dispatch)
+    for name in ("agy-offline", "native-child-cancel", "agy", "fake-agy"):
+        monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--scenario", name, "--evidence", str(tmp_path / "proof")])
+        if name in {"agy-offline", "native-child-cancel"}:
+            assert runner.main() == 0
+            assert dispatch.await_args.args[0].name == name
+        else:
+            with pytest.raises(SystemExit) as caught:
+                runner.main()
+            assert caught.value.code == 2
+            choices = capsys.readouterr().err.rpartition("(choose from ")[2].rstrip().rstrip(")")
+            assert choices.replace("'", "").split(", ") == ["native-child-cancel", "agy-offline"]
+    # test-contract: seam aliases must not reach run
+    assert dispatch.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_agy_failure_keeps_last_progress_and_direct_cleanup(peer, tmp_path):
+    async def journey(ctx, serve):
+        runtime = ctx._runtime
+        child = runner._AGY_COMPLETE
+        run_id = "disposable:1"
+        started = runtime.observe(runner.Source.SESSION_HISTORY, agy_row(child, run_id, elapsed=0.0, step="starting"))
+        ctx.pass_assertion(runner._Agy.COMPLETE_STARTED, started)
+        runtime.diagnostics.append({"agy_child": run_id})
+        # The synthetic RPC peer keeps returning a valid but stale starting row.
+        serve._list = AsyncMock(return_value=runtime.observe(runner.Source.CHILD_LIST, {"runs": [started.value]}))
+        await runner._wait_agy_progress(serve, child, run_id, 0.0, 0.1)
+
+    agy = runner.agy_offline_scenario()
+    result, final, rows = await exercise(tmp_path, replace(agy, journey=journey, prepare=None,
+                                                          surfaces=frozenset({runner.Surface.SERVE})))
+    assert result.verdict == "FAIL"
+    assert final["terminal_reason"] == "serve_failed"
+    assert final["error"]["type"] == "_WaitError"
+    assert "agy progress and elapsed advance" in final["error"]["message"]
+    assert "_wait_agy_progress" in final["error"]["traceback"]
+    assert final["error"]["last_observation"]["value"]["current_step"] == "starting"
+    assert final["owned_before"][0]["identity"][:2] == [os.getpid(), final["owned_before"][0]["pid"]]
+    assert final["owned_after"][0]["returncode"] == 0
+    assert "owned peer stderr tail" in final["stderr_tail"]["product"]
+    assert len(final["stderr_tail"]["product"].encode()) <= runner.TAIL
+    assert final["cleanup"] == {"passed": True, "errors": []}
+    assert any(row.get("terminal_reason") == "serve_failed" for row in rows)
+    assert final["assertions"]["complete_started_serve"] == "passed"
+    assert final["assertions"]["complete_progress_serve"] == "pending"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["complete", "cancel"])
+async def test_acp_first_use_composes_fresh_child_prompt(mode, tmp_path, monkeypatch):
+    scenario = runner.agy_offline_scenario()
+    runtime = runner._Runtime(SCRIPT.parents[1], tmp_path / "private", None, scenario)
+    runtime.private.mkdir()
+    runtime.environment(12345)
+    scenario.prepare(runner.RunContext(runtime, scenario))
+    home = runtime.private / "zeta"
+    child = runner._AGY_COMPLETE if mode == "complete" else runner._AGY_CANCEL
+    call = ToolCall("first-use", "agent", {
+        "preset": runner._AGY_PRESET, "prompt": child.task, "description": child.description,
+        "background": True, "model": runner._AGY_MODEL, "cwd": str(runtime.cwd),
+    })
+    turn = Mock(wraps=_child._turn)
+    history = []
+
+    async def send_prompt(_text):
+        child_loop = turn.call_args.args[4]
+        store = child_loop.store
+        history.extend(store.entry(ref).data["message"] for ref in store.branch_refs() if ref.type == "message")
+        return "offline", 0
+
+    prompt = AsyncMock(side_effect=send_prompt)
+    # test-contract: seam replace ACP I/O and observe the entry to real _turn without changing its input
+    monkeypatch.setattr(acp_session, "ACPSession", lambda *_: SimpleNamespace(
+        start=AsyncMock(), close=AsyncMock(), prompt=prompt, wait_for_idle_wake=AsyncMock(),
+        question=None, record=None, transport=SimpleNamespace(session_id="offline"),
+    ))
+    # test-contract: seam spy on the composed argument before real staging
+    monkeypatch.setattr(_child, "_turn", turn)
+    with ConversationStore(home / "sessions", cwd=runtime.cwd) as store:
+        loop = AgentLoop(None, store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True,
+                         live_config_home=home, live_config_project_dir=runtime.cwd,
+                         agent_catalog=discover_session_agents(home=home, project_dir=runtime.cwd))
+        try:
+            await agent_runner.run_agent_tool(loop, call, call.arguments, AbortSignal(), None, validated_tool_result, str)
+            # test-contract: seam join this background child before closing the parent
+            await asyncio.wait_for(loop._background_child_watchers[call.id], 10)
+        finally:
+            await loop.close()
+    expected = f"Run the one-shot offline task.\n\nfirst-use-agy-{mode}-task"
+    # test-contract: seam catch composition errors before delivery can change the text
+    assert [call.args[5] for call in turn.call_args_list] == [expected]
+    # test-contract: seam check delivery sends the same text once, with nothing staged twice
+    prompt.assert_awaited_once_with(expected)
+    [user] = history
+    assert user["role"] == "user"
+    assert user["metadata"][MESSAGE_ORIGIN_METADATA] == MessageOrigin.AGENT_PROMPT.value
+    assert user["content"] == [{"type": "text", "text": expected}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["complete", "cancel", "no-model", "bad-model", "bare", "mixed", "extra"])
+async def test_acp_first_use_fixture_wire(mode, tmp_path):
+    path = SCRIPT.parents[1] / "tests/fixtures/acp_agent.py"
+    root = tmp_path.resolve()
+    # test-contract: seam own only the synthetic stdio executable, never the production ACP client
+    proc = await asyncio.create_subprocess_exec(sys.executable, str(path), "first-use", cwd=root,
+                                               env={"HOME": str(root)}, start_new_session=True,
+                                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    async def send(method, params, rid=1):
+        # test-contract: transport synthetic ACP fixture stdio, not a serve socket
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}).encode() + b"\n")
+        await asyncio.wait_for(proc.stdin.drain(), 10)
+
+    async def receive():
+        frame = json.loads(await asyncio.wait_for(proc.stdout.readline(), 10))
+        assert frame["jsonrpc"] == "2.0"
+        return frame
+
+    try:
+        caps = {} if mode == "no-model" else {"session": {"configOptions": {}}}
+        await send("initialize", {"protocolVersion": 1, "clientCapabilities": caps, "clientInfo": {"name": "zeta"}})
+        if mode == "no-model":
+            assert await asyncio.wait_for(proc.wait(), 10) != 0
+            return
+        assert (await receive())["result"] == {"protocolVersion": 1}
+        await send("session/new", {"cwd": str(root), "mcpServers": []}, 2)
+        session = (await receive())["result"]
+        sid = session["sessionId"]
+        model = "gemini-4-neon-high" if mode != "bad-model" else "not-neon"
+        assert session["configOptions"][0]["currentValue"] != model
+        await send("session/set_config_option", {"configId": "model", "value": model, "sessionId": sid}, 3)
+        if mode == "bad-model":
+            assert await asyncio.wait_for(proc.wait(), 10) != 0
+            return
+        assert (await receive())["result"]["configOptions"][0]["currentValue"] == model
+        complete = "Run the one-shot offline task.\n\nfirst-use-agy-complete-task"
+        text = {
+            "complete": complete,
+            "cancel": "Run the one-shot offline task.\n\nfirst-use-agy-cancel-task",
+            "bare": "first-use-agy-complete-task",
+            "mixed": complete + "\n\nfirst-use-agy-cancel-task",
+            "extra": complete + "\n\nfirst-use-agy-complete-task",
+        }[mode]
+        await send("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": text}]}, 4)
+        if mode in {"bare", "mixed", "extra"}:
+            assert await asyncio.wait_for(proc.wait(), 10) != 0
+            assert await asyncio.wait_for(proc.stdout.read(), 10) == b""
+            return
+        progress = (await receive())["params"]["update"]
+        assert progress["sessionUpdate"] == "agent_thought_chunk"
+        if mode == "cancel":
+            assert progress["content"]["text"] == "waiting for cancellation"
+            proc.stdin.close()
+            assert await asyncio.wait_for(proc.stdout.read(), 10) == b""
+        else:
+            assert progress["content"]["text"] == "preparing offline result"
+            (root / "release-first-use").touch()
+            tool = (await receive())["params"]["update"]
+            assert (tool["sessionUpdate"], tool["status"]) == ("tool_call", "completed")
+            assert (await receive())["params"]["update"]["content"] == {"type": "text", "text": "offline agy result"}
+            assert await receive() == {"jsonrpc": "2.0", "id": 4, "result": {"stopReason": "end_turn"}}
+            proc.stdin.close()
+        assert await asyncio.wait_for(proc.wait(), 10) == 0
+    finally:
+        proc.stdin.close()
+        if proc.returncode is None:
+            proc.kill()
+            await asyncio.wait_for(proc.wait(), 10)
