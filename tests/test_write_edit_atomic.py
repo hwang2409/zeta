@@ -135,10 +135,16 @@ async def test_edit_rejects_concurrent_change_before_commit(
     target = tmp_path / "target.txt"
     target.write_text("old content", encoding="utf-8")
     registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
-    original_count = edit_module._count_overlapping
+    original_match = edit_module._match_replacements
     changed = False
 
-    def change_after_read(content: str, old_string: str) -> int:
+    def change_after_read(
+        content: str,
+        replacements: list[tuple[str, str]],
+        raw_path: str,
+        *,
+        batch: bool,
+    ) -> list[tuple[int, int, str, int]] | str:
         nonlocal changed
         if not changed:
             changed = True
@@ -148,10 +154,10 @@ async def test_edit_rejects_concurrent_change_before_commit(
                 replacement = tmp_path / "replacement"
                 replacement.write_text("concurrent content", encoding="utf-8")
                 os.replace(replacement, target)
-        return original_count(content, old_string)
+        return original_match(content, replacements, raw_path, batch=batch)
 
     # test-contract: seam force a concurrent change after the real tool reads
-    monkeypatch.setattr(edit_module, "_count_overlapping", change_after_read)
+    monkeypatch.setattr(edit_module, "_match_replacements", change_after_read)
 
     try:
         result = await _edit(registry, target.name)
