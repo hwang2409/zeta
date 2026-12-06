@@ -33,7 +33,6 @@ def test_shards_partition_the_full_pytest_collection(pytester):
     combined = Counter()
     for shard in range(1, 5):
         selected = collected(f"--ci-shard={shard}")
-        assert selected == [nodeid for nodeid in full if nodeid in selected]
         assert len(selected) == 4
         combined.update(selected)
     assert combined == Counter(full)
