@@ -11,6 +11,7 @@ import sqlite3
 import stat
 import tempfile
 import threading
+import uuid
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
@@ -22,6 +23,11 @@ if TYPE_CHECKING:
     from zeta.project_registry import ProjectRegistry
 
 from zeta.core.checkpoints import ConversationEntry, active_branch
+from zeta.core.session_files import (
+    read_session_file,
+    unlink_session_file,
+    write_json_file,
+)
 from zeta.core.store import TranscriptLoadError
 from zeta.core.store._log import PersistedAppend
 from zeta.core.transcript_recovery.runtime import format_repair_transcript_command
@@ -47,6 +53,7 @@ INDEX_FILENAME = f"transcript-index-v{SCHEMA_VERSION}.sqlite3"
 MAX_ACTIVE_TAIL_BYTES = 1024 * 1024
 MAX_META_BYTES = 1024 * 1024
 _MAX_APPEND_PREPARE_ATTEMPTS = 3
+MAX_DIRTY_SOURCES = 1024
 _REQUIRED_SAFE_OPEN_NAMES = ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC")
 _TOKEN = re.compile(r"[\w.-]+", re.UNICODE)
 _PROJECT_ID = re.compile(r"p_[0-9a-f]{32}\Z")
@@ -182,6 +189,7 @@ class TranscriptIndex:
         self.path = self.project_dir / INDEX_FILENAME
         self.lock_path = self.path.with_name(f".{self.path.name}.lock")
         self.building_path = self.path.with_name(f".{self.path.name}.building")
+        self.dirty_path = self.path.with_name(f".{self.path.name}.dirty")
         try:
             self.project_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             with self._write_guard():
@@ -214,6 +222,7 @@ class TranscriptIndex:
         index.path = index.project_dir / INDEX_FILENAME
         index.lock_path = index.path.with_name(f".{index.path.name}.lock")
         index.building_path = index.path.with_name(f".{index.path.name}.building")
+        index.dirty_path = index.path.with_name(f".{index.path.name}.dirty")
         return index
 
     def _backfill_if_empty(self, sources: Sequence[TranscriptSource]) -> None:
@@ -274,6 +283,14 @@ class TranscriptIndex:
                             )
                     except TranscriptLoadError as corrupt:
                         skipped.append(_skip_message(source.session_id, corrupt))
+            # The new generation re-read these sources; their older marks are moot.
+            # A marked session outside ``sources`` (not linked yet) keeps its mark.
+            rebuilt = {source.session_id for source in sources}
+            dirty = self._read_dirty()
+            if rebuilt & dirty.keys():
+                self._write_dirty(
+                    {key: entry for key, entry in dirty.items() if key not in rebuilt}
+                )
             return replace(self._status(), skipped=tuple(skipped))
         except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
             raise TranscriptIndexError(
@@ -283,6 +300,9 @@ class TranscriptIndex:
     def delete_session(self, session_id: str) -> None:
         with self._write_guard():
             try:
+                dirty = self._read_dirty()
+                if dirty.pop(session_id, None) is not None:
+                    self._write_dirty(dirty)
                 self._require_ready()
                 with closing(self._connect()) as connection:
                     connection.execute("BEGIN IMMEDIATE")
@@ -294,16 +314,148 @@ class TranscriptIndex:
                         (session_id,),
                     )
                     connection.commit()
-            except sqlite3.Error as exc:
+            except (OSError, ValueError, sqlite3.Error) as exc:
                 raise TranscriptIndexError(
                     f"could not remove indexed session: {exc}"
                 ) from exc
 
+    def mark_dirty(self, sources: Sequence[TranscriptSource]) -> None:
+        """Durably record sources whose changes are not committed to the index yet.
+
+        One entry per session; a new mark replaces the old one, so a refresh that
+        read the old mark cannot clear the newer one.
+        """
+
+        try:
+            self.project_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with self._write_guard():
+                dirty = self._read_dirty()
+                for source in sources:
+                    dirty[source.session_id] = {
+                        "session_dir": str(source.session_dir),
+                        "mark": uuid.uuid4().hex,
+                    }
+                if len(dirty) > MAX_DIRTY_SOURCES:
+                    raise TranscriptIndexError(
+                        f"more than {MAX_DIRTY_SOURCES} sessions wait for indexing; "
+                        "run zeta project index rebuild"
+                    )
+                self._write_dirty(dirty)
+        except (OSError, ValueError) as exc:
+            raise TranscriptIndexError(
+                f"could not record pending transcript changes: {exc}"
+            ) from exc
+
+    def index_dirty(self, sources: Sequence[TranscriptSource] = ()) -> None:
+        """Index every marked source and clear each mark only after its commit.
+
+        ``sources`` lend their append receipts to the matching marks.
+        """
+
+        try:
+            dirty = self._read_dirty()
+        except (OSError, ValueError) as exc:
+            raise TranscriptIndexError(
+                f"could not read pending transcript changes: {exc}"
+            ) from exc
+        by_session = {source.session_id: source for source in sources}
+        failure: Exception | None = None
+        for session_id, entry in dirty.items():
+            source = by_session.get(session_id)
+            if source is None or str(source.session_dir) != entry["session_dir"]:
+                source = TranscriptSource(
+                    session_id, Path(entry["session_dir"]), self.project_id
+                )
+            outcome = self._index_marked(source, entry["mark"])
+            failure = failure or outcome
+        if isinstance(failure, TranscriptIndexError):
+            raise failure
+        if failure is not None:
+            # Callers add the "could not refresh transcript index" context.
+            raise TranscriptIndexError(str(failure)) from failure
+
+    def _index_marked(self, source: TranscriptSource, mark: str) -> Exception | None:
+        """Index one marked source; return its failure instead of raising."""
+
+        try:
+            if not source.conversation_path.exists():
+                # A deleted session has nothing left to index.
+                self._clear_dirty(source.session_id, mark)
+                return None
+            failure: Exception | None = None
+            try:
+                self.append(source)
+            except TranscriptLoadError as corrupt:
+                # Retrying cannot fix a corrupt transcript; the first
+                # refresh after repair marks it again.
+                failure = corrupt
+            self._clear_dirty(source.session_id, mark)
+            return failure
+        except (
+            OSError,
+            sqlite3.Error,
+            TranscriptIndexError,
+            TypeError,
+            ValueError,
+        ) as exc:
+            return exc
+
+    def _read_dirty(self) -> dict[str, dict[str, str]]:
+        try:
+            with self._project_dir_fd() as directory_fd:
+                payload = read_session_file(directory_fd, self.dirty_path.name)
+        except FileNotFoundError:
+            return {}
+        try:
+            value = json.loads(payload)
+        except ValueError:
+            value = None
+        if not isinstance(value, dict) or not all(
+            isinstance(entry, dict)
+            and isinstance(entry.get("session_dir"), str)
+            and isinstance(entry.get("mark"), str)
+            for entry in value.values()
+        ):
+            logger.warning("ignoring malformed transcript index dirty marker")
+            return {}
+        return value
+
+    def _write_dirty(self, dirty: Mapping[str, Mapping[str, str]]) -> None:
+        with self._project_dir_fd() as directory_fd:
+            if dirty:
+                write_json_file(directory_fd, self.dirty_path.name, dirty)
+            else:
+                unlink_session_file(directory_fd, self.dirty_path.name)
+
+    def _clear_dirty(self, session_id: str, mark: str) -> None:
+        try:
+            with self._write_guard():
+                dirty = self._read_dirty()
+                if dirty.get(session_id, {}).get("mark") == mark:
+                    del dirty[session_id]
+                    self._write_dirty(dirty)
+        except (OSError, ValueError) as exc:
+            raise TranscriptIndexError(
+                f"could not clear pending transcript changes: {exc}"
+            ) from exc
+
+    @contextmanager
+    def _project_dir_fd(self) -> Iterator[int]:
+        directory_fd = os.open(self.project_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            yield directory_fd
+        finally:
+            os.close(directory_fd)
+
     def search(self, query: str, *, limit: int = 10) -> tuple[SearchHit, ...]:
-        """Rank all-term matches first, then rare-term partial matches."""
+        """Index pending marked changes, then rank all-term matches first."""
 
         if self._is_building():
             raise TranscriptIndexUnavailable("index building")
+        try:
+            self.index_dirty()
+        except TranscriptIndexError as exc:
+            logger.warning("could not index pending transcript changes: %s", exc)
         with self._read_guard():
             return self._search(query, limit=limit)
 

@@ -1,4 +1,9 @@
-"""Loop-scoped coordination for transcript index refreshes."""
+"""Loop-scoped coalescing for transcript index refreshes.
+
+Retry is durable: the project index marks each source dirty before a refresh
+and clears the mark only after commit. This module only batches requests and
+remembers the last failure for status.
+"""
 
 from __future__ import annotations
 
@@ -13,6 +18,7 @@ from typing import TYPE_CHECKING
 
 from zeta.core.store._log import MAX_PENDING_APPEND_RECEIPTS, PersistedAppend
 from zeta.transcript_search.index import (
+    TranscriptIndex,
     TranscriptIndexError,
     TranscriptSource,
     open_project_index,
@@ -30,6 +36,7 @@ class _RefreshState:
     waiters: list[asyncio.Future[None]] = field(default_factory=list)
     task: asyncio.Task[None] | None = None
     failure: str | None = None
+    failed_sessions: set[str] = field(default_factory=set)
     registry: ProjectRegistry | None = None
 
 
@@ -47,7 +54,7 @@ def transcript_index_refresh_failure(
     except RuntimeError:
         return None
     state = states.get((registry.writer_root, project_id))
-    if state is None or session_id not in state.pending:
+    if state is None or session_id not in state.failed_sessions:
         return None
     return state.failure
 
@@ -93,17 +100,12 @@ async def _refresh_pending(
         ValueError,
     ) as exc:
         logger.warning("could not refresh transcript index: %s", exc)
-        for source in pending:
-            newer = state.pending.get(source.session_id)
-            state.pending[source.session_id] = (
-                _merge_refresh_sources(source, newer)
-                if newer is not None
-                else source
-            )
+        state.failed_sessions.update(source.session_id for source in pending)
         state.failure = (
-            f"{exc}; pending changes will retry after the next transcript refresh"
+            f"{exc}; pending changes will retry on the next transcript refresh or search"
         )
         return TranscriptIndexError(f"could not refresh transcript index: {exc}")
+    state.failed_sessions.clear()
     state.failure = None
     return None
 
@@ -122,7 +124,7 @@ async def _drain_refreshes(
     finally:
         waiters, state.waiters = state.waiters, []
         state.task = None
-        if not state.pending:
+        if not state.pending and state.failure is None:
             states.pop(key, None)
         for waiter in waiters:
             if waiter.done():
@@ -154,6 +156,7 @@ def _refresh_sources(
     project_id: str,
     sources: Sequence[TranscriptSource],
 ) -> None:
-    index = open_project_index(registry, project_id)
-    for source in sources:
-        index.append(source)
+    TranscriptIndex._reference(registry.root / project_id, project_id).mark_dirty(
+        sources
+    )
+    open_project_index(registry, project_id).index_dirty(sources)
