@@ -98,8 +98,10 @@ def test_source_only_session_guards_the_collection_home(tmp_path: Path, mode: st
     shutil.copyfile(repo / "conftest.py", conftest)
     options = []
     if mode == "ci-shard":
-        # Both probes are untimed; the node ID tie-break puts test_probe first.
+        # Both files are untimed, so their path hashes place them: test_probe.py on shard 1,
+        # test_other.py on shard 2, which must skip it before import.
         options = ["--ci-shard", "1/2"]
+        (source / "test_other.py").write_text("raise AssertionError('imported off-shard file')\n", encoding="utf-8")
     elif mode == "xdist":
         options = ["-n", "2", "--dist", "worksteal"]
     ambient = tmp_path / "ambient"
@@ -121,8 +123,7 @@ def test_source_only_session_guards_the_collection_home(tmp_path: Path, mode: st
         "    assert ZETA_HOME == Path(os.environ['ZETA_HOME'])\n"
         "    assert ZETA_HOME != HOME / '.zeta'\n"
         + ("    plant()\n" if mode in {"nested-watch", "ci-shard", "xdist"} else "")
-        + ("    request.getfixturevalue('watch_home')(tmp_path)\n" if mode == "nested-watch" else "")
-        + ("def test_other_shard():\n    raise AssertionError('not deselected')\n" if mode == "ci-shard" else ""),
+        + ("    request.getfixturevalue('watch_home')(tmp_path)\n" if mode == "nested-watch" else ""),
         encoding="utf-8",
     )
     environment = os.environ | {
@@ -144,7 +145,8 @@ def test_source_only_session_guards_the_collection_home(tmp_path: Path, mode: st
     assert result.returncode == (0 if mode == "clean" else 1), output
     assert "1 passed" in output, output
     if mode == "ci-shard":
-        assert "1 deselected" in output, output
+        assert "ci-shard 1/2: selected 1;" in output, output
+        assert "off-shard" not in output, output
     if mode != "clean":
         assert "tests wrote to live zeta home" in output, output
         assert ".zeta/storage-format.json" in output, output
