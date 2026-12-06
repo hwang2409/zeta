@@ -26,6 +26,7 @@ class _ObservedDrain(asyncio.Event):
     async def wait(self) -> bool:
         self.started.set()
         try:
+            # test-contract: seam the production flush owns this wait's deadline.
             return await super().wait()
         except asyncio.CancelledError:
             self.expired += 1
@@ -88,6 +89,7 @@ async def test_shutdown_waits_one_deadline_for_stalled_peers(tmp_path, monkeypat
             await await_or_fail(closing, what="shutdown settles")
         elapsed = time.monotonic() - started
 
+        # test-contract: latency shutdown waits one flush deadline, not one per stalled peer.
         assert elapsed < 2 * CONNECTION_FLUSH_DEADLINE_SECONDS, (
             f"shutdown took {elapsed:.2f}s for {STALLED} stalled peers"
         )
