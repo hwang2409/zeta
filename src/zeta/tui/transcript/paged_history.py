@@ -283,9 +283,10 @@ class PagedTranscriptHistory:
                         ),
                     )
                     return
-        if self.can_load_newer:
-            # The resident pages end before the session tail, so this row would
-            # leave a gap: the newer edge reads it from the source instead.
+        parked = self.can_load_newer
+        if parked and not entry_id.startswith("live:"):
+            # The resident pages end before the session tail, so this stored
+            # row would leave a gap: the newer edge reads it from the source.
             self._unread_tail += 1
             return
         tail = self._segments[-1] if self._segments else None
@@ -319,7 +320,11 @@ class PagedTranscriptHistory:
                 )
             )
         while len(self._segments) > self.max_pages:
-            self._segments.popleft()
+            if parked and self._segments[1].key.startswith("live:"):
+                # Keep the last stored page: it holds both paging edges.
+                del self._segments[1]
+            else:
+                self._segments.popleft()
         self._refresh_edges()
 
     async def load(self, direction: Literal["older", "newer"] = "older") -> TUIHistoryPage:
@@ -366,13 +371,15 @@ class PagedTranscriptHistory:
                 return await self.load(direction)
             resident = self._segments
             if reread:
-                # Rows after the reread page are live rows the source now holds.
+                # The reread page replaces the newest stored page in place.
                 newest_durable = max(
                     index
                     for index, d in enumerate(resident)
                     if not d.key.startswith("live:")
                 )
-                self._segments = deque(list(resident)[:newest_durable])
+                self._segments = deque(
+                    d for index, d in enumerate(resident) if index != newest_durable
+                )
             if not self.adopt(page, direction=direction):
                 self._segments = resident
                 return TUIHistoryPage(())

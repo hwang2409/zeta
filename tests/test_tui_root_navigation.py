@@ -1994,7 +1994,11 @@ async def _walk(
     """Load pages at one edge until it ends; every resident window stays whole."""
 
     for _press in range(1000):
-        rows = [int(entry_id[1:]) for entry_id in _resident(pager)]
+        rows = [
+            int(entry_id[1:])
+            for entry_id in _resident(pager)
+            if not entry_id.startswith("live:")
+        ]
         seen.update(rows)
         assert len(pager.descriptors) <= pager.max_pages, f"{what}: over the page cap"
         assert rows == list(range(rows[0], rows[0] + len(rows))), (
@@ -2030,10 +2034,15 @@ async def test_live_rows_while_reading_old_history_keep_both_edges(
     for _press in range(6):
         await pager.load("older")
     live(rows)
+    # Printed rows the store never holds stay at the live end, bounded.
+    notices = 4 * pager.max_segment_rows + 1
+    for notice in range(notices):
+        pager.append_live(f"live:{notice}", notice)
     what = f"parked_first={parked_first} rows={rows}"
     seen: set[int] = set()
     newest = await _walk(pager, "newer", what, seen)
     assert newest[-1] == source.total - 1, f"{what}: paging newer stopped at {newest}"
+    assert f"live:{notices - 1}" in _resident(pager), f"{what}: the newest notice was lost"
     oldest = await _walk(pager, "older", what, seen)
     assert oldest[0] == 0, f"{what}: paging older stopped at {oldest}"
     assert seen == set(range(source.total)), (
