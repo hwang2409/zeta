@@ -5635,7 +5635,7 @@ def test_agent_card_shows_durable_progress_age_and_unknown_for_old_records(tmp_p
             for index, child in enumerate(children, 1):
                 child.start_agent_lifecycle(
                     handle=f"{parent.session_id}:{index}", started_at=started,
-                    depth=1, agent_type="worker", description="stalled",
+                    depth=1, agent_type="worker", description="stalled", model="offline",
                 )
             old = children[1]
             record = json.loads(old.agent_lifecycle_path.read_text(encoding="utf-8"))
