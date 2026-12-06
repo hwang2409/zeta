@@ -1,10 +1,11 @@
-"""scripts/worktree.py against temporary repositories with real git and a stub `uv sync`."""
+"""scripts/worktree.py against temporary repositories with real git and a fake `uv` first on PATH."""
 
 from __future__ import annotations
 
 import json
+import os
 import select
-import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -15,10 +16,10 @@ import pytest
 SCRIPT = Path(__file__).parents[1] / "scripts/worktree.py"
 GUARD = 30
 
-# Stands in for `uv sync --locked`: builds the worktree's own .venv offline.
+# Stands in for `uv sync --locked`: builds the worktree's own .venv offline. STUB_MODE picks the behavior.
 STUB_SYNC = """\
-import pathlib, subprocess, sys
-mode, elsewhere = sys.argv[1], sys.argv[2]
+import os, pathlib, subprocess, sys
+mode, elsewhere = os.environ.get("STUB_MODE", "ok"), sys.argv[1]
 if mode == "stale-lock":
     sys.exit("error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.")
 if mode in ("block", "hang"):
@@ -51,32 +52,35 @@ def repo(tmp_path: Path) -> Path:
     git(root, "add", ".")
     git(root, "commit", "-qm", "base")
     (tmp_path / "stub_sync.py").write_text(STUB_SYNC)
+    (tmp_path / "bin").mkdir()
+    uv = tmp_path / "bin/uv"
+    uv.write_text(f'#!/bin/sh\nexec {sys.executable} {tmp_path / "stub_sync.py"} {tmp_path / "elsewhere"}\n')
+    uv.chmod(0o755)
     (tmp_path / "elsewhere/zeta").mkdir(parents=True)
     (tmp_path / "elsewhere/zeta/__init__.py").write_text("")
     return root
 
 
-def stub(repo: Path, mode: str = "ok") -> str:
-    return shlex.join([sys.executable, str(repo.parent / "stub_sync.py"), mode, str(repo.parent / "elsewhere")])
+def env(repo: Path, mode: str = "ok") -> dict[str, str]:
+    return {**os.environ, "PATH": f"{repo.parent / 'bin'}{os.pathsep}{os.environ['PATH']}", "STUB_MODE": mode}
 
 
-def run(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def run(repo: Path, *args: str, mode: str = "ok") -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, str(SCRIPT), *args], cwd=repo, capture_output=True, text=True, timeout=GUARD, check=False
+        [sys.executable, str(SCRIPT), *args], cwd=repo, env=env(repo, mode),
+        capture_output=True, text=True, timeout=GUARD, check=False,
     )
 
 
 def prepare(repo: Path, name: str = "w1", mode: str = "ok", owner: str = "lead-a") -> subprocess.CompletedProcess[str]:
-    return run(repo, "prepare", name, "--branch", f"b-{name}", "--base", "main", "--owner", owner,
-               "--sync-command", stub(repo, mode))
+    return run(repo, "prepare", name, "--branch", f"b-{name}", "--base", "main", "--owner", owner, mode=mode)
 
 
 def start_blocked_prepare(repo: Path, mode: str) -> subprocess.Popen[str]:
     """Start a prepare whose stub sync waits on stdin; return once the sync has started."""
     proc = subprocess.Popen(
-        [sys.executable, str(SCRIPT), "prepare", "w1", "--branch", "b-w1", "--base", "main",
-         "--owner", "lead-a", "--sync-command", stub(repo, mode)],
-        cwd=repo, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        [sys.executable, str(SCRIPT), "prepare", "w1", "--branch", "b-w1", "--base", "main", "--owner", "lead-a"],
+        cwd=repo, env=env(repo, mode), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     ready, _, _ = select.select([proc.stdout], [], [], GUARD)
     assert ready and proc.stdout.readline() == "sync-started\n", "stub sync never started"
@@ -143,13 +147,63 @@ def test_dirty_worktree_refused(repo: Path, change: str) -> None:
     assert path.is_dir() and receipt(repo).exists()
 
 
-def test_moved_worktree_refused(repo: Path) -> None:
+def test_gone_worktree_drops_only_its_receipt(repo: Path) -> None:
     assert prepare(repo).returncode == 0
     git(repo, "worktree", "move", ".worktrees/w1", ".worktrees/moved")
+    assert listing(repo).startswith("gone ")
+    dry = run(repo, "cleanup", "w1", "--owner", "lead-a")
+    assert dry.returncode == 0 and "would delete only its receipt" in dry.stdout, dry.stderr
+    assert receipt(repo).exists()
+    applied = run(repo, "cleanup", "w1", "--owner", "lead-a", "--apply")
+    assert applied.returncode == 0 and "deleted its receipt" in applied.stdout, applied.stderr
+    assert not receipt(repo).exists() and (repo / ".worktrees/moved").is_dir()
+    assert git(repo, "branch", "--list", "b-w1")
+
+
+def test_deleted_but_registered_worktree_is_missing_and_refused(repo: Path) -> None:
+    assert prepare(repo).returncode == 0
+    shutil.rmtree(repo / ".worktrees/w1")
     assert listing(repo).startswith("missing ")
     result = run(repo, "cleanup", "w1", "--owner", "lead-a", "--apply")
-    assert result.returncode == 1 and "is not a registered worktree" in result.stderr
-    assert (repo / ".worktrees/moved").is_dir() and receipt(repo).exists()
+    assert result.returncode == 1 and "is not a registered worktree directory" in result.stderr
+    assert receipt(repo).exists()
+
+
+def test_nested_worktree_blocks_cleanup(repo: Path) -> None:
+    assert prepare(repo).returncode == 0
+    outer = repo / ".worktrees/w1"
+    git(outer, "worktree", "add", "-q", "-b", "nested", ".worktrees/inner")
+    (outer / ".worktrees/inner/work.txt").write_text("uncommitted\n")
+    result = run(repo, "cleanup", "w1", "--owner", "lead-a", "--apply")
+    assert (outer / ".worktrees/inner/work.txt").read_text() == "uncommitted\n", "nested worktree was deleted"
+    assert result.returncode == 1 and "contains other worktrees" in result.stderr, result.stderr
+    assert receipt(repo).exists()
+
+
+@pytest.mark.parametrize("text", ["{bad", "[]", json.dumps({"path": "/x", "owner": "lead-a"})])
+def test_invalid_receipt_is_listed_and_refused(repo: Path, text: str) -> None:
+    assert prepare(repo, name="good").returncode == 0
+    assert prepare(repo).returncode == 0
+    receipt(repo).write_text(text)
+    lines = listing(repo).splitlines()
+    assert lines[0].startswith("present ") and " good " in lines[0]
+    assert lines[1].startswith("invalid ") and " w1 " in lines[1]
+    result = run(repo, "cleanup", "w1", "--owner", "lead-a", "--apply")
+    assert result.returncode == 1 and "is invalid" in result.stderr and "Traceback" not in result.stderr
+    assert (repo / ".worktrees/w1").is_dir() and receipt(repo).read_text() == text
+
+
+def test_missing_uv_refused_without_traceback(repo: Path) -> None:
+    (repo.parent / "gitonly").mkdir()
+    (repo.parent / "gitonly/git").symlink_to(shutil.which("git"))
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "prepare", "w1", "--branch", "b-w1", "--base", "main", "--owner", "lead-a"],
+        cwd=repo, env={**os.environ, "PATH": str(repo.parent / "gitonly")},
+        capture_output=True, text=True, timeout=GUARD, check=False,
+    )
+    assert result.returncode == 1 and "uv is not on PATH" in result.stderr, result.stderr
+    assert "Traceback" not in result.stderr
+    assert (repo / ".worktrees/w1").is_dir() and not receipt(repo).exists()
 
 
 def test_mismatched_branch_or_receipt_path_refused(repo: Path) -> None:
@@ -187,8 +241,7 @@ def test_wrong_owner_and_missing_receipt_refused(repo: Path) -> None:
 def test_concurrent_prepare_of_one_name_fails_cleanly(repo: Path) -> None:
     first = start_blocked_prepare(repo, "block")
     try:
-        second = run(repo, "prepare", "w1", "--branch", "b-w1-again", "--base", "main", "--owner", "lead-b",
-                     "--sync-command", stub(repo))
+        second = run(repo, "prepare", "w1", "--branch", "b-w1-again", "--base", "main", "--owner", "lead-b")
         assert second.returncode == 1 and "another prepare or cleanup of w1 is running" in second.stderr
         assert not git(repo, "branch", "--list", "b-w1-again")
     finally:

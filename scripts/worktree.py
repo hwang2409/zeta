@@ -21,8 +21,11 @@ untracked non-ignored files. It runs `git worktree remove` without --force,
 then deletes the receipt. The branch stays. Worktrees without a receipt are
 never touched.
 
-`list` prints each receipt with its state (present, missing, dirty,
-mismatched) and each orphan.
+`list` prints each receipt with its state (present, dirty, mismatched,
+missing, gone, invalid) and each orphan. cleanup refuses every state but
+present, except gone (path absent and not registered), where it deletes only
+the receipt. It also refuses when another registered worktree is nested inside
+the target, since `.worktrees/` is ignored and `git status` cannot see it.
 
 A per-name flock makes a concurrent prepare or cleanup of the same name fail
 at once. exit codes: 0 done, 1 refused or failed, 2 usage or environment.
@@ -38,7 +41,6 @@ import hashlib
 import json
 import os
 import re
-import shlex
 import subprocess
 import sys
 import time
@@ -46,7 +48,8 @@ from pathlib import Path
 
 REFUSED, USAGE = 1, 2
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-SYNC_COMMAND = "uv sync --locked"
+SYNC_COMMAND = ("uv", "sync", "--locked")
+RECEIPT_KEYS = ("path", "owner", "branch")
 GIT_TIMEOUT = 120
 
 
@@ -86,10 +89,17 @@ class Repo:
         return self.receipts / f"{name}.json"
 
     def read_receipt(self, name: str) -> dict | None:
+        """The receipt, None when absent; Refused when it is not a JSON object with string path, owner, branch."""
         try:
-            return json.loads(self.receipt(name).read_text())
+            receipt = json.loads(self.receipt(name).read_text())
         except FileNotFoundError:
             return None
+        except (ValueError, UnicodeDecodeError) as error:
+            raise Refused(f"receipt {self.receipt(name)} is invalid ({error}); fix or delete it by hand") from None
+        if not isinstance(receipt, dict) or not all(isinstance(receipt.get(k), str) for k in RECEIPT_KEYS):
+            keys = ", ".join(RECEIPT_KEYS)
+            raise Refused(f"receipt {self.receipt(name)} is invalid (needs string {keys}); fix or delete it by hand")
+        return receipt
 
     @contextlib.contextmanager
     def locked(self, name: str):
@@ -115,11 +125,15 @@ class Repo:
         return out
 
     def state(self, receipt: dict) -> str:
-        path = Path(receipt["path"])
+        """gone: not registered and nothing at the path; missing: registered without its directory, or
+        something unregistered at the path."""
+        path = Path(receipt["path"]).resolve()
         registered = self.registered()
-        if path.resolve() not in registered:
+        if path not in registered:
+            return "missing" if path.exists() else "gone"
+        if not path.is_dir():
             return "missing"
-        if registered[path.resolve()] != f"refs/heads/{receipt['branch']}":
+        if registered[path] != f"refs/heads/{receipt['branch']}":
             return "mismatched"
         return "dirty" if git(path, "status", "--porcelain", "--untracked-files=all") else "present"
 
@@ -128,7 +142,7 @@ def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def prepare(repo: Repo, name: str, branch: str, base: str, owner: str, sync_command: str) -> None:
+def prepare(repo: Repo, name: str, branch: str, base: str, owner: str) -> None:
     path = repo.path(name)
     with repo.locked(name):
         if repo.read_receipt(name) is not None:
@@ -142,8 +156,13 @@ def prepare(repo: Repo, name: str, branch: str, base: str, owner: str, sync_comm
         if not lockfile.is_file():
             raise Refused(f"{lockfile} is missing; {orphan}")
         env = {k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT")}
-        if subprocess.run(shlex.split(sync_command), cwd=path, env=env, check=False).returncode:
-            raise Refused(f"`{sync_command}` failed (is uv.lock out of date with pyproject.toml?); {orphan}")
+        sync = " ".join(SYNC_COMMAND)
+        try:
+            synced = subprocess.run(SYNC_COMMAND, cwd=path, env=env, check=False).returncode == 0
+        except FileNotFoundError:
+            raise Refused(f"`{sync}` cannot run: uv is not on PATH; {orphan}") from None
+        if not synced:
+            raise Refused(f"`{sync}` failed (is uv.lock out of date with pyproject.toml?); {orphan}")
         python = path / ".venv" / "bin" / "python"
         probe = subprocess.run(
             [str(python), "-I", "-B", "-c", "import zeta; print(zeta.__file__)"],
@@ -185,13 +204,25 @@ def cleanup(repo: Repo, name: str, owner: str, apply: bool) -> None:
         if Path(receipt.get("path", "")) != path:
             raise Refused(f"receipt path {receipt.get('path')!r} is not {path}")
         state = repo.state(receipt)
+        if state == "gone":
+            # e.g. a cleanup killed between `git worktree remove` and the receipt delete
+            if not apply:
+                print(f"dry run: {path} is gone and not registered; would delete only its receipt; add --apply")
+                return
+            repo.receipt(name).unlink()
+            print(f"{path} is gone and not registered; deleted its receipt")
+            return
         if state != "present":
             details = {
-                "missing": f"{path} is not a registered worktree (moved or removed)",
+                "missing": f"{path} is not a registered worktree directory (moved, deleted, or prunable)",
                 "mismatched": f"{path} is not on branch {receipt['branch']}",
                 "dirty": f"{path} has tracked changes or untracked files",
             }
             raise Refused(f"refusing: {details[state]}")
+        # .worktrees/ is gitignored, so `git status` does not see a worktree nested inside this one
+        nested = sorted(str(p) for p in repo.registered() if p != path.resolve() and p.is_relative_to(path.resolve()))
+        if nested:
+            raise Refused(f"refusing: {path} contains other worktrees: {', '.join(nested)}")
         if not apply:
             print(f"dry run: would remove {path} (branch {receipt['branch']} stays) and its receipt; add --apply")
             return
@@ -203,7 +234,11 @@ def cleanup(repo: Repo, name: str, owner: str, apply: bool) -> None:
 def list_worktrees(repo: Repo) -> None:
     names = sorted(p.stem for p in repo.receipts.glob("*.json")) if repo.receipts.is_dir() else []
     for name in names:
-        receipt = repo.read_receipt(name)
+        try:
+            receipt = repo.read_receipt(name)
+        except Refused:
+            print(f"{'invalid':<10} {name}  {repo.receipt(name)}")
+            continue
         print(f"{repo.state(receipt):<10} {name}  owner={receipt['owner']} branch={receipt['branch']} {receipt['path']}")
     # an orphan: a prepare took this name's lock and the worktree exists, but no receipt was written
     tried = {p.stem for p in repo.receipts.glob("*.lock")} if repo.receipts.is_dir() else set()
@@ -219,8 +254,6 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     prep.add_argument("name")
     for flag in ("--branch", "--base", "--owner"):
         prep.add_argument(flag, required=True)
-    # tests replace `uv sync` with an offline stub
-    prep.add_argument("--sync-command", default=SYNC_COMMAND, help=argparse.SUPPRESS)
     clean = commands.add_parser("cleanup", help="remove one clean owned worktree (dry run without --apply)")
     clean.add_argument("name")
     clean.add_argument("--owner", required=True)
@@ -234,7 +267,7 @@ def main(argv: list[str]) -> int:
     try:
         repo = Repo()
         if args.command == "prepare":
-            prepare(repo, args.name, args.branch, args.base, args.owner, args.sync_command)
+            prepare(repo, args.name, args.branch, args.base, args.owner)
         elif args.command == "cleanup":
             cleanup(repo, args.name, args.owner, args.apply)
         else:
