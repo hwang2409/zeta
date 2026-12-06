@@ -663,7 +663,7 @@ class AutoMemoryReconciler:
         while cursor <= item.end:
             if self._closing:
                 return
-            rows, end_offset, end_tokens, scanned_end = await asyncio.to_thread(
+            rows, positions, scanned_end = await asyncio.to_thread(
                 self._transcript_chunk, cursor, item.end
             )
             if self._transcript_scan_error is not None:
@@ -671,6 +671,7 @@ class AutoMemoryReconciler:
             if not rows:
                 if scanned_end < cursor:
                     break
+                end_offset, end_tokens = positions[scanned_end]
                 if item.key is not None:
                     retry_outcomes.append(
                         ReconciliationOutcome(
@@ -827,6 +828,7 @@ class AutoMemoryReconciler:
             else:
                 raise _ConcurrentMemoryUpdate
 
+            end_offset, end_tokens = positions[selected_end]
             if failure is not None:
                 summary = _failure_summary(failure)
                 if item.key is not None:
@@ -1193,14 +1195,14 @@ class AutoMemoryReconciler:
 
     def _transcript_chunk(
         self, start: int, end: int
-    ) -> tuple[list[dict[str, object]], int, int, int]:
+    ) -> tuple[list[dict[str, object]], dict[int, tuple[int, int]], int]:
+        """Return projected rows and positions at each selectable end and the scan end."""
         path = self.session_dir / "conversation.jsonl"
         rows: list[dict[str, object]] = []
-        size = 0
-        end_offset = self._last_reconciled_bytes
-        tokens = 0
-        end_tokens = self._last_reconciled_tokens
+        positions: dict[int, tuple[int, int]] = {}
+        size = tokens = 0
         scanned_end = start - 1
+        scanned_position = (0, 0)
         try:
             with path.open("rb") as handle:
                 stat = os.fstat(handle.fileno())
@@ -1239,21 +1241,19 @@ class AutoMemoryReconciler:
                     if seq > end:
                         break
                     projected = project_transcript_row(value)
-                    if projected is None:
-                        end_offset = offset
-                        end_tokens = tokens
-                        scanned_end = seq
-                        continue
-                    projected_size = len(
-                        json.dumps(projected, ensure_ascii=False).encode("utf-8")
-                    )
-                    if rows and size + projected_size > _MAX_TRANSCRIPT_CHUNK_BYTES:
-                        break
-                    rows.append(projected)
-                    size += projected_size
-                    end_offset = offset
-                    end_tokens = tokens
+                    if projected is not None:
+                        projected_size = len(
+                            json.dumps(projected, ensure_ascii=False).encode("utf-8")
+                        )
+                        if rows and size + projected_size > _MAX_TRANSCRIPT_CHUNK_BYTES:
+                            break
+                        rows.append(projected)
+                        positions[seq] = (offset, tokens)
+                        size += projected_size
                     scanned_end = seq
+                    scanned_position = (offset, tokens)
         except FileNotFoundError:
             pass
-        return rows, end_offset, end_tokens, scanned_end
+        if scanned_end >= start:
+            positions[scanned_end] = scanned_position
+        return rows, positions, scanned_end

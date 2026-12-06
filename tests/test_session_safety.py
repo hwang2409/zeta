@@ -541,8 +541,12 @@ def test_read_rejects_hardlinked_session_file(tmp_path):
     os.link(outside, directory / "state.json")
     directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        with pytest.raises(SessionError, match="regular, unshared file"):
+        with pytest.raises(SessionError) as failure:
             read_session_file(directory_fd, "state.json")
+        assert str(failure.value) == (
+            "session file state.json has link count 2: another hard link to this file exists. "
+            "Remove that copy, never the session's own file."
+        )
     finally:
         os.close(directory_fd)
 
