@@ -3008,10 +3008,18 @@ async def test_anthropic_failure_persists_signed_empty_thinking_through_loop(
     store.save(OAuthTokens("access-test", "refresh-test", 4_000_000_000))
     client = Client()
     backend = AnthropicBackend(client=client, token_store=store)
+    waits: list[float] = []
+
+    async def record_wait(delay: float) -> None:
+        waits.append(delay)
+
+    backend._completion_wait = record_wait
     conversation = ConversationStore(tmp_path / "sessions")
     loop = AgentLoop(backend, conversation, skill_catalog=SkillCatalog.empty())
 
     events = [event async for event in loop.run_turn("hello", origin=MessageOrigin.USER)]
+
+    assert len(waits) == MAX_PROVIDER_ATTEMPTS - 1
 
     assert [event.type for event in events][-3:] == [
         StreamEventType.MESSAGE_END,
@@ -3716,12 +3724,19 @@ async def test_owned_client_close_cancellation_is_separate_from_stream_error(
     store.save(OAuthTokens("access-test", "refresh-test", 4_000_000_000))
     with patch("zeta.providers.anthropic.httpx.AsyncClient", return_value=Client()):
         backend = AnthropicBackend(token_store=store)
+        waits: list[float] = []
+
+        async def record_wait(delay: float) -> None:
+            waits.append(delay)
+
+        backend._completion_wait = record_wait
         closing = None
         outcome = None
         close_error = None
         try:
             with pytest.raises(AnthropicStreamError):
                 [event async for event in backend.complete([], [], control=completion_control())]
+            assert len(waits) == MAX_PROVIDER_ATTEMPTS - 1
             closing = asyncio.create_task(backend.aclose())
             await asyncio.wait_for(cleanup_started.wait(), 10)
             closing.cancel()
@@ -3899,8 +3914,14 @@ async def test_cancel_mid_thinking_drops_partial_block_before_resume(
     assert calls == 2
 
 
-async def _assert_malformed_stream_raises(tmp_path: Path, stream: str) -> None:
+async def _assert_malformed_stream_raises(tmp_path: Path, stream: str) -> int:
+    """Return the request count; each retry must pass through the owner's wait once."""
+    requests = 0
+    waits: list[float] = []
+
     async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
         return httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},
@@ -3908,12 +3929,22 @@ async def _assert_malformed_stream_raises(tmp_path: Path, stream: str) -> None:
             request=request,
         )
 
+    async def record_wait(delay: float) -> None:
+        waits.append(delay)
+
     store = anthropic_credentials(tmp_path / "zeta.json")
     store.save(OAuthTokens("access-test", "refresh-test", 4_000_000_000))
     client = client_for(handler)
-    with pytest.raises(AnthropicStreamError):
-        [event async for event in AnthropicBackend(client=client, token_store=store).complete([], [], control=completion_control())]
-    await client.aclose()
+    backend = AnthropicBackend(client=client, token_store=store)
+    backend._completion_wait = record_wait
+    try:
+        with pytest.raises(AnthropicStreamError):
+            [event async for event in backend.complete([], [], control=completion_control())]
+    finally:
+        await client.aclose()
+    assert requests == len(waits) + 1
+    assert all(delay > 0 for delay in waits)
+    return requests
 
 
 async def _collect_anthropic_decoder_events(stream: str) -> list[StreamEvent]:
@@ -3975,7 +4006,7 @@ async def test_delta_without_block_start_is_rejected(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_message_stop_without_message_start_is_rejected(tmp_path: Path) -> None:
-    await _assert_malformed_stream_raises(
+    requests = await _assert_malformed_stream_raises(
         tmp_path,
         "\n".join(
             [
@@ -3984,6 +4015,7 @@ async def test_message_stop_without_message_start_is_rejected(tmp_path: Path) ->
             ]
         ),
     )
+    assert requests == MAX_PROVIDER_ATTEMPTS
 
 
 @pytest.mark.asyncio
@@ -4003,7 +4035,7 @@ async def test_duplicate_message_start_is_rejected(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_block_before_message_start_is_rejected(tmp_path: Path) -> None:
-    await _assert_malformed_stream_raises(
+    requests = await _assert_malformed_stream_raises(
         tmp_path,
         "\n".join(
             [
@@ -4012,11 +4044,12 @@ async def test_block_before_message_start_is_rejected(tmp_path: Path) -> None:
             ]
         ),
     )
+    assert requests == MAX_PROVIDER_ATTEMPTS
 
 
 @pytest.mark.asyncio
 async def test_delta_before_message_start_is_rejected(tmp_path: Path) -> None:
-    await _assert_malformed_stream_raises(
+    requests = await _assert_malformed_stream_raises(
         tmp_path,
         "\n".join(
             [
@@ -4025,6 +4058,7 @@ async def test_delta_before_message_start_is_rejected(tmp_path: Path) -> None:
             ]
         ),
     )
+    assert requests == MAX_PROVIDER_ATTEMPTS
 
 
 @pytest.mark.asyncio
