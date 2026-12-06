@@ -1,4 +1,13 @@
-"""Private production replay. See --help; run under the shared bench.lock."""
+"""Private production replay of one retained session at one token budget.
+
+Run only through the session replay owner, which copies the closed session into
+a temporary ZETA_HOME and deletes it afterwards; this driver never copies data:
+
+  uv run python scripts/bench/replay_session.py --session ID -- \
+    .venv/bin/python -I -S scripts/bench/memory_context_replay.py --session ID ...
+
+Hold the shared bench.lock while running.
+"""
 
 from __future__ import annotations
 
@@ -8,29 +17,20 @@ import hashlib
 import json
 import logging
 import os
-import re
 import resource
-import shutil
-import signal
 import socket
-import stat
 import subprocess
 import sys
-import tempfile
 import time
 import traceback
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from pathlib import Path
 
-SESSION = 'fa88d48c694f4d2b82c0bfff351f3805'
 FILES = ('meta.json', 'conversation.jsonl')
-META = ('version', 'session_id', 'created_at', 'updated_at', 'retained_tail',
-        'compaction_budget', 'system_prompt')
-FREE_FLOOR = 20 * 2**30
+# The live session's reconciliation progress; each run starts from a fresh cursor.
+RECONCILE_STATE = ('memory-reconcile.json', 'memory-reconcile-errors.jsonl')
 PRESSURE = 'word ' * 3200
 MAX_TURNS = 64
-SECRET_KEY = re.compile(r'(?:password|passwd|secret|credential|api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|cookies?|selected_accounts|account_switch_sequences)$', re.I)
-OPAQUE = re.compile(r'[A-Za-z0-9+/=_-]{96,}|(?:https?://)[^\s/]+:[^\s/]+@')
 USAGE = {'input_tokens': 1, 'output_tokens': 1}
 
 
@@ -56,120 +56,18 @@ def file_digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def identity(info):
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
-            info.st_ctime_ns, info.st_nlink)
-
-
-def copy_file(source_fd, name, target):
-    free = shutil.disk_usage(target.parent).free
-    require(free >= FREE_FLOOR, 'less than 20 GiB free before copy')
-    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                           dir_fd=source_fd), 'rb') as source:
-        before = os.fstat(source.fileno())
-        require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1,
-                'source must be a regular single-link file')
-        with target.open('xb') as dest:
-            # Byte streaming cannot use filesystem link or clone operations.
-            shutil.copyfileobj(source, dest, length=1024 * 1024)
-        after = os.fstat(source.fileno())
-        named = os.stat(name, dir_fd=source_fd, follow_symlinks=False)
-        require(identity(before) == identity(after) == identity(named), 'source changed during copy')
-        dst = target.lstat()
-        require(dst.st_size == before.st_size and dst.st_nlink == 1
-                and (dst.st_dev, dst.st_ino) != (before.st_dev, before.st_ino), 'unsafe copy destination')
-        return {'name': name, 'bytes': dst.st_size, 'free_before': free,
-                'source': identity(before), 'dest': identity(dst), 'method': 'streamed bytes',
-                'source_unchanged': True}
-
-
-def seed(source, home):
-    raw = home / 'raw'
-    raw.mkdir(mode=0o700, parents=True)
-    with ExitStack() as stack:
-        # Walk from / with no symlink resolution, including every ancestor.
-        fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
-        stack.callback(os.close, fd)
-        for part in source.parts[1:]:
-            fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            stack.callback(os.close, fd)
-        manifest = [copy_file(fd, name, raw / name) for name in FILES]
-        require(all(tuple(row['source']) == identity(os.stat(row['name'], dir_fd=fd,
-                    follow_symlinks=False)) for row in manifest), 'source changed between copies')
-    return manifest
-
-
-def scrub(value, redact):
-    if isinstance(value, str):
-        return OPAQUE.sub('[opaque omitted]', redact(value))
-    if isinstance(value, list):
-        return [scrub(item, redact) for item in value]
-    if isinstance(value, dict):
-        result = {scrub(key, redact): '[omitted]' if SECRET_KEY.search(key) else scrub(item, redact)
-                  for key, item in value.items()}
-        require(len(result) == len(value), 'redaction collided with another object key')
-        return result
-    return value
-
-
-def sanitize(home, redact):
-    raw = home / 'raw'
-    target = home / 'sessions' / SESSION
-    target.mkdir(mode=0o700, parents=True)
-    meta = json.loads((raw / FILES[0]).read_bytes())
-    require(meta['session_id'] == SESSION and isinstance(meta['cwd'], str), 'metadata identity mismatch')
-    with (raw / FILES[1]).open('rb') as inp, (target / FILES[1]).open('xb') as out:
-        header = json.loads(inp.readline())
-        require(header['type'] == 'header' and header['data']['session_id'] == SESSION
-                and header['data']['cwd'] == meta['cwd'], 'transcript header identity mismatch')
-        header['data']['cwd'] = '/'
-        # Preserve existing row ordering and serialization key order for production prompt rendering.
-        out.write(json.dumps(scrub(header, redact)).encode() + b'\n')
-        for line in inp:
-            require(line.endswith(b'\n'), 'unterminated transcript row')
-            row = json.loads(line)
-            require(type(row) is dict and row.get('type') != 'header', 'unexpected transcript row')
-            out.write(json.dumps(scrub(row, redact)).encode() + b'\n')
-    safe = {key: scrub(meta[key], redact) for key in META if key in meta}
-    safe.update(cwd='/', provider='offline-fixture', model='offline-fixture', selected_accounts={})
-    (target / FILES[0]).write_bytes(encode(safe))
-    shutil.rmtree(raw)
-    return target, {name: file_digest(target / name) for name in FILES}
-
-
-@contextmanager
-def temp_root(parent):
-    prefix = f'zeta-memory-context-{os.getuid()}-'
-    stale = next(parent.glob(prefix + '*'), None)
-    require(stale is None, f'stale replay root: {stale}')
-    caught = None
-
-    def interrupt(number, _frame):
-        nonlocal caught
-        caught = number
-        raise KeyboardInterrupt
-
-    signals = (signal.SIGINT, signal.SIGTERM)
-    old = {number: signal.signal(number, interrupt) for number in signals}
-    mask = signal.pthread_sigmask(signal.SIG_BLOCK, signals)
-    root = None
-    try:
-        root = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
-        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-        yield root
-    finally:
-        for number in signals:
-            signal.signal(number, signal.SIG_IGN)
-        try:
-            if root is not None:
-                shutil.rmtree(root)
-                require(not root.exists(), 'replay root remains after cleanup')
-        finally:
-            for number, handler in old.items():
-                signal.signal(number, handler)
-            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-        if caught is not None:
-            raise SystemExit(128 + caught)
+def prepare(session_dir):
+    """Reset reconciliation progress in the temporary copy; return payload-free input shape."""
+    for name in RECONCILE_STATE:
+        (session_dir / name).unlink(missing_ok=True)
+    rows = {}
+    with (session_dir / FILES[1]).open('rb') as transcript:
+        for line in transcript:
+            kind = json.loads(line).get('type')
+            rows[kind] = rows.get(kind, 0) + 1
+    prompt = json.loads((session_dir / FILES[0]).read_bytes()).get('system_prompt') or ''
+    return {'sha256': {name: file_digest(session_dir / name) for name in FILES},
+            'rows': sum(rows.values()), 'row_types': rows, 'system_prompt_chars': len(prompt)}
 
 
 def offline_environment(root):
@@ -205,8 +103,14 @@ class OfflineGuard:
 
 def append_exchange(store, cycle, turn):
     from zeta.protocol.types import (
-        Message, MessageOrigin, MessageRole, TextContent, ToolCall, ToolResult,
-        ToolUseContent, with_message_origin,
+        Message,
+        MessageOrigin,
+        MessageRole,
+        TextContent,
+        ToolCall,
+        ToolResult,
+        ToolUseContent,
+        with_message_origin,
     )
 
     call = f'fixture-{cycle}-{turn}'
@@ -261,7 +165,9 @@ async def pressure_cycle(store, assembler, append):
 
 def marker_oracle(store):
     from zeta.context_eviction._fact_floor import (
-        FACT_FLOOR_CHAR_CAP, render_fact_floor, validate_fact_floor,
+        FACT_FLOOR_CHAR_CAP,
+        render_fact_floor,
+        validate_fact_floor,
     )
 
     marker = store.latest_compaction_marker()
@@ -284,18 +190,23 @@ def marker_oracle(store):
             'floor_counts': lengths, 'floor_bytes': len(encode(floor))}
 
 
-async def replay(home, session_dir, budget):
+async def replay(home, session_id, budget):
     from zeta.core.context import ContextAssembler
     from zeta.core.session import SessionManager
     from zeta.memory.auto import AutoMemoryConfig, AutoMemoryReconciler
     from zeta.memory.reconciler import ReconciliationResponse
+    from zeta.project_registry import ProjectRegistry
     from zeta.protocol.types import (
-        CompletionBackend, Message, MessageRole, StreamEvent, StreamEventType, TextContent,
+        CompletionBackend,
+        Message,
+        MessageRole,
+        StreamEvent,
+        StreamEventType,
+        TextContent,
     )
     from zeta.providers.completion import owned_completion
     from zeta.runtime.project_registry_state import ProjectRegistryState
-    from zeta.project_registry import ProjectRegistry
-    from zeta.storage_format import advance, open_writer
+    from zeta.storage_format import open_writer
 
     class Completion(CompletionBackend):
         model = provider = 'offline-fixture'
@@ -333,7 +244,6 @@ async def replay(home, session_dir, budget):
                              'reply': digest(reply), 'usage': USAGE})
         return ReconciliationResponse(encode(reply).decode(), USAGE)
 
-    await asyncio.to_thread(advance, home, expected_epoch=0)
     completions, retry_budgets, memory_calls = [], [], []
     with ExitStack() as stack:
         lease = await asyncio.to_thread(open_writer, home)
@@ -344,7 +254,7 @@ async def replay(home, session_dir, budget):
         manager = await asyncio.to_thread(SessionManager, home, user_home=home,
                                           project_registry_state=ProjectRegistryState(registry))
         stack.callback(manager._release_storage_lease)
-        opened = await asyncio.to_thread(manager.open, SESSION)
+        opened = await asyncio.to_thread(manager.open, session_id)
         store = opened.store
         stack.callback(store.close)
         await asyncio.to_thread(manager.associate_project, opened.metadata, project_id)
@@ -352,7 +262,7 @@ async def replay(home, session_dir, budget):
                                      system_prompt=opened.metadata.system_prompt, backend=Completion())
         stack.callback(assembler.discard_prepared_context)
         reconciler = AutoMemoryReconciler(registry=registry, project_id=project_id,
-                                          session_id=SESSION, session_dir=session_dir, invoke=invoke,
+                                          session_id=session_id, session_dir=home / 'sessions' / session_id, invoke=invoke,
                                           storage_lease=await asyncio.to_thread(open_writer, home),
                                           config=AutoMemoryConfig(token_threshold=1, minimum_interval=0,
                                                                   idle_seconds=86400))
@@ -416,6 +326,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--tree', type=Path, required=True, help='pristine production checkout')
     parser.add_argument('--sha', required=True, help='expected full production commit SHA')
+    parser.add_argument('--session', required=True, help='retained session ID copied by replay_session.py')
+    parser.add_argument('--budget', type=int, required=True, choices=(32_000, 200_000))
     parser.add_argument('--output', type=Path, required=True, help='new private JSONL result file')
     args = parser.parse_args()
     require(sys.flags.isolated and sys.flags.no_site and not sys.flags.optimize,
@@ -431,73 +343,56 @@ def main():
             'production tree or SHA mismatch')
     driver = Path(__file__).resolve(strict=True)
     checkout = driver.parents[2]
-    provenance = {'measured_sha': sha, 'driver_head': git(checkout, 'rev-parse', 'HEAD'),
+    provenance = {'measured_sha': sha, 'src_tree': git(tree, 'rev-parse', 'HEAD:src'),
+                  'driver_head': git(checkout, 'rev-parse', 'HEAD'),
                   'driver_sha256': file_digest(driver), 'python': sys.version.split()[0],
                   'platform': sys.platform}
     login = Path.home()
-    source = login / '.zeta' / 'sessions' / SESSION
+    home = Path(os.environ.get('ZETA_HOME', login / '.zeta')).resolve(strict=True)
+    live = (login / '.zeta').resolve()
+    require(home != live and not home.is_relative_to(live) and not home.is_relative_to(login),
+            'run through scripts/bench/replay_session.py; ZETA_HOME must be its temporary copy')
+    session_dir = home / 'sessions' / args.session
     result_dir = login / '.zeta' / 'scratch' / 'perf' / 'bench-memory-context-1887'
     require(result_dir.resolve(strict=True) == result_dir and args.output.parent == result_dir,
             'output must be in the private replay results directory')
-    parent = Path('/tmp').resolve(strict=True)
-    require(not parent.is_relative_to(login), 'temporary parent inside live home')
     os.umask(0o077)
     with args.output.open('xb') as output:
-        phase = 'temporary root'
-        budget = None
-        manifest = None
-        root = None
+        phase = 'offline setup'
         guard = OfflineGuard(login)
         try:
-            with temp_root(parent) as root:
-                phase = 'offline setup'
-                (root / 'tmp').mkdir()
-                os.environ.clear()
-                os.environ.update(offline_environment(root))
-                os.chdir(root)
-                logging.disable(logging.CRITICAL)
-                sys.dont_write_bytecode = True
-                sys.addaudithook(guard)
-                sys.path[:0] = [str(tree / 'src'), str(packages)]
-                for budget in (32_000, 200_000):
-                    manifest = None
-                    home = root / str(budget)
-                    phase = 'copy'
-                    manifest = seed(source, home)
-                    phase = 'imports'
-                    import zeta
-                    from zeta.memory.safety import redact_secrets
+            shape = prepare(session_dir)
+            (home / 'tmp').mkdir(exist_ok=True)
+            os.environ.clear()
+            os.environ.update(offline_environment(home))
+            os.chdir(home)
+            logging.disable(logging.CRITICAL)
+            sys.dont_write_bytecode = True
+            sys.addaudithook(guard)
+            sys.path[:0] = [str(tree / 'src'), str(packages)]
+            phase = 'imports'
+            import zeta
 
-                    imported = Path(zeta.__file__).resolve(strict=True)
-                    require(imported.is_relative_to(tree / 'src' / 'zeta'), 'wrong production import')
-                    phase = 'sanitize'
-                    session_dir, hashes = sanitize(home, redact_secrets)
-                    phase = 'production journey'
-                    semantic, timings = asyncio.run(replay(home, session_dir, budget))
-                    require(not guard.attempts, 'production attempted forbidden access')
-                    output.write(encode({'budget': budget, **provenance, 'import': str(imported),
-                                         'session': SESSION, 'input': hashes, 'copy_manifest': manifest,
-                                         'pressure_bytes': len(PRESSURE), 'oracle': semantic,
-                                         'resources': {'cycle_ms': timings, 'load1': os.getloadavg()[0],
-                                                       'rss_high_water': resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
-                                                       'final_transcript_bytes': (session_dir / FILES[1]).stat().st_size}}) + b'\n')
-                    output.flush()
-        except (Exception, SystemExit) as exc:
+            imported = Path(zeta.__file__).resolve(strict=True)
+            require(imported.is_relative_to(tree / 'src' / 'zeta'), 'wrong production import')
+            phase = 'production journey'
+            semantic, timings = asyncio.run(replay(home, args.session, args.budget))
+            require(not guard.attempts, 'production attempted forbidden access')
+            output.write(encode({'budget': args.budget, **provenance, 'import': str(imported),
+                                 'session': args.session, 'input': shape,
+                                 'pressure_bytes': len(PRESSURE), 'oracle': semantic,
+                                 'resources': {'cycle_ms': timings, 'load1': os.getloadavg()[0],
+                                               'rss_high_water': resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+                                               'final_transcript_bytes': (session_dir / FILES[1]).stat().st_size}}) + b'\n')
+        except Exception as exc:  # noqa: BLE001 - every failure becomes one payload-free result row
             frames = [(Path(f.filename).name, f.name, f.lineno)
                       for f in traceback.extract_tb(exc.__traceback__)]
-            output.write(encode({**provenance, 'budget': budget, 'phase': phase, 'copy_manifest': manifest,
+            output.write(encode({**provenance, 'budget': args.budget, 'phase': phase,
                                  'error': type(exc).__name__, 'frames': frames,
                                  'guard_attempts': guard.attempts}) + b'\n')
-            if isinstance(exc, ReplayError):
-                print(str(exc), file=sys.stderr)
-            else:
-                print(f'{phase}: {type(exc).__name__}', file=sys.stderr)
-            if isinstance(exc, SystemExit):
-                return exc.code
+            print(str(exc) if isinstance(exc, ReplayError) else f'{phase}: {type(exc).__name__}',
+                  file=sys.stderr)
             return 1
-        finally:
-            output.write(encode({'kind': 'cleanup', 'root': str(root),
-                                 'removed': root is not None and not root.exists()}) + b'\n')
     return 0
 
 
