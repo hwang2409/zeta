@@ -144,11 +144,13 @@ def _run_delete(
             print("aborted", file=out)
             return 1
     try:
-        manager.delete(full_id)
+        index_repair = manager.delete(full_id)
     except SessionError as exc:
         print(f"zeta: {exc}", file=err)
         return 1
     print(f"deleted {full_id}", file=out)
+    if index_repair is not None:
+        print(f"zeta: warning: {index_repair}", file=err)
     return 0
 
 

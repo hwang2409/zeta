@@ -1059,8 +1059,12 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             )
         return matches[0]
 
-    def delete(self, session_id: str) -> None:
-        """Remove a session directory and its contents."""
+    def delete(self, session_id: str) -> str | None:
+        """Remove a session directory; return a derived-index repair warning.
+
+        Removing the directory is the commit point: a later index cleanup
+        failure is returned, not raised, so callers never retry a done delete.
+        """
 
         import shutil
 
@@ -1089,14 +1093,15 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                     shutil.rmtree(full_id, dir_fd=root_fd)
                 finally:
                     os.close(lock_fd)
-            if project_id is not None and self.project_registry is not None:
-                delete_indexed_session(self.project_registry.root, project_id, full_id)
         except SessionInUseError:
             raise
         except (OSError, SessionError) as exc:
             raise SessionError(
                 f"session {full_id} could not be deleted: {exc}"
             ) from exc
+        if project_id is None or self.project_registry is None:
+            return None
+        return delete_indexed_session(self.project_registry.root, project_id, full_id)
 
     def export(self, session_id: str) -> str:
         """Return the session as portable JSONL (metadata header + entries)."""

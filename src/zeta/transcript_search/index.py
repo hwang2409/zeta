@@ -977,8 +977,8 @@ def remove_indexed_sessions(
 
 def delete_indexed_session(
     projects_root: Path, project_id: str, session_id: str
-) -> None:
-    """Best-effort coordinated cleanup for deletion and reassignment."""
+) -> str | None:
+    """Best-effort coordinated cleanup; return a repair warning on failure."""
 
     try:
         TranscriptIndex(projects_root / project_id, project_id).delete_session(
@@ -986,6 +986,11 @@ def delete_indexed_session(
         )
     except (OSError, sqlite3.Error, TranscriptIndexError, ValueError) as exc:
         logger.warning("could not remove transcript index session: %s", exc)
+        return (
+            f"transcript search for project {project_id} still lists session "
+            f"{session_id} ({exc}); run zeta project index {project_id} rebuild"
+        )
+    return None
 
 
 def _active_tail(rows: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any], ...]:

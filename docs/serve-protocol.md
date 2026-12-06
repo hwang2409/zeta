@@ -866,6 +866,12 @@ state_unavailable` and deletes nothing. Not covered: the lists
 resident sessions (`session_history`, `content_read`, `child_run_*`) are
 reached only through `resume`.
 
+`delete_session` returns `{session_id, index_repair}`. The removal of the
+session directory is the commit point: a result means the session is gone, and
+a retry returns a not-found error. `index_repair` is `null`, or a warning string
+when the derived transcript search index still lists the session; the warning
+names the `zeta project index <project> rebuild` command that repairs it.
+
 ### `resume`
 
 Params: required `session_id`, a non-empty string. The result has `session`
