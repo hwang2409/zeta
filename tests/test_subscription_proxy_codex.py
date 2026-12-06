@@ -698,9 +698,10 @@ assert termios.tcgetattr(0) == original
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("failure", "status", "diagnostic"), [
     ("invalid-header", 502, '{"stage":"upstream","upstream_status":500}'),
-    ("exception", 500, '{"stage":"local"}'),
+    ("exception", 500, '{"stage":"local","reason":"internal"}'),
     ("close-exception", 500, '{"stage":"upstream","upstream_status":500}'),
     ("upstream-500", 503, '{"stage":"upstream","upstream_status":500}'),
+    ("invalid-stream", 200, '{"stage":"local","reason":"stream_parse","upstream_status":200}'),
 ])
 async def test_codex_failure_diagnostics(tmp_path, monkeypatch, capsys, failure, status, diagnostic):
     monkeypatch.setenv("ZETA_ACCOUNT_HOME", str(tmp_path))
@@ -717,6 +718,8 @@ async def test_codex_failure_diagnostics(tmp_path, monkeypatch, capsys, failure,
     def upstream(request):
         if failure == "exception":
             raise RuntimeError("exception-canary")
+        if failure == "invalid-stream":
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=b"data: body-canary\n\n")
         if failure == "close-exception":
             return httpx.Response(500, headers={"Content-Length": "11"}, stream=Body())
         return httpx.Response(500, headers={"Content-Encoding": "bad"} if failure == "invalid-header" else {},

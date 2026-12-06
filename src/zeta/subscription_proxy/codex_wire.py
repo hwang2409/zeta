@@ -16,7 +16,7 @@ from ..providers.transport import (
     CodexResponsesTransport,
     HTTPClientLease,
 )
-from .errors import record_failure
+from .errors import Reason, record_failure
 from .responses import InvalidResponses, validated_sse
 
 _ERRORS = {
@@ -81,20 +81,26 @@ class CodexWire:
                 return
             code = _UPSTREAM[status]
             response_facts = UpstreamResponse(status)
+            reason = None
         except Exception as exc:  # noqa: BLE001 - no secret-bearing errors cross the wire.
             response_facts = response_from_error(exc)
+            reason = None
             if isinstance(exc, AccountCredentialLockTimeoutError):
-                code = "busy"
+                code, reason = "busy", Reason.BACKEND
             elif isinstance(exc, (AccountError, CodexAuthError)):
-                code = "account_auth"
+                code, reason = "account_auth", Reason.BACKEND
             elif isinstance(exc, (TimeoutError, httpx.TimeoutException)):
                 code = "upstream_timeout"
             elif isinstance(exc, httpx.ConnectError):
                 code = "upstream_unavailable"
-            elif isinstance(exc, (httpx.HTTPError, InvalidResponses, CodexResponseRejected)):
+            elif isinstance(exc, InvalidResponses):
+                code, reason = "bad_upstream", Reason.STREAM_PARSE
+            elif isinstance(exc, (httpx.HTTPError, CodexResponseRejected)):
                 code = "bad_upstream"
             else:
-                code = "local_failure"
-        record_failure(response_facts, upstream=True if code in {"bad_upstream", "upstream_timeout", "upstream_unavailable"} else None)
+                code, reason = "local_failure", Reason.INTERNAL
+            if response_facts is not None and not 200 <= response_facts.status < 300:
+                reason = None  # the provider answered with a failure status
+        record_failure(response_facts, reason=reason)
         if not committed and not closing() and not writer.is_closing():
             await send_error(writer, code)

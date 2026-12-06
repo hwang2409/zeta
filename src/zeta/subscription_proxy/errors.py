@@ -12,7 +12,11 @@ import httpx
 from ..accounts.store import AccountCredentialLockTimeoutError
 from ..core.http_privacy import UpstreamResponse
 from ..oauth import ProviderLoginRequiredError
-from ..providers.anthropic_errors import AnthropicAuthError, AnthropicBackendError
+from ..providers.anthropic_errors import (
+    AnthropicAuthError,
+    AnthropicBackendError,
+    AnthropicStreamError,
+)
 from ..providers.completion import (
     CompletionCleanupError,
     PrematureCompletionError,
@@ -41,11 +45,27 @@ class Fault(Enum):
         }
 
 
+class Reason(Enum):
+    """Closed local failure stages; a diagnostic carries only this value, never provider content."""
+
+    REQUEST = "request"  # the caller's request failed local validation
+    BACKEND = "backend"  # account routing or backend construction failed before any provider call
+    STREAM_PARSE = "stream_parse"  # the local decoder refused a provider stream
+    TERMINAL = "terminal"  # the stream had no, a repeated, or an empty terminal message
+    PROJECTION = "projection"  # the provider result could not be projected to the caller's API
+    SERIALIZATION = "serialization"  # the projected payload could not be encoded as JSON
+    INTERNAL = "internal"  # any other local failure
+
+
 class Rejected(Exception):
-    def __init__(self, fault: Fault = Fault.INVALID, *, upstream_response: UpstreamResponse | None = None) -> None:
+    def __init__(
+        self, fault: Fault = Fault.INVALID, *, upstream_response: UpstreamResponse | None = None,
+        reason: Reason | None = None,
+    ) -> None:
         super().__init__(fault.value[2])
         self.fault = fault
         self.upstream_response = upstream_response
+        self.reason = reason
 
 
 def classify(error: object) -> Fault:
@@ -87,15 +107,20 @@ def request_diagnostics() -> Iterator[None]:
         _recorded.reset(token)
 
 
-def record_failure(response: UpstreamResponse | None = None, *, upstream: bool | None = None) -> None:
+def stream_rejected(error: BaseException) -> bool:
+    """The local Anthropic decoder refused a stream: not a provider-sent error, transport loss, stall, or cutoff."""
+    return (isinstance(error, AnthropicStreamError) and error.code == AnthropicStreamError.code
+            and error.__cause__ is None and not error.retryable and not error.is_stall)
+
+
+def record_failure(response: UpstreamResponse | None = None, *, reason: Reason | None = None) -> None:
+    """Record one failure per request: upstream when `reason` is None, else the local stage."""
     recorded = _recorded.get()
     if recorded is None or recorded[0]:
         return
     recorded[0] = True
     upstream_status = response.status if response is not None and 100 <= response.status <= 599 else None
-    if upstream is None:
-        upstream = upstream_status is not None
-    fields: dict[str, str | int] = {"stage": "upstream" if upstream else "local"}
+    fields: dict[str, str | int] = {"stage": "upstream"} if reason is None else {"stage": "local", "reason": reason.value}
     if upstream_status is not None:
         fields["upstream_status"] = upstream_status
     if response is not None and response.anthropic_error_type is not None:
