@@ -183,7 +183,10 @@ class Harness:
         self.scenario[key] = list(replies)
 
     def start(self, *args: str, **intervals: float) -> Run:
-        self.scenario_path.write_text(json.dumps(self.scenario))
+        # atomic: the fake gh of a live run may be reading it; a torn read is an HTTP 0 refusal
+        tmp = self.scenario_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.scenario))
+        os.replace(tmp, self.scenario_path)
         flags = {"poll_seconds": 0.02, "github_poll_seconds": 0.02, "rate_limit_seconds": 0.02,
                  "macos_wait_seconds": 0.3, "queue_grace_seconds": 900, **intervals}
         command = [sys.executable, str(SCRIPT), "--state-dir", str(self.state), *args]
@@ -333,6 +336,12 @@ def test_sigterm_while_holding_and_while_queued_merges_nothing_and_frees_locks(g
     assert gate.queue_prs() == [13]
     code, output = gate.run("status")
     assert code == 0 and "held: free" in output and "#13 (b) dead" in output
+    # owner.json still names #12, but a waiter must not report a holder that is gone
+    gate.set("GET pulls/14", pr_reply(gate.repo.pull(14, {"d.txt": "d"})))
+    c = gate.start("run", "14", "--lane", "c")
+    c.wait_for("#14 is #2 in the queue; lock free")
+    c.proc.send_signal(signal.SIGTERM)
+    assert c.finish() == 128 + signal.SIGTERM, c.output
 
 
 def test_head_change_before_merge_refuses(gate: Harness) -> None:

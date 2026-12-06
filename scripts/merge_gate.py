@@ -136,6 +136,15 @@ class State:
     def write_owner(self, owner: dict) -> None:
         self._write("owner.json", owner)
 
+    def lock_owner(self) -> dict | None:
+        """The holder's owner record, or None when the merge lock is free; owner.json outlives its holder.
+        Call under state.lock: the lock is only taken there, so a held lock always has its record written."""
+        fd = try_flock(self.path("merge.lock"))
+        if fd is not None:
+            os.close(fd)
+            return None
+        return self.owner() or {}
+
     def live(self, pr: int) -> bool:
         """True when a run for pr holds its pr lock. Call under state.lock so it cannot race a new run."""
         fd = try_flock(self.pr_lock(pr))
@@ -352,8 +361,9 @@ def turn_once(gate: Gate) -> str | None:
         gate.state.write_queue(queue)
         return None
     gate.state.write_queue(queue)
-    owner = gate.state.owner() or {}
-    return f"#{gate.pr} is #{queue.index(mine) + 1} in the queue; lock owner #{owner.get('pr', '?')}"
+    owner = gate.state.lock_owner()
+    holder = "lock free" if owner is None else f"lock owner #{owner.get('pr', '?')}"
+    return f"#{gate.pr} is #{queue.index(mine) + 1} in the queue; {holder}"
 
 
 def wait_turn(gate: Gate) -> None:
@@ -549,12 +559,10 @@ def run(gate: Gate) -> int:
 
 def status(gate: Gate) -> int:
     with gate.state.locked():
-        fd = try_flock(gate.state.path("merge.lock"))
-        if fd is not None:
-            os.close(fd)
+        owner = gate.state.lock_owner()
+        if owner is None:
             print("held: free")
         else:
-            owner = gate.state.owner() or {}
             print(f"held: #{owner.get('pr', '?')} ({owner.get('lane', '?')}) pid {owner.get('pid', '?')}")
         print("queue:")
         now = time.time()
