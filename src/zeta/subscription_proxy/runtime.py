@@ -151,10 +151,10 @@ async def _terminal(run, output):
 
 
 @contextmanager
-def _projecting(event) -> Iterator[None]:
+def _projecting(event, *invalid: type[Exception]) -> Iterator[None]:
     try:
         yield
-    except (Rejected, ValueError, TypeError, AttributeError, KeyError, RecursionError) as exc:
+    except (Rejected, *invalid) as exc:
         fault = exc.fault if isinstance(exc, Rejected) else Fault.UPSTREAM
         raise Rejected(fault, upstream_response=event.upstream_response, reason=Reason.PROJECTION) from None
 
@@ -497,7 +497,7 @@ class ProxyRuntime:
                     if output is not None:
                         await output.finish(terminal)
                         return None
-                    with _projecting(terminal):
+                    with _projecting(terminal, ValueError, TypeError, AttributeError, RecursionError):
                         if isinstance(item, gemini.GeminiRequest):
                             payload = gemini.project(terminal)
                         else:

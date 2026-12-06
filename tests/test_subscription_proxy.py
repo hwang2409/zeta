@@ -754,8 +754,12 @@ async def test_stop_rejects_refresh_prepared_by_an_admitted_request(fake_home, m
      502, "invalid_request_error"),
     (200, b'data: {"bad":' + b'[' * 1200 + b']' * 1200 + b'}\n\n', 502, None),
     (200, b'not an SSE event', 502, None),
+    (200, b'', 502, None),
+    # A provider error event without a known type stays upstream.
+    (200, b'data: {"type":"error","error":{"message":"message-canary"}}\n\n', 502, None),
 ], ids=["http-500", "auth", "hold", "unknown-type", "wrong-message-type", "missing-envelope-type", "html",
-        "invalid-encoding-502", "nested-http-500", "sse-error", "nested-sse", "invalid-sse"])
+        "invalid-encoding-502", "nested-http-500", "sse-error", "nested-sse", "invalid-sse", "empty-200",
+        "untyped-sse-error"])
 async def test_claude_failure_diagnostics(fake_home, monkeypatch, capsys,
                                          upstream_status, content, proxy_status, error_type):
     named_account_credentials(fake_home, "anthropic", "one").save(OAuthTokens("access-canary", "refresh-canary", 4_000_000_000))
@@ -787,7 +791,7 @@ async def test_claude_failure_diagnostics(fake_home, monkeypatch, capsys,
     expected = {"stage": "upstream", "upstream_status": upstream_status}
     if error_type is not None:
         expected["anthropic_error_type"] = error_type
-    elif upstream_status == 200:  # a 200 stream the local decoder refused
+    elif upstream_status == 200 and b"message-canary" not in content:  # a 200 stream the local decoder refused
         expected = {"stage": "local", "reason": "stream_parse", "upstream_status": 200}
     assert failures(stderr) == [expected, {"stage": "local", "reason": "request"}]
 

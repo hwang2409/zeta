@@ -108,9 +108,15 @@ def request_diagnostics() -> Iterator[None]:
 
 
 def stream_rejected(error: BaseException) -> bool:
-    """The local Anthropic decoder refused a stream: not a provider-sent error, transport loss, stall, or cutoff."""
+    """The local Anthropic decoder refused a stream: not a provider error event, transport loss, stall, or mid-stream cutoff.
+
+    A 200 that ends before `message_start` counts as a refusal: the decoder skips bytes that hold no valid
+    event, so an empty stream and an unreadable one raise the same error.
+    """
+    # A provider `error` event always sets `anthropic_error_type`, even to None when its type is unknown.
     return (isinstance(error, AnthropicStreamError) and error.code == AnthropicStreamError.code
-            and error.__cause__ is None and not error.retryable and not error.is_stall)
+            and error.__cause__ is None and not error.retryable and not error.is_stall
+            and not hasattr(error, "anthropic_error_type"))
 
 
 def record_failure(response: UpstreamResponse | None = None, *, reason: Reason | None = None) -> None:

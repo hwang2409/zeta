@@ -93,9 +93,9 @@ class CodexWire:
                 code = "upstream_timeout"
             elif isinstance(exc, httpx.ConnectError):
                 code = "upstream_unavailable"
-            elif isinstance(exc, InvalidResponses):
+            elif isinstance(exc, (InvalidResponses, CodexResponseRejected)):
                 code, reason = "bad_upstream", Reason.STREAM_PARSE
-            elif isinstance(exc, (httpx.HTTPError, CodexResponseRejected)):
+            elif isinstance(exc, httpx.HTTPError):
                 code = "bad_upstream"
             else:
                 code, reason = "local_failure", Reason.INTERNAL
