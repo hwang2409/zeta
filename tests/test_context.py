@@ -2162,8 +2162,16 @@ async def test_chunked_compaction_reports_non_content_telemetry() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "system_words",
+    [
+        pytest.param(13_142, id="half-size"),
+        # Fixed overhead is 30,068 tokens, leaving less than 1/8 of 24,000.
+        pytest.param(24_000, id="near-budget"),
+    ],
+)
 async def test_compaction_splits_source_rejected_by_session_admission(
-    owned_context_store: ConversationStore,
+    owned_context_store: ConversationStore, system_words: int,
 ) -> None:
     store = owned_context_store
     store.append_message(
@@ -2177,7 +2185,7 @@ async def test_compaction_splits_source_rejected_by_session_admission(
         async def complete(self, messages, tool_schemas):
             estimates.append(assembler.estimate_request(messages, tool_schemas))
             source = messages[-1].content[0].text.split("\n\n", 1)[1]
-            summary = " ".join(re.findall(r"fact-[12]", source))
+            summary = " ".join(re.findall(r"fact-[12]", source)) or "no facts"
             yield StreamEvent(
                 StreamEventType.MESSAGE_END,
                 message=text(MessageRole.ASSISTANT, summary),
@@ -2187,7 +2195,7 @@ async def test_compaction_splits_source_rejected_by_session_admission(
         store,
         token_budget=32_000,
         retained_tail=1,
-        system_prompt=text(MessageRole.SYSTEM, "word " * 13_142),
+        system_prompt=text(MessageRole.SYSTEM, "word " * system_words),
         backend=OrderedBackend(),
     )
 
