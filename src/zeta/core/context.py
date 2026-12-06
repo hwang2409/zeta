@@ -559,6 +559,7 @@ class ContextAssembler(ContextMarkerMixin):
             branch=branch,
             branch_id=branch_id,
             items=items,
+            active_source_seqs=preparation.active_source_seqs,
             latest_user=latest_user,
             system_messages=system_messages,
             bypass_hysteresis=bypass_eviction_hysteresis or emergency,
@@ -694,7 +695,7 @@ class ContextAssembler(ContextMarkerMixin):
         self,
         branch: Sequence[ConversationEntry],
         *,
-        active_source_seqs: set[int] | None = None,
+        active_source_seqs: set[int],
         force: bool,
         assembly_budget: int,
         system_append: str = "",
@@ -767,6 +768,7 @@ class ContextAssembler(ContextMarkerMixin):
             adaptive_tail,
             pinned_user,
             prefix_has_uncompacted_items,
+            active_source_seqs,
         )
 
     async def _evict_context(
@@ -833,15 +835,16 @@ class ContextAssembler(ContextMarkerMixin):
                     logger.debug(
                         "eviction planning repeatedly invalidated by branch changes"
                     )
+                active_source_seqs = self.store.context_source_seqs()
                 items = self._visible_items(
-                    branch,
-                    active_source_seqs=self.store.context_source_seqs(),
+                    branch, active_source_seqs=active_source_seqs
                 )
                 snapshot = {
                     **snapshot,
                     "branch": tuple(branch),
                     "branch_id": self._branch_id(branch),
                     "items": tuple(items),
+                    "active_source_seqs": active_source_seqs,
                     "latest_user": self._latest_user_index(items),
                 }
                 continue
@@ -864,6 +867,7 @@ class ContextAssembler(ContextMarkerMixin):
         *,
         branch: Sequence[ConversationEntry],
         items: Sequence[_ContextItem],
+        active_source_seqs: set[int],
         latest_user: int | None,
         system_messages: Sequence[Message],
         bypass_hysteresis: bool,
@@ -873,9 +877,6 @@ class ContextAssembler(ContextMarkerMixin):
     ) -> _EvictionPlan:
         """Pure eviction planning. This method does not read or mutate the store."""
         active_markers = self._active_markers(branch)
-        active_source_seqs = {
-            entry.seq for entry in branch if entry.type in {"message", "compaction"}
-        }
         eviction_markers = [
             m for m in active_markers if m.data.get("kind") == EVICTION_KIND
         ]
@@ -896,7 +897,7 @@ class ContextAssembler(ContextMarkerMixin):
                 1, int(assembly_budget * HYSTERESIS_RATIO)
             ):
                 return self._plan_reuse_eviction(
-                    branch, system_messages, assembly_budget
+                    branch, active_source_seqs, system_messages, assembly_budget
                 )
         candidates = [item for index, item in enumerate(items) if index != latest_user]
         latest_user_item = items[latest_user] if latest_user is not None else None
@@ -907,15 +908,14 @@ class ContextAssembler(ContextMarkerMixin):
         }
         if not source_entries:
             return (
-                self._plan_reuse_eviction(branch, system_messages, assembly_budget)
+                self._plan_reuse_eviction(
+                    branch, active_source_seqs, system_messages, assembly_budget
+                )
                 if eviction_markers
                 else _EvictionPlan("none-fallback")
             )
         source_ranges = [
-            (e.data["source_seq_start"], e.data["source_seq_end"])
-            if e.type == "compaction"
-            else (e.seq, e.seq)
-            for e in source_entries.values()
+            self._source_range(entry) for entry in source_entries.values()
         ]
         source_start, source_end = (
             min(a for a, _ in source_ranges),
@@ -932,14 +932,7 @@ class ContextAssembler(ContextMarkerMixin):
         previous_floor = _fact_floor.previous_fact_floor(
             eviction_markers, invalid_markers
         )
-        record_rows = sorted(
-            (
-                (int(item.message.metadata.get("source_seq", item.entry.seq)), item.message)
-                for item in candidates
-                if item.entry is not None
-            ),
-            key=lambda record: record[0],
-        )
+        record_rows = self._eviction_records(candidates)
         source_messages = {
             entry.seq: Message.from_dict(entry.data["message"])
             for entry in branch
@@ -953,7 +946,7 @@ class ContextAssembler(ContextMarkerMixin):
         )
         latest_assistant_seq = self._latest_persisted_assistant_entry_seq(items)
         unconsumed = {
-            int(i.message.metadata.get("source_seq", i.entry.seq))
+            i.source_seq
             for i in items
             if i.entry is not None
             and i.entry.type == "message"
@@ -984,7 +977,9 @@ class ContextAssembler(ContextMarkerMixin):
         )
         if not result.items_evicted and not invalid_floor_markers:
             return (
-                self._plan_reuse_eviction(branch, system_messages, assembly_budget)
+                self._plan_reuse_eviction(
+                    branch, active_source_seqs, system_messages, assembly_budget
+                )
                 if eviction_markers
                 else _EvictionPlan("none-fallback")
             )
@@ -993,12 +988,7 @@ class ContextAssembler(ContextMarkerMixin):
         pinned_seq = None
         pin_projection = None
         if latest_user_item is not None:
-            pinned_seq = latest_user_item.message.metadata.get(
-                "source_seq",
-                latest_user_item.pinned_source_seq
-                if latest_user_item.pinned_source_seq is not None
-                else latest_user_item.entry.seq,
-            )
+            pinned_seq = latest_user_item.source_seq
             pin_metadata = dict(latest_user_item.message.metadata)
             pin_metadata.pop("source_seq", None)
             pin_projection = replace(latest_user_item.message, metadata=pin_metadata)
@@ -1048,12 +1038,11 @@ class ContextAssembler(ContextMarkerMixin):
     def _plan_reuse_eviction(
         self,
         branch: Sequence[ConversationEntry],
+        active_source_seqs: set[int],
         system_messages: Sequence[Message],
         assembly_budget: int,
     ) -> _EvictionPlan:
-        visible = self._visible_items(
-            branch, active_source_seqs=self.store.context_source_seqs()
-        )
+        visible = self._visible_items(branch, active_source_seqs=active_source_seqs)
         messages = [*system_messages, *(item.message for item in visible)]
         result_seqs = {
             id(m): int(m.metadata["source_seq"])
@@ -1275,16 +1264,13 @@ class ContextAssembler(ContextMarkerMixin):
         self,
         entries: Sequence[ConversationEntry],
         *,
-        active_source_seqs: set[int] | None = None,
+        active_source_seqs: set[int],
     ) -> list[_ContextItem]:
         all_markers = [entry for entry in entries if entry.type == "compaction"]
         superseded_ids: set[str] = set()
         for marker in all_markers:
             superseded_ids.update(marker.data.get("replaces", []))
         markers = [entry for entry in all_markers if entry.id not in superseded_ids]
-        active_source_seqs = active_source_seqs or {
-            entry.seq for entry in entries if entry.type in {"message", "compaction"}
-        }
         valid_markers = [
             entry
             for entry in markers
