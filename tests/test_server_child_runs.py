@@ -360,11 +360,13 @@ async def test_child_run_list_and_safe_point_send_over_real_transport(
         }
         assert hello["result"]["capabilities"]["features"] == ["child_runs"]
         assert observed["result"].keys() == listed["result"].keys()
+        # both ages are measured at read time, so they differ between two reads
+        AGE_KEYS = {"elapsed_seconds", "seconds_since_progress"}
         assert [
-            {key: value for key, value in row.items() if key != "elapsed_seconds"}
+            {key: value for key, value in row.items() if key not in AGE_KEYS}
             for row in observed["result"]["runs"]
         ] == [
-            {key: value for key, value in row.items() if key != "elapsed_seconds"}
+            {key: value for key, value in row.items() if key not in AGE_KEYS}
             for row in listed["result"]["runs"]
         ]
         assert observer_sent["error"] == {
