@@ -3,26 +3,29 @@
 One `Sandbox` owns a per-run throwaway root: copied homes, the local provider
 stub, scrubbed environments, the network guard, and every spawned process.
 Leaving the `with` block (normally, on an exception, or on SIGTERM) stops the
-owned processes and removes the root unless `keep` is set. Imports no zeta code,
+owned processes and removes the root. Imports no zeta code,
 so `bench.py` can load it before it re-executes on the measured tree.
 """
 
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import http.server
 import json
 import math
 import os
+import re
 import shutil
 import signal
+import stat
 import statistics
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, Self
 from urllib.parse import urlsplit
@@ -33,8 +36,13 @@ STUB_MODEL = "bench-stub"
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 CREDENTIAL_MARKERS = ("ANTHROPIC", "OPENAI", "CLAUDE", "CODEX")
 CREDENTIAL_SUFFIXES = ("API_KEY", "_TOKEN", "_SECRET", "PASSWORD")
-# Copy-on-write clone on APFS; GNU cp reads -c as --preserve=context and fails.
-CP_CLONE = ["cp", "-cR"] if sys.platform == "darwin" else ["cp", "-R"]
+REPLAY_MIN_FREE = 20 * 1024**3
+_RUNTIME_LEASE = "runtime.lease"
+_SESSION_EXCLUDED = {
+    "accounts", "accounts.json", "secrets", "mcp-tokens", "auth.json",
+    "credentials.json", "oauth.json", "tokens.json", "anthropic-oauth.json",
+    "codex-oauth.json", ".env",
+}
 
 # Runs in-process (exec) and in every child (as sitecustomize). Any connect or name
 # lookup to a non-local host, or a keychain read, is logged and refused, so no
@@ -76,6 +84,160 @@ def is_credential_name(name: str) -> bool:
         or upper == "ZETA_ALLOW_API_KEY"
     )
 
+
+
+@contextlib.contextmanager
+def _directory(path: str | Path, parent: int | None = None) -> Iterator[int]:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _regular_file(parent: int, name: str):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        os.close(fd)
+        raise ValueError(f"unsafe replay source file {name!r}: expected one regular link")
+    return os.fdopen(fd, "rb")
+
+
+def _check_space(path: Path) -> None:
+    if shutil.disk_usage(path).free < REPLAY_MIN_FREE:
+        raise ValueError(f"replay needs at least 20 GiB free on the destination: {path}")
+
+
+def _copy_file(parent: int, name: str, target: Path, *, optional: bool = False) -> bool:
+    try:
+        source = _regular_file(parent, name)
+    except FileNotFoundError:
+        if optional:
+            return False
+        raise
+    with source:
+        _check_space(target.parent)
+        with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as output:
+            shutil.copyfileobj(source, output)
+        if os.fstat(source.fileno()).st_nlink != 1:
+            raise ValueError(f"source link count changed during replay copy: {name}")
+    return True
+
+
+def _copy_session(parent: int, name: str, target: Path, locks: contextlib.ExitStack) -> None:
+    folder = locks.enter_context(_directory(name, parent))
+    missing_locks = set()
+    # Production holds a shared directory lock for store lifetimes and a
+    # separate exclusive runtime lease, which can precede the store open.
+    try:
+        fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for lock_name in (_RUNTIME_LEASE, ".lock"):
+            try:
+                lock = locks.enter_context(_regular_file(folder, lock_name))
+            except FileNotFoundError:
+                missing_locks.add(lock_name)
+                continue
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        raise ValueError(f"session {target.name} is active or in use; close it before replay") from exc
+    _check_space(target.parent)
+    target.mkdir(mode=0o700)
+    names = set(os.listdir(folder))
+    for child in sorted(names - {_RUNTIME_LEASE}):
+        if child.lower() in _SESSION_EXCLUDED:
+            continue
+        info = os.stat(child, dir_fd=folder, follow_symlinks=False)
+        if stat.S_ISDIR(info.st_mode):
+            _copy_session(folder, child, target / child, locks)
+        else:
+            _copy_file(folder, child, target / child)
+    # An opener can create a missing lease before its directory lock is
+    # refused. No session data can be written during that window.
+    current = set(os.listdir(folder))
+    if current != names or current & missing_locks:
+        raise ValueError(f"session changed during replay copy: {target.name}")
+
+
+
+def _copy_current_memory(project: int, target: Path, paths: contextlib.ExitStack) -> None:
+    pointer = target / "memory-current.json"
+    if not _copy_file(project, pointer.name, pointer, optional=True):
+        # Older projects can have authoritative Markdown rather than versions.
+        try:
+            memory = paths.enter_context(_directory("memory", project))
+        except FileNotFoundError:
+            return
+        (target / "memory").mkdir(mode=0o700)
+        for name in ("brief.md", "state.md", "backlog.md", "changelog.md", "decisions.md"):
+            _copy_file(memory, name, target / "memory" / name, optional=True)
+        return
+    version = json.loads(pointer.read_text())["current"]
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9a-f]{32}", version):
+        raise ValueError("invalid current replay project memory version")
+    versions = paths.enter_context(_directory("memory-versions", project))
+    manifests = paths.enter_context(_directory("versions", versions))
+    blobs = paths.enter_context(_directory("blobs", versions))
+    target_versions = target / "memory-versions"
+    target_versions.mkdir(mode=0o700)
+    (target_versions / "versions").mkdir(mode=0o700)
+    (target_versions / "blobs").mkdir(mode=0o700)
+    manifest = target_versions / "versions" / f"{version}.json"
+    _copy_file(manifests, manifest.name, manifest)
+    snapshot = json.loads(manifest.read_text())["snapshot"]
+    digests = snapshot.values() if isinstance(snapshot, dict) else [snapshot]
+    for digest in sorted(set(digests)):
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("invalid replay project memory blob digest")
+        _copy_file(blobs, digest, target_versions / "blobs" / digest)
+    # Only the current context is retained, not historical or unrelated blobs.
+    pointer.write_text(json.dumps({"current": version, "history": [version]}))
+
+def _copy_project(root: int, project_id: str, target: Path) -> None:
+    with contextlib.ExitStack() as paths:
+        try:
+            projects = paths.enter_context(_directory("projects", root))
+            project = paths.enter_context(_directory(project_id, projects))
+        except FileNotFoundError:
+            return
+        _check_space(target.parent)
+        target.mkdir(mode=0o700)
+        for name in ("project.json", "AGENTS.md"):
+            _copy_file(project, name, target / name, optional=True)
+        _copy_current_memory(project, target, paths)
+
+
+def copy_replay_home(source_home: Path, home: Path, session_ids: list[str]) -> None:
+    """Populate a new caller-owned home; the caller must already own cleanup."""
+    if not session_ids or any(
+        sid in {"", ".", ".."} or Path(sid).parts != (sid,) or "\x00" in sid
+        for sid in session_ids
+    ):
+        raise ValueError("replay requires explicit session IDs, not paths")
+    _check_space(home.parent)
+    home.mkdir(mode=0o700)
+    (home / "sessions").mkdir(mode=0o700)
+    (home / "projects").mkdir(mode=0o700)
+    with _directory(source_home) as root, _directory("sessions", root) as sessions:
+        _copy_file(root, "storage-format.json", home / "storage-format.json", optional=True)
+        projects = set()
+        for sid in dict.fromkeys(session_ids):
+            target = home / "sessions" / sid
+            with contextlib.ExitStack() as locks:
+                _copy_session(sessions, sid, target, locks)
+            project = json.loads((target / "meta.json").read_text()).get("project_id")
+            if project is not None:
+                if not isinstance(project, str) or not re.fullmatch(r"p_[0-9a-f]{32}", project):
+                    raise ValueError(f"invalid project ID in copied session {sid}")
+                projects.add(project)
+        for project in sorted(projects):
+            _copy_project(root, project, home / "projects" / project)
+    for path in home.rglob("*"):
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) and (
+            not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+        ):
+            raise ValueError(f"unsafe replay destination {path}: expected one regular link")
 
 def load1() -> float:
     return round(os.getloadavg()[0], 2)
@@ -179,9 +341,8 @@ class StubOllama:
 
 
 class Sandbox:
-    def __init__(self, prefix: str, *, keep: bool = False) -> None:
+    def __init__(self, prefix: str) -> None:
         self.prefix = prefix
-        self.keep = keep
         self.processes: list[subprocess.Popen[Any]] = []
         self.stub: StubOllama | None = None
 
@@ -221,10 +382,7 @@ class Sandbox:
                 self.stub.close()
         finally:
             violations = self.guard_log.read_text() if self.guard_log.exists() else ""
-            if self.keep:
-                print(f"kept {self.root}", file=sys.stderr)
-            else:
-                shutil.rmtree(self.root, ignore_errors=True)
+            shutil.rmtree(self.root)
         return violations
 
     def env(self, home: Path | None = None, **extra: str) -> dict[str, str]:

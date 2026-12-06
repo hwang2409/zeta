@@ -2061,7 +2061,7 @@ def test_agent_refresh_surfaces_hardlinked_file_after_snapshot(tmp_path: Path) -
     os.link(linked, conversation)
 
     try:
-        with pytest.raises(SessionError, match="regular, unshared file"):
+        with pytest.raises(SessionError, match="conversation.jsonl has link count 2"):
             source.refresh(recursive=True)
     finally:
         source.close()

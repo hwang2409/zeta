@@ -1910,8 +1910,8 @@ async def test_visited_child_with_undecodable_payload_still_fails(
         child.close()
         original = subtree._open_snapshot
 
-        def open_with_undecodable_payload(path: Path) -> ConversationStore:
-            store = original(path)
+        def open_with_undecodable_payload(path: Path, **kwargs) -> ConversationStore:
+            store = original(path, **kwargs)
             if path.absolute() == child_dir:
 
                 def undecodable(_ref: object) -> object:
@@ -1971,8 +1971,8 @@ async def test_unauthenticated_started_child_with_undecodable_payload_is_skipped
         broken.close()
         original = subtree._open_snapshot
 
-        def open_with_undecodable_payload(path: Path) -> ConversationStore:
-            store = original(path)
+        def open_with_undecodable_payload(path: Path, **kwargs) -> ConversationStore:
+            store = original(path, **kwargs)
             if path.absolute() == broken_dir:
 
                 def undecodable(_ref: object) -> object:
