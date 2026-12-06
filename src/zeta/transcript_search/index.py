@@ -347,19 +347,22 @@ class TranscriptIndex:
             raise TranscriptIndexError(
                 f"could not read pending transcript changes: {exc}"
             ) from exc
-        receipts = {source.session_id: source for source in sources}
+        by_session = {source.session_id: source for source in sources}
         failure: Exception | None = None
         for session_id, entry in dirty.items():
-            source = receipts.get(session_id)
+            source = by_session.get(session_id)
             if source is None or str(source.session_dir) != entry["session_dir"]:
                 source = TranscriptSource(
                     session_id, Path(entry["session_dir"]), self.project_id
                 )
             try:
-                self.append(source)
-            except TranscriptLoadError as corrupt:
-                # Retrying cannot fix a corrupt transcript; repair re-marks it.
-                failure = failure or corrupt
+                try:
+                    self.append(source)
+                except TranscriptLoadError as corrupt:
+                    # Retrying cannot fix a corrupt transcript; the first
+                    # refresh after repair marks it again.
+                    failure = failure or corrupt
+                self._clear_dirty(session_id, entry["mark"])
             except (
                 OSError,
                 sqlite3.Error,
@@ -368,8 +371,6 @@ class TranscriptIndex:
                 ValueError,
             ) as exc:
                 failure = failure or exc
-                continue
-            self._clear_dirty(session_id, entry["mark"])
         if isinstance(failure, TranscriptIndexError):
             raise failure
         if failure is not None:
