@@ -7,6 +7,7 @@ import textwrap
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).parents[1]
 JOB = ROOT / "scripts/ci_merge_resolution.sh"
@@ -161,17 +162,21 @@ def test_pull_request_checks_only_first_parent_merges(tmp_path: Path) -> None:
 
 
 def test_pytest_workflows_fetch_full_history() -> None:
-    workflows_dir = ROOT / ".github/workflows"
-    for workflow in workflows_dir.glob("*.y*ml"):
-        text = workflow.read_text()
-        if "pytest" not in text:
-            continue
-        checkout_before_pytest = re.search(
-            r"(?ms)^      - uses: actions/checkout@v4\n(.*?)(?=^      - uses:|\Z).*?(?:^      - uses: ./\.github/workflows/pytest$|^        run: .*pytest)",
-            text,
-        )
-        assert checkout_before_pytest is not None, workflow
-        assert "fetch-depth: 0" in checkout_before_pytest.group(1), workflow
+    pytest_jobs = []
+    for workflow in (ROOT / ".github/workflows").glob("*.y*ml"):
+        for name, job in yaml.safe_load(workflow.read_text())["jobs"].items():
+            steps = job.get("steps", [])
+            if not any(
+                step.get("uses") == "./.github/workflows/pytest" or "pytest" in step.get("run", "")
+                for step in steps
+            ):
+                continue
+            pytest_jobs.append(name)
+            checkouts = [step for step in steps if str(step.get("uses", "")).startswith("actions/checkout@")]
+            assert checkouts, (workflow.name, name)
+            for checkout in checkouts:
+                assert checkout.get("with", {}).get("fetch-depth") == 0, (workflow.name, name)
+    assert pytest_jobs
 
 
 def test_title_only_edited_pull_request_still_runs_merge_resolution() -> None:

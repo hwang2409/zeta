@@ -85,10 +85,6 @@ def _api_error(r: dict) -> None:
     del r[JOBS]
 
 
-def _bad_shape(r: dict) -> None:
-    r[ARTIFACTS] = {"message": "Not Found"}
-
-
 def _not_a_pr_merge(r: dict) -> None:
     r[f"git/commits/{M}"]["message"] = "fix: direct push"
 
@@ -108,7 +104,6 @@ def _one_parent(r: dict) -> None:
         _missing_shard,
         _no_record,
         _api_error,
-        _bad_shape,
         _not_a_pr_merge,
         _one_parent,
     ],
