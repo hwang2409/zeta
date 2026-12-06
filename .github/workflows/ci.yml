@@ -1,9 +1,8 @@
 name: CI
 
-# Runs on pull requests AND on every push to main. The post-merge run on main
-# is the important half: ZETA-51 and ZETA-52 were both red-main incidents where
-# two pull requests were green independently and only collided once merged, so
-# a pull-request check alone would not have caught either one.
+# Runs on pull requests AND on every push to main. A push to main skips the
+# Ubuntu pytest shards only when scripts/pr_coverage.py proves a green PR run
+# tested the same tree and parents (ZETA-159); everything else still runs.
 on:
   pull_request:
     types: [opened, synchronize, reopened]
@@ -12,8 +11,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # Every main commit needs an Ubuntu, ruff, and browser result; superseded
-  # pull-request runs do not.
+  # Every main commit needs its own result (shards may be covered by the PR
+  # run); superseded pull-request runs do not.
   group: ci-${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -22,7 +21,25 @@ permissions:
   pull-requests: read
 
 jobs:
+  pr-coverage:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      covered: ${{ steps.decide.outputs.covered }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: decide
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/pr_coverage.py
+
   ubuntu-py312-shards:
+    needs: pr-coverage
+    if: ${{ always() && !cancelled() && needs.pr-coverage.outputs.covered != 'true' }}
     name: pytest (ubuntu-latest, py${{ matrix.python-version }}, shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -42,6 +59,8 @@ jobs:
           shard-count: 4
 
   ubuntu-py314-shards:
+    needs: pr-coverage
+    if: ${{ always() && !cancelled() && needs.pr-coverage.outputs.covered != 'true' }}
     name: pytest (ubuntu-latest, py${{ matrix.python-version }}, shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -54,23 +73,25 @@ jobs:
 
   ubuntu-py312:
     name: pytest (ubuntu-latest)
-    needs: ubuntu-py312-shards
+    needs: [pr-coverage, ubuntu-py312-shards]
     if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - env:
           SHARD_RESULT: ${{ needs.ubuntu-py312-shards.result }}
-        run: test "$SHARD_RESULT" = success
+          COVERED: ${{ needs.pr-coverage.outputs.covered }}
+        run: test "$SHARD_RESULT" = success || { test "$SHARD_RESULT" = skipped && test "$COVERED" = true; }
 
   ubuntu-py314:
     name: pytest (ubuntu-latest, py3.14)
-    needs: ubuntu-py314-shards
+    needs: [pr-coverage, ubuntu-py314-shards]
     if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - env:
           SHARD_RESULT: ${{ needs.ubuntu-py314-shards.result }}
-        run: test "$SHARD_RESULT" = success
+          COVERED: ${{ needs.pr-coverage.outputs.covered }}
+        run: test "$SHARD_RESULT" = success || { test "$SHARD_RESULT" = skipped && test "$COVERED" = true; }
 
   macos-shards:
     if: github.event_name != 'pull_request'
@@ -141,6 +162,18 @@ jobs:
       # the pull request.
       - name: Run ruff
         run: uv run --frozen ruff check --output-format github
+
+      # The name records which merge commit this PR run tested; a later push
+      # to main reads it in scripts/pr_coverage.py.
+      - name: Record tested merge commit
+        if: github.event_name == 'pull_request'
+        run: git rev-parse HEAD HEAD^{tree} HEAD^@ > tested-merge.txt
+      - if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tested-merge-${{ github.sha }}
+          path: tested-merge.txt
+          overwrite: true
 
       - name: Reject owner leak baseline growth
         env:
