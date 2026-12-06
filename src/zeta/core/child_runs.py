@@ -219,6 +219,24 @@ def read_child_lifecycle(
         return LoadedAgentLifecycle(projected), owner
 
 
+def child_run_marker(store: ConversationStore, run_id: str) -> dict[str, Any]:
+    """Read one run's marker from its immediate parent: the open store for a
+    direct child, else the parent's durable session state."""
+    parent_dir = child_run_path(store.session_dir, run_id).parent.parent
+    components = parent_dir.relative_to(store.session_dir.absolute()).parts
+    if not components:
+        return store.agent_children().get(run_id, {})
+    with ExitStack() as cleanup:
+        parent_fd = store.directory_fd
+        for component in components:
+            parent_fd = cleanup.enter_context(child_directory(parent_fd, component))
+        try:
+            state = load_session_json(read_session_file(parent_fd, "session_state.json"))
+        except FileNotFoundError:
+            return {}
+    return _parse_agent_state(state, parent_dir / "session_state.json")["agent_children"].get(run_id, {})
+
+
 def unreadable_agent_status(
     handle: str, *, reason: str, started_at: object = None
 ) -> dict[str, StructuredContentValue]:
@@ -432,6 +450,8 @@ def project_child_run_row(
     parent_run_id: str | None,
     accepts_follow_ups: bool,
 ) -> dict[str, StructuredContentValue]:
+    """Project the one public child row. `accepts_follow_ups` is the run's
+    marker capability; the row reports it only while the run is live."""
     account = (
         project_account_status(item.get("account_status"))
         if item["state"] in NONTERMINAL_AGENT_STATES else None
@@ -448,7 +468,7 @@ def project_child_run_row(
         "description": _bounded_text(item["description"], 3_998),
         "agent_type": _bounded_text(item["agent_type"], 3_998),
         "status": _bounded_text(item["state"], 3_998),
-        "accepts_follow_ups": accepts_follow_ups,
+        "accepts_follow_ups": accepts_follow_ups and item["state"] in NONTERMINAL_AGENT_STATES,
         "turns_used": item["turns_used"],
         "tool_count": item["tool_calls"],
         "current_step": _bounded_text(item["current_step"], 3_998),

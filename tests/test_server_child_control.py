@@ -31,7 +31,7 @@ from zeta.tui.fork_session import OwnedApproval, _approval_card
 from zeta.tui.render import render_event
 
 pytest_plugins = ("tests.support.socket_fixtures",)
-_FEATURES = ("child_run_control_v1", "child_run_events", "child_run_history", "child_runs")
+_FEATURES = ("agent_run_catalog_v1", "child_run_control_v1", "child_run_events", "child_run_history", "child_runs")
 
 
 class _GatedChild:
@@ -470,9 +470,15 @@ async def _external_session(tmp_path, scenario, task="offline probe", *, follow_
     (tmp_path / "acp.json").write_text(json.dumps({"agents": {
         "agy": {"command": sys.executable, "args": [str(fixture), scenario]},
     }}))
-    async with _session(tmp_path, FakeBackend([ScriptedTurn([TextContent("noted")]) for _ in range(5)])) as (
-        server, client, session_id,
-    ):
+    backend = FakeBackend([ScriptedTurn([TextContent("noted")]) for _ in range(5)])
+    spawn = {"agent_type": "external-fixture", "model": "gemini-4-neon-high", "task": task}
+    async with _spawned(tmp_path, backend, spawn) as spawned:
+        yield spawned
+
+
+@asynccontextmanager
+async def _spawned(tmp_path, backend, spawn):
+    async with _session(tmp_path, backend) as (server, client, session_id):
         scope = {"session_id": session_id}
         joined = await client.request(3, "session_history_and_subscribe", scope)
         assert "result" in joined, joined
@@ -489,9 +495,7 @@ async def _external_session(tmp_path, scenario, task="offline probe", *, follow_
 
         loop.set_background_event_sink(publish)
         try:
-            result = await client.request(4, "child_run_spawn", {
-                **scope, "agent_type": "external-fixture", "model": "gemini-4-neon-high", "task": task, "cwd": str(tmp_path),
-            })
+            result = await client.request(4, "child_run_spawn", {**scope, **spawn, "cwd": str(tmp_path)})
             assert "result" in result, result
             yield server, client, scope, result["result"]["data"]["run_id"], output, tui
         finally:
@@ -648,35 +652,88 @@ async def test_one_shot_external_question_line_is_the_result(tmp_path):
         assert not _questions(await client.request(5, "session_history", scope), run_id)
 
 
+# row -> the profile capability every live row reports; terminal rows report false
+_FOLLOW_UP_ROWS = {"native-follow-up": True, "native-one-shot": False, "external-one-shot": False, "external-opt-in": True}
+
+
+@asynccontextmanager
+async def _held_child(tmp_path, row):
+    """Spawn one background child with its first turn held open."""
+    if row.startswith("external"):
+        async with _external_session(tmp_path, "follow_up", follow_ups=row == "external-opt-in") as spawned:
+            try:
+                yield spawned
+            finally:
+                (tmp_path / "release-prompt").touch()
+        return
+    gate = _GatedChild()
+    gate.backend = FakeBackend([ScriptedTurn([TextContent(text)]) for text in ("child done", *["noted"] * 4)])
+    agent_type = "general" if row == "native-follow-up" else "explore"
+    async with _spawned(tmp_path, gate, {"agent_type": agent_type, "task": "offline probe"}) as spawned:
+        try:
+            yield spawned
+        finally:
+            gate.release.set()
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("follow_ups", [False, True])
-async def test_external_live_rows_follow_the_profile(tmp_path, follow_ups):
-    async with _external_session(tmp_path, "follow_up", follow_ups=follow_ups) as (server, client, scope, run_id, output, tui):
-        started = await client.event("child_started", {"run_id": run_id})
-        assert started["child"]["accepts_follow_ups"] is follow_ups, "child_started must follow the profile"
-        progress = await client.event("child_progress", {"run_id": run_id, "child.current_step": "turn 1: thinking"})
-        assert progress["child"]["accepts_follow_ups"] is follow_ups, "writer-posted progress must match child_started"
-        [row] = (await client.request(5, "child_run_list", scope))["result"]["runs"]
-        assert (row["status"], row["accepts_follow_ups"], row["accepts_send"]) == ("running", follow_ups, follow_ups), row
-        if not follow_ups:
-            refused = await client.request(6, "child_run_send", {**scope, "run_id": run_id, "text": "more"})
+@pytest.mark.parametrize("row", list(_FOLLOW_UP_ROWS))
+async def test_accepts_follow_ups_has_one_owner_on_every_surface(tmp_path, row):
+    capability = _FOLLOW_UP_ROWS[row]
+    async with _held_child(tmp_path, row) as (server, client, scope, run_id, output, tui):
+        live = {"child_started": (await client.event("child_started", {"run_id": run_id}))["child"]}
+        # every row holds its first model call open after this step
+        live["child_progress"] = (await client.event("child_progress", {"run_id": run_id, "child.current_step": "turn 1: thinking"}))["child"]
+        [live["child_run_list"]] = (await client.request(5, "child_run_list", scope))["result"]["runs"]
+        assert live["child_run_list"]["status"] == "running", live
+        assert live["child_run_list"]["accepts_send"] is capability, live
+        history = (await client.request(6, "session_history_and_subscribe", scope))["result"]["messages"]
+        for index, msg in enumerate(m for m in history if m.get("run_id") == run_id and m.get("event") in {"child_started", "child_progress"}):
+            live[f"session_history {msg['event']} {index}"] = msg["child"]
+        assert "session_history child_started 0" in live, history
+        # child_run_events moves its connection's stream to the child, so it joins on an observer
+        # test-contract: seam forget the cached live row so the join projects the durable row
+        server.connections.child_runs._rows.pop(run_id)
+        observer = await connect_replay(server, "unix")
+        try:
+            await negotiate(observer, observer=True, extra=_FEATURES, protocol_version="1.2")
+            joined = await observer.request(2, "child_run_events", {**scope, "run_id": run_id})
+            live["child_run_events.child"] = joined["result"]["child"]
+        finally:
+            await observer.close()
+        catalog = (await client.request(8, "agent_run_catalog", {"root_session_id": scope["session_id"]}))["result"]["data"]["items"]
+        [live["agent_run_catalog"]] = [item for item in catalog if item["run_id"] == run_id]
+        store = server.controllers.attached().runtime.loop.store
+        [marker] = [m for m in store.agent_children().values() if m.get("child_instance_id") == run_id]
+        if not capability:
+            refused = await client.request(9, "child_run_send", {**scope, "run_id": run_id, "text": "more"})
             assert refused["error"]["code"] == -32005, refused
             folder = server.controllers.attached().runtime.loop.store.session_dir / "agents" / run_id.rsplit(":", 1)[-1]
             if activated := tui._agent_navigation.transcript_control.activate(folder):
                 await await_or_fail(activated, what="child view opens")
             assert await asyncio.to_thread(tui._submit_input, "more") is False
             assert "agent does not accept messages" in output.getvalue()
-        history = await client.request(7, "session_history_and_subscribe", scope)
-        rows = [msg for msg in history["result"]["messages"]
-                if msg.get("event") in {"child_started", "child_progress"} and msg.get("run_id") == run_id]
-        assert rows and all(msg["child"]["accepts_follow_ups"] is follow_ups for msg in rows), rows
-        (tmp_path / "release-prompt").touch()
-        ended = await client.event("child_ended", {"run_id": run_id})
-        assert (ended["child"]["status"], ended["child"]["accepts_follow_ups"]) == ("completed", False), ended
-        live = [frame["params"] for frame in client.buffered
-                if frame.get("params", {}).get("event") == "child_progress" and frame["params"].get("run_id") == run_id
-                and frame["params"]["child"]["status"] == "running"]
-        assert all(params["child"]["accepts_follow_ups"] is follow_ups for params in live), live
+        cancelled = await client.request(10, "child_run_cancel", {**scope, "run_id": run_id, "reason": "user_cancelled"})
+        assert "result" in cancelled, cancelled
+        ended = {"child_ended": (await client.event("child_ended", {"run_id": run_id}))["child"]}
+        for index, params in enumerate(frame["params"] for frame in client.buffered
+                                       if frame.get("params", {}).get("event") == "child_progress"
+                                       and frame["params"].get("run_id") == run_id):
+            (live if params["child"]["status"] == "running" else ended)[f"child_progress {index}"] = params["child"]
+        [ended["child_run_list"]] = (await client.request(11, "child_run_list", scope))["result"]["runs"]
+        catalog = (await client.request(12, "agent_run_catalog", {"root_session_id": scope["session_id"]}))["result"]["data"]["items"]
+        [ended["agent_run_catalog"]] = [item for item in catalog if item["run_id"] == run_id]
+        history = (await client.request(13, "session_history_and_subscribe", scope))["result"]["messages"]
+        [ended["session_history child_ended"]] = [m["child"] for m in history if m.get("run_id") == run_id and m.get("event") == "child_ended"]
+        # a terminal child whose marker survives (parent crash before finish_agent_child) still refuses follow-ups
+        store.register_agent_child(
+            ToolCall.from_dict(marker["tool_call"]), child_session_path=marker["child_session_path"],
+            description=marker["description"], background=True, child_instance_id=run_id, accepts_follow_ups=capability,
+        )
+        [ended["child_run_list with marker"]] = (await client.request(14, "child_run_list", scope))["result"]["runs"]
+    assert {cell: child["accepts_follow_ups"] for cell, child in live.items()} == dict.fromkeys(live, capability)
+    assert {cell: child["status"] for cell, child in ended.items()} == dict.fromkeys(ended, "canceled")
+    assert {cell: child["accepts_follow_ups"] for cell, child in ended.items()} == dict.fromkeys(ended, False)
 
 
 @pytest.mark.asyncio
