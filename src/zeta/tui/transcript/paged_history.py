@@ -324,16 +324,24 @@ class PagedTranscriptHistory:
                     ),
                 )
             )
+        self._evict_over_cap()
+        self._refresh_edges()
+
+    def _evict_over_cap(self) -> None:
+        """Evict the oldest segments until the deque fits its page cap."""
+
         while len(self._segments) > self.max_pages:
-            if self.can_load_newer and not self._segments[0].key.startswith("live:") and (
-                self._segments[1].key.startswith("live:")
+            oldest, next_oldest = self._segments[0], self._segments[1]
+            if (
+                self.can_load_newer
+                and not oldest.key.startswith("live:")
+                and next_oldest.key.startswith("live:")
             ):
                 # The window ends before the tail: keep its last stored page, which
                 # holds the newer edge, and drop the oldest printed notices.
                 del self._segments[1]
             else:
                 self._segments.popleft()
-        self._refresh_edges()
 
     async def load(self, direction: Literal["older", "newer"] = "older") -> TUIHistoryPage:
         edge = self._edge(direction)
@@ -385,26 +393,11 @@ class PagedTranscriptHistory:
             return page
         return await task
 
-    def adopt(
-        self,
-        page: TUIHistoryPage,
-        *,
-        direction: Literal["older", "newer"] = "older",
-        replace_newest: bool = False,
-    ) -> bool:
-        """Attach ``page`` at one edge; False when it was empty or not adjacent.
+    def _live_units_removed(
+        self, durable_units: set[tuple[str, int]]
+    ) -> deque[PageDescriptor]:
+        """The resident segments without the live units a stored page now holds."""
 
-        ``replace_newest`` swaps a reread of the newest durable page in place.
-        """
-
-        if not page.segments:
-            return False
-        if page.endpoint_id is not None:
-            self.endpoint_id = page.endpoint_id
-            self._frozen_endpoint = page.endpoint_id
-        durable_units = {
-            (unit.entry_id, unit.unit_ordinal) for unit in page.units
-        }
         reconciled: deque[PageDescriptor] = deque()
         for descriptor in self._segments:
             if not descriptor.key.startswith("live:"):
@@ -433,6 +426,29 @@ class PagedTranscriptHistory:
                     ),
                 )
             )
+        return reconciled
+
+    def adopt(
+        self,
+        page: TUIHistoryPage,
+        *,
+        direction: Literal["older", "newer"] = "older",
+        replace_newest: bool = False,
+    ) -> bool:
+        """Attach ``page`` at one edge; False when it was empty or not adjacent.
+
+        ``replace_newest`` swaps a reread of the newest durable page in place.
+        """
+
+        if not page.segments:
+            return False
+        if page.endpoint_id is not None:
+            self.endpoint_id = page.endpoint_id
+            self._frozen_endpoint = page.endpoint_id
+        durable_units = {
+            (unit.entry_id, unit.unit_ordinal) for unit in page.units
+        }
+        reconciled = self._live_units_removed(durable_units)
         descriptors = [self._descriptor(page, index) for index in range(len(page.segments))]
         evicted_live = 0
         if direction == "older":
