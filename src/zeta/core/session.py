@@ -1060,10 +1060,11 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         return matches[0]
 
     def delete(self, session_id: str) -> str | None:
-        """Remove a session directory; return a derived-index repair warning.
+        """Remove a session directory; return a link or index repair warning.
 
-        Removing the directory is the commit point: a later index cleanup
-        failure is returned, not raised, so callers never retry a done delete.
+        Removing the directory is the commit point: a later project-link or
+        index cleanup failure is returned, not raised, so callers never retry
+        a done delete.
         """
 
         import shutil
@@ -1101,7 +1102,22 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             ) from exc
         if project_id is None or self.project_registry is None:
             return None
-        return delete_indexed_session(self.project_registry.root, project_id, full_id)
+        warnings = []
+        try:
+            self.project_registry.remove_session_links(
+                (project_id,), (full_id,), charge=lambda: None
+            )
+        except (OSError, ProjectRegistryError) as exc:
+            warnings.append(
+                f"project {project_id} still links deleted session {full_id} "
+                f"({exc}); transcript search skips it"
+            )
+        index_repair = delete_indexed_session(
+            self.project_registry.root, project_id, full_id
+        )
+        if index_repair is not None:
+            warnings.append(index_repair)
+        return "; ".join(warnings) or None
 
     def export(self, session_id: str, sink: IO[str]) -> None:
         """Write the session to ``sink`` as portable JSONL (metadata header + entries).
