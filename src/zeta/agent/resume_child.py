@@ -167,7 +167,7 @@ async def _resume_child(
         except (OSError, ValueError, RuntimeError):
             await owner.block_recovery("saved child runtime could not be reconstructed")
             return
-        store.accepts_follow_ups = saved["follow_up"]
+        store.accepts_follow_ups = marker.get("accepts_follow_ups") is True
         child.agent_background = True
         tree.project_context_loops[store.session_id] = child
         tree.track_store(store)
@@ -300,7 +300,8 @@ async def _resume_external_child(
                 "interrupted" if saved["prompt_state"] == "pending" else saved["prompt_state"]
             )},
         ))
-        if saved["session_id"] is None:
+        # A one-shot child resumes only by a send it would reject, so it cannot recover.
+        if saved["session_id"] is None or marker.get("accepts_follow_ups") is not True:
             await fail("external_session_nonrecoverable")
             return
         try:
@@ -322,7 +323,8 @@ async def _resume_external_child(
             tree.conversation_channel.register_delivery_flow(run_id, flow)
             await fail("external_session_nonrecoverable")
             return
-        store.accepts_follow_ups = child.agent_background = True
+        store.accepts_follow_ups = marker.get("accepts_follow_ups") is True
+        child.agent_background = True
         tree.project_context_loops[store.session_id] = child
         tree.track_store(store)
         retained.add(store)

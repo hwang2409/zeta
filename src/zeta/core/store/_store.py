@@ -156,6 +156,7 @@ class ConversationStore(
         _owner_surface: session_execution.OwnerSurface = "tui",
         _recovery_owner: bool = False,
         _mutation_target: bool = False,
+        _resident: ConversationStore | None = None,
         _repair_explicit: bool = False,
         _repair_target: RepairTarget | None = None,
         _initialization_authority: AbstractContextManager[object] | None = None,
@@ -203,6 +204,8 @@ class ConversationStore(
                 raise ValueError("transcript observation requires a fresh read-only store")
             self._must_exist = _must_exist
             self._mutation_target = _mutation_target
+            # A durable writer posts lifecycle progress as the resident store it writes for.
+            self._resident = _resident
             self._repair_explicit = _repair_explicit
             self._repair_target = _repair_target or repair_target_for_session_dir(
                 self.session_dir, self.session_id

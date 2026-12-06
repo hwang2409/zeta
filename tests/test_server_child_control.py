@@ -459,11 +459,12 @@ async def test_external_agent_prompt_progress_matches_serve_and_tui(tmp_path, mo
 
 
 @asynccontextmanager
-async def _external_session(tmp_path, scenario, task="offline probe"):
+async def _external_session(tmp_path, scenario, task="offline probe", *, follow_ups=False):
     profiles = tmp_path / "agents"
     profiles.mkdir()
     (profiles / "external-fixture.md").write_text(
-        "---\nname: external-fixture\ndescription: offline fixture\nharness: agy\n---\nOffline fixture.\n"
+        "---\nname: external-fixture\ndescription: offline fixture\nharness: agy\n"
+        + ("accepts_follow_ups: true\n" if follow_ups else "") + "---\nOffline fixture.\n"
     )
     fixture = Path(__file__).parent / "fixtures" / "acp_agent.py"
     (tmp_path / "acp.json").write_text(json.dumps({"agents": {
@@ -492,7 +493,7 @@ async def _external_session(tmp_path, scenario, task="offline probe"):
                 **scope, "agent_type": "external-fixture", "model": "gemini-4-neon-high", "task": task, "cwd": str(tmp_path),
             })
             assert "result" in result, result
-            yield server, client, scope, result["result"]["data"]["run_id"], output
+            yield server, client, scope, result["result"]["data"]["run_id"], output, tui
         finally:
             loop.set_background_event_sink(sink)
             await close_owned_app(tui)
@@ -515,7 +516,7 @@ def _journal(tmp_path):
     ("unknown", None, None),
 ])
 async def test_external_permission_uses_durable_approval(tmp_path, scenario, action, selection):
-    async with _external_session(tmp_path, f"controls-{scenario}") as (server, client, _scope, run_id, _output):
+    async with _external_session(tmp_path, f"controls-{scenario}") as (server, client, _scope, run_id, _output, _tui):
         await client.event("child_started", {"run_id": run_id})
         if scenario != "unknown":
             approval = await client.event("approval_request")
@@ -581,8 +582,8 @@ async def test_external_permission_uses_durable_approval(tmp_path, scenario, act
     ("tool-after", ["QUESTION: no"], "end_turn", None),
 ])
 async def test_external_question_boundary(tmp_path, case, chunks, stop, question):
-    async with _external_session(tmp_path, f"question-{case}", json.dumps([chunks, stop])) as (
-        _server, client, scope, run_id, output,
+    async with _external_session(tmp_path, f"question-{case}", json.dumps([chunks, stop]), follow_ups=True) as (
+        _server, client, scope, run_id, output, _tui,
     ):
         if case == "streaming":
             async with asyncio.timeout(10):
@@ -614,7 +615,7 @@ async def test_external_question_boundary(tmp_path, case, chunks, stop, question
             assert "result" in reply, reply
         ended = await client.event("child_ended", {"run_id": run_id})
         assert ended["child"]["status"] == ("failed" if case == "truncated" else "completed"), ended
-        history = await client.request(7, "session_history", scope)
+        history = await client.request(7, "session_history_and_subscribe", scope)
         questions = _questions(history, run_id)
         prompts = [row["frame"]["params"] for row in _journal(tmp_path)
                    if row.get("frame", {}).get("method") == "session/prompt"]
@@ -634,6 +635,75 @@ async def test_external_question_boundary(tmp_path, case, chunks, stop, question
             assert len(prompts) == 1
 
 
+@pytest.mark.asyncio
+async def test_one_shot_external_question_line_is_the_result(tmp_path):
+    async with _external_session(tmp_path, "question-exact", json.dumps([["QUESTION: Which input?"], "end_turn"])) as (
+        _server, client, scope, run_id, _output,
+    ):
+        while (event := await client.event())["event"] not in {"child_question", "child_ended"}:
+            pass
+        assert event["event"] == "child_ended", "a one-shot child must not hold for a parent answer"
+        assert event["child"]["status"] == "completed", event
+        assert "QUESTION: Which input?" in event["child"]["final_result"]
+        assert not _questions(await client.request(5, "session_history", scope), run_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("follow_ups", [False, True])
+async def test_external_live_rows_follow_the_profile(tmp_path, follow_ups):
+    async with _external_session(tmp_path, "follow_up", follow_ups=follow_ups) as (server, client, scope, run_id, output, tui):
+        started = await client.event("child_started", {"run_id": run_id})
+        assert started["child"]["accepts_follow_ups"] is follow_ups, "child_started must follow the profile"
+        progress = await client.event("child_progress", {"run_id": run_id, "child.current_step": "turn 1: thinking"})
+        assert progress["child"]["accepts_follow_ups"] is follow_ups, "writer-posted progress must match child_started"
+        [row] = (await client.request(5, "child_run_list", scope))["result"]["runs"]
+        assert (row["status"], row["accepts_follow_ups"], row["accepts_send"]) == ("running", follow_ups, follow_ups), row
+        if not follow_ups:
+            refused = await client.request(6, "child_run_send", {**scope, "run_id": run_id, "text": "more"})
+            assert refused["error"]["code"] == -32005, refused
+            folder = server.controllers.attached().runtime.loop.store.session_dir / "agents" / run_id.rsplit(":", 1)[-1]
+            if activated := tui._agent_navigation.transcript_control.activate(folder):
+                await await_or_fail(activated, what="child view opens")
+            assert await asyncio.to_thread(tui._submit_input, "more") is False
+            assert "agent does not accept messages" in output.getvalue()
+        history = await client.request(7, "session_history_and_subscribe", scope)
+        rows = [msg for msg in history["result"]["messages"]
+                if msg.get("event") in {"child_started", "child_progress"} and msg.get("run_id") == run_id]
+        assert rows and all(msg["child"]["accepts_follow_ups"] is follow_ups for msg in rows), rows
+        (tmp_path / "release-prompt").touch()
+        ended = await client.event("child_ended", {"run_id": run_id})
+        assert (ended["child"]["status"], ended["child"]["accepts_follow_ups"]) == ("completed", False), ended
+        live = [frame["params"] for frame in client.buffered
+                if frame.get("params", {}).get("event") == "child_progress" and frame["params"].get("run_id") == run_id
+                and frame["params"]["child"]["status"] == "running"]
+        assert all(params["child"]["accepts_follow_ups"] is follow_ups for params in live), live
+
+
+@pytest.mark.asyncio
+async def test_one_shot_external_owner_loss_settles_failed(tmp_path):
+    async with _external_session(tmp_path, "follow_up") as (_server, client, scope, run_id, _output, _tui):
+        await client.event("child_progress", {"run_id": run_id, "child.current_step": "turn 1: thinking"})
+    journal = tmp_path / "wire.jsonl"
+    journal.unlink()
+    server = replay_server(tmp_path, "unix", lambda *_: (FakeBackend([]), "offline"))
+    await server.start()
+    client = await connect_replay(server, "unix")
+    try:
+        await negotiate(client, extra=_FEATURES, protocol_version="1.2")
+        assert "result" in await client.request(2, "resume", scope)
+        loop = server.controllers.attached().runtime.loop
+        await await_or_fail(loop._background_owner.wait(), what="one-shot recovery settles")
+        assert not journal.exists(), "a one-shot child must not reopen its vendor session to idle"
+        history = await client.request(3, "session_history", scope)
+        completion, = [row["notification"] for row in history["result"]["messages"]
+                       if row.get("notification", {}).get("child_instance_id") == run_id
+                       and row["notification"].get("kind") == "agent_completion"]
+        assert completion["status"] == "error" and "external_session_nonrecoverable" in completion["text"], completion
+    finally:
+        await client.close()
+        await server.close()
+
+
 def _questions(history, run_id):
     return [notice for row in history["result"]["messages"]
             if (notice := row.get("notification", {})).get("kind") == "child_question"
@@ -648,7 +718,9 @@ async def test_external_pending_controls_settle(tmp_path, stop, pending):
     if stop == "overflow":
         scenario = "controls-overflow" if pending == "permission" else "question-overflow"
     task = "offline probe" if pending == "permission" else json.dumps([["QUESTION: Pick?"], "end_turn"])
-    async with _external_session(tmp_path, scenario, task) as (server, client, scope, run_id, output):
+    async with _external_session(tmp_path, scenario, task, follow_ups=pending == "question") as (
+        server, client, scope, run_id, output, _tui,
+    ):
         parent = server.controllers.attached().runtime.loop.store
         child_dir = parent.session_dir / "agents" / run_id.rsplit(":", 1)[-1]
         if pending == "permission":
