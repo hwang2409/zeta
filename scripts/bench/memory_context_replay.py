@@ -212,12 +212,13 @@ async def replay(home, session_id, budget):
 
     class Completion(CompletionBackend):
         model = provider = 'offline-fixture'
-        busy = False
+        busy = 0
 
         @owned_completion
         async def complete(self, messages, tool_schemas):
-            require(not self.busy and not tool_schemas, 'unexpected compaction dispatch')
-            self.busy = True
+            # Production compaction maps at most three sources at once (compaction.py Semaphore(3)).
+            require(self.busy < 3 and not tool_schemas, 'unexpected compaction dispatch')
+            self.busy += 1
             try:
                 estimate = assembler.estimate_request(messages, tool_schemas)
                 require(estimate <= budget, 'compaction dispatch exceeds budget')
@@ -229,7 +230,7 @@ async def replay(home, session_id, budget):
                                   message=Message(MessageRole.ASSISTANT, [TextContent(summary)]),
                                   data={'usage': USAGE})
             finally:
-                self.busy = False
+                self.busy -= 1
 
     evidence = None
     cycle = 0
@@ -299,8 +300,11 @@ async def replay(home, session_id, budget):
                 try:
                     await asyncio.wait_for(reconciler.drain(), 300)
                 except TimeoutError:
+                    ranges = [call['range'] for call in memory_calls]
                     raise ReplayError(f'memory drain timed out: cycle {cycle}, cursor {reconciler.state.seq}, '
-                                      f'end {end}, memory calls {len(memory_calls)}') from None
+                                      f'end {end}, memory calls {len(ranges)}, distinct ranges '
+                                      f'{len({tuple(r) for r in ranges})}, first {ranges[:12]}, '
+                                      f'last {ranges[-12:]}') from None
                 elapsed.append((time.perf_counter_ns() - start) / 1e6)
                 state = reconciler.state
                 require(state.seq == end and not state.last_failure and not reconciler.terminal_receipts(),
@@ -311,7 +315,8 @@ async def replay(home, session_id, budget):
                 receipts = await asyncio.to_thread(registry._entry_memory_log, project_id)
                 mirrors = await asyncio.to_thread(registry._entry_memory_mirrors, project_id)
                 result.append({'before': before, 'attempts': attempts, 'after': after,
-                               'marker': marker, 'completions': completions[call_offset:],
+                               # Concurrent map dispatch order is scheduling-dependent; summaries keep source order.
+                               'marker': marker, 'completions': sorted(completions[call_offset:], key=encode),
                                'memory': {'calls': memory_calls[memory_offset:], 'cursor': state.seq,
                                           'transcript_bytes': state.transcript_bytes,
                                           'transcript_tokens': state.transcript_tokens,
