@@ -3533,8 +3533,12 @@ fields, as with the other 1.1 extensions. No feature negotiation is required.
    an `abort`, `approve`, `deny`, or `ping` request that arrives while an
    earlier request on the same connection is still running starts at once, so
    its response can come before the earlier response. All other requests
-   (and errors for malformed frames) stay strictly serial in wire order, even
-   when a control request arrives between them. Read-ahead is bounded to one
+   (and errors for malformed frames) stay strictly serial in wire order, and a
+   request after a control request starts only once that control request has
+   ended. A control request acts on state when it starts, so its effect can
+   come before the effect of an earlier request that is still running: wait
+   for the `send` acknowledgement before an `abort` meant for that turn.
+   Read-ahead is bounded to one
    maximum frame size (1 MiB) of queued input; a control request behind more
    queued input waits for the running request. Match responses by `id`.
 2. The client sends `hello` first. Any rejected first request closes the client

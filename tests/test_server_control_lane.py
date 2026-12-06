@@ -127,6 +127,45 @@ async def test_abort_and_ping_bypass_a_slow_request_and_mutations_keep_wire_orde
 
 
 @pytest.mark.asyncio
+async def test_an_ordinary_request_waits_for_an_earlier_control_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wire `status(slow), abort(gated), rename_session`: the rename starts only
+    after the abort ended, also once the slow status is done. A ping sent later
+    still runs on the control lane meanwhile."""
+    server = replay_server(tmp_path, "unix", lambda provider, model, home: (FakeBackend([]), model or "offline"))
+    order: list[str] = []
+    client = await connect_replay(server, "unix")
+    try:
+        await negotiate(client, extra=("ping",))
+        created = await client.request(2, "new_session", {"provider": "codex"})
+        session_id = created["result"]["session"]["session_id"]
+        slow = _Slow(MethodDescriptor.STATUS, monkeypatch, order)
+        abort = _Slow(MethodDescriptor.ABORT, monkeypatch, order)
+        _record(MethodDescriptor.RENAME_SESSION, monkeypatch, order)
+
+        await client.send(3, "status", {})
+        await await_or_fail(slow.started.wait(), what="the slow status started")
+        await client.send(4, "abort", {})
+        await client.send(5, "rename_session", {"session_id": session_id, "name": "x"})
+        await await_or_fail(abort.started.wait(), what="the abort started on the control lane")
+        slow.gate.set()
+        assert "result" in await client.response(3)
+        await client.send(6, "ping", {})
+        assert (await client.response(6))["result"] == {"pong": True}
+        assert order == ["status", "abort"], "an ordinary request overtook an earlier control request"
+
+        abort.gate.set()
+        assert "result" in await client.response(4)
+        assert "result" in await client.response(5)
+        assert order == ["status", "abort", "rename_session:x"]
+    finally:
+        monkeypatch.undo()
+        await client.close()
+        await server.close()
+
+
+@pytest.mark.asyncio
 @TRANSPORTS
 async def test_deny_settles_an_approval_while_a_request_is_in_flight(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transport: Transport,
@@ -183,15 +222,19 @@ async def test_disconnect_and_shutdown_leave_no_request_tasks(
                 await await_or_fail(server.close(), what="server close")
                 assert slow.cancelled.is_set() and control.cancelled.is_set(), "shutdown left a request running"
             else:
+                holder = server.connections.legacy_controller_holder
                 client.writer.write_eof()
                 slow.gate.set()
                 await await_or_fail(slow.finished.wait(), what="the slow status ended")
+                for _ in range(2000):  # loop turns, not wall clock: the server reads the EOF
+                    if holder.lost:
+                        break
+                    await asyncio.sleep(0)
+                assert holder.lost, "the connection was not marked lost while its control request ran"
                 assert not control.finished.is_set(), "the control ping ended before its gate opened"
                 control.gate.set()
                 await await_or_fail(control.finished.wait(), what="the lost connection's ping ended")
-                async with asyncio.timeout(10):
-                    while server.connections.legacy_controller_holder is not None:
-                        await asyncio.sleep(0)
+                await await_or_fail(holder.released.wait(), what="the lost connection released the slot")
             await client.close()
             assert _handlers_left() == [], "a request task outlived its connection"
     finally:

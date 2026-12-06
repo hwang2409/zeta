@@ -710,8 +710,6 @@ class _Client:
                 handling = asyncio.create_task(self._handle(request))
                 self._run_task = handling
                 if await self._run_request(handling):
-                    if self._control and not self._local_close and not self.connections.frozen:
-                        await asyncio.wait(self._control)  # a control request sent before EOF keeps its effect
                     await self._handle_loss(handling)
                     self._transport_failed = True
                     break
@@ -761,20 +759,23 @@ class _Client:
         return None
 
     async def _run_request(self, handling: asyncio.Task[bool]) -> bool:
-        """Run one ordinary request to completion while reading the socket ahead.
+        """Run one ordinary request, and the control requests read meanwhile, to
+        completion while reading the socket ahead.
 
-        Ordinary requests stay serial in wire order; a control-lane request read
-        meanwhile starts at once (``_take_ahead``). A peer that closes mid
-        request is seen at once. Return ``True`` if the peer closed (EOF).
+        Ordinary requests stay serial in wire order and never overtake an
+        earlier control request; a control-lane request read meanwhile starts at
+        once (``_take_ahead``). A peer that closes mid request is seen at once.
+        Return ``True`` if the peer closed (EOF).
         """
-        while not handling.done():
+        while not handling.done() or self._control:
             self._take_ahead()
+            running = set(self._control) if handling.done() else {handling, *self._control}
             if len(self._read_buffer) + sum(size for _, size in self._pending) > MAX_FRAME_BYTES:
-                # read-ahead bound reached (one max frame); wait for the handler.
-                await asyncio.wait({handling})
+                # read-ahead bound reached (one max frame); wait for the handlers.
+                await asyncio.wait(running)
                 break
             chunk = self._ensure_chunk_read()
-            await asyncio.wait({handling, chunk}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait({*running, chunk}, return_when=asyncio.FIRST_COMPLETED)
             if chunk.done():
                 self._chunk_read = None
                 data = chunk.result()
@@ -807,8 +808,8 @@ class _Client:
 
     async def _handle_loss(self, handling: asyncio.Task[bool]) -> None:
         """Peer EOF while a request runs: start no new request, hold the slot
-        until the handler ends, and cancel it only once another controller
-        contends for the slot."""
+        until the handler and the control requests sent before EOF end, and
+        cancel them only once another controller contends for the slot."""
         if self.connections.frozen:
             return
         if self._local_close:
@@ -822,33 +823,35 @@ class _Client:
             # Discovery can be pending before start returns its launch URL.
             await self.server._mcp_auth.close_connection(self._mcp_auth_connection)
         contended = self.connections.mark_lost(self)
+        # a control request sent before EOF keeps its effect; none starts after EOF
+        held = asyncio.gather(handling, *self._control, return_exceptions=True)
         if contended is None:
             with contextlib.suppress(BaseException):
-                await handling
+                await held
             return
         contended_wait = asyncio.create_task(contended.wait())
         try:
             await asyncio.wait(
-                {handling, contended_wait}, return_when=asyncio.FIRST_COMPLETED
+                {held, contended_wait}, return_when=asyncio.FIRST_COMPLETED
             )
-            if not handling.done():
+            if not held.done():
                 # a controller hello is waiting: drain briefly so a handler that
                 # is about to finish keeps its side effects, then cancel.
                 await asyncio.wait(
-                    {handling}, timeout=self.server.lost_request_contended_drain
+                    {held}, timeout=self.server.lost_request_contended_drain
                 )
-                if not self.connections.frozen and not handling.done():
-                    handling.cancel()
-                    await self._await_handler_held(handling)
+                if not self.connections.frozen and not held.done():
+                    held.cancel()
+                    await self._await_handler_held(held)
         finally:
             contended_wait.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await contended_wait
         with contextlib.suppress(BaseException):
-            await handling
+            await held
         self._release_dead_connection()
 
-    async def _await_handler_held(self, handling: asyncio.Task[bool]) -> None:
+    async def _await_handler_held(self, handling: asyncio.Future[Any]) -> None:
         """Hold the slot until the cancelled handler ends; dump the stuck holder
         at each cancel-bound interval so a swallowed cancel stays visible."""
         while True:
