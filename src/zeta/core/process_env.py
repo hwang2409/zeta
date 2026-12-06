@@ -114,8 +114,12 @@ _EXTERNAL_ENV_NAMES = frozenset(["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TM
 def external_subprocess_env() -> dict[str, str]:
     env = {}
     for name in os.environ:
-        # The allowlist is the whole filter: no listed name is a credential or proxy name.
         if name not in _EXTERNAL_ENV_NAMES:
+            continue
+        if (is_credential_env_name(name) or name.startswith((
+            "ANTHROPIC_", "OPENAI_", "CODEX_", "GOOGLE_", "AWS_", "AZURE_", "ZETA_",
+            "GIT_CONFIG_", "LD_", "DYLD_",
+        )) or name.endswith("_PROXY") or name in {"SSH_AUTH_SOCK", "GIT_ASKPASS"}):
             continue
         try:
             env[name] = os.environ[name]
