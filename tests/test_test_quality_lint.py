@@ -1555,9 +1555,13 @@ def test_macos_ci_queues_main_pushes_without_pr_supersession() -> None:
     main = yaml.safe_load(Path(".github/workflows/ci.yml").read_text())
     pr = yaml.safe_load(Path(".github/workflows/ci-macos-label.yml").read_text())
 
-    assert "concurrency" not in main["jobs"]["macos"]
-    concurrency = pr["jobs"]["macos"]["concurrency"]
-    assert concurrency["group"] == "ci-macos-pr-${{ github.event.pull_request.number }}"
+    for job in ("macos-shards", "macos"):
+        assert "concurrency" not in main["jobs"][job]
+        assert "concurrency" not in pr["jobs"][job]
+    # Main pushes group by commit SHA, so no main commit waits behind or replaces another.
+    assert "github.event_name == 'push' && github.sha" in main["concurrency"]["group"]
+    concurrency = pr["concurrency"]
+    assert "format('ci-macos-pr-{0}', github.event.pull_request.number)" in concurrency["group"]
     assert concurrency["cancel-in-progress"] is True
 
 
