@@ -20,6 +20,8 @@ from ..process_env import subprocess_env
 from .child_exit import observe_child_exit
 
 _LAUNCHER_START_TIMEOUT_SECONDS = 10.0
+# After SIGKILL, group members can still be exiting; only a holder outside the group outlives this.
+_KILLED_OUTPUT_DRAIN_SECONDS = 1.0
 _POSIX_SPAWN_SETSID_SUPPORTED: bool | None = None
 
 _LAUNCHER = """
@@ -83,8 +85,10 @@ class _SpawnedProcess:
 
         self.group_ready = False
         self._force: asyncio.TimerHandle | None = None
+        self._drain: asyncio.TimerHandle | None = None
         self._exit_observed = False
         self._killed = False
+        self._drain_expired = False
 
     def watch(self, transport: _ToolSubprocessTransport) -> None:
         self._transport = transport
@@ -116,12 +120,13 @@ class _SpawnedProcess:
         self._reap_if_finished()
 
     def _reap_if_finished(self) -> None:
-        # Inherited output keeps the task live and its original group stoppable.
+        # Inherited output keeps the task live and its original group stoppable. The
+        # unreaped leader pins the group id until killed members holding output have exited.
         if (
             self._exit_observed
             and self.returncode is None
             and self._force is None
-            and (self._killed or self._transport.output_disconnected())
+            and (self._drain_expired or self._transport.output_disconnected())
         ):
             self._reap()
 
@@ -138,6 +143,9 @@ class _SpawnedProcess:
         if self._force is not None:
             self._force.cancel()
             self._force = None
+        if self._drain is not None:
+            self._drain.cancel()
+            self._drain = None
         self.returncode = os.waitstatus_to_exitcode(status) if status is not None else 255
         if error is not None:
             # Close even inherited pipes, after asyncio finishes connecting them.
@@ -179,7 +187,16 @@ class _SpawnedProcess:
             if self._force is not None:
                 self._force.cancel()
                 self._force = None
+            if self._loop.is_closed():
+                self._drain_expired = True
+            else:
+                self._drain = self._loop.call_later(_KILLED_OUTPUT_DRAIN_SECONDS, self._end_drain)
             self._reap_if_finished()
+
+    def _end_drain(self) -> None:
+        self._drain = None
+        self._drain_expired = True
+        self._reap_if_finished()
 
     def _escalate(self) -> None:
         try:
@@ -201,7 +218,7 @@ class ToolProcess(asyncio.subprocess.Process):
         return await super().wait()
 
     async def stop(self, grace: float) -> None:
-        """Signal this owned group and wait for its leader to be reaped."""
+        """Signal this owned group; wait for its leader and its output-holding members to exit."""
         await asyncio.shield(self._transport.owner.begin_stop(grace))
 
     def close_pipes(self) -> None:
