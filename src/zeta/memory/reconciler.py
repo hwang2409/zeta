@@ -113,7 +113,7 @@ class ReconciliationError(ValueError):
 
 
 class RequestTooLargeError(ReconciliationError):
-    """A user-authored row cannot fit in one reconciliation request."""
+    """A row that must not be truncated cannot fit in one reconciliation request."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -541,7 +541,7 @@ def prepare_request(
         if _is_user_authored_row(safe_row):
             raise RequestTooLargeError("user row exceeds the request limit")
         if not _is_lossy_generated_row(safe_row):
-            raise ReconciliationError(
+            raise RequestTooLargeError(
                 "oversized non-generated transcript row requires lossless handling"
             )
         for text_bytes, list_items in (

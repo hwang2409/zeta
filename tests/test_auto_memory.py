@@ -754,6 +754,137 @@ async def test_entry_reconciliation_persists_cursor_at_selected_end(tmp_path: Pa
         await runner.close()
 
 
+def _skill_row(seq: int, text: str, origin: str = "skill_expansion") -> str:
+    return json.dumps({
+        "seq": seq, "type": "message",
+        "data": {"message": {
+            "role": "user",
+            "metadata": {"zeta.origin": origin},
+            "content": [{"type": "text", "text": text}],
+        }},
+    }) + "\n"
+
+
+@pytest.mark.asyncio
+async def test_oversized_non_generated_row_is_terminal_and_cursor_passes_it(
+    tmp_path: Path,
+) -> None:
+    async def invoke(prompt: str, budget) -> str:
+        return '{"operations": []}'
+
+    runner, _, _, _ = await asyncio.to_thread(
+        _runner, tmp_path, invoke, entry_format=True, transcript_count=0,
+        token_threshold=1, minimum_interval=0,
+    )
+    path = runner.session_dir / "conversation.jsonl"
+    # A skill expansion is not user-authored and must not be truncated.
+    rows = [
+        _skill_row(seq, f"fact-{seq} " + ("y" * 36_000 if seq == 3 else ""))
+        for seq in range(1, 7)
+    ]
+    try:
+        path.write_text("".join(rows), encoding="utf-8")
+        runner.activity(6)
+        await await_or_fail(runner.drain(), what="drain after oversized row")
+
+        position = json.loads(runner.position_path.read_text(encoding="utf-8"))
+        assert position["seq"] == 6, position
+        assert position["completed_ranges"] == position["pending_failures"] == []
+        [receipt] = runner.terminal_receipts()
+        assert (receipt.seq_start, receipt.seq_end) == (3, 3)
+        assert runner.last_failure is not None and runner.last_failure.terminal
+    finally:
+        await runner.close()
+
+
+@pytest.mark.asyncio
+async def test_before_eviction_of_in_flight_range_does_not_queue_it_again(
+    tmp_path: Path,
+) -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    prompts: list[str] = []
+
+    async def invoke(prompt: str, budget) -> str:
+        prompts.append(prompt)
+        if "evidence-2:" in prompt:
+            raise RuntimeError("transient provider failure")
+        if "evidence-3:" in prompt:
+            entered.set()
+            await await_or_fail(release.wait(), what="release.wait()")
+        return '{"operations": []}'
+
+    runner, _, _, _ = await asyncio.to_thread(
+        _runner, tmp_path, invoke, entry_format=True, transcript_count=0,
+        token_threshold=1, minimum_interval=0,
+    )
+    path = runner.session_dir / "conversation.jsonl"
+    # Each row needs its own format-2 request; seq 2 holds the cursor.
+    rows = [_skill_row(seq, f"evidence-{seq}: " + "é" * 8_000) for seq in range(1, 4)]
+    try:
+        path.write_text("".join(rows), encoding="utf-8")
+        runner.activity(3)
+        await await_or_fail(entered.wait(), what="entered.wait()")
+        runner.before_eviction(1, 3)
+        release.set()
+        await await_or_fail(runner.drain(), what="drain after mid-request eviction")
+
+        assert sum("evidence-3:" in prompt for prompt in prompts) == 1
+        position = json.loads(runner.position_path.read_text(encoding="utf-8"))
+        assert position["seq"] == 1
+        assert [
+            (item["seq_start"], item["seq_end"])
+            for item in position["completed_ranges"]
+        ] == [(3, 3)]
+        assert [
+            (item["seq_start"], item["seq_end"])
+            for item in position["pending_failures"]
+        ] == [(2, 2)]
+        assert runner.last_failure is not None
+        assert (runner.last_failure.seq_start, runner.last_failure.seq_end) == (2, 2)
+    finally:
+        await runner.close()
+
+
+@pytest.mark.asyncio
+async def test_retry_of_terminal_receipt_held_behind_cursor_settles(
+    tmp_path: Path,
+) -> None:
+    async def invoke(prompt: str, budget) -> str:
+        if "evidence-2:" in prompt:
+            raise RuntimeError("transient provider failure")
+        return '{"operations": []}'
+
+    runner, _, _, _ = await asyncio.to_thread(
+        _runner, tmp_path, invoke, entry_format=True, transcript_count=0,
+        token_threshold=1, minimum_interval=0,
+    )
+    path = runner.session_dir / "conversation.jsonl"
+    # seq 2 holds the cursor, so terminal user-authored seq 3 completes out of order.
+    rows = [
+        _skill_row(seq, f"evidence-{seq}: " + "é" * 8_000) for seq in (1, 2, 4)
+    ]
+    rows.insert(2, _skill_row(3, "evidence-3: " + "y" * 36_000, origin="user"))
+    try:
+        path.write_text("".join(rows), encoding="utf-8")
+        runner.activity(4)
+        await await_or_fail(runner.drain(), what="first drain")
+        [receipt] = runner.terminal_receipts()
+        assert runner.retry_terminal(receipt.key)
+        await await_or_fail(runner.drain(), what="drain after explicit retry")
+
+        position = json.loads(runner.position_path.read_text(encoding="utf-8"))
+        assert position["seq"] == 1
+        assert [
+            (item["seq_start"], item["seq_end"])
+            for item in position["completed_ranges"]
+        ] == [(3, 3), (4, 4)]
+        assert runner.last_failure is not None
+        assert (runner.last_failure.seq_start, runner.last_failure.terminal) == (3, True)
+    finally:
+        await runner.close()
+
+
 @pytest.mark.asyncio
 async def test_before_eviction_reconciles_exact_range(tmp_path: Path) -> None:
     seen: list[str] = []
