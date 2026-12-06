@@ -231,11 +231,18 @@ def test_close_cancels_the_rebuild_and_settles_pending_reads(
         ]
         for reader in readers:
             reader.start()
+        cancelled = threading.Event()
+        cancel_rebuilds = HistoryIndex.cancel_rebuilds
+
+        def cancel_and_signal(index: HistoryIndex) -> None:
+            cancel_rebuilds(index)
+            cancelled.set()
+
+        monkeypatch.setattr(HistoryIndex, "cancel_rebuilds", cancel_and_signal)
         closer = threading.Thread(target=store.close)
         closer.start()
-        while not store._history_index._rebuilds_cancelled:
-            closer.join(0.01)
-            assert closer.is_alive() or store._history_index._rebuilds_cancelled
+        assert cancelled.wait(10), "close did not cancel the rebuild within 10 s"
+        assert closer.is_alive(), "close returned before the gated rebuild settled"
         gate.release.set()
         closer.join(10)
         assert not closer.is_alive(), "close did not settle the rebuild"

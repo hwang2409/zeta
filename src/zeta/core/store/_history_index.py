@@ -1408,8 +1408,13 @@ class HistoryPageStoreMixin:
                 continue
             if self._history_index_facts() == facts:
                 return dependency
-        if self._read_only:
-            return None
+        return None if self._read_only else self._resident_dependency(resident, before_seq)
+
+    def _resident_dependency(
+        self: ConversationStore,
+        resident: Callable[[ConversationEntry], ConversationEntry | None],
+        before_seq: int,
+    ) -> ConversationEntry | None:
         # shortcut: scans back to the nearest match, O(branch) only when none exists.
         for ref in reversed(self.branch_refs()):
             if ref.seq < before_seq and ref.type == "message":
