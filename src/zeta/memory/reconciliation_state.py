@@ -607,9 +607,11 @@ class ReconciliationState:
         self._publish("early-trigger-consumed")
         return True
 
-    def uncovered_ranges(self, start: int, end: int) -> tuple[tuple[int, int], ...]:
-        """Return ranges not already pending, completed out of order, or terminal."""
-        covered: list[tuple[int, int]] = []
+    def uncovered_ranges(
+        self, start: int, end: int, *, in_flight: tuple[int, int] | None
+    ) -> tuple[tuple[int, int], ...]:
+        """Return ranges not in flight, pending, completed out of order, or terminal."""
+        covered: list[tuple[int, int]] = [] if in_flight is None else [in_flight]
         for name in ("pending_failures", "completed_ranges", "terminal_receipts"):
             covered.extend(
                 (int(item["seq_start"]), int(item["seq_end"]))
@@ -634,9 +636,15 @@ class ReconciliationState:
         return tuple(result)
 
     def _complete_unit(self, item: Mapping[str, Any]) -> None:
-        if int(item["seq_end"]) <= self.seq:
+        start, end = int(item["seq_start"]), int(item["seq_end"])
+        completed = self._value["completed_ranges"]
+        # an explicit retry of a terminal receipt can complete a unit already held here.
+        if end <= self.seq or any(
+            int(value["seq_start"]) <= start and end <= int(value["seq_end"])
+            for value in completed
+        ):
             return
-        self._value["completed_ranges"].append(dict(item))
+        completed.append(dict(item))
         self._collapse_ranges()
 
     def _collapse_ranges(self) -> None:
