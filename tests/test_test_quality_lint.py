@@ -1551,6 +1551,16 @@ def test_ci_events_are_supported_by_quality_lint_base_selection(
     assert failures == [], results
 
 
+def test_macos_ci_queues_main_pushes_without_pr_supersession() -> None:
+    main = yaml.safe_load(Path(".github/workflows/ci.yml").read_text())
+    pr = yaml.safe_load(Path(".github/workflows/ci-macos-label.yml").read_text())
+
+    assert "concurrency" not in main["jobs"]["macos"]
+    concurrency = pr["jobs"]["macos"]["concurrency"]
+    assert concurrency["group"] == "ci-macos-pr-${{ github.event.pull_request.number }}"
+    assert concurrency["cancel-in-progress"] is True
+
+
 def test_ci_runs_quality_lint_for_pull_requests_and_main_pushes() -> None:
     workflow = Path(".github/workflows/ci.yml").read_text()
     step = workflow.split("- name: Reject new low-signal test patterns", 1)[1]

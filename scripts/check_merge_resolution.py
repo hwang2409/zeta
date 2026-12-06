@@ -14,7 +14,9 @@ import sys
 import tempfile
 import tokenize
 from collections import Counter
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from functools import cache
 
 ROOTS = ("src/", "scripts/", "tests/")
 
@@ -115,11 +117,14 @@ def _collection_elements(value: ast.expr) -> list[ast.expr] | None:
     return None
 
 
-def parse_items(
-    path: str, tree: ast.Module, collection_lookup: dict[str, list[ast.expr]]
-) -> tuple[list[Item], set[tuple[str, str]]]:
-    result: list[Item] = []
-    unresolved: set[tuple[str, str]] = set()
+@dataclass(frozen=True)
+class _Membership:
+    lookup_name: str
+    item_name: str
+
+
+def _source_items(path: str, tree: ast.Module) -> tuple[Item | _Membership, ...]:
+    result: list[Item | _Membership] = []
 
     def add_memberships(node: ast.AST, qualname: str) -> None:
         for comparison in ast.walk(node):
@@ -131,19 +136,16 @@ def parse_items(
                 continue
             right = comparison.comparators[0]
             elements = _collection_elements(right)
+            name = f"{qualname}|{ast.unparse(comparison.left)}"
             if elements is None:
-                name = ast.unparse(right)
-                elements = collection_lookup.get(name)
-                if elements is None:
-                    unresolved.add((path, f"{qualname}|{ast.unparse(comparison.left)}"))
-                    continue
-            left = ast.unparse(comparison.left)
+                result.append(_Membership(ast.unparse(right), name))
+                continue
             for element in elements:
                 result.append(
                     Item(
                         path,
                         "membership element",
-                        f"{qualname}|{left}",
+                        name,
                         element.lineno,
                         ast.unparse(element),
                     )
@@ -248,7 +250,42 @@ def parse_items(
             add_dispatch_comparisons(node, scope)
 
     visit_body(tree.body)
-    return result, unresolved
+    return tuple(result)
+
+
+_Collection = tuple[tuple[int, str], ...]
+
+
+@dataclass(frozen=True)
+class _Import:
+    source: str
+    target: str
+    prefix: bool = False
+
+
+@dataclass(frozen=True)
+class _ParsedSource:
+    items: tuple[Item | _Membership, ...]
+    lines: tuple[Item, ...]
+    collections: tuple[tuple[str, _Collection], ...]
+    imports: tuple[_Import, ...]
+
+
+_ParseSource = Callable[[str, str], _ParsedSource]
+
+
+def _source_parser() -> _ParseSource:
+    @cache
+    def parse(path: str, text: str) -> _ParsedSource:
+        tree = ast.parse(text, filename=path)
+        module = _module_name(path)
+        items = _source_items(path, tree)
+        return _ParsedSource(
+            items, _source_lines(path, text, tree, items),
+            _source_collections(tree, module), _source_imports(tree, module),
+        )
+
+    return parse
 
 
 def _owner_was_removed(
@@ -330,32 +367,45 @@ def _owner_translation(source: dict, target: dict) -> dict[str, str]:
     }
 
 
-def _line_items(path: str, text: str, owners: dict[str, str]) -> list[Item]:
-    try:
-        tree = ast.parse(text, filename=path)
-    except SyntaxError:
-        return []
+def _line_name(owner: str, value: str) -> str:
+    digest = hashlib.sha256(f"{owner}\\0{value}".encode()).hexdigest()[:12]
+    return f"{owner}@{digest}"
+
+
+def _source_lines(
+    path: str, text: str, tree: ast.Module, items: tuple[Item | _Membership, ...]
+) -> tuple[Item, ...]:
     lines = text.splitlines()
     names = _owners_by_line(tree, len(lines))
     definitions = {
         item.name: item.fingerprint
-        for item in parse_items(path, tree, {})[0]
-        if item.kind in {"def", "async def", "class"}
+        for item in items
+        if isinstance(item, Item) and item.kind in {"def", "async def", "class"}
     }
-    result = []
-    for number, (value, owner) in enumerate(zip(lines, names), 1):
-        value = value.strip()
-        if not value or value.startswith("#"):
-            continue
-        owner = owners.get(owner, owner)
-        digest = hashlib.sha256(f"{owner}\\0{value}".encode()).hexdigest()[:12]
-        result.append(
-            Item(
-                path, "pr-line", f"{owner}@{digest}", number, value,
-                owner=owner, fingerprint=definitions.get(names[number - 1], ""),
-            )
+    return tuple(
+        Item(
+            path, "pr-line", _line_name(owner, value), number, value,
+            owner=owner, fingerprint=definitions.get(owner, ""),
         )
-    return result
+        for number, (line, owner) in enumerate(zip(lines, names), 1)
+        if (value := line.strip()) and not value.startswith("#")
+    )
+
+
+def _line_items(
+    parse: _ParseSource, path: str, text: str, owners: dict[str, str]
+) -> tuple[Item, ...]:
+    try:
+        parsed = parse(path, text)
+    except SyntaxError:
+        return ()
+    if not owners:
+        return parsed.lines
+    return tuple(
+        replace(item, name=_line_name(owner, item.value), owner=owner)
+        if (owner := owners.get(item.owner, item.owner)) != item.owner else item
+        for item in parsed.lines
+    )
 
 
 def _main_overlaps(start: int, end: int, blocks: list[tuple[int, int, int, int]]) -> bool:
@@ -370,9 +420,9 @@ def _main_overlaps(start: int, end: int, blocks: list[tuple[int, int, int, int]]
 
 
 def _pr_line_candidates(
-    path: str, base: list[str], branch: list[str], owners: dict[str, str]
+    parse: _ParseSource, path: str, base: list[str], branch: list[str]
 ) -> list[tuple[Item, tuple[int, int]]]:
-    branch_items = _line_items(path, "\n".join(branch), owners)
+    branch_items = _line_items(parse, path, "\n".join(branch), {})
     candidates = []
     for old_start, old_end, new_start, new_end in _diff_blocks(base, branch):
         for line in range(new_start + 1, new_end + 1):
@@ -385,6 +435,7 @@ def _pr_line_candidates(
 
 
 def _pr_line_items(
+    parse: _ParseSource,
     path: str,
     base_text: str,
     branch_text: str,
@@ -394,12 +445,12 @@ def _pr_line_items(
 ) -> list[Item]:
     base, branch, main = (text.splitlines() for text in (base_text, branch_text, main_text))
     base_map, main_map, merge_map = owner_maps
-    candidates = _pr_line_candidates(path, base, branch, {})
+    candidates = _pr_line_candidates(parse, path, base, branch)
     main_blocks = _diff_blocks(base, main)
-    base_items = _line_items(path, base_text, base_map)
-    branch_items = _line_items(path, branch_text, {})
-    main_items = _line_items(path, main_text, main_map)
-    merge_items = _line_items(path, merge_text or "", merge_map)
+    base_items = _line_items(parse, path, base_text, base_map)
+    branch_items = _line_items(parse, path, branch_text, {})
+    main_items = _line_items(parse, path, main_text, main_map)
+    merge_items = _line_items(parse, path, merge_text or "", merge_map)
     counts = [Counter(item_key(item) for item in items) for items in
               (base_items, branch_items, main_items, merge_items)]
     additions = Counter(item_key(item) for item, _interval in candidates)
@@ -623,9 +674,10 @@ def _module_name(path: str) -> str:
     return path.removeprefix("src/").removesuffix(".py").replace("/", ".")
 
 
-def _index_collections(
-    tree: ast.Module, module: str, collections: dict[str, list[ast.expr]]
-) -> None:
+def _source_collections(
+    tree: ast.Module, module: str
+) -> tuple[tuple[str, _Collection], ...]:
+    collections: dict[str, _Collection] = {}
     for node in tree.body:
         if not isinstance(node, (ast.Assign, ast.AnnAssign)):
             continue
@@ -635,119 +687,78 @@ def _index_collections(
         targets = node.targets if isinstance(node, ast.Assign) else [node.target]
         for target in targets:
             if isinstance(target, ast.Name):
-                collections[f"{module}.{target.id}"] = elements
+                collections[f"{module}.{target.id}"] = tuple(
+                    (element.lineno, ast.unparse(element)) for element in elements
+                )
+    return tuple(collections.items())
+
+
+def _source_imports(tree: ast.Module, module: str) -> tuple[_Import, ...]:
+    imports = []
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.asname or alias.name.rsplit(".", 1)[-1]
+                imports.append(_Import(f"{alias.name}.", f"{name}.", prefix=True))
+        elif isinstance(node, ast.ImportFrom):
+            package = module.split(".")[:-1]
+            module_name = node.module
+            if module_name is None:
+                module_name = (
+                    ".".join(package[: len(package) - node.level + 1])
+                    if node.level else module.rsplit(".", 1)[0]
+                )
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                name = alias.asname or alias.name
+                full = f"{module_name}.{alias.name}" if module_name else alias.name
+                if node.module is None:
+                    imports.append(_Import(f"{full}.", f"{name}.", prefix=True))
+                else:
+                    imports.append(_Import(full, name))
+    return tuple(imports)
 
 
 def _revision_index(
-    paths: set[str], sources: dict[tuple[str, str], str | None], revision: str
-) -> tuple[dict[str, ast.Module], dict[str, list[ast.expr]]]:
-    trees: dict[str, ast.Module] = {}
-    collections: dict[str, list[ast.expr]] = {}
+    parse: _ParseSource, paths: set[str], sources: dict[tuple[str, str], str | None],
+    revision: str,
+) -> tuple[dict[str, _ParsedSource], dict[str, _Collection]]:
+    files: dict[str, _ParsedSource] = {}
+    collections: dict[str, _Collection] = {}
     for path in sorted(paths):
         text = sources[(revision, path)]
         if text is None:
             continue
-        tree = ast.parse(text, filename=path)
-        trees[path] = tree
-        _index_collections(tree, _module_name(path), collections)
-    return trees, collections
-
-
-def _lookup_import(
-    lookup: dict[str, list[ast.expr]],
-    alias: ast.alias,
-    module_collections: dict[str, list[ast.expr]],
-) -> None:
-    name = alias.asname or alias.name.rsplit(".", 1)[-1]
-    prefix = alias.name + "."
-    lookup.update(
-        {
-            f"{name}.{full[len(prefix) :]}": elements
-            for full, elements in module_collections.items()
-            if full.startswith(prefix)
-        }
-    )
-
-
-def _relative_module(module: str, node: ast.ImportFrom) -> str:
-    package = module.split(".")[:-1]
-    module_name = ".".join(package[: len(package) - node.level + 1])
-    if node.module:
-        return f"{module_name}.{node.module}" if module_name else node.module
-    return module_name
-
-
-def _lookup_from_package(
-    lookup: dict[str, list[ast.expr]],
-    node: ast.ImportFrom,
-    module: str,
-    module_collections: dict[str, list[ast.expr]],
-) -> None:
-    module_name = (
-        _relative_module(module, node) if node.level else module.rsplit(".", 1)[0]
-    )
-    for alias in node.names:
-        if alias.name == "*":
-            continue
-        imported_name = alias.asname or alias.name
-        prefix = f"{module_name}.{alias.name}" if module_name else alias.name
-        lookup.update(
-            {
-                f"{imported_name}.{full[len(prefix) + 1 :]}": elements
-                for full, elements in module_collections.items()
-                if full.startswith(f"{prefix}.")
-            }
-        )
-
-
-def _lookup_from_module(
-    lookup: dict[str, list[ast.expr]],
-    node: ast.ImportFrom,
-    module: str,
-    module_collections: dict[str, list[ast.expr]],
-) -> None:
-    module_name = node.module or module.rsplit(".", 1)[0]
-    for alias in node.names:
-        if alias.name == "*":
-            continue
-        imported_name = alias.asname or alias.name
-        full = f"{module_name}.{alias.name}" if module_name else alias.name
-        if full in module_collections:
-            lookup[imported_name] = module_collections[full]
-
-
-def _lookup_from_import(
-    lookup: dict[str, list[ast.expr]],
-    node: ast.ImportFrom,
-    module: str,
-    module_collections: dict[str, list[ast.expr]],
-) -> None:
-    if node.module is None:
-        _lookup_from_package(lookup, node, module, module_collections)
-    else:
-        _lookup_from_module(lookup, node, module, module_collections)
+        files[path] = parsed = parse(path, text)
+        collections.update(parsed.collections)
+    return files, collections
 
 
 def _path_lookup(
-    path: str, tree: ast.Module, module_collections: dict[str, list[ast.expr]]
-) -> dict[str, list[ast.expr]]:
-    module = _module_name(path)
+    path: str, imports: tuple[_Import, ...], module_collections: dict[str, _Collection]
+) -> dict[str, _Collection]:
+    module_prefix = _module_name(path) + "."
     lookup = {
-        full.removeprefix(f"{module}."): elements
+        full[len(module_prefix):]: elements
         for full, elements in module_collections.items()
-        if full.startswith(f"{module}.")
+        if full.startswith(module_prefix)
     }
-    for node in tree.body:
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                _lookup_import(lookup, alias, module_collections)
-        elif isinstance(node, ast.ImportFrom):
-            _lookup_from_import(lookup, node, module, module_collections)
+    for entry in imports:
+        if entry.prefix:
+            lookup.update(
+                (entry.target + full[len(entry.source):], elements)
+                for full, elements in module_collections.items()
+                if full.startswith(entry.source)
+            )
+        elif entry.source in module_collections:
+            lookup[entry.target] = module_collections[entry.source]
     return lookup
 
 
 def parse_revisions(
-    revisions: list[str], paths: set[str], sources: dict[tuple[str, str], str | None]
+    parse: _ParseSource, revisions: list[str], paths: set[str],
+    sources: dict[tuple[str, str], str | None],
 ) -> tuple[
     dict[str, dict[tuple[str, str, str, str], Item]],
     set[tuple[str, str]],
@@ -757,15 +768,21 @@ def parse_revisions(
     unresolved: set[tuple[str, str]] = set()
     for revision in revisions:
         try:
-            trees, module_collections = _revision_index(paths, sources, revision)
+            files, module_collections = _revision_index(parse, paths, sources, revision)
         except SyntaxError as error:
             return parsed, unresolved, (revision, error.filename or "<unknown>", error)
-        for path, tree in trees.items():
-            found, unresolved_in_file = parse_items(
-                path, tree, _path_lookup(path, tree, module_collections)
-            )
-            unresolved.update(unresolved_in_file)
-            parsed[revision].update({item_key(item): item for item in found})
+        items = parsed[revision]
+        for path, file in files.items():
+            lookup = _path_lookup(path, file.imports, module_collections)
+            for entry in file.items:
+                if isinstance(entry, Item):
+                    items[item_key(entry)] = entry
+                elif (elements := lookup.get(entry.lookup_name)) is None:
+                    unresolved.add((path, entry.item_name))
+                else:
+                    for line, value in elements:
+                        item = Item(path, "membership element", entry.item_name, line, value)
+                        items[item_key(item)] = item
     return parsed, unresolved, None
 
 
@@ -780,20 +797,20 @@ def _final_paths(revision: str) -> set[str]:
 
 
 def _final_index(
-    revision: str,
+    parse: _ParseSource, revision: str,
 ) -> tuple[
     dict[tuple[str, str, str, str], Item], dict[tuple[str, str], str | None], str | None,
     list[Item],
 ]:
     paths = _final_paths(revision)
     sources = load_sources([revision], paths)
-    parsed, _unresolved, error = parse_revisions([revision], paths, sources)
+    parsed, _unresolved, error = parse_revisions(parse, [revision], paths, sources)
     error_path = error[1] if error else None
-    return parsed[revision], sources, error_path, _final_line_items(revision, paths, sources, error)
+    return parsed[revision], sources, error_path, _final_line_items(parse, revision, paths, sources, error)
 
 
 def _final_line_items(
-    revision: str, paths: set[str], sources: dict, error: tuple | None
+    parse: _ParseSource, revision: str, paths: set[str], sources: dict, error: tuple | None
 ) -> list[Item]:
     if error:
         return []
@@ -801,7 +818,7 @@ def _final_line_items(
         item
         for path in paths
         if (text := sources.get((revision, path))) is not None
-        for item in _line_items(path, text, {})
+        for item in _line_items(parse, path, text, {})
     ]
 
 
@@ -1330,7 +1347,7 @@ def _report_fixed_later(path: str, sequence: list[str]) -> None:
 
 
 def _path_line_findings(
-    path: str, revisions: list[str], sources: dict, parsed: dict,
+    parse: _ParseSource, path: str, revisions: list[str], sources: dict, parsed: dict,
     final_text: str | None = None,
 ) -> list[Item]:
     texts = [sources.get((revision, path)) for revision in revisions]
@@ -1351,10 +1368,10 @@ def _path_line_findings(
         _owner_translation(path_items[1], path_items[2]),
         _owner_translation(path_items[3], path_items[2]),
     )
-    return _pr_line_items(path, texts[0], texts[2], texts[1], texts[3], maps) + findings
+    return _pr_line_items(parse, path, texts[0], texts[2], texts[1], texts[3], maps) + findings
 
 
-def _parse_merge_data(commit: str, main: str, branch: str, args):
+def _parse_merge_data(parse: _ParseSource, commit: str, main: str, branch: str, args):
     base = _base_view(main, branch)
     text = "\n".join(
         [git("log", "-1", "--format=%B", commit)]
@@ -1364,7 +1381,7 @@ def _parse_merge_data(commit: str, main: str, branch: str, args):
     changed, all_paths = _merge_paths(base, main, branch, commit)
     revisions = [base, main, branch, commit]
     sources = load_sources(revisions, all_paths)
-    parsed, unresolved, error = parse_revisions(revisions, all_paths, sources)
+    parsed, unresolved, error = parse_revisions(parse, revisions, all_paths, sources)
     if error:
         return text, changed, all_paths, parsed, unresolved, error, revisions, []
     final_sources = (
@@ -1374,7 +1391,7 @@ def _parse_merge_data(commit: str, main: str, branch: str, args):
         finding
         for path in all_paths
         for finding in _path_line_findings(
-            path, revisions, sources, parsed, final_sources.get((args.final, path))
+            parse, path, revisions, sources, parsed, final_sources.get((args.final, path))
         )
     ]
     return text, changed, all_paths, parsed, unresolved, error, revisions, line_findings
@@ -1496,8 +1513,9 @@ def main() -> int:
     if resolved is None:
         return 2
     main, branch, _reason = resolved
+    parse = _source_parser()
     text, changed, all_paths, parsed, unresolved, error, revisions, line_findings = _parse_merge_data(
-        commit, main, branch, args
+        parse, commit, main, branch, args
     )
     final_revision = args.final
     if (
@@ -1511,7 +1529,7 @@ def main() -> int:
     final_error_path = None
     final_lines = []
     if error and final_revision:
-        final_items, final_sources, final_error_path, final_lines = _final_index(final_revision)
+        final_items, final_sources, final_error_path, final_lines = _final_index(parse, final_revision)
     if error:
         return _parse_error_status(
             error,
@@ -1534,7 +1552,7 @@ def main() -> int:
     )
     findings.extend(line_findings)
     if final_revision and findings:
-        final_items, final_sources, final_error_path, final_lines = _final_index(final_revision)
+        final_items, final_sources, final_error_path, final_lines = _final_index(parse, final_revision)
         findings = _report_final_moves(findings, final_items, final_lines)
     all_findings = findings
     findings = _filter_findings(all_findings, text)
