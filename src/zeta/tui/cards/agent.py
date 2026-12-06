@@ -27,7 +27,7 @@ from ...agent.receipt import (
 )
 from ...core.agent_progress import live_agent_lifecycle
 from ...core.checkpoints import ConversationIntegrityError
-from ...core.child_runs import NONTERMINAL_AGENT_STATES, child_run_rows
+from ...core.child_runs import NONTERMINAL_AGENT_STATES, child_run_rows, progress_age
 from ...protocol.types import MessageOrigin, StreamEvent, StreamEventType, ToolCall
 from ...tools.agent import send_to_run
 from .. import theme
@@ -38,6 +38,7 @@ from .agent_sync import (
 from .base import compact_tool_card, strip_terminal_controls
 from .markdown import render_markdown
 from .shared import hard_wrap_by_cells
+from .tasks_panel import format_runtime
 
 if TYPE_CHECKING:
     from .agent_message import AgentIdentityIndex
@@ -711,6 +712,10 @@ class AgentCard:
             status_lines.append(
                 _TailLine(f"idle · waiting for follow-up · {idle_seconds:.1f}s")
             )
+        if root_lifecycle.get("state") in NONTERMINAL_AGENT_STATES:
+            seconds = progress_age(root_lifecycle)["seconds_since_progress"]
+            age = f"{format_runtime(seconds)} ago" if isinstance(seconds, float) else "unknown"
+            status_lines.append(_TailLine(f"last progress {age}"))
         if usage["idle_child_count"]:
             status_lines.append(_TailLine(format_idle_resource_usage(usage)))
         if status_lines:

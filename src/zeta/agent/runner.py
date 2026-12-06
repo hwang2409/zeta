@@ -225,6 +225,8 @@ async def consume_child(
                     and isinstance(event.tool_result.structured_content, dict)
                 ):
                     explicit_report = dict(event.tool_result.structured_content)
+                if child_store is not None:
+                    child_store.update_agent_lifecycle(progress=True)
                 emit_lifecycle("execution_end", event, tool_result=event.tool_result)
             elif event.type is StreamEventType.TURN_END:
                 last_message = event.message
