@@ -296,7 +296,11 @@ async def replay(home, session_id, budget):
                 previous = marker
                 end = store.active_branch_head_sequence()
                 reconciler.activity(end)
-                await asyncio.wait_for(reconciler.drain(), 300)
+                try:
+                    await asyncio.wait_for(reconciler.drain(), 300)
+                except TimeoutError:
+                    raise ReplayError(f'memory drain timed out: cycle {cycle}, cursor {reconciler.state.seq}, '
+                                      f'end {end}, memory calls {len(memory_calls)}') from None
                 elapsed.append((time.perf_counter_ns() - start) / 1e6)
                 state = reconciler.state
                 require(state.seq == end and not state.last_failure and not reconciler.terminal_receipts(),
@@ -393,8 +397,17 @@ def main():
         except Exception as exc:  # noqa: BLE001 - every failure becomes one payload-free result row
             frames = [(Path(f.filename).name, f.name, f.lineno)
                       for f in traceback.extract_tb(exc.__traceback__)]
+            causes = []
+            cause = exc.__cause__ or exc.__context__
+            while cause is not None and len(causes) < 5:
+                # Fixture diagnostics only; production messages can carry transcript text.
+                causes.append([type(cause).__name__, str(cause) if isinstance(cause, ReplayError) else None,
+                               [(Path(f.filename).name, f.name, f.lineno)
+                                for f in traceback.extract_tb(cause.__traceback__)][-4:]])
+                cause = cause.__cause__ or cause.__context__
             output.write(encode({**provenance, 'budget': args.budget, 'phase': phase,
-                                 'error': type(exc).__name__, 'frames': frames,
+                                 'error': type(exc).__name__, 'frames': frames, 'causes': causes,
+                                 'message': str(exc) if isinstance(exc, ReplayError) else None,
                                  'guard_attempts': guard.attempts}) + b'\n')
             print(str(exc) if isinstance(exc, ReplayError) else f'{phase}: {type(exc).__name__}',
                   file=sys.stderr)
