@@ -8,6 +8,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import re
 import threading
 from tempfile import TemporaryDirectory
 from collections.abc import Callable
@@ -25,6 +26,7 @@ from zeta.core.context import (
     SummaryCompletionError,
 )
 from zeta.context_eviction import EVICTION_KIND
+from zeta.core.context_parts.admission import RequestBudgetExceeded
 from zeta.context_accounting import compact_json_length
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from zeta.core.store import ConversationEntry, ConversationStore
@@ -2157,6 +2159,76 @@ async def test_chunked_compaction_reports_non_content_telemetry() -> None:
     assert telemetry[-1]["source_size"] > 0
     assert telemetry[-1]["map_seconds"] >= 0
     assert telemetry[-1]["total_seconds"] >= telemetry[-1]["map_seconds"]
+
+
+@pytest.mark.asyncio
+async def test_compaction_splits_source_rejected_by_session_admission(
+    owned_context_store: ConversationStore,
+) -> None:
+    store = owned_context_store
+    store.append_message(
+        text(MessageRole.USER, "fact-1 " + "word " * 14_400 + " fact-2")
+    )
+    store.append_message(text(MessageRole.USER, "current request"))
+    estimates: list[int] = []
+
+    class OrderedBackend(CompletionBackend):
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            estimates.append(assembler.estimate_request(messages, tool_schemas))
+            source = messages[-1].content[0].text.split("\n\n", 1)[1]
+            summary = " ".join(re.findall(r"fact-[12]", source))
+            yield StreamEvent(
+                StreamEventType.MESSAGE_END,
+                message=text(MessageRole.ASSISTANT, summary),
+            )
+
+    assembler = ContextAssembler(
+        store,
+        token_budget=32_000,
+        retained_tail=1,
+        system_prompt=text(MessageRole.SYSTEM, "word " * 13_142),
+        backend=OrderedBackend(),
+    )
+
+    try:
+        assembled = await assembler.assemble_context()
+    except RequestBudgetExceeded as exc:
+        pytest.fail(f"compaction should split and admit the source: {exc}")
+
+    assert assembled.compacted
+    assert len(estimates) >= 3  # At least two maps and a reduce.
+    assert max(estimates) <= 32_000
+    with ConversationStore(store.root_dir, session_id=store.session_id) as reopened:
+        markers = [
+            entry for entry in branch_entries(reopened) if entry.type == "compaction"
+        ]
+    assert len(markers) == 1
+    assert markers[0].data["summary"] == "fact-1 fact-2"
+
+
+@pytest.mark.asyncio
+async def test_compaction_cannot_split_oversized_fixed_prompt(
+    owned_context_store: ConversationStore,
+) -> None:
+    store = owned_context_store
+    store.append_message(text(MessageRole.USER, "old context"))
+    store.append_message(text(MessageRole.USER, "current request"))
+    before = store.path.read_bytes()
+    backend = FakeBackend([])
+    assembler = ContextAssembler(
+        store,
+        token_budget=32_000,
+        retained_tail=1,
+        system_prompt=text(MessageRole.SYSTEM, "word " * 26_000),
+        backend=backend,
+    )
+
+    with pytest.raises(RequestBudgetExceeded, match="exceeds the current context window"):
+        await assembler.assemble_context()
+
+    assert not backend.calls
+    assert store.path.read_bytes() == before
 
 
 @pytest.mark.asyncio
