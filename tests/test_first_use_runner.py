@@ -957,10 +957,10 @@ async def test_native_terminal_card_from_retained_pane(case):
 
 
 def agy_row(child, run_id, state="running", *, elapsed=0.2, step="turn 1: thinking"):
-    row = dict(run_id=run_id, execution_kind="external", harness="agy", model="gemini-4-neon-high",
-               session_id="disposable", parent_run_id=None, description=child.description, status=state,
-               accepts_follow_ups=False, elapsed_seconds=elapsed, current_step=step,
-               turns_used=0, tool_count=0, finished_at=None)
+    row = {"run_id": run_id, "execution_kind": "external", "harness": "agy", "model": "gemini-4-neon-high",
+               "session_id": "disposable", "parent_run_id": None, "description": child.description, "status": state,
+               "accepts_follow_ups": False, "elapsed_seconds": elapsed, "current_step": step,
+               "turns_used": 0, "tool_count": 0, "finished_at": None}
     if state != "running":
         canceled = state == "canceled"
         answer = "background child canceled" if canceled else "offline agy result"
@@ -973,9 +973,9 @@ def agy_row(child, run_id, state="running", *, elapsed=0.2, step="turn 1: thinki
 
 
 def agy_history(child, *, completed=False):
-    messages = [dict(id=f"user-{child.terminal}", role="user", content=[dict(type="text", text=child.task)])]
+    messages = [{"id": f"user-{child.terminal}", "role": "user", "content": [{"type": "text", "text": child.task}]}]
     if completed:
-        messages.append(dict(id="assistant-1", role="assistant", content=[dict(type="text", text="offline agy result")]))
+        messages.append({"id": "assistant-1", "role": "assistant", "content": [{"type": "text", "text": "offline agy result"}]})
     return {"messages": messages, "next_offset": None}
 
 
@@ -1019,8 +1019,8 @@ async def test_agy_journey_uses_witnessed_complete_and_independent_cancel(tmp_pa
         calls.append(reply.tool)
         if reply.tool == "agent":
             child, run_id = (complete, first) if len(calls) == 1 else (cancel, second)
-            assert reply.arguments == dict(prompt=child.task, description=child.description, cwd=str(runtime.cwd),
-                                           preset="agy-first-use", background=True, model="gemini-4-neon-high")
+            assert reply.arguments == {"prompt": child.task, "description": child.description, "cwd": str(runtime.cwd),
+                                           "preset": "agy-first-use", "background": True, "model": "gemini-4-neon-high"}
             state = "running"
         else:
             assert reply.arguments == {"handle": second}
@@ -1031,17 +1031,17 @@ async def test_agy_journey_uses_witnessed_complete_and_independent_cancel(tmp_pa
         assert params["session_id"] == "disposable"
         if method == "session_history_and_subscribe":
             started = agy_row(child, run_id, elapsed=0.0, step="starting")
-            messages = [dict(event="child_started", run_id=run_id, child=started)]
+            messages = [{"event": "child_started", "run_id": run_id, "child": started}]
             if cancellation or (child is complete and (runtime.cwd / "release-first-use").exists()):
                 state = child.terminal
-                messages.append(dict(event="child_ended", run_id=run_id, child=agy_row(child, run_id, state)))
+                messages.append({"event": "child_ended", "run_id": run_id, "child": agy_row(child, run_id, state)})
             if cancellation:
                 messages.extend([
-                    dict(role="assistant", content=[dict(type="tool_use", tool_call=dict(
-                        id="cancel-call", name="agent_cancel", arguments={"handle": second}))]),
-                    dict(role="tool", tool_result=dict(tool_call_id="cancel-call", is_error=False,
-                         content=f"agent cancellation confirmed: {second}",
-                         structured_content=dict(handle=second, status="cancellation_confirmed"))),
+                    {"role": "assistant", "content": [{"type": "tool_use", "tool_call": {
+                        "id": "cancel-call", "name": "agent_cancel", "arguments": {"handle": second}}}]},
+                    {"role": "tool", "tool_result": {"tool_call_id": "cancel-call", "is_error": False,
+                         "content": f"agent cancellation confirmed: {second}",
+                         "structured_content": {"handle": second, "status": "cancellation_confirmed"}}},
                 ])
             return {"messages": messages}
         if method == "child_run_list":
@@ -1249,7 +1249,8 @@ async def test_acp_first_use_fixture_wire(mode, tmp_path):
                                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     async def send(method, params, rid=1):
-        proc.stdin.write(json.dumps(dict(jsonrpc="2.0", id=rid, method=method, params=params)).encode() + b"\n")
+        # test-contract: transport synthetic ACP fixture stdio, not a serve socket
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}).encode() + b"\n")
         await asyncio.wait_for(proc.stdin.drain(), 10)
 
     async def receive():
@@ -1259,22 +1260,22 @@ async def test_acp_first_use_fixture_wire(mode, tmp_path):
 
     try:
         caps = {} if mode == "no-model" else {"session": {"configOptions": {}}}
-        await send("initialize", dict(protocolVersion=1, clientCapabilities=caps, clientInfo={"name": "zeta"}))
+        await send("initialize", {"protocolVersion": 1, "clientCapabilities": caps, "clientInfo": {"name": "zeta"}})
         if mode == "no-model":
             assert await asyncio.wait_for(proc.wait(), 10) != 0
             return
         assert (await receive())["result"] == {"protocolVersion": 1}
-        await send("session/new", dict(cwd=str(root), mcpServers=[]), 2)
+        await send("session/new", {"cwd": str(root), "mcpServers": []}, 2)
         session = (await receive())["result"]
         sid = session["sessionId"]
         model = "gemini-4-neon-high" if mode != "bad-model" else "not-neon"
         assert session["configOptions"][0]["currentValue"] != model
-        await send("session/set_config_option", dict(configId="model", value=model, sessionId=sid), 3)
+        await send("session/set_config_option", {"configId": "model", "value": model, "sessionId": sid}, 3)
         if mode == "bad-model":
             assert await asyncio.wait_for(proc.wait(), 10) != 0
             return
         assert (await receive())["result"]["configOptions"][0]["currentValue"] == model
-        await send("session/prompt", dict(sessionId=sid, prompt=[dict(type="text", text=f"first-use-agy-{mode}-task")]), 4)
+        await send("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": f"first-use-agy-{mode}-task"}]}, 4)
         progress = (await receive())["params"]["update"]
         assert progress["sessionUpdate"] == "agent_thought_chunk"
         if mode == "cancel":
@@ -1287,7 +1288,7 @@ async def test_acp_first_use_fixture_wire(mode, tmp_path):
             tool = (await receive())["params"]["update"]
             assert (tool["sessionUpdate"], tool["status"]) == ("tool_call", "completed")
             assert (await receive())["params"]["update"]["content"] == {"type": "text", "text": "offline agy result"}
-            assert await receive() == dict(jsonrpc="2.0", id=4, result={"stopReason": "end_turn"})
+            assert await receive() == {"jsonrpc": "2.0", "id": 4, "result": {"stopReason": "end_turn"}}
             proc.stdin.close()
         assert await asyncio.wait_for(proc.wait(), 10) == 0
     finally:
