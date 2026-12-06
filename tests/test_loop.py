@@ -2326,6 +2326,7 @@ async def test_child_backend_build_runs_off_loop_and_retries_server_error(
     child_backend = codex_module.CodexBackend(
         client=client, token_store=TokenStore(), diagnostics_path=None
     )
+    child_backend._completion_wait = _retry_now
     resolved_off_loop = False
 
     def resolve_child_backend(_loop, _model):
@@ -2493,6 +2494,7 @@ async def test_retry_after_codex_stream_error_retryable(tmp_path: Path) -> None:
             )
 
     backend = RetryingCodexBackend()
+    backend._completion_wait = _retry_now
 
     await collect(
         AgentLoop(
