@@ -107,9 +107,15 @@ def test_delete_commits_at_directory_removal_when_index_cleanup_fails(
     manager = SessionManager(home)
     project_id, (sid, kept) = project_sessions(home, tmp_path, 2)
     monkeypatch.setattr(TranscriptIndex, "delete_session", locked_index)
+
+    def unlink_fails(*_args, **_kwargs):
+        raise OSError("registry unwritable")
+
+    monkeypatch.setattr(ProjectRegistry, "remove_session_links", unlink_fails)
     index_repair = manager.delete(sid)
     assert not (manager.sessions_dir / sid).exists()
     assert index_repair is not None, "derived index failure must be reported"
+    assert f"project {project_id} still links deleted session {sid}" in index_repair
     assert sid in index_repair and f"zeta project index {project_id} rebuild" in index_repair
     # A retry after the commit point removes nothing more and says why.
     with pytest.raises(SessionError, match="not found"):
