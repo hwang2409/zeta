@@ -40,6 +40,29 @@ jobs:
           python-version: ${{ matrix.python-version }}
           shard: ${{ matrix.shard }}
           shard-count: 4
+      # Once per push: the py3.12 shard 1 job also runs the old-home and
+      # stored-format checks, so they need no job of their own. Shard 1 has the
+      # lowest checked-in weight, and the runner's Python is 3.12 like the shard.
+      - name: Start installed zeta on empty, login-only, and old homes
+        id: fresh-old-home
+        if: ${{ !cancelled() && matrix.python-version == '3.12' && matrix.shard == 1 }}
+        run: python scripts/smoke_old_home.py
+      - name: Compare stored-format predecessor
+        id: storage-format
+        if: ${{ !cancelled() && matrix.python-version == '3.12' && matrix.shard == 1 && steps.fresh-old-home.outcome == 'success' }}
+        env:
+          GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: uv run --frozen python scripts/storage_format_compatibility.py --output-dir storage-format-artifacts
+      - name: Archive stored-format selection and probes
+        if: ${{ !cancelled() && matrix.python-version == '3.12' && matrix.shard == 1 && steps.storage-format.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: storage-format-ubuntu-latest-${{ github.sha }}
+          path: |
+            storage-format-artifacts/storage-format-predecessor-sha
+            storage-format-artifacts/storage-format-predecessor.json
+            storage-format-artifacts/storage-format-candidate.json
+            storage-format-artifacts/uv.lock
 
   ubuntu-py314-shards:
     name: pytest (ubuntu-latest, py${{ matrix.python-version }}, shard ${{ matrix.shard }}/4)
@@ -175,31 +198,3 @@ jobs:
       - name: Run Gamma browser-client protocol tests
         run: uv run --frozen pytest -q tests/test_server_gamma.py
 
-  fresh-old-home:
-    name: fresh zeta on old home (ubuntu-latest)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          version: "0.13.7"
-          enable-cache: false
-      - name: Start installed zeta on empty, login-only, and old homes
-        run: python scripts/smoke_old_home.py
-      - name: Compare stored-format predecessor
-        env:
-          GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: uv run --frozen python scripts/storage_format_compatibility.py --output-dir storage-format-artifacts
-      - name: Archive stored-format selection and probes
-        uses: actions/upload-artifact@v4
-        with:
-          name: storage-format-ubuntu-latest-${{ github.sha }}
-          path: |
-            storage-format-artifacts/storage-format-predecessor-sha
-            storage-format-artifacts/storage-format-predecessor.json
-            storage-format-artifacts/storage-format-candidate.json
-            storage-format-artifacts/uv.lock
