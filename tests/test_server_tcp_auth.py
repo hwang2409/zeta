@@ -1,7 +1,6 @@
 """Authentication and local discovery on the raw TCP serve listener."""
 
 import asyncio
-import contextlib
 import json
 import stat
 from pathlib import Path
@@ -100,6 +99,7 @@ async def test_unauthenticated_tcp_sockets_do_not_hold_admitted_capacity(
     # Far above every wait below, so only eviction and shutdown can close a stalled socket.
     server.hello_timeout = 60
     sockets: list[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = []
+    closing: asyncio.Task[None] | None = None
     try:
         await server.start()
         assert server.port is not None
@@ -136,13 +136,15 @@ async def test_unauthenticated_tcp_sockets_do_not_hold_admitted_capacity(
         assert len(server.connections.clients()) == 1, "an unauthenticated TCP socket entered the registry"
         assert await asyncio.wait_for(sockets[0][0].read(), 10) == b"", "the oldest pending socket stayed open"
 
-        await asyncio.wait_for(server.close(), 10)
+        # Close finishes only after every handler ends, so check the sockets first: a stuck handshake fails here.
+        closing = asyncio.create_task(server.close())
         # read() returns only at EOF, so finishing proves shutdown closed every socket.
         remaining = await asyncio.wait_for(asyncio.gather(*(reader.read() for reader, _ in sockets[1:])), 10)
         assert remaining[:-1] == [b""] * (MAX_CONNECTIONS - 1), "shutdown left a pending handshake open"
+        await await_or_fail(closing, what="server close after every socket closed")
     finally:
         for _, writer in sockets:
             writer.close()
         await asyncio.wait_for(asyncio.gather(*(writer.wait_closed() for _, writer in sockets), return_exceptions=True), 10)
-        with contextlib.suppress(TimeoutError):  # a broken shutdown already failed above
-            await asyncio.wait_for(server.close(), 10)
+        # The client sockets are closed, so pending handshakes read EOF and close cannot stall.
+        await asyncio.wait_for(closing or server.close(), 10)
