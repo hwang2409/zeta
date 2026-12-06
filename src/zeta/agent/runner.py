@@ -736,16 +736,11 @@ async def _run_child(
         except (OSError, RuntimeError, ValueError) as exc:
             return failure(f"agent error: {exc}")
     effective_model = model if model is not None else preset.model
-    if (
-        effective_model is None
-        and getattr(loop, "account_context", None) is None
-        and not is_owned_completion_backend(loop.backend)
-    ):
+    reuses_backend = effective_model is None and not is_owned_completion_backend(loop.backend)
+    if reuses_backend and getattr(loop, "account_context", None) is None:
         child_backend, backend_error = resolve_child_backend(loop, effective_model)
     else:
-        child_backend, backend_error = await asyncio.to_thread(
-            resolve_child_backend, loop, effective_model
-        )
+        child_backend, backend_error = await asyncio.to_thread(resolve_child_backend, loop, effective_model)
     if isinstance(backend_error, ChildControlError):
         if external:
             raise backend_error
