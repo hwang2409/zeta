@@ -7,8 +7,6 @@ assertion reads the rows the renderer last drew for the root transcript window.
 from __future__ import annotations
 
 import asyncio
-import collections
-import gc
 import hashlib
 import json
 import os
@@ -16,9 +14,7 @@ import random
 import re
 import select
 import shutil
-import sys
-import threading
-import time
+import traceback
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -28,11 +24,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from prompt_toolkit.application import create_app_session
+from prompt_toolkit.application import Application, create_app_session
 from prompt_toolkit.data_structures import Size
 from prompt_toolkit.input import create_pipe_input
-from prompt_toolkit.input import vt100 as vt100_input
+from prompt_toolkit.input.vt100_parser import Vt100Parser
+from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.vi_state import InputMode
+from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.vt100 import Vt100_Output
 from rich.console import Console
 from rich.text import Text
@@ -354,27 +352,85 @@ class Driver:
     def screen(self) -> str:
         return "\n".join(self.rows())
 
+    def __post_init__(self) -> None:
+        self._keys_left = 0
+        self._dispatched = asyncio.Event()
+        self._fds = self._pipe_files()
+        # Count keys where every app reads them, not on one app's key processor.
+        for name in ("read_keys", "flush_keys"):
+            setattr(self.pipe, name, self._counted(getattr(self.pipe, name)))
+
+    def _counted(self, read: Callable[[], list[object]]) -> Callable[[], list[object]]:
+        def counted() -> list[object]:
+            keys = read()
+            if keys and self._keys_left:
+                self._keys_left = max(0, self._keys_left - len(keys))
+                if not self._keys_left:
+                    # The reader feeds and processes these keys before it returns.
+                    asyncio.get_running_loop().call_soon(self._dispatched.set)
+            return keys
+
+        return counted
+
+    def _pipe_files(self) -> tuple[tuple[int, int], ...]:
+        """(fd, inode) of the pipe's read and write ends, or -1 for a closed fd."""
+
+        files = []
+        for fd in (self.pipe.pipe.read_fd, self.pipe.pipe.write_fd):
+            try:
+                files.append((fd, os.fstat(fd).st_ino))
+            except OSError:
+                files.append((fd, -1))
+        return tuple(files)
+
     async def send(self, data: str) -> None:
-        # A pipe write does not mean the key processor has seen the burst.
-        processed = asyncio.Event()
-        after_key_press = self.session.app.key_processor.after_key_press
+        """Write ``data``; return once its keys left the pipe and were dispatched."""
 
-        def acknowledge(_processor: object) -> None:
-            processed.set()
-
+        assert self._pipe_files() == self._fds, (
+            f"pipe fds changed under the driver: {self._fds} -> {self._pipe_files()}"
+        )
         loop = asyncio.get_running_loop()
-        lag = _LoopLag(loop)
-        after_key_press += acknowledge
+        handler = loop.get_exception_handler()
+        errors: list[dict[str, object]] = []
+
+        def record(event_loop: asyncio.AbstractEventLoop, context: dict[str, object]) -> None:
+            errors.append(context)
+            self._dispatched.set()
+            if handler is None:
+                event_loop.default_exception_handler(context)
+            else:
+                handler(event_loop, context)
+
+        keys: list[object] = []
+        parser = Vt100Parser(keys.append)
+        parser.feed(data)
+        parser.flush()
+        self._dispatched.clear()
+        self._keys_left = len(keys)
+        loop.set_exception_handler(record)
         try:
             self.pipe.send_bytes(data.encode())
             await await_or_fail(
-                processed.wait(),
+                self._dispatched.wait(),
                 timeout=20,
-                what=lambda: f"dispatch of {data!r} ({_dispatch_state(self, processed, lag)})",
+                what=lambda: (
+                    f"dispatch of {data!r} ({self._keys_left} of {len(keys)} keys unread;"
+                    f" unread bytes={bool(select.select([self._fds[0][0]], [], [], 0)[0])};"
+                    f" pipe files {self._fds} -> {self._pipe_files()})"
+                ),
             )
         finally:
-            lag.stop()
-            after_key_press -= acknowledge
+            self._keys_left = 0
+            if loop.get_exception_handler() is record:
+                loop.set_exception_handler(handler)
+        if errors:
+            error = errors[0].get("exception")
+            detail = (
+                "".join(traceback.format_exception(error))
+                if isinstance(error, BaseException)
+                else str(errors[0].get("message"))
+            )
+            pytest.fail(f"dispatch of {data!r} raised:\n{detail}", pytrace=False)
 
     async def until(
         self, check: Callable[[], bool], *, what: str, seconds: float = 20
@@ -430,81 +486,59 @@ class Driver:
         )
 
 
-class _RecentTests:
-    """Node ids that started last on this worker, from this module's first test on."""
+@asynccontextmanager
+async def _reading_app(bindings: KeyBindings) -> AsyncIterator[Driver]:
+    """A plain prompt-toolkit app reads the pipe; the driver's own app never runs."""
 
-    def __init__(self) -> None:
-        self.nodeids: collections.deque[str] = collections.deque(maxlen=6)
-
-    def pytest_runtest_logstart(self, nodeid: str, location: object) -> None:
-        del location
-        self.nodeids.append(nodeid)
-
-
-_RECENT_TESTS = _RecentTests()
-
-
-@pytest.fixture(autouse=True)
-def _record_recent_tests(request: pytest.FixtureRequest) -> None:
-    plugins = request.config.pluginmanager
-    if not plugins.is_registered(_RECENT_TESTS):
-        plugins.register(_RECENT_TESTS, "zeta-133-recent-tests")
-        _RECENT_TESTS.nodeids.append(request.node.nodeid)
-
-
-class _LoopLag:
-    """Longest gap between 50 ms loop ticks: shows a stalled event loop (ZETA-133)."""
-
-    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
-        self.loop, self.started, self.longest = loop, time.monotonic(), 0.0
-        self._last = self.started
-        self._handle = loop.call_later(0.05, self._tick)
-
-    def _tick(self) -> None:
-        now = time.monotonic()
-        self.longest = max(self.longest, now - self._last)
-        self._last = now
-        self._handle = self.loop.call_later(0.05, self._tick)
-
-    def stop(self) -> None:
-        self._handle.cancel()
+    with create_pipe_input() as pipe:
+        idle = Application(input=pipe, output=DummyOutput())
+        reader = Application(input=pipe, output=DummyOutput(), key_bindings=bindings)
+        started = asyncio.Event()
+        task = asyncio.create_task(
+            reader.run_async(pre_run=started.set, set_exception_handler=False)
+        )
+        try:
+            # Keys written before the reader attaches wait in the pipe.
+            await await_or_fail(started.wait(), what="reader app start")
+            yield Driver(SimpleNamespace(), SimpleNamespace(app=idle), pipe)
+        finally:
+            if not reader.is_done:
+                reader.exit()
+            await await_or_fail(asyncio.gather(task, return_exceptions=True), what="reader app exit")
 
 
-def _dispatch_state(driver: Driver, processed: asyncio.Event, lag: _LoopLag) -> str:
-    """Where a sent burst stopped when its keys were never acknowledged (ZETA-133)."""
+@pytest.mark.asyncio
+async def test_send_returns_when_another_app_dispatches_the_keys() -> None:
+    # An overlay app (an in-terminal dialog) can read the keys, not the session app.
+    seen: list[str] = []
+    bindings = KeyBindings()
 
-    fd = driver.pipe.fileno()
-    loop = asyncio.get_running_loop()
-    app = driver.session.app
-    try:
-        reader = repr(loop._selector.get_key(fd).data)
-    except (KeyError, ValueError) as exc:
-        reader = f"none ({exc!r})"
-    other_loops = [
-        (other.is_running(), other.is_closed(), repr(other._selector.get_map()[fd].data))
-        for other in gc.get_objects()
-        # type(), not isinstance(): a dead weakref proxy raises on isinstance.
-        if issubclass(type(other), asyncio.AbstractEventLoop)
-        and other is not loop
-        and getattr(other, "_selector", None) is not None
-        and other._selector.get_map() is not None
-        and fd in other._selector.get_map()
-    ]
-    state = (
-        f"acknowledged={processed.is_set()} pipe_fd={fd}"
-        f" unread={bool(select.select([fd], [], [], 0)[0])} inode={os.fstat(fd).st_ino}"
-        f" pipe_closed={driver.pipe.closed} loop_reader={reader}"
-        f" other_loops_on_fd={other_loops}"
-        f" pt_readers={[(owner is loop, number, repr(callback)) for (owner, number), callback in vt100_input._current_callbacks.items()]}"
-        f" app_running={app._is_running} app_done={app.is_done} input_is_pipe={app.input is driver.pipe}"
-        f" queued={list(app.key_processor.input_queue)}"
-        f" waited={time.monotonic() - lag.started:.1f}s longest_loop_gap={lag.longest:.2f}s"
-        f" threads={[thread.name for thread in threading.enumerate()]}"
-        f" worker={os.environ.get('PYTEST_XDIST_WORKER')}"
-        f" recent_tests={list(_RECENT_TESTS.nodeids)}"
-    )[:4096]
-    print(f"ZETA-133 dispatch state: {state}", file=sys.__stderr__, flush=True)
-    return state
+    @bindings.add("x")
+    def _x(event: object) -> None:
+        seen.append("x")
+
+    async with _reading_app(bindings) as driver:
+        await driver.send("x")
+        assert seen == ["x"], f"send returned before the reader app dispatched x: {seen}"
+
+
+@pytest.mark.asyncio
+async def test_send_fails_at_once_with_the_error_a_key_handler_raised() -> None:
+    bindings = KeyBindings()
+
+    @bindings.add("x")
+    def _x(event: object) -> None:
+        raise ZeroDivisionError("handler failed")
+
+    async with _reading_app(bindings) as driver:
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        with pytest.raises(pytest.fail.Exception) as failure:
+            await driver.send("x")
+        assert "ZeroDivisionError: handler failed" in str(failure.value), (
+            f"send did not report the handler error: {failure.value}"
+        )
+        assert loop.time() - started < 10, "send waited for its timeout"
 
 
 @asynccontextmanager
