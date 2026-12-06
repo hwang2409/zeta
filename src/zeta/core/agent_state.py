@@ -672,7 +672,7 @@ class AgentStateMixin:
             self._load()
             self._load_session_state()
             if self._agent_lifecycle is not None and live_lifecycle is not None:
-                for field in ("current_step", "turns_used", "tool_calls", "elapsed"):
+                for field in ("current_step", "turns_used", "tool_calls", "elapsed", "last_progress_at"):
                     if field in live_lifecycle:
                         self._agent_lifecycle[field] = live_lifecycle[field]
             agent_type = self.agent_type()
@@ -753,6 +753,7 @@ class AgentStateMixin:
                 "handle": handle,
                 "state": "running",
                 "started_at": started_at,
+                "last_progress_at": started_at,
                 "finished_at": None,
                 "elapsed": 0.0,
                 "started_monotonic": time.monotonic(),
@@ -785,8 +786,14 @@ class AgentStateMixin:
         tool_calls: int | None = None,
         state: str | None = None,
         idle_since: str | None = None,
+        progress: bool = False,
     ) -> None:
-        """Update live progress and the account snapshot; ``tool_calls`` adds to its total."""
+        """Update live progress and the account snapshot; ``tool_calls`` adds to its total.
+
+        ``last_progress_at`` moves only on semantic progress: a finished turn, a
+        tool call start (or ``progress`` for its end), or a state change. Step text
+        alone (holds, stalls, countdowns) and account snapshots are not progress.
+        """
 
         if current_step is not None and not current_step:
             raise ValueError("agent lifecycle step must be nonempty")
@@ -805,6 +812,9 @@ class AgentStateMixin:
             self._agent_lifecycle.get("state"),
             self._agent_lifecycle.get("account_status"),
         )
+        progress = progress or bool(tool_calls) or (
+            turns_used is not None and turns_used != self._agent_lifecycle.get("turns_used")
+        ) or (state is not None and state != before[1])
         if account_status is not None:
             self._agent_lifecycle["account_status"] = account_status
         if current_step is not None:
@@ -817,6 +827,9 @@ class AgentStateMixin:
             self._agent_lifecycle["state"] = state
         if idle_since is not None:
             self._agent_lifecycle["idle_since"] = idle_since
+        if progress:
+            # In memory only: the next turn, state, or periodic lifecycle save persists it.
+            self._agent_lifecycle["last_progress_at"] = _now()
         self._agent_lifecycle["elapsed"] = _lifecycle_elapsed(self._agent_lifecycle)
         publish_live_agent_lifecycle(self.agent_lifecycle_path, self._agent_lifecycle)
         # Only semantic changes, not turns or elapsed, publish progress.
@@ -868,7 +881,7 @@ class AgentStateMixin:
                 if live is not None:
                     lifecycle.update(live)
                 lifecycle.update(
-                    state="suspended", current_step="suspended", suspended_at=_now(),
+                    state="suspended", current_step="suspended", suspended_at=(now := _now()), last_progress_at=now,
                     suspension_reason=reason, suspension_episode=lifecycle.get("suspension_episode", 0) + ("retry_started_at" not in lifecycle),
                     resume_mode="idle" if lifecycle["state"] == "idle" else "active",
                     # Bank this episode's time; a later process cannot read this monotonic clock.
@@ -886,6 +899,7 @@ class AgentStateMixin:
                 elapsed = _lifecycle_elapsed(lifecycle)
                 lifecycle.update(elapsed=elapsed, started_monotonic=time.monotonic() - elapsed, monotonic_pid=os.getpid())
                 lifecycle["state"] = "idle" if lifecycle["resume_mode"] == "idle" else "running"
+                lifecycle["last_progress_at"] = _now()
                 lifecycle["current_step"] = "idle, waiting for follow-up" if lifecycle["state"] == "idle" else "recovering interrupted work"
                 if retry_schedule is not None:
                     lifecycle["retry_probe_at"], lifecycle["retry_step"] = retry_schedule
@@ -941,7 +955,7 @@ class AgentStateMixin:
             if self._agent_lifecycle is None:
                 return
             if live_lifecycle is not None:
-                for field in ("current_step", "turns_used", "tool_calls", "elapsed"):
+                for field in ("current_step", "turns_used", "tool_calls", "elapsed", "last_progress_at"):
                     if field in live_lifecycle:
                         self._agent_lifecycle[field] = live_lifecycle[field]
             if self._agent_lifecycle.get("finished_at") is not None:

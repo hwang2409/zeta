@@ -1916,7 +1916,12 @@ from 1 to 100. The result is `runs` and, when more rows remain, `next_offset`.
 Each row contains `run_id`, the top-level `session_id`, nullable
 `parent_run_id`, `description`, `agent_type`, `status`, `accepts_follow_ups`,
 `accepts_send`, `turns_used`, `tool_count`, `current_step`, `started_at`,
-optional or null `finished_at`, and `elapsed_seconds`. A failed child can also
+optional or null `finished_at`, `elapsed_seconds`, `last_progress_at`, and
+`seconds_since_progress`. `last_progress_at` is the UTC time of the last
+semantic progress (child start, a finished turn, a tool call start or end, or a
+status change); a record written before the field existed has null.
+`seconds_since_progress` is its age when the row was projected, and null when
+unknown or when the run is finished. A failed child can also
 have `terminal_error: TerminalError` (see below), including on `child_ended`.
 `tool_count` is the total for the whole
 child run, cumulative across its follow-up segments, and never decreases. The
@@ -2722,7 +2727,8 @@ SHA-256 of the returned page data, not a snapshot or a write token. `items`
 uses the `child_run_list` row shape without `accepts_send`, including `run_id`, `session_id` (root),
 `parent_run_id` (null for direct children), `description`, `agent_type`,
 `status`, `accepts_follow_ups`, `turns_used`, `tool_count`, `current_step`,
-`started_at`, `finished_at`, and `elapsed_seconds`. The read uses durable
+`started_at`, `finished_at`, `elapsed_seconds`, `last_progress_at`, and
+`seconds_since_progress`. The read uses durable
 lifecycle metadata, never transcripts, and omits final results.
 
 Roots sort by session directory mtime descending, then id ascending. Within
