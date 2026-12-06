@@ -132,7 +132,9 @@ def test_legacy_pinned_message_uses_original_source_order() -> None:
     )
 
     assembler = object.__new__(ContextAssembler)
-    projected = assembler._visible_items([*entries, marker])
+    projected = assembler._visible_items(
+        [*entries, marker], active_source_seqs={*(e.seq for e in entries), marker.seq}
+    )
 
     assert [item.message.content[0].text for item in projected] == [
         "before",
@@ -4059,7 +4061,9 @@ async def test_view_with_nested_compaction_rows_is_valid(tmp_path: Path) -> None
         else 100,
     )
 
-    visible = assembler._visible_items(branch_entries(store))
+    visible = assembler._visible_items(
+        branch_entries(store), active_source_seqs=store.context_source_seqs()
+    )
     context = await assembler.assemble_context(
         force=True, bypass_eviction_hysteresis=True
     )

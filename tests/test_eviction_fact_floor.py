@@ -611,3 +611,91 @@ async def test_public_eviction_persists_floor_accounting_and_no_fact_compatibili
         "tokens_before",
         "tokens_after",
     }
+
+
+def _user(value: str) -> Message:
+    return with_message_origin(
+        Message(MessageRole.USER, [TextContent(value)]), MessageOrigin.USER
+    )
+
+
+async def _grow_and_assemble(
+    store: ConversationStore, assembler: ContextAssembler, cycle: int, rows: int
+):
+    for index in range(rows):
+        store.append_message(
+            _assistant(
+                f"PR #{cycle * rows + index} verdict=pass sha: abcdef{index % 10}\n"
+                + "large real-shaped response " * (3600 // rows)
+            )
+        )
+        store.append_message(_user(f"continue {cycle}-{index}"))
+    return await assembler.assemble_context()
+
+
+async def test_automatic_eviction_keeps_previous_marker_floor(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path / "sessions")
+    try:
+        store.append_message(_user("start"))
+        assembler = ContextAssembler(store, token_budget=4_000, retained_tail=1)
+        for cycle in range(2):
+            assert (await _grow_and_assemble(store, assembler, cycle, 40)).compacted
+        marker = ContextAssembler._active_markers(branch_entries(store))[-1]
+
+        # The earlier marker's view rows are older than the resident row window;
+        # it must still count as valid, so its oldest facts are carried forward.
+        assert marker.data["fact_floor"]["oldest"][0]["fact"] == {"type": "pr", "pr": 1}
+    finally:
+        store.close()
+
+
+async def test_repeated_eviction_records_pin_at_its_source_row(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path / "sessions")
+    try:
+        store.append_message(_user("start"))
+        assembler = ContextAssembler(store, token_budget=4_000, retained_tail=1)
+        await _grow_and_assemble(store, assembler, 0, 6)
+        await _grow_and_assemble(store, assembler, 1, 6)
+        rows = {entry.seq: entry for entry in branch_entries(store)}
+        marker = ContextAssembler._active_markers(list(rows.values()))[-1]
+        pin_seq = next(
+            seq
+            for seq, entry in rows.items()
+            if entry.type == "message"
+            and entry.data["message"]["content"][0].get("text") == "continue 0-5"
+        )
+
+        view = {item["seq"]: item["message"] for item in marker.data["view"]}
+        assert {seq: rows[seq].type for seq in view} == dict.fromkeys(view, "message")
+        assert view[pin_seq]["content"][0]["text"] == "continue 0-5"
+    finally:
+        store.close()
+
+
+async def test_summary_marker_stays_fixed_across_evictions(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path / "sessions")
+    try:
+        store.append_message(_user("start"))
+        for index in range(3):
+            store.append_message(_assistant(f"old {index}"))
+        summary_text = "SUMMARY " + "of old work " * 400
+        summary = store.append_compaction_marker(summary_text, 1, 4)
+        assembler = ContextAssembler(store, token_budget=4_000, retained_tail=1)
+        target = assembler._request_budget.target_budget(emergency=False)
+
+        for cycle in range(3):
+            context = await _grow_and_assemble(store, assembler, cycle, 6)
+            branch = branch_entries(store)
+            active = ContextAssembler._active_markers(branch)
+            evict = active[-1]
+
+            assert context.compacted
+            assert [marker.id for marker in active] == [summary.id, evict.id]
+            assert valid_eviction_view(evict, store.context_source_seqs())
+            texts = [m.content[0].text for m in context.messages if m.content]
+            assert texts.count(summary_text) == 1
+            # The summary counts against the eviction target as fixed context.
+            assert context.token_count <= target
+            assert evict.data["telemetry"]["fact_floor_tokens"] <= FACT_FLOOR_TOKEN_CAP
+    finally:
+        store.close()
