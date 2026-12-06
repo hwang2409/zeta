@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -598,7 +599,7 @@ def test_run_verifies_main_and_resumes_after_a_restart_mid_verify(gate: Harness)
     code, output = gate.run("status")
     assert code == 0 and f"{main} verifying #12 (a) no verifier: run verify" in output, output
     code, output = gate.run("verify", "--deadline-min", "0.02")
-    assert code == 5 and "re-run verify" in output, output
+    assert code == 5 and "re-run verify" in output and "queue place" not in output, output
     assert gate.receipt(main)["state"] == "verifying"
     go.touch()
     code, output = gate.run("verify")
@@ -701,3 +702,54 @@ def test_github_errors_while_verifying_keep_the_receipt_pending(gate: Harness) -
     # test-contract: latency the rate-limit interval itself is the contract
     assert polls[3] - polls[2] >= 0.5
     assert len(gate.merges()) == 1
+
+
+def put_receipt(gate: Harness, key: str, state: str, pr: int, age: float = 0) -> None:
+    (gate.state / "receipts").mkdir(parents=True, exist_ok=True)
+    receipt = {"state": state, "pr": pr, "head": "e" * 40, "lane": "a", "updated_at": time.time() - age}
+    (gate.state / "receipts" / f"{key}.json").write_text(json.dumps(receipt))
+
+
+def test_plain_verify_skips_a_merge_another_verifier_owns_and_verifies_the_rest(gate: Harness) -> None:
+    put_receipt(gate, f"12-{'e' * 40}", "merging", 12)
+    put_receipt(gate, merge_sha(13), "verifying", 13)
+    gate.set("GET pulls/12", merged_reply(12, "e" * 40))
+    lock = gate.state / "receipts" / f"{merge_sha(12)}.lock"
+    with open(lock, "w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        handle.write(str(os.getpid()))
+        handle.flush()
+        code, output = gate.run("verify")
+    assert code == 0, output
+    assert f"verification of {merge_sha(12)[:12]} owned by pid {os.getpid()}" in output, output
+    assert f"main {merge_sha(13)[:12]} (#13) green" in output, output
+    assert gate.receipt(f"12-{'e' * 40}")["state"] == "merging"  # its owner settles it
+
+
+def test_red_wins_over_a_stop_while_another_receipt_is_pending(gate: Harness) -> None:
+    red, pending = merge_sha(12), merge_sha(13)
+    put_receipt(gate, pending, "verifying", 13)
+    gate.set(f"GET commits/{pending}/check-runs", PENDING)
+    run = gate.start("verify")
+    run.wait_for(f"main {pending[:12]}: ")
+    run.proc.send_signal(signal.SIGTERM)
+    assert run.finish() == 128 + signal.SIGTERM
+    assert "main not verified yet: re-run verify" in run.output and "no merge started" not in run.output, run.output
+    put_receipt(gate, red, "verifying", 12)
+    gate.set(f"GET commits/{red}/check-runs", runs_reply(("ruff", "completed", "failure")))
+    code, output = gate.run("verify", "--deadline-min", "0.02")
+    assert code == 6, output
+    assert "deadline reached; main red, 1 receipt(s) not verified yet" in output and "queue place" not in output, output
+    assert gate.receipt(red)["state"] == "red" and gate.receipt(pending)["state"] == "verifying"
+
+
+def test_status_drops_green_and_red_receipts_older_than_14_days(gate: Harness) -> None:
+    old, fresh, stuck = merge_sha(12), merge_sha(13), merge_sha(14)
+    put_receipt(gate, old, "red", 12, age=15 * 86400)
+    (gate.state / "receipts" / f"{old}.lock").write_text("1")
+    put_receipt(gate, fresh, "green", 13, age=13 * 86400)
+    put_receipt(gate, stuck, "verifying", 14, age=15 * 86400)
+    code, output = gate.run("status")
+    assert code == 0, output
+    assert gate.receipt(old) is None and not (gate.state / "receipts" / f"{old}.lock").exists()
+    assert gate.receipt(fresh)["state"] == "green" and gate.receipt(stuck)["state"] == "verifying"
