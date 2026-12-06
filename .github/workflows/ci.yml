@@ -54,7 +54,7 @@ jobs:
   ubuntu-py312:
     name: pytest (ubuntu-latest)
     needs: ubuntu-py312-shards
-    if: ${{ always() }}
+    if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - env:
@@ -64,7 +64,7 @@ jobs:
   ubuntu-py314:
     name: pytest (ubuntu-latest, py3.14)
     needs: ubuntu-py314-shards
-    if: ${{ always() }}
+    if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - env:
