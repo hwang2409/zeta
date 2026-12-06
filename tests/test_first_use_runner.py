@@ -1655,13 +1655,18 @@ async def test_acp_first_use_fixture_wire(mode, tmp_path):
         await send("session/new", {"cwd": str(root), "mcpServers": []}, 2)
         session = (await receive())["result"]
         sid = session["sessionId"]
-        model = "gemini-4-neon-high" if mode != "bad-model" else "not-neon"
-        assert session["configOptions"][0]["currentValue"] != model
+        model, level = acp_session.NEON_CHOICES["gemini-4-neon-high"]
+        if mode == "bad-model":
+            model = "not-neon"
+        assert [option["currentValue"] for option in session["configOptions"]] != [model, level]
         await send("session/set_config_option", {"configId": "model", "value": model, "sessionId": sid}, 3)
         if mode == "bad-model":
             assert await asyncio.wait_for(proc.wait(), 10) != 0
             return
         assert (await receive())["result"]["configOptions"][0]["currentValue"] == model
+        await send("session/set_config_option", {"configId": "thought_level", "value": level, "sessionId": sid}, 5)
+        selected = (await receive())["result"]["configOptions"]
+        assert [option["currentValue"] for option in selected] == [model, level]
         complete = "Run the one-shot offline task.\n\nfirst-use-agy-complete-task"
         text = {
             "complete": complete,

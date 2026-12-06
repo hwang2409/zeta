@@ -14,7 +14,8 @@ import pytest_asyncio
 from zeta.acp import client
 from zeta.acp.client import ACPError
 from zeta.acp.config import ACPAgentConfig
-from zeta.acp.session import ACPSession
+from zeta.acp.session import NEON_CHOICES, ACPSession
+from zeta.core.child_lifecycle import NEON_MODELS
 from zeta.tools._shared import tool_process_record as processes
 
 FAKE = Path(__file__).parent / "fixtures" / "acp_agent.py"
@@ -428,22 +429,61 @@ async def test_active_request_boundary(acp_transport, extra):
     assert not transport.incoming and transport.incoming_idle.is_set()
 
 
-@pytest.mark.parametrize('scenario', ['model-skipped', 'model-mismatch'])
-async def test_model_verification_fails_closed_before_prompt(agent, scenario):
+def selections(fake):
+    return [(frame["params"]["configId"], frame["params"]["value"])
+            for frame in fake.frames() if frame.get("method") == "session/set_config_option"]
+
+
+async def test_neon_table_covers_every_neon_model():
+    assert set(NEON_CHOICES) == set(NEON_MODELS)
+
+
+@pytest.mark.parametrize("slug", NEON_MODELS)
+@pytest.mark.parametrize(("scenario", "params", "opened"), [
+    ("model-ok", {}, "session/new"),
+    ("recover-load", {"session_id": "fake-recovery"}, "session/load"),
+    ("recover-resume", {"session_id": "fake-recovery"}, "session/resume"),
+])
+async def test_neon_selects_model_then_thinking_before_prompt(agent, slug, scenario, params, opened):
     fake = agent(scenario)
-    with pytest.raises(ACPError, match='acp_protocol'):
-        await fake.run(selected_model='gemini-4-neon-high')
-    assert 'session/prompt' not in fake.methods()
-    assert ('session/set_config_option' in fake.methods()) == (scenario == 'model-mismatch')
-    assert not (fake.cwd / 'external-process.lock').exists()
+    await fake.run(selected_model=slug, **params)
+    model, level = NEON_CHOICES[slug]
+    assert fake.methods() == ["initialize", opened, "session/set_config_option",
+                              "session/set_config_option", "session/prompt"]
+    assert selections(fake) == [("model", model), ("thought_level", level)]
 
 
-async def test_cancel_while_waiting_for_model_verification(agent):
-    fake = agent("model-stall")
+@pytest.mark.parametrize(("scenario", "reason", "sets"), [
+    ("model-skipped", "invalid session configuration", 0),
+    ("neon-missing", ("model unavailable in session configuration: need gemini-4-neon-high as "
+                      "model=gemini-4-neon; offered model: gemini-3-flash, gemini-4-pro"), 0),
+    ("model-mismatch", "model selection not confirmed: model is gemini-3-flash", 1),
+    ("thinking-missing", "thinking option missing; offered option ids: model", 1),
+    ("level-missing", "thinking level unavailable: need thought_level=high; offered thought_level: low, medium", 1),
+    ("thinking-mismatch", "thinking level not confirmed: thought_level is low", 2),
+    ("model-drift", "model selection not confirmed: model is gemini-3-flash", 2),
+    ("hostile-values", ("model unavailable in session configuration: need gemini-4-neon-high as "
+                        "model=gemini-4-neon; offered model: gemini-3-flash, <invalid>, <invalid>, <invalid>, "
+                        "m0, m1, m2, m3, m4, m5, m6, m7, +28 more"), 0),
+])
+async def test_neon_selection_fails_closed_before_prompt(agent, scenario, reason, sets):
+    fake = agent(scenario)
+    with pytest.raises(ACPError) as failure:
+        await fake.run(selected_model="gemini-4-neon-high")
+    assert (failure.value.kind, failure.value.reason) == ("acp_protocol", reason)
+    assert "session/prompt" not in fake.methods()
+    assert len(selections(fake)) == sets
+    assert fake.session.process is None or fake.session.process.returncode is not None
+    assert not (fake.cwd / "external-process.lock").exists()
+
+
+@pytest.mark.parametrize(("scenario", "sets"), [("model-stall", 1), ("thinking-stall", 2)])
+async def test_cancel_while_waiting_for_model_verification(agent, scenario, sets):
+    fake = agent(scenario)
     task = asyncio.create_task(fake.run(selected_model="gemini-4-neon-high"))
     try:
         async with asyncio.timeout(10):
-            while "session/set_config_option" not in fake.methods():
+            while len(selections(fake)) < sets:
                 await asyncio.sleep(0.01)  # test-contract: latency poll the fake wire journal
         process = fake.session.process
         assert process is not None and process.returncode is None
