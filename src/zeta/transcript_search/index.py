@@ -283,6 +283,8 @@ class TranscriptIndex:
                             )
                     except TranscriptLoadError as corrupt:
                         skipped.append(_skip_message(source.session_id, corrupt))
+            # The new generation re-read every linked source; older marks are moot.
+            self._write_dirty({})
             return replace(self._status(), skipped=tuple(skipped))
         except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
             raise TranscriptIndexError(
@@ -292,6 +294,9 @@ class TranscriptIndex:
     def delete_session(self, session_id: str) -> None:
         with self._write_guard():
             try:
+                dirty = self._read_dirty()
+                if dirty.pop(session_id, None) is not None:
+                    self._write_dirty(dirty)
                 self._require_ready()
                 with closing(self._connect()) as connection:
                     connection.execute("BEGIN IMMEDIATE")
@@ -303,7 +308,7 @@ class TranscriptIndex:
                         (session_id,),
                     )
                     connection.commit()
-            except sqlite3.Error as exc:
+            except (OSError, ValueError, sqlite3.Error) as exc:
                 raise TranscriptIndexError(
                     f"could not remove indexed session: {exc}"
                 ) from exc
@@ -356,6 +361,10 @@ class TranscriptIndex:
                     session_id, Path(entry["session_dir"]), self.project_id
                 )
             try:
+                if not source.conversation_path.exists():
+                    # A deleted session has nothing left to index.
+                    self._clear_dirty(session_id, entry["mark"])
+                    continue
                 try:
                     self.append(source)
                 except TranscriptLoadError as corrupt:
@@ -374,9 +383,8 @@ class TranscriptIndex:
         if isinstance(failure, TranscriptIndexError):
             raise failure
         if failure is not None:
-            raise TranscriptIndexError(
-                f"could not refresh transcript index: {failure}"
-            ) from failure
+            # Callers add the "could not refresh transcript index" context.
+            raise TranscriptIndexError(str(failure)) from failure
 
     def _read_dirty(self) -> dict[str, dict[str, str]]:
         try:

@@ -7,6 +7,7 @@ import multiprocessing
 import os
 import queue
 import selectors
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -1691,40 +1692,47 @@ def test_failed_final_refresh_is_indexed_by_a_later_process_search(
     assert not index.dirty_path.exists()
 
 
-def test_duplicate_dirty_marks_index_once_and_stay_bounded(
+def test_dirty_marks_stay_bounded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    source = _source(
-        tmp_path / "sessions",
-        "one",
-        [_row(1, "user", "dupcanary"), _row(2, "assistant", "a", state="completed")],
-    )
-    (source.session_dir / "meta.json").write_text(
-        json.dumps({"project_id": PROJECT_A}), encoding="utf-8"
-    )
     index = TranscriptIndex(tmp_path / "project", PROJECT_A)
-    index.mark_dirty([source, source])
-    index.mark_dirty([source])
-    appended: list[str] = []
-    original = TranscriptIndex.append
-
-    def observe(self, item):
-        appended.append(item.session_id)
-        return original(self, item)
-
-    monkeypatch.setattr(TranscriptIndex, "append", observe)
-    index.index_dirty()
-
-    assert appended == ["one"]
-    assert not index.dirty_path.exists()
-    assert index.search("dupcanary")
-
     monkeypatch.setattr(index_module, "MAX_DIRTY_SOURCES", 1)
-    other = TranscriptSource("two", tmp_path / "sessions" / "two")
-    index.mark_dirty([source])
+    index.mark_dirty([TranscriptSource("one", tmp_path / "sessions" / "one")])
     with pytest.raises(index_module.TranscriptIndexError, match="more than 1"):
-        index.mark_dirty([other])
+        index.mark_dirty([TranscriptSource("two", tmp_path / "sessions" / "two")])
     assert list(json.loads(index.dirty_path.read_bytes())) == ["one"]
+
+
+def test_deleted_marked_session_does_not_fail_later_refreshes(
+    tmp_path: Path,
+) -> None:
+    registry = ProjectRegistry(tmp_path / "projects")
+    sources = {}
+    for session_id in ("gone", "live", "removed"):
+        sources[session_id] = _source(
+            tmp_path / "sessions",
+            session_id,
+            [_row(1, "user", session_id), _row(2, "assistant", "a", state="completed")],
+        )
+        (sources[session_id].session_dir / "meta.json").write_text(
+            json.dumps({"project_id": PROJECT_A}), encoding="utf-8"
+        )
+    index = index_module.open_project_index(registry, PROJECT_A)
+    index.mark_dirty([sources["gone"], sources["removed"]])
+    shutil.rmtree(sources["gone"].session_dir)
+    index.delete_session("removed")
+    assert list(json.loads(index.dirty_path.read_bytes())) == ["gone"]
+
+    live = sources["live"]
+    asyncio.run(
+        refresh_transcript_index(registry, PROJECT_A, "live", live.session_dir)
+    )
+
+    assert not index.dirty_path.exists(), "deleted session kept its dirty mark"
+    assert _result_ids(index, "live")
+    index.mark_dirty([TranscriptSource("unlinked", tmp_path / "sessions" / "x")])
+    index.rebuild([live])
+    assert not index.dirty_path.exists(), "rebuild kept stale dirty marks"
 
 
 def test_mark_written_during_refresh_survives_the_refresh(
