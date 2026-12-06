@@ -680,7 +680,23 @@ class CheckpointTranscriptMixin:
                 endpoint_id=self.loop.store.active_branch_head_id()
             )
         transcript = self._viewed_transcript()
-        page = await self._agent_navigation.transcript_control.history_pager.load(direction)
+        pager = self._agent_navigation.transcript_control.history_pager
+        anchor = transcript.durable_scroll_anchor
+        page = None
+        if (
+            not reset
+            and direction == "older"
+            and anchor is not None
+            and not anchor[0].startswith("live:")
+            and anchor[0] not in {
+                unit.entry_id for resident in pager.pages for unit in resident.units
+            }
+        ):
+            # The view shows rows the pager evicted: read the rows around them,
+            # not the page before the pager's oldest row, or the repaint loses the view.
+            page = await pager.reveal(anchor[0])
+        if page is None or not page.segments:
+            page = await pager.load(direction)
         if not page.units or self._exit_requested:
             return
         # The place shown now, not at the read's start: a move during the read wins.

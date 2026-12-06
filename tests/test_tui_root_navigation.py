@@ -2110,6 +2110,75 @@ async def test_paging_down_at_the_live_tail_of_a_long_turn_keeps_the_newest_rows
 
 
 @pytest.mark.asyncio
+async def test_paging_up_past_a_long_live_turn_shows_the_rows_above_without_a_jump(
+    root_home: RootHome,
+) -> None:
+    async with running_tui(root_home) as driver:
+        app = driver.app
+        for row in range(600):
+            app.loop.store.append_message(
+                Message(MessageRole.ASSISTANT, [TextContent(f"livemark {row}")])
+            )
+            app._print(Text(f"livemark {row}"))
+        await driver.until(lambda: "livemark 599" in driver.screen(), what="the live tail")
+        await driver.settle("idle at the live tail")
+        # The widget still shows the startup rows the pager evicted; the press
+        # at its top loads older rows and must keep the view where it was.
+        pager = app._agent_navigation.transcript_control.history_pager
+        oldest = pager.descriptors[0].key
+        above_live = loaded_above = 0
+        for _press in range(200):
+            before = driver.order()
+            await driver.send(PAGE_UP)
+            await driver.settle("idle after PageUp")
+            after = driver.order()
+            if "livemark" in driver.screen():
+                assert above_live == 0, (
+                    f"PageUp above the live rows jumped back into them:\n{driver.screen()}"
+                )
+                continue
+            if before and after and after != before:
+                # Older rows, touching or overlapping the rows seen before.
+                assert min(after) < min(before) and (
+                    min(before)[0] - 1 <= max(after)[0] and max(after) <= max(before)
+                ), (
+                    f"PageUp from {min(before)} did not show the rows just above it: "
+                    f"{after}\n{driver.screen()}"
+                )
+                above_live += 1
+                loaded_above += pager.descriptors[0].key != oldest
+            if loaded_above == 3:
+                return
+        raise AssertionError(f"PageUp never moved past an older load: {above_live} moves")
+
+
+@pytest.mark.asyncio
+async def test_text_streamed_under_the_head_row_survives_an_older_load(
+    root_home: RootHome,
+) -> None:
+    async with running_tui(root_home) as driver:
+        app = driver.app
+        store = app.loop.store
+        pager = app._agent_navigation.transcript_control.history_pager
+        store.append_message(Message(MessageRole.ASSISTANT, [TextContent("head as stored")]))
+        # A turn prints its text before it stores the row the text belongs to,
+        # so the text is filed under the row before it: the head stored above.
+        app._print(Text("streamed under the head"))
+        # Enough rows that the startup page leaves and this segment pages older.
+        for row in range(3 * pager.max_segment_rows):
+            store.append_message(Message(MessageRole.ASSISTANT, [TextContent(f"livemark {row}")]))
+            app._print(Text(f"livemark {row}"))
+        await driver.settle("idle at the live tail")
+        assert all(d.key.startswith("live:") for d in pager.descriptors), pager.descriptors
+        await app._load_transcript_page(direction="older")
+        resident = [str(unit.value) for page in pager.pages for unit in page.units]
+        # The older page ends before the head row, so its stored form cannot replace the text.
+        assert "streamed under the head" in resident, (
+            "an older load replaced the streamed text with its stored row"
+        )
+
+
+@pytest.mark.asyncio
 async def test_a_fork_drops_live_rows_that_page_from_the_old_branch(root_home: RootHome) -> None:
     async with running_tui(root_home) as driver:
         app = driver.app
