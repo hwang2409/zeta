@@ -44,13 +44,45 @@ class EditStructuredContent(TypedDict):
     sha256_after: str
 
 
-def _count_overlapping(content: str, old_string: str) -> int:
+def _count_overlapping(content: str, old_string: str, start: int) -> int:
     count = 0
-    start = 0
     while (match := content.find(old_string, start)) != -1:
         count += 1
         start = match + 1
     return count
+
+
+def _match_replacements(
+    content: str,
+    replacements: list[tuple[str, str]],
+    raw_path: str,
+    *,
+    batch: bool,
+) -> list[tuple[int, int, str, int]] | str:
+    """Match each old_string with one scan of content.
+
+    Return the matches in file order, or the error text.
+    """
+    matches: list[tuple[int, int, str, int]] = []
+    for index, (old_string, new_string) in enumerate(replacements):
+        label = f"edits {index + 1}: " if batch else ""
+        start = content.find(old_string)
+        if start == -1:
+            return f"{label}old_string not found in {raw_path}"
+        if content.find(old_string, start + 1) != -1:
+            # only the error message needs the exact overlapping count
+            return (
+                f"{label}old_string found "
+                f"{_count_overlapping(content, old_string, start)} times in "
+                f"{raw_path}; must be unique"
+            )
+        matches.append((start, start + len(old_string), new_string, index))
+
+    matches.sort(key=lambda match: match[0])
+    for previous, current in pairwise(matches):
+        if current[0] < previous[1]:
+            return f"edits {previous[3] + 1} and {current[3] + 1} overlap in {raw_path}"
+    return matches
 
 
 def _edit_target(
@@ -84,27 +116,9 @@ def _edit_target(
         except UnicodeDecodeError as exc:
             raise ValueError(f"file is not valid UTF-8: {path}") from exc
 
-        matches: list[tuple[int, int, str, int]] = []
-        for index, (old_string, new_string) in enumerate(replacements):
-            label = f"edits {index + 1}: " if batch else ""
-            match_count = _count_overlapping(content, old_string)
-            if match_count == 0:
-                return _error_result(f"{label}old_string not found in {raw_path}")
-            if match_count > 1:
-                return _error_result(
-                    f"{label}old_string found {match_count} times in "
-                    f"{raw_path}; must be unique"
-                )
-            start = content.find(old_string)
-            matches.append((start, start + len(old_string), new_string, index))
-
-        matches.sort(key=lambda match: match[0])
-        for previous, current in pairwise(matches):
-            if current[0] < previous[1]:
-                return _error_result(
-                    f"edits {previous[3] + 1} and {current[3] + 1} overlap "
-                    f"in {raw_path}"
-                )
+        matches = _match_replacements(content, replacements, raw_path, batch=batch)
+        if isinstance(matches, str):
+            return _error_result(matches)
 
         parts: list[str] = []
         position = 0
