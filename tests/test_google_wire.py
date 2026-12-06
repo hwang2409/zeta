@@ -22,7 +22,7 @@ from zeta.providers.google_wire import (
     GoogleWire,
     GoogleWireError,
 )
-from zeta.storage_format import FEATURE_EPOCHS, StorageFeature, advance
+from zeta.storage_format import advance
 
 _CONFIG = GooglePublicClientConfig("SYNTHETIC-test-public-client-id", "SYNTHETIC-test-public-client-field")
 _ACCOUNT = AccountId("google", "fake")
@@ -144,9 +144,7 @@ class FakeServer:
 
 @pytest.fixture
 async def fake_owner(tmp_path):
-    await asyncio.to_thread(
-        advance, tmp_path, expected_epoch=0, target_epoch=FEATURE_EPOCHS[StorageFeature.GOOGLE_ACCOUNT]
-    )
+    await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=14)
     server = FakeServer()
     wire = GoogleWire(_CONFIG, server.transport)
     driver = GoogleCredentialDriver(wire)

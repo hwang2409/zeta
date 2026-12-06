@@ -56,22 +56,22 @@ def _credentials(home: Path) -> AccountCredentials:
     return AccountCredentials(AccountStore(home), _ACCOUNT, _Driver())
 
 
-@pytest.mark.parametrize("old_epoch", [13, 14, 17])
-def test_google_state_refuses_old_home_without_partial_account(tmp_path: Path, old_epoch: int) -> None:
-    advance(tmp_path, expected_epoch=0, target_epoch=old_epoch)
+def test_google_state_refuses_epoch_13_without_partial_account(tmp_path: Path) -> None:
+    advance(tmp_path, expected_epoch=0, target_epoch=13)
     credentials = _credentials(tmp_path)
-    with pytest.raises(AccountError, match=f"--expected-epoch {old_epoch} --target-epoch 18"):
+    with pytest.raises(AccountError, match="--expected-epoch 13 --target-epoch 14"):
         credentials.save(_TOKENS)
     assert not credentials.path.exists()
     assert credentials.store.list() == []
 
 
-def test_google_state_saves_after_explicit_home_advance(tmp_path: Path) -> None:
-    advance(tmp_path, expected_epoch=0, target_epoch=17)
-    advance(tmp_path, expected_epoch=17, target_epoch=18)
-    assert verify(tmp_path).writer_epoch == 18
+
+def test_google_state_migrates_exact_predecessor(tmp_path: Path) -> None:
+    advance(tmp_path, expected_epoch=0, target_epoch=13)
+    advance(tmp_path, expected_epoch=13, target_epoch=14)
+    assert verify(tmp_path).writer_epoch == 14
     with pytest.raises(StorageFormatError, match="newer"):
-        verify(tmp_path, capability=17)
+        verify(tmp_path, capability=13)
     credentials = _credentials(tmp_path)
     credentials.save(_TOKENS)
     assert _credentials(tmp_path).read() == _TOKENS
