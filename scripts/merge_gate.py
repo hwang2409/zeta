@@ -100,6 +100,10 @@ class State:
     def pr_lock(self, pr: int) -> Path:
         return self.path(f"pr-{pr}.lock")
 
+    def pr_holder(self, pr: int) -> Path:
+        """The pid of the process that holds pr's lock, written under state.lock by whoever took it."""
+        return self.path(f"pr-{pr}.pid")
+
     def refreshed(self, pr: int) -> Path:
         """Its mtime is the last take or renew of pr: the idle clock of the pr's hold."""
         return self.path(f"hold-{pr}.seen")
@@ -367,8 +371,6 @@ def join_queue(gate: Gate) -> None:
     entry["seen_at"] = now
     if gate.args.command == "hold":
         entry["hold_pid"] = os.getpid()
-    else:
-        entry.pop("hold_pid", None)  # a stale pid must never be signalled
     gate.state.write_queue(queue)
 
 
@@ -556,9 +558,29 @@ def merged_sha(pr: dict) -> str | None:
     return pr.get("merge_commit_sha") if pr.get("merged") else None
 
 
-def signal_hold(pid: int) -> None:
-    with contextlib.suppress(ProcessLookupError):  # already gone: its locks are free
-        os.kill(pid, signal.SIGTERM)
+def own_pr_lock(gate: Gate, pid: int) -> None:
+    """Under state.lock, right after pid took the pr lock: record it and drop an earlier holder's queue pid."""
+    gate.state.pr_holder(gate.pr).write_text(str(pid))
+    queue = gate.state.queue()
+    stale = [e for e in queue if e["pr"] == gate.pr and e.get("hold_pid", pid) != pid]
+    for entry in stale:
+        del entry["hold_pid"]
+    if stale:
+        gate.state.write_queue(queue)
+
+
+def stop_hold(gate: Gate, pid: int) -> bool:
+    """Under state.lock: SIGTERM pid only when it is proven to hold the pr lock now, never a reused pid."""
+    path = gate.state.pr_holder(gate.pr)
+    try:
+        proven = int(path.read_text()) == pid and gate.state.live(gate.pr)
+    except (FileNotFoundError, ValueError):
+        proven = False
+    if proven:
+        path.unlink()  # the next holder records itself
+        with contextlib.suppress(ProcessLookupError):  # already gone: its locks are free
+            os.kill(pid, signal.SIGTERM)
+    return proven
 
 
 def wait_pr_lock(gate: Gate, pid: int) -> int:
@@ -587,9 +609,10 @@ def take_over_hold(gate: Gate) -> int | None:
         entry["seen_at"] = now
     else:
         return None
+    if not stop_hold(gate, pid):
+        return None
     gate.args.lane = gate.args.lane or lane
     gate.state.write_queue(queue)
-    signal_hold(pid)
     return pid
 
 
@@ -598,12 +621,16 @@ def claim(gate: Gate) -> int:
     with gate.state.locked():
         fd = try_flock(gate.state.pr_lock(gate.pr))
         if fd is not None:
+            own_pr_lock(gate, os.getpid())
             return fd
         pid = take_over_hold(gate)
     if pid is None:
         raise GateExit(USAGE, f"duplicate: another run for #{gate.pr} is live")
     say(f"#{gate.pr} took over its hold (pid {pid})")
-    return wait_pr_lock(gate, pid)
+    fd = wait_pr_lock(gate, pid)
+    with gate.state.locked():
+        own_pr_lock(gate, os.getpid())
+    return fd
 
 
 def run(gate: Gate) -> int:
@@ -658,10 +685,9 @@ def leave(gate: Gate) -> int:
         queue = gate.state.queue()
         entry = next((e for e in queue if e["pr"] == gate.pr), None)
         gate.state.write_queue([e for e in queue if e is not entry])
-        pid = entry.get("hold_pid") if entry and gate.state.live(gate.pr) else None
-        if isinstance(pid, int):
-            signal_hold(pid)
-    if isinstance(pid, int):
+        pid = entry.get("hold_pid") if entry else None
+        stopped = isinstance(pid, int) and stop_hold(gate, pid)
+    if stopped:
         os.close(wait_pr_lock(gate, pid))
     say(f"#{gate.pr} left the queue")
     return 0
@@ -691,7 +717,9 @@ def release(gate: Gate) -> int:
         if owner.get("kind") != "hold" or not isinstance(pid, int):
             print(f"#{gate.pr} is held by its merge run (pid {pid}); the run releases the lock itself")
             return REFUSED
-        signal_hold(pid)
+        if not stop_hold(gate, pid):
+            print(f"#{gate.pr} hold pid {pid} does not hold the pr lock; not stopped")
+            return REFUSED
     os.close(wait_pr_lock(gate, pid))
     print(f"released #{gate.pr}")
     return 0
@@ -754,6 +782,7 @@ def take(gate: Gate) -> int:
         if pr_fd is not None:  # no hold or run for this PR yet
             try:
                 proc = start_hold(gate, pr_fd)
+                own_pr_lock(gate, proc.pid)
             finally:
                 os.close(pr_fd)
     if proc is not None:

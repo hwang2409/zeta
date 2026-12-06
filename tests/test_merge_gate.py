@@ -612,6 +612,42 @@ def test_leave_stops_the_hold_and_a_later_take_rejoins_at_the_back(gate: Harness
     assert code == 1 and re.fullmatch(held_by(12, "a", 2), output), output
 
 
+def set_hold_pid(gate: Harness, pr: int, pid: int) -> None:
+    with open(gate.state / "state.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        entries = json.loads((gate.state / "queue.json").read_text())
+        next(e for e in entries if e["pr"] == pr)["hold_pid"] = pid
+        (gate.state / "queue.json").write_text(json.dumps(entries))
+
+
+def test_queued_hold_whose_place_was_taken_over_exits(gate: Harness) -> None:
+    gate.run("take", "12", "a")
+    gate.run("take", "13", "b")
+    set_hold_pid(gate, 13, os.getpid())
+    gate.until("status", done=lambda out: "#13 (b) dead" in out)
+    assert "a run for #13 took over the queue place" in (gate.state / "hold-13.log").read_text()
+
+
+def test_leave_signals_only_the_recorded_holder_of_the_pr_lock(gate: Harness) -> None:
+    # a stale queue pid of a killed hold, reused by an unrelated process that happens to hold the pr lock
+    locker = f"import fcntl, sys; f = open({str(gate.state / 'pr-13.lock')!r}, 'a'); "
+    locker += "fcntl.flock(f, fcntl.LOCK_EX); print('ready', flush=True); sys.stdin.read()"
+    gate.state.mkdir()
+    bystander = Run(subprocess.Popen([sys.executable, "-c", locker], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, text=True))
+    try:
+        bystander.wait_for("ready")
+        entry = {"pr": 13, "lane": "b", "joined_at": time.time(), "seen_at": time.time(), "hold_pid": bystander.proc.pid}
+        (gate.state / "queue.json").write_text(json.dumps([entry]))
+        assert gate.run("leave", "13")[0] == 0
+        assert bystander.proc.poll() is None, "leave signalled a pid that is not the recorded pr lock holder"
+    finally:
+        bystander.proc.kill()
+        bystander.finish()
+        bystander.proc.stdin.close()
+        bystander.proc.stdout.close()
+
+
 def test_duplicate_take_refreshes_the_one_hold(gate: Harness) -> None:
     gate.run("take", "12", "a")
     gate.run("take", "13", "b")
