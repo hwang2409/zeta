@@ -1252,14 +1252,19 @@ async def _top_rows_after(app: TUIApp) -> tuple[str, ...]:
     bool(os.environ.get("CI")) and sys.version_info < (3, 14),
     reason="real-TUI sweep runs once in the Python 3.14 PR job",
 )
+@pytest.mark.parametrize("part", ["reentry", "pages"])
 @pytest.mark.asyncio
 async def test_child_keeps_every_top_row_across_park_and_reentry(
-    child_view_fixture: ChildViewHome,
+    child_view_fixture: ChildViewHome, part: str
 ) -> None:
     """ux r5 M7: for every top row from the last row before the tail up past a
     page boundary, and at the top of history, the parked anchor brings back the
     same rows: through show_pages with the source open at every row, and through
-    the real re-entry transition at every 25th row."""
+    the real re-entry transition at every 25th row.
+
+    The two parts divide these checks between two apps, so CI can run them on
+    two workers: ``reentry`` runs every real re-entry and the top of history,
+    ``pages`` runs the show_pages check at every row of the sweep."""
 
     from zeta.tui.agent_card import _anchored_pages
 
@@ -1318,50 +1323,62 @@ async def test_child_keeps_every_top_row_across_park_and_reentry(
                 if after != before:
                     misses.append(f"{where}: before={before!r} after={after!r}")
 
-            async def sweep(*, transition: bool) -> None:
+            async def sweep(*, transition: bool) -> tuple[int, int]:
+                """Return the rows scrolled inside the newest page and past its start."""
+
                 control.bottom()
                 await _top_rows_after(app)
                 newest_page_start = pager.pages[-1].units[0].entry_id
-                past_boundary = 0
+                in_newest_page = past_boundary = 0
                 for step in range(3_000):
                     control.scroll(-1)
                     if not transition or step % 25 == 0:
                         await check(f"line {step + 1} above the tail", transition=transition)
                         if misses:
-                            return
+                            return in_newest_page, past_boundary
                     anchor = control.transcript.durable_scroll_anchor
-                    # Fixture ids sort by seq: go one screen past the newest page.
+                    # Fixture ids sort by seq: go one screen past the newest page. The
+                    # page is the one this part's own entry loaded (941 rows here); the
+                    # unsplit test read the pages its last re-entry left (983 rows).
                     if anchor is not None and anchor[0] < newest_page_start:
                         past_boundary += 1
                         if past_boundary == 40:
-                            return
+                            return in_newest_page, past_boundary
+                    else:
+                        in_newest_page += 1
                 raise AssertionError("child-sweep: the sweep never crossed a page boundary")
 
-            # Every 25th row through the real re-entry transition, then every row
-            # through the page load and paint that the transition ends with.
-            await sweep(transition=True)
-            assert not misses, (
-                f"child-sweep (transition): {len(misses)} of {rows_checked} top rows "
-                "moved:\n- " + "\n- ".join(misses[:8])
-            )
-            await sweep(transition=False)
+            if part == "pages":
+                # Every row through the page load and paint that the transition ends with.
+                in_newest_page, past_boundary = await sweep(transition=False)
+                assert misses or (in_newest_page > 0 and past_boundary >= 40), (
+                    f"child-sweep (pages): checked {in_newest_page} rows in the newest page "
+                    f"and {past_boundary} past its start; expected both sides of it"
+                )
+            else:
+                # Every 25th row through the real re-entry transition.
+                await sweep(transition=True)
+                assert not misses, (
+                    f"child-sweep (transition): {len(misses)} of {rows_checked} top rows "
+                    "moved:\n- " + "\n- ".join(misses[:8])
+                )
 
-            for _load in range(400):
-                if not pager.can_load_older:
-                    break
-                oldest = pager.pages[0].units[0].entry_id
+                for _load in range(400):
+                    if not pager.can_load_older:
+                        break
+                    oldest = pager.pages[0].units[0].entry_id
+                    control.top()
+                    await _top_rows_after(app)
+                    # test-contract: latency the edge load runs on the history worker
+                    await asyncio.sleep(0.05)
+                    await navigation.wait_for_publication()
+                    if pager.pages[0].units[0].entry_id == oldest:
+                        control.scroll(-1)
+                assert not pager.can_load_older, "child-sweep: never reached the top of history"
                 control.top()
-                await _top_rows_after(app)
-                # test-contract: latency the edge load runs on the history worker
-                await asyncio.sleep(0.05)
-                await navigation.wait_for_publication()
-                if pager.pages[0].units[0].entry_id == oldest:
-                    control.scroll(-1)
-            assert not pager.can_load_older, "child-sweep: never reached the top of history"
-            control.top()
-            for step in range(4):
-                await check(f"line {step + 1} of history", transition=step == 0)
-                control.scroll(1)
+                for step in range(4):
+                    await check(f"line {step + 1} of history", transition=step == 0)
+                    control.scroll(1)
         finally:
             app.request_exit()
             await await_or_fail(run_task, what="real child-view TUI shutdown")
