@@ -70,6 +70,10 @@ def _update_prompt(assembler: ContextAssembler, prompt: Message) -> None:
         update(prompt)
 
 
+async def _retry_now(_delay: float) -> None:
+    """Skip the provider retry backoff; the retry itself still runs."""
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stop_reason", ["refusal", "content_filter", "end_turn"])
 async def test_empty_completion_ends_with_classification(
@@ -2053,10 +2057,12 @@ async def test_truncated_stream_persists_stop_reason_metadata(tmp_path: Path) ->
             raise ConnectionError("stream disconnected")
 
     store = ConversationStore(tmp_path)
+    backend = TruncatedBackend()
+    backend._completion_wait = _retry_now
 
     await collect(
         AgentLoop(
-            TruncatedBackend(), store, skill_catalog=SkillCatalog.empty()
+            backend, store, skill_catalog=SkillCatalog.empty()
         ).run_turn("start", origin=MessageOrigin.USER)
     )
 
@@ -2090,9 +2096,11 @@ async def test_discarded_partial_is_not_finalized_when_stream_then_ends(
             yield StreamEvent(StreamEventType.ASSISTANT_RESET)
 
     store = ConversationStore(tmp_path)
+    backend = PartialOnlyRetryBackend()
+    backend._completion_wait = _retry_now
     events = await collect(
         AgentLoop(
-            PartialOnlyRetryBackend(), store, skill_catalog=SkillCatalog.empty()
+            backend, store, skill_catalog=SkillCatalog.empty()
         ).run_turn("start", origin=MessageOrigin.USER)
     )
 
@@ -3231,8 +3239,10 @@ async def test_no_output_failure_closes_turn_and_persists_marker(tmp_path: Path)
 @pytest.mark.asyncio
 async def test_failed_child_returns_error_and_sibling_survives(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path)
+    backend = ParallelChildFailureBackend()
+    backend._completion_wait = _retry_now
     events = await collect(
-        AgentLoop(ParallelChildFailureBackend(), store, skill_catalog=SkillCatalog.empty()).run_turn("delegate", origin=MessageOrigin.USER)
+        AgentLoop(backend, store, skill_catalog=SkillCatalog.empty()).run_turn("delegate", origin=MessageOrigin.USER)
     )
 
     assert events[-1].type is StreamEventType.AGENT_END

@@ -722,6 +722,10 @@ async def _drain(events) -> None:
 @pytest.mark.asyncio
 
 
+async def _retry_now(_delay: float) -> None:
+    """Skip the provider retry backoff; the retry itself still runs."""
+
+
 def store_for(path: Path, token: str | None = None) -> AccountCredentials:
     store = codex_credentials(path)
     store.save(OAuthTokens(token or access_token(), "refresh-fixture", 4_000_000_000))
@@ -3363,16 +3367,13 @@ async def test_stream_rejects_in_progress_completed_items(
         ]
 
     client = client_for(sse(events))
+    backend = CodexBackend(client=client, token_store=store_for(tmp_path / f"{kind}.json"))
+    backend._completion_wait = _retry_now
     with pytest.raises(
         CodexStreamError,
         match=f"completed {kind} status 'in_progress' is invalid",
     ) as raised:
-        [
-            item
-            async for item in CodexBackend(
-                client=client, token_store=store_for(tmp_path / f"{kind}.json")
-            ).complete([], [], control=completion_control())
-        ]
+        [item async for item in backend.complete([], [], control=completion_control())]
     assert raised.value.retryable is True
     assert raised.value.retry_reason == "stream_inconsistent"
     await client.aclose()
