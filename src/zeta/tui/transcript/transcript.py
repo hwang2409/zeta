@@ -315,11 +315,11 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
     def append(self, renderable: RenderableType) -> _TranscriptUnit:
         return self._append_unit(renderable)
 
-    def begin_history_entry(self, entry_id: str) -> None:
+    def begin_history_entry(self, entry_id: str, unit_ordinal: int = 0) -> None:
         """Tag rendered units with one durable history identity."""
 
         self._history_entry_id = entry_id
-        self._history_unit_ordinal = 0
+        self._history_unit_ordinal = unit_ordinal
 
     def end_history_entry(self) -> None:
         self._history_entry_id = None

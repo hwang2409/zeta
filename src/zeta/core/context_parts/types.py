@@ -27,6 +27,12 @@ class _ContextItem:
     count_source: object | None = None
     pinned_source_seq: int | None = None
 
+    @property
+    def source_seq(self) -> int:
+        """The transcript row this message stands for; requires an entry."""
+        seq = self.message.metadata.get("source_seq", self.pinned_source_seq)
+        return int(self.entry.seq if seq is None else seq)
+
 
 @dataclass(frozen=True, slots=True)
 class _AssemblyPreparation:
@@ -44,6 +50,9 @@ class _AssemblyPreparation:
     adaptive_tail: bool
     pinned_user: _ContextItem | None
     prefix_has_uncompacted_items: bool
+    # The one set that decides eviction-marker validity for this assembly: the
+    # store's live set, not a copy; readers only test membership.
+    active_source_seqs: set[int]
 
 
 @dataclass(frozen=True, slots=True)

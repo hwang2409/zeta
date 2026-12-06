@@ -42,6 +42,8 @@ if TYPE_CHECKING:
 
 def _resolve_backend(parent: AgentLoop, saved: dict[str, Any], context: Any) -> Any:
     backend, error = resolve_child_backend(parent, saved["model"], pinned_context=context)
+    if isinstance(error, ChildControlError):
+        raise error
     if error or backend is None or getattr(backend, "provider", None) != saved["provider"]:
         raise ValueError("saved model or account is unavailable")
     return backend
@@ -145,6 +147,9 @@ async def _resume_child(
             backend, context, selected = await await_joined_offload(load_backend)
             if selected is not None:
                 await parent.store._commit_storage_command(_SelectChildAccountsCommand(run_id=run_id, pins=selected))
+        except ChildControlError:
+            await owner.block_recovery("credentials are busy; reopen the parent session to retry recovery")
+            return
         except (OSError, ValueError, RuntimeError):
             await owner.block_recovery("saved model or account is unavailable")
             return

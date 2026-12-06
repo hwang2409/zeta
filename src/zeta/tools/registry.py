@@ -311,14 +311,17 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         self._agent_output_cache: OrderedDict[Path, tuple[tuple[int, bytes], str]] = OrderedDict()
         self._agent_output_cache_chars = 0
         self._execution_guard: Callable[[str], str | None] | None = None
-        self._spill_byte_budget = SpillByteBudget()
+        session_dir = session_store.session_dir if session_store is not None else None
+        directory_fd = (
+            session_store.directory_fd if session_store is not None else None
+        )
+        self._owns_spill_budget = True
+        self._spill_byte_budget = SpillByteBudget(
+            session_dir=session_dir, directory_fd=directory_fd
+        )
         self.spills = SpillStore(
-            session_dir=session_store.session_dir
-            if session_store is not None
-            else None,
-            directory_fd=session_store.directory_fd
-            if session_store is not None
-            else None,
+            session_dir=session_dir,
+            directory_fd=directory_fd,
             byte_budget=self._spill_byte_budget,
         )
         if mcp_limits is not None:
@@ -743,6 +746,8 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             raise RuntimeError("cannot clone a closed tool registry")
         clone = copy.copy(self)
         clone._owns_approval_policy = False
+        # Descendant sessions charge the root session's spill budget.
+        clone._owns_spill_budget = False
         clone._profile_tool_allow = (
             frozenset(profile_tool_allow)
             if profile_tool_allow is not None
@@ -861,6 +866,10 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         if self._todo_store is None:
             self._todo_store = store
         self.spills.close()
+        if self._owns_spill_budget:
+            self._spill_byte_budget = SpillByteBudget(
+                session_dir=store.session_dir, directory_fd=store.directory_fd
+            )
         self.spills = SpillStore(
             session_dir=store.session_dir,
             directory_fd=store.directory_fd,
