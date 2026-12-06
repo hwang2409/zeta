@@ -774,10 +774,9 @@ async def _run_child(
             return failure(
                 f"agent error: {error_message(exc)}", code="state_unavailable",
             )
-    follow_up_loop = has_follow_up_loop(
-        accepts_follow_ups=preset.accepts_follow_ups or external_child is not None,
-        background=background,
-    )
+    accepts_follow_ups = has_follow_up_loop(accepts_follow_ups=preset.accepts_follow_ups, background=background)
+    # External children always run in the run consumer for durable controls; the public field is the capability.
+    follow_up_loop = accepts_follow_ups or external_child is not None
     stored_agent_type = (
         None
         if preset.source == "packaged" and preset.name == GENERAL_PRESET.name
@@ -809,7 +808,7 @@ async def _run_child(
         raise
     def prepare_child_store() -> None:
         child_store.activate_runtime_lease()
-        child_store.accepts_follow_ups = follow_up_loop
+        child_store.accepts_follow_ups = accepts_follow_ups
         child_store.mark_agent_parent(tool_call.id, agent_type=stored_agent_type)
 
     try:
@@ -903,7 +902,7 @@ async def _run_child(
         await loop.store._commit_storage_command(_RegisterAgentChildCommand(
             tool_call=tool_call, child_session_path=child_path, description=description,
             agent_type=stored_agent_type, background=background,
-            child_instance_id=child_instance_id, accepts_follow_ups=follow_up_loop,
+            child_instance_id=child_instance_id, accepts_follow_ups=accepts_follow_ups,
             explicit_finish=explicit_finish, turns_used=0, resume=resume,
         ))
         return loop._background_owner.begin_run(
@@ -953,7 +952,7 @@ async def _run_child(
                 entry.seq,
                 entry.data,
                 lifecycle=lifecycle,
-                accepts_follow_ups=follow_up_loop,
+                accepts_follow_ups=child_store.accepts_follow_ups,
             )
 
         await run_owner.start(lambda: start_lifecycle(selected_accounts, publish_start))

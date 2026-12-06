@@ -173,6 +173,7 @@ async def _turn(
     await checkpoint(prompt_state="complete")
     if control is not None:
         control.finish_completion()
-    if session.question is not None:
+    # A one-shot child cannot take the answer, so its final question line is its result.
+    if session.question is not None and child.store.accepts_follow_ups:
         await owner._ask_external_parent(session.question)
     yield StreamEvent(StreamEventType.TURN_END, message=reply, data={"tool_calls": 0})

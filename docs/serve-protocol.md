@@ -1913,6 +1913,8 @@ Each row contains `run_id`, the top-level `session_id`, nullable
 `accepts_send`, `turns_used`, `tool_count`, `current_step`, `started_at`,
 optional or null `finished_at`, and `elapsed_seconds`. A failed child can also
 have `terminal_error: TerminalError` (see below), including on `child_ended`.
+`accepts_follow_ups` is the profile capability of a background run; external
+runs follow their profile like native runs.
 `tool_count` is the total for the whole
 child run, cumulative across its follow-up segments, and never decreases. The
 public `run_id` is the existing child

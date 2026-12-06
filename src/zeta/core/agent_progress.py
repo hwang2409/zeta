@@ -51,6 +51,8 @@ def post_child_progress(store: ConversationStore, lifecycle: dict[str, Any]) -> 
     if type(run_id) is not str:
         return
     run_id = str(lifecycle["handle"])
+    resident = store._resident and store._resident()
+    store = resident or store
     session_id, parent_run_id = run_row_identity(run_id)
     row = project_child_run_row({**lifecycle, "model": resolve_recorded_child_model(lifecycle).model}, session_id=session_id, parent_run_id=parent_run_id, accepts_follow_ups=store.accepts_follow_ups)
     with _lock:
