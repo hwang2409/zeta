@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import io
 import os
 import subprocess
 import sys
@@ -249,7 +250,7 @@ def test_export_refuses_external_conversation_symlink(tmp_path):
     path.unlink()
     path.symlink_to(sentinel)
     with pytest.raises(SessionError):
-        manager.export(sid)
+        manager.export(sid, io.StringIO())
     assert sentinel.read_bytes() == b'{"secret":"outside"}\n'
 
 
@@ -484,7 +485,9 @@ def test_storage_operations_never_pass_full_session_paths_to_os(tmp_path, monkey
         store._write_agent_lifecycle()
         store._load_session_state()
         assert manager.rename(sid, "renamed").name == "renamed"
-        assert "saved" in manager.export(sid)
+        exported = io.StringIO()
+        manager.export(sid, exported)
+        assert "saved" in exported.getvalue()
         assert [item.session_id for item in manager.list_sessions()] == [sid]
         store.close()
         manager.delete(sid)

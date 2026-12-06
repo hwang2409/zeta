@@ -490,7 +490,7 @@ def test_export_rejects_corrupt_rows_cleanly(
         handle.write(row)
     before = opened.store.path.read_bytes()
     with pytest.raises(SessionError, match="could not be exported"):
-        manager.export(opened.metadata.session_id)
+        manager.export(opened.metadata.session_id, StringIO())
     out, err = StringIO(), StringIO()
     destination = tmp_path / "export.jsonl"
     args = argparse.Namespace(
