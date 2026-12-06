@@ -1543,8 +1543,8 @@ class HistoryPageStoreMixin:
             for block in reversed(content):
                 call = block.get("tool_call") if isinstance(block, Mapping) else None
                 if (
-                    block.get("type") == "tool_use"
-                    and isinstance(call, Mapping)
+                    isinstance(call, Mapping)
+                    and block.get("type") == "tool_use"
                     and call.get("id") == call_id
                 ):
                     return _tool_call_entry(
