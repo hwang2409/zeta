@@ -563,6 +563,49 @@ class _GatedChild:
 
 
 @pytest.mark.asyncio
+async def test_child_run_spawn_reports_busy_credentials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from zeta.accounts import AccountCredentialLockTimeoutError, AccountId
+
+    class LockedCredentials:
+        def read(self):
+            raise AccountCredentialLockTimeoutError(AccountId("codex", "private-name"))
+
+    monkeypatch.setattr("zeta.agent.child_context.credential_store", lambda *a, **kw: LockedCredentials())
+    parent = FakeBackend([])
+    child = FakeBackend([ScriptedTurn([TextContent("done")])])
+    monkeypatch.setattr("zeta.agent.child_context.build_backend", lambda provider, model, **kw: (child, model))
+    home = tmp_path / "home"
+    (home / "agents").mkdir(parents=True)
+    (home / "agents" / "alternate.md").write_text(
+        "---\nname: alternate\ndescription: inspect\nmodel: gpt-5.6-luna\n---\nInspect.\n"
+    )
+    server = ZetaServer(
+        provider="codex", home=home, cwd=tmp_path, socket_path=short_socket_path(tmp_path),
+        backend_factory=lambda provider, model, home: (parent, model or "offline"),
+    )
+    client = await _start_client(server)
+    try:
+        await client.request("hello", "hello", {
+            "protocol_version": "1.2", "features": ["child_runs", "child_run_control_v1"],
+        })
+        created = await client.request("new", "new_session", {"provider": "codex"})
+        session_id = created["result"]["session"]["session_id"]
+        response = await client.request("spawn", "child_run_spawn", {
+            "session_id": session_id, "agent_type": "alternate", "task": "inspect",
+        })
+        assert "error" in response, "serve admitted a child with busy credentials"
+        error = response["error"]
+        assert error["code"] == -32004
+        assert error["data"] == {"code": "operation_busy", "reason": "operation_busy"}
+        assert "private-name" not in error["message"]
+        assert not server.controllers.attached().runtime.loop.store.agent_children()
+        assert child.calls == []
+    finally:
+        await client.close()
+        await server.close()
+
+
+@pytest.mark.asyncio
 async def test_accepts_send_is_false_for_running_profile_without_follow_ups_and_canceled_run(
     tmp_path: Path,
 ) -> None:
