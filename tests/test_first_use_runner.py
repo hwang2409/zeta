@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import itertools
 import json
 import os
 import shutil
@@ -12,22 +13,40 @@ import subprocess
 import sys
 from dataclasses import replace
 from enum import StrEnum
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from rich.console import Console
+from rich.text import Text
 
+from tests.support.fake_backend import OfflineBackend
+from tests.support.owned import close_owned_app
+from tests.test_server_child_control import _session
 from zeta.acp import _child
 from zeta.acp import session as acp_session
 from zeta.agent import runner as agent_runner
 from zeta.agent.tool_results import validated_tool_result
 from zeta.core.abort import AbortSignal
 from zeta.core.store import ConversationStore
-from zeta.protocol.types import MESSAGE_ORIGIN_METADATA, MessageOrigin, ToolCall
+from zeta.protocol.types import (
+    MESSAGE_ORIGIN_METADATA,
+    Message,
+    MessageOrigin,
+    MessageRole,
+    StreamEvent,
+    StreamEventType,
+    TextContent,
+    ToolCall,
+    ToolUseContent,
+)
+from zeta.providers.completion import owned_completion
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 from zeta.skills.agent_catalog import discover_session_agents
+from zeta.tui.app import TUIApp
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/first_use_runner.py"
 SPEC = importlib.util.spec_from_file_location("first_use_runner", SCRIPT)
@@ -972,14 +991,12 @@ def agy_row(child, run_id, state="running", *, elapsed=0.2, step="turn 1: thinki
                "session_id": "disposable", "parent_run_id": None, "description": child.description, "status": state,
                "accepts_follow_ups": False, "elapsed_seconds": elapsed, "current_step": step,
                "turns_used": 0, "tool_count": 0, "finished_at": None}
-    if state != "running":
-        canceled = state == "canceled"
-        answer = "background child canceled" if canceled else "offline agy result"
-        row.update(current_step=state, finished_at="2026-12-06T00:00:00Z", turns_used=int(not canceled),
-                   tool_count=int(not canceled), final_result=(
-                       f"{answer} · {int(not canceled)} turns · 0.2s · {int(not canceled)} tool calls"
-                       f" · error=false · canceled={str(canceled).lower()}"
-                   ))
+    # Terminal rows keep the last live step; the shapes match test_agy_journey_accepts_real_product_shapes.
+    if state == "completed":
+        row.update(finished_at="2026-12-06T00:00:00Z", turns_used=1, tool_count=1, final_result=(
+            "offline agy result · 1 turns · 0.2s · 1 tool calls · error=false · canceled=false"))
+    elif state == "canceled":
+        row.update(finished_at="2026-12-06T00:00:00Z", final_result="tool execution canceled")
     return row
 
 
@@ -1007,8 +1024,8 @@ def agy_card(child, state):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cancel_mutation", [None, "legacy-result-only", "is-error", "wrong-tool", "wrong-call-id"])
-async def test_agy_journey_uses_witnessed_complete_and_independent_cancel(tmp_path, monkeypatch, cancel_mutation):
+@pytest.mark.parametrize("cancel_mutation", ["legacy-result-only", "is-error", "wrong-tool", "wrong-call-id"])
+async def test_agy_journey_rejects_invalid_cancel_confirmation(tmp_path, monkeypatch, cancel_mutation):
     scenario = runner.agy_offline_scenario()
     root = tmp_path.resolve()
     evidence = runner._Evidence(root / "proof", SCRIPT.parents[1], scenario.name)
@@ -1061,16 +1078,16 @@ async def test_agy_journey_uses_witnessed_complete_and_independent_cancel(tmp_pa
                               "structured_content": structured}
                     messages.extend([
                         {"role": "assistant", "content": [{"type": "tool_use", "tool_call": call}]},
-                        {"role": "tool", "tool_result": result},
+                        {"role": "tool_result", "tool_result": result},
                     ])
             return {"messages": messages}
+        row = agy_row(child, run_id, state)
+        row.pop("final_result", None)  # only the child_ended row carries the terminal result
         if method == "child_run_list":
-            row = agy_row(child, run_id, state)
-            row.pop("final_result", None)  # list omits terminal result; events include it
             return {"runs": [row]}
         assert params["run_id"] == run_id
         if method == "child_run_events":
-            return {"child": agy_row(child, run_id, state)}
+            return {"child": row}
         assert method == "child_run_history"
         return agy_history(child, completed=state == "completed")
 
@@ -1079,20 +1096,85 @@ async def test_agy_journey_uses_witnessed_complete_and_independent_cancel(tmp_pa
     monkeypatch.setattr(ctx, "submit_tui", submit)
     # test-contract: seam feed production-shaped RPC replies without starting serve
     monkeypatch.setattr(serve, "_rpc", rpc)
-    journey = scenario.journey(ctx, tui)
-    if cancel_mutation is not None:
-        with pytest.raises(runner.RunnerError, match="invalid agent_cancel confirmation"):
-            await asyncio.wait_for(journey, 10)
-    else:
-        await asyncio.wait_for(journey, 10)
+    with pytest.raises(runner.RunnerError, match="invalid agent_cancel confirmation"):
+        await asyncio.wait_for(scenario.journey(ctx, tui), 10)
     rows = [json.loads(line) for line in (evidence.path / "journal.jsonl").read_text().splitlines()]
-    passed = [row["assertion"] for row in rows if "assertion" in row]
-    if cancel_mutation is not None:
-        assert runner._Agy.CANCEL_RESULT not in passed
-        return
-    assert passed == list(runner._Agy)
-    assert calls == ["agent", "agent", "agent_cancel"]
-    assert len(list(evidence.path.glob("tui-*.txt"))) == 4
+    assert runner._Agy.CANCEL_RESULT not in [row["assertion"] for row in rows if "assertion" in row]
+
+
+class _RunnerParent(OfflineBackend):
+    """Parent model that answers with the agy scenario's own provider."""
+
+    def __init__(self, provider):
+        self.provider = provider
+        self.calls = itertools.count(1)
+
+    @owned_completion
+    async def complete(self, messages, tool_schemas):
+        names = {block.tool_call.id: block.tool_call.name for message in messages
+                 for block in message.content if isinstance(block, ToolUseContent)}
+        chat = [{"role": "tool", "tool_name": names.get(message.tool_result.tool_call_id)}
+                if message.tool_result is not None else
+                {"role": "user", "content": "".join(b.text for b in message.content if isinstance(b, TextContent))}
+                for message in messages if message.tool_result is not None or message.role is MessageRole.USER]
+        reply = self.provider(runner.Chat(tuple(chat)))
+        block = (ToolUseContent(ToolCall(f"parent-{next(self.calls)}", reply.tool, reply.arguments))
+                 if reply.tool else TextContent(reply.text))
+        yield StreamEvent(StreamEventType.MESSAGE_START)
+        yield StreamEvent(StreamEventType.MESSAGE_UPDATE, content=block)
+        yield StreamEvent(StreamEventType.MESSAGE_END, message=Message(role=MessageRole.ASSISTANT, content=[block]))
+
+
+@pytest.mark.asyncio
+async def test_agy_journey_accepts_real_product_shapes(tmp_path, monkeypatch):
+    # The whole agy journey and its oracles run against the real serve, child
+    # lifecycle, ACP fixture peer, and TUI transcript: no hand-made shapes.
+    scenario = runner.agy_offline_scenario()
+    root = tmp_path.resolve()
+    evidence = runner._Evidence(root / "proof", SCRIPT.parents[1], scenario.name)
+    runtime = runner._Runtime(SCRIPT.parents[1], root / "private", evidence, scenario)
+    runtime.private.mkdir()
+    runtime.environment(12345)
+    ctx = runner.RunContext(runtime, scenario)
+    scenario.prepare(ctx)
+    home = Path(runtime.env["ZETA_HOME"])
+    async with _session(home, _RunnerParent(scenario.provider)) as (server, _client, session_id):
+        # The runner's own observer connection and hello, as ctx.serve(history_fidelity=True) sends them.
+        serve = runtime.peer = runner.ServeObserver(
+            runtime, *await asyncio.open_unix_connection(server.socket_path, limit=runner.JOURNAL), session_id)
+        features = [*runner._FEATURES, "session_history_fidelity"]
+        hello = await serve._rpc("hello", protocol_version="1.2", features=features, role="observer")
+        assert set(features[1:]) <= set(hello["capabilities"]["features"]), hello
+        loop = server.controllers.attached().runtime.loop
+        app = TUIApp(loop, provider="codex", model="offline", console=Console(file=StringIO(), width=160))
+        # test-contract: seam select the full-screen render target without starting a prompt session
+        monkeypatch.setattr(app, "_full_screen_active", lambda: True)
+        sink = loop._background_event_sink
+
+        def publish(event):
+            sink(event)
+            app._handle_background_event(event)
+
+        loop.set_background_event_sink(publish)
+        stop_watch = app._presenter.watch_child_activity(session_id, app._invalidate_background_prompt)
+        tui = runner.TuiObserver(runtime)
+        # test-contract: seam the TUI frame is the real transcript render, not a tmux pane
+        monkeypatch.setattr(tui, "capture", lambda: runtime.observe(
+            runner.Source.TUI, Text.from_ansi(app._transcript.render(160)).plain))
+        monkeypatch.setattr(tui, "wait_ready", AsyncMock(return_value=runtime.observe(runner.Source.TUI, "ready")))
+
+        # test-contract: seam public input runs the TUI's own turn path instead of a PTY
+        monkeypatch.setattr(ctx, "submit_tui", app._consume_turn)
+        try:
+            await asyncio.wait_for(scenario.journey(ctx, tui), 60)
+        finally:
+            (runtime.cwd / "release-first-use").touch()
+            stop_watch()
+            serve.close()
+            loop.set_background_event_sink(sink)
+            await close_owned_app(app)
+    rows = [json.loads(line) for line in (evidence.path / "journal.jsonl").read_text().splitlines()]
+    assert [row["assertion"] for row in rows if "assertion" in row] == list(runner._Agy)
 
 
 @pytest.mark.parametrize(("key", "value"), [
