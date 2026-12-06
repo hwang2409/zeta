@@ -13,8 +13,9 @@ with main, waits for the required checks (and macOS when the PR has the
 open file: a killed process frees it, and nothing takes over a live holder.
 
 exit codes: 0 merged; 1 refused (check failed, head moved, base moved,
-ownership lost, api error); 2 usage, duplicate run, or environment;
-3 requeue (deadline, macOS not ready, left the queue); 4 update-branch hit a
+ownership lost, github 4xx); 2 usage, duplicate run, or environment;
+3 requeue (deadline, macOS not ready, left the queue, github unreachable:
+no parseable reply or a 5xx; nothing merges); 4 update-branch hit a
 conflict that needs a merge by hand; 128+N stopped by signal N (0 when the
 merge call had already returned success).
 A cancelled required run is rerun at most twice, but a whole-run cancel leaves
@@ -241,6 +242,8 @@ class Gate:
             args += ["-f", field]
         while True:
             status, headers, body = parse_response(self.command(args).stdout)
+            if status == 0 or status >= 500:
+                raise GateExit(REQUEUE, f"github {method} {path} transient error: HTTP {status}; re-run")
             if not is_rate_limited(status, headers, body):
                 return status, body
             say(f"github rate limit (HTTP {status}); next call in {self.args.rate_limit_seconds:g}s")

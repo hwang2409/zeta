@@ -48,6 +48,9 @@ with open(scenario_path + ".lock", "a") as lock:
     with open(log_path, "a") as log:
         log.write(json.dumps({"t": time.time(), "key": key, "argv": args}) + "\\n")
 status = reply.get("status", 200)
+if "raw" in reply:
+    print(reply["raw"])
+    sys.exit(1)
 if args[0] == "api":
     headers = "".join(f"{k}: {v}\\n" for k, v in reply.get("headers", {}).items())
     print(f"HTTP/2.0 {status} X\\n{headers}\\n{json.dumps(reply.get('body', {}))}")
@@ -504,6 +507,17 @@ def test_403_text_in_urls_or_a_plain_forbidden_is_not_a_rate_limit(gate: Harness
              {"status": 403, "body": {"message": "Resource not accessible by integration"}})
     code, output = gate.run("run", "13", "--lane", "a", "--deadline-min", "2", rate_limit_seconds=3000)
     assert code == 1 and "HTTP 403" in output, output
+
+
+@pytest.mark.parametrize("reply", [{"status": 502, "body": {"message": "Bad Gateway"}}, {"raw": ""}])
+def test_transient_github_error_while_holding_requeues_without_merging(gate: Harness, reply: dict) -> None:
+    h12 = gate.repo.pull(12, {"b.txt": "b"})
+    gate.set("GET pulls/12", pr_reply(h12))
+    gate.set(f"GET commits/{h12}/check-runs", reply)
+    code, output = gate.run("run", "12", "--lane", "a")
+    assert code == 3 and "#12 took the merge lock" in output and "transient error" in output, output
+    assert gate.lock_free("merge.lock")
+    assert gate.merges() == []
 
 
 def test_cancelled_required_run_is_rerun_at_most_twice(gate: Harness) -> None:
