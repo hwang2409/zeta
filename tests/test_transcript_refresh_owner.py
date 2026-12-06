@@ -81,6 +81,6 @@ def test_resume_with_registry_path_as_file_warns_once_without_unretrieved_task(
     assert str(projects / session.project_id) in refresh_warnings[0]
     assert failures == [
         refresh_warnings[0].removeprefix("could not refresh transcript index: ")
-        + "; pending changes will retry after the next transcript refresh"
+        + "; pending changes will retry on the next transcript refresh or search"
     ]
     assert "Not a directory" in refresh_warnings[0]
