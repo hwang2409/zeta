@@ -31,6 +31,7 @@ def test_shards_partition_the_full_collection_and_import_only_their_files(pytest
     }
     weights = pytester.path / "weights.json"
     weights.write_text(json.dumps(data))
+    # test-contract: seam the checked-in weights file is the plugin's only input; pin a small one
     monkeypatch.setattr(pytest_shard, "_WEIGHTS", weights)
     log = pytester.path / "imports.log"
 
