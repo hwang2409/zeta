@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -138,6 +139,24 @@ def test_stale_lock_after_a_crash_is_recovered(tmp_path: Path, builtin_port: Non
     finally:
         supervisor.stop()
         launches.close()
+
+
+def test_stop_waits_for_the_in_flight_health_check_and_launches_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    launched: list[Path] = []
+    # test-contract: seam a launch after stop would start a real process; the test records that none happens
+    monkeypatch.setattr(autostart, "_launch", launched.append)
+    with socket.create_server(("127.0.0.1", 0)) as silent:  # accepts the health request and never answers it
+        # test-contract: seam the health check targets this silent port instead of the shared built-in one
+        monkeypatch.setattr(autostart, "PORT", silent.getsockname()[1])
+        supervisor = autostart.ReceiverSupervisor(tmp_path, "ab" * 16)
+        supervisor.start()
+        silent.settimeout(10)
+        connection, _ = silent.accept()  # the supervisor's first health check is now in flight
+        with connection:
+            supervisor.stop()
+
+            assert not supervisor._thread.is_alive(), "stop returned while the supervisor thread still ran"
+            assert launched == [], "the supervisor launched a receiver after stop"
 
 
 @pytest.mark.parametrize("endpoint", [

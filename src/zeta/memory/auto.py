@@ -67,6 +67,7 @@ async def _wait_for_idle(wake: asyncio.Event, timeout: float) -> None:
 
 
 _MAX_TRANSCRIPT_CHUNK_BYTES = 96 * 1024
+_ROW_SEEK_BLOCK_BYTES = 64 * 1024
 _MAX_REQUEST_BYTES = 64 * 1024
 _REPAIR_PROMPT_BYTES = 1024
 _MAX_FAILURE_LOG_BYTES = 64 * 1024
@@ -142,7 +143,6 @@ class _TranscriptCursor:
     evidence: _TranscriptEvidence
     latest_seq: int
     tokens: int
-    durable: _TranscriptEvidence | None
 
 
 @dataclass(slots=True)
@@ -201,6 +201,7 @@ class AutoMemoryReconciler:
         self._closing = False
         self._paused_for_login = False
         self._busy = False
+        self._in_flight: tuple[int, int] | None = None
         self._activity_generation = 0
         self._seen_activity_generation = 0
         self._idle_deadline: float | None = None
@@ -246,14 +247,6 @@ class AutoMemoryReconciler:
             )
         failure = self.last_failure
         return failure.status_line() if failure is not None else None
-
-    @property
-    def _last_reconciled_bytes(self) -> int:
-        return self.state.transcript_bytes
-
-    @property
-    def _last_reconciled_tokens(self) -> int:
-        return self.state.transcript_tokens
 
     def terminal_receipts(self) -> tuple[TerminalReceipt, ...]:
         """Return durable terminal receipts for this session."""
@@ -387,7 +380,9 @@ class AutoMemoryReconciler:
         self._begin_work_cycle()
         self._ensure_worker()
         self._wake.set()
-        while (
+        worker = self._worker_task
+        # a stopped worker never sets _drained again.
+        while (worker is not None and not worker.done()) and (
             self._busy
             or self._pending
             or self._resume_catch_up
@@ -447,11 +442,14 @@ class AutoMemoryReconciler:
             return
         if self._worker_task is None:
             self._worker_task = asyncio.create_task(self._worker())
+            self._worker_task.add_done_callback(lambda _task: self._drained.set())
 
     def _add_pending(self, start: int, end: int, *reasons: str) -> None:
         if self.state.broken is not None or self.state.scanner_failure is not None:
             return
-        for uncovered_start, uncovered_end in self.state.uncovered_ranges(start, end):
+        for uncovered_start, uncovered_end in self.state.uncovered_ranges(
+            start, end, in_flight=self._in_flight
+        ):
             merged = _PendingRange(uncovered_start, uncovered_end, set(reasons))
             remaining: list[_PendingRange] = []
             for item in self._pending:
@@ -533,7 +531,7 @@ class AutoMemoryReconciler:
                     transcript_tokens,
                 ) = await self._scan_state()
                 self._seen_activity_generation = generation
-                growth = max(0, transcript_tokens - self._last_reconciled_tokens)
+                growth = max(0, transcript_tokens - self.state.transcript_tokens)
                 if growth >= self.config.token_threshold:
                     self._add_pending(
                         self.last_reconciled_seq + 1, latest_seq, "tokens"
@@ -559,6 +557,9 @@ class AutoMemoryReconciler:
                         )
             if self._pending:
                 item = self._pending.pop(0)
+                # before_eviction can fire during the interval sleep or mid-request;
+                # the item covers its range.
+                self._in_flight = (item.start, item.end)
                 if item.key is not None:
                     self._retry_attempts_in_cycle[item.key] = (
                         self._retry_attempts_in_cycle.get(item.key, 0) + 1
@@ -569,12 +570,16 @@ class AutoMemoryReconciler:
                 if delay > 0:
                     await asyncio.sleep(delay)
                 if self._closing:
+                    self._in_flight = None
                     self._add_pending(item.start, item.end, *item.reasons)
                     self._drained.set()
                     return
                 self._busy = True
                 try:
-                    await self._reconcile_range(item)
+                    try:
+                        await self._reconcile_range(item)
+                    finally:
+                        self._in_flight = None
                     self._conflict_retries = 0
                 except ProviderLoginRequiredError:
                     await asyncio.to_thread(
@@ -658,19 +663,22 @@ class AutoMemoryReconciler:
 
     async def _reconcile_range(self, item: _PendingRange) -> None:
         cursor = item.start
+        # the one read position for this item: each chunk resumes where the last ended.
+        after = self.state.position_before(cursor)
         reason = "+".join(sorted(item.reasons))
         retry_outcomes: list[ReconciliationOutcome] = []
         while cursor <= item.end:
             if self._closing:
                 return
-            rows, end_offset, end_tokens, scanned_end = await asyncio.to_thread(
-                self._transcript_chunk, cursor, item.end
+            rows, positions, scanned_end = await asyncio.to_thread(
+                self._transcript_chunk, cursor, item.end, after
             )
             if self._transcript_scan_error is not None:
                 raise _TranscriptScanError(self._transcript_scan_error)
             if not rows:
                 if scanned_end < cursor:
                     break
+                end_offset, end_tokens = positions[scanned_end]
                 if item.key is not None:
                     retry_outcomes.append(
                         ReconciliationOutcome(
@@ -691,6 +699,7 @@ class AutoMemoryReconciler:
                         end_tokens=end_tokens,
                     )
                 cursor = scanned_end + 1
+                after = (scanned_end, end_offset, end_tokens)
                 continue
             raw_transcript = Transcript(self.session_id, tuple(rows))
             first_seq = int(raw_transcript.rows[0]["seq"])
@@ -827,6 +836,7 @@ class AutoMemoryReconciler:
             else:
                 raise _ConcurrentMemoryUpdate
 
+            end_offset, end_tokens = positions[selected_end]
             if failure is not None:
                 summary = _failure_summary(failure)
                 if item.key is not None:
@@ -883,6 +893,7 @@ class AutoMemoryReconciler:
                         occurred_at=datetime.now(UTC).isoformat(timespec="seconds"),
                     )
             cursor = selected_end + 1
+            after = (selected_end, end_offset, end_tokens)
 
         if item.key is not None and retry_outcomes:
             failures = await asyncio.to_thread(
@@ -1142,7 +1153,6 @@ class AutoMemoryReconciler:
                 incremental = cursor is not None and self._valid_transcript_evidence(
                     handle, stat, cursor.evidence
                 )
-                durable = cursor.durable if incremental and cursor is not None else None
                 if incremental and cursor is not None:
                     latest = cursor.latest_seq
                     tokens = cursor.tokens
@@ -1175,47 +1185,62 @@ class AutoMemoryReconciler:
                 evidence = self._transcript_evidence(
                     handle, identity, stat.st_size, offset
                 )
-                if (
-                    incremental
-                    and durable is None
-                    and self._last_reconciled_bytes <= offset
-                ):
-                    durable = self._transcript_evidence(
-                        handle, identity, stat.st_size, self._last_reconciled_bytes
-                    )
-                self._transcript_cursor = _TranscriptCursor(
-                    evidence, latest, tokens, durable
-                )
+                self._transcript_cursor = _TranscriptCursor(evidence, latest, tokens)
                 return latest, offset, tokens
         except FileNotFoundError:
             self._transcript_cursor = None
             return 0, 0, 0
 
+    @classmethod
+    def _row_ends_at(
+        cls, handle: object, stat: os.stat_result, seq: int, offset: int
+    ) -> bool:
+        """Return whether the row of `seq` ends exactly at byte `offset`."""
+        if offset > stat.st_size:
+            return False
+        handle.seek(offset - 1)
+        if handle.read(1) != b"\n":
+            return False
+        row_start = offset - 1
+        blocks: list[bytes] = []
+        while row_start > 0:
+            block = min(_ROW_SEEK_BLOCK_BYTES, row_start)
+            handle.seek(row_start - block)
+            data = handle.read(block)
+            newline = data.rfind(b"\n")
+            if newline >= 0:
+                blocks.append(data[newline + 1 :])
+                break
+            blocks.append(data)
+            row_start -= block
+        return cls._row_seq(b"".join(reversed(blocks))) == seq
+
     def _transcript_chunk(
-        self, start: int, end: int
-    ) -> tuple[list[dict[str, object]], int, int, int]:
+        self, start: int, end: int, after: tuple[int, int, int]
+    ) -> tuple[list[dict[str, object]], dict[int, tuple[int, int]], int]:
+        """Return projected rows and positions at each selectable end and the scan end.
+
+        `after` is `(seq, end_offset, end_tokens)` of a row below `start`; the read
+        resumes there when that row still ends at that offset, else at byte zero.
+        """
         path = self.session_dir / "conversation.jsonl"
         rows: list[dict[str, object]] = []
-        size = 0
-        end_offset = self._last_reconciled_bytes
-        tokens = 0
-        end_tokens = self._last_reconciled_tokens
+        positions: dict[int, tuple[int, int]] = {}
+        size = tokens = 0
         scanned_end = start - 1
+        scanned_position = (0, 0)
         try:
             with path.open("rb") as handle:
                 stat = os.fstat(handle.fileno())
-                cursor = self._transcript_cursor
-                resume = (
-                    cursor is not None
-                    and self._valid_transcript_evidence(handle, stat, cursor.evidence)
-                    and self._valid_transcript_evidence(handle, stat, cursor.durable)
-                    and self.last_reconciled_seq < start
-                    and self._last_reconciled_bytes <= stat.st_size
-                )
-                if resume:
-                    handle.seek(self._last_reconciled_bytes)
-                    tokens = self._last_reconciled_tokens
-                    scanned_end = self.last_reconciled_seq
+                after_seq, after_offset, after_tokens = after
+                if (
+                    after_offset > 0
+                    and after_seq < start
+                    and self._row_ends_at(handle, stat, after_seq, after_offset)
+                ):
+                    handle.seek(after_offset)
+                    tokens = after_tokens
+                    scanned_end = after_seq
                 else:
                     handle.seek(0)
                 for raw in handle:
@@ -1239,21 +1264,19 @@ class AutoMemoryReconciler:
                     if seq > end:
                         break
                     projected = project_transcript_row(value)
-                    if projected is None:
-                        end_offset = offset
-                        end_tokens = tokens
-                        scanned_end = seq
-                        continue
-                    projected_size = len(
-                        json.dumps(projected, ensure_ascii=False).encode("utf-8")
-                    )
-                    if rows and size + projected_size > _MAX_TRANSCRIPT_CHUNK_BYTES:
-                        break
-                    rows.append(projected)
-                    size += projected_size
-                    end_offset = offset
-                    end_tokens = tokens
+                    if projected is not None:
+                        projected_size = len(
+                            json.dumps(projected, ensure_ascii=False).encode("utf-8")
+                        )
+                        if rows and size + projected_size > _MAX_TRANSCRIPT_CHUNK_BYTES:
+                            break
+                        rows.append(projected)
+                        positions[seq] = (offset, tokens)
+                        size += projected_size
                     scanned_end = seq
+                    scanned_position = (offset, tokens)
         except FileNotFoundError:
             pass
-        return rows, end_offset, end_tokens, scanned_end
+        if scanned_end >= start:
+            positions[scanned_end] = scanned_position
+        return rows, positions, scanned_end

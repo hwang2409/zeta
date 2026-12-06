@@ -28,7 +28,11 @@ from ...core.session_files import (
     open_session_file,
     session_directory,
 )
-from ...core.store import ConversationStore, TranscriptLoadError
+from ...core.store import (
+    ConversationStore,
+    ObserverSnapshotChanged,
+    TranscriptLoadError,
+)
 from ...core.transcript_recovery.runtime import repair_command_for_child_path
 from ...protocol.types import is_passive_harness_message
 from ..todo import TodoSnapshot
@@ -410,6 +414,10 @@ class _BoundedTailUnavailable(Exception):
     """The active tail cannot be resolved without an unbounded read."""
 
 
+class _TranscriptSourceClosed(RuntimeError):
+    """A selected refresh lost the race with source close."""
+
+
 class AgentTranscriptSource:
     """Own child transcript storage and publish detached immutable snapshots.
 
@@ -425,16 +433,39 @@ class AgentTranscriptSource:
         self._snapshots: dict[Path, AgentTailSnapshot] = {}
         self._closed = False
         self._refresh_error_logged = False
+        self._observer_movement_logged = False
+        self._closed_refresh_logged = False
 
     def refresh(self, *, recursive: bool = False) -> AgentTranscriptTreeSnapshot:
         """Refresh this source. Calls are serialized across all TUI sources."""
 
         with _REFRESH_LOCK:
             if self._closed:
-                raise RuntimeError("agent transcript source is closed")
+                if not self._closed_refresh_logged:
+                    _LOGGER.warning(
+                        "agent transcript refresh skipped: source closed (%s)", self.path
+                    )
+                    self._closed_refresh_logged = True
+                raise _TranscriptSourceClosed("agent transcript source is closed")
             previous = self._snapshots.copy()
             try:
-                snapshot = self._refresh_locked(recursive=recursive)
+                try:
+                    snapshot = self._refresh_locked(recursive=recursive)
+                except ObserverSnapshotChanged:
+                    # Discard partial tree updates and reopen through the same reader once.
+                    self._snapshots = previous.copy()
+                    snapshot = self._refresh_locked(recursive=recursive)
+            except ObserverSnapshotChanged:
+                self._snapshots = previous
+                if not self._observer_movement_logged:
+                    _LOGGER.warning(
+                        "agent transcript moved during both refresh attempts (%s)", self.path
+                    )
+                    self._observer_movement_logged = True
+                if previous:
+                    return self._tree_snapshot()
+                unavailable = AgentTailSnapshot((), (), _REFRESH_UNAVAILABLE)
+                return AgentTranscriptTreeSnapshot(self.path, ((self.path, unavailable),))
             except SessionFileReplaced as error:
                 if not previous:
                     raise
@@ -442,6 +473,7 @@ class AgentTranscriptSource:
                 self._log_refresh_error(error, traceback=False)
                 return self._tree_snapshot()
             self._refresh_error_logged = False
+            self._observer_movement_logged = False
             return snapshot
 
     def close(self) -> None:
@@ -464,6 +496,8 @@ class AgentTranscriptSource:
             seen.add(path)
             try:
                 snapshot = self._refresh_path(path)
+            except ObserverSnapshotChanged:
+                raise
             except Exception as error:  # isolate nested transcripts
                 if path == self.path:
                     raise
@@ -692,13 +726,15 @@ def _reverse_lines(fd: int, size: int, max_bytes: int) -> Iterator[bytes]:
 
 def refresh_agent_transcripts(
     sources: Iterable[tuple[AgentTranscriptSource, bool]],
-) -> list[AgentTranscriptTreeSnapshot]:
-    """Refresh several sources serially in one worker invocation."""
+) -> list[AgentTranscriptTreeSnapshot | None]:
+    """Refresh several sources serially, with no snapshot for closed sources."""
 
-    snapshots: list[AgentTranscriptTreeSnapshot] = []
+    snapshots: list[AgentTranscriptTreeSnapshot | None] = []
     for source, recursive in sources:
         try:
             snapshots.append(source.refresh(recursive=recursive))
+        except _TranscriptSourceClosed:
+            snapshots.append(None)
         except Exception as error:  # noqa: BLE001 - isolate each source
             snapshots.append(source._failed_snapshot(error))
     return snapshots
@@ -734,7 +770,7 @@ async def refresh_agent_cards(cards: Iterable[Any]) -> list[bool]:
     )
     changes: dict[int, bool] = {}
     for (card, source), snapshot in zip(eligible, snapshots):
-        if card.transcript_source is not source or not card.refresh_eligible:
+        if snapshot is None or card.transcript_source is not source or not card.refresh_eligible:
             continue
         try:
             changes[id(card)] = card.apply_transcript_snapshot(snapshot)

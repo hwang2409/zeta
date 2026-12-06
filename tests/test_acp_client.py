@@ -204,7 +204,7 @@ async def test_stop_signals_owned_group_before_reaping_exited_leader(agent, monk
         target = record.pid
 
     def signal_group(pgid, sig):
-        if pgid == target:
+        if pgid == target and sig != 0:  # signal 0 only probes that the killed group emptied
             observed.append(sig)
         killpg(pgid, sig)
 

@@ -1664,9 +1664,11 @@ async def test_session_host_commands_do_not_persist_or_reach_children(
             {"session_id": session_id},
         )
         captured.append(server.controllers.attached().runtime.metadata.to_dict())
-        captured.append(
-            await asyncio.to_thread(server.controllers.attached().runtime.manager.export, session_id)
+        exported = io.StringIO()
+        await asyncio.to_thread(
+            server.controllers.attached().runtime.manager.export, session_id, exported
         )
+        captured.append(exported.getvalue())
 
         snapshots = server.controllers.attached().runtime.loop.tool_registry.background_tasks.snapshot()
         assert snapshots

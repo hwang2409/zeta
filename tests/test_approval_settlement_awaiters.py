@@ -142,6 +142,17 @@ async def test_settlement_awaiters_report_once(
 
                     # test-contract: seam fail the publisher of the write-failed end.
                     monkeypatch.setattr(lifecycle, "_admit", fail_end)
+                abort_outcome = lifecycle._abort_outcome
+
+                async def held_turn(gate):
+                    await await_or_fail(asyncio.wait((gate,)), what="end the approval")
+                    # close cancels the turn here: its cleanup asks serve to abort the
+                    # approval again after the write-failed end already removed it
+                    await await_or_fail(asyncio.Event().wait(), what="close cancels the held turn")
+                    return await abort_outcome(gate)
+
+                # test-contract: seam hold the turn on its ended abort gate until close.
+                monkeypatch.setattr(lifecycle, "_abort_outcome", held_turn)
                 # the failed deny makes the session unhealthy and cancels the turn; the
                 # turn's abort then finishes the approval with a write-failed end
                 reply = (await _request(reader, writer, 4, "deny", params))[-1]

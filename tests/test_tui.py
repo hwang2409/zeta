@@ -113,7 +113,7 @@ from zeta.providers.anthropic import (
     OAuthTokens,
 )
 from zeta.providers.codex import DEFAULT_CODEX_MODEL, CodexBackend
-from zeta.providers.completion import owned_completion
+from zeta.providers.completion import MAX_PROVIDER_ATTEMPTS, owned_completion
 from zeta.providers.ollama import OllamaBackend
 from zeta.runtime.loop import AgentLoop
 from zeta.runtime.loop import persistence as persistence_module
@@ -1531,6 +1531,12 @@ class WaitingFailureBackend(CompletionBackend):
 class RaisedErrorBackend(CompletionBackend):
     def __init__(self, error: Exception) -> None:
         self.error = error
+        self.attempts = 0
+        self.retry_waits: list[float] = []
+
+    async def _completion_wait(self, delay: float) -> None:
+        # the completion owner's backoff seam: record each retry wait, do not sleep it
+        self.retry_waits.append(delay)
 
     @owned_completion
     async def complete(
@@ -1539,6 +1545,7 @@ class RaisedErrorBackend(CompletionBackend):
         tool_schemas: Sequence[ToolSchema],
     ) -> AsyncIterator[StreamEvent]:
         del messages, tool_schemas
+        self.attempts += 1
         raise self.error
         yield
 
@@ -1564,6 +1571,12 @@ class GhostPreviewBackend(CompletionBackend):
 class EventBackend(CompletionBackend):
     def __init__(self, event: StreamEvent) -> None:
         self.event = event
+        self.attempts = 0
+        self.retry_waits: list[float] = []
+
+    async def _completion_wait(self, delay: float) -> None:
+        # the completion owner's backoff seam: record each retry wait, do not sleep it
+        self.retry_waits.append(delay)
 
     @owned_completion
     async def complete(
@@ -1571,6 +1584,7 @@ class EventBackend(CompletionBackend):
         messages: Sequence[Message],
         tool_schemas: Sequence[ToolSchema],
     ) -> AsyncIterator[StreamEvent]:
+        self.attempts += 1
         yield StreamEvent(
             StreamEventType.MESSAGE_UPDATE,
             content=TextContent("| name | value |\n| --- | --- |"),
@@ -4866,9 +4880,10 @@ async def test_oauth_refresh_rejection_renders_as_login_problem(tmp_path: Path) 
 async def test_transport_failure_shapes_render_error_cards(
     tmp_path: Path, error: Exception
 ) -> None:
+    backend = RaisedErrorBackend(error)
     app = TUIApp(
         AgentLoop(
-            RaisedErrorBackend(error),
+            backend,
             ConversationStore(tmp_path / "sessions"),
             skill_catalog=SkillCatalog.empty(),
         ),
@@ -4884,6 +4899,9 @@ async def test_transport_failure_shapes_render_error_cards(
     plain = "\n".join(renderable_plain(item) for item in rendered)
     assert "provider failure · " in plain
     assert str(error) in plain
+    retried = not isinstance(error, ValueError)
+    assert backend.attempts == (MAX_PROVIDER_ATTEMPTS if retried else 1)
+    assert len(backend.retry_waits) == backend.attempts - 1
     await app.close()
 
 
@@ -7855,6 +7873,10 @@ async def test_early_close_retry_drops_inline_partial_from_scrollback(
     class EarlyCloseRetryBackend(CompletionBackend):
         def __init__(self) -> None:
             self.calls = 0
+            self.retry_waits: list[float] = []
+
+        async def _completion_wait(self, delay: float) -> None:
+            self.retry_waits.append(delay)
 
         @owned_completion
         async def complete(
@@ -7888,9 +7910,10 @@ async def test_early_close_retry_drops_inline_partial_from_scrollback(
             )
 
     output = StringIO()
+    backend = EarlyCloseRetryBackend()
     app = TUIApp(
         AgentLoop(
-            EarlyCloseRetryBackend(),
+            backend,
             ConversationStore(tmp_path / "sessions"),
             tool_schemas=[],
             skill_catalog=SkillCatalog.empty(),
@@ -7907,6 +7930,8 @@ async def test_early_close_retry_drops_inline_partial_from_scrollback(
     assert "post-retry reply" in plain
     assert "pre-close partial" not in plain
     assert "discard-me" not in plain
+    assert backend.calls == 2
+    assert len(backend.retry_waits) == 1
 
 
 @pytest.mark.asyncio
@@ -8341,9 +8366,10 @@ async def test_verbose_transition_flushes_before_raw_event(
     event: StreamEvent,
     raw_marker: str,
 ) -> None:
+    backend = EventBackend(event)
     app = TUIApp(
         AgentLoop(
-            EventBackend(event),
+            backend,
             ConversationStore(tmp_path / "sessions"),
             skill_catalog=SkillCatalog.empty(),
         ),
@@ -8374,6 +8400,10 @@ async def test_verbose_transition_flushes_before_raw_event(
         if getattr(item, "plain", "").startswith("{") and raw_marker in item.plain
     )
     assert line_index < raw_index
+    # a thinking-only stream ends early and retries; tool events end the turn at once
+    retried = event.type is StreamEventType.MESSAGE_UPDATE
+    assert backend.attempts == (MAX_PROVIDER_ATTEMPTS if retried else 1)
+    assert len(backend.retry_waits) == backend.attempts - 1
     await app.close()
 
 
@@ -18100,9 +18130,11 @@ async def test_root_tui_paging_render_path_table(
             assert app._transcript.durable_scroll_anchor == moved_anchor
         elif journey == "mixed-live-durable":
             app._agent_navigation.transcript_control.history_pager.reset(endpoint_id=durable.id)
-            app._agent_navigation.transcript_control.history_pager.append_live(durable.id, Text("live-A"))
-            app._agent_navigation.transcript_control.history_pager.append_live("live-B", Text("live-B"))
-            app._agent_navigation.transcript_control.history_pager.append_live("live-C", Text("live-C"))
+            pager = app._agent_navigation.transcript_control.history_pager
+            tail = app.loop.store.active_branch_length()
+            pager.append_live(durable.id, Text("live-A"), position=tail - 1)
+            pager.append_live("live-B", Text("live-B"), position=tail)
+            pager.append_live("live-C", Text("live-C"), position=tail)
             page = await app._history_source.reveal(durable.id)
             app._agent_navigation.transcript_control.history_pager.adopt(page, direction="newer")
             app._render_resident_history()

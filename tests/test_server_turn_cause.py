@@ -30,6 +30,9 @@ async def test_relay_batch_turn_cause_survives_serve_restart(tmp_path: Path) -> 
     registry = ProjectRegistry(home / "projects")
     manager = SessionManager(home)
     hello = {"protocol_version": "1.2", "features": ["served_turn_end"]}
+    # Auto-memory would take the scripted replies: its resume catch-up can
+    # reconcile the inbox notification row before the wake turn calls the model.
+    (home / "settings.toml").write_text("[memory]\nauto = false\n", encoding="utf-8")
     try:
         project = await asyncio.to_thread(registry.create_project, "project", "test", workspace)
         project_id = project.project_id
@@ -86,10 +89,10 @@ async def test_relay_batch_turn_cause_survives_serve_restart(tmp_path: Path) -> 
             frames = await request(reader, writer, 2, "resume", {"session_id": sid})
             assert "result" in frames[-1], frames[-1]
             runtime = server.controllers.attached().runtime
-            poll_done = runtime.loop._project_inbox_poll_done
-            assert poll_done is not None
-            await await_or_fail(poll_done.wait(), what="initial project inbox poll")
-            frames += await frames_until_event(reader, "turn_end")
+            # agent_end closes every served turn, after its turn_end or error.
+            frames += await frames_until_event(reader, "agent_end")
+            ended = [frame.get("params", {}).get("event") for frame in frames]
+            assert "turn_end" in ended and "error" not in ended, frames
             [start] = [
                 frame["params"] for frame in frames
                 if frame.get("params", {}).get("event") == "turn_start"
@@ -113,16 +116,16 @@ async def test_relay_batch_turn_cause_survives_serve_restart(tmp_path: Path) -> 
                 for message in backend.calls[0][0]
             )
 
-            await frames_until_event(reader, "agent_end")
             sent = await request(reader, writer, 3, "send", {"text": "hello"})
             assert "result" in sent[-1], sent[-1]
-            sent += await frames_until_event(reader, "turn_end")
+            sent += await frames_until_event(reader, "agent_end")
+            ended = [frame.get("params", {}).get("event") for frame in sent]
+            assert "turn_end" in ended and "error" not in ended, sent
             [foreground] = [
                 frame["params"] for frame in sent
                 if frame.get("params", {}).get("event") == "turn_start"
             ]
             assert foreground["data"]["cause"] is None
-            await frames_until_event(reader, "agent_end")
         finally:
             await close_serve(server, *([writer] if writer is not None else []))
 

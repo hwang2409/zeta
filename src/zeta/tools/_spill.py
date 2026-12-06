@@ -13,12 +13,17 @@ import threading
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import BinaryIO
 
-from ..core.session_files import SessionFileReplaced, child_directory, open_session_file
+from ..core.session_files import (
+    SessionError,
+    SessionFileReplaced,
+    child_directory,
+    open_session_file,
+)
 
 SPILL_DIRECTORY = "spill"
 SPILL_MAX_BYTES = 100 * 1024 * 1024
@@ -40,7 +45,7 @@ class SpillFullError(RuntimeError):
 
 @dataclass(frozen=True)
 class _SpillDirectory:
-    path: Path
+    path: Path = field(compare=False)
     device: int
     inode: int
 
@@ -54,10 +59,32 @@ class _RetainedArtifact:
 
 
 class SpillByteBudget:
-    """Bound and reclaim spill bytes for one registry tree."""
+    """Bound and reclaim spill bytes for one root session tree.
 
-    def __init__(self, max_bytes: int | None = None) -> None:
+    A budget bound to a session directory charges the spill files that earlier
+    processes left in that root and its descendants before its first charge.
+    """
+
+    def __init__(
+        self,
+        max_bytes: int | None = None,
+        *,
+        session_dir: Path | None = None,
+        directory_fd: int | None = None,
+    ) -> None:
         self.max_bytes = SPILL_SESSION_MAX_BYTES if max_bytes is None else max_bytes
+        self._root: tuple[Path, int, tuple[int, int]] | None = None
+        if session_dir is not None:
+            if directory_fd is None:
+                raise ValueError("a session spill budget requires a directory descriptor")
+            info = os.fstat(directory_fd)
+            # The descriptor is borrowed; its identity detects closure and reuse.
+            self._root = (
+                Path(session_dir).absolute(),
+                directory_fd,
+                (info.st_dev, info.st_ino),
+            )
+        self._reconstruct_lock = threading.Lock()
         self._used_bytes = 0
         self._retained: dict[tuple[_SpillDirectory, str], _RetainedArtifact] = {}
         self._reclaiming: set[tuple[_SpillDirectory, str]] = set()
@@ -79,6 +106,36 @@ class SpillByteBudget:
             if artifact is None:
                 return
             self._reclaim(artifact, directory=directory, directory_fd=directory_fd)
+
+    def reconstruct(self) -> None:
+        """Charge existing spill files of the root tree once, off the event loop.
+
+        Every charging entry calls this before it takes a spill advisory lock:
+        the scan takes each one, and ``reserve`` never scans.
+        """
+
+        if self._root is None:
+            return
+        with self._reconstruct_lock:
+            if self._root is None:
+                return
+            session_dir, directory_fd, identity = self._root
+            found: list[tuple[int, _RetainedArtifact]] = []
+            info = os.fstat(directory_fd)
+            if (info.st_dev, info.st_ino) == identity:
+                _scan_session_tree(session_dir, directory_fd, set(), found)
+            existing = {
+                (artifact.directory, artifact.name): artifact
+                for _mtime, artifact in sorted(found, key=lambda entry: entry[0])
+            }
+            with self._condition:
+                # Entries reconstruct before their first charge, so nothing is retained yet.
+                self._used_bytes += sum(
+                    artifact.charged_size for artifact in existing.values()
+                )
+                self._retained = existing
+                self._root = None
+                self._condition.notify_all()
 
     def release(self, byte_count: int) -> None:
         with self._lock:
@@ -248,6 +305,7 @@ class SpillStore:
     def reserve_transient(self, byte_count: int) -> None:
         if byte_count < 0:
             raise ValueError("byte_count must not be negative")
+        self._byte_budget.reconstruct()
         with self._transient_lock:
             if self._transient_bytes + byte_count > self._transient_max_bytes:
                 raise RuntimeError("transient spill budget is full")
@@ -371,6 +429,8 @@ class SpillStore:
         with self._lock:
             directory_fd = self._ensure_directory()
             directory = self._directory()
+            # Before the advisory lock: reconstruction takes every spill lock.
+            self._byte_budget.reconstruct()
             with self._advisory_lock(directory_fd):
                 reserved: dict[str, int] = {}
                 published: list[str] = []
@@ -608,20 +668,8 @@ class SpillStore:
         """Delete oldest files while retaining every file in the newest group."""
 
         try:
-            entries: list[tuple[int, str, int]] = []
-            total = 0
-            for name in os.listdir(directory_fd):
-                if name.startswith("."):
-                    continue
-                try:
-                    info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-                except OSError:
-                    continue
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                    continue
-                charged_size = max(info.st_size, SPILL_MIN_ARTIFACT_CHARGE)
-                total += charged_size
-                entries.append((info.st_mtime_ns, name, charged_size))
+            entries = _charged_files(directory_fd)
+            total = sum(size for _mtime, _name, size in entries)
             for _mtime, name, size in sorted(entries):
                 if total <= self.max_bytes or name in newest:
                     continue
@@ -633,6 +681,68 @@ class SpillStore:
                 self._byte_budget.forget(self._directory(), name)
         except OSError:
             return
+
+
+def _charged_files(directory_fd: int) -> list[tuple[int, str, int]]:
+    """List published spill files as (mtime, name, charge); skip links and specials."""
+
+    entries: list[tuple[int, str, int]] = []
+    for name in os.listdir(directory_fd):
+        if name.startswith("."):
+            continue
+        try:
+            info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        except OSError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            continue
+        charged_size = max(info.st_size, SPILL_MIN_ARTIFACT_CHARGE)
+        entries.append((info.st_mtime_ns, name, charged_size))
+    return entries
+
+
+def _scan_session_tree(
+    session_dir: Path,
+    directory_fd: int,
+    seen: set[tuple[int, int]],
+    found: list[tuple[int, _RetainedArtifact]],
+) -> None:
+    """Collect charged spill files of one session and its ``agents`` descendants.
+
+    The walk visits only ``spill`` and ``agents/<child>`` directories, never
+    follows a link, and visits each directory inode once.
+    """
+
+    info = os.fstat(directory_fd)
+    if (info.st_dev, info.st_ino) in seen:
+        return
+    seen.add((info.st_dev, info.st_ino))
+    try:
+        with child_directory(directory_fd, SPILL_DIRECTORY) as spill_fd:
+            spill_info = os.fstat(spill_fd)
+            directory = _SpillDirectory(
+                session_dir / SPILL_DIRECTORY, spill_info.st_dev, spill_info.st_ino
+            )
+            with _spill_advisory_lock(spill_fd):
+                entries = _charged_files(spill_fd)
+            found.extend(
+                (mtime, _RetainedArtifact(directory, name, size, None))
+                for mtime, name, size in entries
+            )
+    except (OSError, SessionError):
+        pass
+    try:
+        with child_directory(directory_fd, "agents") as agents_fd:
+            for name in sorted(os.listdir(agents_fd)):
+                try:
+                    with child_directory(agents_fd, name) as child_fd:
+                        _scan_session_tree(
+                            session_dir / "agents" / name, child_fd, seen, found
+                        )
+                except (OSError, SessionError):
+                    continue
+    except OSError:
+        return
 
 
 async def _join_write_worker[T](function: Callable[[], T]) -> T:

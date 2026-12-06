@@ -311,14 +311,17 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         self._agent_output_cache: OrderedDict[Path, tuple[tuple[int, bytes], str]] = OrderedDict()
         self._agent_output_cache_chars = 0
         self._execution_guard: Callable[[str], str | None] | None = None
-        self._spill_byte_budget = SpillByteBudget()
+        session_dir = session_store.session_dir if session_store is not None else None
+        directory_fd = (
+            session_store.directory_fd if session_store is not None else None
+        )
+        self._owns_spill_budget = True
+        self._spill_byte_budget = SpillByteBudget(
+            session_dir=session_dir, directory_fd=directory_fd
+        )
         self.spills = SpillStore(
-            session_dir=session_store.session_dir
-            if session_store is not None
-            else None,
-            directory_fd=session_store.directory_fd
-            if session_store is not None
-            else None,
+            session_dir=session_dir,
+            directory_fd=directory_fd,
             byte_budget=self._spill_byte_budget,
         )
         if mcp_limits is not None:
@@ -743,6 +746,8 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             raise RuntimeError("cannot clone a closed tool registry")
         clone = copy.copy(self)
         clone._owns_approval_policy = False
+        # Descendant sessions charge the root session's spill budget.
+        clone._owns_spill_budget = False
         clone._profile_tool_allow = (
             frozenset(profile_tool_allow)
             if profile_tool_allow is not None
@@ -861,6 +866,10 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         if self._todo_store is None:
             self._todo_store = store
         self.spills.close()
+        if self._owns_spill_budget:
+            self._spill_byte_budget = SpillByteBudget(
+                session_dir=store.session_dir, directory_fd=store.directory_fd
+            )
         self.spills = SpillStore(
             session_dir=store.session_dir,
             directory_fd=store.directory_fd,
@@ -889,15 +898,12 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             raise ValueError("todo tool requires a bound session store")
         return self._todo_store
 
-    async def close(
-        self, *, background_task_cause: str = "tool registry closed"
-    ) -> tuple[str, ...]:
+    async def close(self, *, background_task_cause: str = "tool registry closed") -> tuple[str, ...]:
         """Stop session-owned resources and background processes.
 
         Returns the ids of background tasks killed by this close so callers can
         surface them (for example in a child agent's completion receipt).
         """
-
         if self._close_task is None:
             self._closed = True
             self._close_task = asyncio.create_task(self._close(background_task_cause))
@@ -932,16 +938,13 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             killed = await self.background_tasks.close()
         finally:
             self.spills.close()
-            cwd_fd = self._cwd_fd
-            self._cwd_fd = None
+            cwd_fd, self._cwd_fd = self._cwd_fd, None
             if cwd_fd is not None:
                 self._cwd_finalizer.detach()
                 os.close(cwd_fd)
-            # Closing is a lifecycle boundary: detach from every MCP owner so a
-            # later reconnect cannot republish stale definitions into this
-            # closed registry, and drop the actor-owned definitions it holds.
-            owners = {owner for owner, _generation in self._mcp_owned.values()}
-            for owner in owners:
+            # Closing is a lifecycle boundary: detach from every MCP owner and drop its definitions,
+            # so a later reconnect cannot republish stale definitions into this closed registry.
+            for owner in {owner for owner, _generation in self._mcp_owned.values()}:
                 unregister = getattr(owner, "unregister_registry", None)
                 if callable(unregister):
                     unregister(self)
@@ -955,11 +958,9 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         if self._closed:
             raise RuntimeError("tool registry is closed")
         self._cleanup_callbacks.append(callback)
-
         def remove() -> None:
             if callback in self._cleanup_callbacks:
                 self._cleanup_callbacks.remove(callback)
-
         return remove
 
     def set_pre_execute_hook(self, hook: ToolHook | None) -> None:
@@ -1385,8 +1386,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             approved_execution,
             host_environment={} if _host_environment is None else _host_environment,
             nested_tool_executor=_nested_tool_executor,
-            session_cwd=str(self.cwd),
-            stream_sink=_stream_sink,
+            session_cwd=str(self.cwd), stream_sink=_stream_sink,
         )
         handler = bind_execution_context(definition.handler, execution_context)
         execution_arguments = build_execution_arguments(

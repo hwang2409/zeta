@@ -3962,10 +3962,10 @@ async def test_approval_read_seam_table(
         # B1 regression: an on-loop resolve marks the sidecar unavailable; the
         # following async approval read must answer from the resident memo, not
         # rebuild the whole sidecar on the hot path. On 3166a096 the read calls
-        # _rebuild_history_index, so this count is non-zero and the assert fails.
-        import zeta.core.store._history_index as history_index_module
+        # the sidecar rebuild, so this count is non-zero and the assert fails.
+        import zeta.core.store._history_rebuild as history_rebuild_module
 
-        original_rebuild = history_index_module._rebuild_history_index
+        original_rebuild = history_rebuild_module.rebuild_history_index
         rebuilds: list[int] = []
 
         def counting_rebuild(target: object) -> object:
@@ -3977,7 +3977,7 @@ async def test_approval_read_seam_table(
         assert not index.available
         # test-contract: seam counts rebuilds of the sidecar on the hot read path
         monkeypatch.setattr(
-            history_index_module, "_rebuild_history_index", counting_rebuild
+            history_rebuild_module, "rebuild_history_index", counting_rebuild
         )
         state = await asyncio.wait_for(store.approval_state(call.id), 10)
         resolution = await asyncio.wait_for(store.approval_resolution(call.id), 10)
@@ -4031,7 +4031,7 @@ async def test_approval_read_seam_table(
         index._mark_unavailable()
         # test-contract: seam forces the index-unavailable rebuild-failure path
         monkeypatch.setattr(
-            "zeta.core.store._history_index._rebuild_history_index",
+            "zeta.core.store._history_rebuild.rebuild_history_index",
             lambda _store: (_ for _ in ()).throw(
                 HistoryIndexUnavailableError("down")
             ),

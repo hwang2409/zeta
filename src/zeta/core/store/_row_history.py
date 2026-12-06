@@ -60,6 +60,25 @@ def belongs_in_history(entry_type: str, data: Mapping[str, object]) -> bool:
     }
 
 
+def is_user_dependency(entry: ConversationEntry) -> bool:
+    """The resident twin of ``HistoryIndex.user_dependency``'s row filter."""
+    message = entry.data["message"]
+    metadata = message.get("metadata") or {}
+    return message.get("role") == "user" and metadata.get("zeta.origin") != "harness_nudge"
+
+
+def tool_call_in(entry: ConversationEntry, call_id: str) -> Mapping[str, object] | None:
+    """The last tool call ``call_id`` in a history message, as the index finds it."""
+    content = entry.data["message"].get("content")
+    if not belongs_in_history(entry.type, entry.data) or not isinstance(content, list):
+        return None
+    for block in reversed(content):
+        call = block.get("tool_call") if isinstance(block, Mapping) else None
+        if isinstance(call, Mapping) and block.get("type") == "tool_use" and call.get("id") == call_id:
+            return call
+    return None
+
+
 def overlay_resident_entries(
     store: ConversationStore, page: IndexedHistoryPage
 ) -> IndexedHistoryPage:

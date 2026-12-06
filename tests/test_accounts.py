@@ -188,10 +188,12 @@ def _refresh_account_token(
 def _wait_for_refreshed_account_token(
     home: str,
     account: AccountId,
+    started: multiprocessing.synchronize.Event,
     old_bound_crossed: multiprocessing.synchronize.Event,
     holder_release: multiprocessing.synchronize.Event,
     result: multiprocessing.queues.Queue,
 ) -> None:
+    started.set()
     account_store.OAUTH_REFRESH_TIMEOUT_SECONDS = 5.0
     calls = 0
 
@@ -255,6 +257,7 @@ def test_waiter_outlives_refresh_bound_and_reuses_refreshed_tokens(
     )
     context = multiprocessing.get_context("spawn")
     refresh_started = context.Event()
+    waiter_started = context.Event()
     old_bound_crossed = context.Event()
     release = context.Event()
     holder_result = context.Queue()
@@ -265,12 +268,14 @@ def test_waiter_outlives_refresh_bound_and_reuses_refreshed_tokens(
     )
     waiter = context.Process(
         target=_wait_for_refreshed_account_token,
-        args=(str(tmp_path), account, old_bound_crossed, release, waiter_result),
+        args=(str(tmp_path), account, waiter_started, old_bound_crossed, release, waiter_result),
     )
     holder.start()
     try:
         assert refresh_started.wait(timeout=20), "holder did not enter token refresh"
         waiter.start()
+        # Spawn startup gets the holder's budget; only the post-startup behavior is bounded short.
+        assert waiter_started.wait(timeout=20), "waiter did not start"
         crossed = old_bound_crossed.wait(timeout=5)
         release.set()
         holder.join(timeout=10)

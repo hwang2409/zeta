@@ -756,14 +756,15 @@ async def _run_child(
             assert exc.detail is not None
             return failure(exc.detail, code=exc.code, public_detail=True)
     else:
-        if getattr(loop, "account_context", None) is None:
+        reuses_backend = effective_model == getattr(loop.backend, "model", None) and not is_owned_completion_backend(loop.backend)
+        if reuses_backend and getattr(loop, "account_context", None) is None:
             child_backend, backend_error = resolve_child_backend(loop, effective_model)
         else:
-            child_backend, backend_error = await asyncio.to_thread(
-                resolve_child_backend, loop, effective_model
-            )
-        if backend_error is not None:
-            return failure(backend_error, code="state_unavailable")
+            child_backend, backend_error = await asyncio.to_thread(resolve_child_backend, loop, effective_model)
+        if external and isinstance(backend_error, ChildControlError):
+            raise backend_error
+        if backend_error is not None:  # an in-loop failure ignores code; it only shows the text
+            return failure(str(getattr(backend_error, "detail", None) or backend_error), code="state_unavailable")
         if (hold_error := await refuse_held_child_backend(loop, child_backend)) is not None:
             return failure(hold_error, code="state_unavailable", public_detail=True)
         try:

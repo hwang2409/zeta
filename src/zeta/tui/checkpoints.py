@@ -680,7 +680,23 @@ class CheckpointTranscriptMixin:
                 endpoint_id=self.loop.store.active_branch_head_id()
             )
         transcript = self._viewed_transcript()
-        page = await self._agent_navigation.transcript_control.history_pager.load(direction)
+        pager = self._agent_navigation.transcript_control.history_pager
+        anchor = transcript.durable_scroll_anchor
+        page = None
+        if (
+            not reset
+            and direction == "older"
+            and anchor is not None
+            and not anchor[0].startswith("live:")
+            and anchor[0] not in {
+                unit.entry_id for resident in pager.pages for unit in resident.units
+            }
+        ):
+            # The view shows rows the pager evicted: read the rows around them,
+            # not the page before the pager's oldest row, or the repaint loses the view.
+            page = await pager.reveal(anchor[0])
+        if page is None or not page.segments:
+            page = await pager.load(direction)
         if not page.units or self._exit_requested:
             return
         # The place shown now, not at the read's start: a move during the read wins.
@@ -705,8 +721,8 @@ class CheckpointTranscriptMixin:
             for unit in page.units
             if hasattr(unit.value, "type")
         )
-        live_values = tuple(
-            unit.value
+        live_units = tuple(
+            unit
             for page in pages
             for unit in page.units
             if not hasattr(unit.value, "type")
@@ -720,8 +736,13 @@ class CheckpointTranscriptMixin:
                 pass
         finally:
             self._rendering_history = False
-        if live_values:
-            self._transcript.adopt_units(live_values)
+        for unit in live_units:
+            # A printed row of a stored entry keeps its identity, so the view can
+            # be restored to it after the next repaint; notices have none.
+            if not unit.entry_id.startswith("live:"):
+                self._transcript.begin_history_entry(unit.entry_id, unit.unit_ordinal)
+            self._transcript.adopt_units((unit.value,))
+            self._transcript.end_history_entry()
         # The root pager is bound again; publish held rows in delivery order.
         self._root_notices.replay()
         self._settle_tui_notifications(settled_notifications)

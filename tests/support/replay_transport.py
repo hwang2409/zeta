@@ -241,6 +241,7 @@ async def connect_peer(server: ZetaServer, transport: Transport) -> tuple[Replay
 def replay_server(home: Path, transport: Transport, backend_factory: Any) -> ZetaServer:
     options: dict[str, object] = {
         "home": home,
+        "cwd": home,
         "provider": "codex",
         "backend_factory": backend_factory,
     }
