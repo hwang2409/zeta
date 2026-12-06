@@ -8,7 +8,9 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from ..core.session_files import SessionFileIntegrityError
 from ..core.store import ConversationStore
+from ..protocol.types import ErrorInfo, StreamEvent, StreamEventType
 from ..providers.recovery_schedule import ProviderRecoveryCoordinator
 from .child_run_owner import ChildRunTransitionOwner
 from .conversation_channel import ConversationChannel
@@ -101,8 +103,20 @@ class BackgroundAgentOwner:
         self._parent_ids: dict[str, str | None] = {}
         self._original_parent_ids: dict[str, str | None] = {}
         self._wake_callback: Callable[[], None] | None = None
+        self.first_storage_failure: SessionFileIntegrityError | None = None
+        self.storage_failure_sink: Callable[[StreamEvent], None] | None = None
         self.causal_episodes = CausalEpisodeRegistry()
         self.conversation_channel = ConversationChannel(self, notification_store)
+
+    def report_storage_failure(self, error: SessionFileIntegrityError) -> None:
+        if self.first_storage_failure is not None:
+            return
+        self.first_storage_failure = error
+        if self.storage_failure_sink is not None:
+            self.storage_failure_sink(StreamEvent(
+                StreamEventType.ERROR,
+                error=ErrorInfo("session_storage_integrity", str(error)),
+            ))
 
     def _notify_frontend(self) -> None:
         if self._wake_callback is not None:

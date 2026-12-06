@@ -7,7 +7,7 @@ import json
 import math
 import os
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
@@ -57,6 +57,7 @@ from ...core.session_files import (
     session_root,
 )
 from ...core.store import ConversationStore
+from ...core.transcript_recovery.stream import TranscriptObservation
 from ...models.catalog import known_model_names
 from ...protocol.terminal_error import TerminalError, read_terminal_error
 from ...protocol.types import (
@@ -325,9 +326,71 @@ def _read_child_file(store: ConversationStore, child_path: Path, name: str) -> b
 
 
 def _read_child_lifecycle(
-    store: ConversationStore, child_path: Path
+    store: ConversationStore, child_path: Path, *, recovery: Callable[[], bool] | None = None
 ) -> tuple[object, str | None]:
-    return read_child_lifecycle(store, child_path, read_state=read_agent_lifecycle_state)
+    return read_child_lifecycle(
+        store, child_path, read_state=read_agent_lifecycle_state, recovery=recovery
+    )
+
+
+def _transcript_entries(
+    rows: Iterable[tuple[bytes, bool, Callable[[], object], ConversationEntry | None]],
+    child_path: Path,
+) -> list[ConversationEntry]:
+    entries = []
+    for index, (line, final, decode, entry) in enumerate(rows):
+        try:
+            row = decode()
+        except ConversationIntegrityError as exc:
+            if final and not line.endswith(b"\n") and isinstance(
+                exc.__cause__, (json.JSONDecodeError, UnicodeError)
+            ):
+                break
+            raise ConversationIntegrityError(
+                f"invalid conversation row {index + 1}: {child_path}"
+            ) from exc
+        if index == 0:
+            if not isinstance(row, dict) or row.get("type") != "header":
+                raise ConversationIntegrityError(
+                    f"unsupported conversation schema: {child_path}"
+                )
+            continue
+        if not isinstance(row, dict):
+            raise ConversationIntegrityError(
+                f"conversation row {index + 1} is not an object: {child_path}"
+            )
+        entries.append(entry if entry is not None else ConversationEntry.from_dict(row))
+    return entries
+
+
+def _transcript_messages(entries: list[ConversationEntry]) -> Iterable[ConversationEntry]:
+    by_id = {entry.id: entry for entry in entries}
+    current = entries[-1] if entries else None
+    branch: list[ConversationEntry] = []
+    seen: set[str] = set()
+    while current is not None:
+        if current.id in seen:
+            raise ConversationIntegrityError(f"conversation parent cycle at {current.id}")
+        seen.add(current.id)
+        branch.append(current)
+        current = by_id.get(current.parent_id) if current.parent_id else None
+    return (entry for entry in reversed(branch) if entry.type == "message")
+
+
+def _validate_observed_transcript(child_path: Path, observation: TranscriptObservation) -> None:
+    if observation.store_validated:
+        return
+    # Discovery rejects some transcripts status can still display (e.g. a torn tail).
+    entries = _transcript_entries(
+        ((row.data, row.final, lambda row=row: observation.decode(row),
+          observation.entries.get(row.row_number)) for row in observation.rows()),
+        child_path,
+    )
+    validated = {id(observation.entries[number]) for number in observation.messages}
+    for entry in _transcript_messages(entries):
+        if id(entry) not in validated:
+            Message.from_dict(entry.data["message"])
+    observation.finish_digest()
 
 
 def _read_agent_transcript(
@@ -346,47 +409,13 @@ def _read_agent_transcript(
                 after = os.fstat(handle.fileno())
             after_key = (after.st_ino, after.st_size, after.st_mtime_ns)
         rows = raw.splitlines(keepends=True)
-        entries: list[ConversationEntry] = []
-        for index, line in enumerate(rows):
-            try:
-                row = load_session_json(line)
-            except ConversationIntegrityError as exc:
-                if (
-                    index == len(rows) - 1
-                    and not line.endswith(b"\n")
-                    and isinstance(exc.__cause__, (json.JSONDecodeError, UnicodeError))
-                ):
-                    break
-                raise ConversationIntegrityError(
-                    f"invalid conversation row {index + 1}: {child_path}"
-                ) from exc
-            if index == 0:
-                if not isinstance(row, dict) or row.get("type") != "header":
-                    raise ConversationIntegrityError(
-                        f"unsupported conversation schema: {child_path}"
-                    )
-                continue
-            if not isinstance(row, dict):
-                raise ConversationIntegrityError(
-                    f"conversation row {index + 1} is not an object: {child_path}"
-                )
-            entries.append(ConversationEntry.from_dict(row))
-        by_id = {entry.id: entry for entry in entries}
-        current = entries[-1] if entries else None
-        branch: list[ConversationEntry] = []
-        seen: set[str] = set()
-        while current is not None:
-            if current.id in seen:
-                raise ConversationIntegrityError(
-                    f"conversation parent cycle at {current.id}"
-                )
-            seen.add(current.id)
-            branch.append(current)
-            current = by_id.get(current.parent_id) if current.parent_id else None
+        entries = _transcript_entries(
+            ((line, index == len(rows) - 1, lambda line=line: load_session_json(line), None)
+             for index, line in enumerate(rows)),
+            child_path,
+        )
         messages = [
-            Message.from_dict(entry.data["message"])
-            for entry in reversed(branch)
-            if entry.type == "message"
+            Message.from_dict(entry.data["message"]) for entry in _transcript_messages(entries)
         ]
         output = _serialize_agent_transcript(messages)
         return after_key, output, after_key == key
