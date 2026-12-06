@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ...accounts.session import SessionAccountContext
+from ...core.child_runs import child_can_suspend
+from ...core.session_files import open_session_file, session_root
 from ...core.store import ConversationStore
 from ...core.store._history_index import HistoryIndexError
+from ...core.transcript_recovery.stream import TranscriptObservation
 from ...protocol.types import ToolCall
 
 if TYPE_CHECKING:
@@ -75,12 +79,15 @@ def _active_agent_calls(entries: list[ConversationEntry]) -> dict[str, ToolCall]
     return calls
 
 
-def _open_snapshot(path: Path) -> ConversationStore:
+def _open_snapshot(
+    path: Path, *, observation: TranscriptObservation | None = None
+) -> ConversationStore:
     return ConversationStore(
         path.parent,
         session_id=path.name,
         _read_only=True,
         _must_exist=True,
+        _transcript_observation=observation,
     )
 
 
@@ -145,10 +152,60 @@ def _started_child_handle(entry: ConversationEntry, *, parent: str) -> str | Non
     return handle
 
 
+@dataclass(frozen=True)
+class _StatusObservation:
+    transcript_error: str | None
+    recovery: bool | Exception
+
+    def can_suspend(self) -> bool:
+        if isinstance(self.recovery, Exception):
+            raise self.recovery
+        return self.recovery
+
+
+def _observe_status_child(
+    path: Path,
+) -> tuple[_Snapshot | Exception | None, _StatusObservation]:
+    from . import _sanitize_status_reason, _validate_observed_transcript
+
+    try:
+        with session_root(path) as directory_fd:
+            fd = open_session_file(directory_fd, "conversation.jsonl", os.O_RDONLY)
+            try:
+                observation = TranscriptObservation(fd, directory_fd)
+                try:
+                    store = _open_snapshot(path, observation=observation)
+                except (OSError, ValueError) as exc:
+                    try:
+                        _validate_observed_transcript(path, observation)
+                    except (OSError, ValueError):
+                        return None, _StatusObservation("could not read child transcript", False)
+                    except Exception as transcript_error:  # noqa: BLE001 - isolate the leaf
+                        return None, _StatusObservation(_sanitize_status_reason(transcript_error), False)
+                    return None, _StatusObservation(None, ValueError(str(exc)))
+                try:
+                    try:
+                        snapshot = _read_snapshot(store)
+                    except (HistoryIndexError, OSError, ValueError) as exc:
+                        snapshot = exc.with_traceback(None)
+                    return snapshot, _StatusObservation(None, child_can_suspend(store))
+                finally:
+                    store._transcript_observation = None
+                    store.close()
+            finally:
+                os.close(fd)
+    except (OSError, ValueError):
+        return None, _StatusObservation("could not read child transcript", False)
+
+
 class _SubtreeDiscovery:
-    def __init__(self, store: ConversationStore, requested_handle: str | None) -> None:
+    def __init__(
+        self, store: ConversationStore, requested_handle: str | None,
+        observations: dict[Path, _StatusObservation] | None,
+    ) -> None:
         self.store = store
         self.requested_handle = requested_handle
+        self.observations = observations
         self.caller = _caller_handle(store)
         self.root_id = self.caller.split(":", 1)[0]
         self.root_path = _root_path(store, self.caller)
@@ -204,6 +261,9 @@ class _SubtreeDiscovery:
         path = _path_for(self.root_path, self.root_id, handle)
         if path is None:
             return None
+        if self.observations is not None:
+            snapshot, self.observations[path] = _observe_status_child(path)
+            return snapshot
         try:
             store = _open_snapshot(path)
         except (OSError, ValueError):
@@ -300,9 +360,10 @@ class _SubtreeDiscovery:
 
 
 def _discover(
-    store: ConversationStore, requested_handle: str | None
+    store: ConversationStore, requested_handle: str | None, *,
+    observations: dict[Path, _StatusObservation] | None = None,
 ) -> dict[str, Path]:
-    return _SubtreeDiscovery(store, requested_handle).discover()
+    return _SubtreeDiscovery(store, requested_handle, observations).discover()
 
 
 def read_output_result(
@@ -345,7 +406,6 @@ def read_status_result(
         _is_finished_agent_status,
         _lost_agent_status,
         _project_agent_status,
-        _read_agent_transcript,
         _read_child_lifecycle,
         _sanitize_status_reason,
         _status_response,
@@ -362,7 +422,8 @@ def read_status_result(
         if requested_handle is None and isinstance(account_context, SessionAccountContext)
         else []
     )
-    receipts = _discover(store, requested_handle)
+    observations: dict[Path, _StatusObservation] = {}
+    receipts = _discover(store, requested_handle, observations=observations)
     fresh_store = _open_snapshot(store.session_dir.absolute())
     try:
         notifications = fresh_store.agent_notifications(pending_only=False)
@@ -371,8 +432,14 @@ def read_status_result(
     children = []
     for handle, child_path in receipts.items():
         try:
-            _read_agent_transcript(child_path, None)
-            lifecycle_read, owner_state = _read_child_lifecycle(store, child_path)
+            if child_path not in observations:
+                _, observations[child_path] = _observe_status_child(child_path)
+            observation = observations[child_path]
+            if observation.transcript_error is not None:
+                raise ValueError(observation.transcript_error)
+            lifecycle_read, owner_state = _read_child_lifecycle(
+                store, child_path, recovery=observation.can_suspend
+            )
             if isinstance(lifecycle_read, MissingAgentLifecycle):
                 item = _unreadable_agent_status(
                     handle, reason="missing lifecycle record"

@@ -2556,6 +2556,11 @@ failures, then returns to `idle`.
 {"jsonrpc":"2.0","method":"event","params":{"event":"error","session_id":"abc123","error":{"code":"backend_error","message":"provider failed"},"data":{}}}
 ```
 
+If a background child cannot settle because a session file is not regular
+or has another hard link, the runtime publishes one live `error` with code
+`session_storage_integrity` for the root session. This is a background error,
+not a turn completion or an indication that the runtime is idle.
+
 ## resource families
 
 ### Shared session interaction

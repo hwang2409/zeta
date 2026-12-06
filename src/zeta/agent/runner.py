@@ -18,6 +18,7 @@ from ..acp._child import _ExternalChild
 from ..core.abort import AbortSignal as ToolAbortSignal
 from ..core.agent_progress import publish_child_started
 from ..core.checkpoints import _now
+from ..core.session_files import SessionFileIntegrityError
 from ..core.store import MAX_AGENT_NOTIFICATION_TEXT, ConversationStore
 from ..core.store._async_writes import (
     _AllocateAgentIndexCommand,
@@ -1378,10 +1379,8 @@ async def _run_installed_child(
                 await child_policy.cleanup()
 
         async def close_background_child(cause: str) -> tuple[str, ...]:
-            return tuple(
-                await child_loop.close(
-                    background_task_cause=cause, cancel_background=False
-                )
+            return await child_loop.close(
+                background_task_cause=cause, cancel_background=False
             )
 
         async def finish_background() -> None:
@@ -1422,8 +1421,11 @@ async def _run_installed_child(
                     finish_gate_state=finish_gate_state,
                 )
             )
-            if await _complete_despite_cancellation(lifecycle):
-                raise asyncio.CancelledError
+            try:
+                if await _complete_despite_cancellation(lifecycle):
+                    raise asyncio.CancelledError
+            except SessionFileIntegrityError as error:
+                loop._background_owner.report_storage_failure(error)
 
         watcher = loop._create_task(finish_background())
         loop._background_child_watchers[tool_call.id] = watcher
