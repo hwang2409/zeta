@@ -19,16 +19,19 @@ commit is known, then `green` or `red` (with the failing check names) when
 main's required checks and `pytest (macos-latest)` finish on that commit.
 `run` releases the merge lock first, then verifies main until its deadline.
 `verify` adopts one receipt (or every pending one), holding a flock per
-receipt; it settles a `merging` receipt from the PR state first.
+receipt; it settles a `merging` receipt from the PR state first. Plain
+`verify` skips and names a receipt that another live process owns.
+`status` and `verify` drop green and red receipts older than 14 days.
 
-exit codes: 0 merged and main green (verify: every receipt green);
+exit codes: 0 merged and main green (verify: every adopted receipt green);
 1 refused (check failed, head moved, base moved, ownership lost, github 4xx);
 2 usage, duplicate run or verifier, or environment;
 3 requeue (deadline, macOS not ready, left the queue, github unreachable:
 no parseable reply or a 5xx); 4 update-branch hit a conflict that needs a
 merge by hand; 5 merged, main not verified yet (deadline, github error, or
-another verifier): re-run verify; 6 merged and main red; 128+N stopped by
-signal N (5 once merged). Exits 1, 3, and 128+N merge nothing unless the
+another verifier): re-run verify; 6 merged and main red (red wins: 6 even when
+a deadline, github error, or signal stops the wait for other receipts);
+128+N stopped by signal N (5 once merged). Exits 1, 3, and 128+N merge nothing unless the
 message says the merge call had started: then it may have landed, and the
 next run or verify settles its receipt from the PR state.
 A cancelled required run is rerun at most twice before the merge, but a
@@ -63,6 +66,8 @@ MAX_CANCELLED_RERUNS = 2
 HEAD_MOVE_POLLS = 5
 MERGE_RESERVE_SECONDS = 90  # time left needed to start the final checks and the merge call
 LOCK_RETRY_SECONDS = 0.05
+RECEIPT_KEEP_SECONDS = 14 * 86400
+TERMINAL = ("green", "red")
 
 
 class GateExit(Exception):
@@ -173,6 +178,16 @@ class State:
     def verifier_lock(self, sha: str) -> Path:
         return self.path(f"receipts/{sha}.lock")
 
+    def prune(self) -> None:
+        """Drop old green and red receipts with their verifier lock; a live verifier keeps its receipt."""
+        for key, receipt in self.receipts().items():
+            if receipt["state"] in TERMINAL and time.time() - receipt.get("updated_at", 0) > RECEIPT_KEEP_SECONDS:
+                fd = try_flock(self.verifier_lock(key))
+                if fd is not None:
+                    self.drop_receipt(key)
+                    self.verifier_lock(key).unlink()
+                    os.close(fd)
+
     def lock_owner(self) -> dict | None:
         """The holder's owner record, or None when the merge lock is free; owner.json outlives its holder.
         Call under state.lock: the lock is only taken there, so a held lock always has its record written."""
@@ -241,7 +256,8 @@ class Gate:
 
     def sleep(self, seconds: float) -> None:
         if self.remaining() <= seconds:
-            raise GateExit(REQUEUE, "deadline reached; re-run to keep the queue place")
+            queued = self.args.command == "run" and not self.merged
+            raise GateExit(REQUEUE, "deadline reached" + ("; re-run to keep the queue place" if queued else ""))
         time.sleep(seconds)
 
     # commands
@@ -587,8 +603,12 @@ def verifier_pid(gate: Gate, sha: str) -> str:
     return gate.state.verifier_lock(sha).read_text().strip() or "?"
 
 
-def owned(gate: Gate, sha: str) -> GateExit:
-    return GateExit(USAGE, f"duplicate: verification of {sha[:12]} owned by pid {verifier_pid(gate, sha)}")
+class Owned(GateExit):
+    """Another live process holds the verifier lock of sha."""
+
+    def __init__(self, gate: Gate, sha: str) -> None:
+        super().__init__(USAGE, f"duplicate: verification of {sha[:12]} owned by pid {verifier_pid(gate, sha)}")
+        self.sha = sha
 
 
 def reconcile(gate: Gate, number: int, pr: dict) -> tuple[str, int] | None:
@@ -604,7 +624,7 @@ def reconcile(gate: Gate, number: int, pr: dict) -> tuple[str, int] | None:
         return None
     fd = adopt(gate, sha)
     if fd is None:
-        raise owned(gate, sha)
+        raise Owned(gate, sha)
     if gate.state.receipt(sha) is None:
         source = gate.state.receipt(keys[0]) if keys else None
         source = source or {"pr": number, "head": pr["head"]["sha"], "lane": getattr(gate.args, "lane", None)}
@@ -615,33 +635,43 @@ def reconcile(gate: Gate, number: int, pr: dict) -> tuple[str, int] | None:
     return sha, fd
 
 
+def poll_once(gate: Gate, sha: str, receipt: dict, names: list[str]) -> str | None:
+    """Write and return green or red once main's checks on sha finish; None while any is pending."""
+    runs = gate.check_runs(sha)
+    states = {name: outcome(runs.get(name)) for name in names}
+    failing = [name for name, state in states.items() if state in ("failure", "cancelled")]
+    if not failing and set(states.values()) != {"success"}:
+        say(f"main {sha[:12]}: " + " ".join(f"{name}={state}" for name, state in states.items()))
+        return None
+    state = "red" if failing else "green"
+    gate.state.write_receipt(sha, {**receipt, "state": state, "failing": failing, "finished_at": time.time()})
+    say(f"main {sha[:12]} (#{receipt['pr']}) {state}" + (f": {', '.join(failing)}" if failing else ""))
+    return state
+
+
 def verify(gate: Gate, shas: list[str]) -> int:
-    """Poll main's checks on each merge commit (the caller holds their verifier locks) until green or red."""
+    """Poll main's checks on each merge commit (the caller holds their verifier locks) until green or red.
+    Red wins: once any receipt is red, a stop before the rest finish still exits MAIN_RED."""
     receipts = {sha: gate.state.receipt(sha) or {} for sha in shas}
-    red = [sha for sha, r in receipts.items() if r.get("state") == "red"]
-    pending = [sha for sha, r in receipts.items() if r.get("state") == "verifying"]
-    for sha, receipt in receipts.items():
-        if receipt.get("state") in ("green", "red"):
-            say(f"main {sha[:12]} (#{receipt['pr']}) already {receipt['state']} {', '.join(receipt.get('failing', []))}")
-    names: list[str] = []
-    while pending:
-        names = names or list(dict.fromkeys([*required_checks(gate), MACOS_CHECK]))
-        for sha in list(pending):
-            runs = gate.check_runs(sha)
-            states = {name: outcome(runs.get(name)) for name in names}
-            failing = [name for name, state in states.items() if state in ("failure", "cancelled")]
-            if not failing and set(states.values()) != {"success"}:
-                say(f"main {sha[:12]}: " + " ".join(f"{name}={state}" for name, state in states.items()))
-                continue
-            state = "red" if failing else "green"
-            gate.state.write_receipt(sha, {**receipts[sha], "state": state, "failing": failing, "finished_at": time.time()})
-            say(f"main {sha[:12]} (#{receipts[sha]['pr']}) {state}" + (f": {', '.join(failing)}" if failing else ""))
-            pending.remove(sha)
-            if failing:
-                red.append(sha)
-        if pending:
-            gate.sleep(gate.args.github_poll_seconds)
-    return MAIN_RED if red else 0
+    states = {sha: receipt.get("state") for sha, receipt in receipts.items()}
+    for sha, state in states.items():
+        if state in TERMINAL:
+            say(f"main {sha[:12]} (#{receipts[sha]['pr']}) already {state} {', '.join(receipts[sha].get('failing', []))}")
+    pending = [sha for sha, state in states.items() if state == "verifying"]
+    try:
+        names = list(dict.fromkeys([*required_checks(gate), MACOS_CHECK])) if pending else []
+        while pending:
+            for sha in list(pending):
+                states[sha] = poll_once(gate, sha, receipts[sha], names) or "verifying"
+                if states[sha] != "verifying":
+                    pending.remove(sha)
+            if pending:
+                gate.sleep(gate.args.github_poll_seconds)
+    except GateExit as error:
+        if "red" not in states.values():
+            raise
+        say(f"{error}; main red, {len(pending)} receipt(s) not verified yet: re-run verify")
+    return MAIN_RED if "red" in states.values() else 0
 
 
 def verify_held(gate: Gate, sha: str, fd: int) -> int:
@@ -651,41 +681,56 @@ def verify_held(gate: Gate, sha: str, fd: int) -> int:
         os.close(fd)
 
 
-def verify_command(gate: Gate) -> int:
-    held: dict[str, int] = {}
-    skipped = 0
-    try:
-        sha = gate.args.sha
-        if sha is None:
-            for key, receipt in gate.state.receipts().items():
-                if receipt["state"] != "merging" or gate.state.receipt(key) is None:
-                    continue  # gone: an earlier receipt of the same PR settled it
-                with gate.state.locked():
-                    pr_fd = try_flock(gate.state.pr_lock(receipt["pr"]))
-                if pr_fd is None:
-                    say(f"#{receipt['pr']} has a live gate run; it owns receipt {key}")
-                    skipped += 1
-                    continue
-                try:
-                    adopted = reconcile(gate, receipt["pr"], gate.read_pr(receipt["pr"]))
-                finally:
-                    os.close(pr_fd)
-                if adopted:
-                    held[adopted[0]] = adopted[1]
-        elif (gate.state.receipt(sha) or {}).get("state") in (None, "merging"):
-            raise GateExit(USAGE, f"no merge receipt for {sha}; `verify` without a sha settles merging receipts")
-        pending = [sha] if sha else [k for k, r in gate.state.receipts().items() if r["state"] == "verifying"]
-        for key in pending:
-            if key in held:
-                continue
-            fd = adopt(gate, key)
-            if fd is None:
-                if sha:
-                    raise owned(gate, key)
-                say(str(owned(gate, key)))
-                skipped += 1
-                continue
+def settle_merging(gate: Gate, held: dict[str, int], skipped: set[str]) -> None:
+    """Settle every merging receipt whose run is gone; hold the verifier lock of each merge it finds."""
+    for key, receipt in gate.state.receipts().items():
+        if receipt["state"] != "merging" or gate.state.receipt(key) is None:
+            continue  # gone: an earlier receipt of the same PR settled it
+        with gate.state.locked():
+            pr_fd = try_flock(gate.state.pr_lock(receipt["pr"]))
+        if pr_fd is None:
+            say(f"#{receipt['pr']} has a live gate run; it owns receipt {key}")
+            skipped.add(key)
+            continue
+        try:
+            sha, fd = reconcile(gate, receipt["pr"], gate.read_pr(receipt["pr"])) or (None, None)
+        except Owned as error:
+            say(str(error))
+            skipped.add(error.sha)
+            continue
+        finally:
+            os.close(pr_fd)
+        if sha:
+            held[sha] = fd
+
+
+def adopt_pending(gate: Gate, held: dict[str, int], skipped: set[str]) -> None:
+    for key, receipt in gate.state.receipts().items():
+        if receipt["state"] != "verifying" or key in held or key in skipped:
+            continue
+        fd = adopt(gate, key)
+        if fd is None:
+            say(str(Owned(gate, key)))
+            skipped.add(key)
+        else:
             held[key] = fd
+
+
+def verify_command(gate: Gate) -> int:
+    gate.state.prune()
+    sha = gate.args.sha
+    if sha:
+        if (gate.state.receipt(sha) or {}).get("state") in (None, "merging"):
+            raise GateExit(USAGE, f"no merge receipt for {sha}; `verify` without a sha settles merging receipts")
+        fd = adopt(gate, sha)
+        if fd is None:
+            raise Owned(gate, sha)
+        return verify_held(gate, sha, fd)
+    held: dict[str, int] = {}
+    skipped: set[str] = set()
+    try:
+        settle_merging(gate, held, skipped)
+        adopt_pending(gate, held, skipped)
         if not held and skipped:
             raise GateExit(USAGE, "duplicate: every pending receipt has a live owner")
         if not held:
@@ -725,8 +770,19 @@ def run(gate: Gate) -> int:
         os.close(pr_fd)
 
 
+def receipt_owner(gate: Gate, key: str, receipt: dict) -> str:
+    if receipt["state"] == "merging":
+        return "live run" if gate.state.live(receipt["pr"]) else "no run: verify settles it"
+    fd = try_flock(gate.state.verifier_lock(key))
+    if fd is None:
+        return f"verifier pid {verifier_pid(gate, key)}"
+    os.close(fd)
+    return "no verifier: run verify"
+
+
 def status(gate: Gate) -> int:
     with gate.state.locked():
+        gate.state.prune()
         owner = gate.state.lock_owner()
         if owner is None:
             print("held: free")
@@ -739,18 +795,9 @@ def status(gate: Gate) -> int:
             print(f"{index}. #{entry['pr']} ({entry.get('lane', '?')}) {liveness}, seen {now - entry['seen_at']:.0f}s ago")
         print("receipts:")
         for key, receipt in gate.state.receipts().items():
-            if receipt["state"] == "merging":
-                owner_text = "live run" if gate.state.live(receipt["pr"]) else "no run: verify settles it"
-            elif receipt["state"] == "verifying":
-                fd = try_flock(gate.state.verifier_lock(key))
-                if fd is None:
-                    owner_text = f"verifier pid {verifier_pid(gate, key)}"
-                else:
-                    os.close(fd)
-                    owner_text = "no verifier: run verify"
-            else:
-                continue
-            print(f"{key} {receipt['state']} #{receipt['pr']} ({receipt.get('lane') or '?'}) {owner_text}")
+            if receipt["state"] not in TERMINAL:
+                print(f"{key} {receipt['state']} #{receipt['pr']} ({receipt.get('lane') or '?'}) "
+                      f"{receipt_owner(gate, key, receipt)}")
     return 0
 
 
@@ -823,8 +870,8 @@ def main(argv: list[str]) -> int:
     except GateExit as error:
         if gate is not None and gate.merged:
             error = GateExit(PENDING, f"{error}; merged, main not verified yet: run verify")
-        elif args.command == "verify" and error.code in (REFUSED, REQUEUE):
-            error = GateExit(PENDING, f"{error}; main not verified yet: re-run verify")
+        elif args.command == "verify" and (error.code in (REFUSED, REQUEUE) or error.code > 128):
+            error = GateExit(PENDING if error.code < 128 else error.code, f"{error}; main not verified yet: re-run verify")
         elif gate is not None and gate.merge_started:
             error = GateExit(error.code, f"{error}; merge may have landed: the next run or verify settles its receipt")
         elif error.code > 128:
