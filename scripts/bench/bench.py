@@ -3,7 +3,7 @@
 
 Not a CI benchmark. It records operation scale and a load reading beside every
 timed sample. All copies live in one per-run sandbox (see sandbox.py) that is
-removed on exit unless --keep is used. Every copied session is pinned to the
+removed on exit. Every copied session is pinned to the
 local provider stub and a network guard refuses non-local hosts. Every zeta
 process and the in-process probes import the tree named by --tree.
 """
@@ -77,7 +77,6 @@ def parse_args() -> argparse.Namespace:
         "--tree", type=Path, default=HERE, help="zeta checkout whose src/ is measured"
     )
     parser.add_argument("--idle-seconds", type=int, default=60)
-    parser.add_argument("--keep", action="store_true")
     parser.add_argument(
         "--serve-traffic-only",
         action="store_true",
@@ -94,11 +93,11 @@ if os.environ.get("ZETA_BENCH_TREE") != str(TREE_SRC):
     os.execve(sys.executable, [sys.executable, *sys.argv], env)
 
 from sandbox import (
-    CP_CLONE,
     STUB_MODEL,
     STUB_PROVIDER,
     Sandbox,
     StubOllama,
+    copy_replay_home,
     load1,
     pin_stub_provider,
     summary,
@@ -142,41 +141,13 @@ def conversation_stats(session: Path) -> tuple[int, int]:
     return rows, path.stat().st_size
 
 
-def clone(source: Path, destination: Path) -> Path:
-    destination.mkdir(parents=True, exist_ok=True)
-    target = destination / source.name
-    subprocess.run([*CP_CLONE, str(source), str(target)], check=True)
-    return target
-
-
-def make_home(path: Path, sessions: list[Path]) -> Path:
-    """Build a sandbox home with the same identity, skills, and project memory."""
-    (path / "sessions").mkdir(parents=True)
-    advance(path, expected_epoch=0)
-    for name in ("AGENTS.md", "skills", "agents"):
-        if (SOURCE_HOME / name).exists():
-            clone(SOURCE_HOME / name, path)
-    # No mcp.json: MCP servers would be real external processes.
-    (path / "settings.toml").write_text(
-        'theme = "gruvbox-dark"\ntoken_budget = 400000\n\n[agents]\nexplicit_finish = true\n'
-    )
-    for source in sessions:
-        # Metadata comes from the copy, never the live source.
-        project = pin_stub_provider(clone(source, path / "sessions")).get("project_id")
-        if project and not (path / "projects" / project).exists():
-            clone(SOURCE_HOME / "projects" / project, path / "projects")
-    return path
-
-
-def truncate(source: Path, destination: Path, fraction: float) -> Path:
-    target = clone(source, destination)
+def truncate(target: Path, fraction: float) -> None:
     conversation = target / "conversation.jsonl"
     lines = conversation.read_bytes().splitlines(keepends=True)
     conversation.write_bytes(b"".join(lines[: max(1, int(len(lines) * fraction))]))
     # Derived indexes and reconciliation ledgers must not describe removed rows.
     for path in target.rglob("*.sqlite*"):
         path.unlink(missing_ok=True)
-    return target
 
 
 def store_probe(home: Path, sid: str, name: str, repeats: int = 10) -> dict[str, Any]:
@@ -769,13 +740,10 @@ def scaling_probe(box: Sandbox, home: Path, sid: str, name: str) -> dict[str, An
     curves = {}
     for fraction in (0.1, 0.5, 1.0):
         scaled_home = box.root / f"scaled-{name}-{fraction}"
-        (scaled_home / "sessions").mkdir(parents=True)
         try:
-            advance(scaled_home, expected_epoch=0)
-            # Cut the sandbox copy, never the live source.
-            scaled = truncate(
-                home / "sessions" / sid, scaled_home / "sessions", fraction
-            )
+            copy_replay_home(home, scaled_home, [sid])
+            scaled = scaled_home / "sessions" / sid
+            truncate(scaled, fraction)
             scaled_rows, scaled_bytes = conversation_stats(scaled)
             store = store_probe(scaled_home, sid, f"{name}-{fraction}")
         finally:
@@ -812,7 +780,18 @@ PROBES: dict[str, Callable[..., dict[str, Any]]] = {
 
 def sandbox_sessions(box: Sandbox, names: list[str]) -> tuple[Path, dict[str, Any]]:
     """Copy the named sessions (and create `fresh`) in the sandbox; return sid and cwd."""
-    home = make_home(box.root / "home", [DEFAULTS[n] for n in names if n != "fresh"])
+    home = box.root / "home"
+    retained = [DEFAULTS[n].name for n in names if n != "fresh"]
+    if retained:
+        copy_replay_home(SOURCE_HOME, home, retained)
+        for sid in retained:
+            pin_stub_provider(home / "sessions" / sid)
+    else:
+        (home / "sessions").mkdir(parents=True)
+        advance(home, expected_epoch=0)
+    (home / "settings.toml").write_text(
+        'theme = "gruvbox-dark"\ntoken_budget = 400000\n\n[agents]\nexplicit_finish = true\n'
+    )
     sessions: dict[str, tuple[str, Path]] = {}
     for name in names:
         if name == "fresh":
@@ -832,7 +811,7 @@ def main() -> None:
     names = ARGS.session or ["fresh", "phoebe", "orchestrator"]
     selected = set(ARGS.probe or PROBES)
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-    with Sandbox("sandbox-bench", keep=ARGS.keep) as box:
+    with Sandbox("sandbox-bench") as box:
         box.write_sitecustomize(SITECUSTOMIZE)
         child_zeta = subprocess.run(
             [sys.executable, "-c", "import zeta; print(zeta.__file__)"],
