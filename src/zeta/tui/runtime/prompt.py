@@ -252,6 +252,7 @@ class PromptRuntimeMixin:
                     if self._active_task is not None and not self._active_task.done():
                         self._active_task.cancel()
                         await asyncio.gather(self._active_task, return_exceptions=True)
+                    await self._cancel_observer_start()
                     if isinstance(session, FullScreenPromptSession):
                         self._release_ui_ownership()
                         self._detach_ui_notice_sinks()

@@ -110,7 +110,15 @@ class ObserverHost:
             raise
         self._server = server
         self._started = True
-        await asyncio.to_thread(publish, self.home, Descriptor(str(self.socket), self.session_id, os.getpid(), self.name, self.cwd, self.provider, self.model))
+        descriptor = Descriptor(str(self.socket), self.session_id, os.getpid(), self.name, self.cwd, self.provider, self.model)
+        published = asyncio.ensure_future(asyncio.to_thread(publish, self.home, descriptor))
+        try:
+            await asyncio.shield(published)
+        except asyncio.CancelledError:
+            # Let the write land before close() removes it, so no descriptor outlives close.
+            with contextlib.suppress(Exception):
+                await published
+            raise
 
     async def start_or_close(self) -> str | None:
         """Start, or close whatever started and return the reason; the endpoint is optional."""

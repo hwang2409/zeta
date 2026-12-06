@@ -54,8 +54,16 @@ class RuntimeCloseMixin:
             asyncio.gather(task, return_exceptions=True), timeout=10
         )
 
+    async def _cancel_observer_start(self) -> None:
+        # Settle first: a late start failure must not print after the terminal is restored.
+        task = getattr(self, "_observer_start", None)
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     async def _close_runtime(self) -> None:
         self._closing = True
+        await self._cancel_observer_start()
         if self._account_homes is not None:
             self._account_homes.begin_stop(close_request_admission=keep_request_admission)
         first_error: BaseException | None = None
@@ -130,10 +138,6 @@ class RuntimeCloseMixin:
                 await self._draft.shutdown_pending()
             except Exception:  # noqa: BLE001, S110 - notice already reported
                 pass
-            observer_start = getattr(self, "_observer_start", None)
-            if observer_start is not None:
-                observer_start.cancel()
-                await asyncio.gather(observer_start, return_exceptions=True)
             observer_host = getattr(self, "observer_host", None)
             if observer_host is not None:
                 await attempt_async(observer_host.close)
