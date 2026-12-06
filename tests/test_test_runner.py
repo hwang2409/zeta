@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
+from select import select
+
+import pytest
 
 ROOT = Path(__file__).parents[1]
 RUNNER = ROOT / "scripts" / "test-pr.sh"
@@ -89,62 +94,58 @@ def test_runner_refuses_wrong_import(tmp_path: Path) -> None:
     )
 
 
-def test_runner_ignores_deleted_tests_during_discovery(tmp_path: Path) -> None:
+@pytest.fixture
+def runner_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     repo = tmp_path / "repo"
     (repo / "scripts").mkdir(parents=True)
     (repo / "tests").mkdir()
     (repo / "src" / "zeta").mkdir(parents=True)
     shutil.copy2(RUNNER, repo / "scripts" / "test-pr.sh")
-    (repo / "src" / "zeta" / "__init__.py").write_text("")
-    deleted = repo / "tests" / "test_deleted.py"
-    deleted.write_text("def test_deleted(): pass\n")
-    env = {
-        **os.environ,
-        "GIT_AUTHOR_NAME": "test",
-        "GIT_AUTHOR_EMAIL": "test@example.com",
-        "GIT_COMMITTER_NAME": "test",
-        "GIT_COMMITTER_EMAIL": "test@example.com",
-    }
-    subprocess.run(["git", "init", "-q"], cwd=repo, env=env, check=True)
-    subprocess.run(["git", "add", "."], cwd=repo, env=env, check=True)
-    subprocess.run(["git", "commit", "-qm", "base"], cwd=repo, env=env, check=True)
-    base = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=repo,
-        text=True,
-        capture_output=True,
-        check=True,
-    ).stdout.strip()
+    (repo / "src" / "zeta" / "__init__.py").touch()
+    (repo / "tests" / "test_deleted.py").touch()
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{role}_NAME", "test")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "test@example.com")
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "base"], cwd=repo, check=True)
     subprocess.run(
-        ["git", "update-ref", "refs/remotes/origin/main", base], cwd=repo, check=True
+        ["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=repo, check=True
     )
-    deleted.unlink()
-    subprocess.run(
-        ["git", "commit", "-qam", "delete test"], cwd=repo, env=env, check=True
-    )
-    fake_uv = tmp_path / "uv"
-    log = tmp_path / "uv.log"
-    fake_uv.write_text(
+    return repo
+
+
+def fake_uv(tmp_path: Path, pytest_body: str) -> dict[str, str]:
+    uv = tmp_path / "uv"
+    uv.write_text(
         "#!/bin/sh\n"
-        f"printf '%s\\n' \"$*\" >> {log}\n"
         'if [ "$2" = python ]; then printf \'%s\\n\' "$PWD/src/zeta/__init__.py"; exit 0; fi\n'
-        "printf '1 passed\\n'\n"
+        + pytest_body
     )
-    fake_uv.chmod(0o755)
+    uv.chmod(0o755)
+    return {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+
+
+def test_runner_ignores_deleted_tests_during_discovery(
+    tmp_path: Path, runner_repo: Path
+) -> None:
+    (runner_repo / "tests" / "test_deleted.py").unlink()
+    subprocess.run(["git", "commit", "-qam", "delete test"], cwd=runner_repo, check=True)
+    env = fake_uv(tmp_path, "echo 'unexpected pytest call'; exit 1\n")
     result = subprocess.run(
         [
-            str(repo / "scripts" / "test-pr.sh"),
+            str(runner_repo / "scripts" / "test-pr.sh"),
             "--record",
             str(tmp_path / "record.txt"),
         ],
-        cwd=repo,
-        env={**env, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
+        cwd=runner_repo,
+        env=env,
         text=True,
         capture_output=True,
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "tests/test_deleted.py" not in log.read_text()
+    assert "no changed tests; no tests run" in result.stdout
 
 
 def test_runner_records_explicit_test(tmp_path: Path) -> None:
@@ -167,3 +168,99 @@ def test_runner_records_explicit_test(tmp_path: Path) -> None:
     assert "uv run pytest -q" in contents
     assert "exit code: 0" in contents
     assert "1 passed" in contents
+
+
+@pytest.mark.parametrize("target_count", [1, 2])
+def test_runner_invokes_discovered_tests(
+    tmp_path: Path, runner_repo: Path, target_count: int
+) -> None:
+    targets = [f"tests/test_{idx}.py" for idx in range(target_count)]
+    for target in reversed(targets):
+        (runner_repo / target).touch()
+    record = tmp_path / "record.txt"
+    log = tmp_path / "pytest.log"
+    env = fake_uv(
+        tmp_path, f"printf '%s\\n' \"$*\" >> {shlex.quote(str(log))}\nprintf '1 passed\\n'\n"
+    )
+    result = subprocess.run(
+        ["sh", "scripts/test-pr.sh", "--record", str(record)],
+        cwd=runner_repo,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    calls = log.read_text().splitlines()
+    contents = record.read_text()
+    if target_count == 1:
+        assert calls == [f"run pytest -q {targets[0]}"], "one changed file must run once"
+        assert f"run: file {targets[0]} (all changed tests)\n" in contents
+    else:
+        assert calls == [
+            *(f"run pytest -q {target}" for target in targets),
+            f"run pytest -q {' '.join(targets)}",
+        ]
+        labels = [line for line in contents.splitlines() if line.startswith("run: ")]
+        assert labels == [*(f"run: file {target}" for target in targets), "run: all changed tests"]
+    assert contents.count("counts: 1 passed \nexit code: 0\n") == len(calls)
+
+
+@pytest.mark.parametrize(("stop", "status"), [("exit 7", 7), ("kill -TERM $$", 143)])
+def test_runner_streams_and_records_failed_output(
+    tmp_path: Path, runner_repo: Path, stop: str, status: int
+) -> None:
+    target = "tests/test_probe.py"
+    (runner_repo / target).touch()
+    record = tmp_path / "record.txt"
+    gate = tmp_path / "release"
+    os.mkfifo(gate)
+    early = b"started on stdout\nstarted on stderr\n"
+    env = fake_uv(
+        tmp_path,
+        "printf 'started on stdout\\n'\nprintf 'started on stderr\\n' >&2\n"
+        f"read -r release < {shlex.quote(str(gate))}\n"
+        "dd if=/dev/zero bs=65536 count=16 2>/dev/null | tr '\\000' x\n"
+        "printf '\\n1 failed\\n\\n\\n'\n"
+        f"{stop}\n",
+    )
+    with (
+        os.fdopen(os.open(gate, os.O_RDWR), "wb", buffering=0) as release,
+        subprocess.Popen(
+            ["sh", "scripts/test-pr.sh", "--record", str(record)],
+            cwd=runner_repo,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        ) as proc,
+    ):
+        prefix = b""
+        try:
+            assert proc.stdout is not None
+            while early not in prefix:
+                ready, _, _ = select([proc.stdout], [], [], 10)
+                assert ready, "pytest output must be visible before pytest exits"
+                chunk = os.read(proc.stdout.fileno(), 4096)
+                assert chunk, "runner exited before forwarding pytest output"
+                prefix += chunk
+            release.write(b"continue\n")
+            stdout, stderr = proc.communicate(timeout=30)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+    assert proc.returncode == status
+    assert b"test-pr: failed:" in stderr
+    pytest_output = early + b"x" * 1048576 + b"\n1 failed\n\n\n"
+    command = f"\ncommand: isolated uv run pytest -q {target}\n".encode()
+    streamed = (prefix + stdout).removeprefix(command)
+    if status == 7:
+        assert streamed == pytest_output
+    else:
+        # The shell may append a signal diagnostic to the merged stream.
+        assert streamed.startswith(pytest_output)
+    footer = (
+        f"\nrun: file {target} (all changed tests)\ncounts: 1 failed \nexit code: {status}\n"
+    ).encode()
+    assert record.read_bytes().partition(command)[2] == streamed + footer
