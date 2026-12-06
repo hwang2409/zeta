@@ -265,22 +265,7 @@ class TranscriptIndex:
                 empty_snapshot = _CursorSnapshot(expected=None, read_from=None)
                 for source in sources:
                     try:
-                        for _ in range(_MAX_APPEND_PREPARE_ATTEMPTS):
-                            prepared = self._prepare_append(
-                                source, empty_snapshot, force_full=True
-                            )
-                            if not self._source_is_bound(source):
-                                break
-                            if self._source_matches_prepared(prepared):
-                                self._replace_units(
-                                    connection, source.session_id, prepared.units
-                                )
-                                self._upsert_cursor(connection, prepared)
-                                break
-                        else:
-                            raise TranscriptIndexError(
-                                "transcript changed during index refresh; retry required"
-                            )
+                        self._rebuild_source(connection, source, empty_snapshot)
                     except TranscriptLoadError as corrupt:
                         skipped.append(_skip_message(source.session_id, corrupt))
             # The new generation re-read these sources; their older marks are moot.
@@ -296,6 +281,30 @@ class TranscriptIndex:
             raise TranscriptIndexError(
                 f"could not rebuild transcript index: {exc}"
             ) from exc
+
+    def _rebuild_source(
+        self,
+        connection: sqlite3.Connection,
+        source: TranscriptSource,
+        empty_snapshot: _CursorSnapshot,
+    ) -> None:
+        for _ in range(_MAX_APPEND_PREPARE_ATTEMPTS):
+            try:
+                prepared = self._prepare_append(source, empty_snapshot, force_full=True)
+            except FileNotFoundError:
+                # A stale link to a deleted session has nothing to index.
+                if self._source_is_bound(source):
+                    raise
+                return
+            if not self._source_is_bound(source):
+                return
+            if self._source_matches_prepared(prepared):
+                self._replace_units(connection, source.session_id, prepared.units)
+                self._upsert_cursor(connection, prepared)
+                return
+        raise TranscriptIndexError(
+            "transcript changed during index refresh; retry required"
+        )
 
     def delete_session(self, session_id: str) -> None:
         with self._write_guard():
@@ -1137,7 +1146,6 @@ def delete_indexed_session(
             session_id
         )
     except (OSError, sqlite3.Error, TranscriptIndexError, ValueError) as exc:
-        logger.warning("could not remove transcript index session: %s", exc)
         return (
             f"transcript search for project {project_id} still lists session "
             f"{session_id} ({exc}); run zeta project index {project_id} rebuild"

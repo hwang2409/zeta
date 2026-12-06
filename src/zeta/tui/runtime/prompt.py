@@ -139,6 +139,11 @@ class PromptRuntimeMixin:
             )
             self._restart_idle_buffers.add(id(buffer))
 
+    async def _start_observer(self) -> None:
+        if error := await self.observer_host.start_or_close():
+            self.observer_host = None  # optional endpoint: never stops the TUI or a fork
+            self._handle_background_notice(f"remote observer unavailable: {error}")
+
     async def run(
         self,
         session: PromptSession[str] | None = None,
@@ -169,10 +174,12 @@ class PromptRuntimeMixin:
                 )
             if not resume_ui:
                 self._begin_startup_replay()
-            observer_host = getattr(self, "observer_host", None)
-            if observer_host is not None and (error := await observer_host.start_or_close()):
-                self.observer_host = None  # optional endpoint: never stops the TUI or a fork
-                self._handle_background_notice(f"remote observer unavailable: {error}")
+            if (
+                getattr(self, "observer_host", None) is not None
+                and getattr(self, "_observer_start", None) is None
+            ):
+                # Optional endpoint: it starts beside first paint; close() cancels it.
+                self._observer_start = asyncio.create_task(self._start_observer())
             self.loop.set_mcp_notice_sink(self._handle_background_notice)
             session = session or self._session or self._make_session()
             self._active_session = session
@@ -245,6 +252,7 @@ class PromptRuntimeMixin:
                     if self._active_task is not None and not self._active_task.done():
                         self._active_task.cancel()
                         await asyncio.gather(self._active_task, return_exceptions=True)
+                    await self._cancel_observer_start()
                     if isinstance(session, FullScreenPromptSession):
                         self._release_ui_ownership()
                         self._detach_ui_notice_sinks()
