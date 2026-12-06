@@ -99,7 +99,7 @@ def test_source_only_session_guards_the_collection_home(tmp_path: Path, mode: st
     options = []
     if mode == "ci-shard":
         # Both probes are untimed; the node ID tie-break puts test_probe first.
-        options = ["--ci-shard", "1"]
+        options = ["--ci-shard", "1/2"]
     elif mode == "xdist":
         options = ["-n", "2", "--dist", "worksteal"]
     ambient = tmp_path / "ambient"
