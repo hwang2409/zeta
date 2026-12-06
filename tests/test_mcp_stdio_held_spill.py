@@ -140,6 +140,17 @@ async def test_terminal_condition_behind_held_spill_job(
     real_store_close = store.close
     monkeypatch.setattr(store, "close", lambda: (store_closes.append(1), real_store_close())[1])
     deadline = asyncio.timeout(None)
+    # test-contract: seam retirement settles callers here; record which stayed pending.
+    settled = asyncio.Event()
+    settled_done: list[list[bool]] = []
+    real_settle_calls = client._settle_calls
+
+    def observed_settle_calls(retired, keep=()):
+        real_settle_calls(retired, keep=keep)
+        settled_done.append([call.future.done() for call in retired.pending.values()])
+        settled.set()
+
+    monkeypatch.setattr(client, "_settle_calls", observed_settle_calls)
 
     async def first_call():
         if caller == "deadline":
@@ -167,14 +178,15 @@ async def test_terminal_condition_behind_held_spill_job(
         # The frame in progress keeps the caller it is charged to; it may still complete.
         eligible = job in {"append", "parse"} and terminal != "malformed"
         if eligible:
-            done, _ = await asyncio.wait([calling], timeout=0.5)
-            assert not done, "the frame in progress lost its caller before its job finished"
+            # The retirement has settled every caller it will settle before the job ends.
+            await await_or_fail(settled.wait(), what="retirement settles its callers")
+            assert settled_done[0] == [False], (
+                "the frame in progress lost its caller before its job finished"
+            )
             if caller == "deadline":
                 deadline.reschedule(loop.time())
-        done, _ = await asyncio.wait([calling], timeout=5)
-        if eligible and caller == "no_deadline":
-            assert not done
-        else:
+        if not (eligible and caller == "no_deadline"):
+            done, _ = await asyncio.wait([calling], timeout=5)
             assert calling in done, "pending caller did not settle while the spill job was held"
             if eligible:
                 with pytest.raises(TimeoutError):
@@ -198,6 +210,8 @@ async def test_terminal_condition_behind_held_spill_job(
             done, _ = await asyncio.wait([reaping], timeout=5)
             assert reaping in done, "the exited child was not reaped while the job was held"
 
+        if eligible and caller == "no_deadline":
+            assert not calling.done(), "the eligible caller settled before its job finished"
         gate.release.set()
         if eligible and caller == "no_deadline":
             result = await await_or_fail(calling, what="eligible caller after release")
