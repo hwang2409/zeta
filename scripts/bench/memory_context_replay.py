@@ -24,6 +24,7 @@ import sys
 import time
 import traceback
 from contextlib import ExitStack
+from itertools import pairwise
 from pathlib import Path
 
 FILES = ('meta.json', 'conversation.jsonl')
@@ -193,6 +194,24 @@ def marker_oracle(store):
             'floor_counts': lengths, 'floor_bytes': len(encode(floor))}
 
 
+def range_gaps(ranges):
+    return [[left[1], right[0]] for left, right in pairwise(ranges) if right[0] > left[1] + 1]
+
+
+def row_kinds(store, first, count):
+    """Payload-free kinds of the transcript rows after the memory cursor."""
+    kinds = []
+    with store.path.open('rb') as transcript:
+        for line in transcript:
+            row = json.loads(line)
+            seq = row.get('seq')
+            if type(seq) is int and first <= seq < first + count:
+                message = (row.get('data') or {}).get('message') or {}
+                kinds.append([seq, row.get('type'), row.get('lane'), message.get('role'),
+                              sorted(message)[:8], row.get('parent_id') is None])
+    return kinds
+
+
 def failure_shape(failure):
     # Production failure messages can quote transcript rows; keep only their shape.
     return failure and [failure.seq_start, failure.seq_end, failure.terminal, len(failure.message),
@@ -338,7 +357,9 @@ async def replay(home, session_id, budget):
                                       f'end {end}, memory calls {len(ranges)}, distinct ranges '
                                       f'{len({tuple(r) for r in ranges})}, first {ranges[:12]}, '
                                       f'last {ranges[-12:]}, invoke errors {invoke_errors[:6]}, '
-                                      f'last failure {failure_shape(reconciler.state.last_failure)}, range errors {range_errors[:4]}') from None
+                                      f'last failure {failure_shape(reconciler.state.last_failure)}, range errors {range_errors[:4]}, '
+                                      f'prompt gaps {range_gaps(ranges)[:5]}, rows after cursor '
+                                      f'{row_kinds(store, reconciler.state.seq + 1, 12)}') from None
                 elapsed.append((time.perf_counter_ns() - start) / 1e6)
                 state = reconciler.state
                 require(state.seq == end and not state.last_failure and not reconciler.terminal_receipts(),
