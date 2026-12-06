@@ -140,7 +140,7 @@ async def test_terminal_condition_behind_held_spill_job(
     real_store_close = store.close
     monkeypatch.setattr(store, "close", lambda: (store_closes.append(1), real_store_close())[1])
     deadline = asyncio.timeout(None)
-    # test-contract: seam retirement settles callers here; record which stayed pending.
+    # Record which callers the retirement left pending when it settled the rest.
     settled = asyncio.Event()
     settled_done: list[list[bool]] = []
     real_settle_calls = client._settle_calls
@@ -150,6 +150,7 @@ async def test_terminal_condition_behind_held_spill_job(
         settled_done.append([call.future.done() for call in retired.pending.values()])
         settled.set()
 
+    # test-contract: seam the retirement settle step has no public completion event
     monkeypatch.setattr(client, "_settle_calls", observed_settle_calls)
 
     async def first_call():
