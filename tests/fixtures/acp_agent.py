@@ -73,7 +73,7 @@ def overflow_after_release():
 
 
 
-# Mirrors zeta's UNCONFIRMED Neon option table; kept as literals so a table change fails here.
+# Mirrors zeta's Neon option table (agy 1.5.23 shape, confirmed 2026-12-06); kept as literals so a table change fails here.
 MODEL_ID, THINKING_ID = "model", "thought_level"
 NEON, OTHER = "gemini-4-neon", "gemini-3-flash"
 LEVELS = {NEON: ["low", "medium", "high", "xhigh"], OTHER: ["low", "high"]}

@@ -53,9 +53,8 @@ from .config import ACPAgentConfig
 
 OUTPUT_BYTES = 10_000
 
-# UNCONFIRMED: derived from the Antigravity ACP docs ("models and thinking level": two session
-# options, Model and Thinking level) and the /effort docs (levels low, medium, high, xhigh).
-# The docs give labels only; a no-prompt discovery session must confirm every id and value here.
+# agy 1.5.23's ACP config-option shape, confirmed by a no-prompt discovery on 2026-12-06.
+# thought_level is model-dependent, so it is read only after the model is set.
 _MODEL_OPTION = "model"
 _THINKING_OPTION = "thought_level"
 NEON_CHOICES = {
