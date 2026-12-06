@@ -448,7 +448,7 @@ def project_child_run_row(
     *,
     session_id: str,
     parent_run_id: str | None,
-    accepts_follow_ups: bool = False,
+    accepts_follow_ups: bool,
 ) -> dict[str, StructuredContentValue]:
     """Project the one public child row. `accepts_follow_ups` is the run's
     marker capability; the row reports it only while the run is live."""

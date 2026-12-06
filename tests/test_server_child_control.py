@@ -703,6 +703,8 @@ async def test_accepts_follow_ups_has_one_owner_on_every_surface(tmp_path, row):
             await observer.close()
         catalog = (await client.request(8, "agent_run_catalog", {"root_session_id": scope["session_id"]}))["result"]["data"]["items"]
         [live["agent_run_catalog"]] = [item for item in catalog if item["run_id"] == run_id]
+        store = server.controllers.attached().runtime.loop.store
+        [marker] = [m for m in store.agent_children().values() if m.get("child_instance_id") == run_id]
         if not capability:
             refused = await client.request(9, "child_run_send", {**scope, "run_id": run_id, "text": "more"})
             assert refused["error"]["code"] == -32005, refused
@@ -723,6 +725,12 @@ async def test_accepts_follow_ups_has_one_owner_on_every_surface(tmp_path, row):
         [ended["agent_run_catalog"]] = [item for item in catalog if item["run_id"] == run_id]
         history = (await client.request(13, "session_history_and_subscribe", scope))["result"]["messages"]
         [ended["session_history child_ended"]] = [m["child"] for m in history if m.get("run_id") == run_id and m.get("event") == "child_ended"]
+        # a terminal child whose marker survives (parent crash before finish_agent_child) still refuses follow-ups
+        store.register_agent_child(
+            ToolCall.from_dict(marker["tool_call"]), child_session_path=marker["child_session_path"],
+            description=marker["description"], background=True, child_instance_id=run_id, accepts_follow_ups=capability,
+        )
+        [ended["child_run_list with marker"]] = (await client.request(14, "child_run_list", scope))["result"]["runs"]
     assert {cell: child["accepts_follow_ups"] for cell, child in live.items()} == dict.fromkeys(live, capability)
     assert {cell: child["status"] for cell, child in ended.items()} == dict.fromkeys(ended, "canceled")
     assert {cell: child["accepts_follow_ups"] for cell, child in ended.items()} == dict.fromkeys(ended, False)
