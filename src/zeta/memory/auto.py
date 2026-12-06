@@ -201,6 +201,7 @@ class AutoMemoryReconciler:
         self._closing = False
         self._paused_for_login = False
         self._busy = False
+        self._in_flight: tuple[int, int] | None = None
         self._activity_generation = 0
         self._seen_activity_generation = 0
         self._idle_deadline: float | None = None
@@ -451,7 +452,9 @@ class AutoMemoryReconciler:
     def _add_pending(self, start: int, end: int, *reasons: str) -> None:
         if self.state.broken is not None or self.state.scanner_failure is not None:
             return
-        for uncovered_start, uncovered_end in self.state.uncovered_ranges(start, end):
+        for uncovered_start, uncovered_end in self.state.uncovered_ranges(
+            start, end, in_flight=self._in_flight
+        ):
             merged = _PendingRange(uncovered_start, uncovered_end, set(reasons))
             remaining: list[_PendingRange] = []
             for item in self._pending:
@@ -574,7 +577,12 @@ class AutoMemoryReconciler:
                     return
                 self._busy = True
                 try:
-                    await self._reconcile_range(item)
+                    # before_eviction can fire mid-request; the item covers its range.
+                    self._in_flight = (item.start, item.end)
+                    try:
+                        await self._reconcile_range(item)
+                    finally:
+                        self._in_flight = None
                     self._conflict_retries = 0
                 except ProviderLoginRequiredError:
                     await asyncio.to_thread(
