@@ -375,6 +375,10 @@ def main():
 
             imported = Path(zeta.__file__).resolve(strict=True)
             require(imported.is_relative_to(tree / 'src' / 'zeta'), 'wrong production import')
+            from zeta.context_eviction.token_estimates import estimated_text_tokens
+
+            meta = json.loads((session_dir / FILES[0]).read_bytes())
+            shape['system_prompt_tokens'] = estimated_text_tokens(meta.get('system_prompt') or '')
             phase = 'production journey'
             semantic, timings = asyncio.run(replay(home, args.session, args.budget))
             require(not guard.attempts, 'production attempted forbidden access')
