@@ -31,7 +31,11 @@ from zeta.media.image_policy import (
     OLLAMA_IMAGE_POLICY,
     WireLimitUnit,
 )
-from zeta.media.images import IMAGE_DEGRADATION_WARNING, detect_image_media_type
+from zeta.media.images import (
+    IMAGE_DEGRADATION_WARNING,
+    detect_image_media_type,
+    image_validation_status,
+)
 from zeta.protocol.types import (
     ImageContent,
     Message,
@@ -225,6 +229,18 @@ def _oversized_webp() -> bytes:
 def _oversized_lookalike() -> bytes:
     prefix = b"RIFFxxxxWEBPthis is UTF-8 text\n"
     return prefix + b"x" * (LEGACY_IMAGE_SIZE + 1 - len(prefix))
+
+
+def test_jpeg_entropy_scan_handles_stuffing_restarts_and_fill() -> None:
+    # SOI, minimal SOS segment, stuffed data, restart marker, then EOI with fill.
+    scan = b"\xff\xd8\xff\xda\x00\x02" + b"x" * 1024 + b"\xff\x00y\xff\xd3z"
+    data = scan + b"\xff\xff\xd9"
+    assert image_validation_status("image/jpeg", data) == "valid"
+    for end in (len(scan), len(scan) + 1, len(scan) + 2):
+        assert image_validation_status("image/jpeg", data[:end]) == "invalid"
+        assert image_validation_status(
+            "image/jpeg", data[:end], total_size=len(data)
+        ) == "incomplete"
 
 
 def _oversized_invalid_webp() -> bytes:

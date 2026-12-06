@@ -85,12 +85,16 @@ async def test_relay_batch_turn_cause_survives_serve_restart(tmp_path: Path) -> 
             await request(reader, writer, 1, "hello", hello)
             frames = await request(reader, writer, 2, "resume", {"session_id": sid})
             assert "result" in frames[-1], frames[-1]
+            runtime = server.controllers.attached().runtime
+            poll_done = runtime.loop._project_inbox_poll_done
+            assert poll_done is not None
+            await await_or_fail(poll_done.wait(), what="initial project inbox poll")
             frames += await frames_until_event(reader, "turn_end")
             [start] = [
                 frame["params"] for frame in frames
                 if frame.get("params", {}).get("event") == "turn_start"
             ]
-            store = server.controllers.attached().runtime.opened.store
+            store = runtime.opened.store
             [notice] = [
                 entry for entry in store.agent_notifications(pending_only=False)
                 if entry.data["kind"] == "project_inbox"

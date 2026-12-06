@@ -1,9 +1,14 @@
 name: Run pytest suite
-description: Install the pinned test environment and run the full suite
+description: Install the pinned test environment and run pytest
 
 inputs:
   python-version:
     description: Python version used by uv
+    required: false
+    default: ""
+
+  shard:
+    description: CI shard index (1–4); unset runs the full suite
     required: false
     default: ""
 
@@ -37,14 +42,18 @@ runs:
       shell: bash
       env:
         ZETA_OWNER_COUNTS: ${{ runner.temp }}/owner-counts.txt
-      run: uv run ${{ inputs.python-version != '' && format('--python "{0}" ', inputs.python-version) || '' }}--frozen --extra otel --extra code pytest -q -n 4 --dist worksteal --durations=25
+        CI_SHARD: ${{ inputs.shard }}
+      run: |
+        shard_args=()
+        if [[ -n "$CI_SHARD" ]]; then shard_args=(--ci-shard "$CI_SHARD"); fi
+        uv run ${{ inputs.python-version != '' && format('--python "{0}" ', inputs.python-version) || '' }}--frozen --extra otel --extra code pytest -q -n 4 --dist worksteal --durations=25 "${shard_args[@]}"
 
     # Observed unclosed-owner counts; feed to scripts/refresh_owner_leak_baseline.py.
     - name: Archive owner counts
       if: always()
       uses: actions/upload-artifact@v4
       with:
-        name: owner-counts-${{ runner.os }}-py${{ inputs.python-version || 'default' }}-${{ github.run_attempt }}
+        name: owner-counts-${{ runner.os }}-py${{ inputs.python-version || 'default' }}${{ inputs.shard != '' && format('-shard{0}', inputs.shard) || '' }}-${{ github.run_attempt }}
         path: ${{ runner.temp }}/owner-counts.txt
         if-no-files-found: ignore
         retention-days: 7

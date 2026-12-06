@@ -47,6 +47,7 @@ from tests.support.processes import wait_for_path_command
 from tests.support.serve_close import close_serve
 from tests.support.serve_contract import ServeClient
 from tests.support.server_client import (
+    EventOwner,
     assert_event_order,
     event_owner,
     frames_for_call,
@@ -2420,6 +2421,26 @@ async def test_foreground_and_delegated_same_raw_id_distinct_request_ids_and_mat
         await close_serve(server, writer)
 
 
+def _observe_controller_write(
+    server: ZetaServer, monkeypatch: pytest.MonkeyPatch, owner: EventOwner
+) -> asyncio.Event:
+    controller = server.connections.legacy_controller_holder
+    assert controller is not None
+    connection = controller.connection
+    original_write = connection._write_physical
+    observed = asyncio.Event()
+
+    async def observe_write(payload: bytes) -> bool:
+        written = await original_write(payload)
+        if written and event_owner(json.loads(payload)) == owner:
+            observed.set()
+        return written
+
+    # test-contract: seam only a successful physical write proves wire order
+    monkeypatch.setattr(connection, "_write_physical", observe_write)
+    return observed
+
+
 @pytest.mark.asyncio
 async def test_child_cancel_while_approval_pending_emits_one_matching_approval_end(
     tmp_path: Path,
@@ -2440,45 +2461,20 @@ async def test_child_cancel_while_approval_pending_emits_one_matching_approval_e
         socket_path=_socket_path(tmp_path),
         backend_factory=lambda provider, model, home: (backend, model or "offline"),
     )
-    parent_tool_end_release = asyncio.Event()
-    parent_tool_end_sent = asyncio.Event()
-    approval_end_release = asyncio.Event()
-    notify = server.controllers.attached().control._notify
-
-    async def wait_for_gate(gate: asyncio.Event, name: str) -> None:
-        try:
-            await asyncio.wait_for(gate.wait(), 10)
-        except TimeoutError:
-            pytest.fail(f"{name} was not released within 10 s")
-
-    async def force_parent_tool_end_before_approval_end(
-        event: str, session_id: str | None = None, **fields: object
-    ) -> bool:
-        tool_call = fields.get("tool_call")
-        is_parent_tool_end = (
-            event == "tool_end"
-            and isinstance(tool_call, dict)
-            and tool_call.get("id") == "agent-one"
-        )
-        if is_parent_tool_end:
-            await wait_for_gate(parent_tool_end_release, "parent tool_end release gate")
-        elif event == "approval_end":
-            await wait_for_gate(approval_end_release, "approval_end release gate")
-        published = await notify(event, session_id, **fields)
-        if is_parent_tool_end:
-            parent_tool_end_sent.set()
-        return published
-
-    # test-contract: seam no public hook controls notification publication order
-    monkeypatch.setattr(
-        server.controllers.attached().control, "_notify", force_parent_tool_end_before_approval_end
-    )
     reader, writer = await _ready(server)
     background_wait: asyncio.Task[None] | None = None
     try:
+        parent_tool_owner = (
+            "tool_end", server.controllers.attached().runtime.session_id, agent.id
+        )
+        parent_tool_end_written = _observe_controller_write(
+            server, monkeypatch, parent_tool_owner
+        )
         await _request(reader, writer, 3, "send", {"text": "delegate"})
-        approval = await _event(reader, "approval_request")
+        frames = await _frames_until_event(reader, "approval_request")
+        approval = _named_events(frames, "approval_request")[0]
         assert approval["delegated"] is True
+        await asyncio.wait_for(parent_tool_end_written.wait(), 10)
         assert server.controllers.attached().runtime.loop is not None
         assert server.controllers.attached().runtime.loop._background_owner.cancel(
             approval["agent_instance_id"]
@@ -2487,14 +2483,12 @@ async def test_child_cancel_while_approval_pending_emits_one_matching_approval_e
         background_wait = asyncio.create_task(
             asyncio.wait_for(server.controllers.attached().runtime.loop._background_owner.wait(), 10)
         )
-        frames = await _request(reader, writer, 4, "status")
-        parent_tool_end_release.set()
-        await wait_for_gate(parent_tool_end_sent, "parent tool_end publication gate")
-        approval_end_release.set()
+        frames += await _request(reader, writer, 4, "status")
         try:
             async with asyncio.timeout(10):
                 while not _named_events(frames, "approval_end"):
                     frames.append(await _read(reader))
+                through_approval_end = len(frames)
                 while True:
                     frame = await _read(reader)
                     frames.append(frame)
@@ -2515,11 +2509,15 @@ async def test_child_cancel_while_approval_pending_emits_one_matching_approval_e
         # test-contract: seam exact lifecycle cardinality is the protocol contract
         assert len(ends) == 1
         assert [event["request_id"] for event in ends] == [approval["request_id"]]
+        # A later child completion notice can reuse the parent tool-call id.
+        assert_event_order(
+            frames[:through_approval_end],
+            parent_tool_owner,
+            ("approval_end", approval["session_id"], approval["request_id"]),
+        )
         assert len(backend.child.calls) == 1
     finally:
         test_error = sys.exception()
-        parent_tool_end_release.set()
-        approval_end_release.set()
         try:
             if background_wait is not None:
                 try:
@@ -13732,35 +13730,12 @@ async def test_delegated_history_failure_still_publishes_approval_end_first(
     )
 
     reader, writer = await _ready(server)
-    assert server.connections is not None
-    parent_tool_ended = asyncio.Event()
-    release_parent_turn = asyncio.Event()
-    parent_session_id = server.controllers.attached().runtime.session_id
-    control = server.controllers.attached().control
-    notify = control._notify
-
-    async def force_parent_tool_end_first(event, session_id, **fields):
-        if failure == "cancelled" and event == "approval_end":
-            await asyncio.wait_for(parent_tool_ended.wait(), timeout=10)
-        if (
-            failure == "cancelled"
-            and event == "turn_start"
-            and session_id == parent_session_id
-            and parent_tool_ended.is_set()
-        ):
-            await asyncio.wait_for(release_parent_turn.wait(), timeout=10)
-        published = await notify(event, session_id, **fields)
-        tool_call = fields.get("tool_call") or {}
-        if event == "tool_end" and tool_call.get("id") == agent.id:
-            parent_tool_ended.set()
-        return published
-
-    # test-contract: seam no public event exposes controller admission order
-    monkeypatch.setattr(
-        control, "_notify", force_parent_tool_end_first
-    )
     frames: list[dict[str, Any]] = []
     try:
+        parent_session_id = server.controllers.attached().runtime.session_id
+        parent_tool_end_written = _observe_controller_write(
+            server, monkeypatch, ("tool_end", parent_session_id, agent.id)
+        )
         async with asyncio.timeout(10):
             await _request(reader, writer, 3, "send", {"text": "delegate"})
             frames += await read_until(
@@ -13790,6 +13765,7 @@ async def test_delegated_history_failure_still_publishes_approval_end_first(
             await asyncio.wait_for(history_write_started.wait(), timeout=10)
             owner = None
             if failure == "cancelled":
+                await asyncio.wait_for(parent_tool_end_written.wait(), 10)
                 record = server.controllers.attached().control._approvals.state.records[
                     (approval["agent_instance_id"], child_call.id)
                 ]
@@ -13862,10 +13838,8 @@ async def test_delegated_history_failure_still_publishes_approval_end_first(
             if any(event_owner(frame) == child_tool_owner for frame in frames):
                 assert_event_order(frames, approval_owner, child_tool_owner)
             assert key not in server.controllers.attached().control._approvals.state.records
-            release_parent_turn.set()
     finally:
         history_release.set()
-        release_parent_turn.set()
         await asyncio.wait_for(close_serve(server, writer), timeout=10)
 
 

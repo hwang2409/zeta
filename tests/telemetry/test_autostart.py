@@ -58,15 +58,17 @@ class Launches:
         self.children: list[tuple[subprocess.Popen, Path]] = []
         self.options: list[dict] = []
         self._popen = subprocess.Popen
+        self._lock = threading.Lock()
 
     def __call__(self, command: list[str], **options: object) -> subprocess.Popen:
         if self.barrier is not None:
             self.barrier.wait(timeout=20)  # both starters launch together, before either sees a receiver
-        self.options.append({**options, "command": command})
-        output = self.directory / f"receiver-{len(self.children)}.log"
-        with output.open("wb") as file:
-            child = self._popen(command, **{**options, "stdout": file, "stderr": file})
-        self.children.append((child, output))
+        with self._lock:
+            self.options.append({**options, "command": command})
+            output = self.directory / f"receiver-{len(self.children)}.log"
+            with output.open("wb") as file:
+                child = self._popen(command, **{**options, "stdout": file, "stderr": file})
+            self.children.append((child, output))
         return child
 
     def alive(self) -> list[subprocess.Popen]:

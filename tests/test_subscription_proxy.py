@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 import httpx
 import pytest
 
-from tests.support.completion import completion_control
+from tests.support.completion import completion_control, control_completion_deadline
 from tests.support.credentials import named_account_credentials
 from tests.support.owned import await_or_fail
 from zeta.accounts import AccountCredentials
@@ -611,8 +611,6 @@ async def test_inflight_completion_has_one_owner(fake_home, monkeypatch, trigger
     monkeypatch.setattr(runtime, "DRAIN_SECONDS", 0.02)
     monkeypatch.setattr(runtime, "SETTLE_SECONDS", 0.3)
     monkeypatch.setattr(runtime, "SHUTDOWN_SECONDS", 1)
-    if trigger == "deadline":
-        monkeypatch.setattr(runtime, "COMPLETION_SECONDS", 0.3)
     started = asyncio.Event()
     closed = asyncio.Event()
     calls = []
@@ -653,11 +651,16 @@ async def test_inflight_completion_has_one_owner(fake_home, monkeypatch, trigger
             closed.set()
 
     owner = runtime.ProxyRuntime(fake_home, factory=lambda *_args, **_kwargs: (Backend(), Backend.model))
-    async with asyncio.timeout(2), owner as path:
+    if trigger == "deadline":
+        expire_after = control_completion_deadline(monkeypatch, runtime.COMPLETION_SECONDS)
+    async with owner as path:
         descriptor = json.loads(path.read_text())
         async with connection(descriptor) as (reader, writer):
             writer.write(wire(descriptor))
-            await asyncio.wait_for(started.wait(), 10)
+            if trigger == "deadline":
+                await expire_after(started)
+            else:
+                await asyncio.wait_for(started.wait(), 10)
             if trigger == "shutdown":
                 busy = wire(descriptor, b"", changes=[(b"Content-Length", b"200")])
                 status, headers, _ = await exchange(descriptor, busy)
