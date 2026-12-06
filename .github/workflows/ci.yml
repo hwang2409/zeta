@@ -54,7 +54,7 @@ jobs:
   ubuntu-py312:
     name: pytest (ubuntu-latest)
     needs: ubuntu-py312-shards
-    if: ${{ always() }}
+    if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - env:
@@ -64,7 +64,7 @@ jobs:
   ubuntu-py314:
     name: pytest (ubuntu-latest, py3.14)
     needs: ubuntu-py314-shards
-    if: ${{ always() }}
+    if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - env:
@@ -80,10 +80,6 @@ jobs:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4]
-    # Each main shard keeps one running job and only the newest pending commit.
-    concurrency:
-      group: ${{ github.event_name == 'push' && format('ci-macos-main-{0}', matrix.shard) || format('ci-macos-dispatch-{0}-{1}', github.run_id, matrix.shard) }}
-      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
         with:

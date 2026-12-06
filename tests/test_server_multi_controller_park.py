@@ -22,6 +22,7 @@ from tests.test_server_in_flight_replay import HOLD, GatedBackend
 from tests.test_server_mcp_bindings import LocalMCP, allow_local_http
 from tests.test_server_multi_controller_resume import _legacy_resident
 from zeta.protocol.types import TextContent, ToolCall, ToolUseContent
+from zeta.runtime.loop.mcp_session import MCPSession
 from zeta.server.control import ServeControl
 from zeta.server.delivery import DeliveryRequests
 from zeta.server.runtime import ServerRuntime
@@ -231,6 +232,24 @@ async def test_multi_busy_swap_without_park(
         await await_or_fail(server.close(), what="close swap server")
 
 
+async def _new_bound_session(
+    client: ReplayClient, monkeypatch: pytest.MonkeyPatch, binding: dict[str, Any],
+) -> str:
+    set_bindings = MCPSession.set_mcp_bindings
+
+    async def bind_after_warmup(session: MCPSession, *args: Any) -> None:
+        await await_or_fail(session.ensure_mcp_servers(), what="initial MCP warmup")
+        await set_bindings(session, *args)
+
+    # test-contract: seam keeps warmup off the first turn in these resume tests.
+    with monkeypatch.context() as patch:
+        patch.setattr(MCPSession, "set_mcp_bindings", bind_after_warmup)
+        created = await client.request(2, "new_session", {
+            **SETTINGS, "approval_mode": "allow", "mcp_bindings": [binding],
+        })
+    return created["result"]["session"]["session_id"]
+
+
 @pytest.mark.parametrize("transport", ("unix", "websocket"))
 @pytest.mark.parametrize("row", ("headers", "servers"))
 @pytest.mark.asyncio
@@ -257,10 +276,7 @@ async def test_idle_resume_changes_bindings(
         features = ("multi_controller", "new_session_settings", "session_mcp_bindings")
         assert "result" in await negotiate(client, replay=False, extra=features)
         old = {"server": "page", "headers": {"Authorization": "Bearer old"}}
-        created = await client.request(2, "new_session", {
-            **SETTINGS, "approval_mode": "allow", "mcp_bindings": [old],
-        })
-        session_id = created["result"]["session"]["session_id"]
+        session_id = await _new_bound_session(client, monkeypatch, old)
         await _turn_end(client, 3, session_id)
 
         new = {"server": server_name, "headers": {"Authorization": "Bearer new"}}
@@ -436,10 +452,7 @@ async def test_failed_idle_rebind_keeps_old_bindings(
         features = ("multi_controller", "resume_attach", "new_session_settings", "session_mcp_bindings")
         assert "result" in await negotiate(client, replay=False, extra=features)
         old = {"server": "page", "headers": {"Authorization": "Bearer old"}}
-        created = await client.request(2, "new_session", {
-            **SETTINGS, "approval_mode": "allow", "mcp_bindings": [old],
-        })
-        session_id = created["result"]["session"]["session_id"]
+        session_id = await _new_bound_session(client, monkeypatch, old)
         await _turn_end(client, 3, session_id)
         resident = server.controllers.resident(session_id)
         assert resident is not None and resident.runtime.loop is not None

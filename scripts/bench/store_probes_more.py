@@ -593,6 +593,9 @@ def probe_search(args: argparse.Namespace) -> dict[str, Any]:
     project_dir = home / "projects" / project_id
     out: dict[str, Any] = {"scale": scale(home, sid), "project_id": project_id}
     index = TranscriptIndex(project_dir, project_id)
+    source = TranscriptSource(sid, session_dir, project_id)
+    # A retained project index can contain unrelated sessions.
+    index.rebuild([source])
     out["index_bytes"] = index.path.stat().st_size
     for query in (
         "eviction marker",
@@ -605,7 +608,6 @@ def probe_search(args: argparse.Namespace) -> dict[str, Any]:
         )
         out[f"search[{query}]"]["hits"] = len(hits)
     out["search_ops"] = count_ops(lambda: index.search("eviction marker", limit=10))
-    source = TranscriptSource(sid, session_dir, project_id)
     started = time.perf_counter_ns()
     with OPS.measure() as ops:
         status = index.append(source)

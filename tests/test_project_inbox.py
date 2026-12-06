@@ -20,6 +20,7 @@ from rich.console import Console
 
 import zeta.agent.pending_delivery as pending_delivery_module
 import zeta.project_inbox as project_inbox_module
+import zeta.project_inbox_sent as sent_ledger
 import zeta.storage_format as storage_format_module
 from tests.support.branch_reads import branch_entries, branch_messages, resident_entries
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
@@ -29,7 +30,6 @@ from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
 from zeta.project_errors import ProjectRegistryBusyError, ProjectRegistryError
 from zeta.project_inbox import (
-    SENT_PAGE_LIMIT,
     InboxError,
     ProjectInbox,
     ProjectInboxScanner,
@@ -2406,77 +2406,49 @@ def test_broken_projection_keeps_identity_when_spilled_body_is_undecodable(
 
 
 def test_broken_sent_projection_prunes_completed_row_with_both_receipts(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home, registry, project_a, project_b = _projects(tmp_path)
     session_id = "a" * 32
-    session_dir = home / "sessions" / session_id
-    session_dir.mkdir(parents=True)
-    ledger = session_dir / "project-inbox-sent.json"
-    completed_id = f"{0:032x}"
-    tracker = SentMessageTracker(home / "sessions", session_id, observed_epoch=0)
+    sessions = home / "sessions"
+    ledger = sessions / session_id / "project-inbox-sent.json"
+    retained_id, completed_id = "0" * 32, "1" * 32
+    tracker = SentMessageTracker(sessions, session_id, observed_epoch=0)
+    inbox = ProjectInbox(registry, sessions_root=sessions, sent_tracker=tracker)
+    # test-contract: seam put the completed row last so fallback cannot hide the defect
+    monkeypatch.setattr(project_inbox_module, "_now", lambda: "2026-01-01T00:00:00Z")
+    for message_id in (retained_id, completed_id):
+        inbox.send_user(
+            from_project=project_a.project_id,
+            from_session=session_id,
+            to_project=project_b.project_id,
+            kind="info",
+            title="message",
+            body="body",
+            message_id=message_id,
+        )
+
+    ledger.write_bytes(b"{")
     inbox = ProjectInbox(
         registry,
-        sessions_root=home / "sessions",
-        sent_tracker=tracker,
+        sessions_root=sessions,
+        sent_tracker=SentMessageTracker(sessions, session_id, observed_epoch=0),
+        receipts=((completed_id, "claimed"), (completed_id, "done")),
     )
-    expected_ids = []
-    send_error = None
-    for index in range(513):
-        message_id = f"{index:032x}"
-        try:
-            inbox.send_user(
-                from_project=project_a.project_id,
-                from_session=session_id,
-                to_project=project_b.project_id,
-                kind="info",
-                title=f"message {index}",
-                body="body",
-                message_id=message_id,
-            )
-        except InboxError as exc:
-            send_error = exc
-            break
-        if message_id == completed_id:
-            tracker.mark_reported(
-                ((completed_id, "claimed"), (completed_id, "done"))
-            )
-        else:
-            expected_ids.append(message_id)
+    before = inbox.sent(project_a.project_id, session_id=session_id)
+    assert [(row["id"], row["reported"]) for row in before["messages"]] == [
+        (completed_id, ["claimed", "done"]),
+        (retained_id, []),
+    ]
+    monkeypatch.setattr(sent_ledger, "SENT_HISTORY_LIMIT", 1)
+    assert before["total"] > sent_ledger.SENT_HISTORY_LIMIT
 
-    assert send_error is None
-    ledger.write_bytes(b"{")
-    projection_error = None
-    try:
-        broken_tracker = SentMessageTracker(home / "sessions", session_id, observed_epoch=0)
-        broken_tracker.mark_reported(
-            ((completed_id, "claimed"), (completed_id, "done"))
-        )
-        inbox = ProjectInbox(
-            registry,
-            sessions_root=home / "sessions",
-            sent_tracker=broken_tracker,
-        )
-    except InboxError as exc:
-        projection_error = exc
-    assert projection_error is None
-    actual_ids = []
-    offset = 0
-    while True:
-        page = inbox.sent(
-            project_a.project_id,
-            session_id=session_id,
-            offset=offset,
-            limit=SENT_PAGE_LIMIT,
-        )
-        actual_ids.extend(item["id"] for item in page["messages"])
-        if page["next_offset"] is None:
-            break
-        offset = page["next_offset"]
+    page = inbox.sent(project_a.project_id, session_id=session_id)
 
-    assert page["total"] == 512
-    assert set(actual_ids) == set(expected_ids)
-    assert completed_id not in actual_ids
+    assert page["state"] == "broken"
+    assert page["history_complete"] is False
+    assert page["total"] == sent_ledger.SENT_HISTORY_LIMIT
+    assert [row["id"] for row in page["messages"]] == [retained_id]
     assert ledger.read_bytes() == b"{"
 
 

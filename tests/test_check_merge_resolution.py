@@ -1,14 +1,26 @@
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
 import subprocess
+import sys
+from collections import Counter
 from pathlib import Path
 
 import pytest
 
-from scripts.check_merge_resolution import Item, _item_in, item_key
+from scripts.check_merge_resolution import (
+    Item,
+    _item_in,
+    _source_parser,
+    item_key,
+    parse_revisions,
+)
+from scripts.check_merge_resolution import (
+    main as cli_main,
+)
 
 SCRIPT = Path(
     os.environ.get(
@@ -1318,6 +1330,65 @@ def test_pr_line_final_multiset_and_insertion_table(tmp_path: Path) -> None:
             assert run(
                 r, merge, "--final", final_revision, "--pr-body-file", str(body)
             ).returncode == 0
+
+
+def test_source_cache_preserves_path_and_revision_attribution() -> None:
+    parse = _source_parser()
+    a, b, values = "src/a.py", "src/b.py", "src/values.py"
+    consumer = "from values import ALLOWED\ndef check(x): return x in ALLOWED\n"
+    sources = {
+        (revision, path): consumer
+        for revision in ("before", "after") for path in (a, b)
+    }
+    sources["before", values] = "ALLOWED = ['old']\n"
+    sources["after", values] = "\nALLOWED = ['new']\n"
+    items, unresolved, error = parse_revisions(
+        parse, ["before", "after"], {a, b, values}, sources
+    )
+    assert error is None and not unresolved
+    for revision, line, value in (("before", 1, "'old'"), ("after", 2, "'new'")):
+        assert {
+            (item.path, item.line, item.value)
+            for item in items[revision].values() if item.kind == "membership element"
+        } == {(a, line, value), (b, line, value)}
+    for path in (a, b):
+        with pytest.raises(SyntaxError) as error_at_path:
+            parse(path, "\ndef broken(:\n")
+        assert (error_at_path.value.filename, error_at_path.value.lineno) == (path, 2)
+
+
+def test_cli_parses_each_exact_path_and_source_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    r = repo(tmp_path)
+    (r / "src").mkdir()
+    a, b = "src/a.py", "src/b.py"
+    before, after = "x = 1", "x = 2"
+    (r / a).write_text(before)
+    commit(r, "base")
+    subprocess.run(["git", "checkout", "-qb", "branch"], cwd=r, check=True)
+    (r / a).write_text(after)
+    (r / b).write_text(after)
+    commit(r, "branch")
+    subprocess.run(["git", "checkout", "-q", "main"], cwd=r, check=True)
+    (r / "main-note.txt").write_text("main")
+    commit(r, "main")
+    _set_origin_main(r)
+    subprocess.run(["git", "merge", "--no-ff", "branch"], cwd=r, check=True)
+
+    calls = Counter()
+    real_parse = ast.parse
+
+    def count_parse(source, filename="<unknown>", *args, **kwargs):
+        if filename in {a, b}:
+            calls[filename, source] += 1
+        return real_parse(source, filename, *args, **kwargs)
+
+    monkeypatch.chdir(r)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT)])
+    monkeypatch.setattr(ast, "parse", count_parse)
+    assert cli_main() == 0
+    assert calls == {(a, before): 1, (a, after): 1, (b, after): 1}
 
 
 def _require_historical_commit(revision: str) -> Path:
