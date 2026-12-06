@@ -117,6 +117,7 @@ from .protocol.types import (
 
 SUMMARY_SOURCE_TOKEN_LIMIT = 64_000
 SUMMARY_RETRIES = 2
+_SUMMARY_MAX_PROVIDER_DEPTH = 8
 _logger = logging.getLogger(__name__)
 
 
@@ -411,11 +412,11 @@ class CompactionPolicy:
         on_usage: Callable[[Mapping[str, Any]], None] | None,
         on_retry: Callable[[], None] | None = None,
         on_fallback: Callable[[], None] | None = None,
-        depth: int = 0,
+        provider_depth: int = 0,
         fallback_source: str | None = None,
         fallback_max_chars: int | None = None,
     ) -> str:
-        if depth >= 8:
+        if provider_depth >= _SUMMARY_MAX_PROVIDER_DEPTH:
             raise SummaryCompletionError(
                 "summary source exceeds provider context limit"
             )
@@ -442,7 +443,7 @@ class CompactionPolicy:
                     on_usage,
                     on_retry,
                     record_split_fallback,
-                    depth + 1,
+                    provider_depth,
                     fallback_source=fallback_source,
                     fallback_max_chars=fallback_max_chars,
                 )
@@ -472,7 +473,7 @@ class CompactionPolicy:
                 on_usage,
                 on_retry,
                 record_split_fallback,
-                depth + 1,
+                provider_depth,
                 fallback_source=fallback_source,
                 fallback_max_chars=fallback_max_chars,
             )
@@ -489,22 +490,31 @@ class CompactionPolicy:
                 fallback_source=fallback_source,
                 fallback_max_chars=fallback_max_chars,
             )
-        except SummaryCompletionError as exc:
-            if (
-                getattr(exc, "code", None) != "context_length_exceeded"
-                or max_chars < 64
+        except (RequestBudgetExceeded, SummaryCompletionError) as exc:
+            if isinstance(exc, RequestBudgetExceeded):
+                if len(source) < 2:
+                    raise
+                # Split this source on the next step, rather than retrying it
+                # unchanged when it was already below half the old cap.
+                smaller_cap = (len(source) + 1) // 2
+            elif (
+                getattr(exc, "code", None) == "context_length_exceeded"
+                and max_chars >= 64
             ):
+                smaller_cap = max_chars // 2
+                provider_depth += 1
+            else:
                 raise
             return await self._summarize_source(
                 source,
-                max_chars // 2,
+                smaller_cap,
                 backend,
                 system_prompt,
                 on_success,
                 on_usage,
                 on_retry,
                 on_fallback,
-                depth + 1,
+                provider_depth,
                 fallback_source=fallback_source,
                 fallback_max_chars=fallback_max_chars,
             )

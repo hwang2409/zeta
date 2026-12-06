@@ -1503,11 +1503,9 @@ async def test_cancel_at_each_background_transition_await_still_publishes_one_co
         release.set()
         await await_or_fail(asyncio.wait({watcher}), what="background watcher ended")
         assert watcher.cancelled(), "the deferred cancel was not re-raised"
-        loop = asyncio.get_running_loop()
-        hop = loop.create_future()
-        loop.call_soon_threadsafe(hop.set_result, None)
-        await await_or_fail(hop, what="lifecycle callbacks applied")
-        live = await serve.drain(top)
+        # Status is not a replay barrier; wait for the target's end on the wire.
+        live = await _until(top, "child_ended", target)
+        live += await serve.drain(top)
 
         ends = _lifecycle(live, "child_ended", target)
         assert len(ends) == 1, live

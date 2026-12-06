@@ -13,6 +13,8 @@ import sys
 from dataclasses import replace
 from enum import StrEnum
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -32,7 +34,7 @@ class Check(StrEnum):
 # The PTY peer sends no provider requests on startup. Its only input is the
 # public terminal or RPC protocol; HTTP tests below exercise actual wire input.
 PEER = r'''
-import asyncio, json, os, pathlib, signal, sys
+import asyncio, json, os, pathlib, signal, socket, sys
 import zeta
 from zeta.remote.descriptor import Descriptor, publish, socket_path
 fd = int(sys.argv[1]); home = pathlib.Path(os.environ['ZETA_HOME'])
@@ -47,7 +49,11 @@ stop = None
 session = dict(session_id='disposable', provider='ollama', model='qwen3:4b')
 ID = 'disposable:1'
 def draw(state=None):
-    card = f'╭──────────────╮\r\n│ first-use native child · {state} │\r\n│ first-use native child tail │\r\n╰──────────────╯\r\n' if state else ''
+    if state and state != 'running':
+        card = (f'╭──────────────╮\r\n│ first-use native child :1 · {state} │\r\n'
+                '│ background child canceled │\r\n│ assistant: first-use native child tail │\r\n╰──────────────╯\r\n')
+    else:
+        card = f'╭──────────────╮\r\n│ first-use native child · {state} │\r\n│ first-use native child tail │\r\n╰──────────────╯\r\n' if state else ''
     text = '\x1b[2J\x1b[H' + card + ' › type a message...\r\n INSERT  ollama/qwen3:4b  allow  …/project  idle  0 (0%)'
     os.write(1, text.encode())
 def row(status):
@@ -94,8 +100,22 @@ async def main():
         draw()
         loop.add_reader(0, inputs)
     else:
-        server = await asyncio.start_unix_server(rpc, path)
-        path.chmod(0o600)
+        # The runner can lstat as soon as bind publishes the path.
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            mask = os.umask(0o177)
+            try:
+                sock.bind(str(path))
+            finally:
+                os.umask(mask)
+            try:
+                server = await asyncio.start_unix_server(rpc, sock=sock)
+            except BaseException:
+                path.unlink(missing_ok=True)
+                raise
+        except BaseException:
+            sock.close()
+            raise
     try:
         await stop.wait()
     finally:
@@ -299,7 +319,10 @@ async def test_cleanup_and_recheck_veto_pass(peer, monkeypatch, tmp_path, change
     if change == "stderr":
         boot = boot.replace("'owned peer stderr tail'", "'x'*70000 + 'tail'")
     elif change == "socket":
-        boot = boot.replace("path.unlink(missing_ok=True)", "import socket; path.unlink(missing_ok=True); socket.socket(socket.AF_UNIX).bind(str(path))")
+        boot = boot.replace(
+            "await server.wait_closed()\n        path.unlink(missing_ok=True)",
+            "await server.wait_closed()\n        path.unlink(missing_ok=True); socket.socket(socket.AF_UNIX).bind(str(path))",
+        )
     # test-contract: seam inject fault or fake process at the real runner seam
     monkeypatch.setattr(runner, "_BOOT", boot)
 
@@ -631,6 +654,30 @@ async def test_pre_spawn_signal_prevents_product_launch(peer, monkeypatch, tmp_p
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stage", (runner.Stage.STARTUP, runner.Stage.SHUTDOWN))
 async def test_interruption_at_owned_process_transitions(peer, monkeypatch, tmp_path, stage):
+    if stage is runner.Stage.SHUTDOWN:
+        probe = '''
+os.umask(0o022)
+bind = socket.socket.bind
+start = asyncio.start_unix_server
+
+def observe_bind(sock, address):
+    bind(sock, address)
+    mode = pathlib.Path(address).lstat().st_mode & 0o777
+    print(f'serve socket bound at mode {mode:03o}', file=sys.stderr)
+
+async def observe_handoff(rpc, path=None, *, sock=None):
+    server = await start(rpc, path, sock=sock)
+    address = pathlib.Path(server.sockets[0].getsockname())
+    if address.lstat().st_mode & 0o077:
+        await asyncio.wait_for(stop.wait(), 10)
+    return server
+
+socket.socket.bind = observe_bind
+asyncio.start_unix_server = observe_handoff
+'''
+        # test-contract: seam hold an unsafe listener at handoff until runner cleanup, not a timed race
+        monkeypatch.setattr(runner, "_BOOT", PEER.replace("asyncio.run(main())", probe + "\nasyncio.run(main())"))
+
     enter = runner._Evidence.enter  # test-contract: seam interrupt real stage entry, not a synthetic verdict
 
     def interrupt(self, current):
@@ -646,7 +693,9 @@ async def test_interruption_at_owned_process_transitions(peer, monkeypatch, tmp_
     result, final, _ = await exercise(tmp_path, scenario(journey))
     assert result.verdict == "FAIL"
     reason = "preflight_interrupted" if stage is runner.Stage.STARTUP else "shutdown_interrupted"
-    assert result.terminal_reason == reason
+    assert result.terminal_reason == reason, final["error"]
+    if stage is runner.Stage.SHUTDOWN:
+        assert "serve socket bound at mode 600" in final["stderr_tail"]["product"]
     assert final["cleanup"]["passed"], final
     assert all(item["returncode"] is not None for item in final["owned_after"])
 
@@ -845,3 +894,63 @@ async def test_interrupted_journal_append_cannot_freeze_pass(peer, monkeypatch, 
     assert final["assertions"] == {"first": "passed", "second": "pending"}
     assert [row["assertion"] for row in rows if "assertion" in row] == ["first"]
     assert final["cleanup"]["passed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "retained", "cosmetic", "wrong-title", "wrong-handle", "missing-handle", "wrong-state",
+    "false-state-token", "stale-running", "wrong-reason", "wrong-tail", "earlier-receipt",
+])
+async def test_native_terminal_card_from_retained_pane(case):
+    fixtures = Path(__file__).with_name("fixtures") / "first_use_runner"
+    live = (fixtures / "pr1922-live.txt").read_text()
+    terminal = (fixtures / "pr1922-terminal.txt").read_text()
+    changes = {
+        "cosmetic": ("child :1 · canceled · 1 turns", "child  :1  ·  canceled  ·  1 turn"),
+        "wrong-title": ("child :1 · canceled", "child extra :1 · canceled"),
+        "wrong-handle": ("child :1 · canceled", "child :10 · canceled"),
+        "missing-handle": ("child :1 · canceled", "child · canceled"),
+        "wrong-state": (":1 · canceled · 1 turns", ":1 · completed · 1 turns"),
+        "false-state-token": (":1 · canceled · 1 turns", ":1 · not canceled · 1 turns"),
+        "stale-running": (":1 · canceled · 1 turns", ":1 · canceled · running"),
+        "wrong-reason": ("│ background child canceled", "│ reason: background child canceled"),
+        "wrong-tail": ("assistant: first-use native child tail", "assistant: first-use native child tail extra"),
+    }
+    if case in changes:
+        before, after = changes[case]
+        assert before in terminal
+        terminal = terminal.replace(before, after, 1)
+    elif case == "earlier-receipt":
+        terminal = (fixtures / "earlier-completion.txt").read_text()
+
+    # Replay only observations in memory; never start a runner attempt or a peer.
+    runtime = SimpleNamespace(evidence=SimpleNamespace(enter=Mock()), retry=AsyncMock(
+        side_effect=runner.RunnerError("no more retained panes"),
+    ))
+    tui = runner.TuiObserver(runtime)
+    runtime.tmux_command = Mock(return_value=live)
+    runtime.observe = runner.Observation
+    started = runner.Observation(runner.Source.CHILD_LIST, {"run_id": "retained-session:1"})
+    terminal_serve = runner.Observation(runner.Source.CHILD_HISTORY, {
+        "receipt": {"text": "background child canceled"},
+        "history": {"messages": [{"role": "assistant", "content": [
+            {"type": "text", "text": "first-use native child tail"},
+        ]}]},
+    })
+    serve = SimpleNamespace(wait_started=AsyncMock(return_value=started), wait_running=AsyncMock(),
+                            wait_cancel_result=AsyncMock(), wait_terminal=AsyncMock(return_value=terminal_serve))
+
+    async def submit(text):
+        if text == "first-use-native-cancel":
+            runtime.tmux_command.return_value = terminal
+
+    ctx = SimpleNamespace(serve=AsyncMock(return_value=serve), submit_tui=submit, pass_assertion=Mock())
+    try:
+        await asyncio.wait_for(runner.native_child_cancel_scenario().journey(ctx, tui), 10)
+    except runner.RunnerError as exc:
+        assert case not in {"retained", "cosmetic"}, f"retained terminal card rejected: {exc}"
+        assert exc.last == runner.Observation(runner.Source.TUI, terminal)
+        assert "in state 'canceled'" in exc.expectation
+    else:
+        assert case in {"retained", "cosmetic"}, f"invalid terminal card accepted: {case}"
+        ctx.pass_assertion.assert_any_call(runner._Native.TERMINAL_TUI, runner.Observation(runner.Source.TUI, terminal))

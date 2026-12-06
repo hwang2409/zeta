@@ -910,3 +910,13 @@ def test_project_otel_fails_instead_of_being_ignored(tmp_path: Path) -> None:
     with pytest.raises(SettingsError) as error:
         load_settings(home=home, project_dir=project)
     assert str(error.value) == f"[otel] is global-only; remove it from {path}"
+
+
+def test_tool_policy_normalization_keeps_first_occurrence_and_case(tmp_path: Path) -> None:
+    (tmp_path / "settings.toml").write_text(
+        'tools = [" read* ", "fetch(list)", "read*", "Read*", " fetch(list) "]\n'
+        'disallowed_tools = ["fetch(write)", "read[ab]", " fetch(write) "]\n'
+    )
+    settings = load_settings(home=tmp_path).settings
+    assert settings.tool_allow == ("read*", "fetch(list)", "Read*")
+    assert settings.tool_deny == ("fetch(write)", "read[ab]")
