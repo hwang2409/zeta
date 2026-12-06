@@ -266,9 +266,15 @@ class TranscriptIndex:
                 for source in sources:
                     try:
                         for _ in range(_MAX_APPEND_PREPARE_ATTEMPTS):
-                            prepared = self._prepare_append(
-                                source, empty_snapshot, force_full=True
-                            )
+                            try:
+                                prepared = self._prepare_append(
+                                    source, empty_snapshot, force_full=True
+                                )
+                            except FileNotFoundError:
+                                # A stale link to a deleted session has nothing to index.
+                                if self._source_is_bound(source):
+                                    raise
+                                break
                             if not self._source_is_bound(source):
                                 break
                             if self._source_matches_prepared(prepared):
@@ -1137,7 +1143,6 @@ def delete_indexed_session(
             session_id
         )
     except (OSError, sqlite3.Error, TranscriptIndexError, ValueError) as exc:
-        logger.warning("could not remove transcript index session: %s", exc)
         return (
             f"transcript search for project {project_id} still lists session "
             f"{session_id} ({exc}); run zeta project index {project_id} rebuild"

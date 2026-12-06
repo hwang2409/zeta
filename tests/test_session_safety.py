@@ -6,6 +6,7 @@ import asyncio
 import fcntl
 import io
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -120,6 +121,31 @@ def test_delete_commits_at_directory_removal_when_index_cleanup_fails(
     assert f"deleted {kept}" in out
     assert "warning:" in err and "rebuild" in err
     assert not (manager.sessions_dir / kept).exists()
+
+
+def test_delete_unlinks_project_session_so_index_rebuild_succeeds(
+    tmp_path, monkeypatch, capsys
+):
+    home = tmp_path / "home"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    project_id, (sid, kept) = project_sessions(home, tmp_path, 2)
+    registry = ProjectRegistry(home / "projects")
+    assert main(["session", "delete", sid, "--force"]) == 0
+    linked = {link["session_id"] for link in registry.list_session_links(project_id)}
+    assert linked == {kept}, "delete must remove the deleted session's project link"
+    capsys.readouterr()
+    assert main(["project", "index", project_id, "rebuild"]) == 0, capsys.readouterr().err
+
+
+def test_index_rebuild_skips_linked_session_whose_directory_is_gone(
+    tmp_path, monkeypatch, capsys
+):
+    home = tmp_path / "home"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    project_id, (gone, _) = project_sessions(home, tmp_path, 2)
+    # A stale link, as left by deletes made before delete removed links.
+    shutil.rmtree(home / "sessions" / gone)
+    assert main(["project", "index", project_id, "rebuild"]) == 0, capsys.readouterr().err
 
 
 @pytest.mark.asyncio
