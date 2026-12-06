@@ -2561,8 +2561,11 @@ return `-32602` with `data.code: "invalid_params"`. Other command errors include
 `-32003 no_active_session` or `session_mismatch`, `-32004 operation_busy`,
 `-32005 state_unavailable` when the child-run owner reports unavailable state,
 and `-32012 child_run_not_found`; these errors set
-both `data.code` and `data.reason` to the named reason. A detached controller
-cannot spawn. Without `child_run_control_v1`, the methods return `-32601`.
+both `data.code` and `data.reason` to the named reason. `child_run_spawn` also
+returns `operation_busy` if child credential preflight times out waiting for
+the account lock. No child is admitted; the caller can retry the spawn. A
+detached controller cannot spawn. Without `child_run_control_v1`, the methods
+return `-32601`.
 
 ### home settings (`home_settings_v1` feature)
 

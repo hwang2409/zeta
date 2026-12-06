@@ -22,6 +22,7 @@ from ..tools._shared import tool_process_record
 from ..tools._shared.tool_process_record import OrphanedToolProcessError
 from .background_lifecycle import _recoverable_marker
 from .child_context import resolve_child_backend
+from .child_run_owner import ChildControlError
 from .recovery_lease import acquire_recovery_subtree
 from .resume_descriptor import restore_preset
 from .runner import ChildRecoveryPolicyError, _build_child_loop, _run_installed_child
@@ -35,6 +36,8 @@ if TYPE_CHECKING:
 
 def _resolve_backend(parent: AgentLoop, saved: dict[str, Any], context: Any) -> Any:
     backend, error = resolve_child_backend(parent, saved["model"], pinned_context=context)
+    if isinstance(error, ChildControlError):
+        raise error
     if error or backend is None or getattr(backend, "provider", None) != saved["provider"]:
         raise ValueError("saved model or account is unavailable")
     return backend
@@ -129,6 +132,9 @@ async def _resume_child(
             backend, context, selected = await await_joined_offload(load_backend)
             if selected is not None:
                 await parent.store._commit_storage_command(_SelectChildAccountsCommand(run_id=run_id, pins=selected))
+        except ChildControlError:
+            await owner.block_recovery("credentials are busy; reopen the parent session to retry recovery")
+            return
         except (OSError, ValueError, RuntimeError):
             await owner.block_recovery("saved model or account is unavailable")
             return
