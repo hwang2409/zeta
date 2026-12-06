@@ -121,23 +121,21 @@ dirty_digest=$( {
     done
 } | sha256sum | cut -d' ' -f1 )
 
-base=$(git merge-base origin/main HEAD)
 reason() { awk -v reason="$1" '{print $0 "\t" reason}'; }
+non_test_changes=
 if [ -n "$args" ]; then
     planned=$(printf '%s\n' "$args" | sed '/^$/d' | reason "explicit path")
 else
+    base=$(git merge-base origin/main HEAD) || { echo "test-pr: no origin/main merge base" >&2; exit 2; }
     planned=$( {
         git diff --diff-filter=ACMRTUXB --name-only "$base" | reason "changed since origin/main merge base"
         git diff --diff-filter=ACMRTUXB --name-only | reason "uncommitted change"
         git ls-files --others --exclude-standard -- tests | reason "untracked test file"
     } | awk -F "$tab" '$1 ~ "^tests/.*test_[^/]*[.]py$" && !seen[$1]++' | sort -t "$tab" -k1,1 )
+    # Untracked files outside tests/ are scratch, not a branch change.
+    non_test_changes=$(git diff --name-only "$base" | grep -v '^tests/' || true)
 fi
 targets=$(printf '%s\n' "$planned" | cut -f1 | sed '/^$/d')
-non_test_changes=$( {
-    git diff --name-only "$base"
-    git diff --name-only
-    git ls-files --others --exclude-standard
-} | grep -v '^tests/' || true )
 
 if [ -n "$targets" ]; then
     status=selected

@@ -367,3 +367,32 @@ def test_runner_explicit_paths_override_discovery(tmp_path: Path, runner_repo: P
     assert json.loads((tmp_path / "record.plan.json").read_text())["targets"] == [
         {"path": "tests/test_deleted.py::test_a", "reason": "explicit path"}
     ]
+
+
+def test_runner_needs_origin_main_only_for_discovery(
+    tmp_path: Path, runner_repo: Path
+) -> None:
+    subprocess.run(
+        ["git", "update-ref", "-d", "refs/remotes/origin/main"], cwd=runner_repo, check=True
+    )
+    env = fake_uv(tmp_path, "printf '1 passed\\n'\n")
+    explicit = run_runner(runner_repo, env, tmp_path / "explicit.txt", "tests/test_deleted.py")
+    assert explicit.returncode == 0, explicit.stdout + explicit.stderr
+    discovery = run_runner(runner_repo, env, tmp_path / "discovery.txt")
+    assert discovery.returncode == 2, discovery.stdout + discovery.stderr
+    assert "test-pr: no origin/main merge base" in discovery.stderr
+
+
+def test_runner_untracked_non_test_file_is_not_a_change(
+    tmp_path: Path, runner_repo: Path
+) -> None:
+    (runner_repo / "notes.txt").write_text("scratch\n")
+    env = fake_uv(tmp_path, "echo 'unexpected pytest call'; exit 1\n")
+    result = run_runner(runner_repo, env, tmp_path / "record.txt", "--plan")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout)["status"] == "no_changes"
+
+    (runner_repo / "src" / "zeta" / "__init__.py").write_text("# uncommitted\n")
+    tracked = run_runner(runner_repo, env, tmp_path / "tracked.txt", "--plan")
+    assert tracked.returncode == 3, tracked.stdout + tracked.stderr
+    assert json.loads(tracked.stdout)["status"] == "no_behavioral_target"
