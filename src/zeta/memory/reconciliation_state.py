@@ -635,6 +635,18 @@ class ReconciliationState:
             result.append((cursor, end))
         return tuple(result)
 
+    def position_before(self, start: int) -> tuple[int, int, int]:
+        """Return the recorded `(seq, end_offset, end_tokens)` nearest below `start`."""
+        best = (self.seq, self.transcript_bytes, self.transcript_tokens)
+        if best[0] >= start:
+            best = (0, 0, 0)
+        for name in ("completed_ranges", "terminal_receipts"):
+            for item in self._value[name]:
+                end, offset = int(item["seq_end"]), item.get("end_offset")
+                if best[0] < end < start and type(offset) is int and offset > 0:
+                    best = (end, offset, int(item.get("end_tokens", 0)))
+        return best
+
     def _complete_unit(self, item: Mapping[str, Any]) -> None:
         start, end = int(item["seq_start"]), int(item["seq_end"])
         completed = self._value["completed_ranges"]

@@ -313,11 +313,15 @@ The limits are fixed, not settings:
   `data.reason: "parked_limit"`. A swap that closes the outgoing session, or
   switches to one of the connection's parked sessions, never gets this error.
   Its `data.parked` list contains only sessions charged to that connection.
-- 32 physical connections across all transports, including connections that
-  have not sent `hello`. This replaces the previous limit of 10 for all clients;
+- 32 physical connections across all transports. Unix socket and WebSocket
+  connections count from accept; TCP connections count only after their token
+  `hello` succeeds. This replaces the previous limit of 10 for all clients;
   legacy role limits and refusal behavior are unchanged. The 33rd connection
   closes without a JSON-RPC response. Until `hello` succeeds, Serve closes the
   connection if reading any request frame takes more than 10 seconds.
+- 32 pending TCP connections that have not yet sent a valid token `hello`.
+  A new TCP connection past this limit closes the oldest pending one without a
+  JSON-RPC response; admitted connections are never closed for this limit.
 
 In multi-controller mode, a controller may join another controller's session with
 `session_history_and_subscribe`. This gives the joining controller read history

@@ -3,6 +3,7 @@
 
 usage:
   merge_gate.py run <pr> [--lane <lane>] [--head <sha>] [--macos-head <sha>] [--deadline-min 50]
+  merge_gate.py verify [<merge-sha>] [--deadline-min 50]
   merge_gate.py status
   merge_gate.py leave <pr>
   merge_gate.py take <pr> <lane> | renew <pr> | release <pr>
@@ -13,14 +14,31 @@ with main, waits for the required checks (and macOS when the PR has the
 `gh pr merge --merge --match-head-commit`. Ownership is a kernel flock on an
 open file: a killed process frees it, and nothing takes over a live holder.
 
-exit codes: 0 merged; 1 refused (check failed, head moved, base moved,
-ownership lost, github 4xx); 2 usage, duplicate run, or environment;
+Every merge leaves a durable receipt under receipts/: `merging` is written
+before the merge call, `verifying` (named by the merge sha) once the merge
+commit is known, then `green` or `red` (with the failing check names) when
+main's required checks and `pytest (macos-latest)` finish on that commit.
+`run` releases the merge lock first, then verifies main until its deadline.
+`verify` adopts one receipt (or every pending one), holding a flock per
+receipt; it settles a `merging` receipt from the PR state first. Plain
+`verify` skips and names a receipt that another live process owns.
+`status` and `verify` drop green and red receipts older than 14 days.
+
+exit codes: 0 merged and main green (verify: every adopted receipt green);
+1 refused (check failed, head moved, base moved, ownership lost, github 4xx);
+2 usage, duplicate run or verifier, or environment;
 3 requeue (deadline, macOS not ready, left the queue, github unreachable:
-no parseable reply or a 5xx; nothing merges); 4 update-branch hit a
-conflict that needs a merge by hand; 128+N stopped by signal N (0 when the
-merge call had already returned success).
-A cancelled required run is rerun at most twice, but a whole-run cancel leaves
-the aggregate checks skipped, which is a failure: exit 1 (fail-closed).
+no parseable reply or a 5xx); 4 update-branch hit a conflict that needs a
+merge by hand; 5 merged, main not verified yet (deadline, github error, or
+another verifier): re-run verify; 6 merged and main red (red wins: 6 even when
+a deadline, github error, or signal stops the wait for other receipts);
+128+N stopped by signal N (5 once merged). Exits 1, 3, and 128+N merge nothing unless the
+message says the merge call had started: then it may have landed, and the
+next run or verify settles its receipt from the PR state.
+A cancelled required run is rerun at most twice before the merge, but a
+whole-run cancel leaves the aggregate checks skipped, which is a failure:
+exit 1 (fail-closed). On main a cancelled check is red; nothing is rerun or
+cancelled there.
 
 Transition interface for the old shell callers (merge-lock.sh take/renew/
 release/leave/status, same wording and exit codes): `take` is non-blocking
@@ -52,7 +70,8 @@ import sys
 import time
 from pathlib import Path
 
-REFUSED, USAGE, REQUEUE, NEEDS_MERGE = 1, 2, 3, 4
+REFUSED, USAGE, REQUEUE, NEEDS_MERGE, PENDING, MAIN_RED = 1, 2, 3, 4, 5, 6
+RECEIPT_STATES = ("merging", "verifying", "green", "red")
 MACOS_LABEL = "macos"
 MACOS_CHECK = "pytest (macos-latest)"
 REPO = "repos/{owner}/{repo}"
@@ -63,6 +82,8 @@ MERGE_RESERVE_SECONDS = 90  # time left needed to start the final checks and the
 LOCK_RETRY_SECONDS = 0.05
 STOP_SECONDS = 30.0  # bound for a hold to start or to stop after SIGTERM
 HOLD_INTERVALS = ("poll_seconds", "queue_grace_seconds", "hold_seconds")  # take passes them to its hold
+RECEIPT_KEEP_SECONDS = 14 * 86400
+TERMINAL = ("green", "red")
 
 
 class GateExit(Exception):
@@ -92,7 +113,7 @@ class State:
     def __init__(self, root: Path, sleep) -> None:
         self.root = root
         self.sleep = sleep
-        root.mkdir(parents=True, exist_ok=True)
+        (root / "receipts").mkdir(parents=True, exist_ok=True)
 
     def path(self, name: str) -> Path:
         return self.root / name
@@ -133,15 +154,16 @@ class State:
             data = None
         if data is not None and valid(data):
             return data
-        corrupt = path.with_name(f"{name}.corrupt-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}")
+        corrupt = path.with_name(f"{path.name}.corrupt-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}")
         os.replace(path, corrupt)
         say(f"warning: malformed {name} moved to {corrupt.name}; continuing without it")
         return None
 
     def _write(self, name: str, data: object) -> None:
-        tmp = self.path(f".{name}.{os.getpid()}.tmp")
+        target = self.path(name)
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(data))
-        os.replace(tmp, self.path(name))
+        os.replace(tmp, target)
 
     def queue(self) -> list[dict]:
         def valid(data):
@@ -160,6 +182,35 @@ class State:
 
     def write_owner(self, owner: dict) -> None:
         self._write("owner.json", owner)
+
+    def receipt(self, key: str) -> dict | None:
+        return self._read(
+            f"receipts/{key}.json",
+            lambda data: isinstance(data, dict) and data.get("state") in RECEIPT_STATES and isinstance(data.get("pr"), int),
+        )
+
+    def receipts(self) -> dict[str, dict]:
+        found = {path.stem: self.receipt(path.stem) for path in sorted(self.path("receipts").glob("*.json"))}
+        return {key: receipt for key, receipt in found.items() if receipt}
+
+    def write_receipt(self, key: str, receipt: dict) -> None:
+        self._write(f"receipts/{key}.json", {**receipt, "updated_at": time.time()})
+
+    def drop_receipt(self, key: str) -> None:
+        self.path(f"receipts/{key}.json").unlink(missing_ok=True)
+
+    def verifier_lock(self, sha: str) -> Path:
+        return self.path(f"receipts/{sha}.lock")
+
+    def prune(self) -> None:
+        """Drop old green and red receipts with their verifier lock; a live verifier keeps its receipt."""
+        for key, receipt in self.receipts().items():
+            if receipt["state"] in TERMINAL and time.time() - receipt.get("updated_at", 0) > RECEIPT_KEEP_SECONDS:
+                fd = try_flock(self.verifier_lock(key))
+                if fd is not None:
+                    self.drop_receipt(key)
+                    self.verifier_lock(key).unlink(missing_ok=True)
+                    os.close(fd)
 
     def lock_owner(self) -> dict | None:
         """The holder's owner record, or None when the merge lock is free; owner.json outlives its holder.
@@ -229,7 +280,8 @@ class Gate:
 
     def sleep(self, seconds: float) -> None:
         if self.remaining() <= seconds:
-            raise GateExit(REQUEUE, "deadline reached; re-run to keep the queue place")
+            queued = self.args.command == "run" and not self.merged
+            raise GateExit(REQUEUE, "deadline reached" + ("; re-run to keep the queue place" if queued else ""))
         time.sleep(seconds)
 
     # commands
@@ -265,9 +317,11 @@ class Gate:
         for field in fields:
             args += ["-f", field]
         while True:
-            status, headers, body = parse_response(self.command(args).stdout)
+            proc = self.command(args)
+            status, headers, body = parse_response(proc.stdout)
             if status == 0 or status >= 500:
-                raise GateExit(REQUEUE, f"github {method} {path} transient error: HTTP {status}; re-run")
+                detail = f" ({proc.stderr.strip()})" if status == 0 and proc.stderr.strip() else ""
+                raise GateExit(REQUEUE, f"github {method} {path} transient error: HTTP {status}{detail}; re-run")
             if not is_rate_limited(status, headers, body):
                 return status, body
             say(f"github rate limit (HTTP {status}); next call in {self.args.rate_limit_seconds:g}s")
@@ -279,8 +333,8 @@ class Gate:
             raise GateExit(REFUSED, f"github GET {path}: HTTP {status}")
         return body
 
-    def read_pr(self) -> dict:
-        pr = self.get(f"pulls/{self.pr}")
+    def read_pr(self, number: int | None = None) -> dict:
+        pr = self.get(f"pulls/{number or self.pr}")
         if not isinstance(pr.get("head"), dict) or not isinstance(pr["head"].get("sha"), str):
             raise GateExit(REFUSED, "unexpected pull request shape")
         return pr
@@ -535,6 +589,10 @@ def verify_and_merge(gate: Gate, head: str) -> None:
     behind = gate.get(f"compare/main...{head}").get("behind_by")
     if behind != 0:
         raise GateExit(REFUSED, f"{head[:12]} is behind main by {behind}; re-run to update")
+    gate.state.write_receipt(
+        f"{gate.pr}-{head}", {"state": "merging", "pr": gate.pr, "head": head, "lane": gate.args.lane}
+    )
+    say(f"merging #{gate.pr} at head {head[:12]}")
     gate.merge_started = True
     proc = gate.command(["gh", "pr", "merge", str(gate.pr), "--merge", "--match-head-commit", head])
     if proc.returncode:
@@ -633,16 +691,182 @@ def claim(gate: Gate) -> int:
     return fd
 
 
+# receipts and main verification
+
+
+def adopt(gate: Gate, sha: str) -> int | None:
+    """Hold the verifier lock of a merge sha, or None when another live process verifies it."""
+    fd = try_flock(gate.state.verifier_lock(sha))
+    if fd is not None:
+        os.ftruncate(fd, 0)
+        os.write(fd, str(os.getpid()).encode())
+    return fd
+
+
+def verifier_pid(gate: Gate, sha: str) -> str:
+    return gate.state.verifier_lock(sha).read_text().strip() or "?"
+
+
+class Owned(GateExit):
+    """Another live process holds the verifier lock of sha."""
+
+    def __init__(self, gate: Gate, sha: str) -> None:
+        super().__init__(USAGE, f"duplicate: verification of {sha[:12]} owned by pid {verifier_pid(gate, sha)}")
+        self.sha = sha
+
+
+def reconcile(gate: Gate, number: int, pr: dict) -> tuple[str, int] | None:
+    """Settle #number's merging receipts from its PR state; return the adopted merge sha and its lock fd.
+    The caller holds the PR lock, so no merge call for #number is in flight."""
+    keys = [k for k, r in gate.state.receipts().items() if r["state"] == "merging" and r["pr"] == number]
+    sha = merged_sha(pr)
+    if sha is None:
+        # shortcut: an open PR means the merge did not land; GitHub has settled by the time the call returned or died
+        for key in keys:
+            gate.state.drop_receipt(key)
+            say(f"#{number} did not merge; dropped receipt {key}")
+        return None
+    fd = adopt(gate, sha)
+    if fd is None:
+        raise Owned(gate, sha)
+    if gate.state.receipt(sha) is None:
+        source = gate.state.receipt(keys[0]) if keys else None
+        source = source or {"pr": number, "head": pr["head"]["sha"], "lane": getattr(gate.args, "lane", None)}
+        gate.state.write_receipt(sha, {**source, "state": "verifying", "merge_sha": sha})
+    for key in keys:
+        gate.state.drop_receipt(key)
+    say(f"#{number} merged as {sha}")
+    return sha, fd
+
+
+def poll_once(gate: Gate, sha: str, receipt: dict, names: list[str]) -> str | None:
+    """Write and return green or red once main's checks on sha finish; None while any is pending."""
+    runs = gate.check_runs(sha)
+    states = {name: outcome(runs.get(name)) for name in names}
+    failing = [name for name, state in states.items() if state in ("failure", "cancelled")]
+    if not failing and set(states.values()) != {"success"}:
+        say(f"main {sha[:12]}: " + " ".join(f"{name}={state}" for name, state in states.items()))
+        return None
+    state = "red" if failing else "green"
+    gate.state.write_receipt(sha, {**receipt, "state": state, "failing": failing, "finished_at": time.time()})
+    say(f"main {sha[:12]} (#{receipt['pr']}) {state}" + (f": {', '.join(failing)}" if failing else ""))
+    return state
+
+
+def wait_main(gate: Gate, receipts: dict[str, dict], states: dict[str, str | None]) -> None:
+    """Poll until every verifying receipt is green or red, updating states as each one settles."""
+    pending = [sha for sha, state in states.items() if state == "verifying"]
+    names = list(dict.fromkeys([*required_checks(gate), MACOS_CHECK])) if pending else []
+    while pending:
+        for sha in list(pending):
+            states[sha] = poll_once(gate, sha, receipts[sha], names) or "verifying"
+            if states[sha] != "verifying":
+                pending.remove(sha)
+        if pending:
+            gate.sleep(gate.args.github_poll_seconds)
+
+
+def verify(gate: Gate, shas: list[str]) -> int:
+    """Verify main on each merge commit (the caller holds their verifier locks) until green or red.
+    Red wins: once any receipt is red, a stop before the rest finish still exits MAIN_RED."""
+    receipts = {sha: gate.state.receipt(sha) or {} for sha in shas}
+    states = {sha: receipt.get("state") for sha, receipt in receipts.items()}
+    for sha, state in states.items():
+        if state in TERMINAL:
+            say(f"main {sha[:12]} (#{receipts[sha]['pr']}) already {state} {', '.join(receipts[sha].get('failing', []))}")
+    try:
+        wait_main(gate, receipts, states)
+    except GateExit as error:
+        if "red" not in states.values():
+            raise
+        unsettled = list(states.values()).count("verifying")
+        say(f"{error}; main red, {unsettled} receipt(s) not verified yet: re-run verify")
+    return MAIN_RED if "red" in states.values() else 0
+
+
+def verify_held(gate: Gate, sha: str, fd: int) -> int:
+    try:
+        return verify(gate, [sha])
+    finally:
+        os.close(fd)
+
+
+def settle_merging(gate: Gate, held: dict[str, int], skipped: set[str]) -> None:
+    """Settle every merging receipt whose run is gone; hold the verifier lock of each merge it finds."""
+    for key, receipt in gate.state.receipts().items():
+        if receipt["state"] != "merging" or gate.state.receipt(key) is None:
+            continue  # gone: an earlier receipt of the same PR settled it
+        with gate.state.locked():
+            pr_fd = try_flock(gate.state.pr_lock(receipt["pr"]))
+        if pr_fd is None:
+            say(f"#{receipt['pr']} has a live gate run; it owns receipt {key}")
+            skipped.add(key)
+            continue
+        try:
+            sha, fd = reconcile(gate, receipt["pr"], gate.read_pr(receipt["pr"])) or (None, None)
+        except Owned as error:
+            say(str(error))
+            skipped.add(error.sha)
+            continue
+        finally:
+            os.close(pr_fd)
+        if sha:
+            held[sha] = fd
+
+
+def adopt_pending(gate: Gate, held: dict[str, int], skipped: set[str]) -> None:
+    for key, receipt in gate.state.receipts().items():
+        if receipt["state"] != "verifying" or key in held or key in skipped:
+            continue
+        fd = adopt(gate, key)
+        if fd is None:
+            say(str(Owned(gate, key)))
+            skipped.add(key)
+        else:
+            held[key] = fd
+
+
+def verify_command(gate: Gate) -> int:
+    with gate.state.locked():  # as in status: one prune at a time
+        gate.state.prune()
+    sha = gate.args.sha
+    if sha:
+        if (gate.state.receipt(sha) or {}).get("state") in (None, "merging"):
+            raise GateExit(USAGE, f"no merge receipt for {sha}; `verify` without a sha settles merging receipts")
+        fd = adopt(gate, sha)
+        if fd is None:
+            raise Owned(gate, sha)
+        return verify_held(gate, sha, fd)
+    held: dict[str, int] = {}
+    skipped: set[str] = set()
+    try:
+        settle_merging(gate, held, skipped)
+        adopt_pending(gate, held, skipped)
+        if not held and skipped:
+            raise GateExit(USAGE, "duplicate: every pending receipt has a live owner")
+        if not held:
+            say("no receipt left to verify")
+            return 0
+        return verify(gate, list(held))
+    finally:
+        for fd in held.values():
+            os.close(fd)
+
+
 def run(gate: Gate) -> int:
     pr = gate.read_pr()
-    if merged_sha(pr):
-        say(f"#{gate.pr} already merged as {merged_sha(pr)}")
-        return 0
     # before claim: a refused run must not take over a hold and then leave its place
-    mac_head = macos_precondition(gate, pr)
+    mac_head = None if merged_sha(pr) else macos_precondition(gate, pr)
     pr_fd = claim(gate)
     gate.args.lane = gate.args.lane or "unknown"
     try:
+        mine = [r for r in gate.state.receipts().values() if r["state"] == "merging" and r["pr"] == gate.pr]
+        if mine and merged_sha(pr) is None:
+            pr = gate.read_pr()  # the read before claim may predate the merge call of the run that held the pr lock
+        adopted = reconcile(gate, gate.pr, pr)
+        if adopted:
+            gate.merged = True
+            return verify_held(gate, *adopted)
         with gate.state.locked():
             join_queue(gate)
         wait_turn(gate)
@@ -650,21 +874,28 @@ def run(gate: Gate) -> int:
             hold(gate, mac_head)
         finally:
             gate.release()
-        if gate.remaining() < gate.args.github_poll_seconds + 30:
-            say("merged; merge commit read skipped near the deadline")
-            return 0
-        time.sleep(gate.args.github_poll_seconds)  # shared api budget: one PR read a poll after the merge
-        try:
-            say(f"merge commit {merged_sha(gate.read_pr())}")
-        except GateExit as error:
-            say(f"merged; cannot read the merge commit yet: {error}")
-        return 0
+        gate.sleep(gate.args.github_poll_seconds)  # shared api budget: one PR read a poll after the merge
+        pr = gate.read_pr()
+        if merged_sha(pr) is None:
+            raise GateExit(PENDING, "merge commit not visible yet")
+        return verify_held(gate, *reconcile(gate, gate.pr, pr))
     finally:
         os.close(pr_fd)
 
 
+def receipt_owner(gate: Gate, key: str, receipt: dict) -> str:
+    if receipt["state"] == "merging":
+        return "live run" if gate.state.live(receipt["pr"]) else "no run: verify settles it"
+    fd = try_flock(gate.state.verifier_lock(key))
+    if fd is None:
+        return f"verifier pid {verifier_pid(gate, key)}"
+    os.close(fd)
+    return "no verifier: run verify"
+
+
 def status(gate: Gate) -> int:
     with gate.state.locked():
+        gate.state.prune()
         owner = gate.state.lock_owner()
         if owner is None:
             print("held: free")
@@ -677,6 +908,11 @@ def status(gate: Gate) -> int:
             print(f"{index}. #{entry['pr']} ({entry.get('lane', '?')}) {liveness}, seen {now - entry['seen_at']:.0f}s ago")
         if owner is not None:
             print(f"owner: {owner.get('kind', 'run')} pid {owner.get('pid', '?')}")
+        print("receipts:")
+        for key, receipt in gate.state.receipts().items():
+            if receipt["state"] not in TERMINAL:
+                print(f"{key} {receipt['state']} #{receipt['pr']} ({receipt.get('lane') or '?'}) "
+                      f"{receipt_owner(gate, key, receipt)}")
     return 0
 
 
@@ -843,17 +1079,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     run_parser.add_argument("--lane", help="default: the lane of the PR's hold it takes over")
     run_parser.add_argument("--head", help="refuse unless the PR head is this sha")
     run_parser.add_argument("--macos-head", help="an earlier head with green macOS")
-    run_parser.add_argument("--deadline-min", type=float, default=50.0)
+    verify_parser = commands.add_parser("verify", help="verify main's checks on merge commits with receipts")
+    verify_parser.add_argument("sha", nargs="?", help="one merge sha; default: every pending receipt")
     # test-only intervals; the defaults are the shared GitHub polling rules
-    for flag, default in (
-        ("--poll-seconds", 5.0),
-        ("--github-poll-seconds", 60.0),
-        ("--rate-limit-seconds", 300.0),
-        ("--macos-wait-seconds", 900.0),
-        ("--queue-grace-seconds", 900.0),
+    for sub, flags in (
+        (run_parser, (("--poll-seconds", 5.0), ("--github-poll-seconds", 60.0), ("--rate-limit-seconds", 300.0),
+                      ("--macos-wait-seconds", 900.0), ("--queue-grace-seconds", 900.0))),
+        (verify_parser, (("--github-poll-seconds", 60.0), ("--rate-limit-seconds", 300.0))),
     ):
-        run_parser.add_argument(flag, type=float, default=default, help=argparse.SUPPRESS)
-    commands.add_parser("status", help="show the lock holder and the queue")
+        sub.add_argument("--deadline-min", type=float, default=50.0)
+        for flag, default in flags:
+            sub.add_argument(flag, type=float, default=default, help=argparse.SUPPRESS)
+    commands.add_parser("status", help="show the lock holder, the queue, and pending receipts")
     for name, text in (
         ("leave", "drop a PR from the queue"),
         ("renew", "keep a held take alive"),
@@ -872,7 +1109,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         for flag, default in (("--poll-seconds", 5.0), ("--queue-grace-seconds", 900.0), ("--hold-seconds", 2700.0)):
             sub.add_argument(flag, type=float, default=default, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    if args.command == "run" and not 0 < args.deadline_min * 60 < MAX_DEADLINE_SECONDS:
+    if args.command == "verify" and args.sha and not re.fullmatch(r"[0-9a-f]{40}", args.sha):
+        parser.error("verify takes a full 40-character merge sha")
+    if args.command in ("run", "verify") and not 0 < args.deadline_min * 60 < MAX_DEADLINE_SECONDS:
         parser.error(f"--deadline-min must be above 0 and below {MAX_DEADLINE_SECONDS // 60}")
     return args
 
@@ -883,23 +1122,26 @@ def stop(signum: int, _frame: object) -> None:
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
+    gate = None
     try:
         if args.state_dir is None:
             args.state_dir = default_state_dir()
         gate = Gate(args)
-        if args.command in ("run", "hold"):
+        if args.command in ("run", "verify", "hold"):
             signal.signal(signal.SIGTERM, stop)
             signal.signal(signal.SIGINT, stop)
-        commands = {"run": run, "hold": keep_hold, "take": take, "renew": renew,
+        commands = {"run": run, "verify": verify_command, "hold": keep_hold, "take": take, "renew": renew,
                     "release": release, "leave": leave, "status": status}
         return commands[args.command](gate)
     except GateExit as error:
-        if error.code > 128:
-            if gate.merged:
-                say(f"{error} after the merge call succeeded; merged")
-                return 0
-            note = "merge may have landed; re-run to read the PR state" if gate.merge_started else "no merge started"
-            error = GateExit(error.code, f"{error}; {note}")
+        if gate is not None and gate.merged:
+            error = GateExit(PENDING, f"{error}; merged, main not verified yet: run verify")
+        elif args.command == "verify" and error.code != USAGE:  # refused, requeue, or a signal
+            error = GateExit(error.code if error.code > 128 else PENDING, f"{error}; main not verified yet: re-run verify")
+        elif gate is not None and gate.merge_started:
+            error = GateExit(error.code, f"{error}; merge may have landed: the next run or verify settles its receipt")
+        elif error.code > 128:
+            error = GateExit(error.code, f"{error}; no merge started")
         say(f"exit {error.code}: {error}")
         return error.code
 
