@@ -69,14 +69,11 @@ def _finalize_result(
     while calls and len(json.dumps(projection).encode()) > FRAME:
         calls.pop()
         projection["omitted_calls"] += 1
-    if error:
-        for row in calls:
-            if (diagnostic := row.get("error")) is not None:
-                content += f"\nNested call {row['index']}: {row['name']} ({diagnostic['kind']}"
-                if "exit_code" in diagnostic:
-                    content += f", exit {diagnostic['exit_code']}"
-                content += ")."
-                break
+    failed = next(filter(lambda row: row.get("error") is not None, calls), {})
+    diagnostic = failed.get("error", {})
+    exit_suffix = f", exit {diagnostic['exit_code']}" if "exit_code" in diagnostic else ""
+    if failed:
+        content += f"\nNested call {failed['index']}: {failed['name']} ({diagnostic['kind']}{exit_suffix})."
     return {"content": [text_block(content)], "isError": error,
             "structuredContent": {"code_mode": projection}}
 
