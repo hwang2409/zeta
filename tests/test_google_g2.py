@@ -370,7 +370,7 @@ raise SystemExit(main(['subscription-proxy', '--port', '0']))
         proc.terminate()
         stdout, stderr = await asyncio.wait_for(proc.communicate(), 10)
         assert proc.returncode == 0 and not stdout and not path.exists()
-        assert b'subscription proxy failure: {"stage":"local"}\n' in stderr
+        assert b'subscription proxy failure: {"stage":"local","reason":"backend"}\n' in stderr
         assert b"unexpected Google side effect" not in stderr
         assert desc["bearer"].encode() not in stderr and b"prompt-canary" not in stderr
     finally:
@@ -392,4 +392,4 @@ async def test_fixed_exception_at_completion_seam(tmp_path, monkeypatch, capsys,
     monkeypatch.setattr(runtime.ProxyRuntime, "_backend", failure)
     async with listener(tmp_path) as (_, desc):
         assert_error(await exchange(desc, gemini_wire(desc)), status, fault=fault)
-    assert 'subscription proxy failure: {"stage":"local"}\n' in capsys.readouterr().err
+    assert 'subscription proxy failure: {"stage":"local","reason":"backend"}\n' in capsys.readouterr().err

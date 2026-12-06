@@ -781,9 +781,11 @@ def publish_project_association(
     if previous_project_id is not None and previous_project_id != project_id:
         from ..transcript_search.index import delete_indexed_session
 
-        delete_indexed_session(
+        index_repair = delete_indexed_session(
             manager.project_registry.root, previous_project_id, current.session_id
         )
+        if index_repair is not None:
+            logger.warning("%s", index_repair)
 
 
 __all__ = [

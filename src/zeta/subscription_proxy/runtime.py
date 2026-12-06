@@ -8,8 +8,9 @@ import signal
 import stat
 import time
 from collections import deque
+from collections.abc import Iterator
 from concurrent.futures import Future
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from http import HTTPStatus
 from ipaddress import ip_address
 from pathlib import Path
@@ -35,7 +36,15 @@ from ..runtime.offload import await_joined_offload
 from . import anthropic, chat, gemini, request, routing
 from .codex_child import CodexStartupError
 from .codex_wire import CodexWire, send_error
-from .errors import Fault, Rejected, classify, record_failure, request_diagnostics
+from .errors import (
+    Fault,
+    Reason,
+    Rejected,
+    classify,
+    record_failure,
+    request_diagnostics,
+    stream_rejected,
+)
 from .errors import status as _status
 from .responses import MODEL, InvalidResponses, ResponsesLimit, rewrite_request
 from .status import NS, ProcessStatusSnapshot
@@ -90,7 +99,8 @@ class _SSEStream:
             raise
 
     async def send(self, run, event) -> None:
-        frame = self._projection.delta(event)
+        with _projecting(event):
+            frame = self._projection.delta(event)
         if frame is None:
             return
         if not self.started:
@@ -104,11 +114,13 @@ class _SSEStream:
 
     async def finish(self, event) -> None:
         if not self.started:
-            raise Rejected(Fault.UPSTREAM)
-        if isinstance(self._projection, anthropic.Stream):
-            await self._write(self._projection.finish(event))
-        else:
-            await self._write(self._projection.chunk({}, event.data["stop_reason"]) + b"data: [DONE]\n\n")
+            raise Rejected(Fault.UPSTREAM, upstream_response=event.upstream_response, reason=Reason.TERMINAL)
+        with _projecting(event):
+            if isinstance(self._projection, anthropic.Stream):
+                frame = self._projection.finish(event)
+            else:
+                frame = self._projection.chunk({}, event.data["stop_reason"]) + b"data: [DONE]\n\n"
+        await self._write(frame)
 
     async def failure(self, fault: Fault) -> None:
         if isinstance(self._projection, anthropic.Stream) and not self._writer.is_closing():
@@ -128,14 +140,36 @@ async def _terminal(run, output):
             limited = event.data.get("limit") == "subscription" or event.data.get("status_code") == 429
             raise Rejected(Fault.LIMITED if limited else Fault.UPSTREAM, upstream_response=event.upstream_response)
         elif terminal is not None:
-            raise Rejected(Fault.UPSTREAM, upstream_response=terminal.upstream_response)
+            raise Rejected(Fault.UPSTREAM, upstream_response=terminal.upstream_response, reason=Reason.TERMINAL)
         elif event.type is StreamEventType.MESSAGE_END:
             terminal = event
         elif output is not None:
             await output.send(run, event)
     if terminal is None:
-        raise Rejected(Fault.UPSTREAM)
+        raise Rejected(Fault.UPSTREAM, reason=Reason.TERMINAL)
     return terminal
+
+
+@contextmanager
+def _projecting(event, *invalid: type[Exception]) -> Iterator[None]:
+    try:
+        yield
+    except (Rejected, *invalid) as exc:
+        fault = exc.fault if isinstance(exc, Rejected) else Fault.UPSTREAM
+        raise Rejected(fault, upstream_response=event.upstream_response, reason=Reason.PROJECTION) from None
+
+
+def _failure_reason(error: Exception, fault: Fault, response, *, started: bool) -> Reason | None:
+    """Return the local stage of a completion failure, or None when the provider failed."""
+    if isinstance(error, Rejected) and error.reason is not None:
+        return error.reason
+    if stream_rejected(error):
+        return Reason.STREAM_PARSE
+    if started and fault in (Fault.UPSTREAM, Fault.LIMITED):
+        return None
+    if response is not None and not 200 <= response.status < 300:
+        return None
+    return Reason.INTERNAL if started else Reason.BACKEND
 
 
 class ProxyRuntime:
@@ -247,7 +281,7 @@ class ProxyRuntime:
             try:
                 writer.transport.set_write_buffer_limits(high=128 * 1024, low=64 * 1024)
                 if not await asyncio.to_thread(self._account.store.is_registered, account):
-                    record_failure()
+                    record_failure(reason=Reason.BACKEND)
                     await send_error(writer, "account_not_found")
                     return
                 if self._closing or connection.gone:
@@ -258,7 +292,7 @@ class ProxyRuntime:
                 self._admitted.discard(active)
                 connection.active = None
             return
-        record_failure()
+        record_failure(reason=Reason.REQUEST)
         if not connection.gone and not self._closing:
             await send_error(writer, code)
 
@@ -322,7 +356,7 @@ class ProxyRuntime:
                     try:
                         await self._serve_codex(connection, writer)
                     except Exception:  # noqa: BLE001 - no exception text at the proxy boundary
-                        record_failure(upstream=False)
+                        record_failure(reason=Reason.INTERNAL)
                 return
             while not (self._closing or connection.gone):
                 async with asyncio.timeout(request.IDLE_SECONDS):
@@ -334,7 +368,7 @@ class ProxyRuntime:
                         if await self._serve_request(connection, writer, first):
                             return
                     except Exception:  # noqa: BLE001 - no exception text at the proxy boundary
-                        record_failure(upstream=False)
+                        record_failure(reason=Reason.INTERNAL)
                         return
         except (OSError, TimeoutError, asyncio.CancelledError):
             return
@@ -375,12 +409,12 @@ class ProxyRuntime:
                 return True
             status, data = self._project_result(kind, request_id, result)
         except Rejected as exc:
-            record_failure()
+            record_failure(reason=Reason.REQUEST)
             status, data = self._project_result(kind, request_id, exc.fault)
             close = True
             retry = exc.fault is Fault.BUSY
         except TimeoutError:
-            record_failure()
+            record_failure(reason=Reason.REQUEST)
             status, data = self._project_result(kind, request_id, Fault.INVALID)
             close = True
         if connection.gone or writer.is_closing():
@@ -463,20 +497,21 @@ class ProxyRuntime:
                     if output is not None:
                         await output.finish(terminal)
                         return None
-                    try:
+                    with _projecting(terminal, ValueError, TypeError, AttributeError, RecursionError):
                         if isinstance(item, gemini.GeminiRequest):
                             payload = gemini.project(terminal)
                         else:
                             payload = projection.project(terminal) if projection else anthropic.project(terminal, item.model)
+                    try:
                         json.dumps(payload, allow_nan=False)
-                    except (ValueError, TypeError, AttributeError, RecursionError):
-                        raise Rejected(Fault.UPSTREAM, upstream_response=terminal.upstream_response) from None
+                    except (ValueError, TypeError, RecursionError):
+                        raise Rejected(Fault.UPSTREAM, upstream_response=terminal.upstream_response,
+                                       reason=Reason.SERIALIZATION) from None
                     return payload
             except Exception as exc:  # noqa: BLE001 - project errors without exception text
                 fault = classify(exc)
-                upstream = True if run is not None and fault in (Fault.UPSTREAM, Fault.LIMITED) else None
                 response = response_from_error(exc) or (terminal.upstream_response if terminal is not None else None)
-                record_failure(response, upstream=upstream)
+                record_failure(response, reason=_failure_reason(exc, fault, response, started=run is not None))
                 if output is not None and output.started:
                     await output.failure(fault)
                     return None
