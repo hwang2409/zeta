@@ -16,8 +16,10 @@ from scripts.check_merge_resolution import (
     _item_in,
     _source_parser,
     item_key,
-    main as cli_main,
     parse_revisions,
+)
+from scripts.check_merge_resolution import (
+    main as cli_main,
 )
 
 SCRIPT = Path(
