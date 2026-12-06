@@ -13,6 +13,8 @@ import sys
 from dataclasses import replace
 from enum import StrEnum
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -47,7 +49,11 @@ stop = None
 session = dict(session_id='disposable', provider='ollama', model='qwen3:4b')
 ID = 'disposable:1'
 def draw(state=None):
-    card = f'╭──────────────╮\r\n│ first-use native child · {state} │\r\n│ first-use native child tail │\r\n╰──────────────╯\r\n' if state else ''
+    if state and state != 'running':
+        card = (f'╭──────────────╮\r\n│ first-use native child :1 · {state} │\r\n'
+                '│ background child canceled │\r\n│ assistant: first-use native child tail │\r\n╰──────────────╯\r\n')
+    else:
+        card = f'╭──────────────╮\r\n│ first-use native child · {state} │\r\n│ first-use native child tail │\r\n╰──────────────╯\r\n' if state else ''
     text = '\x1b[2J\x1b[H' + card + ' › type a message...\r\n INSERT  ollama/qwen3:4b  allow  …/project  idle  0 (0%)'
     os.write(1, text.encode())
 def row(status):
@@ -888,3 +894,63 @@ async def test_interrupted_journal_append_cannot_freeze_pass(peer, monkeypatch, 
     assert final["assertions"] == {"first": "passed", "second": "pending"}
     assert [row["assertion"] for row in rows if "assertion" in row] == ["first"]
     assert final["cleanup"]["passed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "retained", "cosmetic", "wrong-title", "wrong-handle", "missing-handle", "wrong-state",
+    "false-state-token", "stale-running", "wrong-reason", "wrong-tail", "earlier-receipt",
+])
+async def test_native_terminal_card_from_retained_pane(case):
+    fixtures = Path(__file__).with_name("fixtures") / "first_use_runner"
+    live = (fixtures / "pr1922-live.txt").read_text()
+    terminal = (fixtures / "pr1922-terminal.txt").read_text()
+    changes = {
+        "cosmetic": ("child :1 · canceled · 1 turns", "child  :1  ·  canceled  ·  1 turn"),
+        "wrong-title": ("child :1 · canceled", "child extra :1 · canceled"),
+        "wrong-handle": ("child :1 · canceled", "child :10 · canceled"),
+        "missing-handle": ("child :1 · canceled", "child · canceled"),
+        "wrong-state": (":1 · canceled · 1 turns", ":1 · completed · 1 turns"),
+        "false-state-token": (":1 · canceled · 1 turns", ":1 · not canceled · 1 turns"),
+        "stale-running": (":1 · canceled · 1 turns", ":1 · canceled · running"),
+        "wrong-reason": ("│ background child canceled", "│ reason: background child canceled"),
+        "wrong-tail": ("assistant: first-use native child tail", "assistant: first-use native child tail extra"),
+    }
+    if case in changes:
+        before, after = changes[case]
+        assert before in terminal
+        terminal = terminal.replace(before, after, 1)
+    elif case == "earlier-receipt":
+        terminal = (fixtures / "earlier-completion.txt").read_text()
+
+    # Replay only observations in memory; never start a runner attempt or a peer.
+    runtime = SimpleNamespace(evidence=SimpleNamespace(enter=Mock()), retry=AsyncMock(
+        side_effect=runner.RunnerError("no more retained panes"),
+    ))
+    tui = runner.TuiObserver(runtime)
+    runtime.tmux_command = Mock(return_value=live)
+    runtime.observe = runner.Observation
+    started = runner.Observation(runner.Source.CHILD_LIST, {"run_id": "retained-session:1"})
+    terminal_serve = runner.Observation(runner.Source.CHILD_HISTORY, {
+        "receipt": {"text": "background child canceled"},
+        "history": {"messages": [{"role": "assistant", "content": [
+            {"type": "text", "text": "first-use native child tail"},
+        ]}]},
+    })
+    serve = SimpleNamespace(wait_started=AsyncMock(return_value=started), wait_running=AsyncMock(),
+                            wait_cancel_result=AsyncMock(), wait_terminal=AsyncMock(return_value=terminal_serve))
+
+    async def submit(text):
+        if text == "first-use-native-cancel":
+            runtime.tmux_command.return_value = terminal
+
+    ctx = SimpleNamespace(serve=AsyncMock(return_value=serve), submit_tui=submit, pass_assertion=Mock())
+    try:
+        await asyncio.wait_for(runner.native_child_cancel_scenario().journey(ctx, tui), 10)
+    except runner.RunnerError as exc:
+        assert case not in {"retained", "cosmetic"}, f"retained terminal card rejected: {exc}"
+        assert exc.last == runner.Observation(runner.Source.TUI, terminal)
+        assert "in state 'canceled'" in exc.expectation
+    else:
+        assert case in {"retained", "cosmetic"}, f"invalid terminal card accepted: {case}"
+        ctx.pass_assertion.assert_any_call(runner._Native.TERMINAL_TUI, runner.Observation(runner.Source.TUI, terminal))

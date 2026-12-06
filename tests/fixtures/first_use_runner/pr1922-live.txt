@@ -1,0 +1,17 @@
+  first-use-native-start
+
+
+  ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+  │ first-use native child · 0.1s · 2 turns · depth 1 · running                                                      │
+  │ user: first-use-native-child-task                                                                                │
+  │ assistant: first-use native child tail                                                                           │
+  │ tool: read path=first-use.txt                                                                                    │
+  │ read: done                                                                                                       │
+  ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+  first-use parent turn complete
+
+
+ › type a message...
+
+ INSERT  ollama/qwen3:4b  allow  …/project  idle  807 (2%)                                           /status · REDACTED
