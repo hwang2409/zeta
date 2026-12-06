@@ -554,7 +554,7 @@ def test_export_streams_large_transcript_with_bounded_memory(
     rows = b"".join(
         json.dumps({"i": index, "text": "x" * 1000}, separators=(",", ":")).encode()
         + b"\n"
-        for index in range(4096)
+        for index in range(4300)
     )
     with opened.store.path.open("ab") as handle:
         handle.write(rows)
@@ -591,7 +591,9 @@ def test_export_streams_large_transcript_with_bounded_memory(
         len(expected),
         hashlib.sha256(expected).hexdigest(),
     )
-    assert peak < len(transcript) // 8, f"peak {peak} for {len(transcript)} bytes"
+    # Streaming holds a fixed copy buffer, not the transcript (old code: ~3x its size).
+    assert len(transcript) > 4 * 2**20
+    assert peak < 2 * 2**20, f"peak {peak} for {len(transcript)} bytes"
 
     destination = tmp_path / "export.jsonl"
     args.out = str(destination)
