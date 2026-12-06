@@ -20,6 +20,7 @@ from .. import history_status, session_files
 from ..checkpoints import ConversationEntry
 from ..transcript_recovery import recovery_status
 from . import _row_history
+from ._history_rebuild import history_index_ready, join_history_index
 
 _HISTORY_PAGE_ATTEMPTS = 16
 
@@ -1120,92 +1121,6 @@ class HistoryIndex:
             self._closed = True
 
 
-def _rebuild_history_index(store: ConversationStore) -> None:
-    """Rebuild the sidecar from resident rows; runs only on the rebuild thread."""
-    if store._read_only:
-        observer = type(store)(
-            store.root_dir,
-            session_id=store.session_id,
-            _must_exist=True,
-            _read_only=True,
-            _history_index=store._history_index,
-        )
-        try:
-            with observer._append_lock(observer=True):
-                rows = observer._resident_rows
-                observer._sync_history_index(rows.stream_rows(rows.rows))
-        finally:
-            observer.close()
-        return
-    writer = store._new_persistent_durable_writer()
-    try:
-        with writer._append_lock():
-            rows = store._resident_rows
-            store._sync_history_index(rows.stream_rows(rows.rows))
-    finally:
-        writer.close()
-
-
-def _run_history_rebuild(store: ConversationStore) -> None:
-    try:
-        _rebuild_history_index(store)
-    except Exception:  # noqa: BLE001 -- derived state; the next read schedules again
-        store._history_index._mark_unavailable()
-    finally:
-        with store._history_rebuild_lock:
-            store._history_rebuild = None
-
-
-def _history_index_ready(store: ConversationStore) -> bool:
-    """Make the sidecar current without a full rebuild on the reader's thread.
-
-    A writer appends only the rows the index missed. Anything more starts, or
-    joins, the store's one background rebuild, and the reader answers from
-    resident rows until the rebuild installs the sidecar.
-    """
-    index = store._history_index
-    if index.available:
-        return True
-    with store._history_rebuild_lock:
-        settled = store._history_index_owner and not store._history_rebuild_open
-        if store._history_rebuild is not None or settled or store._closing or store._closed:
-            return False
-        if not store._read_only:
-            writer = store._new_persistent_durable_writer()
-            try:
-                with writer._append_lock():
-                    if index.catch_up_validated(
-                        store._history_index_facts(),
-                        store._resident_rows.lazy_branch(),
-                    ):
-                        return True
-            finally:
-                writer.close()
-        if store._history_rebuild_open:
-            store._history_rebuild = threading.Thread(
-                target=_run_history_rebuild,
-                args=(store,),
-                name=f"zeta-history-rebuild-{store.session_id}",
-                daemon=True,
-            )
-            store._history_rebuild.start()
-    return False
-
-
-def _join_history_index(
-    store: ConversationStore, cancel: threading.Event | None = None
-) -> bool:
-    """Wait for the store's one rebuild instead of starting a second one."""
-    if _history_index_ready(store):
-        return True
-    rebuild = store._history_rebuild
-    while rebuild is not None and rebuild.is_alive():
-        if cancel is not None and cancel.is_set():
-            return False
-        rebuild.join(0.05)
-    return _history_index_ready(store)
-
-
 def _read_stable_page(
     store: ConversationStore,
     index: HistoryIndex,
@@ -1444,15 +1359,6 @@ class HistoryPageStoreMixin:
             )
         )
 
-    def _settle_history_rebuild(self: ConversationStore) -> None:
-        """Stop scheduling rebuilds and cancel and join the running one."""
-        with self._history_rebuild_lock:
-            self._history_rebuild_open = False
-            rebuild = self._history_rebuild
-        if rebuild is not None:
-            self._history_index.cancel_rebuilds()
-            rebuild.join()
-
     def tui_history_search(
         self: ConversationStore,
         query: str,
@@ -1466,7 +1372,7 @@ class HistoryPageStoreMixin:
         for _attempt in range(_HISTORY_PAGE_ATTEMPTS):
             try:
                 # A search needs every row, so it has no resident answer.
-                if not _join_history_index(self, cancel):
+                if not join_history_index(self, cancel):
                     return ()
                 facts = self._history_index_facts()
                 result = index.tui_search(query, limit, facts, cancel)
@@ -1491,7 +1397,7 @@ class HistoryPageStoreMixin:
             return None
         for _attempt in range(2):
             try:
-                if not _history_index_ready(self):
+                if not history_index_ready(self):
                     break
                 facts = self._history_index_facts()
                 dependency = read(index, facts)
@@ -1515,19 +1421,9 @@ class HistoryPageStoreMixin:
     def tui_user_dependency(
         self: ConversationStore, before_seq: int
     ) -> ConversationEntry | None:
-        def resident(entry: ConversationEntry) -> ConversationEntry | None:
-            message = entry.data["message"]
-            metadata = message.get("metadata") or {}
-            return (
-                entry
-                if message.get("role") == "user"
-                and metadata.get("zeta.origin") != "harness_nudge"
-                else None
-            )
-
         return self._tui_dependency(
             lambda index, facts: index.user_dependency(before_seq, facts),
-            resident,
+            lambda entry: entry if _row_history.is_user_dependency(entry) else None,
             before_seq,
         )
 
@@ -1535,22 +1431,10 @@ class HistoryPageStoreMixin:
         self: ConversationStore, call_id: str, before_seq: int
     ) -> ConversationEntry | None:
         def resident(entry: ConversationEntry) -> ConversationEntry | None:
-            content = entry.data["message"].get("content")
-            if not _row_history.belongs_in_history(entry.type, entry.data) or not isinstance(
-                content, list
-            ):
-                return None
-            for block in reversed(content):
-                call = block.get("tool_call") if isinstance(block, Mapping) else None
-                if (
-                    isinstance(call, Mapping)
-                    and block.get("type") == "tool_use"
-                    and call.get("id") == call_id
-                ):
-                    return _tool_call_entry(
-                        entry.seq, entry.id, entry.parent_id, entry.lane, call
-                    )
-            return None
+            call = _row_history.tool_call_in(entry, call_id)
+            return None if call is None else _tool_call_entry(
+                entry.seq, entry.id, entry.parent_id, entry.lane, call
+            )
 
         return self._tui_dependency(
             lambda index, facts: index.tool_call_dependency(call_id, before_seq, facts),
@@ -1585,7 +1469,7 @@ class HistoryPageStoreMixin:
         if index is None or (self._read_only and not index.available):
             return None
         page = _read_stable_page(
-            self, index, request, index.tui_page, _history_index_ready
+            self, index, request, index.tui_page, history_index_ready
         )
         if page is None and not self._read_only:
             page = self._resident_tui_page(request)
@@ -1609,7 +1493,7 @@ class HistoryPageStoreMixin:
         if index is None or (self._read_only and not index.available):
             return None
         page = _read_stable_page(
-            self, index, request, index.page, _join_history_index
+            self, index, request, index.page, join_history_index
         )
         return (
             _row_history.overlay_resident_entries(self, page)

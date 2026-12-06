@@ -7,6 +7,7 @@ from typing import Self
 from ...storage_format import release_now
 from ..checkpoints import ConversationIntegrityError
 from ..checkpoints.mutation import unregister_conversation_target
+from ._history_rebuild import settle_history_rebuild
 
 
 class StoreLifecycleMixin:
@@ -16,7 +17,7 @@ class StoreLifecycleMixin:
         """Drain durable writers, then release this store's activity leases."""
         self.on_entries_installed = None
         if getattr(self, "_history_index_owner", False):
-            self._settle_history_rebuild()
+            settle_history_rebuild(self)
         if self._drain_durable_writes_for_close():
             if getattr(self, "_history_index_owner", False):
                 self._history_index.close()
