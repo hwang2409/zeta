@@ -209,7 +209,17 @@ def test_fast_path_detects_same_size_rewrite_with_restored_mtime(
         store.path,
         ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns),
     )
-    assert store.path.stat().st_ctime_ns != original_stat.st_ctime_ns
+    rewritten_stat = store.path.stat()
+    assert (
+        rewritten_stat.st_ino,
+        rewritten_stat.st_size,
+        rewritten_stat.st_mtime_ns,
+    ) == (original_stat.st_ino, original_stat.st_size, original_stat.st_mtime_ns)
+    # Linux stamps ctime from the coarse kernel clock, so a rewrite in the same
+    # tick keeps the observed ctime. Date the store's observation before the
+    # rewrite so only ctime tells them apart on every filesystem.
+    device, inode, ctime_ns = store._log_identity
+    store._log_identity = (device, inode, ctime_ns - 1)
 
     store._sync_log_without_waiting()
 
