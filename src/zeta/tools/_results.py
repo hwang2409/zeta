@@ -125,14 +125,6 @@ _ERROR_HINTS: dict[str, str] = {
     "canceled": "the tool call was canceled; retry only if still useful",
     "sandbox_violation": "retarget to a path inside the session cwd",
     "invalid_result": "the tool handler returned a malformed result",
-    "acp_config": "check the configured ACP Agent",
-    "acp_start": "check that the configured ACP Agent executable is available",
-    "acp_protocol": "check that the configured Agent supports ACP v1",
-    "acp_auth_required": "complete the configured ACP Agent login outside zeta",
-    "acp_timeout": "the external ACP Agent did not finish before the deadline",
-    "acp_canceled": "retry only if still useful",
-    "acp_limit": "reduce the requested work or output",
-
     "error": "",
 }
 _ERROR_KINDS: frozenset[str] = frozenset(_ERROR_HINTS)
