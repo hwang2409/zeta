@@ -87,7 +87,6 @@ jobs:
           fetch-depth: 0
       - uses: ./.github/workflows/pytest
         with:
-          python-version: "3.12"
           shard: ${{ matrix.shard }}
           shard-count: 2
       - name: Start fresh zeta on old home

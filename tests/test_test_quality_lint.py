@@ -1565,6 +1565,14 @@ def test_macos_ci_queues_main_pushes_without_pr_supersession() -> None:
     assert concurrency["cancel-in-progress"] is True
 
 
+def test_main_macos_shards_keep_runner_selected_python() -> None:
+    main = yaml.safe_load(Path(".github/workflows/ci.yml").read_text())
+    steps = main["jobs"]["macos-shards"]["steps"]
+    pytest_step = next(s for s in steps if s.get("uses") == "./.github/workflows/pytest")
+    # Main macOS is the only CI run on the runner's newest CPython; a pin hides it.
+    assert "python-version" not in pytest_step["with"]
+
+
 def test_ci_runs_quality_lint_for_pull_requests_and_main_pushes() -> None:
     workflow = Path(".github/workflows/ci.yml").read_text()
     step = workflow.split("- name: Reject new low-signal test patterns", 1)[1]
