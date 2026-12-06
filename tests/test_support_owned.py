@@ -8,7 +8,13 @@ from tests.support.owned import await_or_fail, owned_app
 
 
 class _VirtualClockSelector(selectors.DefaultSelector):
-    """Poll without blocking; advance the clock by the timer wait when idle."""
+    """Poll without blocking; advance the clock by the timer wait when no fd is ready.
+
+    It does not see thread-pool work or a child process that has not written
+    yet, and it jumps over both.
+    """
+
+    # shortcut: valid only for tests that use events, tasks, and timers; upgrade it before reusing it for threads, subprocesses, or MCP.
 
     now = 0.0
 
@@ -20,7 +26,7 @@ class _VirtualClockSelector(selectors.DefaultSelector):
 
 
 class _VirtualClockLoop(asyncio.SelectorEventLoop):
-    """Loop whose timers fire when nothing else is ready, without real waiting."""
+    """Loop whose timers fire without real waiting when no callback or fd is ready."""
 
     def __init__(self) -> None:
         self._clock = _VirtualClockSelector()
