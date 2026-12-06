@@ -3789,7 +3789,13 @@ error code and message. Provider status and origin remain internal.
   nothing; otherwise it is `null`. Bash structured content includes `exit_code`,
   `stdout`, `stderr`, `stdout_truncated`, `stderr_truncated`, and `cwd_after`.
   These fields describe retained output; spill paths and spill bytes are never
-  sent. Tool-result image blocks become metadata stubs with `type`, `mimeType`,
+  sent. On a `code` failure, retained `code_mode.calls` entries for failed nested
+  calls can include `error` with `class`, `kind`, and optional `exit_code`,
+  `timed_out`, and opaque `spill_id`. The ID identifies an existing artifact; it
+  is not a path or read credential. These entries report observed failures,
+  not which one caused the trap. `code_mode.omitted_calls` counts entries removed
+  to fit the projection budget. Tool-result image blocks become metadata stubs
+  with `type`, `mimeType`,
   and `data_omitted: true`. Optional fields are `caption`, `width`, `height`, and
   `size`; unknown image size is omitted.
 

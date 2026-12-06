@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import TYPE_CHECKING
 
 from ...protocol.types import ToolCall, ToolResult
 from ...runtime.execution import NestedToolParent, ToolExecutionContext
-from .._results import text_block
+from .._results import _ERROR_KINDS, text_block
 from ._guest import FRAME, GuestError, run_guest
 
 if TYPE_CHECKING:
@@ -30,6 +31,30 @@ def _bounded_output(data: bytes) -> str:
         size //= 2
 
 
+def _nested_error(result: ToolResult, error_class: str) -> dict[str, str | int | bool]:
+    # Only copy closed categories, process scalars and the generated spill ID.
+    structured = result.structured_content or {}
+    error = structured.get("error")
+    kind = error.get("kind") if isinstance(error, dict) else None
+    diagnostic: dict[str, str | int | bool] = {
+        "class": error_class,
+        "kind": "canceled" if result.is_canceled else
+        kind if isinstance(kind, str) and kind in _ERROR_KINDS else "error",
+    }
+    exit_code = structured.get("exit_code")
+    if type(exit_code) is int and -(2**31) <= exit_code < 2**31:
+        diagnostic["exit_code"] = exit_code
+    timed_out = structured.get("timed_out")
+    if type(timed_out) is bool:
+        diagnostic["timed_out"] = timed_out
+    for block in result.content_blocks or ():
+        path = block.get("spill_path")
+        if isinstance(path, str) and (match := re.fullmatch(r"-([0-9a-f]{32})\.txt", path[-37:])):
+            diagnostic["spill_id"] = match[1]
+            break
+    return diagnostic
+
+
 async def _code(arguments, abort_signal, *, execution_context: ToolExecutionContext):
     call = execution_context.tool_call
     execute = execution_context.nested_tool_executor
@@ -48,14 +73,13 @@ async def _code(arguments, abort_signal, *, execution_context: ToolExecutionCont
             if isinstance(error, dict) and error.get("kind") == "denied" else "ToolError"
         )
         unexposed = result.content.startswith(f"tool {name!r} is not exposed to code mode")
-        if not unexposed:
+        if name in execute.exposed_names and not unexposed:
             summary = f"{name}: {state} ({len(result.content.encode(errors='surrogatepass'))} bytes)"
+            row = {"id": inner_id, "name": name, "index": index, "state": state, "summary": summary}
             if state != "completed":
-                summary += f" [{error_class}]"
-            summaries.append({
-                "id": inner_id, "name": name, "index": index,
-                "state": state, "summary": summary,
-            })
+                row["summary"] += f" [{error_class}]"
+                row["error"] = _nested_error(result, error_class)
+            summaries.append(row)
         if result.is_error or result.is_canceled:
             return {"ok": False, "error": {
                 "name": error_class,
@@ -77,6 +101,9 @@ async def _code(arguments, abort_signal, *, execution_context: ToolExecutionCont
         error = True
         content = str(exc) or "code mode wall deadline exceeded"
     summaries.sort(key=lambda summary: summary["index"])
+    if not error:
+        for row in summaries:
+            row.pop("error", None)
     projection = {
         "version": 1, "state": "error" if error else "completed",
         "source_sha256": hashlib.sha256(source.encode(errors="surrogatepass")).hexdigest(),
@@ -85,6 +112,14 @@ async def _code(arguments, abort_signal, *, execution_context: ToolExecutionCont
     while summaries and len(json.dumps(projection).encode()) > FRAME:
         summaries.pop()
         projection["omitted_calls"] += 1
+    if error:
+        for row in summaries:
+            if (diagnostic := row.get("error")) is not None:
+                content += f"\nNested call {row['index']}: {row['name']} ({diagnostic['kind']}"
+                if "exit_code" in diagnostic:
+                    content += f", exit {diagnostic['exit_code']}"
+                content += ")."
+                break
     return {"content": [text_block(content)], "isError": error,
             "structuredContent": {"code_mode": projection}}
 
