@@ -114,3 +114,25 @@ def test_synthetic_production_replay(tmp_path):
     for cycle in semantic['cycles']:
         assert all(after['estimated_tokens'] <= 32_000 for after in cycle['after'])
         assert cycle['markers'][-1]['seq'] == cycle['memory']['cursor']
+
+
+def test_restore_returns_the_home_to_its_fresh_copy(tmp_path):
+    home, store = tmp_path / 'home', tmp_path / 'store'
+    session = home / 'sessions' / 's'
+    (session / 'agents').mkdir(parents=True)
+    (session / 'conversation.jsonl').write_text('row\n')
+    (session / 'memory-reconcile.json').write_text('{}')
+    (session / 'agents' / 'child.jsonl').write_text('child\n')
+    initial = replay.snapshot(home, store, Path('sessions', 's', 'agents'))
+    assert not (store / 'sessions' / 's' / 'agents').exists()
+    with (session / 'conversation.jsonl').open('a') as transcript:
+        transcript.write('fixture\n')
+    (session / 'memory-reconcile.json').unlink()
+    (home / 'projects' / 'p_new').mkdir(parents=True)
+    (home / 'projects' / 'p_new' / 'entries.jsonl').write_text('{}')
+    replay.restore(home, store, initial)
+    assert replay.scan(home) == initial
+    assert (session / 'conversation.jsonl').read_text() == 'row\n'
+    (session / 'agents' / 'child.jsonl').write_text('changed\n')
+    with pytest.raises(replay.ReplayError, match='outside the snapshot'):
+        replay.restore(home, store, initial)

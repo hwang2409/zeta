@@ -1,12 +1,17 @@
-"""Private production replay of one retained session at one token budget.
+"""Private production replay of one retained session: alternating base/candidate runs.
 
 Run only through the session replay owner, which copies the closed session into
-a temporary ZETA_HOME and deletes it afterwards; this driver never copies data:
+a temporary ZETA_HOME and deletes it afterwards; this driver never copies data
+out of the live home:
 
   uv run python scripts/bench/replay_session.py --session ID -- \
-    .venv/bin/python -I -S scripts/bench/memory_context_replay.py --session ID ...
+    .venv/bin/python -I -S scripts/bench/memory_context_replay.py --session ID \
+    --budget 32000 --pairs N --base BASE_WORKTREE --candidate CANDIDATE_WORKTREE --output RESULT
 
-Hold the shared bench.lock while running.
+The outer process snapshots the copied home once, restores it before every run
+and starts each tree's own virtualenv python on this driver with --tree. Run 1
+sees the fresh copy; later runs see the restored copy. Hold the shared
+bench.lock while running.
 """
 
 from __future__ import annotations
@@ -19,7 +24,9 @@ import logging
 import os
 import re
 import resource
+import shutil
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -468,14 +475,8 @@ def git(tree, *args):
                                         'GIT_CONFIG_NOSYSTEM': '1', 'GIT_OPTIONAL_LOCKS': '0'}).strip()
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--tree', type=Path, required=True, help='pristine production checkout')
-    parser.add_argument('--sha', required=True, help='expected full production commit SHA')
-    parser.add_argument('--session', required=True, help='retained session ID copied by replay_session.py')
-    parser.add_argument('--budget', type=int, required=True, choices=(32_000, 200_000))
-    parser.add_argument('--output', type=Path, required=True, help='new private JSONL result file')
-    args = parser.parse_args()
+def run_one(args):
+    """Child: one guarded production journey; its result row goes to stdout."""
     require(sys.flags.isolated and sys.flags.no_site and not sys.flags.optimize,
             'start with the worktree virtualenv python -I -S')
     venv = Path(sys.executable).parent.parent
@@ -494,16 +495,10 @@ def main():
                   'driver_sha256': file_digest(driver), 'python': sys.version.split()[0],
                   'platform': sys.platform}
     login = Path.home()
-    home = Path(os.environ.get('ZETA_HOME', login / '.zeta')).resolve(strict=True)
-    live = (login / '.zeta').resolve()
-    require(home != live and not home.is_relative_to(live) and not home.is_relative_to(login),
-            'run through scripts/bench/replay_session.py; ZETA_HOME must be its temporary copy')
+    home = replay_home(login)
     session_dir = home / 'sessions' / args.session
-    result_dir = login / '.zeta' / 'scratch' / 'perf' / 'bench-memory-context-1887'
-    require(result_dir.resolve(strict=True) == result_dir and args.output.parent == result_dir,
-            'output must be in the private replay results directory')
     os.umask(0o077)
-    with args.output.open('xb') as output:
+    with os.fdopen(sys.stdout.fileno(), 'wb', closefd=False) as output:
         phase = 'offline setup'
         guard = OfflineGuard(login)
         try:
@@ -526,12 +521,14 @@ def main():
             meta = json.loads((session_dir / FILES[0]).read_bytes())
             shape['system_prompt_tokens'] = estimated_text_tokens(meta.get('system_prompt') or '')
             phase = 'production journey'
+            start = time.perf_counter_ns()
             semantic, timings = asyncio.run(replay(home, args.session, args.budget))
+            journey_ms = (time.perf_counter_ns() - start) / 1e6
             require(not guard.attempts, 'production attempted forbidden access')
             output.write(encode({'budget': args.budget, **provenance, 'import': str(imported),
                                  'session': args.session, 'input': shape,
                                  'pressure_bytes': len(PRESSURE), 'oracle': semantic,
-                                 'resources': {'cycle_ms': timings, 'load1': os.getloadavg()[0],
+                                 'resources': {'journey_ms': journey_ms, 'cycle_ms': timings, 'load1': os.getloadavg()[0],
                                                'rss_high_water': resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
                                                'final_transcript_bytes': (session_dir / FILES[1]).stat().st_size}}) + b'\n')
         except Exception as exc:  # noqa: BLE001 - every failure becomes one payload-free result row
@@ -553,6 +550,109 @@ def main():
                   file=sys.stderr)
             return 1
     return 0
+
+
+def replay_home(login):
+    home = Path(os.environ.get('ZETA_HOME', login / '.zeta')).resolve(strict=True)
+    live = (login / '.zeta').resolve()
+    require(home != live and not home.is_relative_to(live) and not home.is_relative_to(login)
+            and home.parent.name.startswith('zeta-replay-'),
+            'run through scripts/bench/replay_session.py; ZETA_HOME must be its temporary copy')
+    return home
+
+
+def scan(home):
+    """Every path under the home: (size, mtime_ns) for non-directories, None for directories."""
+    paths = {}
+    for path in home.rglob('*'):
+        info = path.lstat()
+        paths[path.relative_to(home)] = None if stat.S_ISDIR(info.st_mode) else (info.st_size, info.st_mtime_ns)
+    return paths
+
+
+def snapshot(home, store, skip):
+    """Copy every file outside `skip` (the large child-agent tree) into `store`; return the fresh scan."""
+    initial = scan(home)
+    for rel, info in initial.items():
+        if info is not None and not rel.is_relative_to(skip):
+            (store / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(home / rel, store / rel)
+    return initial
+
+
+def restore(home, store, initial):
+    """Delete what a run created, copy back what it changed, and prove the home equals the fresh copy."""
+    current = scan(home)
+    for rel in sorted(current.keys() - initial.keys(), reverse=True):  # children before their directory
+        (home / rel).rmdir() if current[rel] is None else (home / rel).unlink()
+    for rel, info in initial.items():
+        if info is not None and current.get(rel) != info:
+            require((store / rel).is_file(), 'a run changed a file outside the snapshot')
+            (home / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(store / rel, home / rel)
+    require(scan(home) == initial, 'restored replay home differs from the fresh copy')
+
+
+def oracle_digest(oracle):
+    """Canonical behavior oracle: eviction-plan diagnostics are excluded, everything else must match."""
+    oracle = json.loads(encode(oracle))
+    for cycle in oracle['cycles']:
+        for marker in cycle['markers']:
+            marker.pop('plans', None)
+    return digest(oracle)
+
+
+def run_pairs(args):
+    """Outer: alternate base and candidate runs (ABBA) on one restored copy; one row per run."""
+    login = Path.home()
+    home = replay_home(login)
+    result_dir = login / '.zeta' / 'scratch' / 'perf' / 'bench-memory-context-1887'
+    require(result_dir.resolve(strict=True) == result_dir and args.output.parent == result_dir,
+            'output must be in the private replay results directory')
+    trees = {'base': args.base.resolve(strict=True), 'candidate': args.candidate.resolve(strict=True)}
+    shas = {label: git(tree, 'rev-parse', 'HEAD') for label, tree in trees.items()}
+    store = home.parent / 'pairs-snapshot'
+    os.umask(0o077)
+    store.mkdir()
+    initial = snapshot(home, store, Path('sessions', args.session, 'agents'))
+    with args.output.open('xb') as output:
+        for pair in range(args.pairs):
+            for label in ('base', 'candidate') if pair % 2 == 0 else ('candidate', 'base'):
+                restore(home, store, initial)
+                tree = trees[label]
+                start = time.perf_counter_ns()
+                child = subprocess.run([str(tree / '.venv' / 'bin' / 'python'), '-I', '-S', str(Path(__file__).resolve()),
+                                        '--tree', str(tree), '--sha', shas[label], '--session', args.session,
+                                        '--budget', str(args.budget)], stdout=subprocess.PIPE, check=False)
+                wall_ms = (time.perf_counter_ns() - start) / 1e6
+                lines = child.stdout.splitlines()
+                row = json.loads(lines[-1]) if lines else {}
+                oracle = 'oracle' in row and oracle_digest(row['oracle'])
+                output.write(encode({'pair': pair, 'label': label, 'tree': str(tree), 'exit': child.returncode,
+                                     'process_ms': wall_ms, 'oracle_digest': oracle, 'row': row}) + b'\n')
+                output.flush()
+                print(f'pair {pair} {label} exit {child.returncode} journey_ms '
+                      f'{oracle and row["resources"]["journey_ms"]:.0f} oracle {oracle and oracle[:12]}', flush=True)
+                require(child.returncode == 0 and oracle, f'{label} run failed in pair {pair}')
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--session', required=True, help='retained session ID copied by replay_session.py')
+    parser.add_argument('--budget', type=int, required=True, choices=(32_000, 200_000))
+    parser.add_argument('--pairs', type=int, default=1)
+    parser.add_argument('--base', type=Path, help='pristine base production worktree')
+    parser.add_argument('--candidate', type=Path, help='pristine candidate production worktree')
+    parser.add_argument('--output', type=Path, help='new private JSONL result file')
+    parser.add_argument('--tree', type=Path, help=argparse.SUPPRESS)  # child run, started by the outer loop
+    parser.add_argument('--sha', help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.tree:
+        require(args.sha, 'child run requires --sha')
+        return run_one(args)
+    require(args.base and args.candidate and args.output and args.pairs > 0, 'pairs run requires --base, --candidate, --output')
+    return run_pairs(args)
 
 
 if __name__ == '__main__':
