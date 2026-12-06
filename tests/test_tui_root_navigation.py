@@ -2170,11 +2170,20 @@ async def test_text_streamed_under_the_head_row_survives_an_older_load(
             app._print(Text(f"livemark {row}"))
         await driver.settle("idle at the live tail")
         assert all(d.key.startswith("live:") for d in pager.descriptors), pager.descriptors
-        await app._load_transcript_page(direction="older")
-        resident = [str(unit.value) for page in pager.pages for unit in page.units]
+        # Any page load repaints the view from the pager; then its top row is resident.
+        app._render_active_resident_history()
+        await driver.settle("idle after the repaint")
+        oldest = pager.descriptors[0].key
+        for _press in range(100):
+            await driver.send(PAGE_UP)
+            await driver.settle("idle after PageUp")
+            if pager.descriptors[0].key != oldest:
+                break
+        else:
+            raise AssertionError(f"PageUp never loaded older rows:\n{driver.screen()}")
         # The older page ends before the head row, so its stored form cannot replace the text.
-        assert "streamed under the head" in resident, (
-            "an older load replaced the streamed text with its stored row"
+        assert "streamed under the head" in driver.screen(), (
+            f"an older load replaced the streamed text with its stored row:\n{driver.screen()}"
         )
 
 

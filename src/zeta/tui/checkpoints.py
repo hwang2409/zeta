@@ -721,8 +721,8 @@ class CheckpointTranscriptMixin:
             for unit in page.units
             if hasattr(unit.value, "type")
         )
-        live_values = tuple(
-            unit.value
+        live_units = tuple(
+            unit
             for page in pages
             for unit in page.units
             if not hasattr(unit.value, "type")
@@ -736,8 +736,13 @@ class CheckpointTranscriptMixin:
                 pass
         finally:
             self._rendering_history = False
-        if live_values:
-            self._transcript.adopt_units(live_values)
+        for unit in live_units:
+            # A printed row of a stored entry keeps its identity, so the view can
+            # be restored to it after the next repaint; notices have none.
+            if not unit.entry_id.startswith("live:"):
+                self._transcript.begin_history_entry(unit.entry_id, unit.unit_ordinal)
+            self._transcript.adopt_units((unit.value,))
+            self._transcript.end_history_entry()
         # The root pager is bound again; publish held rows in delivery order.
         self._root_notices.replay()
         self._settle_tui_notifications(settled_notifications)
