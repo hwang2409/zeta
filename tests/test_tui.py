@@ -8622,6 +8622,40 @@ def test_main_exits_on_ctrl_d_at_empty_prompt(tmp_path: Path) -> None:
                 reap_process(process, timeout=10)
 
 
+def test_startup_retention_card_stays_inside_the_alternate_screen(tmp_path: Path) -> None:
+    # ZETA-130: a card published before the full screen went to patched stdout; a
+    # late flush left and re-entered the alternate screen around the first paint.
+    with open_pty() as (master_fd, slave_fd):
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "tests.support.scripted_tui_late_stdout",
+                "--provider",
+                "codex",
+            ],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            env=_fixed_terminal_env(tmp_path / "zeta-home"),
+            close_fds=True,
+        )
+        try:
+            output = bytearray()
+            read_pty_until(master_fd, b" \xe2\x80\xba ", process=process, output=output)
+            read_pty_until(master_fd, b"retention", process=process, output=output)
+            os.write(master_fd, b"\x04")
+            read_pty_until(master_fd, b"resume with:", process=process, output=output)
+            reap_process(process, timeout=10)
+            assert process.returncode == 0
+            assert output.count(b"\x1b[?1049h") == 1, bytes(output)
+            assert output.index(b"retention") < output.index(b"\x1b[?1049l")
+        finally:
+            if process.poll() is None:
+                process.kill()
+                reap_process(process, timeout=10)
+
+
 def test_main_pty_emits_vim_cursor_shapes_and_resets_on_toggle(
     tmp_path: Path,
 ) -> None:
