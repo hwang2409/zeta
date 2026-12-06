@@ -49,7 +49,7 @@ def test_shards_partition_the_full_collection_and_import_only_their_files(pytest
     full, imported, _ = collected()
     assert len(full) == _CASES * 10
     assert sorted(imported) == sorted((*known, split, *unknown))
-    for count in (2, 4):
+    for count in (2, 4, 8):
         plan = pytest_shard.ShardPlan(data["files_ms"], data["split_tests_ms"], 1, count)
         combined, split_counts, reports = Counter(), Counter(), []
         for shard in range(1, count + 1):

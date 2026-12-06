@@ -1,4 +1,4 @@
-"""scripts/pr_coverage.py: a main push skips Ubuntu shards only on proven PR coverage."""
+"""scripts/pr_coverage.py: a main push skips the py3.14 shards only on proven PR coverage."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import importlib.util
 from pathlib import Path
 
 import pytest
+import yaml
 
 SPEC = importlib.util.spec_from_file_location("pr_coverage", Path(__file__).parents[1] / "scripts/pr_coverage.py")
 pr_coverage = importlib.util.module_from_spec(SPEC)
@@ -114,3 +115,15 @@ def test_anything_unproven_runs_the_shards(break_it) -> None:
     result = decide(responses)
     assert result["covered"] is False, result
     assert "run" in pr_coverage.summary(result).splitlines()[0]
+
+
+def test_shards_match_the_ci_py314_shard_job_names() -> None:
+    # A rename or shard-count change that misses SHARDS would silently stop every skip.
+    job = yaml.safe_load((Path(__file__).parents[1] / ".github/workflows/ci.yml").read_text())["jobs"]["ubuntu-py314-shards"]
+    matrix = job["strategy"]["matrix"]
+    names = {
+        job["name"].replace("${{ matrix.python-version }}", version).replace("${{ matrix.shard }}", str(shard))
+        for version in matrix["python-version"]
+        for shard in matrix["shard"]
+    }
+    assert names == pr_coverage.SHARDS
