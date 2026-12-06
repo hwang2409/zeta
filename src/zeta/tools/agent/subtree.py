@@ -345,7 +345,7 @@ def read_status_result(
         _is_finished_agent_status,
         _lost_agent_status,
         _project_agent_status,
-        _read_agent_transcript,
+        _read_agent_messages,
         _read_child_lifecycle,
         _sanitize_status_reason,
         _status_response,
@@ -371,7 +371,7 @@ def read_status_result(
     children = []
     for handle, child_path in receipts.items():
         try:
-            _read_agent_transcript(child_path, None)
+            _read_agent_messages(child_path)
             lifecycle_read, owner_state = _read_child_lifecycle(store, child_path)
             if isinstance(lifecycle_read, MissingAgentLifecycle):
                 item = _unreadable_agent_status(

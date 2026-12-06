@@ -330,18 +330,18 @@ def _read_child_lifecycle(
     return read_child_lifecycle(store, child_path, read_state=read_agent_lifecycle_state)
 
 
-def _read_agent_transcript(
+def _read_agent_messages(
     child_path: Path,
-    cached: tuple[tuple[int, int, int], str] | None,
-) -> tuple[tuple[int, int, int], str, bool]:
+    cached_key: tuple[int, int, int] | None = None,
+) -> tuple[tuple[int, int, int], list[Message] | None, bool]:
     try:
         with session_root(child_path) as directory_fd:
             fd = open_session_file(directory_fd, "conversation.jsonl", os.O_RDONLY)
             with os.fdopen(fd, "rb") as handle:
                 before = os.fstat(handle.fileno())
                 key = (before.st_ino, before.st_size, before.st_mtime_ns)
-                if cached is not None and cached[0] == key:
-                    return (*cached, True)
+                if key == cached_key:
+                    return key, None, True
                 raw = handle.read()
                 after = os.fstat(handle.fileno())
             after_key = (after.st_ino, after.st_size, after.st_mtime_ns)
@@ -388,10 +388,22 @@ def _read_agent_transcript(
             for entry in reversed(branch)
             if entry.type == "message"
         ]
-        output = _serialize_agent_transcript(messages)
-        return after_key, output, after_key == key
+        return after_key, messages, after_key == key
     except (OSError, ValueError, ConversationIntegrityError) as exc:
         raise ValueError("could not read child transcript") from exc
+
+
+def _read_agent_transcript(
+    child_path: Path,
+    cached: tuple[tuple[int, int, int], str] | None,
+) -> tuple[tuple[int, int, int], str, bool]:
+    key, messages, cacheable = _read_agent_messages(
+        child_path, cached[0] if cached is not None else None
+    )
+    if messages is None:
+        assert cached is not None
+        return (*cached, True)
+    return key, _serialize_agent_transcript(messages), cacheable
 
 
 def _read_agent_output(
