@@ -2000,6 +2000,7 @@ async def _walk(
             if not entry_id.startswith("live:")
         ]
         seen.update(rows)
+        assert rows, f"{what}: no stored row is resident, so no paging edge is left"
         assert len(pager.descriptors) <= pager.max_pages, f"{what}: over the page cap"
         assert rows == list(range(rows[0], rows[0] + len(rows))), (
             f"{what}: resident rows are not one gapless run: {rows}"
