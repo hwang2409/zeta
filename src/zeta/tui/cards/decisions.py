@@ -38,12 +38,14 @@ def _cells(text: str) -> int:
 def _truncate_text(text: str, width: int) -> str:
     if width <= 1:
         return "…"[:width]
-    result = ""
-    for character in text:
-        if _cells(result + character + "…") > width:
-            break
-        result += character
-    return result + "…"
+    if text.isascii() and text.isprintable():
+        return text[: width - 1] + "…"
+    cells = _cells("…")
+    for index, character in enumerate(text):
+        cells += max(0, get_cwidth(character))
+        if cells > width:
+            return text[:index] + "…"
+    return text + "…"
 
 
 def _labelled_text(label: str, text: str, width: int, style: str) -> list[FragmentLine]:

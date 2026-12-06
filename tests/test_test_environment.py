@@ -98,20 +98,8 @@ def test_source_only_session_guards_the_collection_home(tmp_path: Path, mode: st
     shutil.copyfile(repo / "conftest.py", conftest)
     options = []
     if mode == "ci-shard":
-        # #1931 is separate; exercise selection at the same pytest hook seam.
-        options = ["-p", "no:tests.support.pytest_shard", "--ci-shard", "1"]
-        with conftest.open("a", encoding="utf-8") as stream:
-            stream.write(
-                "\ndef pytest_addoption(parser):\n"
-                "    parser.addoption('--ci-shard', type=int, choices=range(1, 5))\n"
-                "def pytest_collection_modifyitems(config, items):\n"
-                "    shard = config.getoption('--ci-shard')\n"
-                "    selected = [item for item in items if item.name == 'test_probe']\n"
-                "    rejected = [item for item in items if item not in selected]\n"
-                "    assert shard == 1 and len(selected) == len(rejected) == 1\n"
-                "    config.hook.pytest_deselected(items=rejected)\n"
-                "    items[:] = selected\n"
-            )
+        # Both probes are untimed; the node ID tie-break puts test_probe first.
+        options = ["--ci-shard", "1"]
     elif mode == "xdist":
         options = ["-n", "2", "--dist", "worksteal"]
     ambient = tmp_path / "ambient"
@@ -155,6 +143,8 @@ def test_source_only_session_guards_the_collection_home(tmp_path: Path, mode: st
     output = result.stdout + result.stderr
     assert result.returncode == (0 if mode == "clean" else 1), output
     assert "1 passed" in output, output
+    if mode == "ci-shard":
+        assert "1 deselected" in output, output
     if mode != "clean":
         assert "tests wrote to live zeta home" in output, output
         assert ".zeta/storage-format.json" in output, output

@@ -34,7 +34,7 @@ class Check(StrEnum):
 # The PTY peer sends no provider requests on startup. Its only input is the
 # public terminal or RPC protocol; HTTP tests below exercise actual wire input.
 PEER = r'''
-import asyncio, json, os, pathlib, signal, sys
+import asyncio, json, os, pathlib, signal, socket, sys
 import zeta
 from zeta.remote.descriptor import Descriptor, publish, socket_path
 fd = int(sys.argv[1]); home = pathlib.Path(os.environ['ZETA_HOME'])
@@ -100,8 +100,22 @@ async def main():
         draw()
         loop.add_reader(0, inputs)
     else:
-        server = await asyncio.start_unix_server(rpc, path)
-        path.chmod(0o600)
+        # The runner can lstat as soon as bind publishes the path.
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            mask = os.umask(0o177)
+            try:
+                sock.bind(str(path))
+            finally:
+                os.umask(mask)
+            try:
+                server = await asyncio.start_unix_server(rpc, sock=sock)
+            except BaseException:
+                path.unlink(missing_ok=True)
+                raise
+        except BaseException:
+            sock.close()
+            raise
     try:
         await stop.wait()
     finally:
@@ -305,7 +319,10 @@ async def test_cleanup_and_recheck_veto_pass(peer, monkeypatch, tmp_path, change
     if change == "stderr":
         boot = boot.replace("'owned peer stderr tail'", "'x'*70000 + 'tail'")
     elif change == "socket":
-        boot = boot.replace("path.unlink(missing_ok=True)", "import socket; path.unlink(missing_ok=True); socket.socket(socket.AF_UNIX).bind(str(path))")
+        boot = boot.replace(
+            "await server.wait_closed()\n        path.unlink(missing_ok=True)",
+            "await server.wait_closed()\n        path.unlink(missing_ok=True); socket.socket(socket.AF_UNIX).bind(str(path))",
+        )
     # test-contract: seam inject fault or fake process at the real runner seam
     monkeypatch.setattr(runner, "_BOOT", boot)
 
@@ -637,6 +654,30 @@ async def test_pre_spawn_signal_prevents_product_launch(peer, monkeypatch, tmp_p
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stage", (runner.Stage.STARTUP, runner.Stage.SHUTDOWN))
 async def test_interruption_at_owned_process_transitions(peer, monkeypatch, tmp_path, stage):
+    if stage is runner.Stage.SHUTDOWN:
+        probe = '''
+os.umask(0o022)
+bind = socket.socket.bind
+start = asyncio.start_unix_server
+
+def observe_bind(sock, address):
+    bind(sock, address)
+    mode = pathlib.Path(address).lstat().st_mode & 0o777
+    print(f'serve socket bound at mode {mode:03o}', file=sys.stderr)
+
+async def observe_handoff(rpc, path=None, *, sock=None):
+    server = await start(rpc, path, sock=sock)
+    address = pathlib.Path(server.sockets[0].getsockname())
+    if address.lstat().st_mode & 0o077:
+        await asyncio.wait_for(stop.wait(), 10)
+    return server
+
+socket.socket.bind = observe_bind
+asyncio.start_unix_server = observe_handoff
+'''
+        # test-contract: seam hold an unsafe listener at handoff until runner cleanup, not a timed race
+        monkeypatch.setattr(runner, "_BOOT", PEER.replace("asyncio.run(main())", probe + "\nasyncio.run(main())"))
+
     enter = runner._Evidence.enter  # test-contract: seam interrupt real stage entry, not a synthetic verdict
 
     def interrupt(self, current):
@@ -652,7 +693,9 @@ async def test_interruption_at_owned_process_transitions(peer, monkeypatch, tmp_
     result, final, _ = await exercise(tmp_path, scenario(journey))
     assert result.verdict == "FAIL"
     reason = "preflight_interrupted" if stage is runner.Stage.STARTUP else "shutdown_interrupted"
-    assert result.terminal_reason == reason
+    assert result.terminal_reason == reason, final["error"]
+    if stage is runner.Stage.SHUTDOWN:
+        assert "serve socket bound at mode 600" in final["stderr_tail"]["product"]
     assert final["cleanup"]["passed"], final
     assert all(item["returncode"] is not None for item in final["owned_after"])
 
