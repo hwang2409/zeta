@@ -162,7 +162,8 @@ async def test_serve_delete_reports_index_repair_after_commit(tmp_path, monkeypa
         assert result["session_id"] == sid
         assert "rebuild" in result["index_repair"]
         assert not (home / "sessions" / sid).exists()
-        assert ProjectRegistry(home / "projects").list_session_links(project_id) == []
+        registry = ProjectRegistry(home / "projects")
+        assert await asyncio.to_thread(registry.list_session_links, project_id) == []
         retry = (await request(reader, writer, 3, "delete_session", {"session_id": sid}))[-1]
         assert "not found" in retry["error"]["message"]
     finally:
