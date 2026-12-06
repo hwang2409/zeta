@@ -109,6 +109,8 @@ def run():
     capabilities = init["params"]["clientCapabilities"]
     assert capabilities in ({}, {"session": {"configOptions": {}}})
     selecting = bool(capabilities)
+    if SCENARIO == "first-use":
+        assert selecting
     assert init["params"]["clientInfo"]["name"] == "zeta"
     if SCENARIO.startswith("stderr-"):
         sys.stderr.buffer.write(b"x" * ((256 << 10) + int(SCENARIO.split("-")[1])))
@@ -164,6 +166,20 @@ def run():
     assert prompt["params"]["sessionId"] == SID
     assert prompt["params"]["prompt"] == [{"type": "text", "text": prompt["params"]["prompt"][0]["text"]}]
     task = prompt["params"]["prompt"][0]["text"]
+    if SCENARIO == "first-use":
+        if task == "first-use-agy-cancel-task":
+            update("agent_thought_chunk", "waiting for cancellation")
+        else:
+            assert task == "first-use-agy-complete-task"
+            update("agent_thought_chunk", "preparing offline result")
+            while not Path("release-first-use").exists():
+                time.sleep(0.01)  # test-contract: latency wait for the runner's observed progress gate
+            update("tool_call", content=[], toolCallId="first-use-tool", title="offline inspection", status="completed")
+            update(text="offline agy result")
+            send(id=prompt["id"], result={"stopReason": "end_turn"})
+        while receive() is not None:
+            pass
+        return
     if SCENARIO == "follow_up":
         until = time.monotonic() + 10
         while not Path("release-prompt").exists() and time.monotonic() < until:
