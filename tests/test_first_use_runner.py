@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib.util
 import itertools
 import json
@@ -53,6 +54,7 @@ SPEC = importlib.util.spec_from_file_location("first_use_runner", SCRIPT)
 runner = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = runner
 SPEC.loader.exec_module(runner)
+COMPLETE, CANCEL = runner._AGY_OFFLINE.children
 
 
 class Check(StrEnum):
@@ -1039,10 +1041,10 @@ async def test_agy_journey_rejects_invalid_cancel_confirmation(tmp_path, monkeyp
     monkeypatch.setattr(tui, "wait_ready", AsyncMock(return_value=obs(runner.Source.TUI, "ready")))
     serve = runner.ServeObserver(runtime, None, None, "disposable")
     runtime.peer = serve
-    complete, cancel = runner._AGY_COMPLETE, runner._AGY_CANCEL
+    complete, cancel = COMPLETE, CANCEL
     first, second = "disposable:1", "disposable:2"
     child, run_id, state, cancellation = complete, first, "running", False
-    calls = []
+    calls, launched = [], []
 
     async def submit(text):
         nonlocal child, run_id, state, cancellation
@@ -1052,6 +1054,12 @@ async def test_agy_journey_rejects_invalid_cancel_confirmation(tmp_path, monkeyp
             child, run_id = (complete, first) if len(calls) == 1 else (cancel, second)
             assert reply.arguments == {"prompt": child.task, "description": child.description, "cwd": str(runtime.cwd),
                                            "preset": "agy-first-use", "background": True, "model": "gemini-4-neon-high"}
+            launched.append({"role": "assistant", "content": [{"type": "tool_use", "tool_call": {
+                "id": f"agent-{len(calls)}", "name": "agent", "arguments": reply.arguments}}]})
+            record = Path(runtime.env["ZETA_HOME"]) / f"sessions/{len(calls)}/external-process.lock"
+            record.parent.mkdir(parents=True)
+            record.write_text(json.dumps({"run_id": run_id, "harness": "agy", "pid": 4242, "pgid": 4242,
+                                          "sid": 4242, "birth": [1, 2]}))
             state = "running"
         else:
             assert reply.arguments == {"handle": second}
@@ -1062,7 +1070,7 @@ async def test_agy_journey_rejects_invalid_cancel_confirmation(tmp_path, monkeyp
         assert params["session_id"] == "disposable"
         if method == "session_history_and_subscribe":
             started = agy_row(child, run_id, elapsed=0.0, step="starting")
-            messages = [{"event": "child_started", "run_id": run_id, "child": started}]
+            messages = [*launched, {"event": "child_started", "run_id": run_id, "child": started}]
             if cancellation or (child is complete and (runtime.cwd / "release-first-use").exists()):
                 state = child.terminal
                 messages.append({"event": "child_ended", "run_id": run_id, "child": agy_row(child, run_id, state)})
@@ -1175,6 +1183,15 @@ async def test_agy_journey_accepts_real_product_shapes(tmp_path, monkeypatch):
             await close_owned_app(app)
     rows = [json.loads(line) for line in (evidence.path / "journal.jsonl").read_text().splitlines()]
     assert [row["assertion"] for row in rows if "assertion" in row] == list(runner._Agy)
+    # The parent's own agent calls, with their explicit model, are journaled from serve history.
+    calls = [row["parent_call"] for row in rows if "parent_call" in row]
+    assert [(call["name"], call["arguments"]["description"], call["arguments"]["model"]) for call in calls] == [
+        ("agent", "agy complete", "gemini-4-neon-high"), ("agent", "agy cancel", "gemini-4-neon-high")]
+    captures = [row["observation"] for row in rows if "capture" in row.get("observation", {})]
+    assert len(captures) == 4
+    for capture in captures:
+        assert capture["sha256"] == hashlib.sha256((evidence.path / capture["capture"]).read_bytes()).hexdigest()
+    assert [set(row["agy_leader"]) for row in rows if "agy_leader" in row] == [{"pid", "pgid", "start"}] * 2
 
 
 @pytest.mark.parametrize(("key", "value"), [
@@ -1186,7 +1203,7 @@ async def test_agy_journey_accepts_real_product_shapes(tmp_path, monkeypatch):
     ("terminal_error", {}), ("finished_at", 12),
 ])
 def test_agy_rejects_invalid_serve_row(key, value):
-    child = runner._AGY_COMPLETE
+    child = COMPLETE
     row = agy_row(child, "disposable:1")
     if value is None:
         del row[key]
@@ -1194,26 +1211,26 @@ def test_agy_rejects_invalid_serve_row(key, value):
         row[key] = value
     obs = runner.Observation(runner.Source.CHILD_LIST, row)
     with pytest.raises(runner._WaitError) as caught:
-        runner._require_agy_row(obs, "disposable:1", "running", child.description)
+        runner._require_agy_row(obs, "disposable:1", "running", child)
     assert caught.value.last is obs
 
 
 @pytest.mark.parametrize("value", [None, "offline agy result stale", "background child canceled",
                                   "offline agy result · 1 turns · 0.2s · 1 tool calls · error=true · canceled=false"])
 def test_agy_requires_exact_terminal_result(value):
-    child = runner._AGY_COMPLETE
+    child = COMPLETE
     row = agy_row(child, "disposable:1", "completed")
     row.pop("final_result")
     if value is not None:
         row["final_result"] = value
     obs = runner.Observation(runner.Source.CHILD_EVENTS, row)
     with pytest.raises(runner._WaitError, match="final_result"):
-        runner._require_agy_row(obs, "disposable:1", "completed", child.description, result=True)
+        runner._require_agy_row(obs, "disposable:1", "completed", child, result=True)
 
 
 @pytest.mark.parametrize("mutation", ["role", "block", "text", "duplicate", "missing-id", "stale", "missing-user"])
 def test_agy_rejects_invalid_child_history(mutation):
-    child = runner._AGY_COMPLETE
+    child = COMPLETE
     value = agy_history(child, completed=True)
     user, assistant = value["messages"]
     if mutation == "role":
@@ -1227,14 +1244,14 @@ def test_agy_rejects_invalid_child_history(mutation):
     elif mutation == "missing-id":
         del assistant["id"]
     elif mutation == "stale":
-        child = runner._AGY_CANCEL
+        child = CANCEL
         value["messages"].pop()
     else:
-        child = runner._AGY_CANCEL
+        child = CANCEL
         value["messages"].clear()
     obs = runner.Observation(runner.Source.CHILD_HISTORY, value)
     with pytest.raises(runner._WaitError) as caught:
-        runner._require_agy_history(obs, child, completed=child is runner._AGY_COMPLETE)
+        runner._require_agy_history(obs, child, completed=child is COMPLETE)
     assert caught.value.last is obs
 
 
@@ -1250,16 +1267,17 @@ def test_agy_rejects_invalid_child_history(mutation):
     ("canceled", "first-use-agy-cancel-task", "first-use-agy-complete-task"),
 ])
 def test_agy_rejects_invalid_tui_card(state, old, new):
-    child, run_id = (runner._AGY_CANCEL, "disposable:2") if state == "canceled" else (runner._AGY_COMPLETE, "disposable:1")
+    child, run_id = (CANCEL, "disposable:2") if state == "canceled" else (COMPLETE, "disposable:1")
     pane = agy_card(child, state)
     assert old in pane
-    assert not runner._agy_card(runner.Observation(runner.Source.TUI, pane.replace(old, new)), child, run_id, state)
+    assert not runner._agy_card(runner.Observation(runner.Source.TUI, pane.replace(old, new)), child, run_id, state,
+                            "offline agy result" if state == "completed" else None)
 
 
 @pytest.mark.asyncio
 async def test_agy_running_card_wait_fails_fast_on_terminal_card_and_keeps_frames(tmp_path, monkeypatch):
     # Rehearsal 2: the peer exited at 25 s while the runner waited 1800 s for a running card.
-    child = runner._AGY_COMPLETE
+    child = COMPLETE
     evidence = runner._Evidence(tmp_path.resolve() / "proof", SCRIPT.parents[1], "agy-offline")
     runtime = runner._Runtime(SCRIPT.parents[1], tmp_path / "private", evidence, runner.agy_offline_scenario())
     tui = runner.TuiObserver(runtime)
@@ -1269,7 +1287,7 @@ async def test_agy_running_card_wait_fails_fast_on_terminal_card_and_keeps_frame
     # test-contract: seam feed witnessed panes without tmux; the last pane repeats
     monkeypatch.setattr(tui, "capture", lambda: runtime.observe(runner.Source.TUI, next(frames, failed)))
     with pytest.raises(runner._WaitError) as caught:
-        await asyncio.wait_for(runner._wait_agy_card(tui, child, "disposable:1", "running", 2), 10)
+        await asyncio.wait_for(runner._wait_agy_card(tui, child, "disposable:1", "running", None, 2), 10)
     assert "TUI shows the run terminal: failed" in str(caught.value)
     assert caught.value.last.value == failed
     rows = [json.loads(line) for line in evidence.journal.read_text().splitlines()]
@@ -1333,16 +1351,201 @@ def test_agy_cli_has_one_canonical_name(tmp_path, monkeypatch, capsys):
                 runner.main()
             assert caught.value.code == 2
             choices = capsys.readouterr().err.rpartition("(choose from ")[2].rstrip().rstrip(")")
-            assert choices.replace("'", "").split(", ") == ["native-child-cancel", "agy-offline"]
+            assert choices.replace("'", "").split(", ") == ["native-child-cancel", "agy-offline", "agy-real"]
     # test-contract: seam aliases must not reach run
     assert dispatch.await_count == 2
+
+
+@pytest.mark.parametrize(("argv", "code"), [
+    (["--scenario", "agy-real"], 2),
+    (["--scenario", "agy-real", "--agy-command", "/bin/agy"], 2),
+    (["--scenario", "agy-real", "--protect-pid", "4242"], 2),
+    (["--scenario", "agy-real", "--agy-command", "/bin/agy", "--protect-pid", "1"], 2),
+    (["--scenario", "agy-offline", "--agy-command", "/bin/agy"], 2),
+    (["--scenario", "native-child-cancel", "--protect-pid", "4242"], 2),
+    (["--scenario", "agy-real", "--agy-command", "/nonexistent/agy", "--protect-pid", "4242"], 2),
+    (["--scenario", "agy-real", "--agy-command", "AGY", "--protect-pid", "4242"], 0),
+])
+def test_agy_real_cli_requires_its_flags_only_for_agy_real(tmp_path, monkeypatch, argv, code):
+    agy = tmp_path.resolve() / "agy"
+    agy.write_bytes(b"agy program")
+    agy.chmod(0o700)
+    argv = [str(agy) if arg == "AGY" else arg for arg in argv]
+    dispatch = AsyncMock(return_value=SimpleNamespace(verdict="PASS", terminal_reason="synthetic"))
+    # test-contract: seam inspect dispatch without running or claiming a journey
+    monkeypatch.setattr(runner, "run", dispatch)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), *argv, "--evidence", str(tmp_path / "proof")])
+    if code:
+        if "/nonexistent/agy" in argv:
+            assert runner.main() == code
+        else:
+            with pytest.raises(SystemExit) as caught:
+                runner.main()
+            assert caught.value.code == code
+        assert not (tmp_path / "proof").exists()
+        # test-contract: seam rejected flags must not reach run
+        assert not dispatch.await_count
+        return
+    assert runner.main() == 0
+    real = dispatch.await_args.args[0]
+    assert (real.name, real.sandbox, real.protect, real.required_assertions) == (
+        "agy-real", False, 4242, tuple(runner._Agy))
+
+
+@pytest.mark.parametrize(("text", "accepted"), [
+    ("NEONQUAL", True), ("NEONQUAL.", True), ("NEONQUAL\n", True), (" NEONQUAL. ", True),
+    ("", False), ("The answer is NEONQUAL", False), ("NEONQUAL\nNEONQUAL", False), ("NEONQUAL..", False),
+    ("neonqual", False), ("NEONQUAL" + " " * 57, False), (None, False), (b"NEONQUAL", False),
+])
+def test_agy_real_result_oracle_is_bounded(text, accepted):
+    assert runner._neonqual(text) is accepted
+    # The offline oracle stays exact.
+    assert runner._AGY_OFFLINE.accept_result("offline agy result")
+    assert not runner._AGY_OFFLINE.accept_result("offline agy result.")
+
+
+def test_agy_real_history_drives_card_text():
+    # The real config is built inside its factory; the same oracle on an offline child shows the rule.
+    complete = replace(COMPLETE, config=replace(runner._AGY_OFFLINE, accept_result=runner._neonqual))
+    history = agy_history(complete, completed=True)
+    history["messages"][0]["content"][0]["text"] = complete.initial_prompt
+    history["messages"][1]["content"][0]["text"] = "NEONQUAL.\n"
+    _, persisted = runner._require_agy_history(runner.Observation(runner.Source.CHILD_HISTORY, history),
+                                               complete, completed=True)
+    assert persisted == "NEONQUAL.\n"
+    card = agy_card(complete, "completed").replace("assistant: offline agy result", "assistant: NEONQUAL.")
+    obs = runner.Observation(runner.Source.TUI, card)
+    assert runner._agy_card(obs, complete, "disposable:1", "completed", persisted)
+    assert not runner._agy_card(obs, complete, "disposable:1", "completed", "NEONQUAL")
+
+
+@pytest.mark.parametrize("unsafe", [None, "relative", "symlink", "not-executable", "group-writable", "other-owner"])
+def test_agy_real_preparation_passes_home_only_to_agy(tmp_path, monkeypatch, unsafe):
+    root = tmp_path.resolve()
+    agy = root / "bin/agy"
+    agy.parent.mkdir()
+    agy.write_bytes(b"agy program")
+    agy.chmod(0o700)
+    target = agy
+    if unsafe == "relative":
+        target = Path("bin/agy")
+    elif unsafe == "symlink":
+        target = root / "bin/agy-link"
+        target.symlink_to(agy)
+    elif unsafe == "not-executable":
+        agy.chmod(0o600)
+    elif unsafe == "group-writable":
+        agy.chmod(0o720)
+    real_home = "/nonexistent/real-home"  # a string only: nothing may exist or be read there
+    # test-contract: seam fake account metadata; the runner passes it to agy as strings only
+    monkeypatch.setattr(runner.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir=real_home, pw_name="henry"))
+    if unsafe == "other-owner":
+        uid = os.getuid() + 1
+        # test-contract: seam another owner without chown
+        monkeypatch.setattr(runner.os, "getuid", lambda: uid)
+    if unsafe:
+        # The factory main() calls rejects the path before any runtime or evidence exists.
+        with pytest.raises(runner.RunnerError, match="unsafe agy executable .*resolved absolute path"):
+            runner.agy_real_scenario(target, 4242)
+        return
+    scenario = runner.agy_real_scenario(target, 4242)
+    evidence = runner._Evidence(root / "proof", SCRIPT.parents[1], scenario.name)
+    private = root / "private"
+    private.mkdir()
+    runtime = runner._Runtime(SCRIPT.parents[1], private, evidence, scenario)
+    runtime.environment(12345)
+    home = private / "zeta"
+    scenario.prepare(runner.RunContext(runtime, scenario))
+    assert json.loads((home / "acp.json").read_text()) == {"agents": {"agy": {"command": "/usr/bin/env", "args": [
+        f"HOME={real_home}", "USER=henry", "LOGNAME=henry", "PATH=/usr/bin:/bin:/usr/sbin:/sbin", str(agy), "acp",
+    ]}}}
+    assert (home / "acp.json").stat().st_mode & 0o777 == 0o600
+    assert runtime.env["HOME"] == str(private / "home") and not list((private / "home").iterdir())
+    [row] = [json.loads(line) for line in evidence.journal.read_text().splitlines()]
+    assert row["agy_command"] == {"size": 11, "sha256": hashlib.sha256(b"agy program").hexdigest()}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["kept", "missing", "denied", "changed", "leader-alive"])
+async def test_protected_census_and_agy_leader_are_proven_without_signals(peer, monkeypatch, tmp_path, case):
+    protected = {"pid": 4242, "pgid": 4242, "start": [100, 5]}
+    leader = {"pid": 4343, "pgid": 4343, "start": [200, 7]}
+    seen = {4242: [None] if case == "missing" else [protected, {**protected, "start": [101, 0]}]
+            if case == "changed" else [protected, protected], 4343: [leader]}
+    signaled = []
+    kill, killpg = os.kill, os.killpg
+
+    def census(pid):
+        if case == "denied" and pid == 4242:
+            raise PermissionError(1, "Operation not permitted")
+        return seen[pid].pop(0) if len(seen[pid]) > 1 else seen[pid][0]
+
+    # test-contract: seam synthetic process metadata instead of a real unrelated process
+    monkeypatch.setattr(runner, "_census", census)
+    monkeypatch.setattr(os, "kill", lambda pid, sig: (signaled.append(pid), kill(pid, sig))[1])
+    monkeypatch.setattr(os, "killpg", lambda pid, sig: (signaled.append(pid), killpg(pid, sig))[1])
+
+    async def journey(ctx, obs):
+        ctx.pass_assertion(Check.FIRST, await obs.status())
+        if case == "leader-alive":
+            ctx._runtime.leaders.append(leader)
+
+    result, final, rows = await exercise(tmp_path, replace(scenario(journey), protect=4242))
+    assert 4242 not in signaled and 4343 not in signaled
+    if case in {"missing", "denied"}:
+        assert (result.verdict, result.terminal_reason, final["claim"]) == ("FAIL", "protected_process_missing",
+                                                                            "not_created")
+        assert final["owned_after"] == [] and [row["protected_before"] for row in rows if "protected_before" in row] == [[]]
+        errors = [row["protected_before_error"] for row in rows if "protected_before_error" in row]
+        if case == "denied":
+            assert errors == ["PermissionError(1, 'Operation not permitted')"]
+            assert "census not permitted or failed: PermissionError(1" in final["error"]["message"]
+        else:
+            assert errors == [] and "not a live process" in final["error"]["message"]
+        return
+    assert [row["protected_before"] for row in rows if "protected_before" in row] == [[protected]]
+    expected = {"kept": ("PASS", "normal_exit"), "changed": ("FAIL", "protected_process_changed"),
+                "leader-alive": ("FAIL", "cleanup_unproven")}[case]
+    assert (result.verdict, result.terminal_reason) == expected, final
+    assert final["protected"]["before"] == protected
+    if case == "leader-alive":
+        assert "agy leader alive" in final["error"]["message"]
+
+
+def test_census_reads_a_live_process_without_patching():
+    # The real identity path (libproc on darwin, /proc on linux) that the agy-real census uses.
+    seen = runner._census(os.getpid())
+    assert seen == {"pid": os.getpid(), "pgid": os.getpgid(0), "start": seen["start"]}
+    assert seen["start"] and all(isinstance(part, int) for part in seen["start"])
+    assert runner._census(os.getpid()) == seen
+
+
+@pytest.mark.parametrize("secret", [
+    "/fake/home/fun/zeta/x.py", "henry@example.com", "ya29.a0AfB_x-y", "1//0gAbcdefghijklmnopqrstu",
+    "AIza" + "B" * 35, "eyJhbGci.eyJzdWIi.c2lnbmF0", "Bearer abc.def",
+])
+def test_evidence_redacts_every_write(tmp_path, secret):
+    evidence = runner._Evidence(tmp_path.resolve() / "proof", SCRIPT.parents[1], "agy-real")
+    evidence.home = "/fake/home"
+    observed = {"value": f"seen {secret} end"}
+    evidence.row("observed", observation=observed)
+    digest = evidence.capture("tui.txt", f"pane {secret}\n")
+    evidence.claim({"argv": [secret]})
+    evidence.freeze({"verdict": "FAIL", "error": {"message": secret}})
+    assert observed == {"value": f"seen {secret} end"}  # oracle input stays unredacted
+    for name in ("journal.jsonl", "tui.txt", "claim.json", "result.json"):
+        text = (evidence.path / name).read_text()
+        assert secret not in text and "/fake/home/" not in text, name
+    assert digest == hashlib.sha256((evidence.path / "tui.txt").read_bytes()).hexdigest()
+    assert json.loads((evidence.path / "result.json").read_text())["redactions"] == 4
+    assert "/fake/homestead" in runner._redact("/fake/homestead", "/fake/home")[0]
 
 
 @pytest.mark.asyncio
 async def test_agy_failure_keeps_last_progress_and_direct_cleanup(peer, tmp_path):
     async def journey(ctx, serve):
         runtime = ctx._runtime
-        child = runner._AGY_COMPLETE
+        child = COMPLETE
         run_id = "disposable:1"
         started = runtime.observe(runner.Source.SESSION_HISTORY, agy_row(child, run_id, elapsed=0.0, step="starting"))
         ctx.pass_assertion(runner._Agy.COMPLETE_STARTED, started)
@@ -1379,7 +1582,7 @@ async def test_acp_first_use_composes_fresh_child_prompt(mode, tmp_path, monkeyp
     runtime.environment(12345)
     scenario.prepare(runner.RunContext(runtime, scenario))
     home = runtime.private / "zeta"
-    child = runner._AGY_COMPLETE if mode == "complete" else runner._AGY_CANCEL
+    child = COMPLETE if mode == "complete" else CANCEL
     call = ToolCall("first-use", "agent", {
         "preset": runner._AGY_PRESET, "prompt": child.task, "description": child.description,
         "background": True, "model": runner._AGY_MODEL, "cwd": str(runtime.cwd),
