@@ -1,0 +1,254 @@
+"""Background history-index rebuild: resident reads, handoff, close, coalescing."""
+
+import os
+import threading
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from zeta.core.store import ConversationStore
+from zeta.core.store._history_index import HistoryIndex
+from zeta.protocol.types import (
+    Message,
+    MessageOrigin,
+    MessageRole,
+    TextContent,
+    ToolCall,
+    ToolResult,
+    ToolUseContent,
+    with_message_origin,
+)
+
+_SIDECAR = "history-index.sqlite3"
+_STAGING = "history-index.sqlite3.rebuild"
+_TUI_REQUESTS = (
+    {"backward": True, "before": None},
+    {"backward": True, "before": 3},
+    {"offset": 0},
+    {"offset": 2},
+    {"offset": 400},
+)
+
+
+def _user(text: str) -> Message:
+    return with_message_origin(Message(MessageRole.USER, [TextContent(text)]), MessageOrigin.USER)
+
+
+def _fill(store: ConversationStore) -> None:
+    for turn in range(70):
+        call = ToolCall(f"call-{turn}", "read", {"path": f"f{turn}"})
+        store.append_message(_user(f"needle {turn}"))
+        store.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+        store.append_message(
+            Message(MessageRole.TOOL_RESULT, [], tool_result=ToolResult(call.id, "body"))
+        )
+    # A fork leaves inactive rows that neither the index nor resident pages show.
+    fork_parent = store.branch_refs()[5].id
+    store.append_message(_user("fork"), parent_id=fork_parent)
+    store.append_message(Message(MessageRole.ASSISTANT, [TextContent("fork reply")]))
+
+
+def _reads(store: ConversationStore) -> tuple[object, ...]:
+    refs = store.branch_refs()
+    result_seqs = [ref.seq for ref in refs if ref.type == "message"][2::3]
+    return (
+        tuple(store.tui_history_index_page(request) for request in _TUI_REQUESTS),
+        tuple(store.tui_user_dependency(seq) for seq in result_seqs),
+        tuple(store.tui_tool_call_dependency("call-1", seq) for seq in result_seqs),
+        store.tui_tool_call_dependency("call-missing", 10_000),
+    )
+
+
+class _GatedRebuild:
+    """Hold every sidecar rebuild until released; count and locate them."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.threads: list[str] = []
+        original = HistoryIndex._rebuild
+
+        def gated(index: HistoryIndex, *args: object) -> None:
+            self.threads.append(threading.current_thread().name)
+            self.started.set()
+            assert self.release.wait(10), "rebuild gate was never released"
+            original(index, *args)
+
+        # test-contract: seam gate the one sidecar writer to observe rebuild ownership
+        monkeypatch.setattr(HistoryIndex, "_rebuild", gated)
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> Iterator[ConversationStore]:
+    store = ConversationStore(tmp_path, session_id="s")
+    try:
+        _fill(store)
+        assert store._history_index.available
+        yield store
+    finally:
+        store.close()
+
+
+def _lose_sidecar(store: ConversationStore, *, corrupt: bool = False) -> None:
+    path = store.session_dir / _SIDECAR
+    if corrupt:
+        path.write_bytes(b"not a sqlite database" * 64)
+    else:
+        os.unlink(path)
+    store._history_index._mark_unavailable()
+
+
+def _settle(store: ConversationStore) -> None:
+    rebuild = store._history_rebuild
+    if rebuild is not None:
+        rebuild.join(10)
+        assert not rebuild.is_alive(), "history rebuild did not finish"
+
+
+@pytest.mark.parametrize("corrupt", [False, True], ids=["missing", "corrupt"])
+def test_resident_reads_match_the_built_index_and_hand_off_at_install(
+    store: ConversationStore, monkeypatch: pytest.MonkeyPatch, corrupt: bool
+) -> None:
+    built = _reads(store)
+    gate = _GatedRebuild(monkeypatch)
+    _lose_sidecar(store, corrupt=corrupt)
+
+    resident = _reads(store)
+
+    # test-contract: seam a lost sidecar is rebuilt off the reader's thread
+    assert gate.started.wait(10)
+    assert gate.threads == [f"zeta-history-rebuild-{store.session_id}"]
+    assert not store._history_index.available
+    assert resident == built
+
+    index_pages: list[object] = []
+    original_page = store._history_index.tui_page
+
+    def counted_page(request: object, facts: object) -> object:
+        index_pages.append(request)
+        return original_page(request, facts)
+
+    monkeypatch.setattr(store._history_index, "tui_page", counted_page)
+    gate.release.set()
+    _settle(store)
+    assert store._history_index.available
+    assert not (store.session_dir / _STAGING).exists()
+    assert _reads(store) == built
+    # test-contract: seam reads after the install come from the new sidecar
+    assert len(index_pages) == len(_TUI_REQUESTS)
+
+    store.append_message(_user("after install"))
+    assert store.tui_history_index_page({"backward": True, "before": None}).groups[-1][0].data[
+        "message"
+    ]["content"][0]["text"] == "after install"
+    assert gate.threads == [f"zeta-history-rebuild-{store.session_id}"]
+
+
+def test_duplicate_rebuild_requests_coalesce(
+    store: ConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = _GatedRebuild(monkeypatch)
+    _lose_sidecar(store)
+    errors: list[BaseException] = []
+
+    def read() -> None:
+        try:
+            _reads(store)
+        except BaseException as exc:  # noqa: BLE001 -- reported by the assert below
+            errors.append(exc)
+
+    readers = [threading.Thread(target=read) for _ in range(4)]
+    for reader in readers:
+        reader.start()
+    for reader in readers:
+        reader.join(10)
+    assert not errors
+    assert gate.started.wait(10)
+    gate.release.set()
+    _settle(store)
+    # test-contract: seam many reads during one rebuild start exactly one
+    assert len(gate.threads) == 1
+    assert store._history_index.available
+
+
+def test_search_and_serve_reads_join_the_one_rebuild(
+    store: ConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = _GatedRebuild(monkeypatch)
+    _lose_sidecar(store)
+    store.tui_history_index_page({"offset": 0})
+    assert gate.started.wait(10)
+    results: dict[str, object] = {}
+    readers = [
+        threading.Thread(target=lambda: results.update(search=store.tui_history_search("needle"))),
+        threading.Thread(target=lambda: results.update(page=store.history_index_page({"offset": 0}))),
+    ]
+    for reader in readers:
+        reader.start()
+    readers[0].join(0.2)
+    assert not results
+    gate.release.set()
+    for reader in readers:
+        reader.join(10)
+    assert len(gate.threads) == 1
+    assert results["search"]
+    assert results["page"] is not None and results["page"].total > 0
+
+
+def test_cancelled_search_stops_waiting_for_the_rebuild(
+    store: ConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = _GatedRebuild(monkeypatch)
+    _lose_sidecar(store)
+    cancel = threading.Event()
+    cancel.set()
+    try:
+        assert store.tui_history_search("needle", cancel=cancel) == ()
+        assert gate.started.wait(10)
+    finally:
+        gate.release.set()
+        _settle(store)
+
+
+def test_close_cancels_the_rebuild_and_settles_pending_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ConversationStore(tmp_path, session_id="s")
+    closed = False
+    rebuild = None
+    try:
+        _fill(store)
+        gate = _GatedRebuild(monkeypatch)
+        _lose_sidecar(store)
+        store.tui_history_index_page({"offset": 0})
+        assert gate.started.wait(10)
+        rebuild = store._history_rebuild
+        results: dict[str, object] = {}
+        readers = [
+            threading.Thread(target=lambda: results.update(search=store.tui_history_search("needle"))),
+            threading.Thread(target=lambda: results.update(page=store.history_index_page({"offset": 0}))),
+        ]
+        for reader in readers:
+            reader.start()
+        closer = threading.Thread(target=store.close)
+        closer.start()
+        while not store._history_index._rebuilds_cancelled:
+            closer.join(0.01)
+            assert closer.is_alive() or store._history_index._rebuilds_cancelled
+        gate.release.set()
+        closer.join(10)
+        assert not closer.is_alive(), "close did not settle the rebuild"
+        closed = True
+        for reader in readers:
+            reader.join(10)
+            assert not reader.is_alive(), "a pending read outlived close"
+    finally:
+        if rebuild is not None:
+            gate.release.set()
+        if not closed:
+            store.close()
+    # test-contract: seam close cancels the rebuild before it installs a sidecar
+    assert rebuild is not None and not rebuild.is_alive()
+    assert results == {"search": (), "page": None}
+    assert not (tmp_path / "s" / _STAGING).exists()
