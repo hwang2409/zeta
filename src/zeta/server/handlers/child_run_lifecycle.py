@@ -43,6 +43,7 @@ def started_entry(store: Any, entry: Any, runs: set[str]) -> Any:
             "tool_calls": 0,
             "current_step": "starting",
             "started_at": entry.data.get("started_at"),
+            "last_progress_at": entry.data.get("started_at"),
             "finished_at": None,
             "elapsed": 0.0,
         },

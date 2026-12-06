@@ -5625,6 +5625,37 @@ def test_idle_agent_card_reports_count_fd_floor_and_warning(tmp_path: Path) -> N
     assert "warning: more than 16 idle children" in plain
 
 
+def test_agent_card_shows_durable_progress_age_and_unknown_for_old_records(tmp_path: Path) -> None:
+    from zeta.core.agent_progress import remove_live_agent_lifecycle
+
+    started = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
+    with ConversationStore(tmp_path) as parent:
+        children = [ConversationStore(parent.session_dir / "agents", session_id=str(index)) for index in (1, 2)]
+        try:
+            for index, child in enumerate(children, 1):
+                child.start_agent_lifecycle(
+                    handle=f"{parent.session_id}:{index}", started_at=started,
+                    depth=1, agent_type="worker", description="stalled",
+                )
+            old = children[1]
+            record = json.loads(old.agent_lifecycle_path.read_text(encoding="utf-8"))
+            del record["last_progress_at"]
+            old.agent_lifecycle_path.write_text(json.dumps(record), encoding="utf-8")
+            remove_live_agent_lifecycle(old.agent_lifecycle_path)
+            rendered = []
+            for child in children:
+                card = AgentCard(ToolCall("agent-stalled", "agent", {"prompt": "inspect", "description": "stalled"}))
+                card.set_child_session_path(str(child.session_dir))
+                rendered.append(renderable_plain(card.current()))
+                card.release_transcript_source()
+        finally:
+            for child in children:
+                remove_live_agent_lifecycle(child.agent_lifecycle_path)
+                child.close()
+    assert "last progress 5m00s ago" in rendered[0] or "last progress 5m01s ago" in rendered[0]
+    assert "last progress unknown" in rendered[1]
+
+
 def test_agent_running_card_shows_step_elapsed_and_turns() -> None:
     call = ToolCall(
         "agent-running",

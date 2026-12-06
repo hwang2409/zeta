@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 
@@ -120,6 +121,7 @@ async def test_child_run_events_returns_real_join_over_both_transports(
         result: dict[str, Any] = reply["result"]
         assert result["replay"]["history_seq"] == 0
         elapsed = result["child"]["elapsed_seconds"]
+        since = result["child"]["seconds_since_progress"]
         # test-contract: latency the public row includes the product-reported elapsed value
         assert result["child"] == {
             "run_id": f"{session_id}:1",
@@ -139,9 +141,33 @@ async def test_child_run_events_returns_real_join_over_both_transports(
             "started_at": "2026-01-01T00:00:00+00:00",
             "finished_at": None,
             "elapsed_seconds": elapsed,
+            "last_progress_at": "2026-01-01T00:00:00+00:00",
+            "seconds_since_progress": since,
         }
         assert isinstance(elapsed, float)
+        # the start is the first progress; its age is measured at projection time
+        assert isinstance(since, float) and since > 86400
         assert isinstance(result["revision"], int)
+
+        # a record written before last_progress_at existed reports unknown, not zero
+        old_child = await asyncio.to_thread(
+            ConversationStore,
+            server.controllers.attached().runtime.opened.store.session_dir / "agents",
+            session_id="2",
+            _storage_lease=server.controllers.attached().runtime.opened.store._storage_lease,
+        )
+        old_child.close()
+        # written to disk only: an old writer never posted a live row
+        record = json.loads(child.agent_lifecycle_path.read_text(encoding="utf-8"))
+        del record["last_progress_at"]
+        record["handle"] = f"{session_id}:2"
+        old_child.agent_lifecycle_path.write_text(json.dumps(record), encoding="utf-8")
+        old = await client.request(
+            4, "child_run_events", {"session_id": session_id, "run_id": f"{session_id}:2"}
+        )
+        assert "error" not in old, old
+        assert old["result"]["child"]["last_progress_at"] is None
+        assert old["result"]["child"]["seconds_since_progress"] is None
     finally:
         await client.close()
         await server.close()
