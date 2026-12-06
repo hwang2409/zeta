@@ -754,8 +754,12 @@ async def test_stop_rejects_refresh_prepared_by_an_admitted_request(fake_home, m
      502, "invalid_request_error"),
     (200, b'data: {"bad":' + b'[' * 1200 + b']' * 1200 + b'}\n\n', 502, None),
     (200, b'not an SSE event', 502, None),
+    (200, b'', 502, None),
+    # A provider error event without a known type stays upstream.
+    (200, b'data: {"type":"error","error":{"message":"message-canary"}}\n\n', 502, None),
 ], ids=["http-500", "auth", "hold", "unknown-type", "wrong-message-type", "missing-envelope-type", "html",
-        "invalid-encoding-502", "nested-http-500", "sse-error", "nested-sse", "invalid-sse"])
+        "invalid-encoding-502", "nested-http-500", "sse-error", "nested-sse", "invalid-sse", "empty-200",
+        "untyped-sse-error"])
 async def test_claude_failure_diagnostics(fake_home, monkeypatch, capsys,
                                          upstream_status, content, proxy_status, error_type):
     named_account_credentials(fake_home, "anthropic", "one").save(OAuthTokens("access-canary", "refresh-canary", 4_000_000_000))
@@ -787,9 +791,95 @@ async def test_claude_failure_diagnostics(fake_home, monkeypatch, capsys,
     expected = {"stage": "upstream", "upstream_status": upstream_status}
     if error_type is not None:
         expected["anthropic_error_type"] = error_type
-    lines = [json.loads(line.removeprefix("subscription proxy failure: ")) for line in stderr.splitlines()
-             if line.startswith("subscription proxy failure: ")]
-    assert lines == [expected, {"stage": "local"}]
+    elif upstream_status == 200 and b"message-canary" not in content:  # a 200 stream the local decoder refused
+        expected = {"stage": "local", "reason": "stream_parse", "upstream_status": 200}
+    assert failures(stderr) == [expected, {"stage": "local", "reason": "request"}]
+
+
+def failures(stderr):
+    prefix = "subscription proxy failure: "
+    return [json.loads(line.removeprefix(prefix)) for line in stderr.splitlines() if line.startswith(prefix)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("block", "stream", "reason"), [
+    ({"type": "server_tool_use", "id": "srvtoolu_canary", "name": "web_search", "input": {"query": "query-canary"}},
+     False, "stream_parse"),
+    ({"type": "redacted_thinking", "data": "opaque-canary"}, False, "projection"),
+    ({"type": "redacted_thinking", "data": "opaque-canary"}, True, "projection"),
+], ids=["server-tool-block", "redacted-thinking", "redacted-thinking-stream"])
+async def test_claude_http_200_local_failure_stage(fake_home, monkeypatch, capsys, block, stream, reason):
+    named_account_credentials(fake_home, "anthropic", "one").save(OAuthTokens("access-canary", "refresh-canary", 4_000_000_000))
+    raw = sse([{"type": "text", "text": "output-canary"}, block], "end_turn").encode()
+
+    def upstream(_request):
+        return httpx.Response(200, content=raw, headers={"Content-Type": "text/event-stream", "Set-Cookie": "cookie-canary"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        class FakeBackend(AnthropicBackend):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs, client=client, base_url="http://127.0.0.1/fake-messages")
+
+        monkeypatch.setattr(provider_factory, "AnthropicBackend", FakeBackend)
+        async with (
+            launched(fake_home, factory=provider_factory.build_backend) as (_, descriptor),
+            connection(descriptor) as (reader, writer),
+        ):
+            writer.write(wire(descriptor, {**BASIC, "stream": stream}))
+            if stream:
+                answer = await reader.read()
+                # The text block streams before the refused block; the caller then gets an error frame.
+                assert answer.startswith(b"HTTP/1.1 200 OK\r\n")
+                assert answer.endswith(b'"Provider completion failed."}}\n\n')
+            else:
+                status, _, data = await reply(reader)
+                assert (status, data["error"]["type"]) == (502, "api_error")
+    stderr = capsys.readouterr().err
+    assert "canary" not in stderr
+    assert "Anthropic" not in stderr, "exception text must stay out of the record"
+    expected = {"stage": "local", "reason": reason}
+    if not stream:  # stream deltas carry no response facts; only the terminal message does
+        expected["upstream_status"] = 200
+    assert failures(stderr) == [expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail", ["missing", "repeated", "empty-stream"])
+async def test_claude_terminal_failure_stage(fake_home, capsys, fail):
+    named_account_credentials(fake_home, "anthropic", "one").save(OAuthTokens("access-canary", "refresh-canary", 4_000_000_000))
+    from zeta.core.http_privacy import UpstreamResponse
+    from zeta.protocol.types import StreamEvent
+
+    end = StreamEvent(StreamEventType.MESSAGE_END, message=Message(MessageRole.ASSISTANT, [TextContent("output-canary")]),
+                      data={"stop_reason": "end_turn", "usage": USAGE}, upstream_response=UpstreamResponse(200))
+
+    class Backend:
+        provider = "claude"
+        model = "claude-sonnet-4-6"
+        connection_setup_count = 0
+        retire = forbidden
+
+        async def aclose(self, **kwargs):
+            pass
+
+        def complete(self, *args, **kwargs):
+            return self.events()
+
+        async def events(self):
+            if fail != "missing":
+                yield end
+            if fail == "repeated":
+                yield end
+
+    async with launched(fake_home, factory=lambda *args, **kwargs: (Backend(), None)) as (_, descriptor):
+        status, _, data = await exchange(descriptor, wire(descriptor, {**BASIC, "stream": fail == "empty-stream"}))
+    assert (status, data["error"]["type"]) == (502, "api_error")
+    stderr = capsys.readouterr().err
+    assert "canary" not in stderr + json.dumps(data)
+    expected = {"stage": "local", "reason": "terminal"}
+    if fail != "missing":
+        expected["upstream_status"] = 200
+    assert failures(stderr) == [expected]
 
 
 @pytest.mark.asyncio
@@ -827,7 +917,8 @@ async def test_claude_local_500_diagnostics(fake_home, capsys, fail):
     assert data["error"] == {"type": "api_error", "message": "Local proxy failed."}
     stderr = capsys.readouterr().err
     assert "canary" not in stderr
-    assert 'subscription proxy failure: {"stage":"local"}\n' in stderr
+    reason = "backend" if fail in ("build", "not-owned") else "internal"
+    assert f'subscription proxy failure: {{"stage":"local","reason":"{reason}"}}\n' in stderr
 
 
 @pytest.mark.asyncio
