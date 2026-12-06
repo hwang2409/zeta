@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import deque
-from collections.abc import AsyncIterator, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import Any, Literal, Protocol
@@ -114,8 +114,8 @@ class PagedTranscriptHistory:
         self._older: HistoryCursor | None = None
         self._newer: HistoryCursor | None = None
         self._frozen_endpoint: str | None = None
-        # Live rows kept out of the resident pages because they end before the
-        # session tail; the newer edge reads them from the source instead.
+        # Positive while stored rows newer than the resident pages are missing
+        # from them; a newer read that reaches the tail subtracts what it saw.
         self._unread_tail = 0
         self._anchor: tuple[str, int, int] | None = None
         self._reveal_target: str | None = None
@@ -224,13 +224,15 @@ class PagedTranscriptHistory:
             newest_durable.page.newer if newest_durable is not None else None
         )
 
-    def _newer_edge(self) -> tuple[HistoryCursor | None, bool]:
-        """The cursor of the newer read, and whether it rereads the newest durable page.
+    def _edge(self, direction: Literal["older", "newer"]) -> tuple[HistoryCursor | None, bool]:
+        """The cursor of the next read, and whether it rereads the newest durable page.
 
         A newest page read at the old tail has no newer cursor; when rows were
         written after it, reading forward from its start finds that cursor.
         """
 
+        if direction == "older":
+            return self._older, False
         if self._newer is None and self._unread_tail:
             newest_durable = next(
                 d for d in reversed(self._segments) if not d.key.startswith("live:")
@@ -283,8 +285,7 @@ class PagedTranscriptHistory:
                         ),
                     )
                     return
-        parked = self.can_load_newer
-        if parked and not entry_id.startswith("live:"):
+        if self.can_load_newer and not entry_id.startswith("live:"):
             # The resident pages end before the session tail, so this stored
             # row would leave a gap: the newer edge reads it from the source.
             self._unread_tail += 1
@@ -320,15 +321,22 @@ class PagedTranscriptHistory:
                 )
             )
         while len(self._segments) > self.max_pages:
-            if parked and self._segments[1].key.startswith("live:"):
-                # Keep the last stored page: it holds both paging edges.
-                del self._segments[1]
-            else:
+            oldest, next_oldest = self._segments[0], self._segments[1]
+            if oldest.key.startswith("live:") or not next_oldest.key.startswith("live:"):
                 self._segments.popleft()
+                continue
+            # Keep the last stored page: it holds both paging edges. Stored rows
+            # leave the live segments instead, and the newer edge rereads them.
+            self._segments, dropped = self._without_live_units(
+                lambda unit: not unit.entry_id.startswith("live:")
+            )
+            self._unread_tail += dropped
+            if not dropped:
+                del self._segments[1]
         self._refresh_edges()
 
     async def load(self, direction: Literal["older", "newer"] = "older") -> TUIHistoryPage:
-        edge = (self._older, False) if direction == "older" else self._newer_edge()
+        edge = self._edge(direction)
         cursor, reread = edge
         key = (
             self.generation,
@@ -365,23 +373,11 @@ class PagedTranscriptHistory:
                 return page
             if generation != self.generation:
                 return TUIHistoryPage(())
-            if edge != ((self._older, False) if direction == "older" else self._newer_edge()):
+            if edge != self._edge(direction):
                 # The edge moved while this page loaded, so it no longer
                 # touches the resident pages: drop it and load the new edge.
                 return await self.load(direction)
-            resident = self._segments
-            if reread:
-                # The reread page replaces the newest stored page in place.
-                newest_durable = max(
-                    index
-                    for index, d in enumerate(resident)
-                    if not d.key.startswith("live:")
-                )
-                self._segments = deque(
-                    d for index, d in enumerate(resident) if index != newest_durable
-                )
-            if not self.adopt(page, direction=direction):
-                self._segments = resident
+            if not self.adopt(page, direction=direction, replace_newest=reread):
                 return TUIHistoryPage(())
             if direction == "newer" and self._newer is None:
                 # The page was read after these rows were written.
@@ -389,22 +385,12 @@ class PagedTranscriptHistory:
             return page
         return await task
 
-    def adopt(
-        self,
-        page: TUIHistoryPage,
-        *,
-        direction: Literal["older", "newer"] = "older",
-    ) -> bool:
-        """Attach ``page`` at one edge; False when it was empty or not adjacent."""
+    def _without_live_units(
+        self, drop: Callable[[TUIHistoryUnit], bool]
+    ) -> tuple[deque[PageDescriptor], int]:
+        """The resident segments without the live units ``drop`` picks, and their count."""
 
-        if not page.segments:
-            return False
-        if page.endpoint_id is not None:
-            self.endpoint_id = page.endpoint_id
-            self._frozen_endpoint = page.endpoint_id
-        durable_units = {
-            (unit.entry_id, unit.unit_ordinal) for unit in page.units
-        }
+        dropped = 0
         reconciled: deque[PageDescriptor] = deque()
         for descriptor in self._segments:
             if not descriptor.key.startswith("live:"):
@@ -413,8 +399,9 @@ class PagedTranscriptHistory:
             retained = tuple(
                 unit
                 for unit in descriptor.page.units
-                if (unit.entry_id, unit.unit_ordinal) not in durable_units
+                if not drop(unit)
             )
+            dropped += len(descriptor.page.units) - len(retained)
             if not retained:
                 continue
             decoded_bytes = sum(
@@ -433,6 +420,31 @@ class PagedTranscriptHistory:
                     ),
                 )
             )
+        return reconciled, dropped
+
+    def adopt(
+        self,
+        page: TUIHistoryPage,
+        *,
+        direction: Literal["older", "newer"] = "older",
+        replace_newest: bool = False,
+    ) -> bool:
+        """Attach ``page`` at one edge; False when it was empty or not adjacent.
+
+        ``replace_newest`` swaps a reread of the newest durable page in place.
+        """
+
+        if not page.segments:
+            return False
+        if page.endpoint_id is not None:
+            self.endpoint_id = page.endpoint_id
+            self._frozen_endpoint = page.endpoint_id
+        durable_units = {
+            (unit.entry_id, unit.unit_ordinal) for unit in page.units
+        }
+        reconciled, _ = self._without_live_units(
+            lambda unit: (unit.entry_id, unit.unit_ordinal) in durable_units
+        )
         descriptors = [self._descriptor(page, index) for index in range(len(page.segments))]
         evicted_live = 0
         if direction == "older":
@@ -450,6 +462,9 @@ class PagedTranscriptHistory:
                 ),
                 len(reconciled),
             )
+            if replace_newest:
+                live_index -= 1
+                del reconciled[live_index]
             for descriptor in descriptors:
                 reconciled.insert(live_index, descriptor)
                 live_index += 1

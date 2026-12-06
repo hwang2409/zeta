@@ -2013,42 +2013,64 @@ async def _walk(
     raise AssertionError(f"{what}: the {direction} edge never ended")
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("parked_first", [True, False])
-# One live segment, then more live segments than the page cap.
-@pytest.mark.parametrize("rows", [30, 4 * PagedTranscriptHistory.max_segment_rows + 100])
-async def test_live_rows_while_reading_old_history_keep_both_edges(
-    parked_first: bool, rows: int
+def _print_stored(pager: PagedTranscriptHistory, source: _RowPages, count: int) -> None:
+    # The store writes each row before the TUI prints it.
+    for _row in range(count):
+        source.total += 1
+        pager.append_live(f"e{source.total - 1}", source.total - 1)
+
+
+async def _assert_both_edges(
+    pager: PagedTranscriptHistory, source: _RowPages, notices: int, what: str
 ) -> None:
-    source = _RowPages()
-    pager = PagedTranscriptHistory(source)
-    pager.adopt(source.row(19))
-
-    def live(count: int) -> None:
-        # The store writes each row before the TUI prints it.
-        for _row in range(count):
-            source.total += 1
-            pager.append_live(f"e{source.total - 1}", source.total - 1)
-
-    if not parked_first:
-        live(10)
-    for _press in range(6):
-        await pager.load("older")
-    live(rows)
-    # Printed rows the store never holds stay at the live end, bounded.
-    notices = 4 * pager.max_segment_rows + 1
-    for notice in range(notices):
-        pager.append_live(f"live:{notice}", notice)
-    what = f"parked_first={parked_first} rows={rows}"
     seen: set[int] = set()
     newest = await _walk(pager, "newer", what, seen)
     assert newest[-1] == source.total - 1, f"{what}: paging newer stopped at {newest}"
-    assert f"live:{notices - 1}" in _resident(pager), f"{what}: the newest notice was lost"
+    if notices:
+        assert f"live:{notices - 1}" in _resident(pager), f"{what}: the newest notice was lost"
     oldest = await _walk(pager, "older", what, seen)
     assert oldest[0] == 0, f"{what}: paging older stopped at {oldest}"
     assert seen == set(range(source.total)), (
         f"{what}: rows never shown: {sorted(set(range(source.total)) - seen)}"
     )
+
+
+@pytest.mark.asyncio
+# 1-3 presses keep the tail page resident; 6 evict it.
+@pytest.mark.parametrize("presses", [1, 2, 3, 6])
+@pytest.mark.parametrize("rows_before", [0, 200])
+# One live segment, then more live segments than the page cap.
+@pytest.mark.parametrize("rows", [30, 4 * PagedTranscriptHistory.max_segment_rows + 100])
+# Printed rows the store never holds stay at the live end, bounded.
+@pytest.mark.parametrize("notices", [0, 4 * PagedTranscriptHistory.max_segment_rows + 1])
+async def test_live_rows_while_reading_old_history_keep_both_edges(
+    presses: int, rows_before: int, rows: int, notices: int
+) -> None:
+    source = _RowPages()
+    pager = PagedTranscriptHistory(source)
+    pager.adopt(source.row(19))
+    _print_stored(pager, source, rows_before)
+    for _press in range(presses):
+        await pager.load("older")
+    _print_stored(pager, source, rows)
+    for notice in range(notices):
+        pager.append_live(f"live:{notice}", notice)
+    what = f"presses={presses} rows_before={rows_before} rows={rows} notices={notices}"
+    await _assert_both_edges(pager, source, notices, what)
+
+
+@pytest.mark.asyncio
+async def test_a_live_burst_after_returning_to_the_tail_keeps_both_edges() -> None:
+    source = _RowPages()
+    pager = PagedTranscriptHistory(source)
+    pager.adopt(source.row(19))
+    for _press in range(6):
+        await pager.load("older")
+    _print_stored(pager, source, 30)
+    await _walk(pager, "newer", "return to the tail", set())
+    assert not pager.can_load_newer, "the walk did not reach the tail"
+    _print_stored(pager, source, 4 * pager.max_segment_rows + 100)
+    await _assert_both_edges(pager, source, 0, "burst after the tail")
 
 
 @pytest.mark.asyncio
