@@ -707,8 +707,11 @@ class TuiObserver:
                     return obs
                 await self._runtime.retry()
 
-    async def wait_card(self, name: str, state: str, tail: str) -> Observation:
+    async def wait_card(self, name: str, state: str, tail: str, *,
+                        short_handle: str = "", reason: str = "") -> Observation:
         expected = f"TUI card {name!r} in state {state!r} with tail {tail!r}"
+        if short_handle:
+            expected += f", handle {short_handle!r} and reason {reason!r}"
         async with _wait(self._runtime, Stage.TUI, expected, REQUEST_TIMEOUT) as wait:
             while True:
                 obs = wait.seen(self.capture())
@@ -716,10 +719,19 @@ class TuiObserver:
                 cards = re.findall(r"(?ms)^\s*╭[^\n]*\n(.*?)^\s*╰[^\n]*", str(obs.value))
                 for card in cards:
                     lines = card.splitlines()
-                    if (lines and lines[0].strip(" │").partition(" · ")[0] == name
-                            and re.search(rf"\b{re.escape(state)}\b", lines[0])
-                            and (state == "running" or not re.search(r"\brunning\b", lines[0]))
-                            and any(line.strip(" │") in (tail, f"assistant: {tail}") for line in lines[1:])):
+                    if not lines:
+                        continue
+                    if state != "running":
+                        title_handle, *fields = [field.strip() for field in lines[0].strip(" │").split("·")]
+                        if (title_handle.rsplit(maxsplit=1) == [name, short_handle]
+                                and fields and fields[0] == state
+                                and not any(field in ("running", *Terminal) for field in fields[1:])
+                                and len(lines) > 1 and lines[1].strip(" │") == reason
+                                and any(line.strip(" │") == f"assistant: {tail}" for line in lines[2:])):
+                            return obs
+                    elif (lines[0].strip(" │").partition(" · ")[0] == name
+                          and re.search(rf"\b{re.escape(state)}\b", lines[0])
+                          and any(line.strip(" │") in (tail, f"assistant: {tail}") for line in lines[1:])):
                         return obs
                 await self._runtime.retry()
 
@@ -1319,10 +1331,9 @@ class _Native(StrEnum):
     TERMINAL_TUI = "terminal_tui"
 
 
-def _require_native_terminal(terminal: Observation, run_id: str, tail: str) -> None:
+def _require_native_terminal(terminal: Observation, run_id: str, reason: str, tail: str) -> None:
     from zeta.agent.receipt import has_agent_receipt_suffix
 
-    reason = "background child canceled"
     receipt = terminal.value["receipt"] or {}
     text = receipt.get("text")
     if isinstance(text, str) and has_agent_receipt_suffix(text):
@@ -1340,6 +1351,7 @@ def _require_native_terminal(terminal: Observation, run_id: str, tail: str) -> N
 def native_child_cancel_scenario() -> Scenario:
     start, cancel = "first-use-native-start", "first-use-native-cancel"
     task, child_prompt, tail = "first-use native child", "first-use-native-child-task", "first-use native child tail"
+    reason = "background child canceled"
     handle = None
 
     def provider(chat: Chat) -> Reply:
@@ -1375,9 +1387,12 @@ def native_child_cancel_scenario() -> Scenario:
         await ctx.submit_tui(cancel)
         ctx.pass_assertion(_Native.CANCEL, await serve.wait_cancel_result(handle))
         terminal = await serve.wait_terminal(handle, Terminal.CANCELED)
-        _require_native_terminal(terminal, handle, tail)
+        _require_native_terminal(terminal, handle, reason, tail)
         ctx.pass_assertion(_Native.TERMINAL, terminal)
-        ctx.pass_assertion(_Native.TERMINAL_TUI, await tui.wait_card(task, "canceled", tail))
+        short_handle = handle[handle.index(":"):]
+        ctx.pass_assertion(_Native.TERMINAL_TUI, await tui.wait_card(
+            task, "canceled", tail, short_handle=short_handle, reason=reason,
+        ))
         await tui.wait_ready()
 
     return Scenario("native-child-cancel", frozenset({Surface.TUI}), tuple(_Native), provider, journey,

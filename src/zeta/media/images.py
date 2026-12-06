@@ -179,18 +179,17 @@ def _jpeg_validation_status(data: bytes, total_size: int) -> ImageValidation:
         offset = segment_end
         if marker != 0xDA:
             continue
+        data_len = len(data)
         while True:
-            if offset >= len(data):
-                return "incomplete" if len(data) < total_size else "invalid"
-            if data[offset] != 0xFF:
+            next_ff = data.find(b"\xff", offset)
+            if next_ff == -1:
+                return "incomplete" if data_len < total_size else "invalid"
+            marker_start = next_ff
+            offset = next_ff + 1
+            while offset < data_len and data[offset] == 0xFF:
                 offset += 1
-                continue
-            marker_start = offset
-            offset += 1
-            while offset < len(data) and data[offset] == 0xFF:
-                offset += 1
-            if offset >= len(data):
-                return "incomplete" if len(data) < total_size else "invalid"
+            if offset >= data_len:
+                return "incomplete" if data_len < total_size else "invalid"
             scan_marker = data[offset]
             if scan_marker == 0x00 or 0xD0 <= scan_marker <= 0xD7:
                 offset += 1

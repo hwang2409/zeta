@@ -11,6 +11,7 @@ from dataclasses import replace
 import httpx
 import pytest
 
+from tests.support.completion import control_completion_deadline
 from tests.support.owned import await_or_fail
 from tests.test_google_wire import (
     _ACCESS,
@@ -466,7 +467,7 @@ async def test_stream_owns_provider_read_and_backpressure(fake, monkeypatch, abo
 
     transport.stream(Upstream())
     if abort == "deadline":
-        monkeypatch.setattr(runtime, "COMPLETION_SECONDS", 0.4)
+        expire_after = control_completion_deadline(monkeypatch, runtime.COMPLETION_SECONDS)
     async with launched(fake) as desc, connection(desc) as (reader, writer):
         actual_drain = asyncio.StreamWriter.drain
 
@@ -483,6 +484,8 @@ async def test_stream_owns_provider_read_and_backpressure(fake, monkeypatch, abo
             if abort == "drain":
                 await await_or_fail(draining.wait(), what="hold first downstream drain")
                 assert not reading.is_set()
+            elif abort == "deadline":
+                await expire_after(reading)
             else:
                 await await_or_fail(reading.wait(), what="block in provider read after first chunk")
             if abort != "deadline":

@@ -78,7 +78,7 @@ def validate_tool_patterns(
         return None
     if isinstance(value, (str, bytes)):
         raise TypeError(f"{field} must be a list of patterns")
-    patterns: list[str] = []
+    patterns: dict[str, None] = {}
     for item in value:
         if type(item) is not str or not item.strip():
             raise ValueError(f"{field} must contain nonempty strings")
@@ -86,8 +86,7 @@ def validate_tool_patterns(
         if "," in pattern:
             raise ValueError(f"{field} patterns must not contain commas")
         normalized = str(parse_tool_selector(pattern))
-        if normalized not in patterns:
-            patterns.append(normalized)
+        patterns[normalized] = None
     return tuple(patterns)
 
 
