@@ -1,0 +1,503 @@
+"""scripts/merge_gate.py against real git, real subprocesses, and a scripted fake gh."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import queue
+import signal
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).parents[1] / "scripts/merge_gate.py"
+GUARD = 20
+REQUIRED = ["pytest (ubuntu-latest)", "ruff"]
+MAC = "pytest (macos-latest)"
+
+FAKE_GH = """\
+import fcntl, fnmatch, json, os, sys, time
+scenario_path, log_path = os.environ["GH_FAKE"], os.environ["GH_FAKE_LOG"]
+args = sys.argv[1:]
+if args[:2] == ["api", "--include"]:
+    key = args[3] + " " + args[4].removeprefix("repos/{owner}/{repo}/").split("?")[0]
+elif args[:2] in (["pr", "merge"], ["run", "rerun"]):
+    key = args[1] + " " + args[2]
+else:
+    key = "unknown " + " ".join(args)
+with open(scenario_path + ".lock", "a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    scenario = json.load(open(scenario_path))
+    counts_path = scenario_path + ".counts"
+    counts = json.load(open(counts_path)) if os.path.exists(counts_path) else {}
+    pattern = key if key in scenario else next((p for p in scenario if fnmatch.fnmatchcase(key, p)), None)
+    replies = scenario.get(pattern) or [{"status": 404, "body": {"message": "Not Found"}}]
+    index = counts.get(pattern, 0)
+    reply = replies[min(index, len(replies) - 1)]
+    while "until" in reply and os.path.exists(reply["until"]):
+        index += 1
+        reply = replies[min(index, len(replies) - 1)]
+    if "until" not in reply:
+        index += 1
+    counts[pattern] = index
+    json.dump(counts, open(counts_path, "w"))
+    with open(log_path, "a") as log:
+        log.write(json.dumps({"t": time.time(), "key": key, "argv": args}) + "\\n")
+status = reply.get("status", 200)
+if args[0] == "api":
+    headers = "".join(f"{k}: {v}\\n" for k, v in reply.get("headers", {}).items())
+    print(f"HTTP/2.0 {status} X\\n{headers}\\n{json.dumps(reply.get('body', {}))}")
+    sys.exit(1 if status >= 400 else 0)
+sys.exit(reply.get("exit", 0))
+"""
+
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", *args], cwd=repo, check=True, timeout=GUARD, capture_output=True, text=True
+    ).stdout.strip()
+
+
+class Repo:
+    """A bare origin with main and refs/pull/<n>/head, plus a clone the gate runs in."""
+
+    def __init__(self, root: Path) -> None:
+        self.origin = root / "origin.git"
+        self.work = root / "work"
+        git(root, "init", "-q", "--bare", "-b", "main", str(self.origin))
+        git(root, "clone", "-q", str(self.origin), str(self.work))
+        git(self.work, "config", "user.email", "test@example.com")
+        git(self.work, "config", "user.name", "test")
+        git(self.work, "checkout", "-qb", "main")
+        self.main = self.commit("base", {"a.txt": "1\n2\n3\n4\n5\n"})
+        git(self.work, "push", "-q", "origin", "main")
+
+    def commit(self, message: str, files: dict[str, str]) -> str:
+        for name, text in files.items():
+            (self.work / name).write_text(text)
+        git(self.work, "add", ".")
+        git(self.work, "commit", "-qm", message)
+        return git(self.work, "rev-parse", "HEAD")
+
+    def pull(self, pr: int, files: dict[str, str], base: str | None = None) -> str:
+        git(self.work, "checkout", "-q", "--detach", base or self.main)
+        head = self.commit(f"pr {pr}", files)
+        self.publish(pr, head)
+        return head
+
+    def publish(self, pr: int, head: str) -> None:
+        git(self.work, "push", "-q", "-f", "origin", f"{head}:refs/pull/{pr}/head")
+
+    def advance_main(self, files: dict[str, str]) -> str:
+        git(self.work, "checkout", "-q", "main")
+        self.main = self.commit("main moves", files)
+        git(self.work, "push", "-q", "origin", "main")
+        return self.main
+
+    def merge_main_into(self, pr: int, head: str) -> str:
+        git(self.work, "checkout", "-q", "--detach", head)
+        git(self.work, "merge", "-q", "--no-ff", "-m", "merge main", "main")
+        merged = git(self.work, "rev-parse", "HEAD")
+        self.publish(pr, merged)
+        return merged
+
+
+def pr_reply(head: str, labels: tuple[str, ...] = ()) -> dict:
+    return {"body": {"head": {"sha": head}, "state": "open", "draft": False, "merged": False,
+                     "labels": [{"name": name} for name in labels]}}
+
+
+def runs_reply(*runs: tuple[str, str, str | None]) -> dict:
+    return {"body": {"check_runs": [
+        {"id": index, "name": name, "status": status, "conclusion": conclusion,
+         "details_url": f"https://github.com/o/r/actions/runs/{500 + index}/job/{900 + index}"}
+        for index, (name, status, conclusion) in enumerate(runs, 1)
+    ]}}
+
+
+GREEN = runs_reply(*[(name, "completed", "success") for name in REQUIRED])
+PENDING = runs_reply(*[(name, "in_progress", None) for name in REQUIRED])
+
+
+class Run:
+    """One gate process with its output read by a thread, so waits are bounded by GUARD."""
+
+    def __init__(self, proc: subprocess.Popen) -> None:
+        self.proc = proc
+        self.lines: list[str] = []
+        self.queue: queue.Queue[str | None] = queue.Queue()
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+
+    def _read(self) -> None:
+        for line in self.proc.stdout:
+            self.queue.put(line)
+        self.queue.put(None)
+
+    def wait_for(self, needle: str) -> None:
+        while not any(needle in line for line in self.lines):
+            line = self.queue.get(timeout=GUARD)
+            assert line is not None, f"exited before {needle!r}:\n{self.output}"
+            self.lines.append(line)
+
+    def finish(self) -> int:
+        code = self.proc.wait(timeout=GUARD)
+        self.reader.join(timeout=GUARD)
+        while not self.queue.empty():
+            line = self.queue.get_nowait()
+            if line is not None:
+                self.lines.append(line)
+        return code
+
+    @property
+    def output(self) -> str:
+        return "".join(self.lines)
+
+
+class Harness:
+    def __init__(self, tmp_path: Path) -> None:
+        self.repo = Repo(tmp_path)
+        self.state = tmp_path / "state"
+        self.scenario_path = tmp_path / "scenario.json"
+        self.log_path = tmp_path / "gh.log"
+        self.scenario: dict[str, list[dict]] = {
+            "GET branches/main/protection/required_status_checks": [{"body": {"contexts": REQUIRED}}],
+            "GET compare/*": [{"body": {"behind_by": 0}}],
+            "GET commits/*/check-runs": [GREEN],
+            "merge *": [{}],
+        }
+        self.tmp = tmp_path
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "gh").write_text(f"#!{sys.executable}\n{FAKE_GH}")
+        (bin_dir / "gh").chmod(0o755)
+        self.env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                    "GH_FAKE": str(self.scenario_path), "GH_FAKE_LOG": str(self.log_path)}
+        self.runs: list[Run] = []
+
+    def set(self, key: str, *replies: dict) -> None:
+        self.scenario[key] = list(replies)
+
+    def start(self, *args: str, **intervals: float) -> Run:
+        self.scenario_path.write_text(json.dumps(self.scenario))
+        flags = {"poll_seconds": 0.02, "github_poll_seconds": 0.02, "rate_limit_seconds": 0.02,
+                 "macos_wait_seconds": 0.3, "queue_grace_seconds": 900, **intervals}
+        command = [sys.executable, str(SCRIPT), "--state-dir", str(self.state), *args]
+        if args[0] == "run":
+            command += [f"--{k.replace('_', '-')}={v}" for k, v in flags.items()]
+        run = Run(subprocess.Popen(command, cwd=self.repo.work, env=self.env, text=True,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+        self.runs.append(run)
+        return run
+
+    def run(self, *args: str, **intervals: float) -> tuple[int, str]:
+        run = self.start(*args, **intervals)
+        return run.finish(), run.output
+
+    def calls(self) -> list[dict]:
+        if not self.log_path.exists():
+            return []
+        return [json.loads(line) for line in self.log_path.read_text().splitlines()]
+
+    def call_keys(self) -> list[str]:
+        return [call["key"] for call in self.calls()]
+
+    def merges(self) -> list[list[str]]:
+        return [call["argv"] for call in self.calls() if call["key"].startswith("merge ")]
+
+    def lock_free(self, name: str) -> bool:
+        with open(self.state / name, "a") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            return True
+
+    def queue_prs(self) -> list[int]:
+        return [entry["pr"] for entry in json.loads((self.state / "queue.json").read_text())]
+
+
+@pytest.fixture
+def gate(tmp_path: Path):
+    harness = Harness(tmp_path)
+    try:
+        yield harness
+    finally:
+        for run in harness.runs:
+            if run.proc.poll() is None:
+                run.proc.kill()
+            run.proc.wait(timeout=GUARD)
+            run.proc.stdout.close()
+        # no row ever merges past protection, and every merge is pinned to a head
+        for argv in harness.merges():
+            assert "--admin" not in argv
+            assert argv[3:5] == ["--merge", "--match-head-commit"] and len(argv[5]) == 40
+        assert not any("--admin" in call["argv"] for call in harness.calls())
+
+
+def hold_pending(gate: Harness, pr: int, head: str) -> Path:
+    """PR checks stay pending until the returned file exists."""
+    go = gate.tmp / f"go-{pr}"
+    gate.set(f"GET commits/{head}/check-runs", {**PENDING, "until": str(go)}, GREEN)
+    return go
+
+
+def test_two_live_contenders_merge_one_at_a_time_in_queue_order(gate: Harness) -> None:
+    h12 = gate.repo.pull(12, {"b.txt": "b"})
+    h13 = gate.repo.pull(13, {"c.txt": "c"})
+    gate.set("GET pulls/12", pr_reply(h12))
+    gate.set("GET pulls/13", pr_reply(h13))
+    go = hold_pending(gate, 12, h12)
+    a = gate.start("run", "12", "--lane", "a")
+    a.wait_for("#12 took the merge lock")
+    b = gate.start("run", "13", "--lane", "b")
+    b.wait_for("#13 is #1 in the queue; lock owner #12")
+    go.touch()
+    assert a.finish() == 0, a.output
+    assert b.finish() == 0, b.output
+    keys = gate.call_keys()
+    assert [argv[2] for argv in gate.merges()] == ["12", "13"]
+    assert keys.index(f"GET commits/{h13}/check-runs") > keys.index("merge 12")
+
+
+def test_killed_owner_frees_the_lock_without_an_age_wait(gate: Harness) -> None:
+    h12 = gate.repo.pull(12, {"b.txt": "b"})
+    h13 = gate.repo.pull(13, {"c.txt": "c"})
+    gate.set("GET pulls/12", pr_reply(h12))
+    gate.set("GET pulls/13", pr_reply(h13))
+    hold_pending(gate, 12, h12)
+    a = gate.start("run", "12", "--lane", "a")
+    a.wait_for("#12 took the merge lock")
+    b = gate.start("run", "13", "--lane", "b")
+    b.wait_for("lock owner #12")
+    a.proc.send_signal(signal.SIGKILL)
+    assert a.finish() == -signal.SIGKILL
+    assert b.finish() == 0, b.output
+    assert [argv[2] for argv in gate.merges()] == ["13"]
+
+
+def test_malformed_state_files_are_set_aside_and_never_grant_ownership(gate: Harness) -> None:
+    h12 = gate.repo.pull(12, {"b.txt": "b"})
+    gate.set("GET pulls/12", pr_reply(h12))
+    gate.state.mkdir()
+    (gate.state / "queue.json").write_text("{not json")
+    (gate.state / "owner.json").write_text(json.dumps({"pr": 99, "nonce": "stale"}))
+    code, output = gate.run("run", "12", "--lane", "a")
+    assert code == 0, output
+    assert [p.name.split(".corrupt-")[0] for p in gate.state.glob("*.corrupt-*")] == ["queue.json"]
+    assert json.loads((gate.state / "owner.json").read_text())["pr"] == 12
+    (gate.state / "queue.json").write_text("[1, 2]")
+    code, output = gate.run("status")
+    assert code == 0 and "held: free" in output and "malformed queue.json" in output
+
+
+@pytest.mark.parametrize("tamper", ["replace-lock-file", "edit-nonce"])
+def test_lost_ownership_refuses_without_merging(gate: Harness, tamper: str) -> None:
+    h12 = gate.repo.pull(12, {"b.txt": "b"})
+    gate.set("GET pulls/12", pr_reply(h12))
+    hold_pending(gate, 12, h12)
+    a = gate.start("run", "12", "--lane", "a")
+    a.wait_for("#12 took the merge lock")
+    if tamper == "replace-lock-file":
+        (gate.state / "merge.lock.new").write_text("")
+        os.replace(gate.state / "merge.lock.new", gate.state / "merge.lock")
+    else:
+        owner = json.loads((gate.state / "owner.json").read_text())
+        (gate.state / "owner.json").write_text(json.dumps({**owner, "nonce": "someone else"}))
+    assert a.finish() == 1, a.output
+    assert "ownership lost" in a.output
+    assert gate.merges() == []
+
+
+def test_sigterm_while_holding_and_while_queued_merges_nothing_and_frees_locks(gate: Harness) -> None:
+    h12 = gate.repo.pull(12, {"b.txt": "b"})
+    h13 = gate.repo.pull(13, {"c.txt": "c"})
+    gate.set("GET pulls/12", pr_reply(h12))
+    gate.set("GET pulls/13", pr_reply(h13))
+    hold_pending(gate, 12, h12)
+    a = gate.start("run", "12", "--lane", "a")
+    a.wait_for("#12 took the merge lock")
+    b = gate.start("run", "13", "--lane", "b")
+    b.wait_for("lock owner #12")
+    b.proc.send_signal(signal.SIGTERM)
+    assert b.finish() == 128 + signal.SIGTERM, b.output
+    a.wait_for("ruff=pending")
+    a.proc.send_signal(signal.SIGTERM)
+    assert a.finish() == 128 + signal.SIGTERM, a.output
+    assert gate.merges() == []
+    assert gate.lock_free("merge.lock") and gate.lock_free("pr-12.lock") and gate.lock_free("pr-13.lock")
+    assert gate.queue_prs() == [13]
+    code, output = gate.run("status")
+    assert code == 0 and "held: free" in output and "#13 (b) dead" in output
+
+
+def test_head_change_before_merge_refuses(gate: Harness) -> None:
+    h12 = gate.repo.pull(12, {"b.txt": "b"})
+    gate.set("GET pulls/12", pr_reply(h12), pr_reply(h12), pr_reply("f" * 40))
+    code, output = gate.run("run", "12", "--lane", "a")
+    assert code == 1 and "pull request changed before merge" in output
+    assert gate.merges() == []
+
+
+def test_given_head_that_no_longer_matches_refuses(gate: Harness) -> None:
+    h12 = gate.repo.pull(12, {"b.txt": "b"})
+    gate.set("GET pulls/12", pr_reply(h12))
+    code, output = gate.run("run", "12", "--lane", "a", "--head", "e" * 40)
+    assert code == 1 and "head moved" in output
+    assert gate.merges() == []
+
+
+def test_base_moved_at_verification_refuses(gate: Harness) -> None:
+    h12 = gate.repo.pull(12, {"b.txt": "b"})
+    gate.set("GET pulls/12", pr_reply(h12))
+    gate.set("GET compare/*", {"body": {"behind_by": 1}})
+    code, output = gate.run("run", "12", "--lane", "a")
+    assert code == 1 and "behind main by 1" in output
+    assert gate.merges() == []
+
+
+def test_duplicate_run_for_one_pr_exits_2_and_leaves_the_first_alone(gate: Harness) -> None:
+    h12 = gate.repo.pull(12, {"b.txt": "b"})
+    gate.set("GET pulls/12", pr_reply(h12))
+    go = hold_pending(gate, 12, h12)
+    a = gate.start("run", "12", "--lane", "a")
+    a.wait_for("#12 took the merge lock")
+    code, output = gate.run("run", "12", "--lane", "a")
+    assert code == 2 and "duplicate" in output
+    go.touch()
+    assert a.finish() == 0, a.output
+    assert [argv[5] for argv in gate.merges()] == [h12]
+
+
+def test_behind_head_is_updated_and_the_new_head_is_merged(gate: Harness) -> None:
+    old = gate.repo.pull(12, {"b.txt": "b"})
+    gate.repo.advance_main({"c.txt": "c"})
+    new = gate.repo.merge_main_into(12, old)
+    gate.set("GET pulls/12", pr_reply(old), pr_reply(old), pr_reply(old), pr_reply(new))
+    gate.set("PUT pulls/12/update-branch", {"status": 202, "body": {"message": "Updating"}})
+    code, output = gate.run("run", "12", "--lane", "a")
+    assert code == 0, output
+    update = next(call["argv"] for call in gate.calls() if call["key"] == "PUT pulls/12/update-branch")
+    assert update[-2:] == ["-f", f"expected_head_sha={old}"]
+    assert [argv[5] for argv in gate.merges()] == [new]
+
+
+def test_update_branch_conflict_exits_4(gate: Harness) -> None:
+    old = gate.repo.pull(12, {"b.txt": "b"})
+    gate.repo.advance_main({"c.txt": "c"})
+    gate.set("GET pulls/12", pr_reply(old))
+    gate.set("PUT pulls/12/update-branch",
+             {"status": 422, "body": {"message": "merge conflict between base and head"}})
+    code, output = gate.run("run", "12", "--lane", "a")
+    assert code == 4 and "update-branch conflict" in output
+    assert gate.merges() == []
+    assert gate.lock_free("merge.lock")
+
+
+def test_macos_gate_uses_the_exact_check_name_and_never_queues_when_not_green(gate: Harness) -> None:
+    h12 = gate.repo.pull(12, {"b.txt": "b"})
+    gate.set("GET pulls/12", pr_reply(h12, ("macos",)))
+    gate.set(f"GET commits/{h12}/check-runs", runs_reply(
+        *[(name, "completed", "success") for name in REQUIRED],
+        ("pytest (macos-latest, shard 1/2)", "completed", "success"),
+        (MAC, "completed", "failure"),
+    ))
+    code, output = gate.run("run", "12", "--lane", "a")
+    assert code == 3 and "macOS not green" in output
+    assert "took the merge lock" not in output
+    assert not (gate.state / "queue.json").exists() and not (gate.state / "owner.json").exists()
+    assert gate.merges() == []
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_macos_green_on_an_earlier_head_covers_main_only_merges_without_overlap(
+    gate: Harness, overlap: bool
+) -> None:
+    mac_head = gate.repo.pull(12, {"a.txt": "pr\n2\n3\n4\n5\n"})
+    gate.repo.advance_main({"a.txt": "1\n2\n3\n4\nmain\n"} if overlap else {"c.txt": "c"})
+    final = gate.repo.merge_main_into(12, mac_head)
+    gate.set("GET pulls/12", pr_reply(final, ("macos",)))
+    gate.set(f"GET commits/{mac_head}/check-runs", runs_reply((MAC, "completed", "success")))
+    gate.set(f"GET commits/{final}/check-runs", runs_reply(
+        *[(name, "completed", "success") for name in REQUIRED], (MAC, "queued", None)
+    ))
+    code, output = gate.run("run", "12", "--lane", "a", "--macos-head", mac_head)
+    if overlap:
+        assert code == 3 and "macOS still queued" in output, output
+        assert gate.merges() == [] and gate.lock_free("merge.lock")
+    else:
+        assert code == 0, output
+        assert "covers" in output
+        assert [argv[5] for argv in gate.merges()] == [final]
+
+
+def test_rate_limit_waits_the_full_interval_before_the_next_call(gate: Harness) -> None:
+    h12 = gate.repo.pull(12, {"b.txt": "b"})
+    gate.set("GET pulls/12", pr_reply(h12))
+    gate.set("GET branches/main/protection/required_status_checks",
+             {"status": 403, "headers": {"x-ratelimit-remaining": "0"},
+              "body": {"message": "API rate limit exceeded"}},
+             {"body": {"contexts": REQUIRED}})
+    code, output = gate.run("run", "12", "--lane", "a", rate_limit_seconds=0.5)
+    assert code == 0, output
+    calls = [c for c in gate.calls() if c["key"] == "GET branches/main/protection/required_status_checks"]
+    # test-contract: latency the rate-limit interval itself is the contract
+    assert calls[1]["t"] - calls[0]["t"] >= 0.5
+
+
+def test_403_text_in_urls_or_a_plain_forbidden_is_not_a_rate_limit(gate: Harness) -> None:
+    h12 = gate.repo.pull(12, {"b.txt": "b"})
+    gate.set("GET pulls/12", pr_reply(h12))
+    green = runs_reply(*[(name, "completed", "success") for name in REQUIRED])
+    for run in green["body"]["check_runs"]:
+        run["details_url"] = "https://github.com/o/r/actions/runs/403/job/4031?status=403"
+        run["output"] = {"summary": "HTTP 403 rate limit text in a log"}
+    gate.set(f"GET commits/{h12}/check-runs", green)
+    # a misread rate limit would sleep past the deadline and exit 3
+    code, output = gate.run("run", "12", "--lane", "a", "--deadline-min", "1", rate_limit_seconds=3000)
+    assert code == 0, output
+    assert "rate limit" not in output
+    gate.repo.publish(13, h12)
+    gate.set("GET pulls/13", pr_reply(h12))
+    gate.set("GET branches/main/protection/required_status_checks",
+             {"status": 403, "body": {"message": "Resource not accessible by integration"}})
+    code, output = gate.run("run", "13", "--lane", "a", "--deadline-min", "1", rate_limit_seconds=3000)
+    assert code == 1 and "HTTP 403" in output, output
+
+
+def test_cancelled_required_run_is_rerun_at_most_twice(gate: Harness) -> None:
+    h12 = gate.repo.pull(12, {"b.txt": "b"})
+    gate.set("GET pulls/12", pr_reply(h12))
+    cancelled = runs_reply((REQUIRED[0], "completed", "success"), (REQUIRED[1], "completed", "cancelled"))
+    gate.set(f"GET commits/{h12}/check-runs", cancelled)
+    gate.set("rerun *", {})
+    code, output = gate.run("run", "12", "--lane", "a")
+    assert code == 1 and "cancelled again after 2 reruns" in output
+    assert [k for k in gate.call_keys() if k.startswith("rerun")] == ["rerun 502", "rerun 502"]
+    assert gate.merges() == []
+
+
+def test_leave_drops_the_entry_and_a_later_run_rejoins_at_the_back(gate: Harness) -> None:
+    h12 = gate.repo.pull(12, {"b.txt": "b"})
+    h13 = gate.repo.pull(13, {"c.txt": "c"})
+    h14 = gate.repo.pull(14, {"d.txt": "d"})
+    for pr, head in ((12, h12), (13, h13), (14, h14)):
+        gate.set(f"GET pulls/{pr}", pr_reply(head))
+    go = hold_pending(gate, 12, h12)
+    a = gate.start("run", "12", "--lane", "a")
+    a.wait_for("#12 took the merge lock")
+    b = gate.start("run", "13", "--lane", "b")
+    b.wait_for("#13 is #1 in the queue")
+    c = gate.start("run", "14", "--lane", "c")
+    c.wait_for("#14 is #2 in the queue")
+    assert gate.run("leave", "13")[0] == 0
+    assert b.finish() == 3 and "left the queue" in b.output
+    b = gate.start("run", "13", "--lane", "b")
+    b.wait_for("#13 is #2 in the queue")
+    go.touch()
+    assert [a.finish(), c.finish(), b.finish()] == [0, 0, 0]
+    assert [argv[2] for argv in gate.merges()] == ["12", "14", "13"]
