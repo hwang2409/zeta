@@ -248,10 +248,6 @@ class AutoMemoryReconciler:
         failure = self.last_failure
         return failure.status_line() if failure is not None else None
 
-    @property
-    def _last_reconciled_tokens(self) -> int:
-        return self.state.transcript_tokens
-
     def terminal_receipts(self) -> tuple[TerminalReceipt, ...]:
         """Return durable terminal receipts for this session."""
         return self.state.terminal_receipts()
@@ -535,7 +531,7 @@ class AutoMemoryReconciler:
                     transcript_tokens,
                 ) = await self._scan_state()
                 self._seen_activity_generation = generation
-                growth = max(0, transcript_tokens - self._last_reconciled_tokens)
+                growth = max(0, transcript_tokens - self.state.transcript_tokens)
                 if growth >= self.config.token_threshold:
                     self._add_pending(
                         self.last_reconciled_seq + 1, latest_seq, "tokens"
@@ -1206,18 +1202,18 @@ class AutoMemoryReconciler:
         if handle.read(1) != b"\n":
             return False
         row_start = offset - 1
-        tail = b""
+        blocks: list[bytes] = []
         while row_start > 0:
             block = min(_ROW_SEEK_BLOCK_BYTES, row_start)
             handle.seek(row_start - block)
             data = handle.read(block)
             newline = data.rfind(b"\n")
             if newline >= 0:
-                tail = data[newline + 1 :] + tail
+                blocks.append(data[newline + 1 :])
                 break
-            tail = data + tail
+            blocks.append(data)
             row_start -= block
-        return cls._row_seq(tail) == seq
+        return cls._row_seq(b"".join(reversed(blocks))) == seq
 
     def _transcript_chunk(
         self, start: int, end: int, after: tuple[int, int, int]

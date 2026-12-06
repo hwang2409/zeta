@@ -950,7 +950,7 @@ async def test_token_growth_position_is_durable_and_ignores_provider_usage(
         invoke=_proposal,
         config=runner.config,
     )
-    assert replacement._last_reconciled_tokens == position["transcript_tokens"]
+    assert replacement.state.transcript_tokens == position["transcript_tokens"]
     assert len(await asyncio.to_thread(registry.memory_log, project_id)) == 1
 
 
@@ -2378,6 +2378,7 @@ _BACKLOG_ROWS = 12
         "no_scan",
         "one_scan",
         "retryable_hole",
+        "hole_then_next_item",
         "terminal_receipt",
         "restart",
         "duplicate_input",
@@ -2395,7 +2396,7 @@ async def test_backlog_chunk_reads_forward_from_its_resume_position(
 
     def invoke(prompt: str, budget=None) -> str:
         seq = json.loads(prompt.split(marker, 1)[1].strip())[0]["seq"]
-        if shape == "retryable_hole" and seq == 2:
+        if shape in {"retryable_hole", "hole_then_next_item"} and seq == 2:
             raise RuntimeError("transient provider failure")
         if shape == "terminal_receipt" and seq == 2 and not retried:
             raise RequestTooLargeError("row cannot fit")
@@ -2471,6 +2472,12 @@ async def test_backlog_chunk_reads_forward_from_its_resume_position(
             )
             chunks.clear()
             runner.before_eviction(6, rows_total)
+        elif shape == "hole_then_next_item":
+            # the hole pins the contiguous cursor at seq 1; the next item must
+            # resume from the completed range that ends at seq 8.
+            runner.before_eviction(1, 8)
+            await await_or_fail(runner.drain(), what="drain before next item")
+            runner.before_eviction(9, rows_total)
         else:
             runner.before_eviction(1, rows_total)
         if shape == "duplicate_input":
@@ -2499,7 +2506,7 @@ async def test_backlog_chunk_reads_forward_from_its_resume_position(
         runner._transcript_cursor = None
         fresh_latest, fresh_bytes, fresh_tokens = runner._transcript_state()
         assert fresh_latest == rows_total
-        if shape == "retryable_hole":
+        if shape in {"retryable_hole", "hole_then_next_item"}:
             assert position["seq"] == 1
             assert [
                 (item["seq_start"], item["seq_end"]) for item in position["pending_failures"]
