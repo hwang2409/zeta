@@ -17,6 +17,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import resource
 import socket
 import subprocess
@@ -51,6 +52,24 @@ def encode(value):
 
 def digest(value):
     return hashlib.sha256(encode(value)).hexdigest()
+
+
+# Random IDs (memory entries, projects, operations) and wall-clock stamps differ on every run.
+VOLATILE = re.compile(rb'\b[a-z]{1,3}_[0-9a-f]{16,}\b|\d{4}-\d\d-\d\d(?:T[\d:.]+(?:Z|[+-]\d\d:\d\d)?)?')
+
+
+def stable_digest(value):
+    """Digest with volatile IDs replaced by first-seen ordinals and timestamps masked."""
+    seen = {}
+
+    def mask(match):
+        token = match.group()
+        if token[:1].isdigit():
+            return b'<time>'
+        return b'<id%d>' % seen.setdefault(token, len(seen))
+
+    data = value.encode() if isinstance(value, str) else encode(value)
+    return hashlib.sha256(VOLATILE.sub(mask, data)).hexdigest()
 
 
 def file_digest(path):
@@ -212,6 +231,34 @@ def row_kinds(store, first, count):
     return kinds
 
 
+def view_defects(marker, active, types):
+    """Payload-free reasons production would treat an eviction view as invalid (valid_eviction_view)."""
+    view = marker.data.get('view')
+    if not isinstance(view, list):
+        return ['view']
+    seqs = [item.get('seq') for item in view]
+    start, end = marker.data['source_seq_start'], marker.data['source_seq_end']
+    defects = [name for name, bad in (
+        ('order', seqs != sorted(set(seqs))),
+        ('span', any(not start <= seq <= end for seq in seqs)),
+        ('inactive', sum(seq not in active for seq in seqs)),
+        ('late', any(seq >= marker.seq for seq in seqs))) if bad]
+    calls, orphans = set(), 0
+    for item in view:
+        message = item.get('message') or {}
+        if message.get('role') == 'assistant':
+            calls.update(block['tool_call']['id'] for block in message.get('content') or ()
+                         if isinstance(block, dict) and block.get('type') == 'tool_use')
+        elif message.get('role') == 'tool_result' and (message.get('tool_result') or {}).get('tool_call_id') not in calls:
+            orphans += 1
+    if 'inactive' in defects:
+        missing = [[seq, types.get(seq)] for seq in seqs if seq not in active]
+        defects[defects.index('inactive')] = ['inactive', len(missing), len(seqs), missing[:4]]
+    if 'order' in defects:
+        defects[defects.index('order')] = ['order', [seq for seq, after in pairwise(seqs) if after <= seq]]
+    return defects + ([['orphan', orphans]] if orphans else [])
+
+
 def failure_shape(failure):
     # Production failure messages can quote transcript rows; keep only their shape.
     return failure and [failure.seq_start, failure.seq_end, failure.terminal, len(failure.message),
@@ -273,7 +320,7 @@ async def replay(home, session_id, budget):
         except ReplayError as exc:
             invoke_errors.append([str(exc), len(memory_calls), digest(prompt)])
             raise
-        memory_calls.append({'prompt': digest(prompt), 'range': [seqs[0], seqs[-1]],
+        memory_calls.append({'prompt': stable_digest(prompt), 'range': [seqs[0], seqs[-1]],
                              'reply': digest(reply), 'usage': USAGE})
         return ReconciliationResponse(encode(reply).decode(), USAGE)
 
@@ -313,6 +360,25 @@ async def replay(home, session_id, budget):
                 raise
 
         reconciler._reconcile_range = observed_range
+        plan_eviction = assembler._plan_eviction
+        plans = []
+
+        def observed_plan(**kwargs):
+            # Diagnostics only: why production writes (or reuses) an eviction marker.
+            branch = kwargs['branch']
+            active = {entry.seq for entry in branch if entry.type in {'message', 'compaction'}}
+            types = {entry.seq: entry.type for entry in branch}
+            # The store's full-branch source set, which context preparation validates against.
+            full = store.context_source_seqs()
+            markers = [m for m in assembler._active_markers(branch) if m.data.get('kind') == 'evict']
+            plan = plan_eviction(**kwargs)
+            plans.append({'outcome': plan.outcome, 'range': [plan.source_start, plan.source_end],
+                          'bypass': kwargs['bypass_hysteresis'],
+                          'markers': [[m.seq, m.data['source_seq_start'], m.data['source_seq_end'],
+                                       view_defects(m, active, types), view_defects(m, full, types)] for m in markers]})
+            return plan
+
+        assembler._plan_eviction = observed_plan
         try:
             require(reconciler.state.seq == 0, 'reconciliation state must start fresh')
             bootstrap = await compose(assembler)
@@ -341,6 +407,8 @@ async def replay(home, session_id, budget):
                 else:
                     raise ReplayError(f'recomposition did not settle: cycle {cycle}, markers {markers}, after {after}')
                 marker = markers[-1]
+                marker['plans'] = [p for p in plans if p['outcome'] == 'marker']
+                plans.clear()
                 marker['count'] = store.compaction_marker_count() - marker_count
                 if previous is not None:
                     require(marker['range'][1] > previous['range'][1], 'marker range did not advance')
@@ -362,8 +430,18 @@ async def replay(home, session_id, budget):
                                       f'{row_kinds(store, reconciler.state.seq + 1, 12)}') from None
                 elapsed.append((time.perf_counter_ns() - start) / 1e6)
                 state = reconciler.state
-                require(state.seq == end and not state.last_failure and not reconciler.terminal_receipts(),
-                        f'memory reconciliation did not reach the durable end: cycle {cycle}, cursor {state.seq}, end {end}')
+                # Oversized real rows end as durable terminal receipts; the cursor still has to pass them.
+                terminal = [[r.seq_start, r.seq_end, r.attempt_count, r.validation_summary]
+                            for r in reconciler.terminal_receipts()]
+                pending = state._value['pending_failures']
+                failure = state.last_failure
+                # A terminal failure stays visible as last_failure; it is settled when its receipt is durable.
+                settled = failure is None or failure.terminal and any(
+                    [failure.seq_start, failure.seq_end] == r[:2] for r in terminal)
+                require(state.seq == end and settled and not pending,
+                        f'memory reconciliation did not reach the durable end: cycle {cycle}, cursor {state.seq}, '
+                        f'end {end}, last failure {failure_shape(state.last_failure)}, pending {len(pending)}, '
+                        f'terminal {terminal[:6]}')
                 view = await asyncio.to_thread(registry._entry_memory_view, project_id)
                 entries = view['entries']
                 require(len(entries) == cycle, 'memory must publish one entry per cycle')
@@ -372,11 +450,13 @@ async def replay(home, session_id, budget):
                 result.append({'before': before, 'attempts': attempts, 'after': after, 'markers': markers,
                                # Concurrent map dispatch order is scheduling-dependent; summaries keep source order.
                                'completions': sorted(completions[call_offset:], key=encode),
-                               'memory': {'calls': memory_calls[memory_offset:], 'cursor': state.seq,
+                               'memory': {'calls': memory_calls[memory_offset:], 'cursor': state.seq, 'end': end,
+                                          'completed_ranges': state._value['completed_ranges'], 'terminal': terminal,
                                           'transcript_bytes': state.transcript_bytes,
                                           'transcript_tokens': state.transcript_tokens,
-                                          'entries': digest(entries), 'receipts': [digest(r) for r in receipts],
-                                          'mirrors': digest(mirrors)}})
+                                          'entries': stable_digest(entries),
+                                          'receipts': [stable_digest(r) for r in receipts],
+                                          'mirrors': stable_digest(mirrors)}})
             return {'bootstrap': bootstrap, 'cycles': result}, elapsed
         finally:
             await reconciler.close()
