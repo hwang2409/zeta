@@ -1230,7 +1230,8 @@ def test_agy_cli_has_one_canonical_name(tmp_path, monkeypatch, capsys):
             with pytest.raises(SystemExit) as caught:
                 runner.main()
             assert caught.value.code == 2
-            assert "(choose from 'native-child-cancel', 'agy-offline')" in capsys.readouterr().err
+            choices = capsys.readouterr().err.rpartition("(choose from ")[2].rstrip().rstrip(")")
+            assert choices.replace("'", "").split(", ") == ["native-child-cancel", "agy-offline"]
     # test-contract: seam aliases must not reach run
     assert dispatch.await_count == 2
 
