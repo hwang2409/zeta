@@ -11,6 +11,7 @@ from ...context_eviction import (
     EVICTION_KIND,
     _fact_floor,
     normalize_evicted_tool_result,
+    summary_marker_header,
     valid_eviction_view,
 )
 from ...protocol.types import Message, MessageRole, TextContent
@@ -30,77 +31,109 @@ class ContextMarkerMixin:
         legacy_pinned_seq: int | None = None,
     ) -> list[_ContextItem]:
         sources: dict[int, Mapping[str, Any]] = {}
-        if entry.data.get("kind") == EVICTION_KIND:
-            view = entry.data["view"]
-            valid = valid_eviction_view(entry, active_source_seqs)
-            pinned_message = None
-            pinned_seq = None
-            if valid:
-                pinned = entry.data.get("pinned_message")
-                pinned_message = None if pinned is None else Message.from_dict(pinned)
-                if pinned_message is not None:
-                    pinned_seq = legacy_pinned_seq
-                    if pinned_seq is None:
-                        pinned_seq = ContextMarkerMixin._legacy_pinned_seq(
-                            entry, pinned_message, source_entries
-                        )
-                    stored_seq = pinned_message.metadata.pop("source_seq", None)
-                    if pinned_seq is None and type(stored_seq) is int:
-                        pinned_seq = stored_seq
-                messages = ContextMarkerMixin._eviction_view_messages(
-                    view,
-                    pinned_message,
-                    _fact_floor.projected_fact_floor(entry.data.get("fact_floor")),
-                    sources,
-                    pinned_seq=pinned_seq,
+        evict = entry.data.get("kind") == EVICTION_KIND
+        valid = not evict or valid_eviction_view(entry, active_source_seqs)
+        pinned = entry.data.get("pinned_message") if valid else None
+        pinned_message = None if pinned is None else Message.from_dict(pinned)
+        pinned_seq = None
+        if pinned_message is not None:
+            pinned_seq = legacy_pinned_seq
+            if pinned_seq is None:
+                pinned_seq = ContextMarkerMixin._legacy_pinned_seq(
+                    entry, pinned_message, source_entries
                 )
-            else:
-                messages = [
-                    normalize_evicted_tool_result(
-                        Message(
-                            message.role,
-                            list(message.content),
-                            tool_result=message.tool_result,
-                            metadata={
-                                **message.metadata,
-                                "eviction_view_invalid": True,
-                            },
-                        )
-                    )
-                    for item in view
-                    if isinstance(item.get("message"), Mapping)
-                    for message in [Message.from_dict(item["message"])]
-                ]
-            items = [
-                _ContextItem(
-                    entry, message, count_source=sources.get(id(message)),
-                    pinned_source_seq=pinned_seq if message is pinned_message else None,
-                )
-                for message in messages
-            ]
-        else:
+        if not evict:
             messages = ContextMarkerMixin._marker_messages(
                 entry.data["source_seq_start"],
                 entry.data["source_seq_end"],
                 entry.data["summary"],
             )
             items = [_ContextItem(entry, message, fixed=True) for message in messages]
-        if entry.data.get("kind") != EVICTION_KIND:
-            pinned = entry.data.get("pinned_message")
-            if pinned is not None:
-                pinned_message = Message.from_dict(pinned)
+            if pinned_message is not None:
                 items.append(
-                    _ContextItem(
-                        entry,
-                        pinned_message,
-                        pinned_source_seq=legacy_pinned_seq
-                        if legacy_pinned_seq is not None
-                        else ContextMarkerMixin._legacy_pinned_seq(
-                            entry, pinned_message, source_entries
-                        ),
+                    _ContextItem(entry, pinned_message, pinned_source_seq=pinned_seq)
+                )
+            return items
+        view = entry.data["view"]
+        if valid:
+            if pinned_message is not None:
+                stored_seq = pinned_message.metadata.pop("source_seq", None)
+                if pinned_seq is None and type(stored_seq) is int:
+                    pinned_seq = stored_seq
+            messages = ContextMarkerMixin._eviction_view_messages(
+                view,
+                pinned_message,
+                _fact_floor.projected_fact_floor(entry.data.get("fact_floor")),
+                sources,
+                pinned_seq=pinned_seq,
+            )
+        else:
+            messages = [
+                normalize_evicted_tool_result(
+                    Message(
+                        message.role,
+                        list(message.content),
+                        tool_result=message.tool_result,
+                        metadata={
+                            **message.metadata,
+                            "eviction_view_invalid": True,
+                        },
                     )
                 )
-        return items
+                for item in view
+                if isinstance(item.get("message"), Mapping)
+                for message in [Message.from_dict(item["message"])]
+            ]
+        return [
+            _ContextItem(
+                entry, message, count_source=sources.get(id(message)),
+                pinned_source_seq=pinned_seq if message is pinned_message else None,
+            )
+            for message in messages
+        ]
+
+    @staticmethod
+    def _source_range(entry: ConversationEntry) -> tuple[int, int]:
+        """The transcript rows that an entry's eviction records stand for."""
+        if entry.type != "compaction":
+            return entry.seq, entry.seq
+        if entry.data.get("kind") == EVICTION_KIND:
+            return entry.data["source_seq_start"], entry.data["source_seq_end"]
+        # A summary marker is recorded at its own seq (see _eviction_records).
+        return entry.data["source_seq_start"], entry.seq
+
+    @staticmethod
+    def _eviction_records(
+        candidates: Sequence[_ContextItem],
+    ) -> list[tuple[int, Message]]:
+        """Seq-ordered eviction records for the candidate items.
+
+        A summary marker's header and summary share the marker's seq, so they
+        become one record: the summary with the header text first.
+        """
+        headers = {
+            item.entry.id: item.message.content
+            for item in candidates
+            if item.entry is not None and item.message.role is MessageRole.COMPACTION
+        }
+        return sorted(
+            (
+                (
+                    item.source_seq,
+                    replace(
+                        item.message,
+                        content=[*headers[item.entry.id], *item.message.content],
+                    )
+                    if item.message.metadata.get("compaction_summary")
+                    and item.entry.id in headers
+                    else item.message,
+                )
+                for item in candidates
+                if item.entry is not None
+                and item.message.role is not MessageRole.COMPACTION
+            ),
+            key=lambda record: record[0],
+        )
 
     @staticmethod
     def _legacy_pinned_seq(
@@ -214,7 +247,7 @@ class ContextMarkerMixin:
         source_end: int,
         summary: str,
     ) -> list[Message]:
-        marker_text = f"[compaction marker: entries {source_start}–{source_end}]"
+        marker_text = summary_marker_header(source_start, source_end)
         metadata = {
             "source_seq_start": source_start,
             "source_seq_end": source_end,

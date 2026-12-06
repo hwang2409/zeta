@@ -50,7 +50,8 @@ class _AssemblyPreparation:
     adaptive_tail: bool
     pinned_user: _ContextItem | None
     prefix_has_uncompacted_items: bool
-    # The one set that decides eviction-marker validity for this assembly.
+    # The one set that decides eviction-marker validity for this assembly: the
+    # store's live set, not a copy; readers only test membership.
     active_source_seqs: set[int]
 
 

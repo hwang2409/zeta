@@ -641,10 +641,16 @@ def recall_history(
     max_chars = min(max_chars, RECALL_HARD_MAX_CHARS)
     branch = tuple(store.stream_rows(store.branch_refs()))
     ranges = active_compacted_ranges(branch)
+    # A later eviction can receipt a summary marker's record at the marker's
+    # own seq, so a covered summary marker is recallable like a message row.
     hidden = [
         entry
         for entry in branch
-        if entry.type == "message" and _covered(entry.seq, ranges)
+        if (
+            entry.type == "message"
+            or (entry.type == "compaction" and entry.data.get("kind") != EVICTION_KIND)
+        )
+        and _covered(entry.seq, ranges)
     ]
     if seq_start is not None or seq_end is not None:
         if type(seq_start) is not int or type(seq_end) is not int:
@@ -1180,14 +1186,28 @@ def _covered(seq: int, ranges: Iterable[tuple[int, int]]) -> bool:
     return any(start <= seq <= end for start, end in ranges)
 
 
+def summary_marker_header(source_start: int, source_end: int) -> str:
+    return f"[compaction marker: entries {source_start}–{source_end}]"
+
+
+def _entry_message(entry: ConversationEntry) -> Message:
+    if entry.type == "message":
+        return Message.from_dict(entry.data["message"])
+    start, end = entry.data["source_seq_start"], entry.data["source_seq_end"]
+    return Message(
+        MessageRole.ASSISTANT,
+        [TextContent(summary_marker_header(start, end)), TextContent(entry.data["summary"])],
+    )
+
+
 def _render_entry(entry: ConversationEntry) -> str:
-    message = Message.from_dict(entry.data["message"])
+    message = _entry_message(entry)
     encoded = json.dumps(message.to_dict(), sort_keys=True, separators=(",", ":"))
     return f"seq {entry.seq}: {encoded}"
 
 
 def _searchable_entry(entry: ConversationEntry) -> str:
-    message = Message.from_dict(entry.data["message"])
+    message = _entry_message(entry)
     return json.dumps(
         message.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=False
     )

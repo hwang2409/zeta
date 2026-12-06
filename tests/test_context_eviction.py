@@ -3676,6 +3676,29 @@ async def test_eviction_can_replace_a_prior_summary(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_evicted_summary_is_recallable_at_its_marker_seq(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    try:
+        source = store.append_message(with_message_origin(text(MessageRole.USER, "old request"), MessageOrigin.USER))
+        summary = store.append_compaction_marker("large summary " * 2000, source.seq, source.seq)
+        call, result = tool_pair("read", "read-1", "large output\n" * 1500)
+        store.append_message(call)
+        store.append_message(result)
+
+        context = await ContextAssembler(
+            store, token_budget=1000, retained_tail=1, compaction_policy=EmptyEvictionPolicy(),
+        ).assemble_context()
+
+        assert f"seq {summary.seq}]" in json.dumps([message.to_dict() for message in context.messages])
+        recalled = recall_history(store, seq_start=summary.seq, seq_end=summary.seq, max_chars=100_000)
+        assert "large summary large summary" in recalled, recalled
+        assert f"[compaction marker: entries {source.seq}" in recalled
+        assert f"seq {summary.seq}:" in recall_history(store, query="large summary")
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("persist_result", [False, True], ids=["interrupted", "persisted"])
 async def test_eviction_keeps_tool_calls_and_results_paired(
     tmp_path: Path, persist_result: bool,

@@ -915,13 +915,7 @@ class ContextAssembler(ContextMarkerMixin):
                 else _EvictionPlan("none-fallback")
             )
         source_ranges = [
-            (e.seq, e.seq)
-            if e.type != "compaction"
-            # A summary marker is recorded at its own seq (see record_rows).
-            else (e.data["source_seq_start"], e.seq)
-            if e.data.get("kind") != EVICTION_KIND
-            else (e.data["source_seq_start"], e.data["source_seq_end"])
-            for e in source_entries.values()
+            self._source_range(entry) for entry in source_entries.values()
         ]
         source_start, source_end = (
             min(a for a, _ in source_ranges),
@@ -938,31 +932,7 @@ class ContextAssembler(ContextMarkerMixin):
         previous_floor = _fact_floor.previous_fact_floor(
             eviction_markers, invalid_markers
         )
-        # A summary marker's header and summary share the marker's seq, so
-        # they become one record: the summary with the header text first.
-        headers = {
-            item.entry.id: item.message.content
-            for item in candidates
-            if item.entry is not None and item.message.role is MessageRole.COMPACTION
-        }
-        record_rows = sorted(
-            (
-                (
-                    item.source_seq,
-                    replace(
-                        item.message,
-                        content=[*headers[item.entry.id], *item.message.content],
-                    )
-                    if item.message.metadata.get("compaction_summary")
-                    and item.entry.id in headers
-                    else item.message,
-                )
-                for item in candidates
-                if item.entry is not None
-                and item.message.role is not MessageRole.COMPACTION
-            ),
-            key=lambda record: record[0],
-        )
+        record_rows = self._eviction_records(candidates)
         source_messages = {
             entry.seq: Message.from_dict(entry.data["message"])
             for entry in branch
