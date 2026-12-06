@@ -111,9 +111,12 @@ async def test_unauthenticated_tcp_sockets_do_not_hold_admitted_capacity(tmp_pat
         valid = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", server.port), 10)
         sockets.append(valid)
         hello = {"jsonrpc": "2.0", "id": 1, "method": "hello", "params": {"protocol_version": "1.0", "token": token}}
-        valid[1].write(json.dumps(hello).encode() + b"\n")
-        await valid[1].drain()
-        line = await asyncio.wait_for(valid[0].readline(), 10)
+        try:
+            valid[1].write(json.dumps(hello).encode() + b"\n")
+            await valid[1].drain()
+            line = await asyncio.wait_for(valid[0].readline(), 10)
+        except ConnectionResetError:
+            line = b""  # a refused socket can reset instead of EOF
         assert line, "a valid TCP hello was refused while unauthenticated sockets held capacity"
         assert "result" in json.loads(line)
         assert len(server.connections.clients()) == 1, "an unauthenticated TCP socket entered the registry"
