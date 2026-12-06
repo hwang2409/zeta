@@ -733,10 +733,11 @@ async def test_serve_blocking_git_does_not_block_ping(
             registry_release.set()
         release.set()
         holder.join(2)
-        await asyncio.wait_for(operation, 8)
+        await await_or_fail(operation, what=f"{method} after git release")
         if method == "slash_run":
             assert registry_thread and registry_thread[0] != event_loop_thread
     finally:
+        git_release.touch()
         registry_release.set()
         if release is not None:
             release.set()
