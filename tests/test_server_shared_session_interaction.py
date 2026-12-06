@@ -437,6 +437,9 @@ async def test_shared_delivery_and_abort_run_on_one_turn(tmp_path, monkeypatch):
         record = server.controllers.session_of(owner_peer)
         control = record.control
         echo_held, echo_released, steer_entered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        admission_released = asyncio.Event()
+        flow = record.runtime.loop.step_delivery
+        prepare_request = flow.prepare_request
         publish_echo, steer = control.user_message, control.deliveries.steer
 
         async def hold_send_echo(text, *args, **kwargs):
@@ -449,18 +452,25 @@ async def test_shared_delivery_and_abort_run_on_one_turn(tmp_path, monkeypatch):
             steer_entered.set()
             return await steer(*args, **kwargs)
 
+        async def hold_request_admission(*args, **kwargs):
+            await await_or_fail(admission_released.wait(), what="owner steer is durably queued")
+            return await prepare_request(*args, **kwargs)
+
         monkeypatch.setattr(control, "user_message", hold_send_echo)
         monkeypatch.setattr(control.deliveries, "steer", observe_steer)
+        # test-contract: seam hold the steering snapshot until the owner steer is accepted.
+        monkeypatch.setattr(flow, "prepare_request", hold_request_admission)
         try:
             await client.send(3, "send", {"text": "participant", "session_id": sid})
             await await_or_fail(echo_held.wait(), what="send holds the shared turn guard")
             await owner.send(2, "steer", {"text": "owner steer while send is pending"})
-            await await_or_fail(steer_entered.wait(), what="owner steer reaches the same turn guard")
+            await await_or_fail(steer_entered.wait(), what="owner steer enters the RPC handler")
             echo_released.set()
             assert (await client.response(3))["result"] == {"accepted": True, "session_id": sid}
             assert (await owner.response(2))["result"] == {"accepted": True}
         finally:
             echo_released.set()
+            admission_released.set()
         await await_or_fail(backend.held[0].wait(), what="shared user turn enters backend")
         assert (await owner.request(3, "send", {"text": "competing owner send"}))["error"]["code"] == -32004
         steered = await client.request(4, "steer", {"text": "participant steer"})
