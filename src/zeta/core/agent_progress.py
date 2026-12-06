@@ -90,7 +90,7 @@ def publish_child_ended(run_id: str, receipt_sequence: int, lifecycle: object) -
         _LOGGER.error("child_ended for %s before its lifecycle is final", run_id)
         return
     session_id, parent_run_id = run_row_identity(run_id)
-    row = project_child_run_row({**lifecycle, "model": resolve_recorded_child_model(lifecycle).model}, session_id=session_id, parent_run_id=parent_run_id, accepts_follow_ups=False)
+    row = project_child_run_row({**lifecycle, "model": resolve_recorded_child_model(lifecycle).model}, session_id=session_id, parent_run_id=parent_run_id)
     with _lock:
         for sink in tuple(_sinks):
             sink("ended", run_id, row, receipt_sequence, None)

@@ -28,7 +28,7 @@ from ...agent.receipt import (
 from ...core.agent_progress import live_agent_lifecycle
 from ...core.checkpoints import ConversationIntegrityError
 from ...core.child_lifecycle import resolve_recorded_child_model
-from ...core.child_runs import NONTERMINAL_AGENT_STATES, child_run_rows
+from ...core.child_runs import child_run_rows
 from ...protocol.types import MessageOrigin, StreamEvent, StreamEventType, ToolCall
 from ...tools.agent import send_to_run
 from .. import theme
@@ -1083,12 +1083,7 @@ class AgentRunCommandMixin:
             self.loop.store,
             running_handles=owner.active_instance_ids,
         )
-        runs = [
-            row
-            for row in rows
-            if row["accepts_follow_ups"] is True
-            and row["status"] in NONTERMINAL_AGENT_STATES
-        ]
+        runs = [row for row in rows if row["accepts_follow_ups"] is True]
         if not runs:
             return "no live runs"
         return "\n".join(

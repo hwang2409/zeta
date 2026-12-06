@@ -91,7 +91,6 @@ def _ended_row(store: Any, run_id: str) -> dict[str, Any] | None:
         {**lifecycle, "model": resolve_recorded_child_model(lifecycle).model},
         session_id=session_id,
         parent_run_id=parent_run_id,
-        accepts_follow_ups=False,
     )
 
 

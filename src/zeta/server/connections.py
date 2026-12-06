@@ -1212,7 +1212,12 @@ class ConnectionRegistry(ReplayOutput):
         root_store = runtime.opened.store
 
         from ..core.agent_state import LoadedAgentLifecycle
-        from ..core.child_runs import project_child_run_row, read_child_lifecycle
+        from ..core.child_runs import (
+            child_run_marker,
+            project_agent_status,
+            project_child_run_row,
+            read_child_lifecycle,
+        )
 
         def read():
             with self._child_reader_lock:
@@ -1223,15 +1228,14 @@ class ConnectionRegistry(ReplayOutput):
                 )
                 reader = self._child_reader_for_locked(root_store, params["run_id"])
                 lifecycle, _ = read_child_lifecycle(root_store, reader.session_dir.absolute())
+                marker = child_run_marker(root_store, params["run_id"])
 
             item = lifecycle.value if isinstance(lifecycle, LoadedAgentLifecycle) else None
             row = None
             if item is not None:
-                from ..core.child_runs import project_agent_status
-
                 item = project_agent_status(item, params["run_id"], notifications=())
                 session_id, parent_run_id = run_row_identity(params["run_id"])
-                row = project_child_run_row(item, session_id=session_id, parent_run_id=parent_run_id, accepts_follow_ups=False)
+                row = project_child_run_row(item, session_id=session_id, parent_run_id=parent_run_id, accepts_follow_ups=marker.get("accepts_follow_ups") is True)
             if row is None:
                 raise ProtocolError(ErrorDescriptor.CHILD_RUN_NOT_FOUND, "child run was not found")
             return result, row
