@@ -281,8 +281,19 @@ class Driver:
         return "\n".join(self.rows())
 
     async def send(self, data: str) -> None:
-        self.pipe.send_bytes(data.encode())
-        await asyncio.sleep(0)
+        # A pipe write does not mean the key processor has seen the burst.
+        processed = asyncio.Event()
+        after_key_press = self.session.app.key_processor.after_key_press
+
+        def acknowledge(_processor: object) -> None:
+            processed.set()
+
+        after_key_press += acknowledge
+        try:
+            self.pipe.send_bytes(data.encode())
+            await await_or_fail(processed.wait(), timeout=20, what=f"dispatch of {data!r}")
+        finally:
+            after_key_press -= acknowledge
 
     async def until(
         self, check: Callable[[], bool], *, what: str, seconds: float = 20
@@ -929,6 +940,8 @@ async def test_keys_typed_right_after_an_overlay_opener_belong_to_the_overlay(
         if burst == "word":
             # Left open while startup ends.
             await driver.send(opener.key + typed)
+            if opener.key == CTRL_R:
+                assert app._history_finder.finder_active, "Ctrl+R did not claim the history finder"
             await driver.until(lambda: opener.drawn(driver), what="the overlay did not open")
             await driver.settle("overlay holds the typed keys")
             assert not submitted() and (
@@ -954,6 +967,8 @@ async def test_keys_typed_right_after_an_overlay_opener_belong_to_the_overlay(
             )
         else:
             await driver.send(opener.key + typed + ENTER)
+            if opener.key == CTRL_R and burst == "miss+enter":
+                assert app._history_finder.finder_active, "Ctrl+R did not keep the finder open on a miss"
             if phase == "before-first-page":
                 # Nothing to accept before the first page: the keys wait for it.
                 await driver.settle("keys held before the first page")
@@ -1288,7 +1303,7 @@ async def test_a_picker_opened_before_the_first_page_leaves_no_card_behind(
             return "\n".join(driver.all_rows())
 
         await driver.send(command + ENTER)
-        await driver.until(lambda: app._picker_active, what=f"{command} opened nothing")
+        assert app._picker_active, f"{command} did not claim the picker"
         startup.set()
         await driver.until(
             lambda: not app._startup_replay_active
@@ -1486,6 +1501,7 @@ async def test_a_letter_typed_at_a_picker_never_sends_a_prompt_under_it(
 
         try:
             await driver.send(command + ENTER)
+            assert app._picker_active, f"{command} did not claim the picker"
             await driver.until(
                 lambda: _picker_card_drawn(driver)
                 and (state == "loading" or app._picker_loading is None),

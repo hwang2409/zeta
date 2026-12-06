@@ -42,7 +42,7 @@ from ..transcript_recovery import (
     reconcile_pending,
     repair_transcript,
 )
-from ..transcript_recovery.stream import TranscriptStream
+from ..transcript_recovery.stream import TranscriptObservation, TranscriptStream
 from ._client_delivery import CLIENT_DELIVERY_METADATA
 from ._delivery_fold import DeliveryFold
 from ._incremental_validation import _ApprovalValidationOverlay
@@ -235,6 +235,8 @@ class _FullLoadValidator:
             raise self._error(
                 row, kind="invalid_row", reason_code="invalid_common_fields"
             ) from exc
+        if isinstance(self.source, TranscriptObservation):
+            self.source.entries[row.row_number] = entry
         try:
             validated_payload = self.state._validate_entry_payload(entry)
             if entry.type == "fork":
@@ -243,6 +245,9 @@ class _FullLoadValidator:
             raise self._error(
                 row, kind="invalid_row", reason_code="invalid_payload"
             ) from (exc.__cause__ or exc)
+
+        if isinstance(self.source, TranscriptObservation) and isinstance(validated_payload, Message):
+            self.source.messages[row.row_number] = validated_payload
 
         reason_code = None
         if entry.seq != row.row_number - 1:
@@ -313,9 +318,10 @@ class _FullLoadValidator:
         entry: ConversationEntry,
         row: _PhysicalRow,
         approvals: _ApprovalValidationOverlay,
+        message: Message | None = None,
     ) -> None:
         try:
-            self.state._apply_to_working_fold(entry, approvals)
+            self.state._apply_to_working_fold(entry, approvals, message)
         except ConversationIntegrityError as exc:
             raise self._error(
                 row,
@@ -344,6 +350,14 @@ class _FullLoadValidator:
         self.state._reset_incremental_validation_state()
         self.state._entry_ids = entry_ids
         approvals = _ApprovalValidationOverlay()
+        if isinstance(self.source, TranscriptObservation):
+            for ref in reversed(branch):
+                number = ref.seq + 1
+                self._apply_semantic_entry(
+                    self.source.entries[number], self.rows_by_id[ref.id], approvals,
+                    self.source.messages.get(number),
+                )
+            return
         for entry in self.state._resident_rows.stream_loaded_entries(
             reversed(branch), self.source.fd
         ):
@@ -831,7 +845,10 @@ class ConversationLogMixin:
             if raw_row.row_number > 1 and (raw_row.row_number - 1) % 64 == 0:
                 time.sleep(0.0001)
             try:
-                value = load_session_json(raw_row.data)
+                value = (
+                    source.decode(raw_row) if isinstance(source, TranscriptObservation)
+                    else load_session_json(raw_row.data)
+                )
             except ConversationIntegrityError as exc:
                 torn = (
                     raw_row.final
@@ -1007,9 +1024,13 @@ class ConversationLogMixin:
                 self._repair_target,
                 strict_reopen=self._strict_reopen_repaired_transcript,
             )
-        fd = open_session_file(self.directory_fd, "conversation.jsonl", os.O_RDONLY)
+        observation = self._transcript_observation
+        fd = (
+            open_session_file(self.directory_fd, "conversation.jsonl", os.O_RDONLY)
+            if observation is None else observation.fd
+        )
         try:
-            stat = os.fstat(fd)
+            stat = os.fstat(fd) if observation is None else observation.stat
             if self._history_index is not None:
                 snapshot = self._history_index.warm_snapshot(stat)
                 if snapshot is not None:
@@ -1050,7 +1071,7 @@ class ConversationLogMixin:
                         )
                         self._publish_reload(since)
                         return
-            source = TranscriptStream(fd, stat)
+            source = observation if observation is not None else TranscriptStream(fd, stat)
             validator = _FullLoadValidator(
                 self,
                 source,
@@ -1080,13 +1101,18 @@ class ConversationLogMixin:
             if self._repair_torn_row(torn_row, validator, source, since):
                 return
             source.finish_digest()
-            if not self._read_only and last_row is not None and not last_row.terminated:
+            if observation is not None:
+                # The pathname may already point to a newer generation.
+                self._set_log_stat(stat, self._prefix_fingerprint(fd, stat.st_size))
+                observation.store_validated = True
+            elif not self._read_only and last_row is not None and not last_row.terminated:
                 self._write_bytes(b"\n")
             else:
                 self._set_log_stat(stat)
             self._publish_reload(since)
         finally:
-            os.close(fd)
+            if observation is None:
+                os.close(fd)
 
     def _validate_header(self: ConversationStore, header: dict[str, Any]) -> None:
         header_data = header.get("data")

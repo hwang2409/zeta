@@ -157,20 +157,28 @@ def marker_supports_recovery(marker: dict[str, Any]) -> bool:
     return bool(marker.get("background") and "resume" in marker)
 
 
+def child_can_suspend(child: ConversationStore) -> bool:
+    return (
+        child.child_recovery_enabled and child.agent_canceled() is None
+        and child.pending_prompt_queue.explicit_finish_report_snapshot() is None
+    )
+
+
 def project_orphaned_lifecycle(
     lifecycle: dict[str, Any], owner: str | None, marker: dict[str, Any],
-    *, child_path: Path, completed: bool = False,
+    *, child_path: Path, completed: bool = False, recovery: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     if (
         owner is None and lifecycle.get("state") in NONTERMINAL_AGENT_STATES - {"suspended"}
         and marker_supports_recovery(marker) and not completed and not lifecycle.get("finished_at")
     ):
-        with ConversationStore(child_path.parent, session_id=child_path.name, _read_only=True, _must_exist=True) as child:
-            if (
-                child.child_recovery_enabled and child.agent_canceled() is None
-                and child.pending_prompt_queue.explicit_finish_report_snapshot() is None
-            ):
-                return {**lifecycle, "state": "suspended", "current_step": "suspended (parent crashed)"}
+        if recovery is None:
+            with ConversationStore(child_path.parent, session_id=child_path.name, _read_only=True, _must_exist=True) as child:
+                recoverable = child_can_suspend(child)
+        else:
+            recoverable = recovery()
+        if recoverable:
+            return {**lifecycle, "state": "suspended", "current_step": "suspended (parent crashed)"}
     return lifecycle
 
 
@@ -179,6 +187,7 @@ def read_child_lifecycle(
     child_path: Path,
     *,
     read_state: Callable[..., object] = read_agent_lifecycle_state,
+    recovery: Callable[[], bool] | None = None,
 ) -> tuple[object, str | None]:
     with ExitStack() as cleanup:
         directory_fd = parent_fd = store.directory_fd
@@ -206,7 +215,7 @@ def read_child_lifecycle(
             completed = False
         marker = markers.get(run_id, {})
 
-        projected = project_orphaned_lifecycle(lifecycle, owner, marker, child_path=child_path, completed=completed)
+        projected = project_orphaned_lifecycle(lifecycle, owner, marker, child_path=child_path, completed=completed, recovery=recovery)
         return LoadedAgentLifecycle(projected), owner
 
 
