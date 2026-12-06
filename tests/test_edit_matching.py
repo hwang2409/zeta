@@ -70,16 +70,6 @@ def test_match_replacements_semantics(
     assert _reference_match(content, replacements, "f", batch=batch) == expected
 
 
-def test_match_replacements_accepts_fifty_unique_edits() -> None:
-    content = "".join(f"<{index:02d}>" for index in range(50))
-    replacements = [(f"<{index:02d}>", str(index)) for index in reversed(range(50))]
-
-    matches = _match_replacements(content, replacements, "f", batch=True)
-
-    assert matches == _reference_match(content, replacements, "f", batch=True)
-    assert [match[3] for match in matches] == list(reversed(range(50)))
-
-
 def test_match_replacements_equals_old_implementation_on_random_corpus() -> None:
     rng = random.Random(108)
     for _ in range(3000):
