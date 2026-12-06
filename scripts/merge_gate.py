@@ -2,9 +2,10 @@
 """Fail-closed merge gate for protected main: one merge at a time per clone.
 
 usage:
-  merge_gate.py run <pr> --lane <lane> [--head <sha>] [--macos-head <sha>] [--deadline-min 50]
+  merge_gate.py run <pr> [--lane <lane>] [--head <sha>] [--macos-head <sha>] [--deadline-min 50]
   merge_gate.py status
   merge_gate.py leave <pr>
+  merge_gate.py take <pr> <lane> | renew <pr> | release <pr>
 
 `run` waits in a FIFO queue, takes the merge lock, brings the PR up to date
 with main, waits for the required checks (and macOS when the PR has the
@@ -20,6 +21,18 @@ conflict that needs a merge by hand; 128+N stopped by signal N (0 when the
 merge call had already returned success).
 A cancelled required run is rerun at most twice, but a whole-run cancel leaves
 the aggregate checks skipped, which is a failure: exit 1 (fail-closed).
+
+Transition interface for the old shell callers (merge-lock.sh take/renew/
+release/leave/status, same wording and exit codes): `take` is non-blocking
+and polled. It starts one detached `hold` process per PR that waits in the
+same queue and holds the same merge lock as `run`; `take` prints "taken by
+#<pr> (<lane>)" (exit 0) or "held by ..."/"lock free, but ..." with "you are
+#<k> in the queue; retry" (exit 1). A hold gives up by itself when no `take`
+refreshes it for --queue-grace-seconds while queued, or no `take`/`renew` for
+--hold-seconds while holding; `release` or SIGTERM ends it, a kill frees it.
+`run <pr>` takes over the hold of the same PR inside one state.lock section:
+the queue place, or the head of the queue when the hold owns the lock, so no
+other waiter can take the lock in between. `release` never stops a `run`.
 Standard library only, so it runs without the zeta install.
 """
 
@@ -29,6 +42,7 @@ import argparse
 import contextlib
 import fcntl
 import json
+import math
 import os
 import re
 import secrets
@@ -47,6 +61,8 @@ MAX_CANCELLED_RERUNS = 2
 HEAD_MOVE_POLLS = 5
 MERGE_RESERVE_SECONDS = 90  # time left needed to start the final checks and the merge call
 LOCK_RETRY_SECONDS = 0.05
+STOP_SECONDS = 30.0  # bound for a hold to start or to stop after SIGTERM
+HOLD_INTERVALS = ("poll_seconds", "queue_grace_seconds", "hold_seconds")  # take passes them to its hold
 
 
 class GateExit(Exception):
@@ -83,6 +99,10 @@ class State:
 
     def pr_lock(self, pr: int) -> Path:
         return self.path(f"pr-{pr}.lock")
+
+    def refreshed(self, pr: int) -> Path:
+        """Its mtime is the last take or renew of pr: the idle clock of the pr's hold."""
+        return self.path(f"hold-{pr}.seen")
 
     @contextlib.contextmanager
     def locked(self):
@@ -285,8 +305,9 @@ class Gate:
         self.state.write_owner(
             {
                 "pr": self.pr,
+                "kind": self.args.command,
                 "lane": self.args.lane,
-                "head": self.args.head,
+                "head": getattr(self.args, "head", None),
                 "pid": os.getpid(),
                 "nonce": self.nonce,
                 "inode_of_merge_lock": os.fstat(fd).st_ino,
@@ -341,9 +362,13 @@ def join_queue(gate: Gate) -> None:
     now = time.time()
     entry = next((e for e in queue if e["pr"] == gate.pr), None)
     if entry is None:
-        queue.append({"pr": gate.pr, "lane": gate.args.lane, "joined_at": now, "seen_at": now})
+        entry = {"pr": gate.pr, "lane": gate.args.lane, "joined_at": now}
+        queue.append(entry)
+    entry["seen_at"] = now
+    if gate.args.command == "hold":
+        entry["hold_pid"] = os.getpid()
     else:
-        entry["seen_at"] = now
+        entry.pop("hold_pid", None)  # a stale pid must never be signalled
     gate.state.write_queue(queue)
 
 
@@ -354,6 +379,8 @@ def turn_once(gate: Gate) -> str | None:
     mine = next((e for e in queue if e["pr"] == gate.pr), None)
     if mine is None:
         raise GateExit(REQUEUE, f"#{gate.pr} left the queue")
+    if gate.args.command == "hold" and mine.get("hold_pid") != os.getpid():
+        raise GateExit(REQUEUE, f"a run for #{gate.pr} took over the queue place")
     mine["seen_at"] = now
     queue = [
         e for e in queue
@@ -529,17 +556,66 @@ def merged_sha(pr: dict) -> str | None:
     return pr.get("merge_commit_sha") if pr.get("merged") else None
 
 
-def run(gate: Gate) -> int:
+def signal_hold(pid: int) -> None:
+    with contextlib.suppress(ProcessLookupError):  # already gone: its locks are free
+        os.kill(pid, signal.SIGTERM)
+
+
+def wait_pr_lock(gate: Gate, pid: int) -> int:
+    """Return the pr lock once the stopped hold pid has exited."""
+    end = time.monotonic() + STOP_SECONDS
+    while (fd := try_flock(gate.state.pr_lock(gate.pr))) is None:
+        if time.monotonic() > end:
+            raise GateExit(REFUSED, f"hold pid {pid} of #{gate.pr} did not stop")
+        time.sleep(LOCK_RETRY_SECONDS)
+    return fd
+
+
+def take_over_hold(gate: Gate) -> int | None:
+    """Under state.lock: give this run the place of the live hold of its PR and stop it; None if there is none.
+    A hold that owns the merge lock hands over the head of the queue, so no other waiter can take the lock."""
+    queue = gate.state.queue()
+    now = time.time()
+    entry = next((e for e in queue if e["pr"] == gate.pr), None)
+    owner = gate.state.lock_owner()
+    if owner and owner.get("pr") == gate.pr and owner.get("kind") == "hold" and isinstance(owner.get("pid"), int):
+        pid, lane = owner["pid"], owner.get("lane")
+        queue = [e for e in queue if e is not entry]
+        queue.insert(0, {"pr": gate.pr, "lane": gate.args.lane or lane, "joined_at": now, "seen_at": now})
+    elif entry and isinstance(entry.get("hold_pid"), int):
+        pid, lane = entry.pop("hold_pid"), entry.get("lane")
+        entry["seen_at"] = now
+    else:
+        return None
+    gate.args.lane = gate.args.lane or lane
+    gate.state.write_queue(queue)
+    signal_hold(pid)
+    return pid
+
+
+def claim(gate: Gate) -> int:
+    """Take the pr lock: a run for one PR at a time, which replaces a hold of that PR."""
     with gate.state.locked():
-        pr_fd = try_flock(gate.state.pr_lock(gate.pr))
-    if pr_fd is None:
+        fd = try_flock(gate.state.pr_lock(gate.pr))
+        if fd is not None:
+            return fd
+        pid = take_over_hold(gate)
+    if pid is None:
         raise GateExit(USAGE, f"duplicate: another run for #{gate.pr} is live")
+    say(f"#{gate.pr} took over its hold (pid {pid})")
+    return wait_pr_lock(gate, pid)
+
+
+def run(gate: Gate) -> int:
+    pr = gate.read_pr()
+    if merged_sha(pr):
+        say(f"#{gate.pr} already merged as {merged_sha(pr)}")
+        return 0
+    # before claim: a refused run must not take over a hold and then leave its place
+    mac_head = macos_precondition(gate, pr)
+    pr_fd = claim(gate)
+    gate.args.lane = gate.args.lane or "unknown"
     try:
-        pr = gate.read_pr()
-        if merged_sha(pr):
-            say(f"#{gate.pr} already merged as {merged_sha(pr)}")
-            return 0
-        mac_head = macos_precondition(gate, pr)
         with gate.state.locked():
             join_queue(gate)
         wait_turn(gate)
@@ -566,19 +642,156 @@ def status(gate: Gate) -> int:
         if owner is None:
             print("held: free")
         else:
-            print(f"held: #{owner.get('pr', '?')} ({owner.get('lane', '?')}) pid {owner.get('pid', '?')}")
+            print(f"held: {owner.get('pr', '?')} {owner.get('lane', '?')} {int(owner.get('taken_at', 0))}")
         print("queue:")
         now = time.time()
         for index, entry in enumerate(gate.state.queue(), 1):
             liveness = "live" if gate.state.live(entry["pr"]) else "dead"
             print(f"{index}. #{entry['pr']} ({entry.get('lane', '?')}) {liveness}, seen {now - entry['seen_at']:.0f}s ago")
+        if owner is not None:
+            print(f"owner: {owner.get('kind', 'run')} pid {owner.get('pid', '?')}")
     return 0
 
 
 def leave(gate: Gate) -> int:
     with gate.state.locked():
-        gate.state.write_queue([e for e in gate.state.queue() if e["pr"] != gate.pr])
+        queue = gate.state.queue()
+        entry = next((e for e in queue if e["pr"] == gate.pr), None)
+        gate.state.write_queue([e for e in queue if e is not entry])
+        pid = entry.get("hold_pid") if entry and gate.state.live(gate.pr) else None
+        if isinstance(pid, int):
+            signal_hold(pid)
+    if isinstance(pid, int):
+        os.close(wait_pr_lock(gate, pid))
     say(f"#{gate.pr} left the queue")
+    return 0
+
+
+def not_held(gate: Gate, owner: dict | None) -> int:
+    print(f"not held by #{gate.pr} (owner #{owner.get('pr', '?') if owner is not None else 'none'})")
+    return REFUSED
+
+
+def renew(gate: Gate) -> int:
+    with gate.state.locked():
+        owner = gate.state.lock_owner()
+        if owner is None or owner.get("pr") != gate.pr:
+            return not_held(gate, owner)
+        if owner.get("kind") == "hold":
+            gate.state.refreshed(gate.pr).touch()
+    return 0
+
+
+def release(gate: Gate) -> int:
+    with gate.state.locked():
+        owner = gate.state.lock_owner()
+        if owner is None or owner.get("pr") != gate.pr:
+            return not_held(gate, owner)
+        pid = owner.get("pid")
+        if owner.get("kind") != "hold" or not isinstance(pid, int):
+            print(f"#{gate.pr} is held by its merge run (pid {pid}); the run releases the lock itself")
+            return REFUSED
+        signal_hold(pid)
+    os.close(wait_pr_lock(gate, pid))
+    print(f"released #{gate.pr}")
+    return 0
+
+
+def interval_flags(args: argparse.Namespace) -> list[str]:
+    return [f"--{name.replace('_', '-')}={getattr(args, name)}" for name in HOLD_INTERVALS]
+
+
+def start_hold(gate: Gate, pr_fd: int) -> subprocess.Popen:
+    """A detached hold for the PR; it inherits the pr lock, so a second take cannot start a second hold."""
+    command = [
+        sys.executable, os.path.abspath(__file__), "--state-dir", str(gate.state.root.absolute()),
+        "hold", str(gate.pr), "--lane", gate.args.lane, "--pr-fd", str(pr_fd), *interval_flags(gate.args),
+    ]
+    with open(gate.state.path(f"hold-{gate.pr}.log"), "a") as log:
+        return subprocess.Popen(
+            command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+            pass_fds=(pr_fd,), start_new_session=True,
+        )
+
+
+def wait_hold_started(gate: Gate, proc: subprocess.Popen) -> None:
+    end = time.monotonic() + STOP_SECONDS
+    while True:
+        with gate.state.locked():
+            owner = gate.state.lock_owner()
+            if (owner and owner.get("pid") == proc.pid) or any(
+                e.get("hold_pid") == proc.pid for e in gate.state.queue()
+            ):
+                return
+        if proc.poll() is not None or time.monotonic() > end:
+            raise GateExit(USAGE, f"hold for #{gate.pr} did not start; see hold-{gate.pr}.log")
+        time.sleep(LOCK_RETRY_SECONDS)
+
+
+def take_report(gate: Gate) -> tuple[int, str]:
+    owner = gate.state.lock_owner()
+    if owner is not None and owner.get("pr") == gate.pr:
+        return 0, f"taken by #{gate.pr} ({owner.get('lane', '?')})"
+    queue = gate.state.queue()
+    place = next((i for i, e in enumerate(queue, 1) if e["pr"] == gate.pr), None)
+    if place is None:
+        return REFUSED, f"#{gate.pr} is not in the queue; retry"
+    if owner is not None:
+        age = time.time() - owner.get("taken_at", time.time())
+        return REFUSED, (
+            f"held by #{owner.get('pr', '?')} ({owner.get('lane', '?')}) for {age:.0f}s; "
+            f"you are #{place} in the queue; retry"
+        )
+    first = "" if place == 1 else f", but #{queue[0]['pr']} is first"  # first: its hold takes it on its next poll
+    return REFUSED, f"lock free{first}; you are #{place} in the queue; retry"
+
+
+def take(gate: Gate) -> int:
+    with gate.state.locked():
+        gate.state.refreshed(gate.pr).touch()
+        pr_fd = try_flock(gate.state.pr_lock(gate.pr))
+        proc = None
+        if pr_fd is not None:  # no hold or run for this PR yet
+            try:
+                proc = start_hold(gate, pr_fd)
+            finally:
+                os.close(pr_fd)
+    if proc is not None:
+        wait_hold_started(gate, proc)
+    with gate.state.locked():
+        code, message = take_report(gate)
+    print(message)
+    return code
+
+
+def keep_hold(gate: Gate) -> int:
+    """The process behind `take`: wait in the queue, take the merge lock, keep it until released or idle."""
+    gate.deadline = math.inf  # bounded by idle expiry instead
+    refreshed = gate.state.refreshed(gate.pr)
+
+    def idle() -> float:
+        try:
+            return time.time() - refreshed.stat().st_mtime
+        except FileNotFoundError:
+            return math.inf
+
+    with gate.state.locked():
+        join_queue(gate)
+        waiting = turn_once(gate)
+    while waiting is not None:
+        gate.sleep(gate.args.poll_seconds)
+        with gate.state.locked():
+            if idle() > gate.args.queue_grace_seconds:
+                gate.state.write_queue([e for e in gate.state.queue() if e["pr"] != gate.pr])
+                say(f"#{gate.pr} not refreshed by take; left the queue")
+                return 0
+            waiting = turn_once(gate)
+    say(f"#{gate.pr} took the merge lock")
+    while idle() <= gate.args.hold_seconds:
+        gate.sleep(gate.args.poll_seconds)
+        gate.self_check()
+    say(f"#{gate.pr} not renewed")
+    gate.release()
     return 0
 
 
@@ -598,7 +811,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     commands = parser.add_subparsers(dest="command", required=True)
     run_parser = commands.add_parser("run", help="queue, verify, and merge one PR")
     run_parser.add_argument("pr", type=int)
-    run_parser.add_argument("--lane", required=True)
+    run_parser.add_argument("--lane", help="default: the lane of the PR's hold it takes over")
     run_parser.add_argument("--head", help="refuse unless the PR head is this sha")
     run_parser.add_argument("--macos-head", help="an earlier head with green macOS")
     run_parser.add_argument("--deadline-min", type=float, default=50.0)
@@ -612,8 +825,23 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ):
         run_parser.add_argument(flag, type=float, default=default, help=argparse.SUPPRESS)
     commands.add_parser("status", help="show the lock holder and the queue")
-    leave_parser = commands.add_parser("leave", help="drop a PR from the queue")
-    leave_parser.add_argument("pr", type=int)
+    for name, text in (
+        ("leave", "drop a PR from the queue"),
+        ("renew", "keep a held take alive"),
+        ("release", "stop the hold of a PR that took the lock"),
+    ):
+        commands.add_parser(name, help=text).add_argument("pr", type=int)
+    take_parser = commands.add_parser("take", help="non-blocking: queue a hold for the PR and report its state")
+    take_parser.add_argument("pr", type=int)
+    take_parser.add_argument("lane")
+    hold_parser = commands.add_parser("hold", help=argparse.SUPPRESS)
+    hold_parser.add_argument("pr", type=int)
+    hold_parser.add_argument("--lane", required=True)
+    hold_parser.add_argument("--pr-fd", type=int, required=True)
+    for sub in (take_parser, hold_parser):
+        # test-only; the defaults are the old merge-lock.sh windows
+        for flag, default in (("--poll-seconds", 5.0), ("--queue-grace-seconds", 900.0), ("--hold-seconds", 2700.0)):
+            sub.add_argument(flag, type=float, default=default, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.command == "run" and not 0 < args.deadline_min * 60 < MAX_DEADLINE_SECONDS:
         parser.error(f"--deadline-min must be above 0 and below {MAX_DEADLINE_SECONDS // 60}")
@@ -630,13 +858,12 @@ def main(argv: list[str]) -> int:
         if args.state_dir is None:
             args.state_dir = default_state_dir()
         gate = Gate(args)
-        if args.command == "status":
-            return status(gate)
-        if args.command == "leave":
-            return leave(gate)
-        signal.signal(signal.SIGTERM, stop)
-        signal.signal(signal.SIGINT, stop)
-        return run(gate)
+        if args.command in ("run", "hold"):
+            signal.signal(signal.SIGTERM, stop)
+            signal.signal(signal.SIGINT, stop)
+        commands = {"run": run, "hold": keep_hold, "take": take, "renew": renew,
+                    "release": release, "leave": leave, "status": status}
+        return commands[args.command](gate)
     except GateExit as error:
         if error.code > 128:
             if gate.merged:
