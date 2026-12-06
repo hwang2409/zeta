@@ -62,7 +62,7 @@ def stub(repo: Path, mode: str = "ok") -> str:
 
 def run(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, str(SCRIPT), *args], cwd=repo, capture_output=True, text=True, timeout=GUARD
+        [sys.executable, str(SCRIPT), *args], cwd=repo, capture_output=True, text=True, timeout=GUARD, check=False
     )
 
 
