@@ -507,7 +507,7 @@ async def test_delete_exempts_only_corrupt_meta_bytes(tmp_path: Path, case: str)
         reply = await controller.request("delete", "delete_session", {"session_id": target})
         exists = await asyncio.to_thread(directory.exists)
         if want == "deleted":
-            assert reply.get("result") == {"session_id": target}, reply
+            assert reply.get("result") == {"session_id": target, "index_repair": None}, reply
             assert not exists
         elif want == "session_out_of_scope":
             assert reply.get("error") == out_of_scope(target, harness.project), reply
