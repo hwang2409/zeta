@@ -1944,6 +1944,7 @@ class _RowPages:
     async def page(self, cursor=None, *, direction="older") -> TUIHistoryPage:
         if direction == "newer":
             await self._pass("newer")
+            assert cursor is not None, "the pager read newer without a newer cursor"
             return self.row(int(cursor.value))
         return self.row(int(cursor.value) - 1 if cursor else self.total - 1)
 
