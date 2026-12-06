@@ -859,7 +859,7 @@ class ServeObserver:
 def _exact_cancel_confirmation(rows: list[dict[str, Any]], row: dict[str, Any], result: dict[str, Any],
                                run_id: str) -> dict[str, Any]:
     call_id = result.get("tool_call_id")
-    if (row.get("role") != "tool" or result.get("is_error") is not False
+    if (row.get("role") != "tool_result" or result.get("is_error") is not False
             or result.get("is_canceled", False) is not False
             or result.get("content") != f"agent cancellation confirmed: {run_id}"
             or not isinstance(call_id, str) or not call_id):
@@ -1452,7 +1452,8 @@ _AGY_PRESET = "agy-first-use"
 _AGY_PROFILE_BODY = "Run the one-shot offline task."
 _AGY_STEP = "turn 1: thinking"
 _AGY_RESULT = "offline agy result"
-_AGY_CANCELED = "background child canceled"
+_AGY_CANCELED = "background child canceled"  # the parent's receipt reason, shown on the TUI card
+_AGY_CANCEL_RESULT = "tool execution canceled"  # the cancel winner's lifecycle final_result on serve rows
 _AGY_RELEASE = "release-first-use"
 
 
@@ -1487,7 +1488,7 @@ def _agy_result(value: object, terminal: Terminal) -> bool:
         flag = "true" if terminal is Terminal.CANCELED else "false"
         if (error, canceled) != ("error=false", f"canceled={flag}"):
             return False
-    return value == (_AGY_RESULT if terminal is Terminal.COMPLETED else _AGY_CANCELED)
+    return value == (_AGY_RESULT if terminal is Terminal.COMPLETED else _AGY_CANCEL_RESULT)
 
 
 def _require_agy_row(obs: Observation, run_id: str, state: str, description: str, *,
@@ -1520,7 +1521,8 @@ def _require_agy_row(obs: Observation, run_id: str, state: str, description: str
         if state == "running":
             if "final_result" in row or step not in ("starting", _AGY_STEP):
                 raise RunnerError("invalid running progress or final_result")
-        elif (step != state or (result or "final_result" in row)
+        # A normal terminal row keeps the last live step (agent_state._clear_terminal_suspension).
+        elif (step != _AGY_STEP or (result or "final_result" in row)
               and not _agy_result(row.get("final_result"), Terminal(state))):
             raise RunnerError("invalid terminal step or final_result")
         return float(elapsed), step
@@ -1734,7 +1736,8 @@ def agy_offline_scenario() -> Scenario:
                 snapshot = _agy_dict(terminal, Source.CHILD_EVENTS)
                 for key in ("ended", "listed", "events"):
                     row = replace(terminal, value=snapshot.get(key))
-                    _require_agy_row(row, run_id, child.terminal, child.description, result=key != "listed")
+                    # Only the child_ended row carries final_result; list and events rows omit it.
+                    _require_agy_row(row, run_id, child.terminal, child.description, result=key == "ended")
                 ctx.pass_assertion(terminal_id, terminal)
                 history = ctx._runtime.observe(Source.CHILD_HISTORY, snapshot.get("history"))
                 after = _require_agy_history(history, child, completed=completed)
