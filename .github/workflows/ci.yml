@@ -23,14 +23,14 @@ permissions:
 
 jobs:
   ubuntu-py312-shards:
-    name: pytest (ubuntu-latest, py${{ matrix.python-version }}, shard ${{ matrix.shard }}/4)
+    name: pytest (ubuntu-latest, py${{ matrix.python-version }}, shard ${{ matrix.shard }}/6)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.12"]
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     steps: &ubuntu-pytest
       - uses: actions/checkout@v4
         with:
@@ -39,17 +39,17 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           shard: ${{ matrix.shard }}
-          shard-count: 4
+          shard-count: 6
 
   ubuntu-py314-shards:
-    name: pytest (ubuntu-latest, py${{ matrix.python-version }}, shard ${{ matrix.shard }}/4)
+    name: pytest (ubuntu-latest, py${{ matrix.python-version }}, shard ${{ matrix.shard }}/6)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.14"]
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     steps: *ubuntu-pytest
 
   ubuntu-py312:
