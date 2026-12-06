@@ -742,12 +742,10 @@ async def _run_child(
         child_backend, backend_error = resolve_child_backend(loop, effective_model)
     else:
         child_backend, backend_error = await asyncio.to_thread(resolve_child_backend, loop, effective_model)
-    if isinstance(backend_error, ChildControlError):
-        if external:
-            raise backend_error
-        return failure(backend_error.detail or str(backend_error))
-    if backend_error is not None:
-        return failure(backend_error, code="state_unavailable")
+    if external and isinstance(backend_error, ChildControlError):
+        raise backend_error
+    if backend_error is not None:  # an in-loop failure ignores code; it only shows the text
+        return failure(str(getattr(backend_error, "detail", None) or backend_error), code="state_unavailable")
     if (hold_error := await refuse_held_child_backend(loop, child_backend)) is not None:
         return failure(hold_error, code="state_unavailable", public_detail=True)
     # The long kinds default to background -- a run on someone else's model, or
