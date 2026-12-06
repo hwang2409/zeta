@@ -1988,6 +1988,59 @@ async def test_a_page_whose_edge_moved_while_it_loaded_is_dropped() -> None:
         stale.cancel()
 
 
+async def _walk(
+    pager: PagedTranscriptHistory, direction: str, what: str, seen: set[int]
+) -> list[int]:
+    """Load pages at one edge until it ends; every resident window stays whole."""
+
+    for _press in range(1000):
+        rows = [int(entry_id[1:]) for entry_id in _resident(pager)]
+        seen.update(rows)
+        assert len(pager.descriptors) <= pager.max_pages, f"{what}: over the page cap"
+        assert rows == list(range(rows[0], rows[0] + len(rows))), (
+            f"{what}: resident rows are not one gapless run: {rows}"
+        )
+        if not (pager.can_load_older if direction == "older" else pager.can_load_newer):
+            return rows
+        assert (await pager.load(direction)).segments, (
+            f"{what}: the {direction} edge is set but its page did not attach"
+        )
+    raise AssertionError(f"{what}: the {direction} edge never ended")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parked_first", [True, False])
+# One live segment, then more live segments than the page cap.
+@pytest.mark.parametrize("rows", [30, 4 * PagedTranscriptHistory.max_segment_rows + 100])
+async def test_live_rows_while_reading_old_history_keep_both_edges(
+    parked_first: bool, rows: int
+) -> None:
+    source = _RowPages()
+    pager = PagedTranscriptHistory(source)
+    pager.adopt(source.row(19))
+
+    def live(count: int) -> None:
+        # The store writes each row before the TUI prints it.
+        for _row in range(count):
+            source.total += 1
+            pager.append_live(f"e{source.total - 1}", source.total - 1)
+
+    if not parked_first:
+        live(10)
+    for _press in range(6):
+        await pager.load("older")
+    live(rows)
+    what = f"parked_first={parked_first} rows={rows}"
+    seen: set[int] = set()
+    newest = await _walk(pager, "newer", what, seen)
+    assert newest[-1] == source.total - 1, f"{what}: paging newer stopped at {newest}"
+    oldest = await _walk(pager, "older", what, seen)
+    assert oldest[0] == 0, f"{what}: paging older stopped at {oldest}"
+    assert seen == set(range(source.total)), (
+        f"{what}: rows never shown: {sorted(set(range(source.total)) - seen)}"
+    )
+
+
 @pytest.mark.asyncio
 async def test_an_earlier_reveal_that_finishes_last_is_dropped() -> None:
     source = _RowPages()

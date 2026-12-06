@@ -114,7 +114,9 @@ class PagedTranscriptHistory:
         self._older: HistoryCursor | None = None
         self._newer: HistoryCursor | None = None
         self._frozen_endpoint: str | None = None
-        self._newest_tail: HistoryCursor | None = None
+        # Live rows kept out of the resident pages because they end before the
+        # session tail; the newer edge reads them from the source instead.
+        self._unread_tail = 0
         self._anchor: tuple[str, int, int] | None = None
         self._reveal_target: str | None = None
         self._loads: dict[
@@ -155,7 +157,7 @@ class PagedTranscriptHistory:
             self._older,
             self._newer,
             self._frozen_endpoint,
-            self._newest_tail,
+            self._unread_tail,
             self._anchor,
             self._reveal_target,
         )
@@ -170,7 +172,7 @@ class PagedTranscriptHistory:
 
     @property
     def can_load_newer(self) -> bool:
-        return self._newer is not None
+        return self._newer is not None or self._unread_tail > 0
 
     def set_anchor(self, entry_id: str, unit_ordinal: int, text_offset: int) -> None:
         self._anchor = (entry_id, unit_ordinal, text_offset)
@@ -198,7 +200,8 @@ class PagedTranscriptHistory:
             task.cancel()
         self._loads.clear()
         self._segments.clear()
-        self._older = self._newer = self._newest_tail = None
+        self._older = self._newer = None
+        self._unread_tail = 0
         self._frozen_endpoint = endpoint_id
         self.endpoint_id = endpoint_id
         self._anchor = None
@@ -220,6 +223,20 @@ class PagedTranscriptHistory:
         self._newer = (
             newest_durable.page.newer if newest_durable is not None else None
         )
+
+    def _newer_edge(self) -> tuple[HistoryCursor | None, bool]:
+        """The cursor of the newer read, and whether it rereads the newest durable page.
+
+        A newest page read at the old tail has no newer cursor; when rows were
+        written after it, reading forward from its start finds that cursor.
+        """
+
+        if self._newer is None and self._unread_tail:
+            newest_durable = next(
+                d for d in reversed(self._segments) if not d.key.startswith("live:")
+            )
+            return newest_durable.page.older, True
+        return self._newer, False
 
     def _descriptor(self, page: TUIHistoryPage, index: int = 0) -> PageDescriptor:
         segment = page.segments[index]
@@ -266,6 +283,11 @@ class PagedTranscriptHistory:
                         ),
                     )
                     return
+        if self.can_load_newer:
+            # The resident pages end before the session tail, so this row would
+            # leave a gap: the newer edge reads it from the source instead.
+            self._unread_tail += 1
+            return
         tail = self._segments[-1] if self._segments else None
         if (
             tail is not None
@@ -301,14 +323,21 @@ class PagedTranscriptHistory:
         self._refresh_edges()
 
     async def load(self, direction: Literal["older", "newer"] = "older") -> TUIHistoryPage:
-        cursor = self._older if direction == "older" else self._newer
-        key = (self.generation, self.endpoint_id, direction, cursor.value if cursor else None)
+        edge = (self._older, False) if direction == "older" else self._newer_edge()
+        cursor, reread = edge
+        key = (
+            self.generation,
+            self.endpoint_id,
+            "reread" if reread else direction,
+            cursor.value if cursor else None,
+        )
         task = self._loads.get(key)
         if task is None:
             generation = self.generation
             source = self.source
             if source is None:
                 return TUIHistoryPage(())
+            unread = self._unread_tail
             task = asyncio.create_task(source.page(cursor, direction=direction))
             self._loads[key] = task
             try:
@@ -331,12 +360,25 @@ class PagedTranscriptHistory:
                 return page
             if generation != self.generation:
                 return TUIHistoryPage(())
-            if cursor != (self._older if direction == "older" else self._newer):
+            if edge != ((self._older, False) if direction == "older" else self._newer_edge()):
                 # The edge moved while this page loaded, so it no longer
                 # touches the resident pages: drop it and load the new edge.
                 return await self.load(direction)
+            resident = self._segments
+            if reread:
+                # Rows after the reread page are live rows the source now holds.
+                newest_durable = max(
+                    index
+                    for index, d in enumerate(resident)
+                    if not d.key.startswith("live:")
+                )
+                self._segments = deque(list(resident)[:newest_durable])
             if not self.adopt(page, direction=direction):
+                self._segments = resident
                 return TUIHistoryPage(())
+            if direction == "newer" and self._newer is None:
+                # The page was read after these rows were written.
+                self._unread_tail -= unread
             return page
         return await task
 
@@ -385,11 +427,13 @@ class PagedTranscriptHistory:
                 )
             )
         descriptors = [self._descriptor(page, index) for index in range(len(page.segments))]
+        evicted_live = 0
         if direction == "older":
             for descriptor in reversed(descriptors):
                 reconciled.appendleft(descriptor)
             while len(reconciled) > self.max_pages:
-                reconciled.pop()
+                # An evicted live row leaves the newest page short of the tail.
+                evicted_live += reconciled.pop().key.startswith("live:")
         else:
             live_index = next(
                 (
@@ -418,6 +462,7 @@ class PagedTranscriptHistory:
                 )
                 return False
         self._segments = reconciled
+        self._unread_tail += evicted_live
         self._refresh_edges()
         return True
 
