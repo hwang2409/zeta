@@ -11,6 +11,7 @@ from tests.support.notification_fixtures import notification_payloads
 from tests.support.owned import await_or_fail
 from tests.support.serve_contract import ServeClient
 from tests.support.sockets import short_socket_path
+from zeta.acp.session import NEON_CHOICES
 from zeta.core.agent_progress import live_agent_lifecycle, publish_live_agent_lifecycle
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
@@ -911,10 +912,10 @@ async def test_external_restart_restores_context_without_replay(tmp_path, scenar
         assert transcript.read_bytes() == before, "replay and interruption settlement must not rewrite history"
         frames = [frame for line in wire.read_text().splitlines() if (frame := json.loads(line).get("frame"))]
         if scenario != "invalid":
-            assert frames[2]["params"]["value"] == "gemini-4-neon-high"
+            assert [frame["params"]["value"] for frame in frames[2:]] == list(NEON_CHOICES["gemini-4-neon-high"])
         assert [frame["method"] for frame in frames] == [
             "initialize", "session/resume" if scenario == "resume" else "session/load",
-            *([] if scenario == "invalid" else ["session/set_config_option"]),
+            *([] if scenario == "invalid" else ["session/set_config_option"] * 2),
         ], "never resend the pending prompt"
         listed = await client.request("list", "child_run_list", scope)
         row, = listed["result"]["runs"]

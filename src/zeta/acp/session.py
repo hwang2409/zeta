@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import unicodedata
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
@@ -51,6 +52,21 @@ from .client import ACPError, BoundedACPTransport
 from .config import ACPAgentConfig
 
 OUTPUT_BYTES = 10_000
+
+# agy 1.5.23's ACP config-option shape, confirmed by a no-prompt discovery on 2026-12-06.
+# thought_level is model-dependent, so it is read only after the model is set.
+_MODEL_OPTION = "model"
+_THINKING_OPTION = "thought_level"
+NEON_CHOICES = {
+    "gemini-4-neon-low": ("gemini-4-neon", "low"),
+    "gemini-4-neon-medium": ("gemini-4-neon", "medium"),
+    "gemini-4-neon-high": ("gemini-4-neon", "high"),
+    "gemini-4-neon-xhigh": ("gemini-4-neon", "xhigh"),
+}
+_OFFERED = 12
+_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}")
+
+type _Options = list[SessionConfigOptionSelect | SessionConfigOptionBoolean] | None
 
 type _RequestApproval = Callable[[dict[str, object], AbortSignal], Awaitable[ApprovalDecision | None]]
 
@@ -200,33 +216,65 @@ class ACPSession:
         else:
             response = await self._restore(hello, cwd, session_id)
         if selected_model is not None:
-            self._inspect_model(response.config_options, selected_model)
-            selected = await self.connection.set_config_option(
-                config_id="model", session_id=self.transport.session_id, value=selected_model,
-            )
-            if self._inspect_model(selected.config_options, selected_model) != selected_model:
-                raise ACPError("acp_protocol", "model selection not confirmed")
+            await self._select_choice(response.config_options, selected_model)
 
-    def _inspect_model(
-        self, options: list[SessionConfigOptionSelect | SessionConfigOptionBoolean] | None, slug: str,
-    ) -> str:
+    async def _select_choice(self, options: _Options, slug: str) -> None:
+        """Set and verify the model, then its thinking level, before any prompt."""
+        assert self.connection is not None
+        model, level = NEON_CHOICES[slug]
+        values, _ = self._choice(options, _MODEL_OPTION)
+        if values.count(model) != 1:
+            raise ACPError("acp_protocol", (
+                f"model unavailable in session configuration: need {slug} as {_MODEL_OPTION}={model}; "
+                f"offered {_MODEL_OPTION}: {_offered(values)}"
+            ))
+        options = (await self.connection.set_config_option(
+            config_id=_MODEL_OPTION, session_id=self.transport.session_id, value=model,
+        )).config_options
+        self._confirm(options, _MODEL_OPTION, model, "model selection not confirmed")
+        # The thinking values can depend on the model, so read them only after the model is set.
+        values, _ = self._choice(options, _THINKING_OPTION)
+        if values.count(level) != 1:
+            raise ACPError("acp_protocol", (
+                f"thinking level unavailable: need {_THINKING_OPTION}={level}; "
+                f"offered {_THINKING_OPTION}: {_offered(values)}"
+            ))
+        options = (await self.connection.set_config_option(
+            config_id=_THINKING_OPTION, session_id=self.transport.session_id, value=level,
+        )).config_options
+        self._confirm(options, _MODEL_OPTION, model, "model selection not confirmed")
+        self._confirm(options, _THINKING_OPTION, level, "thinking level not confirmed")
+
+    def _confirm(self, options: _Options, option_id: str, value: str, reason: str) -> None:
+        if (current := self._choice(options, option_id)[1]) != value:
+            raise ACPError("acp_protocol", f"{reason}: {option_id} is {_offered([current])}")
+
+    def _choice(self, options: _Options, option_id: str) -> tuple[list[str], str]:
+        """Return the offered values and current value of one select option."""
         shape = tuple(
             tuple(len(value.options) if isinstance(value, SessionConfigSelectGroup) else -1 for value in option.options)
             if isinstance(option, SessionConfigOptionSelect) else ()
             for option in options or ()
         )
-        models = [option for option in options or () if option.id == "model"]
-        if shape != self.transport.config_shape or len(models) != 1 or not isinstance(models[0], SessionConfigOptionSelect):
-            raise ACPError("acp_protocol", "invalid model configuration")
-        model = models[0]
+        if shape != self.transport.config_shape:
+            raise ACPError("acp_protocol", "invalid session configuration")
+        matches = [option for option in options or () if option.id == option_id]
+        if not matches:
+            name = "model" if option_id == _MODEL_OPTION else "thinking"
+            raise ACPError("acp_protocol", (
+                f"{name} option missing; offered option ids: {_offered([option.id for option in options or ()])}"
+            ))
+        option = matches[0]
+        if len(matches) != 1 or not isinstance(option, SessionConfigOptionSelect):
+            raise ACPError("acp_protocol", f"invalid {option_id} configuration")
         values = [
             choice.value
-            for option in model.options
-            for choice in (option.options if isinstance(option, SessionConfigSelectGroup) else (option,))
+            for entry in option.options
+            for choice in (entry.options if isinstance(entry, SessionConfigSelectGroup) else (entry,))
         ]
-        if values.count(slug) != 1 or model.current_value not in values:
-            raise ACPError("acp_protocol", "model unavailable in session configuration")
-        return model.current_value
+        if option.current_value not in values:
+            raise ACPError("acp_protocol", f"invalid {option_id} configuration")
+        return values, option.current_value
 
     async def _restore(self, hello: InitializeResponse, cwd: str, session_id: str) -> LoadSessionResponse | ResumeSessionResponse:
         assert self.connection is not None
@@ -351,3 +399,10 @@ def _final_question(text: str) -> str | None:
     if not 1 <= len(question) <= 4_000 or question != question.strip() or "QUESTION:" in question:
         return None
     return question
+
+
+def _offered(values: list[str]) -> str:
+    """The only path for peer text into an ACPError: bounded, whitelisted protocol tokens."""
+    shown = [value if _TOKEN.fullmatch(value) else "<invalid>" for value in values[:_OFFERED]]
+    more = f", +{len(values) - _OFFERED} more" if len(values) > _OFFERED else ""
+    return (", ".join(shown) or "none") + more
