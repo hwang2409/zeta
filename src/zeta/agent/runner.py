@@ -1366,10 +1366,8 @@ async def _run_installed_child(
                 await child_policy.cleanup()
 
         async def close_background_child(cause: str) -> tuple[str, ...]:
-            return tuple(
-                await child_loop.close(
-                    background_task_cause=cause, cancel_background=False
-                )
+            return await child_loop.close(
+                background_task_cause=cause, cancel_background=False
             )
 
         async def finish_background() -> None:
