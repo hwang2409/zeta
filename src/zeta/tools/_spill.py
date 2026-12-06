@@ -99,7 +99,6 @@ class SpillByteBudget:
         directory: _SpillDirectory | None = None,
         directory_fd: int | None = None,
     ) -> None:
-        self.reconstruct()
         while True:
             artifact = self._reserve_or_select_oldest(
                 byte_count, directory=directory
@@ -111,7 +110,8 @@ class SpillByteBudget:
     def reconstruct(self) -> None:
         """Charge existing spill files of the root tree once, off the event loop.
 
-        Callers must not hold a spill advisory lock: the scan takes each one.
+        Every charging entry calls this before it takes a spill advisory lock:
+        the scan takes each one, and ``reserve`` never scans.
         """
 
         if self._root is None:
@@ -129,13 +129,11 @@ class SpillByteBudget:
                 for _mtime, artifact in sorted(found, key=lambda entry: entry[0])
             }
             with self._condition:
-                # Files from earlier processes are older than this process's writes.
-                for key in self._retained:
-                    existing.pop(key, None)
+                # Entries reconstruct before their first charge, so nothing is retained yet.
                 self._used_bytes += sum(
                     artifact.charged_size for artifact in existing.values()
                 )
-                self._retained = existing | self._retained
+                self._retained = existing
                 self._root = None
                 self._condition.notify_all()
 
@@ -307,6 +305,7 @@ class SpillStore:
     def reserve_transient(self, byte_count: int) -> None:
         if byte_count < 0:
             raise ValueError("byte_count must not be negative")
+        self._byte_budget.reconstruct()
         with self._transient_lock:
             if self._transient_bytes + byte_count > self._transient_max_bytes:
                 raise RuntimeError("transient spill budget is full")
