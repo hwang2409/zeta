@@ -722,14 +722,14 @@ async def _drain(events) -> None:
 @pytest.mark.asyncio
 
 
-async def _retry_now(_delay: float) -> None:
-    """Skip the provider retry backoff; the retry itself still runs."""
-
-
 def store_for(path: Path, token: str | None = None) -> AccountCredentials:
     store = codex_credentials(path)
     store.save(OAuthTokens(token or access_token(), "refresh-fixture", 4_000_000_000))
     return store
+
+
+async def _retry_now(_delay: float) -> None:
+    """Skip the provider retry backoff; the retry itself still runs."""
 
 
 @pytest.mark.asyncio
