@@ -79,7 +79,7 @@ from .session_controllers import (
 )
 from .session_replay import ReplayScopeId
 from .session_visibility import ReadScope, read_scope
-from .transport import TcpDiscovery, WebSocketServer, token_matches
+from .transport import TcpDiscovery, WebSocketServer
 from .turn_context import PendingTurnContexts
 
 logger = logging.getLogger(__name__)
@@ -576,7 +576,7 @@ class ZetaServer:
                     "127.0.0.1", self.port, limit=MAX_FRAME_BYTES + 1, start_serving=False,
                 )
                 self.port = int(self._server.sockets[0].getsockname()[1])
-                self._tcp_discovery = TcpDiscovery(self.home, self.port)
+                self._tcp_discovery = TcpDiscovery(self.home, self.port, self._warn_connection)
                 await self._tcp_discovery.start(self._server)
             except BaseException:
                 await self.close()
@@ -625,6 +625,8 @@ class ZetaServer:
         registry = self.connections
         if registry is not None:
             registry.stop_admission()
+        if self._tcp_discovery is not None:
+            self._tcp_discovery.stop_admission()
         self.controllers.freeze()
         self.account_operations.freeze()
         if self._account_homes is not None:
@@ -716,7 +718,11 @@ class ZetaServer:
         if registry is None:
             writer.close()
             return
-        client = _Client(self, reader, writer, tcp=tcp)
+        client = _Client(self, reader, writer)
+        discovery = self._tcp_discovery if tcp else None  # the registry admits TCP only after its token hello
+        hello = None if discovery is None else await discovery.handshake(client, self.hello_timeout)
+        if discovery is not None and hello is None:
+            return
         try:
             registry.register(client)
         except RuntimeError as exc:
@@ -725,7 +731,7 @@ class ZetaServer:
             with contextlib.suppress(Exception):
                 await writer.wait_closed()
             return
-        await client.run()
+        await client.run(hello)
 
 
 @dataclass(frozen=True)
@@ -744,10 +750,7 @@ class _Client:
         server: ZetaServer,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
-        *,
-        tcp: bool = False,
     ) -> None:
-        self._tcp = tcp
         self.server = server
         self.reader = reader
         self.writer = writer
@@ -769,7 +772,7 @@ class _Client:
         self._closed = False
         self._local_close = False
         self._controller_release: asyncio.Future[object] | None = None
-        self._transport_failed = False
+        self._transport_failed = False  # the peer or a write failed: close skips the flush
         self._read_buffer = bytearray()
         # the request this connection runs now (method, id, monotonic start), its
         # handler task, and the one pending socket read; used to detect loss
@@ -795,62 +798,18 @@ class _Client:
             return self._mcp_auth_connection
         return None
 
-    def _authenticate_tcp_hello(self, line: bytes) -> dict[str, Any]:
+    async def run(self, hello: dict[str, Any] | None = None) -> None:
         try:
-            request = self.codec.parse_request(line)
-        except ProtocolError:
-            pass
-        else:
-            discovery = self.server._tcp_discovery
-            if request["method"] == "hello" and discovery is not None and token_matches(
-                request["params"].pop("token", None), discovery.token
-            ):
-                return request
-        raise ProtocolError(
-            ErrorDescriptor.AUTHENTICATION_REQUIRED, "missing or invalid TCP serve token"
-        )
-
-    async def run(self) -> None:
-        graceful = True
-        try:
-            while not self.connections.frozen and not (
-                self._local_close and "multi_controller" in self.features
-            ):
-                try:
-                    async with asyncio.timeout(None if self.handshaken else self.server.hello_timeout):
-                        line = await self._read_frame()
-                except TimeoutError:
-                    if self.handshaken:
-                        raise
-                    self.server._warn_connection("closing serve connection: hello deadline expired")
-                    graceful = False
+            while True:  # _next_request ends the loop once the connection stops accepting
+                request = hello if hello is not None else await self._next_request()
+                hello = None
+                if request is None:
                     break
-                if self.connections.frozen:
-                    break
-                if not line:
-                    self._release_dead_connection()
-                    graceful = False
-                    break
-                self._last_frame_at = time.monotonic()
-                try:
-                    if self._tcp and not self.handshaken:
-                        request = self._authenticate_tcp_hello(line)
-                    else:
-                        request = self.codec.parse_request(line)
-                except ProtocolError as exc:
-                    await self._write(
-                        self.codec.error_response(
-                            exc.request_id, exc.descriptor, exc.message, exc.data
-                        )
-                    )
-                    if not self.handshaken:
-                        break
-                    continue
                 handling = asyncio.create_task(self._handle(request))
                 self._run_task = handling
                 if await self._run_request(handling):
                     await self._handle_loss(handling)
-                    graceful = False
+                    self._transport_failed = True
                     break
                 self._run_task = None
                 if not self.handshaken and not handling.result():
@@ -865,7 +824,30 @@ class _Client:
                     await handler
             self._cancel_pending_read()
             if not self.connections.frozen:
-                await self.close(graceful=graceful and not self._transport_failed)
+                await self.close(graceful=not self._transport_failed)
+
+    async def _next_request(self) -> dict[str, Any] | None:
+        """Read and parse the next request; None ends the connection."""
+        while not self.connections.frozen and not (self._local_close and "multi_controller" in self.features):
+            if self.handshaken:
+                line = await self._read_frame()
+            elif (line := await self.read_first_frame(self.server.hello_timeout)) is None:
+                self._transport_failed = True
+                return None
+            if self.connections.frozen:
+                return None
+            if not line:
+                self._release_dead_connection()
+                self._transport_failed = True
+                return None
+            self._last_frame_at = time.monotonic()
+            try:
+                return self.codec.parse_request(line)
+            except ProtocolError as exc:
+                await self._write(self.codec.error_response(exc.request_id, exc.descriptor, exc.message, exc.data))
+                if not self.handshaken:
+                    return None
+        return None
 
     async def _run_request(self, handling: asyncio.Task[bool]) -> bool:
         """Run one request to completion while reading the socket ahead.
@@ -1077,6 +1059,28 @@ class _Client:
                 self._read_buffer.clear()
                 return line
             self._read_buffer.extend(chunk)
+
+    async def read_first_frame(self, timeout: float) -> bytes | None:
+        """Read a frame before the hello deadline: b"" at EOF, None when the deadline expires."""
+        try:
+            async with asyncio.timeout(timeout):
+                line = await self._read_frame() or b""
+        except TimeoutError:
+            self.server._warn_connection("closing serve connection: hello deadline expired")
+            return None
+        if line:
+            self._last_frame_at = time.monotonic()
+        return line
+
+    async def refuse(self, error: ProtocolError | None) -> None:
+        """Close a connection that never entered the registry, sending ``error`` first when given."""
+        with contextlib.suppress(OSError):
+            if error is not None:
+                await self._write_physical(self.codec.error_response(None, error.descriptor, error.message))
+        self._cancel_pending_read()
+        self.writer.close()
+        with contextlib.suppress(OSError):
+            await self.writer.wait_closed()
 
     def _ensure_chunk_read(self) -> asyncio.Task[bytes]:
         """One pending socket read, shared by the run loop and read-ahead so a
