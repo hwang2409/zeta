@@ -193,6 +193,12 @@ def marker_oracle(store):
             'floor_counts': lengths, 'floor_bytes': len(encode(floor))}
 
 
+def failure_shape(failure):
+    # Production failure messages can quote transcript rows; keep only their shape.
+    return failure and [failure.seq_start, failure.seq_end, failure.terminal, len(failure.message),
+                        digest(failure.message)]
+
+
 async def replay(home, session_id, budget):
     from zeta.core.context import ContextAssembler
     from zeta.core.session import SessionManager
@@ -241,14 +247,18 @@ async def replay(home, session_id, budget):
         evidence = await asyncio.to_thread(append_exchange, store, cycle, turn)
 
     async def invoke(prompt, retry_budget):
-        require(all(held is not retry_budget for held in retry_budgets), 'unexpected memory retry')
-        retry_budgets.append(retry_budget)
-        seqs, reply = memory_reply(prompt, evidence, cycle)
+        try:
+            require(all(held is not retry_budget for held in retry_budgets), 'unexpected memory retry')
+            retry_budgets.append(retry_budget)
+            seqs, reply = memory_reply(prompt, evidence, cycle)
+        except ReplayError as exc:
+            invoke_errors.append([str(exc), len(memory_calls), digest(prompt)])
+            raise
         memory_calls.append({'prompt': digest(prompt), 'range': [seqs[0], seqs[-1]],
                              'reply': digest(reply), 'usage': USAGE})
         return ReconciliationResponse(encode(reply).decode(), USAGE)
 
-    completions, retry_budgets, memory_calls = [], [], []
+    completions, retry_budgets, memory_calls, invoke_errors = [], [], [], []
     with ExitStack() as stack:
         lease = await asyncio.to_thread(open_writer, home)
         stack.callback(lease.close)
@@ -314,7 +324,8 @@ async def replay(home, session_id, budget):
                     raise ReplayError(f'memory drain timed out: cycle {cycle}, cursor {reconciler.state.seq}, '
                                       f'end {end}, memory calls {len(ranges)}, distinct ranges '
                                       f'{len({tuple(r) for r in ranges})}, first {ranges[:12]}, '
-                                      f'last {ranges[-12:]}') from None
+                                      f'last {ranges[-12:]}, invoke errors {invoke_errors[:6]}, '
+                                      f'last failure {failure_shape(reconciler.state.last_failure)}') from None
                 elapsed.append((time.perf_counter_ns() - start) / 1e6)
                 state = reconciler.state
                 require(state.seq == end and not state.last_failure and not reconciler.terminal_receipts(),
