@@ -88,7 +88,7 @@ def file_digest(path):
 # Leaf frames of a thread that waits for work: the event loop in select, a pool worker on its queue.
 IDLE_LEAVES = {('selectors.py', 'KqueueSelector.select'), ('selectors.py', 'EpollSelector.select'),
                ('thread.py', '_worker'), ('threading.py', 'Condition.wait')}
-PROFILE_TOP = 40
+PROFILE_TOP = 400  # deep enough that small production frames get a measured share, not only a floor
 
 
 class Sampler:
