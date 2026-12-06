@@ -18,12 +18,16 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from zeta.acp._child import _turn
-from zeta.agent.pending_delivery import StepDeliveryFlow
-from zeta.core.context import ContextAssembler
+from zeta.acp import _child
+from zeta.acp import session as acp_session
+from zeta.agent import runner as agent_runner
+from zeta.agent.tool_results import validated_tool_result
+from zeta.core.abort import AbortSignal
 from zeta.core.store import ConversationStore
-from zeta.protocol.types import MessageOrigin
-from zeta.skills.discovery import parse_document
+from zeta.protocol.types import MESSAGE_ORIGIN_METADATA, MessageOrigin, ToolCall
+from zeta.runtime.loop import AgentLoop
+from zeta.skills import SkillCatalog
+from zeta.skills.agent_catalog import discover_session_agents
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/first_use_runner.py"
 SPEC = importlib.util.spec_from_file_location("first_use_runner", SCRIPT)
@@ -1265,35 +1269,54 @@ async def test_agy_failure_keeps_last_progress_and_direct_cleanup(peer, tmp_path
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["complete", "cancel"])
-async def test_acp_first_use_composes_fresh_child_prompt(mode, tmp_path):
+async def test_acp_first_use_composes_fresh_child_prompt(mode, tmp_path, monkeypatch):
     scenario = runner.agy_offline_scenario()
     runtime = runner._Runtime(SCRIPT.parents[1], tmp_path / "private", None, scenario)
     runtime.private.mkdir()
     runtime.environment(12345)
     scenario.prepare(runner.RunContext(runtime, scenario))
-    profile = runtime.private / "zeta/agents/agy-first-use.md"
-    document = parse_document(profile.read_bytes(), profile, profile, profile.parent, "agent")
-    task = (runner._AGY_COMPLETE if mode == "complete" else runner._AGY_CANCEL).task
-    sent = []
+    home = runtime.private / "zeta"
+    child = runner._AGY_COMPLETE if mode == "complete" else runner._AGY_CANCEL
+    call = ToolCall("first-use", "agent", {
+        "preset": runner._AGY_PRESET, "prompt": child.task, "description": child.description,
+        "background": True, "model": runner._AGY_MODEL, "cwd": str(runtime.cwd),
+    })
+    turn = Mock(wraps=_child._turn)
+    history = []
 
-    async def send_prompt(text):
-        sent.append(text)
+    async def send_prompt(_text):
+        child_loop = turn.call_args.args[4]
+        store = child_loop.store
+        history.extend(store.entry(ref).data["message"] for ref in store.branch_refs() if ref.type == "message")
         return "offline", 0
 
-    with ConversationStore(tmp_path / "sessions", cwd=tmp_path) as store:
-        flow = StepDeliveryFlow(store, context_assembler=ContextAssembler(store))
-
-        async def acknowledge(delivery, _inbox):
-            return await delivery.acknowledge_active()
-
-        # test-contract: seam run production staging and composition, replacing only runtime callbacks and ACP I/O
-        child = SimpleNamespace(store=store, child_turn_control=None,
-                                _ensure_step_delivery=AsyncMock(return_value=flow),
-                                _acknowledge_step_delivery=acknowledge, _delivery_publication_events=lambda _: ())
-        async for _ in _turn(SimpleNamespace(question=None), None, send_prompt, AsyncMock(), child,
-                             f"{document.body}\n\n{task}", MessageOrigin.AGENT_PROMPT, lambda: None):
-            pass
-    assert sent == [f"Run the one-shot offline task.\n\nfirst-use-agy-{mode}-task"]
+    prompt = AsyncMock(side_effect=send_prompt)
+    # test-contract: seam replace ACP I/O and observe the entry to real _turn without changing its input
+    monkeypatch.setattr(acp_session, "ACPSession", lambda *_: SimpleNamespace(
+        start=AsyncMock(), close=AsyncMock(), prompt=prompt, wait_for_idle_wake=AsyncMock(),
+        question=None, record=None, transport=SimpleNamespace(session_id="offline"),
+    ))
+    # test-contract: seam spy on the composed argument before real staging
+    monkeypatch.setattr(_child, "_turn", turn)
+    with ConversationStore(home / "sessions", cwd=runtime.cwd) as store:
+        loop = AgentLoop(None, store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True,
+                         live_config_home=home, live_config_project_dir=runtime.cwd,
+                         agent_catalog=discover_session_agents(home=home, project_dir=runtime.cwd))
+        try:
+            await agent_runner.run_agent_tool(loop, call, call.arguments, AbortSignal(), None, validated_tool_result, str)
+            # test-contract: seam join this background child before closing the parent
+            await asyncio.wait_for(loop._background_child_watchers[call.id], 10)
+        finally:
+            await loop.close()
+    expected = f"Run the one-shot offline task.\n\nfirst-use-agy-{mode}-task"
+    # test-contract: seam catch composition errors before delivery can change the text
+    assert [call.args[5] for call in turn.call_args_list] == [expected]
+    # test-contract: seam check delivery sends the same text once, with nothing staged twice
+    prompt.assert_awaited_once_with(expected)
+    [user] = history
+    assert user["role"] == "user"
+    assert user["metadata"][MESSAGE_ORIGIN_METADATA] == MessageOrigin.AGENT_PROMPT.value
+    assert user["content"] == [{"type": "text", "text": expected}]
 
 
 @pytest.mark.asyncio
