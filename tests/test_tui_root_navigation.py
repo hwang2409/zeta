@@ -35,6 +35,7 @@ from prompt_toolkit.input import vt100 as vt100_input
 from prompt_toolkit.key_binding.vi_state import InputMode
 from prompt_toolkit.output.vt100 import Vt100_Output
 from rich.console import Console
+from rich.text import Text
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
@@ -1944,6 +1945,7 @@ class _RowPages:
     async def page(self, cursor=None, *, direction="older") -> TUIHistoryPage:
         if direction == "newer":
             await self._pass("newer")
+            assert cursor is not None, "the pager read newer without a newer cursor"
             return self.row(int(cursor.value))
         return self.row(int(cursor.value) - 1 if cursor else self.total - 1)
 
@@ -1986,6 +1988,229 @@ async def test_a_page_whose_edge_moved_while_it_loaded_is_dropped() -> None:
         assert _resident(pager) == ["e8", "e9", "e10", "e11"], "older paging is stuck"
     finally:
         stale.cancel()
+
+
+async def _walk(
+    pager: PagedTranscriptHistory, direction: str, what: str, seen: set[int]
+) -> list[int]:
+    """Load pages at one edge until it ends; every resident window stays whole."""
+
+    for _press in range(1000):
+        rows = [
+            int(entry_id[1:])
+            for entry_id in _resident(pager)
+            if not entry_id.startswith("live:")
+        ]
+        seen.update(rows)
+        # Printed notices alone may fill the window at the tail; they page older.
+        assert rows or pager.can_load_older, f"{what}: no stored row and no older edge is left"
+        assert len(pager.descriptors) <= pager.max_pages, f"{what}: over the page cap"
+        assert rows == list(range(rows[0], rows[0] + len(rows))) if rows else True, (
+            f"{what}: resident rows are not one gapless run: {rows}"
+        )
+        if not (pager.can_load_older if direction == "older" else pager.can_load_newer):
+            return rows
+        assert (await pager.load(direction)).segments, (
+            f"{what}: the {direction} edge is set but its page did not attach"
+        )
+    raise AssertionError(f"{what}: the {direction} edge never ended")
+
+
+def _print_stored(pager: PagedTranscriptHistory, source: _RowPages, count: int) -> None:
+    # The store writes each row before the TUI prints it.
+    for _row in range(count):
+        source.total += 1
+        pager.append_live(f"e{source.total - 1}", source.total - 1, position=source.total - 1)
+
+
+async def _assert_both_edges(
+    pager: PagedTranscriptHistory, source: _RowPages, notices: int, what: str
+) -> None:
+    seen: set[int] = set()
+    newest = await _walk(pager, "newer", what, seen)
+    assert newest[-1:] in ([], [source.total - 1]), f"{what}: paging newer stopped at {newest}"
+    if notices:
+        assert f"live:{notices - 1}" in _resident(pager), f"{what}: the newest notice was lost"
+    oldest = await _walk(pager, "older", what, seen)
+    assert oldest[0] == 0, f"{what}: paging older stopped at {oldest}"
+    assert seen == set(range(source.total)), (
+        f"{what}: rows never shown: {sorted(set(range(source.total)) - seen)}"
+    )
+
+
+@pytest.mark.asyncio
+# 0 follows the live tail; 1-3 presses keep the tail page resident; 6 evict it.
+@pytest.mark.parametrize("presses", [0, 1, 2, 3, 6])
+@pytest.mark.parametrize("rows_before", [0, 200])
+# One live segment, then more live segments than the page cap.
+@pytest.mark.parametrize("rows", [30, 4 * PagedTranscriptHistory.max_segment_rows + 100])
+# Printed rows the store never holds stay at the live end, bounded.
+@pytest.mark.parametrize("notices", [0, 4 * PagedTranscriptHistory.max_segment_rows + 1])
+async def test_live_rows_while_reading_old_history_keep_both_edges(
+    presses: int, rows_before: int, rows: int, notices: int
+) -> None:
+    source = _RowPages()
+    pager = PagedTranscriptHistory(source)
+    pager.adopt(source.row(19))
+    _print_stored(pager, source, rows_before)
+    for _press in range(presses):
+        await pager.load("older")
+    _print_stored(pager, source, rows)
+    for notice in range(notices):
+        pager.append_live(f"live:{notice}", notice, position=source.total)
+    what = f"presses={presses} rows_before={rows_before} rows={rows} notices={notices}"
+    await _assert_both_edges(pager, source, notices, what)
+
+
+@pytest.mark.asyncio
+async def test_a_live_burst_after_returning_to_the_tail_keeps_both_edges() -> None:
+    source = _RowPages()
+    pager = PagedTranscriptHistory(source)
+    pager.adopt(source.row(19))
+    for _press in range(6):
+        await pager.load("older")
+    _print_stored(pager, source, 30)
+    await _walk(pager, "newer", "return to the tail", set())
+    assert not pager.can_load_newer, "the walk did not reach the tail"
+    _print_stored(pager, source, 4 * pager.max_segment_rows + 100)
+    await _assert_both_edges(pager, source, 0, "burst after the tail")
+
+
+@pytest.mark.asyncio
+# The wheel key is what terminals without mouse reports send for wheel-down.
+@pytest.mark.parametrize("key", [PAGE_DOWN, "\x1b[63~"], ids=["pagedown", "wheel"])
+async def test_paging_down_at_the_live_tail_of_a_long_turn_keeps_the_newest_rows(
+    root_home: RootHome, key: str
+) -> None:
+    async with running_tui(root_home) as driver:
+        app = driver.app
+
+        def print_rows(rows: range) -> None:
+            for row in rows:
+                app.loop.store.append_message(
+                    Message(MessageRole.ASSISTANT, [TextContent(f"livemark {row}")])
+                )
+                app._print(Text(f"livemark {row}"))
+
+        # More rows than the four-segment window holds: live segments evict each other.
+        print_rows(range(600))
+        await driver.until(lambda: "livemark 599" in driver.screen(), what="the live tail")
+        await driver.settle("idle at the live tail")
+        await driver.send(key)
+        await driver.settle("idle after paging down")
+        assert "livemark 599" in driver.screen(), (
+            f"paging down at the live tail left the newest row:\n{driver.screen()}"
+        )
+        print_rows(range(600, 603))
+        await driver.until(lambda: "livemark 602" in driver.screen(), what="new rows")
+        marks = [int(m) for m in re.findall(r"livemark (\d+)", driver.screen())]
+        assert marks == list(range(marks[0], 603)), (
+            f"new rows after paging down left a gap: {marks}"
+        )
+
+
+@pytest.mark.asyncio
+async def test_paging_up_past_a_long_live_turn_shows_the_rows_above_without_a_jump(
+    root_home: RootHome,
+) -> None:
+    async with running_tui(root_home) as driver:
+        app = driver.app
+        for row in range(600):
+            app.loop.store.append_message(
+                Message(MessageRole.ASSISTANT, [TextContent(f"livemark {row}")])
+            )
+            app._print(Text(f"livemark {row}"))
+        await driver.until(lambda: "livemark 599" in driver.screen(), what="the live tail")
+        await driver.settle("idle at the live tail")
+        # The widget still shows the startup rows the pager evicted; the press
+        # at its top loads older rows and must keep the view where it was.
+        pager = app._agent_navigation.transcript_control.history_pager
+        oldest = pager.descriptors[0].key
+        above_live = loaded_above = 0
+        for _press in range(200):
+            before = driver.order()
+            await driver.send(PAGE_UP)
+            await driver.settle("idle after PageUp")
+            after = driver.order()
+            if "livemark" in driver.screen():
+                assert above_live == 0, (
+                    f"PageUp above the live rows jumped back into them:\n{driver.screen()}"
+                )
+                continue
+            if before and after and after != before:
+                # Older rows, touching or overlapping the rows seen before.
+                assert min(after) < min(before) and (
+                    min(before)[0] - 1 <= max(after)[0] and max(after) <= max(before)
+                ), (
+                    f"PageUp from {min(before)} did not show the rows just above it: "
+                    f"{after}\n{driver.screen()}"
+                )
+                above_live += 1
+                loaded_above += pager.descriptors[0].key != oldest
+            if loaded_above == 3:
+                return
+        raise AssertionError(f"PageUp never moved past an older load: {above_live} moves")
+
+
+@pytest.mark.asyncio
+async def test_text_streamed_under_the_head_row_survives_an_older_load(
+    root_home: RootHome,
+) -> None:
+    async with running_tui(root_home) as driver:
+        app = driver.app
+        store = app.loop.store
+        pager = app._agent_navigation.transcript_control.history_pager
+        store.append_message(Message(MessageRole.ASSISTANT, [TextContent("head as stored")]))
+        # A turn prints its text before it stores the row the text belongs to,
+        # so the text is filed under the row before it: the head stored above.
+        app._print(Text("streamed under the head"))
+        # Enough rows that the startup page leaves and this segment pages older.
+        for row in range(3 * pager.max_segment_rows):
+            store.append_message(Message(MessageRole.ASSISTANT, [TextContent(f"livemark {row}")]))
+            app._print(Text(f"livemark {row}"))
+        await driver.settle("idle at the live tail")
+        assert all(d.key.startswith("live:") for d in pager.descriptors), pager.descriptors
+        # Any page load repaints the view from the pager; then its top row is resident.
+        app._render_active_resident_history()
+        await driver.settle("idle after the repaint")
+        oldest = pager.descriptors[0].key
+        for _press in range(100):
+            await driver.send(PAGE_UP)
+            await driver.settle("idle after PageUp")
+            if pager.descriptors[0].key != oldest:
+                break
+        else:
+            raise AssertionError(f"PageUp never loaded older rows:\n{driver.screen()}")
+        # The older page ends before the head row, so its stored form cannot replace the text.
+        assert "streamed under the head" in driver.screen(), (
+            f"an older load replaced the streamed text with its stored row:\n{driver.screen()}"
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_fork_drops_live_rows_that_page_from_the_old_branch(root_home: RootHome) -> None:
+    async with running_tui(root_home) as driver:
+        app = driver.app
+        store = app.loop.store
+        for row in range(300):
+            store.append_message(Message(MessageRole.ASSISTANT, [TextContent(f"livemark {row}")]))
+            app._print(Text(f"livemark {row}"))
+        await driver.settle("idle at the live tail")
+        forked = app.slash_fork("1")
+        if not isinstance(forked, str):
+            forked = await await_or_fail(forked, what="the fork")
+        assert forked.startswith("forked"), forked
+        await driver.settle("idle after the fork")
+        pager = app._agent_navigation.transcript_control.history_pager
+        # Live positions count rows of the old branch; one left would page older from there.
+        stale = [
+            d.key
+            for d in pager.descriptors
+            if d.key.startswith("live:")
+            and d.page.older is not None
+            and int(d.page.older.value) > store.active_branch_length()
+        ]
+        assert not stale, f"live segments still page from the old branch: {stale}"
 
 
 @pytest.mark.asyncio
