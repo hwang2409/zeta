@@ -289,7 +289,10 @@ async def replay(home, session_id, budget):
                 call_count = len(completions)
                 after = await compose(assembler)
                 require(len(completions) == call_count and store.compaction_marker_count() == marker['count'],
-                        'normal recomposition did not reuse marker')
+                        f'normal recomposition did not reuse marker: cycle {cycle}, turns {len(attempts)}, '
+                        f'markers {marker_count}->{marker["count"]}->{store.compaction_marker_count()}, '
+                        f'calls {call_offset}->{call_count}->{len(completions)}, marker {marker}, '
+                        f'last attempt {attempts[-1]}, after {after}')
                 if previous is not None:
                     require(marker['range'][1] > previous['range'][1], 'marker range did not advance')
                     if previous['floor_counts'] == marker['floor_counts'] == [8, 16]:
