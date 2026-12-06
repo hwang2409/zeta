@@ -1363,17 +1363,26 @@ def test_agy_cli_has_one_canonical_name(tmp_path, monkeypatch, capsys):
     (["--scenario", "agy-real", "--agy-command", "/bin/agy", "--protect-pid", "1"], 2),
     (["--scenario", "agy-offline", "--agy-command", "/bin/agy"], 2),
     (["--scenario", "native-child-cancel", "--protect-pid", "4242"], 2),
-    (["--scenario", "agy-real", "--agy-command", "/bin/agy", "--protect-pid", "4242"], 0),
+    (["--scenario", "agy-real", "--agy-command", "/nonexistent/agy", "--protect-pid", "4242"], 2),
+    (["--scenario", "agy-real", "--agy-command", "AGY", "--protect-pid", "4242"], 0),
 ])
 def test_agy_real_cli_requires_its_flags_only_for_agy_real(tmp_path, monkeypatch, argv, code):
+    agy = tmp_path.resolve() / "agy"
+    agy.write_bytes(b"agy program")
+    agy.chmod(0o700)
+    argv = [str(agy) if arg == "AGY" else arg for arg in argv]
     dispatch = AsyncMock(return_value=SimpleNamespace(verdict="PASS", terminal_reason="synthetic"))
     # test-contract: seam inspect dispatch without running or claiming a journey
     monkeypatch.setattr(runner, "run", dispatch)
     monkeypatch.setattr(sys, "argv", [str(SCRIPT), *argv, "--evidence", str(tmp_path / "proof")])
     if code:
-        with pytest.raises(SystemExit) as caught:
-            runner.main()
-        assert caught.value.code == code
+        if "/nonexistent/agy" in argv:
+            assert runner.main() == code
+        else:
+            with pytest.raises(SystemExit) as caught:
+                runner.main()
+            assert caught.value.code == code
+        assert not (tmp_path / "proof").exists()
         # test-contract: seam rejected flags must not reach run
         assert not dispatch.await_count
         return
@@ -1427,12 +1436,6 @@ def test_agy_real_preparation_passes_home_only_to_agy(tmp_path, monkeypatch, uns
         agy.chmod(0o600)
     elif unsafe == "group-writable":
         agy.chmod(0o720)
-    scenario = runner.agy_real_scenario(target, 4242)
-    evidence = runner._Evidence(root / "proof", SCRIPT.parents[1], scenario.name)
-    private = root / "private"
-    private.mkdir()
-    runtime = runner._Runtime(SCRIPT.parents[1], private, evidence, scenario)
-    runtime.environment(12345)
     real_home = "/nonexistent/real-home"  # a string only: nothing may exist or be read there
     # test-contract: seam fake account metadata; the runner passes it to agy as strings only
     monkeypatch.setattr(runner.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir=real_home, pw_name="henry"))
@@ -1440,12 +1443,18 @@ def test_agy_real_preparation_passes_home_only_to_agy(tmp_path, monkeypatch, uns
         uid = os.getuid() + 1
         # test-contract: seam another owner without chown
         monkeypatch.setattr(runner.os, "getuid", lambda: uid)
-    home = private / "zeta"
     if unsafe:
+        # The factory main() calls rejects the path before any runtime or evidence exists.
         with pytest.raises(runner.RunnerError, match="unsafe agy executable .*resolved absolute path"):
-            scenario.prepare(runner.RunContext(runtime, scenario))
-        assert not (home / "acp.json").exists()
+            runner.agy_real_scenario(target, 4242)
         return
+    scenario = runner.agy_real_scenario(target, 4242)
+    evidence = runner._Evidence(root / "proof", SCRIPT.parents[1], scenario.name)
+    private = root / "private"
+    private.mkdir()
+    runtime = runner._Runtime(SCRIPT.parents[1], private, evidence, scenario)
+    runtime.environment(12345)
+    home = private / "zeta"
     scenario.prepare(runner.RunContext(runtime, scenario))
     assert json.loads((home / "acp.json").read_text()) == {"agents": {"agy": {"command": "/usr/bin/env", "args": [
         f"HOME={real_home}", "USER=henry", "LOGNAME=henry", "PATH=/usr/bin:/bin:/usr/sbin:/sbin", str(agy), "acp",
@@ -1457,7 +1466,7 @@ def test_agy_real_preparation_passes_home_only_to_agy(tmp_path, monkeypatch, uns
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["kept", "missing", "changed", "leader-alive"])
+@pytest.mark.parametrize("case", ["kept", "missing", "denied", "changed", "leader-alive"])
 async def test_protected_census_and_agy_leader_are_proven_without_signals(peer, monkeypatch, tmp_path, case):
     protected = {"pid": 4242, "pgid": 4242, "start": [100, 5]}
     leader = {"pid": 4343, "pgid": 4343, "start": [200, 7]}
@@ -1467,6 +1476,8 @@ async def test_protected_census_and_agy_leader_are_proven_without_signals(peer, 
     kill, killpg = os.kill, os.killpg
 
     def census(pid):
+        if case == "denied" and pid == 4242:
+            raise PermissionError(1, "Operation not permitted")
         return seen[pid].pop(0) if len(seen[pid]) > 1 else seen[pid][0]
 
     # test-contract: seam synthetic process metadata instead of a real unrelated process
@@ -1481,10 +1492,16 @@ async def test_protected_census_and_agy_leader_are_proven_without_signals(peer, 
 
     result, final, rows = await exercise(tmp_path, replace(scenario(journey), protect=4242))
     assert 4242 not in signaled and 4343 not in signaled
-    if case == "missing":
+    if case in {"missing", "denied"}:
         assert (result.verdict, result.terminal_reason, final["claim"]) == ("FAIL", "protected_process_missing",
                                                                             "not_created")
         assert final["owned_after"] == [] and [row["protected_before"] for row in rows if "protected_before" in row] == [[]]
+        errors = [row["protected_before_error"] for row in rows if "protected_before_error" in row]
+        if case == "denied":
+            assert errors == ["PermissionError(1, 'Operation not permitted')"]
+            assert "census not permitted or failed: PermissionError(1" in final["error"]["message"]
+        else:
+            assert errors == [] and "not a live process" in final["error"]["message"]
         return
     assert [row["protected_before"] for row in rows if "protected_before" in row] == [[protected]]
     expected = {"kept": ("PASS", "normal_exit"), "changed": ("FAIL", "protected_process_changed"),
@@ -1493,6 +1510,14 @@ async def test_protected_census_and_agy_leader_are_proven_without_signals(peer, 
     assert final["protected"]["before"] == protected
     if case == "leader-alive":
         assert "agy leader alive" in final["error"]["message"]
+
+
+def test_census_reads_a_live_process_without_patching():
+    # The real identity path (libproc on darwin, /proc on linux) that the agy-real census uses.
+    seen = runner._census(os.getpid())
+    assert seen == {"pid": os.getpid(), "pgid": os.getpgid(0), "start": seen["start"]}
+    assert seen["start"] and all(isinstance(part, int) for part in seen["start"])
+    assert runner._census(os.getpid()) == seen
 
 
 @pytest.mark.parametrize("secret", [

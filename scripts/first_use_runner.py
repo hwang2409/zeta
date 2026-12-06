@@ -365,6 +365,19 @@ def _census(pid: int) -> dict[str, Any] | None:
     return None if seen is None or seen.zombie else {"pid": seen.pid, "pgid": seen.pgid, "start": list(seen.birth)}
 
 
+def _leaders_gone(leaders: list[dict[str, Any]]) -> list[str]:
+    failures = []
+    for leader in leaders:
+        try:
+            alive = _census(leader["pid"])
+        except OSError as exc:
+            failures.append(f"cleanup_unproven: agy leader exit unprovable: {leader} {exc!r}")
+            continue
+        if alive is not None and alive["start"] == leader["start"]:
+            failures.append(f"cleanup_unproven: agy leader alive: {leader}")
+    return failures
+
+
 @dataclass(slots=True)
 class _Owned:
     role: str
@@ -713,14 +726,7 @@ class _Runtime:
         for path in self.sockets:
             if path.exists():
                 failures.append(f"socket remained after owner exit: {path.name}")
-        for leader in self.leaders:
-            try:
-                alive = _census(leader["pid"])
-            except OSError as exc:
-                failures.append(f"cleanup_unproven: agy leader exit unprovable: {leader} {exc!r}")
-                continue
-            if alive is not None and alive["start"] == leader["start"]:
-                failures.append(f"cleanup_unproven: agy leader alive: {leader}")
+        failures.extend(_leaders_gone(self.leaders))
         tails = {}
         for child in self.owned:
             child.drain()
@@ -1141,14 +1147,16 @@ class _Attempt:
     before: list[dict[str, Any]] = field(default_factory=list)
     tails: dict[str, str] = field(default_factory=dict)
     protected: dict[str, dict[str, Any] | None] = field(default_factory=dict)
+    census_error: str | None = None
 
     def census(self, when: str) -> dict[str, Any] | None:
         try:
-            seen = _census(self.scenario.protect)
-        except OSError:
-            seen = None
+            seen, self.census_error = _census(self.scenario.protect), None
+        except OSError as exc:  # e.g. EPERM for another uid: keep the errno, never read it as "gone"
+            seen, self.census_error = None, repr(exc)
         self.protected[when] = seen
-        self.evidence.row("observed", **{f"protected_{when}": [seen] if seen else []})
+        extra = {f"protected_{when}_error": self.census_error} if self.census_error else {}
+        self.evidence.row("observed", **{f"protected_{when}": [seen] if seen else []}, **extra)
         return seen
 
     async def execute(self, evidence_dir: Path) -> RunResult:
@@ -1351,7 +1359,9 @@ async def _launch_and_journey(attempt: _Attempt) -> None:
     attempt.deferred = False
     evidence.revision = _revision(evidence.root)
     if scenario.protect is not None and attempt.census("before") is None:
-        raise RunnerError(f"protected_process_missing: PID {scenario.protect} is not a live process")
+        why = (f"census not permitted or failed: {attempt.census_error}" if attempt.census_error
+               else "not a live process")
+        raise RunnerError(f"protected_process_missing: PID {scenario.protect} {why}")
     private = Path(tempfile.mkdtemp(prefix="zf-", dir="/tmp")).resolve()
     runtime = attempt.runtime = _Runtime(evidence.root, private, evidence, scenario)
     port = await runtime.provider.start()
@@ -1400,7 +1410,8 @@ async def _cleanup_and_recheck(attempt: _Attempt) -> None:
         except (OSError, RunnerError):  # the journal failed; the observed census is still kept
             after = attempt.protected.get("after")
         if after != attempt.protected["before"]:
-            attempt.fail(RunnerError(f"protected_process_changed: {attempt.protected}"))
+            why = f" census error: {attempt.census_error}" if attempt.census_error else ""
+            attempt.fail(RunnerError(f"protected_process_changed: {attempt.protected}{why}"))
     if attempt.imported is not None:
         try:
             if _revision(evidence.root) != evidence.revision:
@@ -1775,9 +1786,9 @@ def _agy_executable(path: Path) -> dict[str, Any]:
         os.close(fd)
 
 
-def _real_entry(agy: Path) -> Callable[[RunContext], dict[str, Any]]:
+def _real_entry(agy: Path, checked: dict[str, Any]) -> Callable[[RunContext], dict[str, Any]]:
     def entry(ctx: RunContext) -> dict[str, Any]:
-        ctx._runtime.evidence.row("passed", agy_command=_agy_executable(agy))
+        ctx._runtime.evidence.row("passed", agy_command=checked)
         user = pwd.getpwuid(os.getuid())
         # env execs agy in place, so production's recorded leader identity is agy itself. Only agy
         # sees the real HOME (as a string); zeta keeps the private HOME.
@@ -1846,13 +1857,15 @@ def agy_offline_scenario() -> Scenario:
 
 
 def agy_real_scenario(agy: Path, protect: int) -> Scenario:
+    # Checked here, so main() rejects an unsafe path before run() starts any process or evidence claim.
+    checked = _agy_executable(agy)
     # Two subscription prompts with no tools: a one-word reply, and a long listing the parent cancels.
     # The task lines stay short enough for the 120-column TUI card to show them whole.
     return _agy_scenario(_AgyConfig(
         "agy-real", "real external profile", "Run the one-shot task.",
         "Do not use any tools. Reply with exactly one word and nothing else: NEONQUAL",
         "Do not use any tools.\nWrite the integers from 1 to 1500 in increasing order, one per line, with no other text.",
-        None, _neonqual, _real_entry(agy), sandbox=False,
+        None, _neonqual, _real_entry(agy, checked), sandbox=False,
     ), protect)
 
 
@@ -1977,7 +1990,8 @@ def main() -> int:
         parser.error("--protect-pid must name a process other than init")
     extra = {"agy": args.agy_command, "protect": args.protect_pid} if real else {}
     try:
-        result = asyncio.run(run(scenarios[args.scenario](**extra), args.evidence, args.surface))
+        scenario = scenarios[args.scenario](**extra)  # agy-real checks --agy-command here, before any process
+        result = asyncio.run(run(scenario, args.evidence, args.surface))
     except (RunnerError, OSError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
