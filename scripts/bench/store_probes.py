@@ -2,10 +2,10 @@
 """Store, eviction, context, child-RPC, serve, and search probes on copied sessions.
 
 Exploratory only (not a CI gate). Every probe calls a named production
-function on a clonefile copy of a real session inside a per-run sandbox
+function on an independent copy of a real session inside a per-run sandbox
 (sandbox.py): the copy is pinned to a local provider stub, credential sources
 are removed from the environment, a network guard refuses non-local hosts, and
-the sandbox is deleted on exit unless --keep is given. Each probe runs three
+the sandbox is deleted on exit. Each probe runs three
 separate passes so the numbers do not disturb each other:
 
 1. a timed pass with no instrumentation (n samples, p50/p95, a load reading
@@ -31,7 +31,6 @@ import json
 import os
 import pstats
 import shutil
-import subprocess
 import sys
 import threading
 import time
@@ -41,10 +40,10 @@ from pathlib import Path
 from typing import Any
 
 from sandbox import (
-    CP_CLONE,
     STUB_MODEL,
     STUB_PROVIDER,
     Sandbox,
+    copy_replay_home,
     load1,
     pin_stub_provider,
     summary,
@@ -351,7 +350,7 @@ def reset_home(name: str, fraction: float = 1.0) -> None:
 
 
 def make_home(name: str, fraction: float = 1.0) -> tuple[Path, str]:
-    """Return a sandbox home holding a clonefile copy (cut at a row boundary)."""
+    """Return a sandbox home holding an independent copy (cut at a row boundary)."""
     from zeta.core.session import SessionManager
 
     home = _home_path(name, fraction)
@@ -360,37 +359,30 @@ def make_home(name: str, fraction: float = 1.0) -> tuple[Path, str]:
     BOX.use_home(home)
     if ready.exists():
         return home, ready.read_text()
-    (home / "sessions").mkdir(parents=True)
-    (home / "projects").mkdir(mode=0o700)
-    os.chmod(home, 0o700)
-    advance(home, expected_epoch=0)
     if name == "fresh":
+        home.mkdir(mode=0o700)
+        advance(home, expected_epoch=0)
         opened = SessionManager(home).create(
             provider=STUB_PROVIDER, model=STUB_MODEL, cwd=WORKTREE, auto_project=False
         )
         opened.store.close()
         sid = opened.metadata.session_id
     else:
-        sid = _clone_session(SOURCES[name], home, fraction)
+        source = SOURCES[name]
+        sid = source.name
+        copy_replay_home(source.parent.parent, home, [sid])
+        target = home / "sessions" / sid
+        pin_stub_provider(target)
+        _prepare_session(source, target, fraction)
     BOX.check_stubbed(home)
     ready.write_text(sid)
     return home, sid
 
 
-def _clone_session(source: Path, home: Path, fraction: float) -> str:
-    target = home / "sessions" / source.name
-    subprocess.run([*CP_CLONE, str(source), str(target)], check=True)
-    # Metadata comes from the copy, never the live source.
-    project_id = pin_stub_provider(target).get("project_id")
-    if project_id:
-        project = Path.home() / ".zeta/projects" / project_id
-        subprocess.run(
-            [*CP_CLONE, str(project), str(home / "projects" / project_id)],
-            check=True,
-        )
+def _prepare_session(source: Path, target: Path, fraction: float) -> None:
     conversation = target / "conversation.jsonl"
     raw = conversation.read_bytes()
-    raw = raw[: raw.rfind(b"\n") + 1]  # the live copy may end mid-row
+    raw = raw[: raw.rfind(b"\n") + 1]
     lines = raw.splitlines(keepends=True)
     keep = max(2, int(len(lines) * fraction))
     conversation.write_bytes(b"".join(lines[:keep]))
@@ -403,7 +395,6 @@ def _clone_session(source: Path, home: Path, fraction: float) -> str:
             path.write_bytes(
                 path.read_bytes().replace(str(source).encode(), str(target).encode())
             )
-    return source.name
 
 
 def scale(home: Path, sid: str) -> dict[str, Any]:
@@ -574,7 +565,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--fractions", default="0.1,0.5,1.0")
     parser.add_argument("-n", type=int, default=10)
     parser.add_argument("--events", type=int, default=8)
-    parser.add_argument("--keep", action="store_true", help="keep the sandbox copies")
     args = parser.parse_args()
     if args.session == "fresh" and args.probe in NEEDS_REAL_SESSION:
         parser.error(f"probe {args.probe!r} needs a copied session, not 'fresh'")
@@ -597,7 +587,7 @@ def main() -> None:
         "started_load": load(),
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
-    with Sandbox("sandbox-store", keep=args.keep) as BOX:
+    with Sandbox("sandbox-store") as BOX:
         result.update(PROBES[args.probe](args))
     result["finished_load"] = load()
     RESULTS.mkdir(parents=True, exist_ok=True)
