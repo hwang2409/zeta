@@ -88,7 +88,18 @@ class ContextMarkerMixin:
         if entry.data.get("kind") != EVICTION_KIND:
             pinned = entry.data.get("pinned_message")
             if pinned is not None:
-                items.append(_ContextItem(entry, Message.from_dict(pinned)))
+                pinned_message = Message.from_dict(pinned)
+                items.append(
+                    _ContextItem(
+                        entry,
+                        pinned_message,
+                        pinned_source_seq=legacy_pinned_seq
+                        if legacy_pinned_seq is not None
+                        else ContextMarkerMixin._legacy_pinned_seq(
+                            entry, pinned_message, source_entries
+                        ),
+                    )
+                )
         return items
 
     @staticmethod

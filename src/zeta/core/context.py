@@ -899,25 +899,8 @@ class ContextAssembler(ContextMarkerMixin):
                 return self._plan_reuse_eviction(
                     branch, active_source_seqs, system_messages, assembly_budget
                 )
-        # A model-summary marker keeps its own items (header, summary, pin):
-        # they are fixed context, never eviction sources.
-        summary_indexes = {
-            index
-            for index, item in enumerate(items)
-            if item.entry is not None
-            and item.entry.type == "compaction"
-            and item.entry.data.get("kind") != EVICTION_KIND
-        }
-        candidates = [
-            item
-            for index, item in enumerate(items)
-            if index != latest_user and index not in summary_indexes
-        ]
-        latest_user_item = (
-            items[latest_user]
-            if latest_user is not None and latest_user not in summary_indexes
-            else None
-        )
+        candidates = [item for index, item in enumerate(items) if index != latest_user]
+        latest_user_item = items[latest_user] if latest_user is not None else None
         source_entries = {
             item.entry.id: item.entry
             for item in (*candidates, latest_user_item)
@@ -932,9 +915,12 @@ class ContextAssembler(ContextMarkerMixin):
                 else _EvictionPlan("none-fallback")
             )
         source_ranges = [
-            (e.data["source_seq_start"], e.data["source_seq_end"])
-            if e.type == "compaction"
-            else (e.seq, e.seq)
+            (e.seq, e.seq)
+            if e.type != "compaction"
+            # A summary marker is recorded at its own seq (see record_rows).
+            else (e.data["source_seq_start"], e.seq)
+            if e.data.get("kind") != EVICTION_KIND
+            else (e.data["source_seq_start"], e.data["source_seq_end"])
             for e in source_entries.values()
         ]
         source_start, source_end = (
@@ -952,11 +938,28 @@ class ContextAssembler(ContextMarkerMixin):
         previous_floor = _fact_floor.previous_fact_floor(
             eviction_markers, invalid_markers
         )
+        # A summary marker's header and summary share the marker's seq, so
+        # they become one record: the summary with the header text first.
+        headers = {
+            item.entry.id: item.message.content
+            for item in candidates
+            if item.entry is not None and item.message.role is MessageRole.COMPACTION
+        }
         record_rows = sorted(
             (
-                (item.source_seq, item.message)
+                (
+                    item.source_seq,
+                    replace(
+                        item.message,
+                        content=[*headers[item.entry.id], *item.message.content],
+                    )
+                    if item.message.metadata.get("compaction_summary")
+                    and item.entry.id in headers
+                    else item.message,
+                )
                 for item in candidates
                 if item.entry is not None
+                and item.message.role is not MessageRole.COMPACTION
             ),
             key=lambda record: record[0],
         )
@@ -983,12 +986,8 @@ class ContextAssembler(ContextMarkerMixin):
                 or i.message.metadata.get("zeta_event") == "agent_notifications"
             )
         }
-        kept_messages = [
-            *system_messages,
-            *(items[index].message for index in sorted(summary_indexes)),
-        ]
         fixed = [
-            *kept_messages,
+            *system_messages,
             *([] if latest_user_item is None else [latest_user_item.message]),
         ]
         result = evict_messages(
@@ -1043,7 +1042,7 @@ class ContextAssembler(ContextMarkerMixin):
             [_ContextItem(None, message) for message in view_messages], branch
         )
         proposed = floor_plan.proposed_messages(
-            kept_messages, [item.message for item in repaired]
+            system_messages, [item.message for item in repaired]
         )
         truncated = truncate_tool_results(
             proposed, assembly_budget, result_seqs, self.token_counter

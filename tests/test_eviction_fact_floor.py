@@ -672,30 +672,39 @@ async def test_repeated_eviction_records_pin_at_its_source_row(tmp_path: Path) -
         store.close()
 
 
-async def test_summary_marker_stays_fixed_across_evictions(tmp_path: Path) -> None:
+async def test_eviction_records_summary_marker_once_at_its_seq(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path / "sessions")
     try:
         store.append_message(_user("start"))
-        for index in range(3):
-            store.append_message(_assistant(f"old {index}"))
-        summary_text = "SUMMARY " + "of old work " * 400
-        summary = store.append_compaction_marker(summary_text, 1, 4)
+        store.append_message(_assistant("old"))
+        ask = store.append_message(_user("pinned ask"))
+        summary = store.append_compaction_marker(
+            "SUMMARY of old work",
+            1,
+            ask.seq,
+            pinned_message=Message.from_dict(ask.data["message"]),
+        )
         assembler = ContextAssembler(store, token_budget=4_000, retained_tail=1)
         target = assembler._request_budget.target_budget(emergency=False)
 
         for cycle in range(3):
             context = await _grow_and_assemble(store, assembler, cycle, 6)
-            branch = branch_entries(store)
-            active = ContextAssembler._active_markers(branch)
-            evict = active[-1]
+            active = ContextAssembler._active_markers(branch_entries(store))
+            marker = active[-1]
+            view = marker.data["view"]
 
             assert context.compacted
-            assert [marker.id for marker in active] == [summary.id, evict.id]
-            assert valid_eviction_view(evict, store.context_source_seqs())
-            texts = [m.content[0].text for m in context.messages if m.content]
-            assert texts.count(summary_text) == 1
-            # The summary counts against the eviction target as fixed context.
+            assert [entry.data["kind"] for entry in active] == ["evict"]
+            assert valid_eviction_view(marker, store.context_source_seqs())
             assert context.token_count <= target
-            assert evict.data["telemetry"]["fact_floor_tokens"] <= FACT_FLOOR_TOKEN_CAP
+            assert marker.data["telemetry"]["fact_floor_tokens"] <= FACT_FLOOR_TOKEN_CAP
+            if cycle == 0:
+                assert marker.data["replaces"] == [summary.id]
+                by_seq = {item["seq"]: item["message"] for item in view}
+                # The pin keeps its row; header and summary are one record.
+                assert by_seq[ask.seq]["content"][0]["text"] == "pinned ask"
+                assert [
+                    block["text"] for block in by_seq[summary.seq]["content"]
+                ] == ["[compaction marker: entries 1–3]", "SUMMARY of old work"]
     finally:
         store.close()
