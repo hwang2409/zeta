@@ -388,7 +388,9 @@ class AutoMemoryReconciler:
         self._begin_work_cycle()
         self._ensure_worker()
         self._wake.set()
-        while (
+        worker = self._worker_task
+        # a stopped worker never sets _drained again.
+        while (worker is not None and not worker.done()) and (
             self._busy
             or self._pending
             or self._resume_catch_up
@@ -448,6 +450,7 @@ class AutoMemoryReconciler:
             return
         if self._worker_task is None:
             self._worker_task = asyncio.create_task(self._worker())
+            self._worker_task.add_done_callback(lambda _task: self._drained.set())
 
     def _add_pending(self, start: int, end: int, *reasons: str) -> None:
         if self.state.broken is not None or self.state.scanner_failure is not None:
