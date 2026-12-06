@@ -28,7 +28,11 @@ from ...core.session_files import (
     open_session_file,
     session_directory,
 )
-from ...core.store import ConversationStore, ObserverSnapshotChanged, TranscriptLoadError
+from ...core.store import (
+    ConversationStore,
+    ObserverSnapshotChanged,
+    TranscriptLoadError,
+)
 from ...core.transcript_recovery.runtime import repair_command_for_child_path
 from ...protocol.types import is_passive_harness_message
 from ..todo import TodoSnapshot
