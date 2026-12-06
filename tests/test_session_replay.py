@@ -6,6 +6,7 @@ import json
 import os
 import runpy
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -31,7 +32,8 @@ from zeta.core.session import SessionManager
 from zeta.core.session_files import SessionError
 manager = SessionManager(home)
 manager.open(sid, _read_only=True).store.close()
-if (project := json.loads(meta.read_text()).get('project_id')):
+if '--check-project-memory' in sys.argv:
+    project = json.loads(meta.read_text())['project_id']
     from zeta.project_registry import ProjectRegistry
     assert ProjectRegistry(home / 'projects')._entry_memory_state(project).state.project_id == project
 meta.unlink()
@@ -44,6 +46,44 @@ raise AssertionError('expected open failure')
 
 
 def test_session_replay_copy_uses_independent_inodes_and_cleans_up_on_open_failure(
+    tmp_path: Path,
+) -> None:
+    source, sid = _session(tmp_path, with_project=True)
+    meta = source / "sessions" / sid / "meta.json"
+    project_id = json.loads(meta.read_text())["project_id"]
+    excluded = f"projects/{project_id}/auth.json"
+    (source / excluded).write_text("fake project credential")
+    result = subprocess.run(
+        [sys.executable, "-c", """
+import shutil, subprocess, sys
+from pathlib import Path
+
+bench, source, sid, open_code = sys.argv[1:]
+sys.path.insert(0, bench)
+import store_probes
+
+shutil.disk_usage = lambda _: shutil._ntuple_diskusage(0, 0, 20 * 1024**3)
+store_probes.SOURCES['fixture'] = Path(source) / 'sessions' / sid
+with store_probes.Sandbox('fixture-replay') as store_probes.BOX:
+    home, copied = store_probes.make_home('fixture')
+    result = subprocess.run([sys.executable, '-c', open_code, copied], check=False)
+sys.exit(result.returncode)
+""", str(BENCH), str(source), sid, OPEN],
+        env={**os.environ, "HOME": str(tmp_path), "ZETA_HOME": str(source)},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 42, result.stderr
+    home, inode, nlink, files = json.loads(result.stdout)
+    assert not Path(home).exists()
+    assert inode != meta.stat().st_ino
+    assert nlink == meta.stat().st_nlink == 1
+    assert excluded not in files, f"copied unallowlisted project credential: {excluded}"
+
+
+def test_replay_command_selects_allowlisted_data_and_cleans_up_on_open_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capfd: pytest.CaptureFixture[str],
@@ -61,7 +101,7 @@ def test_session_replay_copy_uses_independent_inodes_and_cleans_up_on_open_failu
     (source / "accounts" / "auth.json").write_text("fake credential")
     (session / "credentials.json").write_text("fake credential")
     (source / "AGENTS.md").write_text("unrelated identity")
-    command = [sys.executable, "-c", OPEN, sid]
+    command = [sys.executable, "-c", OPEN, sid, "--check-project-memory"]
     status = _replay(monkeypatch, source, sid, command)
     result = capfd.readouterr()
     assert status == 42, result.err
@@ -79,7 +119,7 @@ def test_session_replay_copy_uses_independent_inodes_and_cleans_up_on_open_failu
 
 
 def _session(tmp_path: Path, *, with_project: bool = False) -> tuple[Path, str]:
-    source = tmp_path / "source"
+    source = tmp_path / ".zeta"
     project_id = None
     if with_project:
         advance(source, expected_epoch=0)
