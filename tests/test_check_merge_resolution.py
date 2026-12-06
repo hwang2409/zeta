@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
 import subprocess
+import sys
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -13,6 +16,7 @@ from scripts.check_merge_resolution import (
     _item_in,
     _source_parser,
     item_key,
+    main as cli_main,
     parse_revisions,
 )
 
@@ -1349,6 +1353,40 @@ def test_source_cache_preserves_path_and_revision_attribution() -> None:
         with pytest.raises(SyntaxError) as error_at_path:
             parse(path, "\ndef broken(:\n")
         assert (error_at_path.value.filename, error_at_path.value.lineno) == (path, 2)
+
+
+def test_cli_parses_each_exact_path_and_source_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    r = repo(tmp_path)
+    (r / "src").mkdir()
+    a, b = "src/a.py", "src/b.py"
+    before, after = "x = 1", "x = 2"
+    (r / a).write_text(before)
+    commit(r, "base")
+    subprocess.run(["git", "checkout", "-qb", "branch"], cwd=r, check=True)
+    (r / a).write_text(after)
+    (r / b).write_text(after)
+    commit(r, "branch")
+    subprocess.run(["git", "checkout", "-q", "main"], cwd=r, check=True)
+    (r / "main-note.txt").write_text("main")
+    commit(r, "main")
+    _set_origin_main(r)
+    subprocess.run(["git", "merge", "--no-ff", "branch"], cwd=r, check=True)
+
+    calls = Counter()
+    real_parse = ast.parse
+
+    def count_parse(source, filename="<unknown>", *args, **kwargs):
+        if filename in {a, b}:
+            calls[filename, source] += 1
+        return real_parse(source, filename, *args, **kwargs)
+
+    monkeypatch.chdir(r)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT)])
+    monkeypatch.setattr(ast, "parse", count_parse)
+    assert cli_main() == 0
+    assert calls == {(a, before): 1, (a, after): 1, (b, after): 1}
 
 
 def _require_historical_commit(revision: str) -> Path:
