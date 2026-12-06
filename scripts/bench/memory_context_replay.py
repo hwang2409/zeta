@@ -89,7 +89,9 @@ class OfflineGuard:
     def __call__(self, event, args):
         denied = (
             event.startswith('socket.') and (event != 'socket.__new__' or args[1] != socket.AF_UNIX)
-            or event.startswith(('subprocess.', 'os.spawn', 'os.posix_spawn', 'os.exec', 'os.fork', 'ctypes.dl'))
+            or event.startswith(('subprocess.', 'os.spawn', 'os.posix_spawn', 'os.exec', 'os.fork'))
+            # `import ctypes` opens the running process image; any named library (Security) is refused.
+            or event == 'ctypes.dlopen' and args[0] is not None
             or event in {'os.system', 'os.login_tty', 'pty.spawn'}
         )
         # The source is only opened through the copy owner's read-only directory fds.

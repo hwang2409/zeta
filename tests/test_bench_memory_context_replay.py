@@ -29,11 +29,13 @@ os.environ.update(module.offline_environment(root))
 assert 'ANTHROPIC_API_KEY' not in os.environ and 'ODD_TOKEN' not in os.environ
 guard = module.OfflineGuard(root)
 sys.addaudithook(guard)
+import ctypes  # opening the process image itself stays allowed
 for attempt, event in (
     (lambda: socket.getaddrinfo('localhost', 80), 'socket.getaddrinfo'),
     (lambda: socket.socket(socket.AF_INET), 'socket.__new__'),
     (lambda: subprocess.run(['security', 'find-generic-password']), 'subprocess.Popen'),
     (lambda: os.system('exit 1'), 'os.system'),
+    (lambda: ctypes.CDLL('/System/Library/Frameworks/Security.framework/Security'), 'ctypes.dlopen'),
     (lambda: open(root / '.zeta/secrets/key'), 'open'),
 ):
     try:
