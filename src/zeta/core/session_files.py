@@ -34,6 +34,10 @@ class SessionError(ValueError):
     """Raised when a session cannot be accessed safely."""
 
 
+class SessionFileIntegrityError(SessionError):
+    """Raised when a session file is not regular or has another hard link."""
+
+
 class SessionNotFoundError(SessionError):
     """Raised when the requested session does not exist."""
 
@@ -647,9 +651,13 @@ def open_session_file(directory_fd: int, name: str, flags: int) -> int:
         )
         try:
             info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
-                raise SessionError(
-                    f"session file must be a regular, unshared file: {name}"
+            if not stat.S_ISREG(info.st_mode):
+                raise SessionFileIntegrityError(f"session file must be a regular file: {name}")
+            if info.st_nlink > 1:
+                raise SessionFileIntegrityError(
+                    f"session file {name} has link count {info.st_nlink}: "
+                    "another hard link to this file exists. "
+                    "Remove that copy, never the session's own file."
                 )
             if info.st_nlink == 0:
                 read_only = flags & os.O_ACCMODE == os.O_RDONLY
