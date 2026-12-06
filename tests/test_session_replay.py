@@ -55,19 +55,23 @@ def test_session_replay_copy_uses_independent_inodes_and_cleans_up_on_open_failu
     (source / excluded).write_text("fake project credential")
     result = subprocess.run(
         [sys.executable, "-c", """
-import shutil, subprocess, sys
+import shutil, sys
 from pathlib import Path
+from types import SimpleNamespace
 
 bench, source, sid, open_code = sys.argv[1:]
 sys.path.insert(0, bench)
+import sandbox
 import store_probes
 
+# A read-only store open never uses Ollama. Do not start a server or resolve a hostname.
+sandbox.StubOllama = lambda: SimpleNamespace(url='http://127.0.0.1:0', close=lambda: None)
 shutil.disk_usage = lambda _: shutil._ntuple_diskusage(0, 0, 20 * 1024**3)
 store_probes.SOURCES['fixture'] = Path(source) / 'sessions' / sid
 with store_probes.Sandbox('fixture-replay') as store_probes.BOX:
-    home, copied = store_probes.make_home('fixture')
-    result = subprocess.run([sys.executable, '-c', open_code, copied], check=False)
-sys.exit(result.returncode)
+    _, copied = store_probes.make_home('fixture')
+    sys.argv = ['-c', copied]
+    exec(open_code, {'__name__': '__main__'})
 """, str(BENCH), str(source), sid, OPEN],
         env={**os.environ, "HOME": str(tmp_path), "ZETA_HOME": str(source)},
         capture_output=True,
