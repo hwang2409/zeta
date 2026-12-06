@@ -1174,6 +1174,26 @@ def test_agy_rejects_invalid_tui_card(state, old, new):
     assert not runner._agy_card(runner.Observation(runner.Source.TUI, pane.replace(old, new)), child, run_id, state)
 
 
+@pytest.mark.asyncio
+async def test_agy_running_card_wait_fails_fast_on_terminal_card_and_keeps_frames(tmp_path, monkeypatch):
+    # Rehearsal 2: the peer exited at 25 s while the runner waited 1800 s for a running card.
+    child = runner._AGY_COMPLETE
+    evidence = runner._Evidence(tmp_path.resolve() / "proof", SCRIPT.parents[1], "agy-offline")
+    runtime = runner._Runtime(SCRIPT.parents[1], tmp_path / "private", evidence, runner.agy_offline_scenario())
+    tui = runner.TuiObserver(runtime)
+    live = agy_card(child, "running").replace("turn 1: thinking", "child transcript unavailable")
+    failed = agy_card(child, "completed").replace("· completed ·", "· failed ·")
+    frames = iter([live, live, failed])
+    # test-contract: seam feed witnessed panes without tmux; the last pane repeats
+    monkeypatch.setattr(tui, "capture", lambda: runtime.observe(runner.Source.TUI, next(frames, failed)))
+    with pytest.raises(runner._WaitError) as caught:
+        await asyncio.wait_for(runner._wait_agy_card(tui, child, "disposable:1", "running", 2), 10)
+    assert "TUI shows the run terminal: failed" in str(caught.value)
+    assert caught.value.last.value == failed
+    rows = [json.loads(line) for line in evidence.journal.read_text().splitlines()]
+    assert [row["observation"]["value"] for row in rows if row["outcome"] == "observed"] == [live]
+
+
 @pytest.mark.parametrize("unsafe", [None, "profile", "fixture", "python", "project"])
 def test_agy_preparation_is_disposable(tmp_path, monkeypatch, unsafe):
     scenario = runner.agy_offline_scenario()

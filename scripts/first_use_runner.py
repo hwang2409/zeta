@@ -1569,23 +1569,44 @@ def _agy_card(obs: Observation, child: _AgyChild, run_id: str, state: str) -> bo
         short = f":{leaf}"
         header = rf"{title} {short} · {state} · [0-9]+ turns · {seconds} · [0-9]+ tool calls · {_AGY_MODEL}"
         body = ([*user, f"assistant: {_AGY_RESULT}"] if state == Terminal.COMPLETED else [_AGY_CANCELED, *user])
-    for card in re.findall(r"(?ms)^ *╭[^\n]*╮ *\n(.*?)^ *╰[^\n]*╯ *$", obs.value):
-        lines = card.splitlines()
-        if not all(re.fullmatch(r" *│[^\n]*│ *", line) for line in lines):
-            continue
-        title_line, *tail = [line.strip(" │") for line in lines] or [""]
+    for title_line, *tail in _cards(obs.value):
         if (match := re.fullmatch(header, title_line)) and (not running or float(match[1]) > 0) and tail == body:
             return True
     return False
 
 
+def _cards(text: str) -> list[list[str]]:
+    cards = []
+    for card in re.findall(r"(?ms)^ *╭[^\n]*╮ *\n(.*?)^ *╰[^\n]*╯ *$", text):
+        lines = card.splitlines()
+        if all(re.fullmatch(r" *│[^\n]*│ *", line) for line in lines):
+            cards.append([line.strip(" │") for line in lines] or [""])
+    return cards
+
+
 async def _wait_agy_card(tui: TuiObserver, child: _AgyChild, run_id: str, state: str, timeout: float) -> Observation:
-    async with _wait(tui._runtime, Stage.TUI, f"exact agy {state} card for {run_id!r}", timeout) as wait:
-        while True:
-            obs = wait.seen(tui.capture())
-            if _agy_card(obs, child, run_id, state):
-                return obs
-            await tui._runtime.retry()
+    runtime, shown = tui._runtime, None
+    title, leaf = re.escape(child.description), re.escape(run_id.partition(":")[2])
+    async with _wait(runtime, Stage.TUI, f"exact agy {state} card for {run_id!r}", timeout) as wait:
+        try:
+            while True:
+                obs = wait.seen(tui.capture())
+                if _agy_card(obs, child, run_id, state):
+                    return obs
+                titles = [card[0] for card in _cards(str(obs.value))]
+                ended = {m[1] for line in titles if (m := re.fullmatch(rf"{title} :{leaf} · ({'|'.join(Terminal)}) · .*", line))}
+                if ended - {state}:
+                    # The production card is terminal; waiting longer cannot produce the awaited card.
+                    raise RunnerError(f"TUI shows the run terminal: {', '.join(sorted(ended))}")
+                if any(re.fullmatch(rf"{title}(?: :{leaf})? · .*", line) for line in titles):
+                    shown = obs
+                await runtime.retry()
+        except BaseException:
+            # Keep the last frame that showed this run before the failure; the error keeps the final frame.
+            if shown is not None:
+                with contextlib.suppress(RunnerError, OSError):
+                    runtime.evidence.row("observed", run_id=run_id, observation=shown.record())
+            raise
 
 
 async def _wait_agy_progress(serve: ServeObserver, child: _AgyChild, run_id: str, started: float,
