@@ -383,6 +383,12 @@ class Driver:
                 files.append((fd, -1))
         return tuple(files)
 
+    def _unread(self) -> bool | str:
+        try:
+            return bool(select.select([self._fds[0][0]], [], [], 0)[0])
+        except (OSError, ValueError) as exc:
+            return repr(exc)
+
     async def send(self, data: str) -> None:
         """Write ``data``; return once its keys left the pipe and were dispatched."""
 
@@ -415,8 +421,7 @@ class Driver:
                 timeout=20,
                 what=lambda: (
                     f"dispatch of {data!r} ({self._keys_left} of {len(keys)} keys unread;"
-                    f" unread bytes={bool(select.select([self._fds[0][0]], [], [], 0)[0])};"
-                    f" pipe files {self._fds} -> {self._pipe_files()})"
+                    f" unread bytes={self._unread()}; pipe files {self._fds} -> {self._pipe_files()})"
                 ),
             )
         finally:
