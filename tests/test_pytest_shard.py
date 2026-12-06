@@ -3,6 +3,7 @@ from collections import Counter
 
 import pytest
 
+from scripts.refresh_pytest_shard_weights import node_weights
 from tests.support import pytest_shard
 
 _CASES = 8
@@ -98,6 +99,18 @@ def test_measured_weights_balance_and_unknown_tests_are_deterministic():
         elif path == "big.py":
             loads[result[nodeid]] += split_tests_ms.get(nodeid, 1)
     assert loads == {1: 12, 2: 12, 3: 12, 4: 12}
+
+
+def test_weights_take_p75_of_platform_shares_so_a_slow_platform_does_not_dominate():
+    # macos runs everything 10x slower and two runs disagree on "a"; only shares count.
+    samples = {
+        "py3.12": [{"a": 1.0, "b": 3.0}, {"a": 3.0, "b": 3.0}],
+        "py3.14": [{"a": 1.0, "b": 1.0}],
+        "macos": [{"a": 10.0, "b": 30.0, "mac_only": 10.0}],
+    }
+    weights = node_weights(samples)
+    # shares: a 0.4/0.5/0.2, b 0.6/0.5/0.6, mac_only 0/0/0.2; scale = mean(5, 2, 50) = 19
+    assert weights == pytest.approx({"a": 0.45 * 19, "b": 0.6 * 19, "mac_only": 0.1 * 19})
 
 
 def test_invalid_shard_index_is_a_usage_error(pytester):
