@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-from io import StringIO
 from pathlib import Path
 
 import pytest
-from rich.console import Console
 
 from tests.support.fake_backend import FakeBackend
 from tests.support.notification_fixtures import bind_notice_owner
@@ -222,24 +220,19 @@ async def test_child_finish_and_cancel_withdraw_pending_questions(
                 question=f"Question before {reason}?",
                 options=None,
             )
+            assert channel.has_pending_question(handle)
+            assert (handle, reason) in parent.delivery_fold.question_cards
             assert await channel.close_questions(handle, reason=reason) == 1
+            assert not channel.has_pending_question(handle)
+            assert (handle, reason) not in parent.delivery_fold.question_cards
 
         pending = parent.agent_notifications()
         assert [entry.data["kind"] for entry in pending] == [
             "child_question_withdrawn",
             "child_question_withdrawn",
         ]
-        rendered = []
         for entry in pending:
-            output = StringIO()
-            Console(file=output, width=80, color_system=None).print(
-                render_event(
-                    StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=entry.data)
-                )
-            )
-            rendered.append(output.getvalue())
-        assert all("worker :1" in output for output in rendered)
-        assert all("child :1" not in output for output in rendered)
+            assert render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=entry.data)) is None
         assert [entry.data["text"] for entry in pending] == [
             "question withdrawn: child finished",
             "question withdrawn: child canceled",

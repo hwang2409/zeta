@@ -162,12 +162,15 @@ def _refresh_account_token(
     release: multiprocessing.synchronize.Event,
     result: multiprocessing.queues.Queue,
 ) -> None:
-    account_store.OAUTH_REFRESH_TIMEOUT_SECONDS = 5.0
+    # The holder must survive process scheduling while the waiter crosses its virtual bound.
+    holder_guard = 60.0
+    account_store.OAUTH_REFRESH_TIMEOUT_SECONDS = holder_guard
     credential = named_account_credentials(home, account.provider, account.name)
 
     async def refresh(*_args: object) -> OAuthTokens:
         started.set()
-        await asyncio.wait_for(asyncio.to_thread(release.wait), timeout=10)
+        if not await asyncio.to_thread(release.wait, timeout=holder_guard):
+            raise TimeoutError("refresh holder was not released")
         return OAuthTokens("refreshed-access", "rotated-refresh", 9_999_999_999.0)
 
     credential.refresh = refresh  # type: ignore[method-assign]
@@ -213,10 +216,10 @@ def _wait_for_refreshed_account_token(
     credential.refresh = unexpected_refresh  # type: ignore[method-assign]
 
     async def access() -> str:
+        lock_timeout = account_store.credential_wait_timeout_seconds()
+        assert lock_timeout == 10.0
         async with httpx.AsyncClient() as client:
-            return await credential.access_token(
-                client, lock_timeout=account_store.credential_wait_timeout_seconds()
-            )
+            return await credential.access_token(client, lock_timeout=lock_timeout)
 
     try:
         result.put(("ok", asyncio.run(access())))
@@ -268,14 +271,15 @@ def test_waiter_outlives_refresh_bound_and_reuses_refreshed_tokens(
     try:
         assert refresh_started.wait(timeout=20), "holder did not enter token refresh"
         waiter.start()
-        assert old_bound_crossed.wait(timeout=5), "waiter did not cross the old bound"
+        crossed = old_bound_crossed.wait(timeout=5)
         release.set()
-        waiter.join(timeout=10)
         holder.join(timeout=10)
-        assert waiter.exitcode == 0
         assert holder.exitcode == 0
+        assert holder_result.get(timeout=1) == ("ok", "refreshed-access"), "holder refresh failed"
+        assert crossed, "waiter did not cross the old bound"
+        waiter.join(timeout=10)
+        assert waiter.exitcode == 0
         assert waiter_result.get(timeout=1) == ("ok", "refreshed-access")
-        assert holder_result.get(timeout=1) == ("ok", "refreshed-access")
     finally:
         release.set()
         for process in (waiter, holder):

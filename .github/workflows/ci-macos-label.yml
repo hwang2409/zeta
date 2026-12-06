@@ -23,6 +23,8 @@ jobs:
         with:
           fetch-depth: 0
       - uses: ./.github/workflows/pytest
+        with:
+          python-version: "3.12"
       - name: Start fresh zeta on old home
         id: fresh-old-home
         if: ${{ !cancelled() }}

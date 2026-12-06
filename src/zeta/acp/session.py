@@ -37,6 +37,7 @@ from ..agent.background_lifecycle import _complete_despite_cancellation
 from ..agent.explicit_finish import _wait_for_idle_wake
 from ..core.abort import AbortSignal
 from ..core.approval import ApprovalDecision
+from ..core.process.shell import ToolProcess, create_tool_subprocess_exec
 from ..core.process_env import external_subprocess_env
 from ..runtime.cleanup import DeferredCancellation
 from ..runtime.offload import await_joined_offload
@@ -45,7 +46,6 @@ from ..tools._shared.tool_process_record import (
     ExternalProcessRecord,
     clear_external_record,
 )
-from ..tools._shared.tool_spawn import ToolProcess, create_tool_subprocess_exec
 from . import client
 from .client import ACPError, BoundedACPTransport
 from .config import ACPAgentConfig

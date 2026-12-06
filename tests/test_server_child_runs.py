@@ -1098,12 +1098,15 @@ async def test_child_lifecycle_notice_identity(tmp_path, monkeypatch, scenario, 
                 frame = await await_or_fail(client.event(wire), what=f"live {kind}")
                 assert frame["data"]["notification_id"] == notice.id
                 assert frame["data"].get("harness") == data.get("harness")
-            output = StringIO()
-            Console(file=output, width=120, color_system=None).print(render_event(StreamEvent(
-                StreamEventType.AGENT_NOTIFICATION, data=data,
-            )))
-            assert "unavailable" not in output.getvalue() or kind == "child_suspended"
-            assert ("(agy)" in output.getvalue()) == (harness == "agy")
+            card = render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=data))
+            if data.get("display_only") or kind in {"child_suspended", "child_recovered", "child_question_withdrawn"}:
+                assert card is None
+            else:
+                assert card is not None
+                output = StringIO()
+                Console(file=output, width=120, color_system=None).print(card)
+                assert "unavailable" not in output.getvalue()
+                assert ("(agy)" in output.getvalue()) == (harness == "agy")
             return notice
 
         kind = f"child_{scenario}"

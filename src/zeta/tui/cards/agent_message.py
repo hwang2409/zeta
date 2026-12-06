@@ -462,21 +462,6 @@ def render_agent_notification_message(
     identities = identity_index or AgentIdentityIndex()
     if kind == "child_question":
         return _render_child_question(event, identities)
-    if kind == "child_question_withdrawn":
-        return _render_child_question_withdrawn(event, identities)
-    if kind == "child_suspended":
-        presentation = child_suspension_presentation({
-            "status": "suspended",
-            "suspension_reason": "provider_unavailable",
-            "retry_state": "retrying",
-            "next_retry_at": event.data.get("next_retry_at"),
-        })
-        return render_child_suspension_message(event, identities, presentation)
-    if kind == "child_recovered":
-        identity = _notification_identity(event, identities)
-        if identity is None:
-            return _unavailable_notification()
-        return render_agent_message(_notice_header(event, "recovered", identity, "running"), state="running")
     if kind == "child_idle":
         return _render_child_idle(event, identities)
     if kind == "child_hold":
@@ -486,42 +471,11 @@ def render_agent_notification_message(
     return None
 
 
-ChildSuspensionPresentation = tuple[str, str, str | None]
-
-
-def child_suspension_presentation(row: Mapping[str, object]) -> ChildSuspensionPresentation:
-    """Map the current child-run row to the original suspension card's copy."""
-    status = row.get("status")
-    if status == "suspended":
-        if row.get("suspension_reason") != "provider_unavailable":
-            return "suspended", "suspended", "suspended for restart"
-        if row.get("retry_state") == "stopped":
-            return "suspended", "suspended", "suspended: provider unavailable, retry stopped"
-        if row.get("retry_state") == "retrying":
-            return "suspended", "suspended", _provider_retry_text(row)
-        return "suspended", "suspended", "suspended: provider unavailable"
-    if status in ("completed", "failed", "canceled"):
-        return "finished", str(status), None
-    return "recovered", str(status), "provider recovered"
-
-
-def render_child_suspension_message(
-    event: StreamEvent,
-    identities: AgentIdentityIndex,
-    presentation: ChildSuspensionPresentation,
-) -> Panel | Text:
-    identity = _notification_identity(event, identities)
-    if identity is None:
-        return _unavailable_notification()
-    verb, state, text = presentation
-    return render_agent_message(
-        _notice_header(event, verb, identity, state), result=text, state=state
-    )
-
-
 def _provider_retry_text(data: Mapping[str, object]) -> str:
     next_at = data.get("next_retry_at")
     text = "suspended: provider unavailable"
+    if data.get("retry_state") == "stopped":
+        return f"{text}, retry stopped"
     if isinstance(next_at, str):
         text += f", retrying (next retry: {next_at})"
     return text
@@ -585,21 +539,6 @@ def _render_child_question(
         options=options,
         result=f'Start the agent_send message with "{reply_prefix(question_id)}".',
         state="pending",
-    )
-
-
-def _render_child_question_withdrawn(
-    event: StreamEvent,
-    identities: AgentIdentityIndex,
-) -> Panel | Text:
-    identity = _notification_identity(event, identities)
-    question_id = event.data.get("question_id")
-    if identity is None or not isinstance(question_id, str):
-        return _unavailable_notification()
-    return render_agent_message(
-        _notice_header(event, "withdraw", identity, "withdrawn"),
-        result=f"question {question_id}",
-        state="withdrawn",
     )
 
 

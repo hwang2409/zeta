@@ -10,8 +10,9 @@ import pytest
 
 from tests.support.owned import await_or_fail
 from zeta.agent.resume_child import repair_interrupted_child
-from zeta.tools._shared import tool_process_record, tool_spawn
-from zeta.tools._shared.tool_spawn import create_tool_subprocess_shell
+from zeta.core.process import shell as tool_spawn
+from zeta.core.process.shell import create_tool_subprocess_shell
+from zeta.tools._shared import tool_process_record
 
 
 def test_recovery_never_signals_group_reaped_after_holder_scan(tmp_path, monkeypatch):
