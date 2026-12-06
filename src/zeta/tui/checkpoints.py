@@ -545,6 +545,14 @@ class CheckpointTranscriptMixin:
         self._startup_runtime_events.append(("hook" if hook else "notice", notice))
         return True
 
+    def _print_unit_after_startup(self, renderable: Any) -> None:
+        # Before the full screen is active a unit goes to patched stdout, whose late
+        # flush leaves and re-enters the alternate screen (ZETA-130).
+        if self._startup_replay_active:
+            self._startup_runtime_events.append(("unit", renderable))
+        else:
+            self._print_unit(renderable)
+
     def _finish_startup_replay(self, *, completed: bool) -> None:
         events = self._startup_runtime_events
         rejections = self._startup_rejections
@@ -561,6 +569,8 @@ class CheckpointTranscriptMixin:
                 self._handle_background_event_now(payload)
             elif kind == "hook":
                 self._print_hook_notice(payload)
+            elif kind == "unit":
+                self._print_unit(payload)
             else:
                 self._handle_background_notice(payload)
         if wake_pending:
