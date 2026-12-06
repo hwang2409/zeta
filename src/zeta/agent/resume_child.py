@@ -90,6 +90,8 @@ async def _resume_child(
     run_id = marker["child_instance_id"]
     if tree.owns_running(run_id) or not await await_joined_offload(_recoverable_marker, marker, store, parent.store):
         return
+    # Set before any suspension or recovery row posts progress from this store.
+    store.accepts_follow_ups = marker.get("accepts_follow_ups") is True
     saved = marker["resume"]
     if "harness" in saved:
         await _resume_external_child(parent, marker, store, retained)
@@ -167,7 +169,6 @@ async def _resume_child(
         except (OSError, ValueError, RuntimeError):
             await owner.block_recovery("saved child runtime could not be reconstructed")
             return
-        store.accepts_follow_ups = marker.get("accepts_follow_ups") is True
         child.agent_background = True
         tree.project_context_loops[store.session_id] = child
         tree.track_store(store)
@@ -323,7 +324,6 @@ async def _resume_external_child(
             tree.conversation_channel.register_delivery_flow(run_id, flow)
             await fail("external_session_nonrecoverable")
             return
-        store.accepts_follow_ups = marker.get("accepts_follow_ups") is True
         child.agent_background = True
         tree.project_context_loops[store.session_id] = child
         tree.track_store(store)

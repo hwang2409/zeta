@@ -733,6 +733,10 @@ async def test_accepts_send_is_false_for_restart_suspended_run_with_blocked_reco
         assert blocked.value["state"] == "suspended"
         assert blocked.value["recovery_blocked"] == "saved model or account is unavailable"
         await _send_agrees_with_row(client, session_id, run_id, False, "restart-blocked")
+        [row] = (await client.request("blocked-list", "child_run_list", {"session_id": session_id}))["result"]["runs"]
+        projected = second.connections.child_runs.current(run_id)
+        assert projected is not None and row["accepts_follow_ups"] is True, (row, projected)
+        assert projected[0]["accepts_follow_ups"] is True, f"the blocked recovery row must match child_run_list: {projected}"
     finally:
         await client.close()
         await second.close()
