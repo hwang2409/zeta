@@ -797,7 +797,9 @@ class ApprovalLifecycle:
         self, core_key: ApprovalKey, policy: ApprovalPolicy
     ) -> ApprovalRecord | None:
         record = self._state.records.get(core_key)
-        if record is not None or not isinstance(core_key, str):
+        if record is not None or not isinstance(core_key, str) or self._state.health is not None:
+            # an unhealthy session's pending durable rows are not live approvals: a
+            # write-failed end already ended its row live-only, so it is not rebuilt
             return record
         record = self._new_record(_ApprovalTarget(core_key, policy.store, core_key))
         with self._owned_start(record):
