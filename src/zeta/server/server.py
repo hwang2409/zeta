@@ -1478,11 +1478,10 @@ class _Client:
             default_approval_mode=snapshot.effective_default,
             persistent_approval_grants_allowed=not self.server._enforce_approvals,
         )
-        startup_notices = self.server._account_warnings
-        if startup_notices:
+        if self.server._account_warnings:
             notices = result.setdefault("notices", [])
             assert isinstance(notices, list)
-            notices.extend(startup_notices)
+            notices.extend(self.server._account_warnings)
         return result
 
     async def _write(self, payload: _Frame) -> bool:
