@@ -447,6 +447,8 @@ class AgentLoop(
     ) -> None:
         """Set the sink for progress from children that outlive their turn."""
         self._background_event_sink = sink
+        if self.agent_depth == 0:
+            self._background_owner.storage_failure_sink = sink
 
     @property
     def background_children_running(self) -> bool:
@@ -526,6 +528,8 @@ class AgentLoop(
                 if pending:
                     for task in pending:
                         task.cancel()
+                    if (error := self._background_owner.first_storage_failure) is not None:
+                        raise error
                     raise RuntimeError("shutdown delivery admission timed out")
                 for task in done:
                     task.result()

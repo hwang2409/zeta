@@ -16,6 +16,7 @@ from uuid import uuid4
 from ..core.abort import AbortSignal as ToolAbortSignal
 from ..core.agent_state import _lifecycle_elapsed
 from ..core.checkpoints.mutation import AppendConversationRows, ConversationRow
+from ..core.session_files import SessionFileIntegrityError
 from ..core.store import MAX_AGENT_NOTIFICATION_TEXT, ConversationStore
 from ..core.store._async_writes import (
     _AllocateAgentIndexCommand,
@@ -1409,8 +1410,11 @@ async def _run_installed_child(
                     finish_gate_state=finish_gate_state,
                 )
             )
-            if await _complete_despite_cancellation(lifecycle):
-                raise asyncio.CancelledError
+            try:
+                if await _complete_despite_cancellation(lifecycle):
+                    raise asyncio.CancelledError
+            except SessionFileIntegrityError as error:
+                loop._background_owner.report_storage_failure(error)
 
         watcher = loop._create_task(finish_background())
         loop._background_child_watchers[tool_call.id] = watcher
