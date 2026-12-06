@@ -65,6 +65,7 @@ async def exec_seen_while_held(cwd: Path) -> bool:
     while loop.time() < deadline:
         if (cwd / "exec.marker").exists():
             return True
+        # test-contract: latency an exec that must not happen has no event; a held window is the only observation
         await asyncio.sleep(0.02)
     return False
 
