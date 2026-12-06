@@ -510,6 +510,9 @@ class ResidentRows:
     def branch_refs(self) -> tuple[RowRef, ...]:
         return tuple(self._branch_refs)
 
+    def branch_length(self) -> int:
+        return len(self._branch_refs)
+
     def resident_refs(self) -> tuple[RowRef, ...]:
         return tuple(self.rows)
 

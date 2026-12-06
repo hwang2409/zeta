@@ -35,6 +35,7 @@ from prompt_toolkit.input import vt100 as vt100_input
 from prompt_toolkit.key_binding.vi_state import InputMode
 from prompt_toolkit.output.vt100 import Vt100_Output
 from rich.console import Console
+from rich.text import Text
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
@@ -2001,9 +2002,10 @@ async def _walk(
             if not entry_id.startswith("live:")
         ]
         seen.update(rows)
-        assert rows, f"{what}: no stored row is resident, so no paging edge is left"
+        # Printed notices alone may fill the window at the tail; they page older.
+        assert rows or pager.can_load_older, f"{what}: no stored row and no older edge is left"
         assert len(pager.descriptors) <= pager.max_pages, f"{what}: over the page cap"
-        assert rows == list(range(rows[0], rows[0] + len(rows))), (
+        assert rows == list(range(rows[0], rows[0] + len(rows))) if rows else True, (
             f"{what}: resident rows are not one gapless run: {rows}"
         )
         if not (pager.can_load_older if direction == "older" else pager.can_load_newer):
@@ -2018,7 +2020,7 @@ def _print_stored(pager: PagedTranscriptHistory, source: _RowPages, count: int) 
     # The store writes each row before the TUI prints it.
     for _row in range(count):
         source.total += 1
-        pager.append_live(f"e{source.total - 1}", source.total - 1)
+        pager.append_live(f"e{source.total - 1}", source.total - 1, position=source.total - 1)
 
 
 async def _assert_both_edges(
@@ -2026,7 +2028,7 @@ async def _assert_both_edges(
 ) -> None:
     seen: set[int] = set()
     newest = await _walk(pager, "newer", what, seen)
-    assert newest[-1] == source.total - 1, f"{what}: paging newer stopped at {newest}"
+    assert newest[-1:] in ([], [source.total - 1]), f"{what}: paging newer stopped at {newest}"
     if notices:
         assert f"live:{notices - 1}" in _resident(pager), f"{what}: the newest notice was lost"
     oldest = await _walk(pager, "older", what, seen)
@@ -2037,8 +2039,8 @@ async def _assert_both_edges(
 
 
 @pytest.mark.asyncio
-# 1-3 presses keep the tail page resident; 6 evict it.
-@pytest.mark.parametrize("presses", [1, 2, 3, 6])
+# 0 follows the live tail; 1-3 presses keep the tail page resident; 6 evict it.
+@pytest.mark.parametrize("presses", [0, 1, 2, 3, 6])
 @pytest.mark.parametrize("rows_before", [0, 200])
 # One live segment, then more live segments than the page cap.
 @pytest.mark.parametrize("rows", [30, 4 * PagedTranscriptHistory.max_segment_rows + 100])
@@ -2055,7 +2057,7 @@ async def test_live_rows_while_reading_old_history_keep_both_edges(
         await pager.load("older")
     _print_stored(pager, source, rows)
     for notice in range(notices):
-        pager.append_live(f"live:{notice}", notice)
+        pager.append_live(f"live:{notice}", notice, position=source.total)
     what = f"presses={presses} rows_before={rows_before} rows={rows} notices={notices}"
     await _assert_both_edges(pager, source, notices, what)
 
@@ -2072,6 +2074,65 @@ async def test_a_live_burst_after_returning_to_the_tail_keeps_both_edges() -> No
     assert not pager.can_load_newer, "the walk did not reach the tail"
     _print_stored(pager, source, 4 * pager.max_segment_rows + 100)
     await _assert_both_edges(pager, source, 0, "burst after the tail")
+
+
+@pytest.mark.asyncio
+# The wheel key is what terminals without mouse reports send for wheel-down.
+@pytest.mark.parametrize("key", [PAGE_DOWN, "\x1b[63~"], ids=["pagedown", "wheel"])
+async def test_paging_down_at_the_live_tail_of_a_long_turn_keeps_the_newest_rows(
+    root_home: RootHome, key: str
+) -> None:
+    async with running_tui(root_home) as driver:
+        app = driver.app
+
+        def print_rows(rows: range) -> None:
+            for row in rows:
+                app.loop.store.append_message(
+                    Message(MessageRole.ASSISTANT, [TextContent(f"livemark {row}")])
+                )
+                app._print(Text(f"livemark {row}"))
+
+        # More rows than the four-segment window holds: live segments evict each other.
+        print_rows(range(600))
+        await driver.until(lambda: "livemark 599" in driver.screen(), what="the live tail")
+        await driver.settle("idle at the live tail")
+        await driver.send(key)
+        await driver.settle("idle after paging down")
+        assert "livemark 599" in driver.screen(), (
+            f"paging down at the live tail left the newest row:\n{driver.screen()}"
+        )
+        print_rows(range(600, 603))
+        await driver.until(lambda: "livemark 602" in driver.screen(), what="new rows")
+        marks = [int(m) for m in re.findall(r"livemark (\d+)", driver.screen())]
+        assert marks == list(range(marks[0], 603)), (
+            f"new rows after paging down left a gap: {marks}"
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_fork_drops_live_rows_that_page_from_the_old_branch(root_home: RootHome) -> None:
+    async with running_tui(root_home) as driver:
+        app = driver.app
+        store = app.loop.store
+        for row in range(300):
+            store.append_message(Message(MessageRole.ASSISTANT, [TextContent(f"livemark {row}")]))
+            app._print(Text(f"livemark {row}"))
+        await driver.settle("idle at the live tail")
+        forked = app.slash_fork("1")
+        if not isinstance(forked, str):
+            forked = await await_or_fail(forked, what="the fork")
+        assert forked.startswith("forked"), forked
+        await driver.settle("idle after the fork")
+        pager = app._agent_navigation.transcript_control.history_pager
+        # Live positions count rows of the old branch; one left would page older from there.
+        stale = [
+            d.key
+            for d in pager.descriptors
+            if d.key.startswith("live:")
+            and d.page.older is not None
+            and int(d.page.older.value) > store.active_branch_length()
+        ]
+        assert not stale, f"live segments still page from the old branch: {stale}"
 
 
 @pytest.mark.asyncio

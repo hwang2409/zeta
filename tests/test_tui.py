@@ -18116,9 +18116,11 @@ async def test_root_tui_paging_render_path_table(
             assert app._transcript.durable_scroll_anchor == moved_anchor
         elif journey == "mixed-live-durable":
             app._agent_navigation.transcript_control.history_pager.reset(endpoint_id=durable.id)
-            app._agent_navigation.transcript_control.history_pager.append_live(durable.id, Text("live-A"))
-            app._agent_navigation.transcript_control.history_pager.append_live("live-B", Text("live-B"))
-            app._agent_navigation.transcript_control.history_pager.append_live("live-C", Text("live-C"))
+            pager = app._agent_navigation.transcript_control.history_pager
+            tail = app.loop.store.active_branch_length()
+            pager.append_live(durable.id, Text("live-A"), position=tail - 1)
+            pager.append_live("live-B", Text("live-B"), position=tail)
+            pager.append_live("live-C", Text("live-C"), position=tail)
             page = await app._history_source.reveal(durable.id)
             app._agent_navigation.transcript_control.history_pager.adopt(page, direction="newer")
             app._render_resident_history()

@@ -1237,6 +1237,10 @@ class ConversationStore(
     def branch_refs(self):
         return self._resident_rows.branch_refs()
 
+    def active_branch_length(self) -> int:
+        """Return the active branch length without materializing the branch."""
+        return self._resident_rows.branch_length()
+
     def context_refs(self):
         return self._resident_rows.context_refs()
 

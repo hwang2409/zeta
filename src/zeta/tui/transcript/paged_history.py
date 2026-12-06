@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncIterator, Coroutine
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import Any, Literal, Protocol
@@ -255,9 +255,13 @@ class PagedTranscriptHistory:
         )
 
     def append_live(
-        self, entry_id: str, value: Any, *, unit_ordinal: int = 0
+        self, entry_id: str, value: Any, *, position: int, unit_ordinal: int = 0
     ) -> None:
-        """Rotate provisional tail rows through the same bounded segment deque."""
+        """Rotate provisional tail rows through the same bounded segment deque.
+
+        ``position`` is the branch position of the row: every stored row before
+        it is older, so a live segment that starts here pages older from it.
+        """
 
         size = len(str(value).encode("utf-8", errors="replace"))
         unit = TUIHistoryUnit(entry_id, value, unit_ordinal=unit_ordinal)
@@ -314,25 +318,21 @@ class PagedTranscriptHistory:
                     f"live:{self._live_sequence}",
                     TUIHistoryPage(
                         (TUIPaintSegment((unit,), decoded_bytes=size),),
-                        older=tail.page.newer if tail is not None else self._older,
+                        older=HistoryCursor(str(position)) if position else None,
                         newer=None,
                         endpoint_id=self.endpoint_id,
                     ),
                 )
             )
         while len(self._segments) > self.max_pages:
-            oldest, next_oldest = self._segments[0], self._segments[1]
-            if oldest.key.startswith("live:") or not next_oldest.key.startswith("live:"):
-                self._segments.popleft()
-                continue
-            # Keep the last stored page: it holds both paging edges. Stored rows
-            # leave the live segments instead, and the newer edge rereads them.
-            self._segments, dropped = self._without_live_units(
-                lambda unit: not unit.entry_id.startswith("live:")
-            )
-            self._unread_tail += dropped
-            if not dropped:
+            if self.can_load_newer and not self._segments[0].key.startswith("live:") and (
+                self._segments[1].key.startswith("live:")
+            ):
+                # The window ends before the tail: keep its last stored page, which
+                # holds the newer edge, and drop the oldest printed notices.
                 del self._segments[1]
+            else:
+                self._segments.popleft()
         self._refresh_edges()
 
     async def load(self, direction: Literal["older", "newer"] = "older") -> TUIHistoryPage:
@@ -385,43 +385,6 @@ class PagedTranscriptHistory:
             return page
         return await task
 
-    def _without_live_units(
-        self, drop: Callable[[TUIHistoryUnit], bool]
-    ) -> tuple[deque[PageDescriptor], int]:
-        """The resident segments without the live units ``drop`` picks, and their count."""
-
-        dropped = 0
-        reconciled: deque[PageDescriptor] = deque()
-        for descriptor in self._segments:
-            if not descriptor.key.startswith("live:"):
-                reconciled.append(descriptor)
-                continue
-            retained = tuple(
-                unit
-                for unit in descriptor.page.units
-                if not drop(unit)
-            )
-            dropped += len(descriptor.page.units) - len(retained)
-            if not retained:
-                continue
-            decoded_bytes = sum(
-                len(str(unit.value).encode("utf-8", errors="replace"))
-                for unit in retained
-            )
-            reconciled.append(
-                PageDescriptor(
-                    descriptor.key,
-                    TUIHistoryPage(
-                        (TUIPaintSegment(retained, decoded_bytes=decoded_bytes),),
-                        older=descriptor.page.older,
-                        newer=descriptor.page.newer,
-                        endpoint_id=descriptor.page.endpoint_id,
-                        repair_generation=descriptor.page.repair_generation,
-                    ),
-                )
-            )
-        return reconciled, dropped
-
     def adopt(
         self,
         page: TUIHistoryPage,
@@ -442,9 +405,34 @@ class PagedTranscriptHistory:
         durable_units = {
             (unit.entry_id, unit.unit_ordinal) for unit in page.units
         }
-        reconciled, _ = self._without_live_units(
-            lambda unit: (unit.entry_id, unit.unit_ordinal) in durable_units
-        )
+        reconciled: deque[PageDescriptor] = deque()
+        for descriptor in self._segments:
+            if not descriptor.key.startswith("live:"):
+                reconciled.append(descriptor)
+                continue
+            retained = tuple(
+                unit
+                for unit in descriptor.page.units
+                if (unit.entry_id, unit.unit_ordinal) not in durable_units
+            )
+            if not retained:
+                continue
+            decoded_bytes = sum(
+                len(str(unit.value).encode("utf-8", errors="replace"))
+                for unit in retained
+            )
+            reconciled.append(
+                PageDescriptor(
+                    descriptor.key,
+                    TUIHistoryPage(
+                        (TUIPaintSegment(retained, decoded_bytes=decoded_bytes),),
+                        older=descriptor.page.older,
+                        newer=descriptor.page.newer,
+                        endpoint_id=descriptor.page.endpoint_id,
+                        repair_generation=descriptor.page.repair_generation,
+                    ),
+                )
+            )
         descriptors = [self._descriptor(page, index) for index in range(len(page.segments))]
         evicted_live = 0
         if direction == "older":

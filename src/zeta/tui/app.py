@@ -1250,18 +1250,21 @@ class TUIApp(
             self._transcript.append(renderable)
             if not self._rendering_history:
                 entry_id = self.loop.store.active_branch_head_id()
+                # The head is the newest branch row; a notice follows it.
+                position = self.loop.store.active_branch_length()
                 if entry_id is None or entry_id == self._agent_navigation.transcript_control.history_pager.endpoint_id:
                     self._live_sequence += 1
                     entry_id = f"live:{self._live_sequence}"
                     unit_ordinal = 0
                 else:
+                    position -= 1
                     if entry_id != self._live_entry_id:
                         self._live_entry_id = entry_id
                         self._live_unit_ordinal = 0
                     unit_ordinal = self._live_unit_ordinal
                     self._live_unit_ordinal += 1
                 self._agent_navigation.transcript_control.history_pager.append_live(
-                    entry_id, renderable, unit_ordinal=unit_ordinal
+                    entry_id, renderable, position=position, unit_ordinal=unit_ordinal
                 )
 
     def _print(self, renderable: RenderableType | None) -> None:
