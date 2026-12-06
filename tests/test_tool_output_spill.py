@@ -510,7 +510,9 @@ async def test_fetch_large_body_bounded_memory(
 async def test_fetch_large_html_bounded_memory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    body_size = 12 * 1024 * 1024
+    # Peak stays near 2-2.7 MB at any body size (the spill copy's 1 MiB chunk);
+    # 8 MiB keeps it well under the size/2 bound, and buffering the body breaks it.
+    body_size = 8 * 1024 * 1024
     body = (b"<p>readable words</p>" * ((body_size // 21) + 1))[:body_size]
     response = httpx.Response(
         200,
@@ -535,6 +537,7 @@ async def test_fetch_large_html_bounded_memory(
             tracemalloc.stop()
 
         assert result["isError"] is False
+        assert Path(result["content"][0]["spill_path"]).stat().st_size > body_size // 2
         assert peak < body_size // 2
         await registry.close()
 
