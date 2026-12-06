@@ -15,7 +15,7 @@ from rich.text import Text
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail, close_owned_app
 from tests.support.replay_transport import connect_replay, negotiate, replay_server
-from zeta.acp.session import ACPSession
+from zeta.acp.session import NEON_CHOICES, ACPSession
 from zeta.agent import runner
 from zeta.agent.child_run_owner import ChildRunTransitionOwner
 from zeta.protocol.types import (
@@ -909,8 +909,8 @@ async def test_external_repeated_resume(tmp_path, monkeypatch):
                 records = sum(1 for _ in folder.rglob('external-process.lock'))
                 pager = nav.transcript_control.history_pager
                 units = len(app._viewed_transcript().units)
-                assert [x['method'] for x in frames] == ['initialize', 'session/load', 'session/set_config_option']
-                assert frames[-1]['params']['value'] == args['model']
+                assert [x['method'] for x in frames] == ['initialize', 'session/load', *['session/set_config_option'] * 2]
+                assert [x['params']['value'] for x in frames[2:]] == list(NEON_CHOICES[args['model']])
                 if attempt == 2:
                     await client.request(4, 'session_history_and_subscribe', scope)
                     result = await client.request(5, 'child_run_cancel', {**scope, 'run_id': run_id})

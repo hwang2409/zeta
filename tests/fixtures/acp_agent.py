@@ -73,31 +73,60 @@ def overflow_after_release():
 
 
 
-NEON = ["gemini-4-neon-" + size for size in ("low", "medium", "high", "xhigh")]
+# Mirrors zeta's UNCONFIRMED Neon option table; kept as literals so a table change fails here.
+MODEL_ID, THINKING_ID = "model", "thought_level"
+NEON, OTHER = "gemini-4-neon", "gemini-3-flash"
+LEVELS = {NEON: ["low", "medium", "high", "xhigh"], OTHER: ["low", "high"]}
+if SCENARIO == "level-missing":
+    LEVELS[NEON] = ["low", "medium"]
+HOSTILE = [OTHER, "\x1b[31mred", "line\nbreak", "x" * 200, *(f"m{n}" for n in range(36))]
 
 
-def config_options(current, *, grouped=False):
-    options = [{"value": slug, "name": slug} for slug in NEON]
+def config_options(model, level, *, grouped=False):
+    models = HOSTILE if SCENARIO == "hostile-values" else [
+        OTHER, "gemini-4-pro" if SCENARIO == "neon-missing" else NEON,
+    ]
+    values = [{"value": value, "name": value} for value in models]
+    if SCENARIO == "model-skipped":
+        values.append({"value": "malformed"})
     if grouped:
-        options = [{"group": "neon", "name": "Neon", "options": options}]
-    return [{"id": "model", "name": "Model", "type": "select", "currentValue": current, "options": options}]
+        values = [{"group": "gemini", "name": "Gemini", "options": values}]
+    options = [{"id": MODEL_ID, "name": "Model", "category": "model", "type": "select",
+                "currentValue": model, "options": values}]
+    if SCENARIO != "thinking-missing":
+        options.append({"id": THINKING_ID, "name": "Thinking level", "category": "thought_level",
+                        "type": "select", "currentValue": level,
+                        "options": [{"value": value, "name": value} for value in LEVELS[model]]})
+    return options
 
 
-def select_model(request_id, result, enabled, *, grouped=False):
+def set_option(option_id, values, stall):
+    frame = request("session/set_config_option")
+    params = frame["params"]
+    assert params["configId"] == option_id and params["sessionId"] == SID
+    assert params["value"] in values
+    if SCENARIO == stall:
+        signal.pause()
+    return frame["id"], params["value"]
+
+
+def select_choice(request_id, result, enabled, *, grouped=False):
+    """Answer like the documented agy shape: a model select, then a model-dependent thinking select."""
     if enabled:
-        result["configOptions"] = config_options(NEON[0], grouped=grouped)
-        if SCENARIO == "model-skipped":
-            result["configOptions"][0]["options"].append({"value": "malformed"})
+        result["configOptions"] = config_options(OTHER, LEVELS[OTHER][-1], grouped=grouped)
     send(id=request_id, result=result)
-    if enabled and SCENARIO != "model-skipped":
-        frame = request("session/set_config_option")
-        params = frame["params"]
-        assert params["configId"] == "model" and params["sessionId"] == SID
-        assert params["value"] in NEON
-        if SCENARIO == "model-stall":
-            signal.pause()
-        value = NEON[0] if SCENARIO == "model-mismatch" else params["value"]
-        send(id=frame["id"], result={"configOptions": config_options(value, grouped=grouped)})
+    if not enabled or SCENARIO in {"model-skipped", "neon-missing", "hostile-values"}:
+        return
+    request_id, model = set_option(MODEL_ID, [NEON], "model-stall")
+    model = OTHER if SCENARIO == "model-mismatch" else model
+    send(id=request_id, result={"configOptions": config_options(model, LEVELS[model][0], grouped=grouped)})
+    if SCENARIO in {"model-mismatch", "thinking-missing", "level-missing"}:
+        return
+    request_id, level = set_option(THINKING_ID, LEVELS[NEON], "thinking-stall")
+    if SCENARIO == "thinking-mismatch":
+        level = "medium" if level == "low" else "low"
+    model = OTHER if SCENARIO == "model-drift" else NEON
+    send(id=request_id, result={"configOptions": config_options(model, level, grouped=grouped)})
 
 def run():
     signal.alarm(25)
@@ -147,7 +176,7 @@ def run():
                 signal.pause()
             if SCENARIO == "recover-invalid":
                 update(content={"type": "text", "badField": SECRET})
-        select_model(new["id"], {}, selecting, grouped=True)
+        select_choice(new["id"], {}, selecting, grouped=True)
         record(restored=True)
         while (frame := receive()) is not None:
             if frame["method"] == "session/prompt":
@@ -161,7 +190,7 @@ def run():
         send(method="session/update", params={"sessionId": SID, "update": {
             "sessionUpdate": "available_commands_update", "availableCommands": [],
         }})
-    select_model(new["id"], {"sessionId": SECRET if SCENARIO == "early_commands_mismatch" else SID}, selecting)
+    select_choice(new["id"], {"sessionId": SECRET if SCENARIO == "early_commands_mismatch" else SID}, selecting)
     prompt = request("session/prompt")
     assert prompt["params"]["sessionId"] == SID
     assert prompt["params"]["prompt"] == [{"type": "text", "text": prompt["params"]["prompt"][0]["text"]}]

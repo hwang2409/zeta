@@ -42,7 +42,7 @@ _ERROR_MESSAGES = {
 
 
 class ACPError(RuntimeError):
-    """A bounded failure. Neither field contains peer-supplied text."""
+    """A bounded failure. Peer text reaches a field only through `session._offered`."""
 
     def __init__(self, kind: str, reason: str = "") -> None:
         self.kind = kind
