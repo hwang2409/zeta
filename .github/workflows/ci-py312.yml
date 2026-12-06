@@ -35,7 +35,8 @@ jobs:
   ubuntu-py312:
     name: pytest (ubuntu-latest)
     needs: ubuntu-py312-shards
-    if: ${{ always() && !cancelled() }}
+    # always() so a canceled run reports a failure instead of a skip.
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
       - env:

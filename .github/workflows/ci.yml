@@ -64,10 +64,12 @@ jobs:
 
   # Required check. Skipped shards pass only when pr-coverage, which runs on
   # main pushes alone, proved coverage; on a pull request they always fail it.
+  # always() so a canceled run still reports a failure here: a skipped required
+  # check counts as passed in branch protection.
   ubuntu-py314:
     name: pytest (ubuntu-latest, py3.14)
     needs: [pr-coverage, ubuntu-py314-shards]
-    if: ${{ always() && !cancelled() }}
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
       - env:
