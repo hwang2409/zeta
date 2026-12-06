@@ -649,28 +649,34 @@ def poll_once(gate: Gate, sha: str, receipt: dict, names: list[str]) -> str | No
     return state
 
 
+def wait_main(gate: Gate, receipts: dict[str, dict], states: dict[str, str | None]) -> None:
+    """Poll until every verifying receipt is green or red, updating states as each one settles."""
+    pending = [sha for sha, state in states.items() if state == "verifying"]
+    names = list(dict.fromkeys([*required_checks(gate), MACOS_CHECK])) if pending else []
+    while pending:
+        for sha in list(pending):
+            states[sha] = poll_once(gate, sha, receipts[sha], names) or "verifying"
+            if states[sha] != "verifying":
+                pending.remove(sha)
+        if pending:
+            gate.sleep(gate.args.github_poll_seconds)
+
+
 def verify(gate: Gate, shas: list[str]) -> int:
-    """Poll main's checks on each merge commit (the caller holds their verifier locks) until green or red.
+    """Verify main on each merge commit (the caller holds their verifier locks) until green or red.
     Red wins: once any receipt is red, a stop before the rest finish still exits MAIN_RED."""
     receipts = {sha: gate.state.receipt(sha) or {} for sha in shas}
     states = {sha: receipt.get("state") for sha, receipt in receipts.items()}
     for sha, state in states.items():
         if state in TERMINAL:
             say(f"main {sha[:12]} (#{receipts[sha]['pr']}) already {state} {', '.join(receipts[sha].get('failing', []))}")
-    pending = [sha for sha, state in states.items() if state == "verifying"]
     try:
-        names = list(dict.fromkeys([*required_checks(gate), MACOS_CHECK])) if pending else []
-        while pending:
-            for sha in list(pending):
-                states[sha] = poll_once(gate, sha, receipts[sha], names) or "verifying"
-                if states[sha] != "verifying":
-                    pending.remove(sha)
-            if pending:
-                gate.sleep(gate.args.github_poll_seconds)
+        wait_main(gate, receipts, states)
     except GateExit as error:
         if "red" not in states.values():
             raise
-        say(f"{error}; main red, {len(pending)} receipt(s) not verified yet: re-run verify")
+        unsettled = list(states.values()).count("verifying")
+        say(f"{error}; main red, {unsettled} receipt(s) not verified yet: re-run verify")
     return MAIN_RED if "red" in states.values() else 0
 
 
@@ -870,8 +876,8 @@ def main(argv: list[str]) -> int:
     except GateExit as error:
         if gate is not None and gate.merged:
             error = GateExit(PENDING, f"{error}; merged, main not verified yet: run verify")
-        elif args.command == "verify" and (error.code in (REFUSED, REQUEUE) or error.code > 128):
-            error = GateExit(PENDING if error.code < 128 else error.code, f"{error}; main not verified yet: re-run verify")
+        elif args.command == "verify" and error.code != USAGE:  # refused, requeue, or a signal
+            error = GateExit(error.code if error.code > 128 else PENDING, f"{error}; main not verified yet: re-run verify")
         elif gate is not None and gate.merge_started:
             error = GateExit(error.code, f"{error}; merge may have landed: the next run or verify settles its receipt")
         elif error.code > 128:
