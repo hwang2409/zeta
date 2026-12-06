@@ -258,7 +258,7 @@ async def replay(home, session_id, budget):
                              'reply': digest(reply), 'usage': USAGE})
         return ReconciliationResponse(encode(reply).decode(), USAGE)
 
-    completions, retry_budgets, memory_calls, invoke_errors = [], [], [], []
+    completions, retry_budgets, memory_calls, invoke_errors, range_errors = [], [], [], [], []
     with ExitStack() as stack:
         lease = await asyncio.to_thread(open_writer, home)
         stack.callback(lease.close)
@@ -281,6 +281,19 @@ async def replay(home, session_id, budget):
                                           config=AutoMemoryConfig(token_threshold=1, minimum_interval=0,
                                                                   idle_seconds=86400))
         assembler.on_before_eviction = reconciler.before_eviction
+        reconcile_range = reconciler._reconcile_range
+
+        async def observed_range(item):
+            # Diagnostics only: production isolates range failures, so keep their payload-free frames.
+            try:
+                return await reconcile_range(item)
+            except Exception as exc:
+                range_errors.append([item.start, item.end, type(exc).__name__,
+                                     [(Path(f.filename).name, f.name, f.lineno)
+                                      for f in traceback.extract_tb(exc.__traceback__)][-6:]])
+                raise
+
+        reconciler._reconcile_range = observed_range
         try:
             require(reconciler.state.seq == 0, 'reconciliation state must start fresh')
             bootstrap = await compose(assembler)
@@ -325,7 +338,7 @@ async def replay(home, session_id, budget):
                                       f'end {end}, memory calls {len(ranges)}, distinct ranges '
                                       f'{len({tuple(r) for r in ranges})}, first {ranges[:12]}, '
                                       f'last {ranges[-12:]}, invoke errors {invoke_errors[:6]}, '
-                                      f'last failure {failure_shape(reconciler.state.last_failure)}') from None
+                                      f'last failure {failure_shape(reconciler.state.last_failure)}, range errors {range_errors[:4]}') from None
                 elapsed.append((time.perf_counter_ns() - start) / 1e6)
                 state = reconciler.state
                 require(state.seq == end and not state.last_failure and not reconciler.terminal_receipts(),
