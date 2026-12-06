@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from tests.support.fake_backend import FakeBackend
+from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
 from tests.support.server_client import open_serve_tcp
 from tests.test_server import _connect, _request
@@ -60,10 +61,13 @@ def _mtimes(root: Path) -> dict[str, int]:
 
 
 async def _await_setup_reapers(server) -> None:
-    """Wait (bounded) for the runtime-owned cleanup of canceled session setups."""
+    """Wait for the runtime-owned cleanup of canceled session setups.
+
+    The reaper finishes only after the real compose (fsync-bound) and store
+    close, so this is a hang guard, not a wall-clock budget."""
     reapers = list(server.controllers.attached().runtime._setup_reapers)
     assert reapers, "a canceled setup must be handed to a reaper"
-    await asyncio.wait_for(asyncio.gather(*reapers), 2)
+    await await_or_fail(asyncio.gather(*reapers), what="canceled setup reapers")
 
 
 def _hold_registry_lock(
@@ -427,7 +431,7 @@ async def test_serve_resume_cancel_reaper_closes_store_after_compose(
         assert len(server.controllers.attached().runtime._setup_reapers) == 1
         reaper = next(iter(server.controllers.attached().runtime._setup_reapers))
         compose_release.set()
-        await asyncio.wait_for(reaper, 2)
+        await await_or_fail(reaper, what="canceled setup reaper")
         assert opened and opened[0]._closed
         assert close_count == 1
         assert worker_saw_closed == [False]
@@ -481,7 +485,7 @@ async def test_serve_create_cancel_reaper_closes_store_after_compose(
         assert len(server.controllers.attached().runtime._setup_reapers) == 1
         reaper = next(iter(server.controllers.attached().runtime._setup_reapers))
         compose_release.set()
-        await asyncio.wait_for(reaper, 2)
+        await await_or_fail(reaper, what="canceled setup reaper")
         assert compositions and compositions[0].opened.store._closed
         assert close_count == 1
         assert worker_saw_closed == [False]
@@ -532,7 +536,7 @@ async def test_serve_repeated_cancel_still_hands_setup_to_reaper(
         assert len(server.controllers.attached().runtime._setup_reapers) == 1
         reaper = next(iter(server.controllers.attached().runtime._setup_reapers))
         compose_release.set()
-        await asyncio.wait_for(reaper, 2)
+        await await_or_fail(reaper, what="canceled setup reaper")
         assert len(compositions) == 1
         assert compositions[0].opened.store._closed
     finally:
@@ -592,7 +596,7 @@ async def test_serve_shutdown_reports_blocked_setup_reaper(
         )
         compose_release.set()
         reaper = next(iter(server.controllers.attached().runtime._setup_reapers))
-        await asyncio.wait_for(reaper, 2)
+        await await_or_fail(reaper, what="canceled setup reaper")
         assert stores and stores[0]._closed
         assert close_count == 1
         assert server.controllers.attached().runtime.state is None
