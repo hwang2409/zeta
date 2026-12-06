@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import os
 import stat
 import subprocess
@@ -9,6 +10,24 @@ from pathlib import Path
 from textwrap import dedent
 
 import pytest
+
+
+def _add_inherited_acl(directory: Path) -> None:
+    # Same ACL as `chmod +a 'everyone allow search,write,file_inherit,only_inherit'`, set in-process:
+    # an exec of /bin/chmod stalled past 10 s on a loaded macOS runner (ZETA-155).
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.acl_from_text.argtypes = (ctypes.c_char_p,)
+    libc.acl_from_text.restype = ctypes.c_void_p
+    libc.acl_set_file.argtypes = (ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p)
+    libc.acl_free.argtypes = (ctypes.c_void_p,)
+    acl = libc.acl_from_text(
+        b"!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:allow,file_inherit,only_inherit:write,execute\n"
+    )
+    assert acl, os.strerror(ctypes.get_errno())
+    try:
+        assert libc.acl_set_file(os.fsencode(directory), 0x100, acl) == 0, os.strerror(ctypes.get_errno())  # ACL_TYPE_EXTENDED
+    finally:
+        libc.acl_free(acl)
 
 
 @pytest.mark.parametrize(
@@ -106,11 +125,7 @@ def test_unix_socket_privacy(
             parent.mkdir()
             parent.chmod(mode)
         if acl:
-            subprocess.run(
-                ["chmod", "+a", "everyone allow search,write,file_inherit,only_inherit", str(parent)],
-                timeout=10,
-                check=True,
-            )
+            _add_inherited_acl(parent)
         metadata = parent.stat() if mode is not None else None
         environment = os.environ.copy()
         environment.pop("ZETA_ACCOUNT_HOME", None)
