@@ -661,17 +661,14 @@ class ZetaServer:
         await drain(releases)
         await attempt(self.account_operations.drain())
         if registry is not None:
-            for client in self.controllers.interaction_connections():
-                await attempt(registry.flush(client))
-                registry.invalidate_replay_connection(client)
+            await attempt(registry.end_replay(self.controllers.interaction_connections()))
 
         # The record owner waits for setup and transferred read completions.
         await attempt(self.controllers.close(records, approval_settlement_timeout))
         if self._account_homes is not None:
             await attempt(self._account_homes.close())
         if registry is not None:
-            for client in clients:
-                await attempt(registry.flush(client))
+            await attempt(registry.flush_all(clients))
             await attempt(registry.stop_workers(clients))
         for client in clients:
             await attempt(client.close())

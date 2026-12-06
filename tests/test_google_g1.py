@@ -25,7 +25,14 @@ from tests.test_google_wire import (
     _ROTATED,
     FakeServer,
 )
-from tests.test_subscription_proxy import connection, exchange, forbidden, reply, wire
+from tests.test_subscription_proxy import (
+    connection,
+    exchange,
+    failures,
+    forbidden,
+    reply,
+    wire,
+)
 from zeta.accounts import AccountCredentials, AccountId, AccountStore
 from zeta.oauth import GoogleAccountState, OAuthTokens
 from zeta.providers.factory import build_backend
@@ -586,3 +593,42 @@ async def test_precommit_transient_retries_with_fresh_request_id(fake):
     assert first.pop("requestId") != second.pop("requestId")
     assert first == second
     assert not transport.control.expected
+
+
+@pytest.mark.asyncio
+async def test_chat_serialization_failure_stage(fake, capsys):
+    from zeta.core.http_privacy import UpstreamResponse
+    from zeta.protocol.types import (
+        Message,
+        MessageRole,
+        StreamEvent,
+        StreamEventType,
+        TextContent,
+    )
+
+    class Backend:
+        provider = "google"
+        model = _NEON
+        connection_setup_count = 0
+        retire = forbidden
+
+        async def aclose(self, **kwargs):
+            pass
+
+        def complete(self, *args, **kwargs):
+            return self.events()
+
+        async def events(self):
+            # Chat passes provider usage through; a non-finite number cannot be encoded as JSON.
+            yield StreamEvent(
+                StreamEventType.MESSAGE_END, message=Message(MessageRole.ASSISTANT, [TextContent("output-canary")]),
+                data={"stop_reason": "stop", "usage": {"total_tokens": float("nan")}},
+                upstream_response=UpstreamResponse(200),
+            )
+
+    async with launched(fake, factory=lambda *args, **kwargs: (Backend(), None)) as desc:
+        status, _, body = await exchange(desc, chat_wire(desc))
+    assert (status, body["error"]["type"]) == (502, "api_error")
+    stderr = capsys.readouterr().err
+    assert "canary" not in stderr + json.dumps(body)
+    assert failures(stderr) == [{"stage": "local", "reason": "serialization", "upstream_status": 200}]
