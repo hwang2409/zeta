@@ -76,10 +76,6 @@ jobs:
     name: pytest (macos-latest)
     runs-on: macos-latest
     timeout-minutes: 60
-    # Main keeps one running macOS job and only the newest pending commit.
-    concurrency:
-      group: ${{ github.event_name == 'push' && 'ci-macos-main' || format('ci-{0}-{1}-macos-latest-3.12', github.workflow, github.sha) }}
-      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
         with:
