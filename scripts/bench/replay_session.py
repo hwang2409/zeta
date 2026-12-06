@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Run a trusted production replay command on named, closed sessions."""
 
 from __future__ import annotations
