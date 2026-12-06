@@ -1643,6 +1643,129 @@ async def test_refresh_sqlite_failure_is_reported(
     assert "could not refresh transcript index" in caplog.text
 
 
+def test_failed_final_refresh_is_indexed_by_a_later_process_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    projects_root = tmp_path / "projects"
+    registry = ProjectRegistry(projects_root)
+    rows = [
+        _row(1, "user", "first turn"),
+        _row(2, "assistant", "answer", state="completed"),
+    ]
+    source = _source(tmp_path / "sessions", "one", rows)
+    (source.session_dir / "meta.json").write_text(
+        json.dumps({"project_id": PROJECT_A}), encoding="utf-8"
+    )
+
+    def refresh() -> None:
+        asyncio.run(
+            refresh_transcript_index(
+                registry, PROJECT_A, source.session_id, source.session_dir
+            )
+        )
+
+    refresh()
+    _write_rows(
+        source,
+        rows
+        + [
+            _row(3, "user", "finalturncanary"),
+            _row(4, "assistant", "answer", state="completed"),
+        ],
+    )
+
+    def disk_full(self, prepared):
+        raise sqlite3.OperationalError("disk full")
+
+    with monkeypatch.context() as patched:
+        # test-contract: seam inject a commit failure into the final refresh
+        patched.setattr(TranscriptIndex, "_commit_prepared_locked", disk_full)
+        with pytest.raises(index_module.TranscriptIndexError, match="disk full"):
+            refresh()
+
+    # The session closed and its event loop is gone; a later process searches.
+    index = index_module.open_project_index(
+        ProjectRegistry(projects_root), PROJECT_A
+    )
+    assert _result_ids(index, "finalturncanary"), "failed final turn was never indexed"
+    assert not index.dirty_path.exists()
+
+
+def test_duplicate_dirty_marks_index_once_and_stay_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _source(
+        tmp_path / "sessions",
+        "one",
+        [_row(1, "user", "dupcanary"), _row(2, "assistant", "a", state="completed")],
+    )
+    (source.session_dir / "meta.json").write_text(
+        json.dumps({"project_id": PROJECT_A}), encoding="utf-8"
+    )
+    index = TranscriptIndex(tmp_path / "project", PROJECT_A)
+    index.mark_dirty([source, source])
+    index.mark_dirty([source])
+    appended: list[str] = []
+    original = TranscriptIndex.append
+
+    def observe(self, item):
+        appended.append(item.session_id)
+        return original(self, item)
+
+    monkeypatch.setattr(TranscriptIndex, "append", observe)
+    index.index_dirty()
+
+    assert appended == ["one"]
+    assert not index.dirty_path.exists()
+    assert index.search("dupcanary")
+
+    monkeypatch.setattr(index_module, "MAX_DIRTY_SOURCES", 1)
+    other = TranscriptSource("two", tmp_path / "sessions" / "two")
+    index.mark_dirty([source])
+    with pytest.raises(index_module.TranscriptIndexError, match="more than 1"):
+        index.mark_dirty([other])
+    assert list(json.loads(index.dirty_path.read_bytes())) == ["one"]
+
+
+def test_mark_written_during_refresh_survives_the_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows = [_row(1, "user", "early"), _row(2, "assistant", "a", state="completed")]
+    source = _source(tmp_path / "sessions", "one", rows)
+    (source.session_dir / "meta.json").write_text(
+        json.dumps({"project_id": PROJECT_A}), encoding="utf-8"
+    )
+    index = TranscriptIndex(tmp_path / "project", PROJECT_A)
+    index.mark_dirty([source])
+    original = TranscriptIndex.append
+    calls = 0
+
+    def append_then_newer_turn(self, item):
+        nonlocal calls
+        calls += 1
+        status = original(self, item)
+        if calls == 1:
+            # A newer turn lands and is marked after this commit, before the clear.
+            _write_rows(
+                source,
+                rows
+                + [
+                    _row(3, "user", "latecanary"),
+                    _row(4, "assistant", "a", state="completed"),
+                ],
+            )
+            index.mark_dirty([source])
+        return status
+
+    monkeypatch.setattr(TranscriptIndex, "append", append_then_newer_turn)
+    index.index_dirty()
+
+    assert list(json.loads(index.dirty_path.read_bytes())) == ["one"]
+    assert index.search("latecanary")
+    assert calls == 2
+    assert not index.dirty_path.exists()
+
+
 @pytest.mark.asyncio
 async def test_transient_refresh_failure_retries_pending_session_on_next_refresh(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1668,18 +1791,18 @@ async def test_transient_refresh_failure_retries_pending_session_on_next_refresh
         (source.session_dir / "meta.json").write_text(
             json.dumps({"project_id": PROJECT_A}), encoding="utf-8"
         )
-    original = refresh_module._refresh_sources
+    original = TranscriptIndex._commit_prepared_locked
     calls = 0
 
-    def fail_once(*args) -> None:
+    def fail_once(self, prepared):
         nonlocal calls
         calls += 1
         if calls == 1:
             raise sqlite3.OperationalError("database is locked")
-        original(*args)
+        return original(self, prepared)
 
-    # test-contract: seam inject the refresh worker boundary
-    monkeypatch.setattr(refresh_module, "_refresh_sources", fail_once)
+    # test-contract: seam inject a commit failure below the durable dirty mark
+    monkeypatch.setattr(TranscriptIndex, "_commit_prepared_locked", fail_once)
     with pytest.raises(index_module.TranscriptIndexError, match="database is locked"):
         await refresh_transcript_index(
             registry, PROJECT_A, first.session_id, first.session_dir
@@ -1761,7 +1884,7 @@ async def test_failed_durable_append_refresh_stays_degraded_until_retry(
         registry, PROJECT_A, store.session_id
     )
     assert failure == (
-        "disk full; pending changes will retry after the next transcript refresh"
+        "disk full; pending changes will retry on the next transcript refresh or search"
     )
 
     await refresh_transcript_index(
@@ -1780,7 +1903,7 @@ async def test_failed_durable_append_refresh_stays_degraded_until_retry(
 
 
 @pytest.mark.asyncio
-async def test_failed_refresh_receipts_fall_back_to_bounded_full_read(
+async def test_coalesced_receipts_fall_back_to_bounded_full_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from zeta.core.store import PersistedAppend
@@ -1800,14 +1923,16 @@ async def test_failed_refresh_receipts_fall_back_to_bounded_full_read(
         json.dumps({"project_id": PROJECT_A}), encoding="utf-8"
     )
     original_refresh = refresh_module._refresh_sources
+    batches: list[tuple[TranscriptSource, ...]] = []
 
-    def fail(*args) -> None:
-        raise sqlite3.OperationalError("disk full")
+    def observe(*args) -> None:
+        batches.append(tuple(args[2]))
+        original_refresh(*args)
 
     # test-contract: seam inject the refresh worker boundary
-    monkeypatch.setattr(refresh_module, "_refresh_sources", fail)
-    for offset in range(MAX_PENDING_APPEND_RECEIPTS + 1):
-        receipt = PersistedAppend(
+    monkeypatch.setattr(refresh_module, "_refresh_sources", observe)
+    receipts = [
+        PersistedAppend(
             start_offset=offset,
             end_offset=offset + 1,
             digest=f"{offset:064x}",
@@ -1818,29 +1943,25 @@ async def test_failed_refresh_receipts_fall_back_to_bounded_full_read(
             after_mtime_ns=offset + 1,
             after_ctime_ns=offset + 1,
         )
-        with pytest.raises(index_module.TranscriptIndexError, match="disk full"):
-            await refresh_transcript_index(
-                registry,
-                PROJECT_A,
-                source.session_id,
-                source.session_dir,
-                (receipt,),
+        for offset in range(MAX_PENDING_APPEND_RECEIPTS + 1)
+    ]
+    await asyncio.wait_for(
+        asyncio.gather(
+            *(
+                refresh_transcript_index(
+                    registry,
+                    PROJECT_A,
+                    source.session_id,
+                    source.session_dir,
+                    (receipt,),
+                )
+                for receipt in receipts
             )
-
-    states = refresh_module._REFRESH_STATES[asyncio.get_running_loop()]
-    pending = states[(projects_root.resolve(), PROJECT_A)].pending[source.session_id]
-    assert pending.append_receipts is None
-
-    # test-contract: seam inject the refresh worker boundary
-    monkeypatch.setattr(refresh_module, "_refresh_sources", original_refresh)
-    await refresh_transcript_index(
-        registry,
-        PROJECT_A,
-        source.session_id,
-        source.session_dir,
-        (receipt,),
+        ),
+        10,
     )
 
+    assert [[item.append_receipts for item in batch] for batch in batches] == [[None]]
     index = TranscriptIndex(projects_root / PROJECT_A, PROJECT_A)
     assert len(index.search("boundedretrycanary")) == 1
 
