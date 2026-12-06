@@ -78,9 +78,14 @@ async def test_owned_shell_lifecycle(row, tmp_path, monkeypatch):
         if row == "publish_error":
             raise ValueError("record publication failed")
 
+    post_reap = []
+
     def observe_group(pgid, signum):
-        if pgid in published:
-            assert pgid not in reaped, "signal was attempted after reaping the leader"
+        if pgid in published and pgid in reaped:
+            # Stop may probe a killed group with signal 0 until it is gone; nothing may be delivered.
+            post_reap.append(signum)
+            assert signum == 0, "signal was attempted after reaping the leader"
+        elif pgid in published:
             signaled.append(signum)
             if row == "group_denied":
                 raise PermissionError
@@ -176,6 +181,7 @@ async def test_owned_shell_lifecycle(row, tmp_path, monkeypatch):
         assert reaped == published and len(reaped) == 1
         assert signaled == ([] if row == "natural_exit" else [signal.SIGTERM, signal.SIGKILL])
         assert leader_signals == (signaled if row == "group_denied" else [])
+        assert set(post_reap) == ({0} if row != "natural_exit" else set())
     finally:
         await await_or_fail(process.stop(0), what="cleanup group")
         if process.stdin is not None:
