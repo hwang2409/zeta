@@ -15,7 +15,10 @@ open file: a killed process frees it, and nothing takes over a live holder.
 exit codes: 0 merged; 1 refused (check failed, head moved, base moved,
 ownership lost, api error); 2 usage, duplicate run, or environment;
 3 requeue (deadline, macOS not ready, left the queue); 4 update-branch hit a
-conflict that needs a merge by hand; 128+N stopped by signal N.
+conflict that needs a merge by hand; 128+N stopped by signal N (0 when the
+merge call had already returned success).
+A cancelled required run is rerun at most twice, but a whole-run cancel leaves
+the aggregate checks skipped, which is a failure: exit 1 (fail-closed).
 Standard library only, so it runs without the zeta install.
 """
 
@@ -41,6 +44,8 @@ REPO = "repos/{owner}/{repo}"
 MAX_DEADLINE_SECONDS = 3600
 MAX_CANCELLED_RERUNS = 2
 HEAD_MOVE_POLLS = 5
+MERGE_RESERVE_SECONDS = 90  # time left needed to start the final checks and the merge call
+LOCK_RETRY_SECONDS = 0.05
 
 
 class GateExit(Exception):
@@ -67,8 +72,9 @@ def try_flock(path: Path) -> int | None:
 class State:
     """Files under the state dir. Ownership lives only in flocks; the json files are fairness and display."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, sleep) -> None:
         self.root = root
+        self.sleep = sleep
         root.mkdir(parents=True, exist_ok=True)
 
     def path(self, name: str) -> Path:
@@ -81,7 +87,13 @@ class State:
     def locked(self):
         fd = os.open(self.path("state.lock"), os.O_RDWR | os.O_CREAT, 0o644)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            # non-blocking with deadline-bound retries: a stopped holder cannot block us past the deadline
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    self.sleep(LOCK_RETRY_SECONDS)
             yield
         finally:
             os.close(fd)
@@ -169,10 +181,12 @@ class Gate:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         self.pr = getattr(args, "pr", None)
-        self.state = State(args.state_dir)
         self.deadline = time.monotonic() + getattr(args, "deadline_min", 50) * 60
+        self.state = State(args.state_dir, self.sleep)
         self.nonce = secrets.token_hex(16)
         self.merge_fd: int | None = None
+        self.merge_started = False
+        self.merged = False
 
     # time
 
@@ -242,6 +256,9 @@ class Gate:
         latest: dict[str, dict] = {}
         for run in runs:
             name = run.get("name")
+            # ci.yml and duplicate label events add skipped macOS runs; a skipped run is never a macOS result
+            if name == MACOS_CHECK and run.get("conclusion") == "skipped":
+                continue
             if name not in latest or run.get("id", 0) > latest[name].get("id", 0):
                 latest[name] = run
         return latest
@@ -404,7 +421,7 @@ def wait_macos(gate: Gate, mac_head: str | None, head: str, taken: float) -> Non
         state = outcome(gate.check_runs(head).get(MACOS_CHECK))
         if state == "success":
             return
-        if state in ("failure", "cancelled"):
+        if state == "failure":  # cancelled is a superseded duplicate: keep waiting
             raise GateExit(REFUSED, f"{MACOS_CHECK} {state} on {head[:12]}")
         if time.monotonic() - taken >= gate.args.macos_wait_seconds:
             raise GateExit(REQUEUE, "macOS still queued; released the lock to requeue")
@@ -418,7 +435,13 @@ def required_checks(gate: Gate) -> list[str]:
     return contexts
 
 
-def rerun_cancelled(gate: Gate, runs: list[dict]) -> None:
+def rerun_cancelled(gate: Gate, head: str, runs: list[dict], attempt: int) -> None:
+    if attempt > MAX_CANCELLED_RERUNS:
+        raise GateExit(REFUSED, f"required checks cancelled again after {MAX_CANCELLED_RERUNS} reruns")
+    # a push cancels the old head's run; rerunning it would cancel the new head's CI in the same group
+    moved = gate.read_pr()["head"]["sha"]
+    if moved != head:
+        raise GateExit(REFUSED, f"head moved to {moved[:12]} while waiting for checks")
     run_ids = set()
     for run in runs:
         match = re.search(r"/actions/runs/(\d+)", str(run.get("details_url", "")))
@@ -428,6 +451,16 @@ def rerun_cancelled(gate: Gate, runs: list[dict]) -> None:
     for run_id in sorted(run_ids):
         if gate.command(["gh", "run", "rerun", run_id]).returncode:
             raise GateExit(REFUSED, f"gh run rerun {run_id} failed")
+    say(f"reran cancelled required checks ({attempt}/{MAX_CANCELLED_RERUNS})")
+
+
+def classify(states: dict[str, str]) -> str:
+    values = set(states.values())
+    if "failure" in values:
+        return "fail"
+    if "cancelled" in values:
+        return "rerun"
+    return "done" if values == {"success"} else "wait"
 
 
 def wait_required(gate: Gate, head: str, required: list[str]) -> None:
@@ -437,23 +470,22 @@ def wait_required(gate: Gate, head: str, required: list[str]) -> None:
         runs = gate.check_runs(head)
         states = {name: outcome(runs.get(name)) for name in required}
         say(" ".join(f"{name}={state}" for name, state in states.items()))
-        failed = [name for name, state in states.items() if state == "failure"]
-        if failed:
-            raise GateExit(REFUSED, f"required check failed: {', '.join(failed)}")
-        cancelled = [runs[name] for name, state in states.items() if state == "cancelled"]
-        if cancelled:
-            if reruns >= MAX_CANCELLED_RERUNS:
-                raise GateExit(REFUSED, f"required checks cancelled again after {reruns} reruns")
-            reruns += 1
-            rerun_cancelled(gate, cancelled)
-            say(f"reran cancelled required checks ({reruns}/{MAX_CANCELLED_RERUNS})")
-        elif all(state == "success" for state in states.values()):
+        verdict = classify(states)
+        if verdict == "done":
             return
+        if verdict == "fail":
+            failed = [name for name, state in states.items() if state == "failure"]
+            raise GateExit(REFUSED, f"required check failed: {', '.join(failed)}")
+        if verdict == "rerun":
+            reruns += 1
+            rerun_cancelled(gate, head, [runs[n] for n, s in states.items() if s == "cancelled"], reruns)
         gate.sleep(gate.args.github_poll_seconds)
 
 
 def verify_and_merge(gate: Gate, head: str) -> None:
     """Every check right before the merge call, with no wait between them."""
+    if gate.remaining() < MERGE_RESERVE_SECONDS:
+        raise GateExit(REQUEUE, "too close to the deadline to merge; re-run to keep the queue place")
     gate.self_check()
     pr = gate.read_pr()
     if pr["head"]["sha"] != head or pr.get("state") != "open" or pr.get("draft"):
@@ -461,9 +493,11 @@ def verify_and_merge(gate: Gate, head: str) -> None:
     behind = gate.get(f"compare/main...{head}").get("behind_by")
     if behind != 0:
         raise GateExit(REFUSED, f"{head[:12]} is behind main by {behind}; re-run to update")
+    gate.merge_started = True
     proc = gate.command(["gh", "pr", "merge", str(gate.pr), "--merge", "--match-head-commit", head])
     if proc.returncode:
         raise GateExit(REFUSED, f"gh pr merge refused: {proc.stderr.strip()}")
+    gate.merged = True
     say(f"merged #{gate.pr} at head {head[:12]}")
 
 
@@ -500,6 +534,9 @@ def run(gate: Gate) -> int:
             hold(gate, mac_head)
         finally:
             gate.release()
+        if gate.remaining() < gate.args.github_poll_seconds + 30:
+            say("merged; merge commit read skipped near the deadline")
+            return 0
         time.sleep(gate.args.github_poll_seconds)  # shared api budget: one PR read a poll after the merge
         try:
             say(f"merge commit {merged_sha(gate.read_pr())}")
@@ -573,7 +610,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def stop(signum: int, _frame: object) -> None:
-    raise GateExit(128 + signum, f"stopped by signal {signum}; no merge started")
+    raise GateExit(128 + signum, f"stopped by signal {signum}")
 
 
 def main(argv: list[str]) -> int:
@@ -590,6 +627,12 @@ def main(argv: list[str]) -> int:
         signal.signal(signal.SIGINT, stop)
         return run(gate)
     except GateExit as error:
+        if error.code > 128:
+            if gate.merged:
+                say(f"{error} after the merge call succeeded; merged")
+                return 0
+            note = "merge may have landed; re-run to read the PR state" if gate.merge_started else "no merge started"
+            error = GateExit(error.code, f"{error}; {note}")
         say(f"exit {error.code}: {error}")
         return error.code
 

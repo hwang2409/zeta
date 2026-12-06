@@ -435,6 +435,34 @@ def test_macos_green_on_an_earlier_head_covers_main_only_merges_without_overlap(
         assert [argv[5] for argv in gate.merges()] == [final]
 
 
+def test_skipped_and_cancelled_macos_duplicates_are_waited_past_on_the_final_head(gate: Harness) -> None:
+    mac_head = gate.repo.pull(12, {"a.txt": "pr\n2\n3\n4\n5\n"})
+    gate.repo.advance_main({"a.txt": "1\n2\n3\n4\nmain\n"})
+    final = gate.repo.merge_main_into(12, mac_head)
+    gate.set("GET pulls/12", pr_reply(final, ("macos",)))
+    gate.set(f"GET commits/{mac_head}/check-runs", runs_reply((MAC, "completed", "success")))
+    green = [(name, "completed", "success") for name in REQUIRED]
+    # real shape: ci.yml's skipped job, a superseded cancelled duplicate, a newer skipped one, then the real run
+    early = [*green, (MAC, "completed", "skipped"), (MAC, "completed", "cancelled"), (MAC, "completed", "skipped")]
+    gate.set(f"GET commits/{final}/check-runs", runs_reply(*early), runs_reply(*early),
+             runs_reply(*early, (MAC, "queued", None)), runs_reply(*early, (MAC, "completed", "success")))
+    code, output = gate.run("run", "12", "--lane", "a", "--macos-head", mac_head, macos_wait_seconds=10)
+    assert code == 0, output
+    assert [argv[5] for argv in gate.merges()] == [final]
+
+
+def test_green_macos_head_stays_green_after_a_newer_skipped_run(gate: Harness) -> None:
+    h12 = gate.repo.pull(12, {"b.txt": "b"})
+    gate.set("GET pulls/12", pr_reply(h12, ("macos",)))
+    gate.set(f"GET commits/{h12}/check-runs", runs_reply(
+        *[(name, "completed", "success") for name in REQUIRED],
+        (MAC, "completed", "success"), (MAC, "completed", "skipped"),
+    ))
+    code, output = gate.run("run", "12", "--lane", "a")
+    assert code == 0 and f"macOS green on {h12[:12]}" in output, output
+    assert [argv[5] for argv in gate.merges()] == [h12]
+
+
 def test_rate_limit_waits_the_full_interval_before_the_next_call(gate: Harness) -> None:
     h12 = gate.repo.pull(12, {"b.txt": "b"})
     gate.set("GET pulls/12", pr_reply(h12))
@@ -458,14 +486,14 @@ def test_403_text_in_urls_or_a_plain_forbidden_is_not_a_rate_limit(gate: Harness
         run["output"] = {"summary": "HTTP 403 rate limit text in a log"}
     gate.set(f"GET commits/{h12}/check-runs", green)
     # a misread rate limit would sleep past the deadline and exit 3
-    code, output = gate.run("run", "12", "--lane", "a", "--deadline-min", "1", rate_limit_seconds=3000)
+    code, output = gate.run("run", "12", "--lane", "a", "--deadline-min", "2", rate_limit_seconds=3000)
     assert code == 0, output
     assert "rate limit" not in output
     gate.repo.publish(13, h12)
     gate.set("GET pulls/13", pr_reply(h12))
     gate.set("GET branches/main/protection/required_status_checks",
              {"status": 403, "body": {"message": "Resource not accessible by integration"}})
-    code, output = gate.run("run", "13", "--lane", "a", "--deadline-min", "1", rate_limit_seconds=3000)
+    code, output = gate.run("run", "13", "--lane", "a", "--deadline-min", "2", rate_limit_seconds=3000)
     assert code == 1 and "HTTP 403" in output, output
 
 
