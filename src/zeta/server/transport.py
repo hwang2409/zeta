@@ -133,7 +133,7 @@ class TcpDiscovery:
 
     async def _authenticate(self, client: _Client, timeout: float) -> dict[str, Any] | None:
         line = await client.read_first_frame(timeout)
-        if line is None or client.writer.is_closing():  # closing: evicted or stopped after the read finished
+        if not line or client.writer.is_closing():  # closing: evicted or stopped after the read finished
             await client.refuse(None)
             return None
         try:

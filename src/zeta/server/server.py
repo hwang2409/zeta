@@ -719,11 +719,10 @@ class ZetaServer:
             writer.close()
             return
         client = _Client(self, reader, writer)
-        hello = None
-        if tcp:  # the registry admits a TCP client only after its token hello
-            assert self._tcp_discovery is not None
-            if (hello := await self._tcp_discovery.handshake(client, self.hello_timeout)) is None:
-                return
+        discovery = self._tcp_discovery if tcp else None  # the registry admits TCP only after its token hello
+        hello = None if discovery is None else await discovery.handshake(client, self.hello_timeout)
+        if discovery is not None and hello is None:
+            return
         try:
             registry.register(client)
         except RuntimeError as exc:
@@ -801,7 +800,7 @@ class _Client:
 
     async def run(self, hello: dict[str, Any] | None = None) -> None:
         try:
-            while self._accepting_requests():
+            while True:  # _next_request ends the loop once the connection stops accepting
                 request = hello if hello is not None else await self._next_request()
                 hello = None
                 if request is None:
@@ -827,21 +826,12 @@ class _Client:
             if not self.connections.frozen:
                 await self.close(graceful=not self._transport_failed)
 
-    def _accepting_requests(self) -> bool:
-        return not self.connections.frozen and not (
-            self._local_close and "multi_controller" in self.features
-        )
-
     async def _next_request(self) -> dict[str, Any] | None:
         """Read and parse the next request; None ends the connection."""
-        while self._accepting_requests():
-            try:
-                async with asyncio.timeout(None if self.handshaken else self.server.hello_timeout):
-                    line = await self._read_frame()
-            except TimeoutError:
-                if self.handshaken:
-                    raise
-                self.server._warn_connection("closing serve connection: hello deadline expired")
+        while not self.connections.frozen and not (self._local_close and "multi_controller" in self.features):
+            if self.handshaken:
+                line = await self._read_frame()
+            elif (line := await self.read_first_frame(self.server.hello_timeout)) is None:
                 self._transport_failed = True
                 return None
             if self.connections.frozen:
@@ -854,9 +844,7 @@ class _Client:
             try:
                 return self.codec.parse_request(line)
             except ProtocolError as exc:
-                await self._write(
-                    self.codec.error_response(exc.request_id, exc.descriptor, exc.message, exc.data)
-                )
+                await self._write(self.codec.error_response(exc.request_id, exc.descriptor, exc.message, exc.data))
                 if not self.handshaken:
                     return None
         return None
@@ -1073,25 +1061,22 @@ class _Client:
             self._read_buffer.extend(chunk)
 
     async def read_first_frame(self, timeout: float) -> bytes | None:
-        """Read the first frame of a connection outside the registry; None at the deadline or EOF."""
+        """Read a frame before the hello deadline: b"" at EOF, None when the deadline expires."""
         try:
             async with asyncio.timeout(timeout):
-                line = await self._read_frame()
+                line = await self._read_frame() or b""
         except TimeoutError:
             self.server._warn_connection("closing serve connection: hello deadline expired")
             return None
-        if not line:
-            return None
-        self._last_frame_at = time.monotonic()
+        if line:
+            self._last_frame_at = time.monotonic()
         return line
 
     async def refuse(self, error: ProtocolError | None) -> None:
-        """Close a connection outside the registry, sending ``error`` first when given."""
-        if error is not None:
-            with contextlib.suppress(OSError):
-                await self._write_physical(
-                    self.codec.error_response(error.request_id, error.descriptor, error.message, error.data)
-                )
+        """Close a connection that never entered the registry, sending ``error`` first when given."""
+        with contextlib.suppress(OSError):
+            if error is not None:
+                await self._write_physical(self.codec.error_response(None, error.descriptor, error.message))
         self._cancel_pending_read()
         self.writer.close()
         with contextlib.suppress(OSError):
