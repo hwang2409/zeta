@@ -97,6 +97,8 @@ def _redacted(error: Exception, traceback: TracebackType | None) -> ExcInfo:
 # A GC finalizer only queues a lease release; an idle serve must still run it,
 # or another process stays refused the session until serve's next lease call.
 IDLE_DRAIN_INTERVAL = 1.0
+# TCP sockets that have not sent a valid token; a new one past the cap closes the oldest.
+MAX_TCP_HANDSHAKES = 32
 
 
 async def _drain_released_leases() -> None:
@@ -259,6 +261,8 @@ class ZetaServer:
         self.port = port
         self._tcp_discovery: TcpDiscovery | None = None
         self.hello_timeout = 10.0
+        # Unauthenticated TCP clients, oldest first; the registry admits them only after hello.
+        self._tcp_handshakes: dict[_Client, None] = {}
         self._connection_warnings: dict[str, tuple[float, int]] = {}
         self.approval_reconnect_grace = approval_reconnect_grace
         # deadlines for a controller connection lost mid-request (tests override).
@@ -625,6 +629,8 @@ class ZetaServer:
         registry = self.connections
         if registry is not None:
             registry.stop_admission()
+        for pending in self._tcp_handshakes:
+            pending.writer.close()
         self.controllers.freeze()
         self.account_operations.freeze()
         if self._account_homes is not None:
@@ -716,7 +722,12 @@ class ZetaServer:
         if registry is None:
             writer.close()
             return
-        client = _Client(self, reader, writer, tcp=tcp)
+        client = _Client(self, reader, writer)
+        hello = None
+        if tcp:
+            hello = await self._tcp_handshake(client, registry)
+            if hello is None:
+                return
         try:
             registry.register(client)
         except RuntimeError as exc:
@@ -725,7 +736,26 @@ class ZetaServer:
             with contextlib.suppress(Exception):
                 await writer.wait_closed()
             return
-        await client.run()
+        await client.run(hello)
+
+    async def _tcp_handshake(
+        self, client: _Client, registry: ConnectionRegistry
+    ) -> dict[str, Any] | None:
+        """Own one TCP socket until its hello token is valid; ``None`` means closed."""
+        if registry.frozen:
+            client.writer.close()
+            return None
+        pending = self._tcp_handshakes
+        if len(pending) >= MAX_TCP_HANDSHAKES:
+            oldest = next(iter(pending))
+            del pending[oldest]
+            self._warn_connection("closing serve connection: pending TCP handshake limit reached")
+            oldest.writer.close()
+        pending[client] = None
+        try:
+            return await client.authenticate_tcp()
+        finally:
+            pending.pop(client, None)
 
 
 @dataclass(frozen=True)
@@ -744,10 +774,7 @@ class _Client:
         server: ZetaServer,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
-        *,
-        tcp: bool = False,
     ) -> None:
-        self._tcp = tcp
         self.server = server
         self.reader = reader
         self.writer = writer
@@ -810,42 +837,68 @@ class _Client:
             ErrorDescriptor.AUTHENTICATION_REQUIRED, "missing or invalid TCP serve token"
         )
 
-    async def run(self) -> None:
+    async def authenticate_tcp(self) -> dict[str, Any] | None:
+        """Read the first frame before registration; close the socket unless it is a valid hello."""
+        try:
+            async with asyncio.timeout(self.server.hello_timeout):
+                line = await self._read_frame()
+        except TimeoutError:
+            self.server._warn_connection("closing serve connection: hello deadline expired")
+            line = None
+        if line:
+            self._last_frame_at = time.monotonic()
+            try:
+                return self._authenticate_tcp_hello(line)
+            except ProtocolError as exc:
+                with contextlib.suppress(OSError):
+                    await self._write_physical(
+                        self.codec.error_response(
+                            exc.request_id, exc.descriptor, exc.message, exc.data
+                        )
+                    )
+        self._cancel_pending_read()
+        self.writer.close()
+        with contextlib.suppress(OSError):
+            await self.writer.wait_closed()
+        return None
+
+    async def run(self, hello: dict[str, Any] | None = None) -> None:
+        """Serve requests; ``hello`` is a TCP hello already read and authenticated."""
         graceful = True
         try:
             while not self.connections.frozen and not (
                 self._local_close and "multi_controller" in self.features
             ):
-                try:
-                    async with asyncio.timeout(None if self.handshaken else self.server.hello_timeout):
-                        line = await self._read_frame()
-                except TimeoutError:
-                    if self.handshaken:
-                        raise
-                    self.server._warn_connection("closing serve connection: hello deadline expired")
-                    graceful = False
-                    break
-                if self.connections.frozen:
-                    break
-                if not line:
-                    self._release_dead_connection()
-                    graceful = False
-                    break
-                self._last_frame_at = time.monotonic()
-                try:
-                    if self._tcp and not self.handshaken:
-                        request = self._authenticate_tcp_hello(line)
-                    else:
-                        request = self.codec.parse_request(line)
-                except ProtocolError as exc:
-                    await self._write(
-                        self.codec.error_response(
-                            exc.request_id, exc.descriptor, exc.message, exc.data
-                        )
-                    )
-                    if not self.handshaken:
+                if hello is not None:
+                    request, hello = hello, None
+                else:
+                    try:
+                        async with asyncio.timeout(None if self.handshaken else self.server.hello_timeout):
+                            line = await self._read_frame()
+                    except TimeoutError:
+                        if self.handshaken:
+                            raise
+                        self.server._warn_connection("closing serve connection: hello deadline expired")
+                        graceful = False
                         break
-                    continue
+                    if self.connections.frozen:
+                        break
+                    if not line:
+                        self._release_dead_connection()
+                        graceful = False
+                        break
+                    self._last_frame_at = time.monotonic()
+                    try:
+                        request = self.codec.parse_request(line)
+                    except ProtocolError as exc:
+                        await self._write(
+                            self.codec.error_response(
+                                exc.request_id, exc.descriptor, exc.message, exc.data
+                            )
+                        )
+                        if not self.handshaken:
+                            break
+                        continue
                 handling = asyncio.create_task(self._handle(request))
                 self._run_task = handling
                 if await self._run_request(handling):

@@ -9,6 +9,7 @@ import pytest
 
 from tests.support.server_client import read, request
 from zeta.server import ZetaServer
+from zeta.server.connections import MAX_CONNECTIONS
 
 
 @pytest.mark.asyncio
@@ -86,3 +87,47 @@ async def test_tcp_listeners_in_same_home_publish_independent_tokens(tmp_path: P
     finally:
         await first.close()
         await second.close()
+
+
+@pytest.mark.asyncio
+async def test_unauthenticated_tcp_sockets_do_not_hold_admitted_capacity(tmp_path: Path) -> None:
+    server = ZetaServer(home=tmp_path, port=0, provider="codex")
+    sockets: list[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = []
+    try:
+        await server.start()
+        assert server.port is not None
+        token = json.loads((tmp_path / "run" / f"serve.tcp.{server.port}.json").read_text())["token"]
+        for _ in range(MAX_CONNECTIONS):
+            sockets.append(await asyncio.wait_for(asyncio.open_connection("127.0.0.1", server.port), 10))
+
+        def accepted() -> int:
+            # Barrier only: count stalled sockets wherever this revision keeps them.
+            return len(server.connections.clients()) + len(getattr(server, "_tcp_handshakes", ()))
+
+        async with asyncio.timeout(10):
+            while accepted() < MAX_CONNECTIONS:
+                await asyncio.sleep(0)
+
+        valid = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", server.port), 10)
+        sockets.append(valid)
+        hello = {"jsonrpc": "2.0", "id": 1, "method": "hello", "params": {"protocol_version": "1.0", "token": token}}
+        valid[1].write(json.dumps(hello).encode() + b"\n")
+        await valid[1].drain()
+        line = await asyncio.wait_for(valid[0].readline(), 10)
+        assert line, "a valid TCP hello was refused while unauthenticated sockets held capacity"
+        assert "result" in json.loads(line)
+        assert len(server.connections.clients()) == 1, "an unauthenticated TCP socket entered the registry"
+        assert await asyncio.wait_for(sockets[0][0].read(), 10) == b"", "the oldest pending socket stayed open"
+        from zeta.server.server import MAX_TCP_HANDSHAKES
+
+        assert len(server._tcp_handshakes) <= MAX_TCP_HANDSHAKES
+
+        await asyncio.wait_for(server.close(), 10)
+        # read() returns only at EOF, so finishing proves shutdown closed the admitted client.
+        remaining = await asyncio.wait_for(asyncio.gather(*(reader.read() for reader, _ in sockets[1:])), 10)
+        assert remaining[:-1] == [b""] * (MAX_CONNECTIONS - 1), "shutdown left a pending handshake open"
+    finally:
+        for _, writer in sockets:
+            writer.close()
+        await asyncio.wait_for(asyncio.gather(*(writer.wait_closed() for _, writer in sockets), return_exceptions=True), 10)
+        await server.close()
