@@ -252,20 +252,6 @@ async def root_home(shared_root_home: SharedRootHome) -> RootHome:
     return await shared_root_home.clean()
 
 
-
-@pytest.mark.asyncio
-async def test_a_write_to_the_root_home_is_gone_for_the_next_case(
-    shared_root_home: SharedRootHome,
-) -> None:
-    home = await shared_root_home.clean()
-    draft = home.root / home.session_id / "draft"
-    draft.write_text("typed by an earlier case")
-    _add_running_children(home, 1)
-    home = await shared_root_home.clean()
-    assert not draft.exists() and not (home.root / home.session_id / "agents").exists(), (
-        "the next case saw the earlier case's draft or child"
-    )
-
 @dataclass
 class Driver:
     app: TUIApp
@@ -2278,3 +2264,17 @@ async def test_finder_typed_one_key_per_frame_searches_the_view_it_opened_on(
                 f" revealed; screen:\n{driver.screen()}"
             )
         assert _resident(pager) == tail_pages, "the pages 'q' revealed are still resident"
+
+
+@pytest.mark.asyncio
+async def test_a_write_to_the_root_home_is_gone_for_the_next_case(
+    shared_root_home: SharedRootHome,
+) -> None:
+    home = await shared_root_home.clean()
+    draft = home.root / home.session_id / "draft"
+    draft.write_text("typed by an earlier case")
+    _add_running_children(home, 1)
+    home = await shared_root_home.clean()
+    assert not draft.exists() and not (home.root / home.session_id / "agents").exists(), (
+        "the next case saw the earlier case's draft or child"
+    )
