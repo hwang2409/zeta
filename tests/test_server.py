@@ -8688,7 +8688,7 @@ async def test_session_management_lifecycle_and_active_delete(tmp_path):
             assert (tmp_path / "sessions" / sid).exists()
         assert (
             await _request(reader, writer, 5, "delete_session", {"session_id": sid})
-        )[-1]["result"] == {"session_id": sid}
+        )[-1]["result"] == {"session_id": sid, "index_repair": None}
         assert not (tmp_path / "sessions" / sid).exists()
         assert all(
             row["session_id"] != sid

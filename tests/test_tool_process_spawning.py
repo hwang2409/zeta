@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import textwrap
@@ -12,6 +13,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.owned import await_or_fail
+from tests.support.processes import _pid_state, kill_group_if_present, read_pid_file
 from zeta.core.process import shell as tool_spawn
 from zeta.core.process.shell import create_tool_subprocess_shell
 from zeta.tools._shared import tool_process_record
@@ -379,3 +382,33 @@ async def test_on_spawn_runs_before_the_go_byte_lets_the_command_run(
             await asyncio.wait_for(process.wait(), 10)
     assert events == ["on_spawn ran=False", "go"], "the command could run before on_spawn recorded its pid"
     assert marker.exists()
+
+
+@pytest.mark.asyncio
+async def test_stop_returns_only_after_killed_group_members_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_signal = tool_spawn._SpawnedProcess._signal
+
+    def slow_member_exit(process: tool_spawn._SpawnedProcess, signum: int) -> None:
+        if signum != signal.SIGKILL:
+            return real_signal(process, signum)
+        os.kill(process.pid, signal.SIGKILL)
+        process._loop.call_later(0.3, kill_group_if_present, process.pid)
+
+    # test-contract: seam a loaded host finishes killing a group member after the leader (ZETA-135).
+    monkeypatch.setattr(tool_spawn._SpawnedProcess, "_signal", slow_member_exit)
+    pid_file = tmp_path / "member.pid"
+    process = await create_tool_subprocess_shell(
+        f"trap '' TERM; sleep 120 & echo $! > {shlex.quote(str(pid_file))}; wait", cwd=tmp_path,
+    )
+    member = None
+    try:
+        member = await read_pid_file(pid_file)
+        await await_or_fail(process.stop(0.1), what="stop the tool group")
+        state = _pid_state(member)
+        assert state is None or state.startswith("Z"), f"group member {member} still {state} after stop"
+    finally:
+        if member is not None:
+            kill_group_if_present(process.pid)
+        await await_or_fail(process.wait(), what="reap the leader")

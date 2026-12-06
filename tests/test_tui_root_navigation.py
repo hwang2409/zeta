@@ -7,11 +7,18 @@ assertion reads the rows the renderer last drew for the root transcript window.
 from __future__ import annotations
 
 import asyncio
+import collections
+import gc
 import hashlib
 import json
+import os
 import random
 import re
+import select
 import shutil
+import sys
+import threading
+import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -24,6 +31,7 @@ import pytest
 from prompt_toolkit.application import create_app_session
 from prompt_toolkit.data_structures import Size
 from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.input import vt100 as vt100_input
 from prompt_toolkit.key_binding.vi_state import InputMode
 from prompt_toolkit.output.vt100 import Vt100_Output
 from rich.console import Console
@@ -353,11 +361,18 @@ class Driver:
         def acknowledge(_processor: object) -> None:
             processed.set()
 
+        loop = asyncio.get_running_loop()
+        lag = _LoopLag(loop)
         after_key_press += acknowledge
         try:
             self.pipe.send_bytes(data.encode())
-            await await_or_fail(processed.wait(), timeout=20, what=f"dispatch of {data!r}")
+            await await_or_fail(
+                processed.wait(),
+                timeout=20,
+                what=lambda: f"dispatch of {data!r} ({_dispatch_state(self, processed, lag)})",
+            )
         finally:
+            lag.stop()
             after_key_press -= acknowledge
 
     async def until(
@@ -412,6 +427,83 @@ class Driver:
             )
             and not self.app._agent_navigation.transcript_control.prompt_history.busy
         )
+
+
+class _RecentTests:
+    """Node ids that started last on this worker, from this module's first test on."""
+
+    def __init__(self) -> None:
+        self.nodeids: collections.deque[str] = collections.deque(maxlen=6)
+
+    def pytest_runtest_logstart(self, nodeid: str, location: object) -> None:
+        del location
+        self.nodeids.append(nodeid)
+
+
+_RECENT_TESTS = _RecentTests()
+
+
+@pytest.fixture(autouse=True)
+def _record_recent_tests(request: pytest.FixtureRequest) -> None:
+    plugins = request.config.pluginmanager
+    if not plugins.is_registered(_RECENT_TESTS):
+        plugins.register(_RECENT_TESTS, "zeta-133-recent-tests")
+        _RECENT_TESTS.nodeids.append(request.node.nodeid)
+
+
+class _LoopLag:
+    """Longest gap between 50 ms loop ticks: shows a stalled event loop (ZETA-133)."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.loop, self.started, self.longest = loop, time.monotonic(), 0.0
+        self._last = self.started
+        self._handle = loop.call_later(0.05, self._tick)
+
+    def _tick(self) -> None:
+        now = time.monotonic()
+        self.longest = max(self.longest, now - self._last)
+        self._last = now
+        self._handle = self.loop.call_later(0.05, self._tick)
+
+    def stop(self) -> None:
+        self._handle.cancel()
+
+
+def _dispatch_state(driver: Driver, processed: asyncio.Event, lag: _LoopLag) -> str:
+    """Where a sent burst stopped when its keys were never acknowledged (ZETA-133)."""
+
+    fd = driver.pipe.fileno()
+    loop = asyncio.get_running_loop()
+    app = driver.session.app
+    try:
+        reader = repr(loop._selector.get_key(fd).data)
+    except (KeyError, ValueError) as exc:
+        reader = f"none ({exc!r})"
+    other_loops = [
+        (other.is_running(), other.is_closed(), repr(other._selector.get_map()[fd].data))
+        for other in gc.get_objects()
+        # type(), not isinstance(): a dead weakref proxy raises on isinstance.
+        if issubclass(type(other), asyncio.AbstractEventLoop)
+        and other is not loop
+        and getattr(other, "_selector", None) is not None
+        and other._selector.get_map() is not None
+        and fd in other._selector.get_map()
+    ]
+    state = (
+        f"acknowledged={processed.is_set()} pipe_fd={fd}"
+        f" unread={bool(select.select([fd], [], [], 0)[0])} inode={os.fstat(fd).st_ino}"
+        f" pipe_closed={driver.pipe.closed} loop_reader={reader}"
+        f" other_loops_on_fd={other_loops}"
+        f" pt_readers={[(owner is loop, number, repr(callback)) for (owner, number), callback in vt100_input._current_callbacks.items()]}"
+        f" app_running={app._is_running} app_done={app.is_done} input_is_pipe={app.input is driver.pipe}"
+        f" queued={list(app.key_processor.input_queue)}"
+        f" waited={time.monotonic() - lag.started:.1f}s longest_loop_gap={lag.longest:.2f}s"
+        f" threads={[thread.name for thread in threading.enumerate()]}"
+        f" worker={os.environ.get('PYTEST_XDIST_WORKER')}"
+        f" recent_tests={list(_RECENT_TESTS.nodeids)}"
+    )[:4096]
+    print(f"ZETA-133 dispatch state: {state}", file=sys.__stderr__, flush=True)
+    return state
 
 
 @asynccontextmanager
