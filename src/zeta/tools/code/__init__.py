@@ -5,9 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from ...protocol.types import ToolCall, ToolResult
+from ...protocol.types import StructuredToolResult, ToolCall, ToolResult
 from ...runtime.execution import NestedToolParent, ToolExecutionContext
 from .._results import _ERROR_KINDS, text_block
 from ._guest import FRAME, GuestError, run_guest
@@ -55,6 +55,32 @@ def _nested_error(result: ToolResult, error_class: str) -> dict[str, str | int |
     return diagnostic
 
 
+def _finalize_result(
+    source: str, content: str, output_bytes: int, summaries: list[dict[str, Any]], *, error: bool,
+) -> StructuredToolResult:
+    calls = sorted(summaries, key=lambda summary: summary["index"])
+    if not error:
+        calls = [{key: value for key, value in row.items() if key != "error"} for row in calls]
+    projection = {
+        "version": 1, "state": "error" if error else "completed",
+        "source_sha256": hashlib.sha256(source.encode(errors="surrogatepass")).hexdigest(),
+        "calls": calls, "output_bytes": output_bytes, "omitted_calls": 0,
+    }
+    while calls and len(json.dumps(projection).encode()) > FRAME:
+        calls.pop()
+        projection["omitted_calls"] += 1
+    if error:
+        for row in calls:
+            if (diagnostic := row.get("error")) is not None:
+                content += f"\nNested call {row['index']}: {row['name']} ({diagnostic['kind']}"
+                if "exit_code" in diagnostic:
+                    content += f", exit {diagnostic['exit_code']}"
+                content += ")."
+                break
+    return {"content": [text_block(content)], "isError": error,
+            "structuredContent": {"code_mode": projection}}
+
+
 async def _code(arguments, abort_signal, *, execution_context: ToolExecutionContext):
     call = execution_context.tool_call
     execute = execution_context.nested_tool_executor
@@ -100,28 +126,7 @@ async def _code(arguments, abort_signal, *, execution_context: ToolExecutionCont
     except (GuestError, TimeoutError, UnicodeError) as exc:
         error = True
         content = str(exc) or "code mode wall deadline exceeded"
-    summaries.sort(key=lambda summary: summary["index"])
-    if not error:
-        for row in summaries:
-            row.pop("error", None)
-    projection = {
-        "version": 1, "state": "error" if error else "completed",
-        "source_sha256": hashlib.sha256(source.encode(errors="surrogatepass")).hexdigest(),
-        "calls": summaries, "output_bytes": len(emitted), "omitted_calls": 0,
-    }
-    while summaries and len(json.dumps(projection).encode()) > FRAME:
-        summaries.pop()
-        projection["omitted_calls"] += 1
-    if error:
-        for row in summaries:
-            if (diagnostic := row.get("error")) is not None:
-                content += f"\nNested call {row['index']}: {row['name']} ({diagnostic['kind']}"
-                if "exit_code" in diagnostic:
-                    content += f", exit {diagnostic['exit_code']}"
-                content += ")."
-                break
-    return {"content": [text_block(content)], "isError": error,
-            "structuredContent": {"code_mode": projection}}
+    return _finalize_result(source, content, len(emitted), summaries, error=error)
 
 
 def register(registry: ToolRegistry) -> None:
