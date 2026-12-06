@@ -20,7 +20,7 @@ from typing import Any
 
 from ..core.fsio import write_all
 from ..providers.stream_diagnostics import write_stream_diagnostic
-from ..storage_format import PatchRecords, SetValue, WriterLease
+from ..storage_format import PatchRecords, SetValue, StorageFormatError, WriterLease
 
 MAX_SCHEDULED_ATTEMPTS = 3
 _MAX_RECENT_TERMINAL_RECEIPTS = 100
@@ -878,7 +878,6 @@ class ReconciliationState:
         self._value["session_id"] = self.session_id
         self._value["project_id"] = self.project_id
         self._value["reason"] = reason
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         record_names = ("pending_failures", "completed_ranges", "terminal_receipts")
         mutations = [
             SetValue((name,), value)
@@ -901,16 +900,30 @@ class ReconciliationState:
                 )
             )
             self._published_record_ids[name] = current_ids
-        directory_fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            self._storage_lease.publish_json(
-                directory_fd,
-                self.path.name,
-                mutations,
-                self._publish_bytes,
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            directory_fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                self._storage_lease.publish_json(
+                    directory_fd,
+                    self.path.name,
+                    mutations,
+                    self._publish_bytes,
+                )
+            finally:
+                os.close(directory_fd)
+        except (OSError, StorageFormatError) as exc:
+            # the in-memory value is now ahead of disk; refuse every later write.
+            cause = self._os_reason(exc) if isinstance(exc, OSError) else str(exc)
+            self._broken += (
+                Broken(
+                    self.path,
+                    f"could not write: {cause}",
+                    "fix the cause and restart",
+                    None,
+                ),
             )
-        finally:
-            os.close(directory_fd)
+            raise
 
     @staticmethod
     def _publish_bytes(directory_fd: int, name: str, payload: bytes) -> None:

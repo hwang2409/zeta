@@ -7,9 +7,11 @@ from types import SimpleNamespace
 import pytest
 
 from tests.support.fake_backend import FakeBackend
+from tests.support.owned import await_or_fail
 from zeta.core.slash import create_slash_registry
 from zeta.core.store import ConversationStore
 from zeta.memory.auto import AutoMemoryConfig, AutoMemoryReconciler
+from zeta.memory.reconciliation_state import ReconciliationState
 from zeta.project_registry import ProjectRegistry
 from zeta.runtime.loop import AgentLoop
 from zeta.server.slash_commands import ServerSlashSession
@@ -297,3 +299,33 @@ async def test_unreadable_cursor_stops_reconciliation(tmp_path: Path) -> None:
         if replacement is not None:
             await replacement.close()
     assert runner.position_path.read_bytes() == before
+
+
+@pytest.mark.asyncio
+async def test_cursor_write_failure_breaks_state_and_drain_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def invoke(prompt: str) -> str:
+        return _proposal(prompt)
+
+    runner, _registry, _project_id = await asyncio.wait_for(
+        asyncio.to_thread(_setup, tmp_path, invoke, transcript_count=2), 10
+    )
+
+    def disk_full(directory_fd: int, name: str, payload: bytes) -> None:
+        raise OSError(28, "No space left on device")
+
+    # test-contract: seam the atomic cursor write is the only disk-full injection point
+    monkeypatch.setattr(ReconciliationState, "_publish_bytes", staticmethod(disk_full))
+    try:
+        runner.before_eviction(1, 2)
+        await await_or_fail(
+            runner.drain(), what="drain() hung after the cursor write failed"
+        )
+
+        status = runner.automatic_memory_status
+        assert status is not None
+        assert "memory-reconcile.json" in status
+        assert "could not write: No space left on device" in status
+    finally:
+        await asyncio.wait_for(runner.close(), 10)
