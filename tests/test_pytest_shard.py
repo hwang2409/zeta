@@ -1,78 +1,102 @@
+import json
 from collections import Counter
 
 import pytest
 
 from tests.support import pytest_shard
 
+_CASES = 8
 
-def test_shards_partition_the_full_pytest_collection(pytester):
-    for folder in ("tests", "src"):
-        (pytester.path / folder).mkdir()
-        (pytester.path / folder / "test_case.py").write_text(
+
+def test_shards_partition_the_full_collection_and_import_only_their_files(pytester, monkeypatch):
+    known = [f"tests/test_known_{i}.py" for i in range(6)]
+    split = "tests/test_split.py"
+    unknown = ["tests/test_new.py", "src/test_new.py", "src/pkg/test_deep.py"]
+    for path in (*known, split, *unknown):
+        (pytester.path / path).parent.mkdir(parents=True, exist_ok=True)
+        (pytester.path / path).write_text(
+            "import pathlib\n"
             "import pytest\n\n"
-            "@pytest.mark.parametrize('case', range(8))\n"
+            f"with open(pathlib.Path(__file__).parents[{path.count('/')}] / 'imports.log', 'a') as log:\n"
+            f"    log.write({path!r} + '\\n')\n\n"
+            f"@pytest.mark.parametrize('case', range({_CASES}))\n"
             "def test_case(case):\n"
             "    pass\n"
         )
+    data = {
+        "default_ms": 1,
+        "files_ms": {path: 10 * (i + 1) for i, path in enumerate(known)} | {"gone.py": 5},
+        # A partial split list: unlisted and renamed ids still need a shard.
+        "split_tests_ms": {f"{split}::test_case[{i}]": 20 for i in range(3)},
+    }
+    weights = pytester.path / "weights.json"
+    weights.write_text(json.dumps(data))
+    # test-contract: seam the checked-in weights file is the plugin's only input; pin a small one
+    monkeypatch.setattr(pytest_shard, "_WEIGHTS", weights)
+    log = pytester.path / "imports.log"
 
     def collected(*args):
+        log.write_text("")
         result = pytester.runpytest_inprocess(
-            "--collect-only",
-            "-q",
-            "--import-mode=importlib",
-            *args,
-            "tests",
-            "src",
+            "--collect-only", "-q", "--import-mode=importlib", *args, "tests", "src",
             plugins=[pytest_shard],
         )
         assert result.ret == 0
-        return [line for line in result.outlines if "::test_case[" in line]
+        nodeids = [line for line in result.outlines if "::test_case[" in line]
+        reports = [line for line in result.outlines if line.startswith("ci-shard ")]
+        return nodeids, log.read_text().split(), reports
 
-    full = collected()
-    assert len(full) == 16
+    full, imported, _ = collected()
+    assert len(full) == _CASES * 10
+    assert sorted(imported) == sorted((*known, split, *unknown))
     for count in (2, 4):
-        combined = Counter()
+        plan = pytest_shard.ShardPlan(data["files_ms"], data["split_tests_ms"], 1, count)
+        combined, split_counts, reports = Counter(), Counter(), []
         for shard in range(1, count + 1):
-            selected = collected(f"--ci-shard={shard}/{count}")
-            assert len(selected) == 16 // count
+            selected, imported, report = collected(f"--ci-shard={shard}/{count}")
+            assert sorted(imported) == sorted(
+                path for path in (*known, split, *unknown) if plan.file_shard(path) in (shard, None)
+            )
+            split_counts[shard] = sum(nodeid.startswith(split) for nodeid in selected)
             combined.update(selected)
+            reports += report
         assert combined == Counter(full)
-
-
-def test_shard_reports_prove_exact_once_coverage(pytester):
-    pytester.makepyfile(
-        "import pytest\n\n"
-        "@pytest.mark.parametrize('case', range(9))\n"
-        "def test_case(case):\n"
-        "    pass\n"
-    )
-    reports = []
-    for shard in (1, 2):
-        result = pytester.runpytest_inprocess("-q", f"--ci-shard={shard}/2", plugins=[pytest_shard])
-        assert result.ret == 0
-        reports += [line for line in result.outlines if line.startswith("ci-shard ")]
-    full = [f"test_shard_reports_prove_exact_once_coverage.py::test_case[{case}]" for case in range(9)]
-    total = pytest_shard.nodeid_digest(full)
-    lines = [line.split(": ", 1)[1].split("; ") for line in reports]
-    assert [collected for *_, collected in lines] == [f"collected digest {total:064x}"] * 2
-    counts = [int(selected.split()[1]) for selected, *_ in lines]
-    assert sum(counts) == 9 and all("of 9" in selected for selected, *_ in lines)
-    digests = [int(digest.split()[-1], 16) for _, digest, _ in lines]
-    assert sum(digests) % 2**256 == total
+        assert sum(split_counts.values()) == _CASES and len(+split_counts) > 1
+        # The logged proof: one shared file set and split set, and selected digests that
+        # sum to the digest of the unsharded collection.
+        fields = [report.split(": ", 1)[1].split("; ") for report in reports]
+        assert len(fields) == count
+        assert len({tuple(shared) for _, _, *shared in fields}) == 1
+        assert sum(int(selected.split()[1]) for selected, *_ in fields) == len(full)
+        digests = [int(digest.split()[-1], 16) for _, digest, *_ in fields]
+        assert sum(digests) % 2**256 == pytest_shard.nodeid_digest(full)
 
 
 def test_measured_weights_balance_and_unknown_tests_are_deterministic():
-    weights = {"slow": 12, "medium": 8, "stale": 999}
-    nodeids = ["slow", "medium", *(f"new[{i}]" for i in range(28))]
-    result = pytest_shard.assign_shards(nodeids, weights, default_weight=1, count=4)
-    assert result == pytest_shard.assign_shards(reversed(nodeids), weights, default_weight=1, count=4)
-    assert result == pytest_shard.assign_shards(
-        nodeids, {"slow": 12, "medium": 8}, default_weight=1, count=4
-    )
-    assert set(result) == set(nodeids)
+    files_ms = {"a.py": 12, "b.py": 8, "c.py": 4}
+    split_tests_ms = {"big.py::slow": 12, "big.py::stale": 999}
+    plan = pytest_shard.ShardPlan(files_ms, split_tests_ms, default_ms=1, count=4)
+    nodes = [
+        *((path, f"{path}::t") for path in files_ms),
+        ("big.py", "big.py::slow"),
+        *(("big.py", f"big.py::new[{i}]") for i in range(12)),
+        *((f"new_{i}.py", f"new_{i}.py::t") for i in range(40)),
+    ]
+    result = plan.assign(nodes)
+    assert result == pytest_shard.ShardPlan(
+        files_ms, split_tests_ms, default_ms=1, count=4
+    ).assign(reversed(nodes))
+    assert set(result) == {nodeid for _, nodeid in nodes}
+    for path, nodeid in nodes:
+        assert plan.file_shard(path) in (None, result[nodeid])
+    assert plan.file_shard("big.py") is None
+    assert len({plan.file_shard(f"new_{i}.py") for i in range(40)}) == 4
     loads = Counter()
-    for nodeid, shard in result.items():
-        loads[shard] += weights.get(nodeid, 1)
+    for path, nodeid in nodes:
+        if path in files_ms:
+            loads[result[nodeid]] += files_ms[path]
+        elif path == "big.py":
+            loads[result[nodeid]] += split_tests_ms.get(nodeid, 1)
     assert loads == {1: 12, 2: 12, 3: 12, 4: 12}
 
 
