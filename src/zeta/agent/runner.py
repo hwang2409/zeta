@@ -208,9 +208,7 @@ async def consume_child(
             elif event.type is StreamEventType.TOOL_EXECUTION_START:
                 record_tool_call()
                 name = event.tool_call.name if event.tool_call is not None else "tool"
-                arguments = (
-                    event.tool_call.arguments if event.tool_call is not None else {}
-                )
+                arguments = event.tool_call.arguments if event.tool_call is not None else {}
                 summary = json.dumps(arguments, sort_keys=True, separators=(",", ":"))
                 status = f"turn {child_turns() + 1}: tool: {name} {summary}"
                 update_step(status)
