@@ -6,6 +6,7 @@ import asyncio
 import fcntl
 import io
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -106,9 +107,15 @@ def test_delete_commits_at_directory_removal_when_index_cleanup_fails(
     manager = SessionManager(home)
     project_id, (sid, kept) = project_sessions(home, tmp_path, 2)
     monkeypatch.setattr(TranscriptIndex, "delete_session", locked_index)
+
+    def unlink_fails(*_args, **_kwargs):
+        raise OSError("registry unwritable")
+
+    monkeypatch.setattr(ProjectRegistry, "remove_session_links", unlink_fails)
     index_repair = manager.delete(sid)
     assert not (manager.sessions_dir / sid).exists()
     assert index_repair is not None, "derived index failure must be reported"
+    assert f"project {project_id} still links deleted session {sid}" in index_repair
     assert sid in index_repair and f"zeta project index {project_id} rebuild" in index_repair
     # A retry after the commit point removes nothing more and says why.
     with pytest.raises(SessionError, match="not found"):
@@ -122,10 +129,35 @@ def test_delete_commits_at_directory_removal_when_index_cleanup_fails(
     assert not (manager.sessions_dir / kept).exists()
 
 
+def test_delete_unlinks_project_session_so_index_rebuild_succeeds(
+    tmp_path, monkeypatch, capsys
+):
+    home = tmp_path / "home"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    project_id, (sid, kept) = project_sessions(home, tmp_path, 2)
+    registry = ProjectRegistry(home / "projects")
+    assert main(["session", "delete", sid, "--force"]) == 0
+    linked = {link["session_id"] for link in registry.list_session_links(project_id)}
+    assert linked == {kept}, "delete must remove the deleted session's project link"
+    capsys.readouterr()
+    assert main(["project", "index", project_id, "rebuild"]) == 0, capsys.readouterr().err
+
+
+def test_index_rebuild_skips_linked_session_whose_directory_is_gone(
+    tmp_path, monkeypatch, capsys
+):
+    home = tmp_path / "home"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    project_id, (gone, _) = project_sessions(home, tmp_path, 2)
+    # A stale link, as left by deletes made before delete removed links.
+    shutil.rmtree(home / "sessions" / gone)
+    assert main(["project", "index", project_id, "rebuild"]) == 0, capsys.readouterr().err
+
+
 @pytest.mark.asyncio
 async def test_serve_delete_reports_index_repair_after_commit(tmp_path, monkeypatch):
     home = tmp_path / "home"
-    _, (sid,) = await asyncio.to_thread(project_sessions, home, tmp_path, 1)
+    project_id, (sid,) = await asyncio.to_thread(project_sessions, home, tmp_path, 1)
     monkeypatch.setattr(TranscriptIndex, "delete_session", locked_index)
     server = ZetaServer(home=home, cwd=tmp_path, port=0, provider="codex")
     await asyncio.wait_for(server.start(), 10)
@@ -136,6 +168,8 @@ async def test_serve_delete_reports_index_repair_after_commit(tmp_path, monkeypa
         assert result["session_id"] == sid
         assert "rebuild" in result["index_repair"]
         assert not (home / "sessions" / sid).exists()
+        registry = ProjectRegistry(home / "projects")
+        assert await asyncio.to_thread(registry.list_session_links, project_id) == []
         retry = (await request(reader, writer, 3, "delete_session", {"session_id": sid}))[-1]
         assert "not found" in retry["error"]["message"]
     finally:
