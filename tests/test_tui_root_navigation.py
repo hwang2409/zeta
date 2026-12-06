@@ -201,7 +201,12 @@ def _write_root_home(home: Path) -> RootHome:
 
 
 def _content(home: Path) -> dict[str, bytes | None]:
-    """Every path under ``home`` with the hash of its bytes (None for a directory)."""
+    """Every path under ``home`` with the hash of its bytes (None for a directory).
+
+    Not covered: mode, mtime, xattrs, and symlink targets. No case changes them,
+    and a same-bytes rewrite of the log costs only one cold history-index rebuild.
+    A socket or FIFO left under the home would make ``open`` raise or block.
+    """
 
     def digest(path: Path) -> bytes | None:
         if path.is_dir():
@@ -223,16 +228,24 @@ class SharedRootHome:
     path: Path
     home: RootHome | None = None
     content: dict[str, bytes | None] | None = None
+    resets: int = 0
 
     async def clean(self) -> RootHome:
-        if self.home is None or await asyncio.to_thread(_content, self.path) != self.content:
+        if self.home is None or await asyncio.to_thread(_content, self.home.home) != self.content:
             await asyncio.to_thread(shutil.rmtree, self.path, ignore_errors=True)
-            self.home = await asyncio.to_thread(_write_root_home, self.path)
+            # A new directory each time: a writer lease still held on the old one
+            # (cached until the test ends) would skip writing the new manifest.
+            self.resets += 1
+            await asyncio.to_thread(self.path.mkdir, parents=True)
+            home = await asyncio.to_thread(_write_root_home, self.path / str(self.resets))
             # The first startup writes the history index and output archive: the
             # files every later startup keeps unchanged.
-            async with running_tui(self.home):
+            async with running_tui(home):
                 pass
-            self.content = await asyncio.to_thread(_content, self.path)
+            if not (home.home / "storage-format.json").is_file():
+                raise AssertionError(f"reset left {home.home} without storage-format.json")
+            self.home = home
+            self.content = await asyncio.to_thread(_content, home.home)
         return self.home
 
 
@@ -2267,14 +2280,14 @@ async def test_finder_typed_one_key_per_frame_searches_the_view_it_opened_on(
 
 
 @pytest.mark.asyncio
-async def test_a_write_to_the_root_home_is_gone_for_the_next_case(
-    shared_root_home: SharedRootHome,
-) -> None:
-    home = await shared_root_home.clean()
+async def test_a_write_to_the_root_home_is_gone_for_the_next_case(tmp_path: Path) -> None:
+    # Its own instance: this test resets twice, and the module's home stays untouched.
+    shared = SharedRootHome(tmp_path / "home")
+    home = await shared.clean()
     draft = home.root / home.session_id / "draft"
     draft.write_text("typed by an earlier case")
     _add_running_children(home, 1)
-    home = await shared_root_home.clean()
+    home = await shared.clean()
     assert not draft.exists() and not (home.root / home.session_id / "agents").exists(), (
         "the next case saw the earlier case's draft or child"
     )
