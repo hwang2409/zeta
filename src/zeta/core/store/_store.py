@@ -231,6 +231,10 @@ class ConversationStore(
             self.state_path = self.session_dir / "session_state.json"
             self._history_index = _history_index
             self._history_index_owner = _history_index is None
+            # One background sidecar rebuild per owner store; close settles it.
+            self._history_rebuild: threading.Thread | None = None
+            self._history_rebuild_lock = threading.Lock()
+            self._history_rebuild_open = self._history_index_owner
             self.agent_lifecycle_path = self.session_dir / "agent_lifecycle.json"
             self.lock_path = self.session_dir / ".lock"
             self.cwd = str(cwd or Path.cwd())
@@ -1232,6 +1236,10 @@ class ConversationStore(
 
     def branch_refs(self):
         return self._resident_rows.branch_refs()
+
+    def active_branch_length(self) -> int:
+        """Return the active branch length without materializing the branch."""
+        return self._resident_rows.branch_length()
 
     def context_refs(self):
         return self._resident_rows.context_refs()

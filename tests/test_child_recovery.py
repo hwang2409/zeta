@@ -249,10 +249,11 @@ async def test_spawned_marker_is_born_with_account_pins_and_recovery_restores_th
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("phase", ["pending", "selected", "unavailable", "auxiliary-missing", "active-missing"])
+@pytest.mark.parametrize("phase", ["pending", "selected", "unavailable", "busy", "auxiliary-missing", "active-missing"])
 async def test_resume_reconstructs_saved_model_accounts_and_lifetime_budget(tmp_path, monkeypatch, phase):
     from types import SimpleNamespace
 
+    from zeta.accounts import AccountCredentialLockTimeoutError
     from zeta.accounts.session import SessionAccountContext
     from zeta.accounts.store import AccountStore
     from zeta.agent.presets import GENERAL_PRESET
@@ -274,7 +275,7 @@ async def test_resume_reconstructs_saved_model_accounts_and_lifetime_budget(tmp_
 
         def restore_child_snapshot(self, provider, pins):
             restarts.append(("restore", provider, pins))
-            return SimpleNamespace(snapshot=lambda: pins)
+            return SimpleNamespace(snapshot=lambda: pins, backend_kwargs=lambda provider: {})
 
     def resolve(loop, requested, *, pinned_context):
         assert requested == model
@@ -289,7 +290,17 @@ async def test_resume_reconstructs_saved_model_accounts_and_lifetime_budget(tmp_
         entered.set()
         await await_or_fail(release.wait(), what="release resumed child")
 
-    monkeypatch.setattr("zeta.agent.resume_child.resolve_child_backend", resolve)
+    if phase == "busy":
+        class LockedCredentials:
+            def read(self):
+                raise AccountCredentialLockTimeoutError()
+
+        backend = _ObservedBackend([], lambda _: None)
+        backend.model = model
+        monkeypatch.setattr("zeta.agent.child_context.credential_store", lambda *a, **kw: LockedCredentials())
+        monkeypatch.setattr("zeta.agent.child_context.build_backend", lambda *a, **kw: (backend, model))
+    else:
+        monkeypatch.setattr("zeta.agent.resume_child.resolve_child_backend", resolve)
     monkeypatch.setattr(runner, "consume_child", consume)
     root = tmp_path / "sessions"
     with ConversationStore(root, cwd=tmp_path) as store:
@@ -330,11 +341,15 @@ async def test_resume_reconstructs_saved_model_accounts_and_lifetime_budget(tmp_
                 assert restarts.pop(0) == (("select", "codex") if phase == "pending" else ("restore", "codex", accounts))
             descriptor = store.agent_children()[run_id]["resume"]
             assert (descriptor["account_pins"], descriptor["selected_accounts"]) == ("selected", accounts)
-            if phase in {"unavailable", "active-missing"}:
+            if phase in {"unavailable", "active-missing", "busy"}:
                 blocked, _ = read_child_lifecycle(store, path)
                 assert isinstance(blocked, LoadedAgentLifecycle)
                 assert blocked.value["state"] == "suspended"
-                assert blocked.value["recovery_blocked"] == "saved model or account is unavailable"
+                expected = (
+                    "credentials are busy; reopen the parent session to retry recovery"
+                    if phase == "busy" else "saved model or account is unavailable"
+                )
+                assert blocked.value.get("recovery_blocked") == expected
                 assert not entered.is_set()
                 assert not store.agent_notifications(pending_only=False)
             else:

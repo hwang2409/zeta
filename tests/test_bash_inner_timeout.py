@@ -81,12 +81,14 @@ async def test_short_inner_timeout_does_not_lower_the_default(
     monkeypatch.setattr(bash_tool, "_DEFAULT_TIMEOUT_SECONDS", 1.0)
     # test-contract: seam the 5 s margin is too slow to wait out here
     monkeypatch.setattr(bash_tool, "_INNER_TIMEOUT_MARGIN_SECONDS", 0.1)
-    text, result = await _run(
-        tmp_path, {"command": _IGNORE_N + "timeout 0.1 true && sleep 0.5 && echo done"}
+    # the command always outlives the limit, so the kill shows which limit held:
+    # a lowered limit would report 0.2 (0.1 plus the margin), not the default
+    _, result = await _run(
+        tmp_path, {"command": _IGNORE_N + "timeout 0.1 true && sleep 30"}
     )
 
-    assert result["isError"] is False, text
-    assert result["structuredContent"]["stdout"] == "done\n"
+    assert result["structuredContent"]["timed_out"] is True
+    assert result["structuredContent"]["timeout_seconds"] == 1.0
 
 
 @pytest.mark.asyncio

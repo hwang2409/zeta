@@ -1234,6 +1234,7 @@ class NestedDelegatedApprovalBackend:
                 ScriptedTurn([TextContent("must not continue")]),
             ]
         )
+        self.child_held = asyncio.Event()
 
     @owned_completion
     async def complete(self, messages, tool_schemas):
@@ -1248,6 +1249,14 @@ class NestedDelegatedApprovalBackend:
             backend = self.grandchild
         elif "child prompt" in prompts:
             backend = self.child
+            if backend.calls:
+                # Hold the child mid-turn until the test cancels it; a child that
+                # finishes on its own settles the grandchild approval before it
+                # is published, and no approval_request ever reaches the client.
+                self.child_held.set()
+                await await_or_fail(
+                    asyncio.Event().wait(), timeout=TIMEOUT, what="child cancel"
+                )
         else:
             backend = self.parent
         async for event in backend.complete(
@@ -2555,7 +2564,6 @@ async def test_cancel_child_with_grandchild_approval_starts_no_new_child_turn(
     reader, writer = await _ready(server)
     assert server.controllers.attached().runtime.loop is not None
     owner = server.controllers.attached().runtime.loop._background_owner
-    register_attempted = asyncio.Event()
     original_register = owner.register
     deferred_registration: list[tuple[tuple[object, ...], dict[str, object]]] = []
     grandchild_watchers: list[asyncio.Task[object]] = []
@@ -2591,31 +2599,11 @@ async def test_cancel_child_with_grandchild_approval_starts_no_new_child_turn(
             deferred_registration.append((args, kwargs))
             assert isinstance(args[2], asyncio.Task)
             grandchild_watchers.append(args[2])
-            register_attempted.set()
             return
         original_register(*args, **kwargs)
 
-    original_notify = server.controllers.attached().control._notify
-
-    async def cancel_before_grandchild_registration(
-        event: str, session_id: str | None = None, **fields: object
-    ) -> bool:
-        if event == "approval_request" and fields.get("agent_instance_id") is not None:
-            await await_or_fail(
-                register_attempted.wait(),
-                timeout=TIMEOUT,
-                what="grandchild registration attempt",
-            )
-            grandchild_id = str(fields["agent_instance_id"])
-            assert owner.cancel(grandchild_id.rsplit(":", 1)[0])
-            args, kwargs = deferred_registration.pop()
-            original_register(*args, **kwargs)
-        return await original_notify(event, session_id, **fields)
-
     # test-contract: force approval publication before the grandchild is registered
     monkeypatch.setattr(owner, "register", defer_grandchild_registration)
-    # test-contract: seam no public hook controls notification publication order
-    monkeypatch.setattr(server.controllers.attached().control, "_notify", cancel_before_grandchild_registration)
     child_watcher: asyncio.Task[object] | None = None
     try:
         await _request(reader, writer, 3, "send", {"text": "delegate"})
@@ -2624,6 +2612,10 @@ async def test_cancel_child_with_grandchild_approval_starts_no_new_child_turn(
         child_id = grandchild_id.rsplit(":", 1)[0]
         # test-contract: seam no public child-completion hook exists
         child_watcher = owner._watchers[child_id]
+        await await_or_fail(backend.child_held.wait(), timeout=TIMEOUT, what="child held")
+        assert owner.cancel(child_id)
+        args, kwargs = deferred_registration.pop()
+        original_register(*args, **kwargs)
         frames = deque(await _request(reader, writer, 4, "status"), maxlen=50)
         frame_count = len(frames)
 
@@ -8688,7 +8680,7 @@ async def test_session_management_lifecycle_and_active_delete(tmp_path):
             assert (tmp_path / "sessions" / sid).exists()
         assert (
             await _request(reader, writer, 5, "delete_session", {"session_id": sid})
-        )[-1]["result"] == {"session_id": sid}
+        )[-1]["result"] == {"session_id": sid, "index_repair": None}
         assert not (tmp_path / "sessions" / sid).exists()
         assert all(
             row["session_id"] != sid

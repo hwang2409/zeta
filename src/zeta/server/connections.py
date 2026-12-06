@@ -6,7 +6,7 @@ import logging
 import threading
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -188,6 +188,8 @@ class _OutputState:
     overflowed: bool = False
     released: bool = False
     drained: asyncio.Event = field(default_factory=asyncio.Event)
+    # set when a shutdown flush deadline expired: shutdown waits on a stalled peer once
+    flush_expired: bool = False
 
 
 @dataclass
@@ -714,10 +716,23 @@ class ConnectionRegistry(ReplayOutput):
         timeout: float = CONNECTION_FLUSH_DEADLINE_SECONDS,
     ) -> None:
         state = self._connections.get(connection)
-        if state is None or state.output is None:
+        if state is None or state.output is None or state.output.flush_expired:
             return
-        with contextlib.suppress(TimeoutError):
+        try:
             await asyncio.wait_for(state.output.drained.wait(), timeout)
+        except TimeoutError:
+            if self._closed:
+                state.output.flush_expired = True
+
+    async def flush_all(self, connections: Iterable[Any]) -> None:
+        """Flush each peer once, concurrently, so stalled peers share one deadline."""
+        peers = tuple(dict.fromkeys(connections))
+        results = await asyncio.gather(*(self.flush(peer) for peer in peers), return_exceptions=True)
+        failures = [result for result in results if isinstance(result, BaseException)]
+        for failure in failures[1:]:
+            logger.error("serve connection flush failed", exc_info=failure)
+        if failures:
+            raise failures[0]
 
     async def wait_until_settled(self, connection: Any) -> None:
         state = self._connections.get(connection)
@@ -1353,17 +1368,18 @@ class ConnectionRegistry(ReplayOutput):
 
     async def drain_record_events(self, record: SessionController) -> None:
         """Settle replay output while its record is still readable."""
-        async def drain(client: Any) -> None:
-            try:
-                await self.flush(client)
-            finally:
-                self.invalidate_replay_connection(client)
+        await self.end_replay(
+            client for client in self.clients() if self.replay.controller_for(client) is record
+        )
 
-        clients = tuple(client for client in self.clients() if self.replay.controller_for(client) is record)
-        results = await asyncio.gather(*(drain(client) for client in clients), return_exceptions=True)
-        for result in results:
-            if isinstance(result, BaseException):
-                raise result
+    async def end_replay(self, connections: Iterable[Any]) -> None:
+        """Flush the peers' queued replay frames, then end their replay streams."""
+        peers = tuple(connections)
+        try:
+            await self.flush_all(peers)
+        finally:
+            for peer in peers:
+                self.invalidate_replay_connection(peer)
 
     async def stop_workers(self, clients: tuple[Any, ...]) -> None:
         """Drain the frozen peers without owning their physical lifetime."""
