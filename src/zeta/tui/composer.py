@@ -62,7 +62,7 @@ from .key_bindings import (
     build_key_bindings,
 )
 from .paste_runtime import StagedImage
-from .render import is_retryable_error, render_event
+from .render import NotificationDisposition, is_retryable_error, render_event
 from .user import displayed_user_text, user_message
 
 SPINNER_INTERVAL = 0.2
@@ -293,7 +293,11 @@ class TurnConsumerMixin:
                         if not self._turn_had_visible_output and not notification:
                             self._print_unit(Text("no response", style=theme.CHROME))
                             self._turn_had_visible_output = True
-                    if event.type not in {
+                    if event.type is StreamEventType.AGENT_NOTIFICATION:
+                        _, marker = self._present_agent_notification(event, blank_before=True)
+                        if marker is not None:
+                            await self._await_notification_presentation(marker)
+                    elif event.type not in {
                         StreamEventType.TOOL_APPROVAL_START,
                         StreamEventType.TOOL_APPROVAL_END,
                         StreamEventType.TOOL_EXECUTION_UPDATE,
@@ -309,7 +313,6 @@ class TurnConsumerMixin:
                             if event.type in {
                                 StreamEventType.AGENT_END,
                                 StreamEventType.ERROR,
-                                StreamEventType.AGENT_NOTIFICATION,
                             }:
                                 turn_failed |= await self._print_special_event(
                                     event,
@@ -356,29 +359,31 @@ class TurnConsumerMixin:
             self._finish_stream_invalidation()
         return notification_failure
 
-    async def _present_agent_notification(
-        self, event: StreamEvent, rendered: Any
-    ) -> bool:
-        if event.type is not StreamEventType.AGENT_NOTIFICATION:
-            return False
+    def _present_agent_notification(
+        self, event: StreamEvent, *, blank_before: bool
+    ) -> tuple[bool, asyncio.Task[None] | None]:
         notification_id = event.data.get("notification_id")
-        if isinstance(notification_id, str) and (
-            event.data.get("tui_presented") is True
-            or self.loop.store.is_agent_notification_presented_to_tui(notification_id)
-        ):
-            return True
-        self._root_notices.publish(
-            rendered,
-            receipt_id=notification_id if isinstance(notification_id, str) else None,
-            blank_before=True,
+        store = self.loop.store
+        durable = (
+            isinstance(notification_id, str)
+            and notification_id in store.delivery_fold.notification_ids
         )
-        if not isinstance(notification_id, str):
-            return True
-        marker = asyncio.create_task(
-            self.loop.store.mark_agent_notifications_presented_to_tui_async(
-                [notification_id]
+        if durable and store.is_agent_notification_presented_to_tui(notification_id):
+            return False, None
+        projected = self._presenter.project_agent_notification(event)
+        if projected is None:
+            return False, None
+        visible = projected is not NotificationDisposition.SUPPRESSED
+        if visible:
+            self._root_notices.publish(
+                projected,
+                receipt_id=notification_id if isinstance(notification_id, str) else None,
+                blank_before=blank_before,
             )
-        )
+        marker = self._settle_tui_notifications([notification_id]) if durable else None
+        return visible, marker
+
+    async def _await_notification_presentation(self, marker: asyncio.Task[None]) -> None:
         cancelled = False
         while not marker.done():
             try:
@@ -388,7 +393,6 @@ class TurnConsumerMixin:
         marker.result()
         if cancelled:
             raise asyncio.CancelledError
-        return True
 
     async def _print_special_event(
         self,
@@ -399,8 +403,6 @@ class TurnConsumerMixin:
         user_text: str,
         retry_message: Message,
     ) -> bool:
-        if await self._present_agent_notification(event, rendered):
-            return False
         if not (suppress_errors and event.type is StreamEventType.ERROR):
             self._print_unit(rendered)
             if event.type is StreamEventType.ERROR:

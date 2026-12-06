@@ -738,13 +738,9 @@ async def test_live_notification_presentation_survives_tui_resume(
     rendered = render_event(event)
     assert rendered is not None
 
-    await app._print_special_event(
-        event,
-        rendered,
-        suppress_errors=False,
-        user_text="",
-        retry_message=Message(MessageRole.USER, [TextContent("")]),
-    )
+    visible, marker = app._present_agent_notification(event, blank_before=True)
+    assert visible and marker is not None
+    await await_or_fail(app._await_notification_presentation(marker), what="present notification")
 
     assert store.agent_notifications()
     assert store.is_agent_notification_presented_to_tui(notification.id)
@@ -811,15 +807,9 @@ async def test_canceled_live_notification_marks_presentation_before_resume(
 
     monkeypatch.setattr(app, "_print_unit", record_print)
     await store._async_write_lock.acquire()
-    presentation = asyncio.create_task(
-        app._print_special_event(
-            event,
-            rendered,
-            suppress_errors=False,
-            user_text="",
-            retry_message=Message(MessageRole.USER, [TextContent("")]),
-        )
-    )
+    visible, marker = app._present_agent_notification(event, blank_before=True)
+    assert visible and marker is not None
+    presentation = asyncio.create_task(app._await_notification_presentation(marker))
     try:
         await await_or_fail(
             rendered_output.wait(), what="notification render output"
@@ -1777,8 +1767,12 @@ def test_task_safety_kill_renders_cause() -> None:
 
 
 @pytest.mark.parametrize("kind", NOTIFICATION_KINDS)
-def test_every_durable_notification_kind_renders_without_payload_dump(kind: str) -> None:
-    _assert_readable_notification(_notification_payloads()[kind])
+def test_durable_notification_kinds_render_only_when_expected(kind: str) -> None:
+    payload = _notification_payloads()[kind]
+    if kind in {"child_recovered", "child_suspended", "child_question_withdrawn"}:
+        assert render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=payload)) is None
+    else:
+        _assert_readable_notification(payload)
 
 
 _COMPLETION = _notification_payloads()["agent_completion"]
@@ -1794,7 +1788,7 @@ _QUESTION = {**_notification_payloads()["child_question"], "agent_description": 
     [
         pytest.param({**_COMPLETION, "stats": _COMPLETION_STATS}, "50 turns", id="normal"),
         pytest.param({
-            **_COMPLETION, "stats": _COMPLETION_STATS, "display_only": True,
+            **_COMPLETION, "stats": _COMPLETION_STATS,
             "report_status": "done", "summary": "checks passed", "verdict": "pass",
             "head_sha": "a" * 40, "killed_task_ids": ["task-1"], "killed_task_count": 1,
         }, "summary: checks passed", id="explicit-finish"),
@@ -5912,7 +5906,7 @@ def test_child_idle_card_names_a_note_as_note(
 
 
 @pytest.mark.asyncio
-async def test_held_input_notice_renders_on_root_transcript(tmp_path: Path) -> None:
+async def test_held_input_notice_stays_durable_without_root_scrollback(tmp_path: Path) -> None:
     output = StringIO()
     app = _test_tui_app(ConversationStore(tmp_path / "root"), output)
     child_store = ConversationStore(tmp_path / "child")
@@ -5960,9 +5954,15 @@ async def test_held_input_notice_renders_on_root_transcript(tmp_path: Path) -> N
             backend.started.clear()
         [event async for event in child_loop.run_notification_turn()]
 
-        rendered = output.getvalue()
-        assert "stopped worker" in rendered
-        assert "Input not delivered" in rendered
+        assert "Input not delivered" not in output.getvalue()
+        receipts = app.loop.store.agent_notifications(pending_only=False)
+        assert any(
+            entry.data.get("kind") == "child_idle"
+            and entry.data.get("display_only") is True
+            and entry.data.get("child_instance_id") == "root:1"
+            and "Input not delivered" in entry.data["text"]
+            for entry in receipts
+        )
         assert backend.calls == 2
     finally:
         await await_or_fail(child_loop.close(), what="child loop close")
@@ -10492,83 +10492,6 @@ def _test_tui_app(store: ConversationStore, output: StringIO) -> TUIApp:
             color_system="truecolor",
         ),
     )
-
-
-@pytest.mark.parametrize(
-    "states",
-    [
-        (("running", "provider recovered"), ("completed", "· completed")),
-        (("stopped", "suspended: provider unavailable, retry stopped"),),
-        (("failed", "· failed"),),
-        (("canceled", "· canceled"),),
-        (("running", "provider recovered"), ("normal_exit", "suspended for restart")),
-        (("idle", "provider recovered"), ("finishing", "provider recovered")),
-    ],
-    ids=["completed", "retry-cap", "failed", "canceled", "restart", "active"],
-)
-async def test_provider_suspension_notice_tracks_lifecycle(
-    tmp_path: Path, states: tuple[tuple[str, str], ...]
-) -> None:
-    from zeta.core.agent_progress import post_child_progress, publish_child_ended
-
-    store = ConversationStore(tmp_path / "sessions")
-    app = _test_tui_app(store, StringIO())
-    run_id = f"{store.session_id}:1"
-    first = "2026-11-27T08:11:48+00:00"
-    later = "2026-11-27T08:12:18+00:00"
-    retrying = "suspended: provider unavailable, retrying (next retry: {})"
-    lifecycle = {
-        "handle": run_id, "description": "worker", "agent_type": "general",
-        "turns_used": 0, "tool_calls": 0, "current_step": "thinking",
-        "started_at": first, "finished_at": None, "elapsed": 0.0,
-    }
-    with create_pipe_input() as pipe:
-        task = asyncio.create_task(app.run(_display_session(app, pipe, True)))
-        try:
-            await wait_until(lambda: app._full_screen_active() and app.interaction_ready())
-            post_child_progress(store, {
-                **lifecycle, "state": "suspended", "suspension_reason": "provider_unavailable",
-                "retry_state": "retrying", "next_retry_at": first,
-            })
-            await asyncio.sleep(0)  # Drain the already queued lifecycle callback.
-            app._handle_background_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data={
-                "kind": "child_suspended", "child_instance_id": run_id,
-                "description": "worker", "next_retry_at": first,
-            }))
-            assert retrying.format(first) in app._transcript.render(120)
-
-            post_child_progress(store, {
-                **lifecycle, "state": "suspended", "suspension_reason": "provider_unavailable",
-                "retry_state": "retrying", "next_retry_at": later,
-            })
-            await asyncio.sleep(0)
-            display = Text.from_ansi(app._transcript.render(120)).plain
-            assert retrying.format(later) in display
-            assert first not in display
-
-            mismatches = []
-            for state, expected in states:
-                row = {**lifecycle, "state": state}
-                if state in {"completed", "failed", "canceled"}:
-                    publish_child_ended(run_id, 1, {**row, "finished_at": later})
-                else:
-                    if state == "stopped":
-                        row.update(state="suspended", suspension_reason="provider_unavailable", retry_state="stopped")
-                    elif state == "normal_exit":
-                        row.update(state="suspended", suspension_reason="normal_exit")
-                    post_child_progress(store, row)
-                await asyncio.sleep(0)
-                display = Text.from_ansi(app._transcript.render(120)).plain
-                if expected not in display or "retrying" in display or later in display:
-                    lines = [line.strip(" │") for line in display.splitlines() if "│" in line]
-                    mismatches.append((state, expected, lines))
-            assert not mismatches, "the same card must replace the retry text at each lifecycle transition"
-        finally:
-            pipe.send_text("\x04")
-            try:
-                await await_or_fail(task, what="close the TUI prompt")
-            finally:
-                await close_owned_app(app)
 
 
 async def _run_reopened_session(store: ConversationStore, full_screen: bool) -> str:

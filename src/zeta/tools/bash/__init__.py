@@ -90,12 +90,15 @@ class _OutputCapture:
         self._full.close()
 
     def _append_text(self, text: str) -> None:
-        for character in text:
-            encoded = character.encode("utf-8")
-            if len(self._data) + len(encoded) > self.limit:
-                self.truncated = True
-                break
-            self._data.extend(encoded)
+        remaining = self.limit - len(self._data)
+        encoded = text.encode("utf-8")
+        if len(encoded) > remaining:
+            self.truncated = True
+            # Drop the partial character at the end of this decoded chunk.
+            while remaining and encoded[remaining] & 0xC0 == 0x80:
+                remaining -= 1
+            encoded = encoded[:remaining]
+        self._data.extend(encoded)
 
 
 def _shell_env_overrides(

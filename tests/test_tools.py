@@ -2693,6 +2693,7 @@ async def test_bash_tool_isolates_tmux_env_from_host_server(
 ) -> None:
     zeta_home = tmp_path / "zeta-home"
     monkeypatch.setenv("ZETA_HOME", str(zeta_home))
+    monkeypatch.delenv("TMUX_TMPDIR")
     monkeypatch.setenv("TMUX", "/private/tmp/tmux-501/default,123,0")
     monkeypatch.setenv("TMUX_PANE", "%1")
     registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
@@ -2821,6 +2822,7 @@ def test_tmux_tmpdir_falls_back_when_home_dir_cannot_be_made(
     # still drop TMUX/TMUX_PANE and hand out a usable private TMUX_TMPDIR.
     blocker = tmp_path / "home-is-a-file"
     blocker.write_text("")
+    monkeypatch.delenv("TMUX_TMPDIR")
     monkeypatch.setenv("ZETA_HOME", str(blocker))
     monkeypatch.setenv("TMUX", "/private/tmp/tmux-501/default,1,0")
     monkeypatch.setenv("TMUX_PANE", "%1")
