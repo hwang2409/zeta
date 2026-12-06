@@ -49,7 +49,7 @@ from ...core.checkpoints import (
     load_session_json,
 )
 from ...core.child_lifecycle import select_legacy_child_lifecycle
-from ...core.child_runs import progress_age, read_child_lifecycle
+from ...core.child_runs import read_child_lifecycle
 from ...core.session_files import (
     child_directory,
     open_session_file,
@@ -474,7 +474,6 @@ def _lost_agent_status(
         finished_at="unknown",
         elapsed=0.0,
         current_step="lost",
-        seconds_since_progress=None,
         reason="lost: owner process exited",
     )
     if requested:
@@ -540,7 +539,6 @@ def _project_agent_status(
         "turns_used": turns_used,
         "tool_calls": tool_calls,
         "current_step": current_step,
-        **progress_age(lifecycle),
         "depth": depth,
         "agent_type": agent_type,
         "description": description,
@@ -617,13 +615,6 @@ def _truncate_status_text(value: str, max_bytes: int) -> str:
     return best
 
 
-def _progress_text(child: dict[str, StructuredContentValue]) -> str:
-    if child.get("state") not in _NONTERMINAL_AGENT_STATES:
-        return ""
-    seconds = child.get("seconds_since_progress")
-    return f"last_progress: {seconds:.1f}s ago; " if isinstance(seconds, float) else "last_progress: unknown; "
-
-
 def _status_response(
     children: list[dict[str, StructuredContentValue]],
     *,
@@ -640,7 +631,7 @@ def _status_response(
             "child {handle}: state: {state}; started_at: {started_at}; "
             "finished_at: {finished_at}; elapsed: {elapsed:.2f}s; "
             "turns_used: {turns_used}; step: {current_step}; "
-            "{progress_field}{cwd_field}result: {final_result}{report_status_field}{reason_field}"
+            "{cwd_field}result: {final_result}{report_status_field}{reason_field}"
         ).format(
             **{
                 **child,
@@ -648,7 +639,6 @@ def _status_response(
                 "cwd_field": (
                     f"cwd: {child['cwd']}; " if child.get("cwd") else ""
                 ),
-                "progress_field": _progress_text(child),
                 "report_status_field": (
                     f"; report_status: {child['report_status']}"
                     if child.get("report_status")

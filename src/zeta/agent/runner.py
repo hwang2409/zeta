@@ -208,7 +208,9 @@ async def consume_child(
             elif event.type is StreamEventType.TOOL_EXECUTION_START:
                 record_tool_call()
                 name = event.tool_call.name if event.tool_call is not None else "tool"
-                arguments = event.tool_call.arguments if event.tool_call is not None else {}
+                arguments = (
+                    event.tool_call.arguments if event.tool_call is not None else {}
+                )
                 summary = json.dumps(arguments, sort_keys=True, separators=(",", ":"))
                 status = f"turn {child_turns() + 1}: tool: {name} {summary}"
                 update_step(status)
@@ -223,8 +225,6 @@ async def consume_child(
                     and isinstance(event.tool_result.structured_content, dict)
                 ):
                     explicit_report = dict(event.tool_result.structured_content)
-                if child_store is not None:
-                    child_store.update_agent_lifecycle(progress=True)
                 emit_lifecycle("execution_end", event, tool_result=event.tool_result)
             elif event.type is StreamEventType.TURN_END:
                 last_message = event.message

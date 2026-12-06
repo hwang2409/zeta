@@ -247,7 +247,6 @@ def _lost_agent_status(
         finished_at="unknown",
         elapsed=0.0,
         current_step="lost",
-        seconds_since_progress=None,
         reason="lost: owner process exited",
     )
     if requested:
@@ -305,7 +304,6 @@ def project_agent_status(
         "turns_used": turns_used,
         "tool_calls": tool_calls,
         "current_step": current_step,
-        **progress_age(lifecycle),
         **_provider_retry_fields(lifecycle),
         "depth": depth,
         "agent_type": agent_type,
@@ -402,20 +400,6 @@ def read_agent_status(
     return sorted(children, key=lambda child: str(child["started_at"]))
 
 
-def progress_age(lifecycle: dict) -> dict[str, str | float | None]:
-    """Project ``last_progress_at`` and its age; records without it report unknown (None)."""
-    stamp = lifecycle.get("last_progress_at")
-    try:
-        at = datetime.fromisoformat(stamp) if type(stamp) is str else None
-    except ValueError:
-        at = None
-    if at is None or at.tzinfo is None:
-        return {"last_progress_at": None, "seconds_since_progress": None}
-    live = lifecycle.get("state") in NONTERMINAL_AGENT_STATES
-    seconds = round(max(0.0, (datetime.now(UTC) - at).total_seconds()), 1) if live else None
-    return {"last_progress_at": stamp, "seconds_since_progress": seconds}
-
-
 _PROVIDER_RETRY_FIELDS = ("suspension_reason", "retry_state", "retry_started_at", "retry_deadline_at", "next_retry_at")
 
 
@@ -459,7 +443,6 @@ def project_child_run_row(
         "turns_used": item["turns_used"],
         "tool_count": item["tool_calls"],
         "current_step": _bounded_text(item["current_step"], 3_998),
-        **progress_age(item),
         **_provider_retry_fields(item),
         **({"terminal_error": item["terminal_error"]} if "terminal_error" in item else {}),
         "started_at": _bounded_text(item["started_at"], 3_998),
