@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib.util
 import itertools
 import json
@@ -1182,6 +1183,15 @@ async def test_agy_journey_accepts_real_product_shapes(tmp_path, monkeypatch):
             await close_owned_app(app)
     rows = [json.loads(line) for line in (evidence.path / "journal.jsonl").read_text().splitlines()]
     assert [row["assertion"] for row in rows if "assertion" in row] == list(runner._Agy)
+    # The parent's own agent calls, with their explicit model, are journaled from serve history.
+    calls = [row["parent_call"] for row in rows if "parent_call" in row]
+    assert [(call["name"], call["arguments"]["description"], call["arguments"]["model"]) for call in calls] == [
+        ("agent", "agy complete", "gemini-4-neon-high"), ("agent", "agy cancel", "gemini-4-neon-high")]
+    captures = [row["observation"] for row in rows if "capture" in row.get("observation", {})]
+    assert len(captures) == 4
+    for capture in captures:
+        assert capture["sha256"] == hashlib.sha256((evidence.path / capture["capture"]).read_bytes()).hexdigest()
+    assert [set(row["agy_leader"]) for row in rows if "agy_leader" in row] == [{"pid", "pgid", "start"}] * 2
 
 
 @pytest.mark.parametrize(("key", "value"), [
@@ -1344,6 +1354,166 @@ def test_agy_cli_has_one_canonical_name(tmp_path, monkeypatch, capsys):
             assert choices.replace("'", "").split(", ") == ["native-child-cancel", "agy-offline", "agy-real"]
     # test-contract: seam aliases must not reach run
     assert dispatch.await_count == 2
+
+
+@pytest.mark.parametrize(("argv", "code"), [
+    (["--scenario", "agy-real"], 2),
+    (["--scenario", "agy-real", "--agy-command", "/bin/agy"], 2),
+    (["--scenario", "agy-real", "--protect-pid", "4242"], 2),
+    (["--scenario", "agy-real", "--agy-command", "/bin/agy", "--protect-pid", "1"], 2),
+    (["--scenario", "agy-offline", "--agy-command", "/bin/agy"], 2),
+    (["--scenario", "native-child-cancel", "--protect-pid", "4242"], 2),
+    (["--scenario", "agy-real", "--agy-command", "/bin/agy", "--protect-pid", "4242"], 0),
+])
+def test_agy_real_cli_requires_its_flags_only_for_agy_real(tmp_path, monkeypatch, argv, code):
+    dispatch = AsyncMock(return_value=SimpleNamespace(verdict="PASS", terminal_reason="synthetic"))
+    # test-contract: seam inspect dispatch without running or claiming a journey
+    monkeypatch.setattr(runner, "run", dispatch)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), *argv, "--evidence", str(tmp_path / "proof")])
+    if code:
+        with pytest.raises(SystemExit) as caught:
+            runner.main()
+        assert caught.value.code == code
+        # test-contract: seam rejected flags must not reach run
+        assert not dispatch.await_count
+        return
+    assert runner.main() == 0
+    real = dispatch.await_args.args[0]
+    assert (real.name, real.sandbox, real.protect, real.required_assertions) == (
+        "agy-real", False, 4242, tuple(runner._Agy))
+
+
+@pytest.mark.parametrize(("text", "accepted"), [
+    ("NEONQUAL", True), ("NEONQUAL.", True), ("NEONQUAL\n", True), (" NEONQUAL. ", True),
+    ("", False), ("The answer is NEONQUAL", False), ("NEONQUAL\nNEONQUAL", False), ("NEONQUAL..", False),
+    ("neonqual", False), ("NEONQUAL" + " " * 57, False), (None, False), (b"NEONQUAL", False),
+])
+def test_agy_real_result_oracle_is_bounded(text, accepted):
+    assert runner._neonqual(text) is accepted
+    # The offline oracle stays exact.
+    assert runner._AGY_OFFLINE.accept_result("offline agy result")
+    assert not runner._AGY_OFFLINE.accept_result("offline agy result.")
+
+
+def test_agy_real_history_drives_card_text():
+    # The real config is built inside its factory; the same oracle on an offline child shows the rule.
+    complete = replace(COMPLETE, config=replace(runner._AGY_OFFLINE, accept_result=runner._neonqual))
+    history = agy_history(complete, completed=True)
+    history["messages"][0]["content"][0]["text"] = complete.initial_prompt
+    history["messages"][1]["content"][0]["text"] = "NEONQUAL.\n"
+    _, persisted = runner._require_agy_history(runner.Observation(runner.Source.CHILD_HISTORY, history),
+                                               complete, completed=True)
+    assert persisted == "NEONQUAL.\n"
+    card = agy_card(complete, "completed").replace("assistant: offline agy result", "assistant: NEONQUAL.")
+    obs = runner.Observation(runner.Source.TUI, card)
+    assert runner._agy_card(obs, complete, "disposable:1", "completed", persisted)
+    assert not runner._agy_card(obs, complete, "disposable:1", "completed", "NEONQUAL")
+
+
+@pytest.mark.parametrize("unsafe", [None, "relative", "symlink", "not-executable", "group-writable", "other-owner"])
+def test_agy_real_preparation_passes_home_only_to_agy(tmp_path, monkeypatch, unsafe):
+    root = tmp_path.resolve()
+    agy = root / "bin/agy"
+    agy.parent.mkdir()
+    agy.write_bytes(b"agy program")
+    agy.chmod(0o700)
+    target = agy
+    if unsafe == "relative":
+        target = Path("bin/agy")
+    elif unsafe == "symlink":
+        target = root / "bin/agy-link"
+        target.symlink_to(agy)
+    elif unsafe == "not-executable":
+        agy.chmod(0o600)
+    elif unsafe == "group-writable":
+        agy.chmod(0o720)
+    scenario = runner.agy_real_scenario(target, 4242)
+    evidence = runner._Evidence(root / "proof", SCRIPT.parents[1], scenario.name)
+    private = root / "private"
+    private.mkdir()
+    runtime = runner._Runtime(SCRIPT.parents[1], private, evidence, scenario)
+    runtime.environment(12345)
+    real_home = "/nonexistent/real-home"  # a string only: nothing may exist or be read there
+    # test-contract: seam fake account metadata; the runner passes it to agy as strings only
+    monkeypatch.setattr(runner.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir=real_home, pw_name="henry"))
+    if unsafe == "other-owner":
+        uid = os.getuid() + 1
+        # test-contract: seam another owner without chown
+        monkeypatch.setattr(runner.os, "getuid", lambda: uid)
+    home = private / "zeta"
+    if unsafe:
+        with pytest.raises(runner.RunnerError, match="unsafe agy executable .*resolved absolute path"):
+            scenario.prepare(runner.RunContext(runtime, scenario))
+        assert not (home / "acp.json").exists()
+        return
+    scenario.prepare(runner.RunContext(runtime, scenario))
+    assert json.loads((home / "acp.json").read_text()) == {"agents": {"agy": {"command": "/usr/bin/env", "args": [
+        f"HOME={real_home}", "USER=henry", "LOGNAME=henry", "PATH=/usr/bin:/bin:/usr/sbin:/sbin", str(agy), "acp",
+    ]}}}
+    assert (home / "acp.json").stat().st_mode & 0o777 == 0o600
+    assert runtime.env["HOME"] == str(private / "home") and not list((private / "home").iterdir())
+    [row] = [json.loads(line) for line in evidence.journal.read_text().splitlines()]
+    assert row["agy_command"] == {"size": 11, "sha256": hashlib.sha256(b"agy program").hexdigest()}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["kept", "missing", "changed", "leader-alive"])
+async def test_protected_census_and_agy_leader_are_proven_without_signals(peer, monkeypatch, tmp_path, case):
+    protected = {"pid": 4242, "pgid": 4242, "start": [100, 5]}
+    leader = {"pid": 4343, "pgid": 4343, "start": [200, 7]}
+    seen = {4242: [None] if case == "missing" else [protected, {**protected, "start": [101, 0]}]
+            if case == "changed" else [protected, protected], 4343: [leader]}
+    signaled = []
+    kill, killpg = os.kill, os.killpg
+
+    def census(pid):
+        return seen[pid].pop(0) if len(seen[pid]) > 1 else seen[pid][0]
+
+    # test-contract: seam synthetic process metadata instead of a real unrelated process
+    monkeypatch.setattr(runner, "_census", census)
+    monkeypatch.setattr(os, "kill", lambda pid, sig: (signaled.append(pid), kill(pid, sig))[1])
+    monkeypatch.setattr(os, "killpg", lambda pid, sig: (signaled.append(pid), killpg(pid, sig))[1])
+
+    async def journey(ctx, obs):
+        ctx.pass_assertion(Check.FIRST, await obs.status())
+        if case == "leader-alive":
+            ctx._runtime.leaders.append(leader)
+
+    result, final, rows = await exercise(tmp_path, replace(scenario(journey), protect=4242))
+    assert 4242 not in signaled and 4343 not in signaled
+    if case == "missing":
+        assert (result.verdict, result.terminal_reason, final["claim"]) == ("FAIL", "protected_process_missing",
+                                                                            "not_created")
+        assert final["owned_after"] == [] and [row["protected_before"] for row in rows if "protected_before" in row] == [[]]
+        return
+    assert [row["protected_before"] for row in rows if "protected_before" in row] == [[protected]]
+    expected = {"kept": ("PASS", "normal_exit"), "changed": ("FAIL", "protected_process_changed"),
+                "leader-alive": ("FAIL", "cleanup_unproven")}[case]
+    assert (result.verdict, result.terminal_reason) == expected, final
+    assert final["protected"]["before"] == protected
+    if case == "leader-alive":
+        assert "agy leader alive" in final["error"]["message"]
+
+
+@pytest.mark.parametrize("secret", [
+    "/fake/home/fun/zeta/x.py", "henry@example.com", "ya29.a0AfB_x-y", "1//0gAbcdefghijklmnopqrstu",
+    "AIza" + "B" * 35, "eyJhbGci.eyJzdWIi.c2lnbmF0", "Bearer abc.def",
+])
+def test_evidence_redacts_every_write(tmp_path, secret):
+    evidence = runner._Evidence(tmp_path.resolve() / "proof", SCRIPT.parents[1], "agy-real")
+    evidence.home = "/fake/home"
+    observed = {"value": f"seen {secret} end"}
+    evidence.row("observed", observation=observed)
+    digest = evidence.capture("tui.txt", f"pane {secret}\n")
+    evidence.claim({"argv": [secret]})
+    evidence.freeze({"verdict": "FAIL", "error": {"message": secret}})
+    assert observed == {"value": f"seen {secret} end"}  # oracle input stays unredacted
+    for name in ("journal.jsonl", "tui.txt", "claim.json", "result.json"):
+        text = (evidence.path / name).read_text()
+        assert secret not in text and "/fake/home/" not in text, name
+    assert digest == hashlib.sha256((evidence.path / "tui.txt").read_bytes()).hexdigest()
+    assert json.loads((evidence.path / "result.json").read_text())["redactions"] == 4
+    assert "/fake/homestead" in runner._redact("/fake/homestead", "/fake/home")[0]
 
 
 @pytest.mark.asyncio
