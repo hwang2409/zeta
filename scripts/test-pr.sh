@@ -1,12 +1,47 @@
 #!/bin/sh
 set -eu
 
+usage() {
+    cat <<'USAGE'
+usage: sh scripts/test-pr.sh [--plan] [--record PATH] [TEST_PATH[::NODE]...]
+
+Run focused tests from this worktree with an import check and write a record
+under ${ZETA_TEST_RECORD_DIR:-~/.zeta/scratch/test-runs}. With no TEST_PATH,
+select each test file the branch changed (since the origin/main merge base,
+uncommitted, or untracked), run each alone, then all together. Explicit
+TEST_PATHs replace that selection and must exist.
+
+Every run writes a JSON plan next to the record (RECORD minus .txt plus
+.plan.json): {"head", "dirty", "dirty_tree_digest", "status",
+"targets": [{"path", "reason"}]}.
+
+  --plan         print the plan JSON and exit; run no tests
+  --record PATH  write the record to PATH
+
+exit codes:
+  0  tests passed, or nothing changed
+  2  refused: wrong zeta import, bad option, or a missing explicit path
+  3  no behavioral target selected: non-test files changed, no test changed
+  *  pytest's exit code
+USAGE
+}
+
 root=$(git rev-parse --show-toplevel)
 cd "$root"
+tab=$(printf '\t')
 record=
+plan_only=
 args=
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --plan)
+            plan_only=1
+            shift
+            ;;
         --record)
             [ "$#" -ge 2 ] || { echo "test-pr: --record needs a path" >&2; exit 2; }
             record=$2
@@ -16,7 +51,14 @@ while [ "$#" -gt 0 ]; do
             record=${1#*=}
             shift
             ;;
+        -*)
+            echo "test-pr: unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
         *)
+            # Fail before the import check and pytest: a missing path is a contract error.
+            [ -e "${1%%::*}" ] || { echo "test-pr: explicit path not found: $1" >&2; exit 2; }
             args="$args
 $1"
             shift
@@ -67,6 +109,10 @@ case "$(realpath "$imported")" in
 esac
 
 head=$(git rev-parse HEAD)
+dirty_files=$( {
+    git diff HEAD --name-only
+    git ls-files --others --exclude-standard -- tests
+} )
 dirty_digest=$( {
     git diff HEAD
     git ls-files --others --exclude-standard -- tests | while IFS= read -r file; do
@@ -75,32 +121,67 @@ dirty_digest=$( {
     done
 } | sha256sum | cut -d' ' -f1 )
 
-changed=$( {
-    git diff --diff-filter=ACMRTUXB --name-only "$(git merge-base origin/main HEAD)"
-    git diff --diff-filter=ACMRTUXB --name-only
-    git ls-files --others --exclude-standard -- tests
-} | awk '$0 ~ "^tests/.*test_[^/]*[.]py$"' | sort -u )
-
+base=$(git merge-base origin/main HEAD)
+reason() { awk -v reason="$1" '{print $0 "\t" reason}'; }
 if [ -n "$args" ]; then
-    targets=$(printf '%s\n' "$args" | sed '/^$/d')
-elif [ -n "$changed" ]; then
-    targets=$changed
+    planned=$(printf '%s\n' "$args" | sed '/^$/d' | reason "explicit path")
 else
-    targets=
+    planned=$( {
+        git diff --diff-filter=ACMRTUXB --name-only "$base" | reason "changed since origin/main merge base"
+        git diff --diff-filter=ACMRTUXB --name-only | reason "uncommitted change"
+        git ls-files --others --exclude-standard -- tests | reason "untracked test file"
+    } | awk -F "$tab" '$1 ~ "^tests/.*test_[^/]*[.]py$" && !seen[$1]++' | sort -t "$tab" -k1,1 )
 fi
+targets=$(printf '%s\n' "$planned" | cut -f1 | sed '/^$/d')
+non_test_changes=$( {
+    git diff --name-only "$base"
+    git diff --name-only
+    git ls-files --others --exclude-standard
+} | grep -v '^tests/' || true )
+
+if [ -n "$targets" ]; then
+    status=selected
+elif [ -n "$non_test_changes" ]; then
+    status=no_behavioral_target
+else
+    status=no_changes
+fi
+
+plan=${record%.txt}.plan.json
+printf '%s\n' "$planned" | python3 -I -S -c '
+import json, sys
+head, dirty, digest, status = sys.argv[1:]
+targets = [dict(zip(("path", "reason"), line.split("\t", 1))) for line in sys.stdin.read().splitlines() if line]
+print(json.dumps({"head": head, "dirty": dirty == "1", "dirty_tree_digest": digest, "status": status, "targets": targets}, indent=2))
+' "$head" "$([ -n "$dirty_files" ] && echo 1 || echo 0)" "$dirty_digest" "$status" >"$plan"
 
 {
     printf 'head sha: %s\n' "$head"
     printf 'dirty-tree digest: %s\n' "$dirty_digest"
     printf 'zeta.__file__: %s\n' "$imported"
     printf 'record: %s\n' "$record"
+    printf 'plan: %s\n' "$plan"
 } >"$record"
 
-if [ -z "$targets" ]; then
-    echo "test-pr: no changed tests; no tests run"
-    printf 'result: no changed tests; no tests run\n' >>"$record"
+if [ -n "$plan_only" ]; then
+    cat "$plan"
+    printf 'result: plan only (%s); no tests run\n' "$status" >>"$record"
+    [ "$status" != no_behavioral_target ] || exit 3
     exit 0
 fi
+
+case $status in
+    no_changes)
+        echo "test-pr: no changed tests; no tests run"
+        printf 'result: no changed tests; no tests run\n' >>"$record"
+        exit 0
+        ;;
+    no_behavioral_target)
+        echo "test-pr: no behavioral target selected: non-test files changed but no test file changed; pass test paths explicitly" >&2
+        printf 'result: no behavioral target selected; no tests run\n' >>"$record"
+        exit 3
+        ;;
+esac
 
 run() (
     label=$1
