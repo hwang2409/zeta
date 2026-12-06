@@ -638,7 +638,7 @@ async def test_external_question_boundary(tmp_path, case, chunks, stop, question
 @pytest.mark.asyncio
 async def test_one_shot_external_question_line_is_the_result(tmp_path):
     async with _external_session(tmp_path, "question-exact", json.dumps([["QUESTION: Which input?"], "end_turn"])) as (
-        _server, client, scope, run_id, _output,
+        _server, client, scope, run_id, _output, _tui,
     ):
         while (event := await client.event())["event"] not in {"child_question", "child_ended"}:
             pass
