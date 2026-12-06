@@ -223,14 +223,24 @@ async def test_disconnect_and_shutdown_leave_no_request_tasks(
                 assert slow.cancelled.is_set() and control.cancelled.is_set(), "shutdown left a request running"
             else:
                 holder = server.connections.legacy_controller_holder
+                lost = asyncio.Event()
+
+                def mark_lost(connection: object, real=server.connections.mark_lost, lost=lost) -> object:
+                    lost.set()
+                    return real(connection)
+
+                monkeypatch.setattr(server.connections, "mark_lost", mark_lost)
                 client.writer.write_eof()
+                await await_or_fail(lost.wait(), what="the server read the EOF")
+                assert holder.lost, "the connection was not marked lost while its control request ran"
                 slow.gate.set()
                 await await_or_fail(slow.finished.wait(), what="the slow status ended")
-                for _ in range(2000):  # loop turns, not wall clock: the server reads the EOF
-                    if holder.lost:
-                        break
+                # loop turns, not wall clock: a loss handler that holds only the slow
+                # request ends and cancels the ping within a few turns (no I/O)
+                for _ in range(50):
                     await asyncio.sleep(0)
-                assert holder.lost, "the connection was not marked lost while its control request ran"
+                assert not control.cancelled.is_set(), "the lost connection cancelled its control ping"
+                assert not holder.released.is_set(), "the slot was released while the control ping ran"
                 assert not control.finished.is_set(), "the control ping ended before its gate opened"
                 control.gate.set()
                 await await_or_fail(control.finished.wait(), what="the lost connection's ping ended")
