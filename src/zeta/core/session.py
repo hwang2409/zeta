@@ -506,10 +506,10 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                     f"session {session_id} cwd does not match its metadata"
                 )
             metadata._execution_lease = store.execution_lease
-            if metadata.project_id is not None and self.project_registry is not None:
-                self._reconcile_project_link(
-                    session_id, _reference_authority=reference_authority
-                )
+            self._reconcile_project_link(
+                session_id, _reference_authority=reference_authority
+            )
+            if metadata.project_id is not None:
                 self._reconcile_child_links(
                     session_id, _reference_authority=reference_authority
                 )
@@ -664,70 +664,29 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         self,
         session_id: str,
         *,
-        _reference_authority: SessionReferenceAuthority | None = None,
+        _reference_authority: SessionReferenceAuthority,
     ) -> None:
-        publication = (
-            nullcontext(_reference_authority)
-            if _reference_authority is not None
-            else reference_publication(
-                self.home,
-                self._storage_lease,
-                referenced_ids=(session_id,),
-            )
-        )
-        with publication as authority:
-            assert authority is not None
-            self._reconcile_project_link_gated(session_id, authority)
-
-    def _reconcile_project_link_gated(
-        self, session_id: str, authority: SessionReferenceAuthority
-    ) -> None:
+        """Replay an existing root-link intent under write authority."""
         registry = self.project_registry
         if registry is None:
             return
         try:
             while True:
-                with (
-                    session_directory(self.sessions_dir, session_id) as (
-                        _,
-                        directory_fd,
-                    ),
-                    project_links_lock(directory_fd),
+                # Intent writes are atomic. Recheck under the link lock once
+                # the project locks are held, before publishing either row.
+                with session_directory(self.sessions_dir, session_id) as (
+                    _, directory_fd
                 ):
                     try:
-                        value = json.loads(
-                            read_session_file(
-                                directory_fd, "project_link_pending.json"
-                            )
+                        pending = json.loads(
+                            read_session_file(directory_fd, "project_link_pending.json")
                         )
-                    except (
-                        FileNotFoundError,
-                        json.JSONDecodeError,
-                        UnicodeDecodeError,
-                        OSError,
-                        SessionError,
-                    ):
-                        value = None
-                    if valid_pending_link(value):
-                        pending = value
-                    else:
-                        metadata = self._read(session_id, directory_fd=directory_fd)
-                        if metadata.project_id is None:
-                            return
-                        pending = {
-                            "project_id": metadata.project_id,
-                            "previous_project_id": None,
-                            "role": metadata.project_role or "session",
-                            "parent_session_id": metadata.parent_session_id,
-                            "transcript_path": str(self.sessions_dir / session_id),
-                        }
-                        write_session_file(
-                            directory_fd,
-                            "project_link_pending.json",
-                            json.dumps(pending, sort_keys=True).encode("utf-8"),
-                        )
+                    except FileNotFoundError:
+                        return
+                if not valid_pending_link(pending):
+                    return
 
-                authority.validate(
+                _reference_authority.validate(
                     tuple(
                         value
                         for value in (session_id, pending.get("parent_session_id"))
@@ -753,15 +712,9 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                                 directory_fd, "project_link_pending.json"
                             )
                         )
-                    except (
-                        FileNotFoundError,
-                        json.JSONDecodeError,
-                        UnicodeDecodeError,
-                        OSError,
-                        SessionError,
-                    ):
-                        continue
-                    if current != pending or not valid_pending_link(current):
+                    except FileNotFoundError:
+                        return
+                    if current != pending:
                         continue
                     fd_by_project = {
                         value: project_fd
@@ -799,6 +752,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             ProjectRegistryError,
             OSError,
             SessionError,
+            RecursionError,
             TypeError,
             ValueError,
         ) as exc:
@@ -824,10 +778,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             )
 
     def list_sessions(self) -> list[SessionMetadata]:
-        sessions = self.list_sessions_read_only()
-        for metadata in sessions:
-            self._reconcile_project_link(metadata.session_id)
-        return sessions
+        return self.list_sessions_read_only()
 
     def list_sessions_read_only(self) -> list[SessionMetadata]:
         return list_session_metadata_read_only(self.sessions_dir)
@@ -840,7 +791,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         if limit <= 0:
             return []
         if sessions is None:
-            sessions = self.list_sessions()
+            sessions = self.list_sessions_read_only()
         previews: list[SessionPreview] = []
         for metadata in sessions[:limit]:
             try:
@@ -873,7 +824,9 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
 
     def find_most_recent(self, *, cwd: str | Path | None = None) -> SessionMetadata:
         resolved_cwd = str(Path(cwd or Path.cwd()).expanduser().resolve())
-        matches = [item for item in self.list_sessions() if item.cwd == resolved_cwd]
+        matches = [
+            item for item in self.list_sessions_read_only() if item.cwd == resolved_cwd
+        ]
         if not matches:
             raise SessionError(f"no prior zeta session found in {resolved_cwd}")
         return matches[0]

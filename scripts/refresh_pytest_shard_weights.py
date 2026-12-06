@@ -24,8 +24,9 @@ def main() -> None:
     files: dict[str, float] = defaultdict(float)
     for nodeid, seconds in timings.items():
         files[nodeid.split("::")[0]] += seconds
-    # A file over a quarter of one shard's load is split per test so its drift spreads over shards.
-    split_s = sum(files.values()) / 4 / 4
+    # A file over a sixteenth of the suite (a quarter of one Ubuntu shard) is split per test, so
+    # its cross-version drift spreads over shards instead of landing on one.
+    split_s = sum(files.values()) / 16
     data = {
         "default_ms": round(1000 * mean(timings.values())),
         "files_ms": {

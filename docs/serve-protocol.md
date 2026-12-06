@@ -2561,8 +2561,11 @@ return `-32602` with `data.code: "invalid_params"`. Other command errors include
 `-32003 no_active_session` or `session_mismatch`, `-32004 operation_busy`,
 `-32005 state_unavailable` when the child-run owner reports unavailable state,
 and `-32012 child_run_not_found`; these errors set
-both `data.code` and `data.reason` to the named reason. A detached controller
-cannot spawn. Without `child_run_control_v1`, the methods return `-32601`.
+both `data.code` and `data.reason` to the named reason. `child_run_spawn` also
+returns `operation_busy` if child credential preflight times out waiting for
+the account lock. No child is admitted; the caller can retry the spawn. A
+detached controller cannot spawn. Without `child_run_control_v1`, the methods
+return `-32601`.
 
 ### home settings (`home_settings_v1` feature)
 
@@ -3794,7 +3797,13 @@ error code and message. Provider status and origin remain internal.
   nothing; otherwise it is `null`. Bash structured content includes `exit_code`,
   `stdout`, `stderr`, `stdout_truncated`, `stderr_truncated`, and `cwd_after`.
   These fields describe retained output; spill paths and spill bytes are never
-  sent. Tool-result image blocks become metadata stubs with `type`, `mimeType`,
+  sent. On a `code` failure, retained `code_mode.calls` entries for failed nested
+  calls can include `error` with `class`, `kind`, and optional `exit_code`,
+  `timed_out`, and opaque `spill_id`. The ID identifies an existing artifact; it
+  is not a path or read credential. These entries report observed failures,
+  not which one caused the trap. `code_mode.omitted_calls` counts entries removed
+  to fit the projection budget. Tool-result image blocks become metadata stubs
+  with `type`, `mimeType`,
   and `data_omitted: true`. Optional fields are `caption`, `width`, `height`, and
   `size`; unknown image size is omitted.
 
